@@ -802,6 +802,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[test]
     fn listing_reads_title_and_workspace_and_skips_blob_records() {
         let root = Scratch(
