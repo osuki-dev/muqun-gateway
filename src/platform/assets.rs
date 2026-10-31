@@ -1677,6 +1677,7 @@ mod tests {
         assert!(next.is_none());
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[test]
     fn every_pane_in_one_checkout_resolves_to_its_directory() {
         // Two panes in the same directory. The asset roots keep one entry for
@@ -2554,6 +2555,7 @@ mod tests {
         assert!(first[3..].chars().all(|c| c.is_ascii_hexdigit()));
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[test]
     fn workspace_roots_come_from_pane_cwds_and_never_widen_to_the_whole_machine() {
         let home = dirs::home_dir().unwrap();
@@ -2586,6 +2588,7 @@ mod tests {
         assert!(pane_list_roots("default", &json!({ "result": {} })).is_empty());
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[test]
     fn worktree_events_name_a_root_to_scan_and_never_a_file() {
         // The payload Herdr actually sends on protocol 17: the worktree's
