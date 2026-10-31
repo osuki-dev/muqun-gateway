@@ -1390,6 +1390,7 @@ async fn codex_stale_approval_handle_cannot_answer_a_reused_rpc_id_after_restart
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn codex_explicit_refresh_rereads_provider_without_resuming_or_replacing_cached_reads() {
     use crate::agents::adapters::memory_mirror::MemoryMirror;

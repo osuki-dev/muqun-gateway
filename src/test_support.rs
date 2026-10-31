@@ -446,11 +446,13 @@ pub(crate) fn asset_test_dir(name: &str) -> PathBuf {
 
 /// An owned private fixture directory whose canonical socket path fits sun_path.
 /// Only socket fixtures fall back to /tmp; asset fixtures keep their TMPDIR.
+#[cfg(unix)]
 pub(crate) struct TestSocket {
     dir: PathBuf,
     pub(crate) path: PathBuf,
 }
 
+#[cfg(unix)]
 impl TestSocket {
     pub(crate) fn new() -> Self {
         use std::os::unix::{ffi::OsStrExt, fs::DirBuilderExt};
@@ -472,6 +474,7 @@ impl TestSocket {
     }
 }
 
+#[cfg(unix)]
 impl Drop for TestSocket {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -1170,7 +1173,7 @@ pub(crate) fn write_test_install(dir: &std::path::Path, server_id: &str, token: 
     .unwrap();
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};

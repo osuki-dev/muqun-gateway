@@ -2914,7 +2914,7 @@ pub(crate) struct ZoomPaneBody {
     pub(crate) mode: Option<String>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use crate::agents::session_routes::native_approval_data;
     use crate::*;
