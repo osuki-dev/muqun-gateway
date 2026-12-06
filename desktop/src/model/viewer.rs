@@ -104,10 +104,7 @@ fn resolve_remote_uri(raw: &str, session_dir: Option<&str>) -> Option<String> {
     if raw.is_empty() || raw.starts_with("http://") || raw.starts_with("https://") {
         return None;
     }
-    let cleaned = raw
-        .strip_prefix("file://localhost")
-        .or_else(|| raw.strip_prefix("file://"))
-        .unwrap_or(raw);
+    let cleaned = muqun_gateway::agents::message_images::strip_file_or_sandbox_uri(raw);
     if cleaned.starts_with('/') || cleaned.starts_with("~/") || cleaned == "~" {
         return Some(cleaned.to_owned());
     }

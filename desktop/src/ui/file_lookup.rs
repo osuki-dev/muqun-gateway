@@ -208,12 +208,23 @@ impl UiState {
     /// on. `origin` is the computer the reference came from (a tool result's
     /// `server_id`) when it says; otherwise the path alone decides.
     pub fn open_timeline_file_on(&mut self, path: &str, origin: Option<&str>) {
-        let path = path.trim();
-        let path = path.strip_prefix("file://").unwrap_or(path);
-        let path = path.strip_prefix("localhost").unwrap_or(path);
-        if path.is_empty() {
+        let raw_trimmed = path.trim();
+        let had_uri_scheme =
+            muqun_gateway::agents::message_images::strip_local_file_uri(raw_trimmed).is_some();
+        let stripped =
+            muqun_gateway::agents::message_images::strip_file_or_sandbox_uri(raw_trimmed);
+        if stripped.is_empty() {
             return;
         }
+        let decoded_buf = if had_uri_scheme && stripped.contains('%') {
+            muqun_gateway::agents::message_images::decode_uri_percent(stripped)
+        } else {
+            None
+        };
+        let path = match decoded_buf.as_deref() {
+            Some(decoded) if self.local_timeline_path(stripped).is_none() => decoded,
+            _ => stripped,
+        };
         let (bare, line) = super::timeline::split_position(path);
         let session = self.active_session_computer();
         if let Some(origin) = origin.filter(|o| Self::is_remote_computer_id(o) && *o != session) {

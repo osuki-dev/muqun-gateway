@@ -958,3 +958,58 @@ fn a_cached_picture_is_used_only_for_exactly_its_computer_path_and_size() {
     std::fs::write(file.with_extension("key"), "computer 6:studio\n").unwrap();
     assert_eq!(cached_computer_picture("mini-id", &path, 10), None);
 }
+
+#[tokio::test]
+async fn sandbox_file_links_strip_scheme_and_open_local_and_tilde_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().canonicalize().unwrap().join("半刻留白");
+    std::fs::create_dir_all(&folder).unwrap();
+    let readme = folder.join("README.md");
+    std::fs::write(&readme, "# 半刻留白\nline 2\nline 3\n").unwrap();
+
+    let (mut ui, core, mut rx) = desktop(&[], vec![]);
+
+    for link in [
+        format!("sandbox:{}", readme.display()),
+        format!(
+            "sandbox:///{}",
+            readme.display().to_string().trim_start_matches('/')
+        ),
+        format!("sandbox://localhost{}", readme.display()),
+    ] {
+        ui.close_viewer();
+        ui.open_timeline_file(&link);
+        let ran = settle(&mut ui, &core, &mut rx).await;
+        assert!(ran.is_empty(), "{link}: {ran:?}");
+        let v = ui
+            .viewer
+            .as_ref()
+            .unwrap_or_else(|| panic!("viewer did not open for {link}"));
+        assert_eq!(v.path.as_deref(), Some(readme.as_path()), "{link}");
+        assert_eq!(v.remote_computer, None, "{link}");
+    }
+
+    // `sandbox:~/...` on a remote session strips `sandbox:` and forwards `~/...` cleanly.
+    let (tx, mut remote_rx) = commands::channel();
+    let mut remote_ui = UiState::new(tx);
+    remote_ui.cfg.general.files_in_editor = false;
+    remote_ui.cfg.current_computer = "mini-id".into();
+    remote_ui.selected = Some("sess-remote".into());
+
+    remote_ui.open_timeline_file("sandbox:~/Documents/半刻留白/README.md#L3");
+    let sent: Vec<Command> = std::iter::from_fn(|| remote_rx.try_recv().ok()).collect();
+    assert!(
+        sent.iter().any(|c| matches!(
+            c,
+            Command::ReadRemoteFile { asid, path, computer }
+                if asid.0 == "sess-remote"
+                    && computer == "mini-id"
+                    && path == "~/Documents/半刻留白/README.md"
+        )),
+        "{sent:?}"
+    );
+    assert_eq!(
+        shown(&remote_ui),
+        (Some("mini-id"), Some("~/Documents/半刻留白/README.md"))
+    );
+}

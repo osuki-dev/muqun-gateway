@@ -194,9 +194,21 @@ impl MessageImages {
 fn may_embed_image(item: &TimelineItem) -> bool {
     matches!(&item.part, AgentPart::Text { text }
         if text.contains("![")
-            || text.to_ascii_lowercase().contains("<img")
-            || text.contains("file://")
+            || contains_ascii_ignore_case(text, "<img")
+            || contains_ascii_ignore_case(text, "file://")
+            || contains_ascii_ignore_case(text, "sandbox:")
             || contains_absolute_path_hint(text))
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    let n = needle_lower.len();
+    if n == 0 {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(n)
+        .any(|w| w.eq_ignore_ascii_case(needle_lower.as_bytes()))
 }
 
 /// Cheap pre-filter for bare absolute workspace paths such as
@@ -457,10 +469,14 @@ fn attach_local_attachments(root: Option<&Path>, items: &mut [TimelineItem]) {
             let Some(path) = root
                 .and_then(|root| hosted_file(&src, root).map(|(path, _)| path))
                 .or_else(|| {
-                    let raw = src.strip_prefix("file://").unwrap_or(&src);
-                    let path = Path::new(raw);
-                    path.is_absolute()
-                        .then(|| std::fs::canonicalize(path).ok())
+                    let raw = strip_file_or_sandbox_uri(&src);
+                    let expanded = match raw.strip_prefix("~/") {
+                        Some(rest) => dirs::home_dir()?.join(rest),
+                        None => PathBuf::from(raw),
+                    };
+                    expanded
+                        .is_absolute()
+                        .then(|| std::fs::canonicalize(expanded).ok())
                         .flatten()
                         .filter(|p| p.is_file())
                 })
@@ -516,23 +532,33 @@ pub fn resolve_host_media(src: &str, session_directory: Option<&str>) -> Option<
             }
         }
     }
-    // Same machine as the agent: absolute, `~/`, or `file://` paths that still exist.
-    let raw = src.strip_prefix("file://").unwrap_or(src);
-    let raw = raw.strip_prefix("localhost").unwrap_or(raw);
-    let expanded = if let Some(rest) = raw.strip_prefix("~/") {
-        dirs::home_dir().map(|home| home.join(rest))
-    } else {
-        let path = Path::new(raw);
-        if path.is_absolute() {
-            Some(path.to_path_buf())
-        } else {
-            session_directory
-                .filter(|d| !d.is_empty())
-                .map(|dir| Path::new(dir).join(path))
+    // Same machine as the agent: absolute, `~/`, `file://`, or `sandbox:` paths that still exist.
+    let had_uri = strip_local_file_uri(src).is_some();
+    let stripped = strip_file_or_sandbox_uri(src);
+    let mut candidates = vec![stripped.to_owned()];
+    if had_uri && stripped.contains('%') {
+        if let Some(decoded) = decode_uri_percent(stripped) {
+            candidates.push(decoded);
         }
-    };
-    if let Some(path) = expanded {
-        return std::fs::canonicalize(&path).ok().filter(|p| p.is_file());
+    }
+    for raw in candidates {
+        let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+            dirs::home_dir().map(|home| home.join(rest))
+        } else {
+            let path = Path::new(&raw);
+            if path.is_absolute() {
+                Some(path.to_path_buf())
+            } else {
+                session_directory
+                    .filter(|d| !d.is_empty())
+                    .map(|dir| Path::new(dir).join(path))
+            }
+        };
+        if let Some(path) = expanded {
+            if let Some(canon) = std::fs::canonicalize(&path).ok().filter(|p| p.is_file()) {
+                return Some(canon);
+            }
+        }
     }
     None
 }
@@ -616,16 +642,14 @@ pub(crate) async fn file_source(
 }
 
 fn absolute_file_reference(uri: &str) -> Option<String> {
-    let path = if let Some(rest) = strip_prefix_ignore_case(uri, "file://") {
-        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-        if !rest.starts_with('/') {
-            return None;
-        }
+    let path = if let Some(rest) = strip_local_file_uri(uri) {
         percent_decode(rest)?
+    } else if has_scheme(uri) {
+        return None;
     } else {
         uri.to_owned()
     };
-    ((path.starts_with('/') || path.starts_with("~/"))
+    ((path.starts_with('/') || path.starts_with("~/") || is_windows_drive_path(&path))
         && !path.starts_with("//")
         && !path.starts_with("/api/")
         && path.len() <= 8192
@@ -1189,8 +1213,28 @@ fn generated_images_root() -> Option<PathBuf> {
     image_root(home.join(".codex").join("generated_images").to_str()?)
 }
 
-/// `file://` paths written in prose, such as `Saved to: file:///…/page.pdf`.
-/// Markdown inline links `[label](file://…)` / `[label](<file://…>)` are
+fn find_local_uri_scheme(text: &str) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i..]
+            .get(..7)
+            .is_some_and(|w| w.eq_ignore_ascii_case(b"file://"))
+        {
+            return Some((i, 7));
+        }
+        if bytes[i..]
+            .get(..8)
+            .is_some_and(|w| w.eq_ignore_ascii_case(b"sandbox:"))
+        {
+            return Some((i, 8));
+        }
+    }
+    None
+}
+
+/// `file://` or `sandbox:` paths written in prose, such as `Saved to: file:///…/page.pdf`
+/// or `Saved to: sandbox:/…/page.pdf`.
+/// Markdown inline links `[label](file://…)` / `[label](sandbox:/…)` are
 /// skipped so code citations in Markdown do not turn into attachment rows
 /// beneath the message; Markdown images `![alt](file://…)` are handled
 /// separately by [`image_sources`].
@@ -1201,13 +1245,13 @@ fn file_uris(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for_each_prose_segment(text, |segment| {
         let mut rest = segment;
-        while let Some(index) = rest.find("file://") {
+        while let Some((index, scheme_len)) = find_local_uri_scheme(rest) {
             let before = rest[..index].trim_end();
             let in_markdown_link = before.ends_with("](")
                 || before
                     .strip_suffix('<')
                     .is_some_and(|prefix| prefix.trim_end().ends_with("]("));
-            let after = &rest[index + "file://".len()..];
+            let after = &rest[index + scheme_len..];
             let mut parens = 0usize;
             let mut end = after.len();
             for (at, c) in after.char_indices() {
@@ -1237,9 +1281,17 @@ fn file_uris(text: &str) -> Vec<String> {
                     _ => {}
                 }
             }
-            let path = after[..end].trim_end_matches(['.', ',', ';', ':', '!', '?']);
-            if !in_markdown_link && path.starts_with('/') && !path.chars().any(char::is_control) {
-                out.push(format!("file://{path}"));
+            let raw_tail = after[..end].trim_end_matches(['.', ',', ';', ':', '!', '?']);
+            let candidate_uri = &rest[index..index + scheme_len + raw_tail.len()];
+            if !in_markdown_link {
+                if let Some(local_path) = strip_local_file_uri(candidate_uri) {
+                    let rooted = local_path.starts_with('/')
+                        || local_path.starts_with("~/")
+                        || is_windows_drive_path(local_path);
+                    if rooted && !local_path.chars().any(char::is_control) {
+                        out.push(candidate_uri.to_owned());
+                    }
+                }
             }
             rest = &after[end..];
         }
@@ -1276,11 +1328,14 @@ fn extract_prose_workspace_paths(segment: &str, root_prefix: &str, out: &mut Vec
     while let Some(index) = rest.find(root_prefix) {
         let prefix = &rest[..index];
         let lower_tail = prefix
-            .get(prefix.len().saturating_sub(16)..)
+            .get(prefix.len().saturating_sub(24)..)
             .unwrap_or(prefix)
             .to_ascii_lowercase();
-        let after_file_scheme =
-            lower_tail.ends_with("file://") || lower_tail.ends_with("file://localhost");
+        let after_file_scheme = lower_tail.ends_with("file://")
+            || lower_tail.ends_with("file://localhost")
+            || lower_tail.ends_with("sandbox:")
+            || lower_tail.ends_with("sandbox://")
+            || lower_tail.ends_with("sandbox://localhost");
         let before = prefix.trim_end();
         let in_markdown_link = before.ends_with("](")
             || before
@@ -1443,11 +1498,7 @@ pub(crate) fn resolve_image_path(src: &str, root: &Path) -> Option<PathBuf> {
     if src.is_empty() || src.starts_with("//") || src.starts_with("/api/") {
         return None;
     }
-    let (raw, decode_always) = if let Some(rest) = strip_prefix_ignore_case(src, "file://") {
-        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-        if !rest.starts_with('/') {
-            return None;
-        }
+    let (raw, decode_always) = if let Some(rest) = strip_local_file_uri(src) {
         (rest.to_owned(), true)
     } else if has_scheme(src) {
         return None;
@@ -1467,10 +1518,103 @@ pub(crate) fn resolve_image_path(src: &str, root: &Path) -> Option<PathBuf> {
         candidates
     };
     candidates.into_iter().find_map(|candidate| {
-        let canonical = std::fs::canonicalize(root.join(candidate)).ok()?;
+        if candidate.starts_with("//") || candidate.starts_with("/api/") || candidate.contains('\0')
+        {
+            return None;
+        }
+        let expanded = if let Some(rest) = candidate.strip_prefix("~/") {
+            dirs::home_dir()?.join(rest)
+        } else {
+            PathBuf::from(candidate)
+        };
+        let canonical = std::fs::canonicalize(root.join(expanded)).ok()?;
         (canonical.is_file() && canonical != root && canonical.starts_with(root))
             .then_some(canonical)
     })
+}
+
+fn is_windows_drive_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
+}
+
+fn strip_leading_slash_before_drive(path: &str) -> &str {
+    if let Some(after) = path.strip_prefix('/') {
+        if is_windows_drive_path(after) {
+            return after;
+        }
+    }
+    path
+}
+
+/// Strip a local `file://` or `sandbox:` URI scheme (`file:///...`,
+/// `file://localhost/...`, `sandbox:/...`, `sandbox:///...`,
+/// `sandbox://localhost/...`, `sandbox:~/...`, `sandbox:/C:/...`,
+/// `sandbox:C:/...`). Returns `None` when `raw` does not carry one of those
+/// schemes or names a remote authority (`file://other/...`,
+/// `sandbox://other/...`) or UNC share (`//...`).
+pub fn strip_local_file_uri(raw: &str) -> Option<&str> {
+    if let Some(rest) = strip_prefix_ignore_case(raw, "file://") {
+        let path = if let Some(after_host) = strip_prefix_ignore_case(rest, "localhost") {
+            if !after_host.starts_with('/') {
+                return None;
+            }
+            after_host
+        } else if rest.starts_with('/') {
+            rest
+        } else if is_windows_drive_path(rest) {
+            return Some(rest);
+        } else {
+            return None;
+        };
+        if path.starts_with("//") {
+            return None;
+        }
+        return Some(strip_leading_slash_before_drive(path));
+    }
+    if let Some(rest) = strip_prefix_ignore_case(raw, "sandbox:") {
+        if let Some(after_slashes) = rest.strip_prefix("//") {
+            let path =
+                if let Some(after_host) = strip_prefix_ignore_case(after_slashes, "localhost") {
+                    if !after_host.starts_with('/') {
+                        return None;
+                    }
+                    after_host
+                } else if after_slashes.starts_with('/') {
+                    after_slashes
+                } else if after_slashes.starts_with("~/")
+                    || after_slashes == "~"
+                    || is_windows_drive_path(after_slashes)
+                {
+                    return Some(after_slashes);
+                } else {
+                    return None;
+                };
+            if path.starts_with("//") {
+                return None;
+            }
+            return Some(strip_leading_slash_before_drive(path));
+        }
+        if rest.starts_with('/') {
+            return Some(strip_leading_slash_before_drive(rest));
+        }
+        if !rest.is_empty() {
+            return Some(rest);
+        }
+        return None;
+    }
+    None
+}
+
+/// Strip a local `file://` or `sandbox:` URI prefix if present, returning
+/// `raw` unchanged otherwise.
+pub fn strip_file_or_sandbox_uri(raw: &str) -> &str {
+    strip_local_file_uri(raw).unwrap_or(raw)
+}
+
+/// Percent-decode `%XX` escapes in a URI path when valid UTF-8 without NULs.
+pub fn decode_uri_percent(text: &str) -> Option<String> {
+    percent_decode(text).filter(|decoded| !decoded.contains('\0'))
 }
 
 fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
@@ -1585,19 +1729,70 @@ mod tests {
             Some("/Users/me/a b.pdf")
         );
         assert_eq!(
+            absolute_file_reference("sandbox:/home/ryu/Documents/半刻留白/README.md").as_deref(),
+            Some("/home/ryu/Documents/半刻留白/README.md")
+        );
+        assert_eq!(
+            absolute_file_reference("sandbox:///home/ryu/My%20Docs/README.md").as_deref(),
+            Some("/home/ryu/My Docs/README.md")
+        );
+        assert_eq!(
+            absolute_file_reference("sandbox://localhost/home/ryu/README.md").as_deref(),
+            Some("/home/ryu/README.md")
+        );
+        assert_eq!(
+            absolute_file_reference("sandbox:~/Desktop/report").as_deref(),
+            Some("~/Desktop/report")
+        );
+        assert_eq!(
+            absolute_file_reference("sandbox:/C:/Users/me/report.pdf").as_deref(),
+            Some("C:/Users/me/report.pdf")
+        );
+        assert_eq!(
+            absolute_file_reference("sandbox:C:/Users/me/report.pdf").as_deref(),
+            Some("C:/Users/me/report.pdf")
+        );
+        assert_eq!(
             absolute_file_reference("~/Desktop/report").as_deref(),
             Some("~/Desktop/report")
         );
         for bad in [
             "https://host/file",
             "file://other/path",
+            "sandbox://other/path",
             "//host/path",
             "relative/file",
+            "sandbox:relative/file",
             "/api/uploads/file",
             "file:///tmp/%00secret",
+            "sandbox:/tmp/%00secret",
         ] {
             assert_eq!(absolute_file_reference(bad), None, "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn sandbox_uris_resolve_prose_files_and_markdown_images_identically_to_file_uris() {
+        let (_scratch, root) = workspace();
+        let sub = root.join("半刻留白");
+        std::fs::create_dir_all(&sub).unwrap();
+        let readme = sub.join("README.md");
+        std::fs::write(&readme, "# 半刻留白\n").unwrap();
+        let flow = root.join("out/flow.png");
+
+        let state = crate::test_state("admin", vec![crate::test_device("d1", "token")]);
+        let text = format!(
+            "Saved to: sandbox:{}\n![diagram](sandbox:///{})\n[inline link](sandbox:{})",
+            readme.display(),
+            flow.display().to_string().trim_start_matches('/'),
+            readme.display(),
+        );
+        let mut items = vec![item(&text)];
+        attach_to_items(&state, "sandbox-prose", root.to_str(), &mut items).await;
+        let assets = items[0].image_assets.as_ref().unwrap();
+        assert_eq!(assets.len(), 2, "{assets:?}");
+        assert!(assets.iter().any(|a| a.mime.starts_with("image/png")));
+        assert!(assets.iter().any(|a| a.mime.starts_with("text/markdown")));
     }
 
     #[tokio::test]

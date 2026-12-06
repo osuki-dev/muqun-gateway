@@ -334,9 +334,7 @@ pub struct Elsewhere {
 
 /// `src` as a picture path that is not here.
 fn elsewhere_path(src: &str) -> Option<String> {
-    let raw = src.trim();
-    let raw = raw.strip_prefix("file://").unwrap_or(raw);
-    let raw = raw.strip_prefix("localhost").unwrap_or(raw);
+    let raw = muqun_gateway::agents::message_images::strip_file_or_sandbox_uri(src.trim());
     let raw = crate::ui::timeline::without_position(raw);
     if !crate::ui::file_lookup::is_rooted(raw)
         || raw.starts_with("/api/")
@@ -797,12 +795,7 @@ pub fn tool_media_preview(
         let display_src = if !target_path.is_empty() {
             target_path.to_owned()
         } else if let Some(asset) = first_asset {
-            asset
-                .src
-                .strip_prefix("file://localhost")
-                .or_else(|| asset.src.strip_prefix("file://"))
-                .unwrap_or(&asset.src)
-                .to_owned()
+            muqun_gateway::agents::message_images::strip_file_or_sandbox_uri(&asset.src).to_owned()
         } else {
             pictures
                 .first()
@@ -958,10 +951,13 @@ struct FileRef {
 }
 
 fn file_ref_from_path(raw: &str, directory: Option<&str>, size: Option<u64>) -> FileRef {
-    let stripped = raw
-        .strip_prefix("file://localhost")
-        .or_else(|| raw.strip_prefix("file://"))
-        .unwrap_or(raw);
+    let stripped = muqun_gateway::agents::message_images::strip_file_or_sandbox_uri(raw);
+    let decoded = if stripped != raw && stripped.contains('%') {
+        muqun_gateway::agents::message_images::decode_uri_percent(stripped)
+    } else {
+        None
+    };
+    let stripped = decoded.as_deref().unwrap_or(stripped);
     let rel = directory
         .filter(|d| !d.is_empty())
         .and_then(|d| {
@@ -1094,6 +1090,19 @@ mod tests {
                 parent: "docs".into(),
                 size: Some(42),
             }]
+        );
+        assert_eq!(
+            file_ref_from_path(
+                "sandbox:/home/ryu/Documents/半刻留白/README.md",
+                Some("/home/ryu/Documents"),
+                Some(128)
+            ),
+            FileRef {
+                src: "sandbox:/home/ryu/Documents/半刻留白/README.md".into(),
+                name: "README.md".into(),
+                parent: "半刻留白".into(),
+                size: Some(128),
+            }
         );
     }
 

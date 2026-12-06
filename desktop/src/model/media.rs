@@ -85,7 +85,7 @@ pub(crate) fn cached_upload(computer: &str, remote: &str) -> Option<PathBuf> {
 }
 
 fn local_file(src: &str) -> bool {
-    let raw = src.strip_prefix("file://").unwrap_or(src);
+    let raw = muqun_gateway::agents::message_images::strip_file_or_sandbox_uri(src);
     Path::new(raw).is_absolute() && Path::new(raw).is_file()
 }
 

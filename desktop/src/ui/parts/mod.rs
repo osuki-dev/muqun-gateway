@@ -234,9 +234,24 @@ pub fn open_markdown_link(s: &mut UiState, url: &str, tx: &mut rune::Tx) {
         return;
     }
 
-    let file_target = url.strip_prefix("file://").unwrap_or(url);
-    // Strip line fragment if present (e.g. #L10 or #L10-L20)
-    let path = file_target.split('#').next().unwrap_or(file_target);
+    if url.starts_with('#') {
+        return;
+    }
+
+    let file_target = muqun_gateway::agents::message_images::strip_file_or_sandbox_uri(url);
+    // Preserve `#L10` / `#L10-L20` line anchors for `open_timeline_file`; strip non-line `#section` fragments.
+    let path = match file_target.rsplit_once('#') {
+        Some((_, frag))
+            if frag
+                .strip_prefix('L')
+                .or_else(|| frag.strip_prefix('l'))
+                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit())) =>
+        {
+            file_target
+        }
+        Some((before, _)) => before,
+        None => file_target,
+    };
     s.open_timeline_file(path);
 }
 
