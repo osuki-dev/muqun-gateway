@@ -117,6 +117,7 @@ pub fn part(cx: &Tcx, item: &TimelineItem) -> El {
     };
     match &item.part {
         AgentPart::Tool(call) => tool::card(cx, item, call),
+        AgentPart::ToolGroup(group) => group::view_server_group(cx, item, group),
         AgentPart::Approval { request } => approval::permission_card(cx.s, cx.k, request),
         AgentPart::Form { request } => question::form_card(cx.s, cx.k, request),
         AgentPart::Diff { file, .. } => files::diff_part(cx, item, file),

@@ -1,6 +1,7 @@
 use super::form::FormRequest;
 use super::permission::PermissionRequest;
 use super::session::{AgentErrorInfo, ModelRef, TokensUsage};
+use super::tool_group::ToolGroup;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,15 +256,18 @@ pub enum AgentPart {
         #[serde(skip_serializing_if = "Option::is_none")]
         previous: Option<String>,
     },
+    /// Server-aggregated run of contiguous activity items (`agent_timeline_groups_v1`).
+    ToolGroup(ToolGroup),
 }
 
 /// How a part sorts against its siblings when two share an ordinal, which the
 /// live stream does: reasoning and text both start at ordinal 0.
-fn kind_rank(part: &AgentPart) -> u8 {
+pub fn kind_rank(part: &AgentPart) -> u8 {
     match part {
         AgentPart::Reasoning { .. } => 0,
         AgentPart::Text { .. } => 1,
         AgentPart::Tool(_) => 2,
+        AgentPart::ToolGroup(group) => group.sort_rank,
         _ => 3,
     }
 }
@@ -565,6 +569,16 @@ pub fn item_wire_bytes(item: &TimelineItem) -> usize {
             directory,
             previous,
         } => directory.len() + previous.as_deref().map_or(0, str::len) + 32,
+        AgentPart::ToolGroup(group) => {
+            group.group_id.len()
+                + group.first_item_id.len()
+                + group.last_item_id.len()
+                + group.first_failed_id.as_deref().map_or(0, str::len)
+                + group.latest.as_deref().map_or(0, item_wire_bytes)
+                + group.single_item.as_deref().map_or(0, item_wire_bytes)
+                + group.surfaced.iter().map(item_wire_bytes).sum::<usize>()
+                + 160
+        }
         _ => 256,
     };
     let attachments_bytes = item

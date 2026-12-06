@@ -1172,6 +1172,23 @@ impl Core {
                     });
                 }
             },
+            Command::LoadTimelineGroup { asid, group_id } => {
+                let core = self.clone();
+                crate::hub::spawn_connected(async move {
+                    let result = match core.hub.timeline_group(&asid, &group_id).await {
+                        Ok(mut items) => {
+                            core.ready_rows(&mut items);
+                            Ok(items)
+                        }
+                        Err(err) => Err(err.to_string()),
+                    };
+                    core.inbox.push(Update::TimelineGroupLoaded {
+                        asid: asid.0,
+                        group_id,
+                        result,
+                    });
+                });
+            }
             Command::OpenDiff { asid, file } => match file {
                 Some(path) => {
                     self.inbox
@@ -3699,10 +3716,20 @@ impl Core {
                         .entry(asid.0.clone())
                         .and_modify(|seq| *seq = (*seq).max(found.latest_seq))
                         .or_insert(found.latest_seq);
+                    let mut items = Vec::new();
+                    let mut groups = Vec::new();
+                    for item in found.items {
+                        if matches!(item.part, muqun_gateway::agents::AgentPart::ToolGroup(_)) {
+                            groups.push(item);
+                        } else {
+                            items.push(item);
+                        }
+                    }
                     self.inbox
                         .push(Update::event(AgentDomainEvent::TimelineUpsert {
                             asid: asid.clone(),
-                            items: found.items,
+                            items,
+                            groups,
                             seq: found.latest_seq,
                         }));
                     true
@@ -3958,8 +3985,11 @@ impl Core {
                         }
                         let mut event = event;
                         match &mut event {
-                            AgentDomainEvent::TimelineUpsert { items, .. } => {
+                            AgentDomainEvent::TimelineUpsert { items, groups, .. } => {
                                 self.ready_rows(items);
+                                if !groups.is_empty() {
+                                    self.ready_rows(groups);
+                                }
                             }
                             AgentDomainEvent::InboxChanged { items, .. } => {
                                 self.ready_inbox(items);
@@ -5068,6 +5098,7 @@ mod tests {
         let upsert = |asid: &str| AgentDomainEvent::TimelineUpsert {
             asid: id(asid),
             items: vec![],
+            groups: vec![],
             seq: 1,
         };
         assert!(wanted(&upsert("open"), Some(&id("open")), &[]));
@@ -5111,6 +5142,7 @@ mod tests {
         let upsert = |asid: &str| AgentDomainEvent::TimelineUpsert {
             asid: id(asid),
             items: vec![],
+            groups: vec![],
             seq: 1,
         };
         let tiles = vec![id("tile-a"), id("tile-b")];

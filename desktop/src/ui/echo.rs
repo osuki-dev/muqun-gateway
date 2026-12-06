@@ -674,6 +674,7 @@ mod tests {
             s.apply_event(AgentDomainEvent::TimelineUpsert {
                 asid: asid.clone(),
                 items: vec![user("next", text)],
+                groups: Vec::new(),
                 seq: 9,
             });
             assert_eq!(s.timelines["s1"].blocks.len(), 1);

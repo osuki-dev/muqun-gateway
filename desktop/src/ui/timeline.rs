@@ -131,6 +131,14 @@ pub struct SessionTimeline {
     pub unseen: usize,
     /// The row a search hit opened, lit until a moment after `Instant`.
     pub flash: Option<(String, std::time::Instant)>,
+    /// Raw activity rows fetched on demand for expanded `AgentPart::ToolGroup` blocks.
+    pub expanded_groups: HashMap<String, Vec<TimelineItem>>,
+    /// `group_id`s currently being fetched via `Command::LoadTimelineGroup`.
+    pub loading_groups: HashSet<String>,
+    /// Error message when loading a `ToolGroup` failed, keyed by `group_id`.
+    pub group_errors: HashMap<String, String>,
+    /// Target item ID waiting to be selected once `group_id` finishes loading.
+    pub pending_group_reveal: HashMap<String, String>,
 }
 
 impl SessionTimeline {
@@ -142,10 +150,33 @@ impl SessionTimeline {
         let started = std::time::Instant::now();
         let keep: HashSet<&str> = items.iter().map(|i| i.id.as_str()).collect();
         self.sent_images.retain(|id, _| keep.contains(id.as_str()));
-        self.diffs.retain(|id, _| keep.contains(id.as_str()));
+        self.expanded_groups
+            .retain(|gid, _| keep.contains(gid.as_str()));
+        self.loading_groups
+            .retain(|gid| keep.contains(gid.as_str()));
+        self.group_errors
+            .retain(|gid, _| keep.contains(gid.as_str()));
+        let mut diff_keep: HashSet<&str> = keep.clone();
+        for item in &items {
+            if let AgentPart::ToolGroup(group) = &item.part {
+                if let Some(single) = group.single_item.as_deref() {
+                    diff_keep.insert(single.id.as_str());
+                }
+                for surfaced in &group.surfaced {
+                    diff_keep.insert(surfaced.id.as_str());
+                }
+            }
+        }
+        for list in self.expanded_groups.values() {
+            for child in list {
+                diff_keep.insert(child.id.as_str());
+            }
+        }
+        self.diffs.retain(|id, _| diff_keep.contains(id.as_str()));
         self.anchors.retain(|id| keep.contains(id.as_str()));
         for item in &items {
             self.ingest(item);
+            self.ingest_group_nested(item);
         }
         self.items = items;
         self.regroup();
@@ -165,6 +196,192 @@ impl SessionTimeline {
             self.restore_sent_images(&mut item);
             self.ingest(&item);
             // New and updated rows are nearly always at the tail.
+            match self.items.iter().rposition(|t| t.id == item.id) {
+                Some(at) => {
+                    regroup |= activity::class(&self.items[at]) != activity::class(&item);
+                    self.items[at] = item;
+                    if !regroup {
+                        self.forget_stats_at(at);
+                    }
+                }
+                None => {
+                    if self.away && matches!(item.part, AgentPart::Text { .. }) {
+                        self.unseen += 1;
+                    }
+                    self.items.push(item);
+                    if !regroup {
+                        self.append_last();
+                    }
+                }
+            }
+        }
+        if regroup {
+            self.regroup();
+        }
+    }
+
+    pub fn has_server_groups(&self) -> bool {
+        self.items
+            .iter()
+            .any(|i| matches!(i.part, AgentPart::ToolGroup(_)))
+    }
+
+    pub fn needs_group_load(&self, group_id: &str) -> bool {
+        group_id.starts_with("grp_")
+            && !self.expanded_groups.contains_key(group_id)
+            && !self.loading_groups.contains(group_id)
+            && self.items.iter().any(|i| {
+                matches!(
+                    &i.part,
+                    AgentPart::ToolGroup(g) if g.group_id == group_id && g.single_item.is_none()
+                )
+            })
+    }
+
+    pub fn single_item_group_to_load(&self, item_id: &str) -> Option<String> {
+        self.items.iter().find_map(|i| match &i.part {
+            AgentPart::ToolGroup(g)
+                if g.item_count == 1
+                    && g.single_item.is_none()
+                    && g.first_item_id == item_id
+                    && !self.expanded_groups.contains_key(&g.group_id)
+                    && !self.loading_groups.contains(&g.group_id) =>
+            {
+                Some(g.group_id.clone())
+            }
+            _ => None,
+        })
+    }
+
+    pub fn on_group_loaded(&mut self, group_id: String, result: Result<Vec<TimelineItem>, String>) {
+        self.loading_groups.remove(&group_id);
+        match result {
+            Ok(items) => {
+                self.group_errors.remove(&group_id);
+                for item in &items {
+                    self.ingest(item);
+                }
+                if let Some(target_id) = self.pending_group_reveal.remove(&group_id) {
+                    if items.iter().any(|i| i.id == target_id) {
+                        self.selected = Some(target_id);
+                    }
+                }
+                self.expanded_groups.insert(group_id, items);
+                self.rev += 1;
+            }
+            Err(err) => {
+                self.pending_group_reveal.remove(&group_id);
+                self.group_errors.insert(group_id, err);
+                self.rev += 1;
+            }
+        }
+    }
+
+    /// Apply a `TimelineUpsert` carrying server-aggregated `groups` in O(1),
+    /// falling back to raw client-side [`Self::upsert`] when talking to legacy
+    /// Gateways or test fixtures without `ToolGroup`s.
+    pub fn upsert_with_groups(&mut self, items: Vec<TimelineItem>, groups: Vec<TimelineItem>) {
+        if groups.is_empty()
+            && !items
+                .iter()
+                .any(|i| matches!(i.part, AgentPart::ToolGroup(_)))
+            && !self.has_server_groups()
+        {
+            self.upsert(items);
+            return;
+        }
+
+        let mut group_items = groups;
+        let mut rest_items = Vec::with_capacity(items.len());
+        for item in items {
+            if matches!(item.part, AgentPart::ToolGroup(_)) {
+                if !group_items.iter().any(|g| g.id == item.id) {
+                    group_items.push(item);
+                }
+            } else {
+                rest_items.push(item);
+            }
+        }
+
+        let group_meta: Vec<(String, String, String, String)> = group_items
+            .iter()
+            .filter_map(|gi| match &gi.part {
+                AgentPart::ToolGroup(g) => Some((
+                    gi.id.clone(),
+                    gi.message_id.clone(),
+                    g.first_item_id.clone(),
+                    g.last_item_id.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+
+        for group_item in group_items {
+            self.ingest_group_nested(&group_item);
+            match self.items.iter().rposition(|t| t.id == group_item.id) {
+                Some(at) => {
+                    let was_single = matches!(
+                        &self.items[at].part,
+                        AgentPart::ToolGroup(g) if g.item_count == 1
+                    );
+                    if was_single {
+                        if let AgentPart::ToolGroup(ref next_g) = group_item.part {
+                            if next_g.item_count >= 2
+                                && self.flipped.contains(&next_g.first_item_id)
+                            {
+                                self.flipped.insert(next_g.group_id.clone());
+                            }
+                        }
+                    }
+                    self.items[at] = group_item;
+                }
+                None => {
+                    self.items.push(group_item);
+                    self.append_last();
+                }
+            }
+        }
+
+        let mut regroup = false;
+        for mut item in rest_items {
+            if activity::class(&item) == activity::Class::Activity || activity::invisible(&item) {
+                if activity::invisible(&item) {
+                    continue;
+                }
+                // Update any currently expanded group in place so open rails stay live!
+                let mut target_gid: Option<String> =
+                    self.expanded_groups.iter().find_map(|(gid, list)| {
+                        list.iter().any(|c| c.id == item.id).then(|| gid.clone())
+                    });
+                if target_gid.is_none() {
+                    target_gid = group_meta
+                        .iter()
+                        .find(|(gid, msg_id, first_id, last_id)| {
+                            self.expanded_groups.contains_key(gid)
+                                && (first_id == &item.id
+                                    || last_id == &item.id
+                                    || msg_id == &item.message_id
+                                    || group_meta.len() == 1)
+                        })
+                        .map(|(gid, ..)| gid.clone());
+                }
+                if let Some(gid) = target_gid {
+                    self.ingest(&item);
+                    if let Some(list) = self.expanded_groups.get_mut(&gid) {
+                        match list.iter().rposition(|c| c.id == item.id) {
+                            Some(pos) => list[pos] = item,
+                            None => {
+                                list.push(item);
+                                list.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            self.restore_sent_images(&mut item);
+            self.ingest(&item);
             match self.items.iter().rposition(|t| t.id == item.id) {
                 Some(at) => {
                     regroup |= activity::class(&self.items[at]) != activity::class(&item);
@@ -311,6 +528,7 @@ impl SessionTimeline {
         if self.flat != flat {
             self.flat = flat;
             self.regroup();
+            self.rev += 1;
         }
     }
 
@@ -396,6 +614,7 @@ impl SessionTimeline {
             .collect();
         for item in &older {
             self.ingest(item);
+            self.ingest_group_nested(item);
         }
         if let Some(id) = self
             .row_keys
@@ -407,6 +626,17 @@ impl SessionTimeline {
         older.append(&mut self.items);
         self.items = older;
         self.regroup();
+    }
+
+    fn ingest_group_nested(&mut self, item: &TimelineItem) {
+        if let AgentPart::ToolGroup(group) = &item.part {
+            if let Some(single) = group.single_item.as_deref() {
+                self.ingest(single);
+            }
+            for surfaced in &group.surfaced {
+                self.ingest(surfaced);
+            }
+        }
     }
 
     /// Parse the item's change (a diff part, an edit's files) once, for drawing.
@@ -701,12 +931,49 @@ pub fn session_view(s: &UiState, k: &Kit, asid: &str) -> El {
                 let body = match row {
                     Some(Row::Top) => top_row(&cx),
                     Some(Row::Item(item)) => {
-                        // The answer being written: Rune eases its growth.
-                        tail = s.session_busy(&build_asid)
-                            && matches!(item.part, AgentPart::Text { .. })
-                            && cx.tl().and_then(|t| t.items.last()).map(|l| &l.id)
-                                == Some(&item.id);
-                        item_row(&cx, item)
+                        if let AgentPart::ToolGroup(group) = &item.part {
+                            let is_flat = cx.tl().is_some_and(|t| t.flat);
+                            if is_flat {
+                                if let Some(expanded) =
+                                    cx.tl().and_then(|t| t.expanded_groups.get(&group.group_id))
+                                {
+                                    let mut flat_col = col().key("flat-group").w_full().gap(6.0);
+                                    for child in expanded.iter().filter(|c| !activity::invisible(c))
+                                    {
+                                        flat_col = flat_col.child(item_row(&cx, child));
+                                    }
+                                    flat_col
+                                } else if let Some(single) = group.single_item.as_deref() {
+                                    item_row(&cx, single)
+                                } else {
+                                    parts::group::view_server_group(&cx, item, group)
+                                }
+                            } else if group.item_count == 1 {
+                                // A group of one is that call's plain row.
+                                let lone_item = group
+                                    .single_item
+                                    .as_deref()
+                                    .or_else(|| {
+                                        cx.tl()
+                                            .and_then(|t| t.expanded_groups.get(&group.group_id))
+                                            .and_then(|v| v.first())
+                                    })
+                                    .or(group.latest.as_deref());
+                                match lone_item {
+                                    Some(single) => item_row(&cx, single),
+                                    None => parts::group::view_server_group(&cx, item, group),
+                                }
+                            } else {
+                                parts::group::view_server_group(&cx, item, group)
+                            }
+                        } else {
+                            // The answer being written: Rune eases its growth.
+                            tail = s.session_busy(&build_asid)
+                                && matches!(item.part, AgentPart::Text { .. })
+                                && cx.tl().and_then(|t| t.items.last()).map(|l| &l.id)
+                                    == Some(&item.id);
+                            item_row(&cx, item)
+                        }
                     }
                     Some(Row::Group(key, start, end)) => {
                         match parts::group::lone(&cx, start, end) {
@@ -1957,6 +2224,7 @@ mod tests {
             Update::event(AgentDomainEvent::TimelineUpsert {
                 asid: AgentSessionId(asid.into()),
                 items: vec![text_item(id)],
+                groups: Vec::new(),
                 seq,
             })
         };
@@ -2173,5 +2441,155 @@ mod tests {
                 .any(|e| e.text.is_some() && overlaps_pill(e.rect, idle_pill.rect)),
             "idle session must also omit agent name text inside the bottom-left agent pill"
         );
+    }
+
+    #[test]
+    fn server_tool_groups_render_single_row_or_folded_summary_and_lazy_expand_on_click() {
+        use crate::model::inbox::Update;
+        use muqun_gateway::agents::{
+            build_tool_group, AgentDomainEvent, AgentSessionInfo, TimelineRole, ToolCall,
+            ToolCallStatus, ToolTime,
+        };
+        use rune::Tx;
+
+        let (tx, mut rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        let info: AgentSessionInfo = serde_json::from_value(serde_json::json!({
+            "asid": "s-grp",
+            "agent_id": "opencode",
+            "title": "Grouped Timeline",
+            "status": "busy",
+            "updated_ms": 1000u64,
+        }))
+        .unwrap();
+
+        let mk_tool = |id: &str, msg: &str, name: &str, target: &str, failed: bool| TimelineItem {
+            id: id.into(),
+            message_id: msg.into(),
+            role: TimelineRole::Assistant,
+            part: AgentPart::Tool(ToolCall {
+                id: id.into(),
+                name: name.into(),
+                title: Some(target.into()),
+                input: serde_json::json!({"path": target, "command": target}),
+                output: Some(serde_json::json!("detailed output")),
+                content: None,
+                metadata: failed.then(|| serde_json::json!({"exit": 1})),
+                state: if failed {
+                    ToolCallStatus::Failed
+                } else {
+                    ToolCallStatus::Completed
+                },
+                status: if failed {
+                    ToolCallStatus::Failed
+                } else {
+                    ToolCallStatus::Completed
+                },
+                error: None,
+                child_session_id: None,
+                background: false,
+                input_partial: None,
+                truncated: false,
+                time: ToolTime::default(),
+            }),
+            seq: 1,
+            updated_ms: 100,
+            ordinal: 0,
+            attachments: None,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        };
+
+        // Turn 1: single-call group (must keep single_item for plain-row rendering).
+        let single_raw = mk_tool("t1:c1", "m1", "read_file", "Cargo.toml", false);
+        let single_grp = build_tool_group(std::slice::from_ref(&single_raw), &[], false).unwrap();
+
+        // Turn 2: multi-call group with a failure (single_item is None).
+        let multi_1 = mk_tool("t2:c1", "m2", "read_file", "src/lib.rs", false);
+        let multi_2 = mk_tool("t2:c2", "m2", "bash", "cargo test", true);
+        let multi_grp = build_tool_group(&[multi_1.clone(), multi_2.clone()], &[], true).unwrap();
+
+        s.sessions = vec![info.clone()];
+        s.open_session("s-grp");
+        // Drain initial OpenSession command.
+        while rx.try_recv().is_ok() {}
+
+        s.apply_updates(vec![Update::Snapshot(Box::new(
+            muqun_gateway::agents::ports::AgentSessionSnapshot {
+                info,
+                timeline: vec![text_item("u1"), single_grp, text_item("u2"), multi_grp],
+                permissions: vec![],
+                forms: vec![],
+                inbox: vec![],
+                seq: 2,
+            },
+        ))]);
+
+        assert_eq!(s.timelines["s-grp"].items.len(), 4);
+        assert_eq!(s.timelines["s-grp"].blocks.len(), 4);
+
+        // Live TimelineUpsert with `groups` updates the multi-call ToolGroup in O(1)
+        // without appending duplicate raw Tool items to `tl.items`!
+        let multi_3 = mk_tool("t2:c3", "m2", "read_file", "src/main.rs", false);
+        let updated_grp = build_tool_group(
+            &[multi_1.clone(), multi_2.clone(), multi_3.clone()],
+            &[],
+            true,
+        )
+        .unwrap();
+        s.apply_updates(vec![Update::event(AgentDomainEvent::TimelineUpsert {
+            asid: AgentSessionId("s-grp".into()),
+            items: vec![multi_3.clone()],
+            groups: vec![updated_grp],
+            seq: 3,
+        })]);
+        assert_eq!(
+            s.timelines["s-grp"].items.len(),
+            4,
+            "raw tool calls must not duplicate into tl.items when server groups are active"
+        );
+        let AgentPart::ToolGroup(ref live_tg) = s.timelines["s-grp"].items[3].part else {
+            panic!("expected ToolGroup");
+        };
+        assert_eq!(live_tg.calls, 3);
+
+        // Clicking failure badge (`reveal_in_group`) flips group open and dispatches LoadTimelineGroup!
+        let mut rune_tx = Tx::default();
+        s.reveal_in_group("s-grp", "grp_t2:c1", "t2:c2", &mut rune_tx);
+        assert!(s.timelines["s-grp"].is_open("grp_t2:c1", false));
+        assert!(s.timelines["s-grp"].loading_groups.contains("grp_t2:c1"));
+
+        let mut saw_load_cmd = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if let Command::LoadTimelineGroup { asid, group_id } = cmd {
+                assert_eq!(asid.0, "s-grp");
+                assert_eq!(group_id, "grp_t2:c1");
+                saw_load_cmd = true;
+            }
+        }
+        assert!(saw_load_cmd, "expected Command::LoadTimelineGroup dispatch");
+
+        // Delivering TimelineGroupLoaded populates expanded_groups and selects t2:c2!
+        s.apply_updates(vec![Update::TimelineGroupLoaded {
+            asid: "s-grp".into(),
+            group_id: "grp_t2:c1".into(),
+            result: Ok(vec![multi_1.clone(), multi_2.clone(), multi_3.clone()]),
+        }]);
+        assert!(!s.timelines["s-grp"].loading_groups.contains("grp_t2:c1"));
+        assert_eq!(s.timelines["s-grp"].expanded_groups["grp_t2:c1"].len(), 3);
+        assert_eq!(s.timelines["s-grp"].selected.as_deref(), Some("t2:c2"));
+
+        // Subsequent live tool call while expanded updates `expanded_groups` live!
+        let multi_4 = mk_tool("t2:c4", "m2", "read_file", "README.md", false);
+        let updated_grp_4 =
+            build_tool_group(&[multi_1, multi_2, multi_3, multi_4.clone()], &[], true).unwrap();
+        s.apply_updates(vec![Update::event(AgentDomainEvent::TimelineUpsert {
+            asid: AgentSessionId("s-grp".into()),
+            items: vec![multi_4],
+            groups: vec![updated_grp_4],
+            seq: 4,
+        })]);
+        assert_eq!(s.timelines["s-grp"].expanded_groups["grp_t2:c1"].len(), 4);
     }
 }

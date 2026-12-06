@@ -340,18 +340,290 @@ pub fn view(cx: &Tcx, key: &str, start: usize, end: usize) -> El {
     })
 }
 
+pub fn view_server_group(
+    cx: &Tcx,
+    wrapper: &TimelineItem,
+    group: &muqun_gateway::agents::ToolGroup,
+) -> El {
+    let k = cx.k;
+    let key = group.group_id.as_str();
+    let open = cx.is_open(key, false);
+    let stopped = cx.stopped();
+    let tl = cx.tl();
+    let tail = tl
+        .and_then(|t| t.items.last())
+        .is_some_and(|last| last.id == wrapper.id);
+    let waiting =
+        cx.s.waiting_perms
+            .get(cx.asid)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+    let has_awaiting = !group.surfaced.is_empty()
+        || (!waiting.is_empty()
+            && (group.surfaced.iter().any(|item| match &item.part {
+                AgentPart::Tool(call) => waiting.iter().any(|p| {
+                    p.source_tool_call_id
+                        .as_deref()
+                        .is_some_and(|id| id == call.id || id == item.id)
+                }),
+                _ => false,
+            }) || (tail
+                && group.running
+                && waiting.iter().any(|p| p.source_tool_call_id.is_none()))));
+    let selected = cx.selected(key);
+    let mut line = row()
+        .key("summary")
+        .w_full()
+        .h(32.0)
+        .px(6.0)
+        .gap(8.0)
+        .center_y()
+        .radius(k.radius.md)
+        .fill(k.c.bg_accent.alpha(0.07));
+    let mut label = String::new();
+    if let Some(item) = group.latest.as_deref() {
+        let (glyph, verb, target) = latest(cx, item);
+        let tint = if group.latest_failed {
+            k.c.danger.fg
+        } else {
+            k.c.text_accent
+        };
+        label = format!("{verb} {target}");
+        line = line
+            .child(icon(glyph, 13.0).color(tint).a11y_hidden())
+            .child(
+                text(verb)
+                    .key("verb")
+                    .font(k.ty.small_medium)
+                    .color(tint)
+                    .single_line(),
+            )
+            .child(
+                text(target)
+                    .key("step")
+                    .font(k.ty.mono)
+                    .color(k.c.text_base)
+                    .single_line()
+                    .truncate()
+                    .shrink(),
+            );
+    }
+    line = line.child(col().key("gap").grow(1.0));
+    if has_awaiting {
+        line = line.child(
+            text(cx.t("Waiting for approval"))
+                .key("awaiting")
+                .font(k.ty.small_medium)
+                .color(k.c.warning.fg)
+                .single_line(),
+        );
+    }
+    if group.failed > 0 {
+        let words = format!("{} {}", group.failed, cx.t("failed"));
+        let first_id = group
+            .first_failed_id
+            .clone()
+            .unwrap_or_else(|| group.first_item_id.clone());
+        let (asid, gid) = (cx.asid.to_string(), key.to_string());
+        line = line.child(
+            k.interactive(
+                row()
+                    .key("failed")
+                    .px(6.0)
+                    .h(22.0)
+                    .center_y()
+                    .radius(k.radius.sm)
+                    .fill(k.c.danger.fg.alpha(0.12))
+                    .hover(k.c.danger.fg.alpha(0.2))
+                    .child(
+                        text(words.clone())
+                            .font(k.ty.small_medium)
+                            .color(k.c.danger.fg)
+                            .single_line(),
+                    ),
+            )
+            .cursor(Cursor::Pointer)
+            .role("button")
+            .label(words)
+            .help(cx.t("Show the first failed call"))
+            .on_press_tx(move |s: &mut UiState, tx: &mut rune::Tx| {
+                s.reveal_in_group(&asid, &gid, &first_id, tx)
+            }),
+        );
+    }
+    if !cx.narrow {
+        if group.added > 0 {
+            line = line.child(super::chip(k, format!("+{}", group.added), k.c.success.fg));
+        }
+        if group.removed > 0 {
+            line = line.child(super::chip(k, format!("−{}", group.removed), k.c.danger.fg));
+        }
+        if let Some(ms) = group.duration_ms.filter(|ms| *ms >= 1000) {
+            line = line.child(
+                text(seconds(ms))
+                    .key("elapsed")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .single_line(),
+            );
+        }
+    }
+    let calls = if group.calls > 0 {
+        count(cx, group.calls as usize, "tool call", "tool calls")
+    } else {
+        String::new()
+    };
+    if !calls.is_empty() {
+        line = line.child(
+            text(calls.clone())
+                .key("count")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .single_line(),
+        );
+    }
+    if group.running {
+        line = line.child(super::state_mark(
+            cx,
+            if stopped {
+                CardState::Stopped
+            } else {
+                CardState::Running
+            },
+        ));
+    }
+    if selected {
+        line = line.fill(k.c.surface_raised_hover);
+    }
+    let help = if let Some(expanded) = tl.and_then(|t| t.expanded_groups.get(key)) {
+        phrases(cx, &activity::summarize(expanded)).join(" · ")
+    } else {
+        calls.clone()
+    };
+    let (asid, toggle) = (cx.asid.to_string(), key.to_string());
+    let line = k
+        .interactive(line)
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .label(
+            [label, calls]
+                .join(" · ")
+                .trim_end_matches(" · ")
+                .to_string(),
+        )
+        .help(help)
+        .expanded(open)
+        .on_press_tx(move |s: &mut UiState, tx: &mut rune::Tx| s.toggle_group(&asid, &toggle, tx));
+    let mut block = col()
+        .key(format!("group-{key}"))
+        .w_full()
+        .gap(4.0)
+        .child(line);
+    if open {
+        if let Some(expanded) = tl.and_then(|t| t.expanded_groups.get(key)) {
+            let rows: Vec<El> = expanded
+                .iter()
+                .filter(|i| !activity::invisible(i))
+                .map(|item| super::part(cx, item).key(format!("in-{}", item.id)))
+                .collect();
+            if !rows.is_empty() {
+                block = block.child(rail(cx, "calls", rows));
+            }
+        } else if let Some(single) = group.single_item.as_deref() {
+            block = block.child(rail(
+                cx,
+                "calls",
+                vec![super::part(cx, single).key(format!("in-{}", single.id))],
+            ));
+        } else if tl.is_some_and(|t| t.loading_groups.contains(key)) {
+            let loading_row = row()
+                .key("loading")
+                .h(28.0)
+                .px(6.0)
+                .gap(8.0)
+                .center_y()
+                .child(crate::ui::art::ActivityMark::Standalone.build(k))
+                .child(
+                    text(cx.t("Loading tool calls…"))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                );
+            block = block.child(rail(cx, "calls", vec![loading_row]));
+        } else if let Some(err) = tl.and_then(|t| t.group_errors.get(key)) {
+            let retry_asid = cx.asid.to_string();
+            let retry_gid = key.to_string();
+            let err_row = row()
+                .key("error")
+                .px(6.0)
+                .py(4.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(err.clone())
+                        .font(k.ty.small)
+                        .color(k.c.danger.fg)
+                        .truncate()
+                        .shrink(),
+                )
+                .child(
+                    rune_kit::Button::new(cx.t("Retry"))
+                        .variant(rune_kit::ButtonVariant::Ghost)
+                        .control_size(rune_kit::ControlSize::Small)
+                        .on_press(move |s: &mut UiState| {
+                            s.request_group_items(&retry_asid, &retry_gid);
+                        })
+                        .build(k),
+                );
+            block = block.child(rail(cx, "calls", vec![err_row]));
+        }
+    } else if !group.surfaced.is_empty() && !waiting.is_empty() {
+        let rows: Vec<El> = group
+            .surfaced
+            .iter()
+            .filter(|item| match &item.part {
+                AgentPart::Tool(call) => {
+                    waiting.iter().any(|p| {
+                        p.source_tool_call_id
+                            .as_deref()
+                            .is_some_and(|id| id == call.id || id == item.id)
+                    }) || (tail && waiting.iter().any(|p| p.source_tool_call_id.is_none()))
+                }
+                _ => false,
+            })
+            .map(|item| super::part(cx, item).key(format!("in-{}", item.id)))
+            .collect();
+        if !rows.is_empty() {
+            block = block.child(rail(cx, "surfaced", rows));
+        }
+    }
+    let asid_sec = cx.asid.to_string();
+    let key_sec = key.to_string();
+    block.on_secondary_press(move |s: &mut UiState, press, tx: &mut rune::Tx| {
+        s.row_menu = Some(crate::ui::RowMenu::at(&asid_sec, &key_sec, press, tx));
+    })
+}
+
 impl UiState {
     /// Open group `key` at its row `id` (a failure the folded line counts):
     /// selected, and the group scrolled into view.
     pub fn reveal_in_group(&mut self, asid: &str, key: &str, id: &str, tx: &mut rune::Tx) {
         tx.blur();
         self.draft.focused = false;
+        let mut need_load = false;
         if let Some(tl) = self.timelines.get_mut(asid) {
             if !tl.is_open(key, false) {
                 tl.flip(key);
             }
             tl.selected = Some(id.to_string());
+            if tl.needs_group_load(key) {
+                tl.pending_group_reveal
+                    .insert(key.to_string(), id.to_string());
+                need_load = true;
+            }
             tl.rev += 1;
+        }
+        if need_load {
+            self.request_group_items(asid, key);
         }
         tx.scroll_into_view(key.to_string());
     }

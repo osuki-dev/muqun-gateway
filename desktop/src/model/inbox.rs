@@ -233,6 +233,12 @@ pub enum Update {
         items: Vec<muqun_gateway::agents::TimelineItem>,
         exhausted: bool,
     },
+    /// Raw activity rows fetched on demand when expanding a server `ToolGroup`.
+    TimelineGroupLoaded {
+        asid: String,
+        group_id: String,
+        result: Result<Vec<muqun_gateway::agents::TimelineItem>, String>,
+    },
     /// The composer's, applied by `ui/composer/state.rs` on the main thread.
     Composer(Box<super::compose::ComposerUpdate>),
     /// Themes, applied by `ui/themes.rs` on the main thread.
@@ -437,6 +443,8 @@ struct State {
     pending: Vec<Update>,
     /// (asid, item id) → (index in `pending`, index in that upsert's items).
     upserts: HashMap<(String, String), (usize, usize)>,
+    /// (asid, group id) → (index in `pending`, index in that upsert's groups).
+    group_upserts: HashMap<(String, String), (usize, usize)>,
     /// The newest `seq` seen per session.
     last_seq: HashMap<String, u64>,
 }
@@ -542,11 +550,13 @@ impl Inbox {
     pub fn take(&self) -> Vec<Update> {
         let mut state = self.state.lock().unwrap();
         state.upserts.clear();
+        state.group_upserts.clear();
         let mut pending = std::mem::take(&mut state.pending);
         drop(state);
         let mut computers = self.computers.lock().unwrap();
         for ((computer, generation), state) in computers.states.iter_mut() {
             state.upserts.clear();
+            state.group_upserts.clear();
             if !state.pending.is_empty() {
                 pending.push(Update::Computer {
                     computer: computer.clone(),
@@ -624,6 +634,7 @@ impl State {
         let AgentDomainEvent::TimelineUpsert {
             asid: id,
             items,
+            groups,
             seq,
         } = event
         else {
@@ -645,7 +656,23 @@ impl State {
                 None => fresh.push(item),
             }
         }
-        if fresh.is_empty() {
+        let mut fresh_groups = Vec::with_capacity(groups.len());
+        for group in groups {
+            match self.group_upserts.get(&(asid.clone(), group.id.clone())) {
+                Some(&(at, index)) => {
+                    if let Some(Update::Event(event)) = self.pending.get_mut(at) {
+                        if let AgentDomainEvent::TimelineUpsert {
+                            groups: earlier, ..
+                        } = &mut **event
+                        {
+                            earlier[index] = group;
+                        }
+                    }
+                }
+                None => fresh_groups.push(group),
+            }
+        }
+        if fresh.is_empty() && fresh_groups.is_empty() {
             return false;
         }
         let at = self.pending.len();
@@ -653,10 +680,15 @@ impl State {
             self.upserts
                 .insert((asid.clone(), item.id.clone()), (at, index));
         }
+        for (index, group) in fresh_groups.iter().enumerate() {
+            self.group_upserts
+                .insert((asid.clone(), group.id.clone()), (at, index));
+        }
         self.pending
             .push(Update::event(AgentDomainEvent::TimelineUpsert {
                 asid: id,
                 items: fresh,
+                groups: fresh_groups,
                 seq,
             }));
         true
@@ -738,6 +770,7 @@ mod tests {
         Update::event(AgentDomainEvent::TimelineUpsert {
             asid: AgentSessionId(asid.into()),
             items,
+            groups: Vec::new(),
             seq,
         })
     }
@@ -848,5 +881,68 @@ mod tests {
             3,
             "a dropped push does not wake"
         );
+    }
+
+    #[test]
+    fn timeline_upsert_coalesces_server_groups_in_place_within_batch() {
+        let inbox = Inbox::new();
+        let grp = |calls: u32| TimelineItem {
+            id: "grp_t1".into(),
+            message_id: "m1".into(),
+            role: TimelineRole::Assistant,
+            part: AgentPart::ToolGroup(muqun_gateway::agents::ToolGroup {
+                group_id: "grp_t1".into(),
+                first_item_id: "t1".into(),
+                last_item_id: format!("t{calls}"),
+                sort_rank: 2,
+                calls,
+                thoughts: 0,
+                item_count: calls,
+                failed: 0,
+                first_failed_id: None,
+                latest_failed: false,
+                running: true,
+                added: 0,
+                removed: 0,
+                duration_ms: None,
+                latest: None,
+                single_item: None,
+                surfaced: Vec::new(),
+            }),
+            seq: calls as u64,
+            updated_ms: calls as u64,
+            ordinal: 0,
+            attachments: None,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        };
+        inbox.push(Update::event(AgentDomainEvent::TimelineUpsert {
+            asid: AgentSessionId("s1".into()),
+            items: vec![item("t1", "first")],
+            groups: vec![grp(1)],
+            seq: 1,
+        }));
+        inbox.push(Update::event(AgentDomainEvent::TimelineUpsert {
+            asid: AgentSessionId("s1".into()),
+            items: vec![item("t1", "updated")],
+            groups: vec![grp(2)],
+            seq: 2,
+        }));
+        let batch = inbox.take();
+        assert_eq!(batch.len(), 1);
+        let Update::Event(ev) = &batch[0] else {
+            panic!("expected Event");
+        };
+        let AgentDomainEvent::TimelineUpsert { items, groups, .. } = &**ev else {
+            panic!("expected TimelineUpsert");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(groups.len(), 1);
+        let AgentPart::ToolGroup(ref tg) = groups[0].part else {
+            panic!("expected ToolGroup");
+        };
+        assert_eq!(tg.calls, 2);
+        assert_eq!(tg.last_item_id, "t2");
     }
 }

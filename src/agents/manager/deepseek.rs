@@ -153,16 +153,12 @@ impl DeepseekEventContext {
     ) -> Option<String> {
         match self
             .mirror
-            .upsert_tool_call(asid, message_id, call_id, patch)
+            .record_tool_call(asid, message_id, call_id, patch)
             .await
         {
-            Some((seq, item)) => {
+            Some((event, item)) => {
                 let id = item.id.clone();
-                self.emit(AgentDomainEvent::TimelineUpsert {
-                    asid: asid.clone(),
-                    items: vec![item],
-                    seq,
-                });
+                self.emit(event);
                 Some(id)
             }
             None => {
@@ -874,18 +870,12 @@ async fn apply_stream_chunk(asid: &AgentSessionId, chunk: &Value, ctx: &Deepseek
             } else {
                 text_item_id(message_id, index)
             };
-            let seq = ctx
+            if let Some(event) = ctx
                 .mirror
-                .append_text_delta(asid, &item_id, message_id, index, text, is_reasoning)
-                .await;
-            if let (Some(seq), Some(item)) =
-                (seq, ctx.mirror.get_timeline_item(asid, &item_id).await)
+                .record_text_delta(asid, &item_id, message_id, index, text, is_reasoning)
+                .await
             {
-                ctx.emit(AgentDomainEvent::TimelineUpsert {
-                    asid: asid.clone(),
-                    items: vec![item],
-                    seq,
-                });
+                ctx.emit(event);
             }
             Some(item_id)
         }
@@ -949,18 +939,12 @@ async fn apply_stream_chunk(asid: &AgentSessionId, chunk: &Value, ctx: &Deepseek
                     } else {
                         text_item_id(message_id, index)
                     };
-                    let seq = ctx
+                    if let Some(event) = ctx
                         .mirror
-                        .set_text_content(asid, &item_id, message_id, index, text, is_reasoning)
-                        .await;
-                    if let (Some(seq), Some(item)) =
-                        (seq, ctx.mirror.get_timeline_item(asid, &item_id).await)
+                        .record_text_content(asid, &item_id, message_id, index, text, is_reasoning)
+                        .await
                     {
-                        ctx.emit(AgentDomainEvent::TimelineUpsert {
-                            asid: asid.clone(),
-                            items: vec![item],
-                            seq,
-                        });
+                        ctx.emit(event);
                     }
                     Some(item_id)
                 }

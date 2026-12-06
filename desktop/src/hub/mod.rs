@@ -35,6 +35,10 @@ pub use remote::{discover_local_gateway, LocalGateway, RemoteHub};
 /// and remote admin management endpoints.
 pub const REMOTE_GATEWAY_UPDATE_CAPABILITY: &str = "remote_gateway_update_v1";
 
+/// Capability advertised by Gateways implementing server-side `ToolGroup`
+/// aggregation (`?grouped=1`, `timeline/groups/{group_id}`, `TimelineUpsert.groups`).
+pub const TIMELINE_GROUPS_CAPABILITY: &str = "agent_timeline_groups_v1";
+
 /// Copyable shell command shown when a Gateway must be upgraded manually once.
 pub const REMOTE_GATEWAY_MANUAL_UPGRADE_CMD: &str = "curl -fsSL https://muqun.dev/gateway.sh | sh";
 
@@ -933,6 +937,18 @@ pub trait SessionHub: Send + Sync {
     /// The next older page of the session's history, kept in the mirror;
     /// empty when there is nothing older.
     fn earlier<'a>(&'a self, asid: &'a AgentSessionId) -> HubFuture<'a, Vec<TimelineItem>>;
+    /// Raw activity rows belonging to one folded `ToolGroup` (`GET …/timeline/groups/{group_id}`).
+    fn timeline_group<'a>(
+        &'a self,
+        _asid: &'a AgentSessionId,
+        _group_id: &'a str,
+    ) -> HubFuture<'a, Vec<TimelineItem>> {
+        Box::pin(async {
+            Err(HubError::Agent(AgentError::Unsupported(
+                "agent_timeline_groups_v1".into(),
+            )))
+        })
+    }
     fn prompt<'a>(&'a self, asid: &'a AgentSessionId, text: &'a str) -> HubFuture<'a, ()>;
     fn interrupt<'a>(&'a self, asid: &'a AgentSessionId) -> HubFuture<'a, ()>;
     fn reply_permission<'a>(

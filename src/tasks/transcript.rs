@@ -66,6 +66,18 @@ pub(crate) struct Plumbing {
     pub(crate) task: bool,
 }
 
+/// Whether `item` is internal plumbing that should never appear in or split a
+/// [`crate::agents::domain::ToolGroup`].
+pub(crate) fn is_always_hidden_row(item: &TimelineItem) -> bool {
+    match &item.part {
+        AgentPart::Tool(call) => call.name.eq_ignore_ascii_case("skill"),
+        AgentPart::System { text, description } | AgentPart::Synthetic { text, description } => {
+            is_catalog_notice(text) || is_task_instruction_notice(text, description.as_deref())
+        }
+        _ => false,
+    }
+}
+
 /// A task session's plumbing, as the tests mostly read it.
 impl From<Streaming> for Plumbing {
     fn from(streaming: Streaming) -> Self {
@@ -240,7 +252,12 @@ fn hide_in_item(item: &mut TimelineItem, plumbing: Plumbing) -> Served {
 pub(crate) fn hide_in_event(event: &mut AgentDomainEvent, plumbing: impl Into<Plumbing>) {
     let plumbing = plumbing.into();
     match event {
-        AgentDomainEvent::TimelineUpsert { asid, items, seq } => {
+        AgentDomainEvent::TimelineUpsert {
+            asid,
+            items,
+            groups,
+            seq,
+        } => {
             if plumbing.task {
                 strip_consumed_markers(items, plumbing.streaming);
             }
@@ -252,7 +269,18 @@ pub(crate) fn hide_in_event(event: &mut AgentDomainEvent, plumbing: impl Into<Pl
                 }
                 kept
             });
-            if items.is_empty() && !emptied.is_empty() {
+            for group in groups.iter_mut() {
+                if let AgentPart::ToolGroup(ref mut tg) = group.part {
+                    tg.surfaced
+                        .retain_mut(|item| hide_in_item(item, plumbing) == Served::Kept);
+                    if let Some(ref mut single) = tg.single_item {
+                        if hide_in_item(single, plumbing) != Served::Kept {
+                            tg.single_item = None;
+                        }
+                    }
+                }
+            }
+            if items.is_empty() && groups.is_empty() && !emptied.is_empty() {
                 *event = AgentDomainEvent::TimelineRemoved {
                     asid: asid.clone(),
                     ids: emptied,
@@ -734,6 +762,7 @@ mod tests {
                 Assistant,
                 tool("execute", "streaming", serde_json::Value::Null),
             )],
+            groups: Vec::new(),
             seq: 6,
         };
         hide_in_event(&mut event, Streaming(true));
@@ -745,6 +774,7 @@ mod tests {
         let mut event = AgentDomainEvent::TimelineUpsert {
             asid: crate::agents::domain::AgentSessionId("s".into()),
             items: vec![item(Assistant, text("- **MUQUN"))],
+            groups: Vec::new(),
             seq: 7,
         };
         hide_in_event(&mut event, Streaming(true));
@@ -844,6 +874,7 @@ mod tests {
                         let mut event = AgentDomainEvent::TimelineUpsert {
                             asid: crate::agents::domain::AgentSessionId("s".into()),
                             items: original,
+                            groups: Vec::new(),
                             seq: 42,
                         };
                         let raw = event.clone();

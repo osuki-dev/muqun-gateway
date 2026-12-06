@@ -629,6 +629,293 @@ impl SessionService {
             .await
     }
 
+    async fn load_earlier_window_batch(
+        &self,
+        asid: &AgentSessionId,
+    ) -> Result<Vec<crate::agents::domain::TimelineItem>, AgentError> {
+        if let Some(memory) = &self.memory {
+            let gate = memory.history_gate(asid).await;
+            let _read = gate.lock().await;
+            let revision = memory
+                .history_read_revision(asid)
+                .await
+                .ok_or(AgentError::HistoryCursorLost)?;
+            let prepared = self
+                .agent
+                .prepare_earlier_timeline(&asid.0, EARLIER_TIMELINE_LIMIT)
+                .await?;
+            return memory
+                .accept_earlier_window_history(
+                    asid,
+                    &gate,
+                    revision,
+                    prepared.items,
+                    prepared.commit,
+                )
+                .await;
+        }
+        self.load_earlier_single_batch(asid).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn history_window_with_options(
+        &self,
+        asid: &AgentSessionId,
+        cursor: Option<&str>,
+        refresh: bool,
+        limit: usize,
+        if_seq: Option<u64>,
+        grouped: bool,
+        plumbing: crate::tasks::transcript::Plumbing,
+    ) -> Result<crate::agents::adapters::memory_mirror::history_window::HistoryWindow, AgentError>
+    {
+        if !grouped {
+            return self
+                .history_window(asid, cursor, refresh, limit, if_seq)
+                .await;
+        }
+        const MAX_GROUPED_PREPAGE_BATCHES: usize = 38;
+        const MAX_GROUPED_RAW_ITEMS: usize = 3_000;
+
+        let memory = self
+            .memory
+            .as_ref()
+            .ok_or_else(|| AgentError::Unsupported("history windows".into()))?;
+        if refresh {
+            self.refresh_history(asid).await?;
+        } else if !memory.history_initialized(asid).await {
+            self.get_snapshot(asid).await?;
+        } else {
+            self.agent.prepare_observed_session(&asid.0).await?;
+        }
+
+        let mut upstream_exhausted = !self.agent.supports_earlier_timeline();
+        if cursor.is_none() && self.agent.supports_earlier_timeline() {
+            let target_min = limit.min(30);
+            for _ in 0..MAX_GROUPED_PREPAGE_BATCHES {
+                let Some((raw_len, grouped_blocks, oldest_is_activity)) =
+                    memory.grouped_density(asid, plumbing).await
+                else {
+                    break;
+                };
+                let need_more =
+                    grouped_blocks < target_min || (grouped_blocks <= limit && oldest_is_activity);
+                if !need_more || raw_len >= MAX_GROUPED_RAW_ITEMS {
+                    break;
+                }
+                match self.load_earlier_window_batch(asid).await {
+                    Ok(batch) if !batch.is_empty() => {}
+                    Ok(_) => {
+                        upstream_exhausted = true;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        let mut window = memory
+            .history_window_grouped(asid, cursor, limit, if_seq, upstream_exhausted, plumbing)
+            .await?;
+        self.observe_runtime(&mut window.snapshot.info).await;
+        Ok(window)
+    }
+
+    pub(crate) async fn retained_window_with_options(
+        &self,
+        asid: &AgentSessionId,
+        cursor: Option<&str>,
+        limit: usize,
+        if_seq: Option<u64>,
+        grouped: bool,
+        plumbing: crate::tasks::transcript::Plumbing,
+    ) -> Result<
+        Option<crate::agents::adapters::memory_mirror::history_window::HistoryWindow>,
+        AgentError,
+    > {
+        if !grouped {
+            return self.retained_window(asid, cursor, limit, if_seq).await;
+        }
+        let Some(memory) = self.memory.as_ref() else {
+            return Ok(None);
+        };
+        if !memory.history_initialized(asid).await {
+            return Ok(None);
+        }
+        match memory
+            .history_window_grouped(asid, cursor, limit, if_seq, true, plumbing)
+            .await
+        {
+            Ok(window) => Ok(Some(window)),
+            Err(AgentError::HistoryCursorLost) if cursor.is_none() => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) async fn history_page_with_options(
+        &self,
+        asid: &AgentSessionId,
+        cursor: &str,
+        grouped: bool,
+        plumbing: crate::tasks::transcript::Plumbing,
+    ) -> Result<crate::agents::adapters::memory_mirror::history_window::HistoryPage, AgentError>
+    {
+        if !grouped {
+            return self.history_page(asid, cursor).await;
+        }
+        use crate::agents::adapters::memory_mirror::history_window::PAGE_ROWS;
+        const MAX_GROUPED_PREPAGE_BATCHES: usize = 38;
+        const MAX_GROUPED_RAW_ITEMS: usize = 3_000;
+
+        let memory = self
+            .memory
+            .as_ref()
+            .ok_or_else(|| AgentError::Unsupported("history windows".into()))?;
+        let gate = memory.history_gate(asid).await;
+        let _read = gate.lock().await;
+        let boundary = memory.history_boundary(asid, cursor).await?;
+        let supports_earlier = self.agent.supports_earlier_timeline();
+        let (cached_page, total_grouped, oldest_is_group) = memory
+            .history_page_grouped(asid, cursor, &boundary, &[], !supports_earlier, plumbing)
+            .await?;
+        if !supports_earlier
+            || total_grouped > PAGE_ROWS
+            || (total_grouped == PAGE_ROWS && !oldest_is_group)
+        {
+            return Ok(cached_page);
+        }
+
+        let mut accumulated_fetched = Vec::new();
+        let mut total_raw_fetched = 0usize;
+        let mut last_exhausted = false;
+        for _ in 0..MAX_GROUPED_PREPAGE_BATCHES {
+            let revision = memory
+                .history_read_revision(asid)
+                .await
+                .ok_or(AgentError::HistoryCursorLost)?;
+            let prepared = self
+                .agent
+                .prepare_earlier_timeline(&asid.0, EARLIER_TIMELINE_LIMIT)
+                .await?;
+            let exhausted = prepared.items.is_empty();
+            last_exhausted = exhausted;
+            let source_ids: std::collections::HashSet<_> =
+                prepared.items.iter().map(|row| row.id.clone()).collect();
+            let mut fetched = memory
+                .accept_earlier_window_history(
+                    asid,
+                    &gate,
+                    revision,
+                    prepared.items,
+                    prepared.commit,
+                )
+                .await?;
+            fetched.retain(|row| source_ids.contains(&row.id));
+            total_raw_fetched = total_raw_fetched.saturating_add(fetched.len());
+            accumulated_fetched.extend(fetched);
+            let (merged_page, total_grouped, oldest_is_group) = memory
+                .history_page_grouped(
+                    asid,
+                    cursor,
+                    &boundary,
+                    &accumulated_fetched,
+                    exhausted,
+                    plumbing,
+                )
+                .await?;
+            if exhausted
+                || total_grouped > PAGE_ROWS
+                || (total_grouped == PAGE_ROWS && !oldest_is_group)
+                || total_raw_fetched >= MAX_GROUPED_RAW_ITEMS
+            {
+                return Ok(merged_page);
+            }
+        }
+        memory
+            .history_page_grouped(
+                asid,
+                cursor,
+                &boundary,
+                &accumulated_fetched,
+                last_exhausted,
+                plumbing,
+            )
+            .await
+            .map(|(page, _, _)| page)
+    }
+
+    pub(crate) async fn timeline_group(
+        &self,
+        asid: &AgentSessionId,
+        group_id: &str,
+        plumbing: crate::tasks::transcript::Plumbing,
+    ) -> Result<Option<(String, Vec<crate::agents::domain::TimelineItem>)>, AgentError> {
+        const MAX_GROUP_SEARCH_BATCHES: usize = 38;
+        let first_item_id = crate::agents::domain::strip_tool_group_prefix(group_id);
+        if first_item_id.is_empty() {
+            return Ok(None);
+        }
+        let memory = self
+            .memory
+            .as_ref()
+            .ok_or_else(|| AgentError::Unsupported("timeline groups".into()))?;
+        if !memory.history_initialized(asid).await {
+            self.get_snapshot(asid).await?;
+        }
+        if let Some(items) = memory
+            .timeline_group(asid, first_item_id, &[], plumbing)
+            .await
+        {
+            return Ok(Some((first_item_id.to_owned(), items)));
+        }
+        if !self.agent.supports_earlier_timeline() {
+            return Ok(None);
+        }
+        let gate = memory.history_gate(asid).await;
+        let _read = gate.lock().await;
+        if let Some(items) = memory
+            .timeline_group(asid, first_item_id, &[], plumbing)
+            .await
+        {
+            return Ok(Some((first_item_id.to_owned(), items)));
+        }
+        let mut accumulated_fetched = Vec::new();
+        for _ in 0..MAX_GROUP_SEARCH_BATCHES {
+            let revision = memory
+                .history_read_revision(asid)
+                .await
+                .ok_or(AgentError::HistoryCursorLost)?;
+            let prepared = self
+                .agent
+                .prepare_earlier_timeline(&asid.0, EARLIER_TIMELINE_LIMIT)
+                .await?;
+            if prepared.items.is_empty() {
+                break;
+            }
+            let source_ids: std::collections::HashSet<_> =
+                prepared.items.iter().map(|row| row.id.clone()).collect();
+            let mut fetched = memory
+                .accept_earlier_window_history(
+                    asid,
+                    &gate,
+                    revision,
+                    prepared.items,
+                    prepared.commit,
+                )
+                .await?;
+            fetched.retain(|row| source_ids.contains(&row.id));
+            let found = fetched.iter().any(|row| row.id == first_item_id)
+                || memory.contains_timeline_item(asid, first_item_id).await;
+            accumulated_fetched.extend(fetched);
+            if found {
+                break;
+            }
+        }
+        Ok(memory
+            .timeline_group(asid, first_item_id, &accumulated_fetched, plumbing)
+            .await
+            .map(|items| (first_item_id.to_owned(), items)))
+    }
+
     async fn load_earlier_single_batch(
         &self,
         asid: &AgentSessionId,

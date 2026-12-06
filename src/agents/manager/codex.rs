@@ -807,21 +807,15 @@ impl Context {
                     self.driver.client().stop();
                     return;
                 }
-                if let Some(seq) = self
+                if let Some(event) = self
                     .mirror
-                    .append_text_delta(&asid, &id, &order_group, ordinal, delta, reasoning)
+                    .record_text_delta(&asid, &id, &order_group, ordinal, delta, reasoning)
                     .await
                 {
                     if !reasoning {
                         self.driver.observe_text_delta(thread, turn, item);
                     }
-                    if let Some(item) = self.mirror.get_timeline_item(&asid, &id).await {
-                        self.emit(AgentDomainEvent::TimelineUpsert {
-                            asid,
-                            items: vec![item],
-                            seq,
-                        });
-                    }
+                    self.emit(event);
                 }
             }
             "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {

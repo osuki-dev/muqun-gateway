@@ -186,9 +186,71 @@ pub struct ViewSessionBody {
     pub idle: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct AgentEventsQuery {
     pub after: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_bool_param")]
+    pub grouped: bool,
+}
+
+pub(crate) fn deserialize_bool_param<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct BoolParamVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for BoolParamVisitor {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a boolean, 0/1, or true/false string")
+        }
+
+        fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(v)
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            match v {
+                0 => Ok(false),
+                1 => Ok(true),
+                other => Err(E::invalid_value(
+                    serde::de::Unexpected::Unsigned(other),
+                    &self,
+                )),
+            }
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            match v {
+                0 => Ok(false),
+                1 => Ok(true),
+                other => Err(E::invalid_value(
+                    serde::de::Unexpected::Signed(other),
+                    &self,
+                )),
+            }
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "" | "0" | "false" | "no" => Ok(false),
+                "1" | "true" | "yes" => Ok(true),
+                _ => Err(E::invalid_value(serde::de::Unexpected::Str(v), &self)),
+            }
+        }
+    }
+
+    deserializer.deserialize_any(BoolParamVisitor)
 }
 
 #[derive(Debug, Deserialize)]
@@ -534,6 +596,10 @@ pub fn mount(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/agent-sessions/{asid}/timeline/page",
             post(history_page_global),
+        )
+        .route(
+            "/api/agent-sessions/{asid}/timeline/groups/{group_id}",
+            get(history_group_global),
         )
         .route("/api/agent-sessions/{asid}/mode", post(switch_mode_global))
         .route(
@@ -1140,14 +1206,22 @@ pub(crate) async fn socket_history(
                     retained: request.retained,
                     limit: request.limit,
                     if_seq: request.if_seq,
+                    grouped: request.grouped,
                 },
             )
             .await
         }
-        "page" => socket_history_page(state, asid, cursor).await,
+        "page" => socket_history_page_grouped(state, asid, cursor, request.grouped).await,
+        "group" => {
+            socket_timeline_group(state, asid, request.group_id.as_deref().unwrap_or_default())
+                .await
+        }
         "snapshot" => socket_read_agent_session(state, asid, request.refresh).await,
         "earlier" => socket_load_earlier_timeline(state, asid).await,
-        "delta" => socket_get_agent_session_timeline(state, asid, request.after).await,
+        "delta" => {
+            socket_get_agent_session_timeline_grouped(state, asid, request.after, request.grouped)
+                .await
+        }
         _ => Err(api_error(
             StatusCode::BAD_REQUEST,
             "invalid_operation",
@@ -1161,12 +1235,14 @@ struct HistoryWindowQuery {
     limit: Option<usize>,
     if_seq: Option<u64>,
     cursor: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bool_param")]
     refresh: bool,
     /// Answer only from what the mirror already holds: never read the agent,
     /// never start or wake it.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bool_param")]
     retained: bool,
+    #[serde(default, deserialize_with = "deserialize_bool_param")]
+    grouped: bool,
 }
 
 async fn history_window_global(
@@ -1196,16 +1272,24 @@ async fn read_history_window(
         ));
     }
     if query.retained {
-        return retained_history_window(state, asid, query.cursor.as_deref(), limit, query.if_seq)
-            .await;
+        return retained_history_window_grouped(
+            state,
+            asid,
+            query.cursor.as_deref(),
+            limit,
+            query.if_seq,
+            query.grouped,
+        )
+        .await;
     }
-    socket_history_window(
+    socket_history_window_grouped(
         state,
         asid,
         query.cursor.as_deref(),
         query.refresh,
         limit,
         query.if_seq,
+        query.grouped,
     )
     .await
 }
@@ -1217,7 +1301,16 @@ async fn history_page_global(
     Json(query): Json<HistoryWindowQuery>,
 ) -> ApiResult<Json<Value>> {
     require_device(&state, &headers)?;
-    socket_history_page(&state, &asid, query.cursor.as_deref()).await
+    socket_history_page_grouped(&state, &asid, query.cursor.as_deref(), query.grouped).await
+}
+
+async fn history_group_global(
+    State(state): State<AppState>,
+    Path((asid, group_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    require_device(&state, &headers)?;
+    socket_timeline_group(&state, &asid, &group_id).await
 }
 
 fn validate_history_cursor(cursor: Option<&str>) -> ApiResult<()> {
@@ -1231,6 +1324,7 @@ fn validate_history_cursor(cursor: Option<&str>) -> ApiResult<()> {
     Ok(())
 }
 
+#[cfg(test)]
 async fn socket_history_window(
     state: &AppState,
     asid: &str,
@@ -1239,37 +1333,102 @@ async fn socket_history_window(
     limit: usize,
     if_seq: Option<u64>,
 ) -> ApiResult<Json<Value>> {
+    socket_history_window_grouped(state, asid, cursor, refresh, limit, if_seq, false).await
+}
+
+async fn socket_history_window_grouped(
+    state: &AppState,
+    asid: &str,
+    cursor: Option<&str>,
+    refresh: bool,
+    limit: usize,
+    if_seq: Option<u64>,
+    grouped: bool,
+) -> ApiResult<Json<Value>> {
     validate_history_cursor(cursor)?;
     let manager = session_manager_or_err(state, asid).await?;
     if !manager.agent().supports_earlier_timeline() {
         // Providers without older paging must retain the complete cached
         // snapshot; otherwise opening a bounded window would hide history.
-        return socket_read_agent_session(state, asid, refresh).await;
+        if !grouped {
+            return socket_read_agent_session(state, asid, refresh).await;
+        }
+        let id = AgentSessionId(asid.to_string());
+        let mut snapshot = if refresh {
+            manager
+                .sessions()
+                .refresh_snapshot(&id)
+                .await
+                .map_err(agent_error)?
+        } else {
+            manager
+                .sessions()
+                .get_snapshot(&id)
+                .await
+                .map_err(agent_error)?
+        };
+        state.preview_cache.maybe_save(&state.db, &snapshot);
+        let plumbing = for_session(state, asid).await;
+        hide_in_items(&mut snapshot.timeline, plumbing);
+        if plumbing.task {
+            hide_in_inbox(&mut snapshot.inbox);
+        }
+        snapshot.timeline =
+            super::domain::group_timeline_items(&snapshot.timeline, &snapshot.permissions);
+        let window = super::adapters::memory_mirror::history_window::HistoryWindow {
+            snapshot,
+            history_cursor: None,
+            unchanged: false,
+            omit_cursor: false,
+        };
+        return project_history_window(state, asid, window, true).await;
     }
+    let plumbing = for_session(state, asid).await;
+    let session_id = AgentSessionId(asid.to_owned());
     let window = manager
         .sessions()
-        .history_window(
-            &AgentSessionId(asid.to_owned()),
+        .history_window_with_options(
+            &session_id,
             cursor,
             refresh,
             limit,
             if_seq,
+            grouped,
+            plumbing,
         )
         .await
         .map_err(agent_error)?;
-    state.preview_cache.maybe_save(&state.db, &window.snapshot);
-    project_history_window(state, asid, window).await
+    if grouped {
+        if let Some(raw_snapshot) = manager.sessions().retained_snapshot(&session_id).await {
+            state.preview_cache.maybe_save(&state.db, &raw_snapshot);
+        }
+    } else {
+        state.preview_cache.maybe_save(&state.db, &window.snapshot);
+    }
+    project_history_window(state, asid, window, grouped).await
 }
 
 /// A peek at what the Gateway already retains for a session. A session the
 /// mirror has no history for is `404 not_retained`; answering it must not
 /// start the agent or read its transcript.
+#[cfg(test)]
 async fn retained_history_window(
     state: &AppState,
     asid: &str,
     cursor: Option<&str>,
     limit: usize,
     if_seq: Option<u64>,
+) -> ApiResult<Json<Value>> {
+    retained_history_window_grouped(state, asid, cursor, limit, if_seq, false).await
+}
+
+async fn retained_history_window_grouped(
+    state: &AppState,
+    asid: &str,
+    cursor: Option<&str>,
+    limit: usize,
+    if_seq: Option<u64>,
+    grouped: bool,
 ) -> ApiResult<Json<Value>> {
     validate_history_cursor(cursor)?;
     let not_retained = || {
@@ -1279,68 +1438,91 @@ async fn retained_history_window(
             "The Gateway holds no history for this session",
         )
     };
+    let plumbing = for_session(state, asid).await;
     let session_id = AgentSessionId(asid.to_owned());
-    let window = if let Some(manager) = state.agent_runtime.retained_manager(asid).await {
-        let pageable = manager.agent().supports_earlier_timeline();
-        let limit = if pageable { limit } else { usize::MAX };
-        match manager
-            .sessions()
-            .retained_window(&session_id, cursor, limit, if_seq)
-            .await
-            .map_err(agent_error)?
-        {
-            Some(mut window) => {
-                if !pageable {
-                    window.history_cursor = None;
+    let (window, already_filtered) =
+        if let Some(manager) = state.agent_runtime.retained_manager(asid).await {
+            let pageable = manager.agent().supports_earlier_timeline();
+            let limit = if pageable { limit } else { usize::MAX };
+            match manager
+                .sessions()
+                .retained_window_with_options(&session_id, cursor, limit, if_seq, grouped, plumbing)
+                .await
+                .map_err(agent_error)?
+            {
+                Some(mut window) => {
+                    if !pageable {
+                        window.history_cursor = None;
+                    }
+                    (window, grouped)
                 }
-                window
+                None if cursor.is_none() => {
+                    let mut snapshot = match state.preview_cache.load(&state.db, asid).await {
+                        Some(snapshot) => snapshot,
+                        None => manager
+                            .sessions()
+                            .preview_snapshot(&session_id)
+                            .await
+                            .ok_or_else(not_retained)?,
+                    };
+                    if grouped {
+                        hide_in_items(&mut snapshot.timeline, plumbing);
+                        snapshot.timeline = super::domain::group_timeline_items(
+                            &snapshot.timeline,
+                            &snapshot.permissions,
+                        );
+                    }
+                    let omit_cursor = pageable && !snapshot.timeline.is_empty();
+                    (
+                        super::adapters::memory_mirror::history_window::HistoryWindow {
+                            snapshot,
+                            history_cursor: None,
+                            unchanged: false,
+                            omit_cursor,
+                        },
+                        grouped,
+                    )
+                }
+                None => return Err(not_retained()),
             }
-            None if cursor.is_none() => {
-                let snapshot = match state.preview_cache.load(&state.db, asid).await {
-                    Some(snapshot) => snapshot,
-                    None => manager
-                        .sessions()
-                        .preview_snapshot(&session_id)
-                        .await
-                        .ok_or_else(not_retained)?,
-                };
-                let omit_cursor = pageable && !snapshot.timeline.is_empty();
+        } else if cursor.is_none() {
+            let mut snapshot = state
+                .preview_cache
+                .load(&state.db, asid)
+                .await
+                .ok_or_else(not_retained)?;
+            if grouped {
+                hide_in_items(&mut snapshot.timeline, plumbing);
+                snapshot.timeline =
+                    super::domain::group_timeline_items(&snapshot.timeline, &snapshot.permissions);
+            }
+            let omit_cursor = !snapshot.timeline.is_empty();
+            (
                 super::adapters::memory_mirror::history_window::HistoryWindow {
                     snapshot,
                     history_cursor: None,
                     unchanged: false,
                     omit_cursor,
-                }
-            }
-            None => return Err(not_retained()),
-        }
-    } else if cursor.is_none() {
-        let snapshot = state
-            .preview_cache
-            .load(&state.db, asid)
-            .await
-            .ok_or_else(not_retained)?;
-        let omit_cursor = !snapshot.timeline.is_empty();
-        super::adapters::memory_mirror::history_window::HistoryWindow {
-            snapshot,
-            history_cursor: None,
-            unchanged: false,
-            omit_cursor,
-        }
-    } else {
-        return Err(not_retained());
-    };
-    project_history_window(state, asid, window).await
+                },
+                grouped,
+            )
+        } else {
+            return Err(not_retained());
+        };
+    project_history_window(state, asid, window, already_filtered).await
 }
 
 async fn project_history_window(
     state: &AppState,
     asid: &str,
     mut window: super::adapters::memory_mirror::history_window::HistoryWindow,
+    already_filtered: bool,
 ) -> ApiResult<Json<Value>> {
     let snapshot = &mut window.snapshot;
     let plumbing = for_session(state, asid).await;
-    hide_in_items(&mut snapshot.timeline, plumbing);
+    if !already_filtered {
+        hide_in_items(&mut snapshot.timeline, plumbing);
+    }
     if plumbing.task {
         hide_in_inbox(&mut snapshot.inbox);
     }
@@ -1357,10 +1539,20 @@ async fn project_history_window(
     Ok(Json(content_envelope(data)))
 }
 
+#[cfg(test)]
 async fn socket_history_page(
     state: &AppState,
     asid: &str,
     cursor: Option<&str>,
+) -> ApiResult<Json<Value>> {
+    socket_history_page_grouped(state, asid, cursor, false).await
+}
+
+async fn socket_history_page_grouped(
+    state: &AppState,
+    asid: &str,
+    cursor: Option<&str>,
+    grouped: bool,
 ) -> ApiResult<Json<Value>> {
     validate_history_cursor(cursor)?;
     let cursor = cursor.ok_or_else(|| {
@@ -1371,15 +1563,54 @@ async fn socket_history_page(
         )
     })?;
     let manager = session_manager_or_err(state, asid).await?;
+    let plumbing = for_session(state, asid).await;
     let mut page = manager
         .sessions()
-        .history_page(&AgentSessionId(asid.to_owned()), cursor)
+        .history_page_with_options(&AgentSessionId(asid.to_owned()), cursor, grouped, plumbing)
         .await
         .map_err(agent_error)?;
-    hide_in_items(&mut page.items, for_session(state, asid).await);
+    if !grouped {
+        hide_in_items(&mut page.items, plumbing);
+    }
     message_images::attach_to_items(state, asid, None, &mut page.items).await;
     dedupe_redundant_tool_content(&mut page.items);
     Ok(Json(content_envelope(json!(page))))
+}
+
+async fn socket_timeline_group(
+    state: &AppState,
+    asid: &str,
+    group_id: &str,
+) -> ApiResult<Json<Value>> {
+    if group_id.is_empty() || group_id.len() > 4096 || group_id.chars().any(char::is_control) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_group_id",
+            "Invalid timeline group identifier",
+        ));
+    }
+    let manager = session_manager_or_err(state, asid).await?;
+    let plumbing = for_session(state, asid).await;
+    let Some((first_item_id, mut items)) = manager
+        .sessions()
+        .timeline_group(&AgentSessionId(asid.to_owned()), group_id, plumbing)
+        .await
+        .map_err(agent_error)?
+    else {
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Timeline group not found",
+        ));
+    };
+    message_images::attach_to_items(state, asid, None, &mut items).await;
+    dedupe_redundant_tool_content(&mut items);
+    let mut body = content_envelope(json!({
+        "group_id": format!("grp_{first_item_id}"),
+        "items": items,
+    }));
+    body["ok"] = json!(true);
+    Ok(Json(body))
 }
 
 /// Drop `ToolCall.content` on the wire when it is an exact pure-text duplicate
@@ -1387,38 +1618,53 @@ async fn socket_history_page(
 /// non-text structured blocks is preserved verbatim.
 fn dedupe_redundant_tool_content(items: &mut [super::domain::TimelineItem]) {
     for item in items {
-        let super::domain::AgentPart::Tool(call) = &mut item.part else {
-            continue;
-        };
-        let (Some(Value::String(output)), Some(Value::Array(blocks))) =
-            (&call.output, &call.content)
-        else {
-            continue;
-        };
-        let pure_text = !blocks.is_empty()
-            && blocks.iter().all(|block| match block {
-                Value::String(_) => true,
-                Value::Object(map) => {
-                    map.get("type").and_then(Value::as_str) == Some("text")
-                        && map.get("text").and_then(Value::as_str).is_some()
-                        && map.len() <= 2
+        match &mut item.part {
+            super::domain::AgentPart::Tool(call) => dedupe_single_tool_call(call),
+            super::domain::AgentPart::ToolGroup(group) => {
+                if let Some(ref mut single) = group.single_item {
+                    if let super::domain::AgentPart::Tool(ref mut call) = single.part {
+                        dedupe_single_tool_call(call);
+                    }
                 }
-                _ => false,
-            });
-        if !pure_text {
-            continue;
+                for surfaced in &mut group.surfaced {
+                    if let super::domain::AgentPart::Tool(ref mut call) = surfaced.part {
+                        dedupe_single_tool_call(call);
+                    }
+                }
+            }
+            _ => {}
         }
-        let flattened: Vec<&str> = blocks
-            .iter()
-            .filter_map(|block| match block {
-                Value::String(s) => Some(s.as_str()),
-                Value::Object(map) => map.get("text").and_then(Value::as_str),
-                _ => None,
-            })
-            .collect();
-        if flattened.join("\n") == *output {
-            call.content = None;
-        }
+    }
+}
+
+fn dedupe_single_tool_call(call: &mut super::domain::ToolCall) {
+    let (Some(Value::String(output)), Some(Value::Array(blocks))) = (&call.output, &call.content)
+    else {
+        return;
+    };
+    let pure_text = !blocks.is_empty()
+        && blocks.iter().all(|block| match block {
+            Value::String(_) => true,
+            Value::Object(map) => {
+                map.get("type").and_then(Value::as_str) == Some("text")
+                    && map.get("text").and_then(Value::as_str).is_some()
+                    && map.len() <= 2
+            }
+            _ => false,
+        });
+    if !pure_text {
+        return;
+    }
+    let flattened: Vec<&str> = blocks
+        .iter()
+        .filter_map(|block| match block {
+            Value::String(s) => Some(s.as_str()),
+            Value::Object(map) => map.get("text").and_then(Value::as_str),
+            _ => None,
+        })
+        .collect();
+    if flattened.join("\n") == *output {
+        call.content = None;
     }
 }
 
@@ -1496,29 +1742,52 @@ async fn socket_load_earlier_timeline(state: &AppState, asid: &str) -> ApiResult
     }))))
 }
 
+#[cfg(test)]
 async fn do_get_agent_session_timeline(
     state: &AppState,
     asid: &str,
     after_seq: u64,
     headers: &HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    require_device(state, headers)?;
-    socket_get_agent_session_timeline(state, asid, after_seq).await
+    do_get_agent_session_timeline_grouped(state, asid, after_seq, false, headers).await
 }
 
-async fn socket_get_agent_session_timeline(
+async fn do_get_agent_session_timeline_grouped(
     state: &AppState,
     asid: &str,
     after_seq: u64,
+    grouped: bool,
+    headers: &HeaderMap,
+) -> ApiResult<Json<Value>> {
+    require_device(state, headers)?;
+    socket_get_agent_session_timeline_grouped(state, asid, after_seq, grouped).await
+}
+
+async fn socket_get_agent_session_timeline_grouped(
+    state: &AppState,
+    asid: &str,
+    after_seq: u64,
+    grouped: bool,
 ) -> ApiResult<Json<Value>> {
     let manager = session_manager_or_err(state, asid).await?;
+    let plumbing = for_session(state, asid).await;
+    let session_id = AgentSessionId(asid.to_string());
 
-    let (mut items, status, resync, latest_seq) = manager
-        .mirror()
-        .get_timeline_delta(&AgentSessionId(asid.to_string()), after_seq)
-        .await;
-    hide_in_items(&mut items, for_session(state, asid).await);
+    let (mut items, status, resync, latest_seq) = if grouped {
+        manager
+            .mirror()
+            .get_timeline_delta_grouped(&session_id, after_seq, plumbing)
+            .await
+    } else {
+        let (mut raw, status, resync, latest_seq) = manager
+            .mirror()
+            .get_timeline_delta(&session_id, after_seq)
+            .await;
+        hide_in_items(&mut raw, plumbing);
+        (raw, status, resync, latest_seq)
+    };
     message_images::attach_to_items(state, asid, None, &mut items).await;
+    dedupe_redundant_tool_content(&mut items);
 
     let payload = json!({
         "items": items,
@@ -2698,7 +2967,14 @@ async fn get_agent_session_timeline_global(
     Query(query): Query<AgentEventsQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    do_get_agent_session_timeline(&state, &asid, query.after.unwrap_or(0), &headers).await
+    do_get_agent_session_timeline_grouped(
+        &state,
+        &asid,
+        query.after.unwrap_or(0),
+        query.grouped,
+        &headers,
+    )
+    .await
 }
 
 async fn switch_mode_global(
@@ -2874,7 +3150,14 @@ async fn get_agent_session_timeline_legacy(
     Query(query): Query<AgentEventsQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    do_get_agent_session_timeline(&state, &asid, query.after.unwrap_or(0), &headers).await
+    do_get_agent_session_timeline_grouped(
+        &state,
+        &asid,
+        query.after.unwrap_or(0),
+        query.grouped,
+        &headers,
+    )
+    .await
 }
 
 async fn switch_mode_legacy(
@@ -7263,6 +7546,7 @@ mod tests {
         let mut event = crate::agents::domain::AgentDomainEvent::TimelineUpsert {
             asid: asid.clone(),
             items: vec![item],
+            groups: Vec::new(),
             seq: 9,
         };
         message_images::attach_to_event(&state, &mut event).await;
@@ -7434,5 +7718,620 @@ mod tests {
 
         let _ = repo;
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    struct PagedHeavyHistoryAgent {
+        inner: FakeAgent,
+        full_timeline: Vec<crate::agents::domain::TimelineItem>,
+        cursor: std::sync::Mutex<usize>,
+    }
+
+    impl PagedHeavyHistoryAgent {
+        fn new(asid: &str, full_timeline: Vec<crate::agents::domain::TimelineItem>) -> Self {
+            let total = full_timeline.len();
+            let initial_start = total.saturating_sub(80);
+            Self {
+                inner: FakeAgent::new("opencode").with_sessions(&[(asid, 1)]),
+                full_timeline,
+                cursor: std::sync::Mutex::new(initial_start),
+            }
+        }
+    }
+
+    impl crate::agents::ports::agent::AgentPort for PagedHeavyHistoryAgent {
+        fn kind(&self) -> &'static str {
+            self.inner.kind()
+        }
+        fn supports_earlier_timeline(&self) -> bool {
+            true
+        }
+        fn probe(&self) -> crate::agents::ports::agent::AgentFuture<'_, bool> {
+            self.inner.probe()
+        }
+        fn list_sessions<'a>(
+            &'a self,
+            query: &'a SessionQuery,
+        ) -> crate::agents::ports::agent::AgentFuture<
+            'a,
+            Vec<crate::agents::domain::AgentSessionInfo>,
+        > {
+            self.inner.list_sessions(query)
+        }
+        fn list_projects(
+            &self,
+        ) -> crate::agents::ports::agent::AgentFuture<'_, Vec<crate::agents::domain::AgentProject>>
+        {
+            self.inner.list_projects()
+        }
+        fn create_session<'a>(
+            &'a self,
+            directory: Option<&'a str>,
+            model: Option<&'a ModelRef>,
+            mode: Option<&'a str>,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, crate::agents::domain::AgentSessionInfo>
+        {
+            self.inner.create_session(directory, model, mode)
+        }
+        fn get_session<'a>(
+            &'a self,
+            session_id: &'a str,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, crate::agents::domain::AgentSessionInfo>
+        {
+            self.inner.get_session(session_id)
+        }
+        fn send_prompt<'a>(
+            &'a self,
+            session_id: &'a str,
+            text: &'a str,
+            attachments: &'a [String],
+            delivery: Option<&'a str>,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, ()> {
+            self.inner
+                .send_prompt(session_id, text, attachments, delivery)
+        }
+        fn revert_session<'a>(
+            &'a self,
+            session_id: &'a str,
+            message_id: &'a str,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, ()> {
+            self.inner.revert_session(session_id, message_id)
+        }
+        fn interrupt<'a>(
+            &'a self,
+            session_id: &'a str,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, ()> {
+            self.inner.interrupt(session_id)
+        }
+        fn switch_model<'a>(
+            &'a self,
+            session_id: &'a str,
+            model: &'a ModelRef,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, ()> {
+            self.inner.switch_model(session_id, model)
+        }
+        fn switch_mode<'a>(
+            &'a self,
+            session_id: &'a str,
+            mode: &'a str,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, ()> {
+            self.inner.switch_mode(session_id, mode)
+        }
+        fn find_files<'a>(
+            &'a self,
+            query: &'a str,
+            limit: usize,
+            directory: Option<&'a str>,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, Vec<Value>> {
+            self.inner.find_files(query, limit, directory)
+        }
+        fn reply_permission<'a>(
+            &'a self,
+            session_id: &'a str,
+            request_id: &'a str,
+            decision: PermissionDecision,
+            message: Option<&'a str>,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, ()> {
+            self.inner
+                .reply_permission(session_id, request_id, decision, message)
+        }
+        fn reply_form<'a>(
+            &'a self,
+            session_id: &'a str,
+            form_id: &'a str,
+            answers: Value,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, ()> {
+            self.inner.reply_form(session_id, form_id, answers)
+        }
+        fn get_catalog<'a>(
+            &'a self,
+            directory: Option<&'a str>,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, crate::agents::domain::AgentCatalog>
+        {
+            self.inner.get_catalog(directory)
+        }
+        fn get_vcs_diff<'a>(
+            &'a self,
+            session_id: &'a str,
+            mode: &'a str,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, Vec<crate::agents::ports::FileDiffItem>>
+        {
+            self.inner.get_vcs_diff(session_id, mode)
+        }
+        fn get_pending_permissions<'a>(
+            &'a self,
+            session_id: &'a str,
+        ) -> crate::agents::ports::agent::AgentFuture<
+            'a,
+            Vec<crate::agents::domain::PermissionRequest>,
+        > {
+            self.inner.get_pending_permissions(session_id)
+        }
+        fn get_pending_forms<'a>(
+            &'a self,
+            session_id: &'a str,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, Vec<crate::agents::domain::FormRequest>>
+        {
+            self.inner.get_pending_forms(session_id)
+        }
+        fn get_timeline<'a>(
+            &'a self,
+            _session_id: &'a str,
+            limit: usize,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, Vec<crate::agents::domain::TimelineItem>>
+        {
+            let total = self.full_timeline.len();
+            let start = total.saturating_sub(limit.min(80));
+            *self.cursor.lock().unwrap() = start;
+            let slice = self.full_timeline[start..].to_vec();
+            Box::pin(async move { Ok(slice) })
+        }
+        fn load_earlier_timeline<'a>(
+            &'a self,
+            _session_id: &'a str,
+            limit: usize,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, Vec<crate::agents::domain::TimelineItem>>
+        {
+            let mut cur = self.cursor.lock().unwrap();
+            let end = *cur;
+            let start = end.saturating_sub(limit);
+            *cur = start;
+            let slice = self.full_timeline[start..end].to_vec();
+            Box::pin(async move { Ok(slice) })
+        }
+    }
+
+    #[tokio::test]
+    async fn grouped_window_folds_150_heavy_tool_calls_with_preceding_turns_and_serves_group_detail(
+    ) {
+        use crate::agents::domain::{
+            AgentPart, TimelineItem, TimelineRole, ToolCall, ToolCallStatus, ToolTime,
+        };
+        use std::sync::Arc;
+
+        assert!(
+            crate::platform::metadata::API_CAPABILITIES.contains(&"agent_timeline_groups_v1"),
+            "Gateway must declare agent_timeline_groups_v1 capability"
+        );
+
+        let mut full = Vec::new();
+        let mut idx = 0usize;
+        // 10 user/assistant turns (20 standalone messages).
+        for turn in 0..10 {
+            full.push(TimelineItem {
+                id: format!("msg-{idx:05}"),
+                message_id: format!("msg-{idx:05}"),
+                role: TimelineRole::User,
+                part: AgentPart::Text {
+                    text: format!("User prompt {turn}"),
+                },
+                seq: idx as u64 + 1,
+                updated_ms: 100 + idx as u64,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            });
+            idx += 1;
+            full.push(TimelineItem {
+                id: format!("msg-{idx:05}"),
+                message_id: format!("msg-{idx:05}"),
+                role: TimelineRole::Assistant,
+                part: AgentPart::Text {
+                    text: format!("Assistant answer {turn}"),
+                },
+                seq: idx as u64 + 1,
+                updated_ms: 100 + idx as u64,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            });
+            idx += 1;
+        }
+        // Final turn: 1 user message + 150 heavy tool calls (50 KiB each => >7.5 MiB raw!).
+        full.push(TimelineItem {
+            id: format!("msg-{idx:05}"),
+            message_id: format!("msg-{idx:05}"),
+            role: TimelineRole::User,
+            part: AgentPart::Text {
+                text: "Run full audit".into(),
+            },
+            seq: idx as u64 + 1,
+            updated_ms: 100 + idx as u64,
+            ordinal: 0,
+            attachments: None,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        });
+        idx += 1;
+
+        let heavy_output = "X".repeat(50 * 1024);
+        let first_tool_id = "msg-turn10:tool:call-000".to_string();
+        for call_idx in 0..150 {
+            full.push(TimelineItem {
+                id: format!("msg-turn10:tool:call-{call_idx:03}"),
+                message_id: format!("msg-{idx:05}"),
+                role: TimelineRole::Assistant,
+                part: AgentPart::Tool(ToolCall {
+                    id: format!("call-{call_idx:03}"),
+                    name: if call_idx == 42 { "bash" } else { "read_file" }.into(),
+                    title: Some(format!("Step {call_idx}")),
+                    input: json!({
+                        "path": format!("/workspace/src/mod_{call_idx}.rs"),
+                        "command": format!("cargo test step_{call_idx}"),
+                    }),
+                    output: Some(json!(heavy_output)),
+                    content: None,
+                    metadata: if call_idx == 42 {
+                        Some(json!({"exit": 1}))
+                    } else {
+                        None
+                    },
+                    state: ToolCallStatus::Completed,
+                    status: ToolCallStatus::Completed,
+                    error: None,
+                    child_session_id: None,
+                    background: false,
+                    input_partial: None,
+                    truncated: false,
+                    time: ToolTime {
+                        created: Some(1_000 + call_idx as u64 * 10),
+                        ran: Some(1_000 + call_idx as u64 * 10),
+                        completed: Some(1_005 + call_idx as u64 * 10),
+                    },
+                }),
+                seq: (idx + call_idx) as u64 + 1,
+                updated_ms: 500 + call_idx as u64,
+                ordinal: call_idx as u64,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            });
+        }
+
+        let state = state_with(vec![]).await;
+        let agent = Arc::new(PagedHeavyHistoryAgent::new("heavy-ses", full));
+        let manager = Arc::new(crate::agents::manager::AgentManager::for_test(agent));
+        state.agent_runtime.attach_for_test(manager.clone()).await;
+        state
+            .agent_runtime
+            .record_session_route("heavy-ses", "opencode")
+            .await;
+
+        // 1. GET .../timeline/window?grouped=1 returns ALL 10 turns (20 msgs) +
+        // final user msg + 1 ToolGroup of 150 calls = 22 items in < 50 KiB!
+        let resp = get_response(
+            state.clone(),
+            "/api/agent-sessions/heavy-ses/timeline/window?grouped=1",
+            device_headers(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let raw_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(
+            raw_bytes.len() < 50 * 1024,
+            "grouped window wire size must be <50 KiB (got {} bytes)",
+            raw_bytes.len()
+        );
+        let window_json: Value = serde_json::from_slice(&raw_bytes).unwrap();
+        let rows = window_json["data"]["timeline"].as_array().unwrap();
+        assert_eq!(rows.len(), 22);
+        assert_eq!(rows[0]["part"]["text"], "User prompt 0");
+        assert_eq!(rows[20]["part"]["text"], "Run full audit");
+
+        let last = &rows[21];
+        let expected_gid = format!("grp_{first_tool_id}");
+        assert_eq!(last["id"], expected_gid);
+        assert_eq!(last["part"]["type"], "tool_group");
+        assert_eq!(last["part"]["group_id"], expected_gid);
+        assert_eq!(last["part"]["calls"], 150);
+        assert_eq!(last["part"]["thoughts"], 0);
+        assert_eq!(last["part"]["item_count"], 150);
+        assert_eq!(last["part"]["failed"], 1);
+        assert_eq!(last["part"]["first_failed_id"], "msg-turn10:tool:call-042");
+        assert!(last["part"].get("single_item").is_none());
+
+        // 2. Legacy ungrouped request on the exact same session remains 100% raw!
+        let legacy_resp = get_response(
+            state.clone(),
+            "/api/agent-sessions/heavy-ses/timeline/window",
+            device_headers(),
+        )
+        .await;
+        assert_eq!(legacy_resp.status(), StatusCode::OK);
+        let legacy_bytes = axum::body::to_bytes(legacy_resp.into_body(), 16 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(legacy_bytes.len() > 2 * 1024 * 1024);
+        let legacy_json: Value = serde_json::from_slice(&legacy_bytes).unwrap();
+        let legacy_rows = legacy_json["data"]["timeline"].as_array().unwrap();
+        assert!(
+            legacy_rows
+                .iter()
+                .all(|r| r["part"]["type"] != "tool_group"),
+            "omitting grouped=1 must preserve legacy raw TimelineItems"
+        );
+
+        // 3. GET .../timeline/groups/{group_id} and WS operation="group" return all 150 raw items!
+        let grp_resp = get_response(
+            state.clone(),
+            &format!("/api/agent-sessions/heavy-ses/timeline/groups/{expected_gid}"),
+            device_headers(),
+        )
+        .await;
+        assert_eq!(grp_resp.status(), StatusCode::OK);
+        let grp_bytes = axum::body::to_bytes(grp_resp.into_body(), 16 * 1024 * 1024)
+            .await
+            .unwrap();
+        let grp_json: Value = serde_json::from_slice(&grp_bytes).unwrap();
+        assert_eq!(grp_json["ok"], true);
+        assert_eq!(grp_json["data"]["group_id"], expected_gid);
+        let grp_items = grp_json["data"]["items"].as_array().unwrap();
+        assert_eq!(grp_items.len(), 150);
+        assert_eq!(grp_items[0]["id"], first_tool_id);
+        assert_eq!(grp_items[149]["id"], "msg-turn10:tool:call-149");
+
+        // WS operation="group" without "grp_" prefix also resolves identically:
+        let ws_req: super::super::ws_routes::HistoryRequest = serde_json::from_value(json!({
+            "request_id": "g1",
+            "asid": "heavy-ses",
+            "operation": "group",
+            "group_id": first_tool_id,
+        }))
+        .unwrap();
+        let Json(ws_grp) = socket_history(&state, &ws_req).await.unwrap();
+        assert_eq!(ws_grp["ok"], true);
+        assert_eq!(ws_grp["data"]["group_id"], expected_gid);
+        assert_eq!(ws_grp["data"]["items"].as_array().unwrap().len(), 150);
+
+        // Unknown group_id returns 404 not_found:
+        let missing_resp = get_response(
+            state.clone(),
+            "/api/agent-sessions/heavy-ses/timeline/groups/grp_does_not_exist",
+            device_headers(),
+        )
+        .await;
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn grouped_pagination_and_live_upsert_never_split_groups_across_pages() {
+        use crate::agents::adapters::memory_mirror::ToolPatch;
+        use crate::agents::domain::{
+            AgentDomainEvent, AgentPart, TimelineItem, TimelineRole, ToolCall, ToolCallStatus,
+            ToolTime,
+        };
+        use std::collections::HashSet;
+        use std::sync::Arc;
+
+        // Build 90 turns * (1 User + 5 Tools + 1 Assistant) = 270 grouped blocks (630 raw items).
+        let mut full = Vec::new();
+        let mut seq = 1u64;
+        for turn in 0..90 {
+            full.push(TimelineItem {
+                id: format!("t{turn:03}-user"),
+                message_id: format!("m-{turn:03}-0"),
+                role: TimelineRole::User,
+                part: AgentPart::Text {
+                    text: format!("Question {turn}"),
+                },
+                seq,
+                updated_ms: seq,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            });
+            seq += 1;
+            for k in 0..5 {
+                full.push(TimelineItem {
+                    id: format!("t{turn:03}-tool-{k}"),
+                    message_id: format!("m-{turn:03}-1"),
+                    role: TimelineRole::Assistant,
+                    part: AgentPart::Tool(ToolCall {
+                        id: format!("call-{turn}-{k}"),
+                        name: "read_file".into(),
+                        title: None,
+                        input: json!({"path": format!("f_{turn}_{k}.rs")}),
+                        output: Some(json!("ok")),
+                        content: None,
+                        metadata: None,
+                        state: ToolCallStatus::Completed,
+                        status: ToolCallStatus::Completed,
+                        error: None,
+                        child_session_id: None,
+                        background: false,
+                        input_partial: None,
+                        truncated: false,
+                        time: ToolTime::default(),
+                    }),
+                    seq,
+                    updated_ms: seq,
+                    ordinal: k as u64,
+                    attachments: None,
+                    image_assets: None,
+                    generation: None,
+                    origin: None,
+                });
+                seq += 1;
+            }
+            full.push(TimelineItem {
+                id: format!("t{turn:03}-assistant"),
+                message_id: format!("m-{turn:03}-2"),
+                role: TimelineRole::Assistant,
+                part: AgentPart::Text {
+                    text: format!("Answer {turn}"),
+                },
+                seq,
+                updated_ms: seq,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            });
+            seq += 1;
+        }
+
+        let state = state_with(vec![]).await;
+        let agent = Arc::new(PagedHeavyHistoryAgent::new("paged-ses", full));
+        let manager = Arc::new(crate::agents::manager::AgentManager::for_test(agent));
+        state.agent_runtime.attach_for_test(manager.clone()).await;
+        state
+            .agent_runtime
+            .record_session_route("paged-ses", "opencode")
+            .await;
+
+        let Json(win) = history_window_global(
+            State(state.clone()),
+            Path("paged-ses".into()),
+            Query(HistoryWindowQuery {
+                limit: Some(50),
+                grouped: true,
+                ..Default::default()
+            }),
+            device_headers(),
+        )
+        .await
+        .unwrap();
+
+        let mut all_blocks = Vec::new();
+        let win_rows = win["data"]["timeline"].as_array().unwrap().clone();
+        assert_eq!(win_rows.len(), 50);
+        all_blocks.extend(win_rows);
+
+        let mut cursor = win["data"]["history_cursor"].as_str().unwrap().to_owned();
+        let mut page_counts = Vec::new();
+        loop {
+            let Json(page) = history_page_global(
+                State(state.clone()),
+                Path("paged-ses".into()),
+                device_headers(),
+                Json(HistoryWindowQuery {
+                    cursor: Some(cursor.clone()),
+                    grouped: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            let items = page["data"]["items"].as_array().unwrap().clone();
+            if items.is_empty() {
+                assert_eq!(page["data"]["exhausted"], true);
+                break;
+            }
+            page_counts.push(items.len());
+            // Every ToolGroup in every page must have all 5 calls intact, never split!
+            for block in &items {
+                if block["part"]["type"] == "tool_group" {
+                    assert_eq!(
+                        block["part"]["calls"], 5,
+                        "ToolGroup {} was split across pages!",
+                        block["id"]
+                    );
+                }
+            }
+            let mut combined = items;
+            combined.append(&mut all_blocks);
+            all_blocks = combined;
+            cursor = page["data"]["history_cursor"].as_str().unwrap().to_owned();
+        }
+
+        // 50 (window) + 80 + 80 + 60 = 270 complete blocks, zero duplicates!
+        assert_eq!(page_counts, vec![80, 80, 60]);
+        assert_eq!(all_blocks.len(), 270);
+        let unique_ids: HashSet<_> = all_blocks
+            .iter()
+            .map(|b| b["id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(unique_ids.len(), 270);
+
+        // Live incremental streaming populates `TimelineUpsert.groups` and serves grouped delta:
+        let baseline_seq = win["data"]["seq"].as_u64().unwrap();
+        let asid = AgentSessionId("paged-ses".into());
+        let ev1 = manager
+            .mirror()
+            .record_text_delta(&asid, "m-live:r0", "m-live", 0, "Planning edit", true)
+            .await
+            .unwrap();
+        let AgentDomainEvent::TimelineUpsert { groups: ref g1, .. } = ev1 else {
+            panic!("expected TimelineUpsert");
+        };
+        assert_eq!(g1.len(), 1);
+        assert_eq!(g1[0].id, "grp_m-live:r0");
+
+        let (ev2, _) = manager
+            .mirror()
+            .record_tool_call(
+                &asid,
+                "m-live",
+                "live-c1",
+                ToolPatch {
+                    name: Some("edit_file".into()),
+                    input: Some(json!({
+                        "file_path": "src/main.rs",
+                        "oldString": "old\n",
+                        "newString": "new1\nnew2\n",
+                    })),
+                    state: Some(ToolCallStatus::Completed),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let AgentDomainEvent::TimelineUpsert { groups: ref g2, .. } = ev2 else {
+            panic!("expected TimelineUpsert");
+        };
+        assert_eq!(g2.len(), 1);
+        let AgentPart::ToolGroup(ref tg2) = g2[0].part else {
+            panic!("expected ToolGroup");
+        };
+        assert_eq!(tg2.group_id, "grp_m-live:r0");
+        assert_eq!(tg2.sort_rank, 0);
+        assert_eq!(tg2.thoughts, 1);
+        assert_eq!(tg2.calls, 1);
+        assert_eq!(tg2.item_count, 2);
+        assert_eq!(tg2.added, 2);
+        assert_eq!(tg2.removed, 1);
+
+        let delta_resp = get_response(
+            state.clone(),
+            &format!("/api/agent-sessions/paged-ses/timeline?after={baseline_seq}&grouped=1"),
+            device_headers(),
+        )
+        .await;
+        assert_eq!(delta_resp.status(), StatusCode::OK);
+        let delta_json = body_json(delta_resp).await;
+        let delta_items = delta_json["data"]["items"].as_array().unwrap();
+        assert_eq!(delta_items.len(), 1);
+        assert_eq!(delta_items[0]["id"], "grp_m-live:r0");
+        assert_eq!(delta_items[0]["part"]["item_count"], 2);
     }
 }

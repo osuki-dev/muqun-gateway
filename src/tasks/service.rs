@@ -5330,6 +5330,7 @@ mod tests {
         let upsert = AgentDomainEvent::TimelineUpsert {
             asid: AgentSessionId(ASID.into()),
             items: vec![call],
+            groups: Vec::new(),
             seq: 1,
         };
         let mut updates = state.task_events.subscribe();
@@ -5344,6 +5345,7 @@ mod tests {
         let text = AgentDomainEvent::TimelineUpsert {
             asid: AgentSessionId(ASID.into()),
             items: vec![reply("m2", "All 12 tests pass.\nNext: docs")],
+            groups: Vec::new(),
             seq: 2,
         };
         state.tasks.follow(&state, &text).await;

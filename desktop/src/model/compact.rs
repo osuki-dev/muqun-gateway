@@ -129,8 +129,21 @@ fn slim_call(call: &mut ToolCall) {
 /// Slim every row of `items` in place.
 pub fn slim(items: &mut [TimelineItem]) {
     for item in items {
-        if let AgentPart::Tool(call) = &mut item.part {
-            slim_call(call);
+        match &mut item.part {
+            AgentPart::Tool(call) => slim_call(call),
+            AgentPart::ToolGroup(group) => {
+                if let Some(ref mut single) = group.single_item {
+                    if let AgentPart::Tool(ref mut call) = single.part {
+                        slim_call(call);
+                    }
+                }
+                for surfaced in &mut group.surfaced {
+                    if let AgentPart::Tool(ref mut call) = surfaced.part {
+                        slim_call(call);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }

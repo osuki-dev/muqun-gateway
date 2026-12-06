@@ -348,11 +348,73 @@ impl SessionState {
             }
             self.insert_item(item.clone());
         }
+        let groups = self.groups_for_updated(&items);
         AgentDomainEvent::TimelineUpsert {
             asid: asid.clone(),
             items,
+            groups,
             seq,
         }
+    }
+
+    pub(super) fn effective_display_class(
+        item: &TimelineItem,
+    ) -> crate::agents::domain::TimelineDisplayClass {
+        if crate::tasks::transcript::is_always_hidden_row(item) {
+            return crate::agents::domain::TimelineDisplayClass::Invisible;
+        }
+        crate::agents::domain::display_class(item)
+    }
+
+    pub(super) fn groups_for_updated(&self, updated: &[TimelineItem]) -> Vec<TimelineItem> {
+        use crate::agents::domain::{build_tool_group_from_refs, TimelineDisplayClass};
+        let has_activity = updated
+            .iter()
+            .any(|item| Self::effective_display_class(item) == TimelineDisplayClass::Activity);
+        if !has_activity {
+            return Vec::new();
+        }
+        let perms: Vec<PermissionRequest> = self.permissions.values().cloned().collect();
+        let mut seen_first_ids = std::collections::HashSet::<String>::new();
+        let mut groups = Vec::new();
+        for item in updated {
+            if Self::effective_display_class(item) != TimelineDisplayClass::Activity {
+                continue;
+            }
+            let Some(anchor) = self.timeline.get(&item.id) else {
+                continue;
+            };
+            let mut before_run = Vec::new();
+            for prev in self.timeline.before(anchor).rev() {
+                match Self::effective_display_class(prev) {
+                    TimelineDisplayClass::Invisible => {}
+                    TimelineDisplayClass::Activity => before_run.push(prev),
+                    TimelineDisplayClass::Standalone => break,
+                }
+            }
+            before_run.reverse();
+            let first_id = before_run.first().map(|r| &r.id).unwrap_or(&anchor.id);
+            if !seen_first_ids.insert(first_id.clone()) {
+                continue;
+            }
+            let mut run = before_run;
+            let mut hit_standalone_after = false;
+            for next in self.timeline.from(anchor) {
+                match Self::effective_display_class(next) {
+                    TimelineDisplayClass::Invisible => {}
+                    TimelineDisplayClass::Activity => run.push(next),
+                    TimelineDisplayClass::Standalone => {
+                        hit_standalone_after = true;
+                        break;
+                    }
+                }
+            }
+            if let Some(group) = build_tool_group_from_refs(&run, &perms, !hit_standalone_after) {
+                groups.push(group);
+            }
+        }
+        groups.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+        groups
     }
 
     fn apply_history_order(
@@ -685,6 +747,7 @@ impl MemoryMirror {
         let event = AgentDomainEvent::TimelineUpsert {
             asid: asid.clone(),
             items: vec![item],
+            groups: Vec::new(),
             seq,
         };
         state.push_event(event.clone());
@@ -859,11 +922,13 @@ impl MemoryMirror {
                 }
                 state.insert_item(item.clone());
             }
+            let groups = state.groups_for_updated(&rows);
             self.history_event(
                 state,
                 AgentDomainEvent::TimelineUpsert {
                     asid: asid.clone(),
                     items: rows,
+                    groups,
                     seq,
                 },
             );
@@ -1152,11 +1217,13 @@ impl MemoryMirror {
                 updated.iter().map(|item| item.id.clone()).collect();
             accepted.retain(|item| !updated_ids.contains(&item.id));
             accepted.extend(updated.iter().cloned());
+            let groups = state.groups_for_updated(&updated);
             self.history_event(
                 state,
                 AgentDomainEvent::TimelineUpsert {
                     asid: asid.clone(),
                     items: updated,
+                    groups,
                     seq,
                 },
             );
@@ -1547,7 +1614,29 @@ impl MemoryMirror {
         delta: &str,
         is_reasoning: bool,
     ) -> Option<u64> {
-        self.write_text(
+        self.write_text_event(
+            asid,
+            item_id,
+            message_id,
+            ordinal,
+            delta,
+            is_reasoning,
+            true,
+        )
+        .await
+        .map(|ev| ev.seq())
+    }
+
+    pub async fn record_text_delta(
+        &self,
+        asid: &AgentSessionId,
+        item_id: &str,
+        message_id: &str,
+        ordinal: u64,
+        delta: &str,
+        is_reasoning: bool,
+    ) -> Option<AgentDomainEvent> {
+        self.write_text_event(
             asid,
             item_id,
             message_id,
@@ -1568,7 +1657,29 @@ impl MemoryMirror {
         full_text: &str,
         is_reasoning: bool,
     ) -> Option<u64> {
-        self.write_text(
+        self.write_text_event(
+            asid,
+            item_id,
+            message_id,
+            ordinal,
+            full_text,
+            is_reasoning,
+            false,
+        )
+        .await
+        .map(|ev| ev.seq())
+    }
+
+    pub async fn record_text_content(
+        &self,
+        asid: &AgentSessionId,
+        item_id: &str,
+        message_id: &str,
+        ordinal: u64,
+        full_text: &str,
+        is_reasoning: bool,
+    ) -> Option<AgentDomainEvent> {
+        self.write_text_event(
             asid,
             item_id,
             message_id,
@@ -1581,7 +1692,7 @@ impl MemoryMirror {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn write_text(
+    async fn write_text_event(
         &self,
         asid: &AgentSessionId,
         item_id: &str,
@@ -1590,7 +1701,7 @@ impl MemoryMirror {
         text: &str,
         is_reasoning: bool,
         append: bool,
-    ) -> Option<u64> {
+    ) -> Option<AgentDomainEvent> {
         let mut sessions = self.sessions.write().await;
         let state = Self::entry(
             &self.agent_id,
@@ -1653,13 +1764,15 @@ impl MemoryMirror {
             item
         };
 
+        let groups = state.groups_for_updated(std::slice::from_ref(&item));
         let event = AgentDomainEvent::TimelineUpsert {
             asid: asid.clone(),
             items: vec![item],
+            groups,
             seq,
         };
-        state.push_event(event);
-        Some(seq)
+        state.push_event(event.clone());
+        Some(event)
     }
 
     /// Create or update the tool card for one call id. The `session.tool.*`
@@ -1673,6 +1786,19 @@ impl MemoryMirror {
         tool_call_id: &str,
         patch: ToolPatch,
     ) -> Option<(u64, TimelineItem)> {
+        let (event, item) = self
+            .record_tool_call(asid, message_id, tool_call_id, patch)
+            .await?;
+        Some((event.seq(), item))
+    }
+
+    pub async fn record_tool_call(
+        &self,
+        asid: &AgentSessionId,
+        message_id: &str,
+        tool_call_id: &str,
+        patch: ToolPatch,
+    ) -> Option<(AgentDomainEvent, TimelineItem)> {
         let mut sessions = self.sessions.write().await;
         let state = Self::entry(
             &self.agent_id,
@@ -1740,13 +1866,15 @@ impl MemoryMirror {
             }
         };
 
+        let groups = state.groups_for_updated(std::slice::from_ref(&item));
         let event = AgentDomainEvent::TimelineUpsert {
             asid: asid.clone(),
             items: vec![item.clone()],
+            groups,
             seq,
         };
-        state.push_event(event);
-        Some((seq, item))
+        state.push_event(event.clone());
+        Some((event, item))
     }
 
     /// Mark every still-running tool in a session as backgrounded, which is
@@ -1775,9 +1903,11 @@ impl MemoryMirror {
             item.seq = seq;
             state.timeline.insert(item.clone());
         }
+        let groups = state.groups_for_updated(&changed);
         let event = AgentDomainEvent::TimelineUpsert {
             asid: asid.clone(),
             items: changed,
+            groups,
             seq,
         };
         state.push_event(event);
@@ -1809,6 +1939,149 @@ impl MemoryMirror {
             .collect();
         items.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
         (items, status, false, current_seq)
+    }
+
+    pub(crate) async fn get_timeline_delta_grouped(
+        &self,
+        asid: &AgentSessionId,
+        after_seq: u64,
+        plumbing: crate::tasks::transcript::Plumbing,
+    ) -> (Vec<TimelineItem>, Option<AgentSessionStatus>, bool, u64) {
+        use crate::agents::domain::{group_timeline_items, TimelineDisplayClass};
+        let sessions = self.sessions.read().await;
+        let Some(state) = sessions.get(asid) else {
+            return (Vec::new(), None, false, 0);
+        };
+
+        let current_seq = state.current_seq;
+        let status = Some(state.info.status);
+
+        if after_seq < state.replay_floor {
+            return (Vec::new(), status, true, current_seq);
+        }
+
+        if plumbing.task {
+            let mut cleaned: Vec<TimelineItem> = state.timeline.ordered().cloned().collect();
+            crate::tasks::transcript::hide_in_items(&mut cleaned, plumbing);
+            let perms: Vec<PermissionRequest> = state.permissions.values().cloned().collect();
+            let mut grouped = group_timeline_items(&cleaned, &perms);
+            grouped.retain(|item| item.seq > after_seq);
+            grouped.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+            return (grouped, status, false, current_seq);
+        }
+
+        let mut out = Vec::new();
+        let mut activity_updated = Vec::new();
+        for item in state.timeline.values().filter(|it| it.seq > after_seq) {
+            match SessionState::effective_display_class(item) {
+                TimelineDisplayClass::Standalone => out.push(item.clone()),
+                TimelineDisplayClass::Activity => activity_updated.push(item.clone()),
+                TimelineDisplayClass::Invisible => {}
+            }
+        }
+        out.extend(state.groups_for_updated(&activity_updated));
+        out.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+        (out, status, false, current_seq)
+    }
+
+    /// Collect the contiguous activity run starting at `first_item_id` up to
+    /// (excluding) the next [`crate::agents::domain::TimelineDisplayClass::Standalone`]
+    /// item, bounded at 1,000 items / 12 MiB so WebSocket frames stay safe.
+    pub(crate) async fn timeline_group(
+        &self,
+        asid: &AgentSessionId,
+        first_item_id: &str,
+        fetched: &[TimelineItem],
+        plumbing: crate::tasks::transcript::Plumbing,
+    ) -> Option<Vec<TimelineItem>> {
+        use crate::agents::domain::{
+            display_class, item_wire_bytes, TimelineDisplayClass, HARD_MAX_SLICE_BYTES,
+        };
+        const MAX_GROUP_ITEMS: usize = 1_000;
+        const MAX_GROUP_BYTES: usize = HARD_MAX_SLICE_BYTES * 3;
+
+        let sessions = self.sessions.read().await;
+        let state = sessions.get(asid)?;
+
+        if fetched.is_empty() && !plumbing.task {
+            let anchor = state.timeline.get(first_item_id)?;
+            if SessionState::effective_display_class(anchor) != TimelineDisplayClass::Activity {
+                return None;
+            }
+            let mut out = Vec::new();
+            let mut bytes = 0usize;
+            for item in state.timeline.from(anchor) {
+                match SessionState::effective_display_class(item) {
+                    TimelineDisplayClass::Invisible => {}
+                    TimelineDisplayClass::Standalone => break,
+                    TimelineDisplayClass::Activity => {
+                        let next_bytes = bytes.saturating_add(item_wire_bytes(item));
+                        if !out.is_empty()
+                            && (out.len() >= MAX_GROUP_ITEMS || next_bytes > MAX_GROUP_BYTES)
+                        {
+                            break;
+                        }
+                        bytes = next_bytes;
+                        out.push(item.clone());
+                    }
+                }
+            }
+            return (!out.is_empty()).then_some(out);
+        }
+
+        let mut merged: Vec<TimelineItem> = if fetched.is_empty() {
+            let anchor = state.timeline.get(first_item_id)?;
+            state
+                .timeline
+                .from(anchor)
+                .take(MAX_GROUP_ITEMS + 64)
+                .cloned()
+                .collect()
+        } else {
+            let mut all: Vec<TimelineItem> = state.timeline.ordered().cloned().collect();
+            for row in fetched {
+                if !state.timeline.contains_key(&row.id) {
+                    all.push(row.clone());
+                }
+            }
+            all.sort_unstable_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+            all
+        };
+        crate::tasks::transcript::hide_in_items(&mut merged, plumbing);
+        let start = merged.iter().position(|item| item.id == first_item_id)?;
+        if display_class(&merged[start]) != TimelineDisplayClass::Activity {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut bytes = 0usize;
+        for item in merged.into_iter().skip(start) {
+            match display_class(&item) {
+                TimelineDisplayClass::Invisible => {}
+                TimelineDisplayClass::Standalone => break,
+                TimelineDisplayClass::Activity => {
+                    let next_bytes = bytes.saturating_add(item_wire_bytes(&item));
+                    if !out.is_empty()
+                        && (out.len() >= MAX_GROUP_ITEMS || next_bytes > MAX_GROUP_BYTES)
+                    {
+                        break;
+                    }
+                    bytes = next_bytes;
+                    out.push(item);
+                }
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    pub(crate) async fn contains_timeline_item(
+        &self,
+        asid: &AgentSessionId,
+        item_id: &str,
+    ) -> bool {
+        let sessions = self.sessions.read().await;
+        sessions
+            .get(asid)
+            .is_some_and(|state| state.timeline.contains_key(item_id))
     }
 
     /// The session's directory as the mirror last heard it, without cloning
@@ -2005,9 +2278,11 @@ impl MemoryMirror {
                 state.insert_item(item.clone());
                 updated.push(item);
             }
+            let groups = state.groups_for_updated(&updated);
             events.push(AgentDomainEvent::TimelineUpsert {
                 asid: asid.clone(),
                 items: updated,
+                groups,
                 seq,
             });
         }
@@ -2894,6 +3169,7 @@ mod tests {
         AgentDomainEvent::TimelineUpsert {
             asid: AgentSessionId("s".into()),
             items: vec![text_item("m:t0", "m", text)],
+            groups: Vec::new(),
             seq,
         }
     }

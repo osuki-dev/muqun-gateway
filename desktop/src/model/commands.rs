@@ -150,6 +150,11 @@ pub enum Command {
     /// The next older page of the session's history (architecture §3
     /// `earlier`).
     LoadEarlier(AgentSessionId),
+    /// Lazy-load the raw activity items inside one folded `ToolGroup`.
+    LoadTimelineGroup {
+        asid: AgentSessionId,
+        group_id: String,
+    },
     /// Search every session's content (`Update::Search`). A first page waits
     /// out the typing; a newer search cancels the one in flight.
     Search {

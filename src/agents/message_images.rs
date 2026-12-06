@@ -297,7 +297,53 @@ fn promote_uploaded_attachment_suffix(items: &mut [TimelineItem]) {
 /// Attach `image_assets` the way the HTTP egress does for the App
 /// (`attach_to_items` / `originals::attach`), for an in-process desktop that
 /// never hits `/api`. Same fields the App reads on each text part and tool row.
+fn take_nested_group_items(
+    items: &mut [TimelineItem],
+) -> (Vec<(usize, bool, usize)>, Vec<TimelineItem>) {
+    let mut layout = Vec::new();
+    let mut nested = Vec::new();
+    for (idx, item) in items.iter_mut().enumerate() {
+        if let AgentPart::ToolGroup(group) = &mut item.part {
+            let has_single = group.single_item.is_some();
+            let surfaced_len = group.surfaced.len();
+            if has_single || surfaced_len > 0 {
+                if let Some(single) = group.single_item.take() {
+                    nested.push(*single);
+                }
+                nested.append(&mut group.surfaced);
+                layout.push((idx, has_single, surfaced_len));
+            }
+        }
+    }
+    (layout, nested)
+}
+
+fn put_nested_group_items(
+    items: &mut [TimelineItem],
+    layout: Vec<(usize, bool, usize)>,
+    nested: Vec<TimelineItem>,
+) {
+    let mut iter = nested.into_iter();
+    for (idx, has_single, surfaced_len) in layout {
+        if let AgentPart::ToolGroup(group) = &mut items[idx].part {
+            if has_single {
+                group.single_item = iter.next().map(Box::new);
+            }
+            group.surfaced = iter.by_ref().take(surfaced_len).collect();
+        }
+    }
+}
+
 pub fn enrich_timeline(asid: &str, directory: Option<&str>, items: &mut [TimelineItem]) {
+    enrich_timeline_flat(asid, directory, items);
+    let (layout, mut nested) = take_nested_group_items(items);
+    if !nested.is_empty() {
+        enrich_timeline_flat(asid, directory, &mut nested);
+        put_nested_group_items(items, layout, nested);
+    }
+}
+
+fn enrich_timeline_flat(asid: &str, directory: Option<&str>, items: &mut [TimelineItem]) {
     promote_uploaded_attachment_suffix(items);
     let mut has_tool = false;
     for item in items.iter_mut() {
@@ -815,6 +861,20 @@ async fn attach_rows(
     directory: ImageDirectory<'_>,
     items: &mut [TimelineItem],
 ) {
+    attach_rows_flat(state, asid, directory, items).await;
+    let (layout, mut nested) = take_nested_group_items(items);
+    if !nested.is_empty() {
+        attach_rows_flat(state, asid, directory, &mut nested).await;
+        put_nested_group_items(items, layout, nested);
+    }
+}
+
+async fn attach_rows_flat(
+    state: &AppState,
+    asid: &str,
+    directory: ImageDirectory<'_>,
+    items: &mut [TimelineItem],
+) {
     // Same client-side recovery the App runs in `parseTimelineItem`, so HTTP
     // and Desktop both attach originals for ByPath handoffs.
     promote_uploaded_attachment_suffix(items);
@@ -931,8 +991,16 @@ pub(crate) async fn attach_to_event(state: &AppState, event: &mut AgentDomainEve
                 .message_images
                 .remember_root(&asid.0, info.directory.as_deref());
         }
-        AgentDomainEvent::TimelineUpsert { asid, items, .. } => {
+        AgentDomainEvent::TimelineUpsert {
+            asid,
+            items,
+            groups,
+            ..
+        } => {
             attach_to_items(state, &asid.0, None, items).await;
+            if !groups.is_empty() {
+                attach_to_items(state, &asid.0, None, groups).await;
+            }
         }
         _ => {}
     }

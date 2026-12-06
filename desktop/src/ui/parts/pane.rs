@@ -55,7 +55,36 @@ fn walkable(tl: &SessionTimeline) -> Vec<(String, usize)> {
         match *block {
             Block::Item(i) => {
                 let item = &tl.items[i];
-                if activity::family(item).is_some() || matches!(item.part, AgentPart::Tool(_)) {
+                if let AgentPart::ToolGroup(group) = &item.part {
+                    if !tl.flat && group.item_count == 1 {
+                        out.push((group.first_item_id.clone(), b));
+                    } else if tl.flat {
+                        if let Some(expanded) = tl.expanded_groups.get(&group.group_id) {
+                            for child in expanded {
+                                if !activity::invisible(child) {
+                                    out.push((child.id.clone(), b));
+                                }
+                            }
+                        } else if let Some(single) = group.single_item.as_deref() {
+                            out.push((single.id.clone(), b));
+                        } else {
+                            out.push((group.group_id.clone(), b));
+                        }
+                    } else {
+                        out.push((group.group_id.clone(), b));
+                        if tl.is_open(&group.group_id, false) {
+                            if let Some(expanded) = tl.expanded_groups.get(&group.group_id) {
+                                for child in expanded {
+                                    if !activity::invisible(child) {
+                                        out.push((child.id.clone(), b));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if activity::family(item).is_some()
+                    || matches!(item.part, AgentPart::Tool(_))
+                {
                     out.push((item.id.clone(), b));
                 }
             }
@@ -86,7 +115,25 @@ fn block_key(tl: &SessionTimeline, b: usize) -> Option<String> {
 }
 
 fn item<'a>(tl: &'a SessionTimeline, id: &str) -> Option<&'a TimelineItem> {
-    tl.items.iter().rev().find(|i| i.id == id)
+    if let Some(found) = tl.items.iter().rev().find(|i| i.id == id) {
+        return Some(found);
+    }
+    if let Some(found) = tl
+        .expanded_groups
+        .values()
+        .find_map(|list| list.iter().rev().find(|i| i.id == id))
+    {
+        return Some(found);
+    }
+    tl.items.iter().rev().find_map(|i| match &i.part {
+        AgentPart::ToolGroup(group) => group
+            .single_item
+            .as_deref()
+            .filter(|s| s.id == id)
+            .or_else(|| group.surfaced.iter().find(|s| s.id == id))
+            .or_else(|| group.latest.as_deref().filter(|s| s.id == id)),
+        _ => None,
+    })
 }
 
 /// Whether a row has more to show than its line.
@@ -134,12 +181,19 @@ impl UiState {
     pub fn press_row_inline(&mut self, asid: &str, id: &str, has_body: bool, tx: &mut Tx) {
         tx.blur();
         self.draft.focused = false;
+        let mut load_group = None;
         if let Some(tl) = self.timelines.get_mut(asid) {
             tl.selected = Some(id.to_string());
             if has_body {
                 tl.flip(id);
+                if tl.is_open(id, false) {
+                    load_group = tl.single_item_group_to_load(id);
+                }
                 tl.rev += 1;
             }
+        }
+        if let Some(gid) = load_group {
+            self.request_group_items(asid, &gid);
         }
         if self.inspect.as_ref().is_some_and(|i| i.asid == asid) {
             self.inspect = Some(Inspect {
@@ -158,11 +212,33 @@ impl UiState {
     pub fn toggle_group(&mut self, asid: &str, key: &str, tx: &mut Tx) {
         tx.blur();
         self.draft.focused = false;
+        let mut need_load = false;
         if let Some(tl) = self.timelines.get_mut(asid) {
             tl.flip(key);
             tl.selected = Some(key.to_string());
+            if tl.is_open(key, false) && tl.needs_group_load(key) {
+                need_load = true;
+            }
             tl.rev += 1;
         }
+        if need_load {
+            self.request_group_items(asid, key);
+        }
+    }
+
+    pub fn request_group_items(&mut self, asid: &str, group_id: &str) {
+        if let Some(tl) = self.timelines.get_mut(asid) {
+            if tl.loading_groups.contains(group_id) {
+                return;
+            }
+            tl.loading_groups.insert(group_id.to_string());
+            tl.group_errors.remove(group_id);
+            tl.rev += 1;
+        }
+        self.send(crate::model::commands::Command::LoadTimelineGroup {
+            asid: muqun_gateway::agents::AgentSessionId(asid.to_string()),
+            group_id: group_id.to_string(),
+        });
     }
 
     /// j / k: the next or previous row, revealed (and shown in the pane
@@ -232,7 +308,22 @@ impl UiState {
                 .iter()
                 .enumerate()
                 .position(|(b, block)| match *block {
-                    Block::Item(i) => &tl.items[i].id == sel,
+                    Block::Item(i) => {
+                        let it = &tl.items[i];
+                        if &it.id == sel {
+                            return true;
+                        }
+                        match &it.part {
+                            AgentPart::ToolGroup(g) => {
+                                g.first_item_id == *sel
+                                    || tl
+                                        .expanded_groups
+                                        .get(&g.group_id)
+                                        .is_some_and(|list| list.iter().any(|c| &c.id == sel))
+                            }
+                            _ => false,
+                        }
+                    }
                     Block::Group { start, end } => {
                         tl.block_key(b) == Some(sel.as_str())
                             || tl.items[start..end].iter().any(|i| &i.id == sel)
@@ -259,7 +350,7 @@ impl UiState {
         let Some(sel) = self.timelines.get(&asid).and_then(|t| t.selected.clone()) else {
             return false;
         };
-        if sel.starts_with("grp-") {
+        if sel.starts_with("grp-") || sel.starts_with("grp_") {
             self.toggle_group(&asid, &sel, tx);
             return true;
         }
@@ -299,12 +390,22 @@ impl UiState {
             .iter()
             .enumerate()
             .find_map(|(b, block)| match *block {
+                Block::Item(i) => match &tl.items[i].part {
+                    AgentPart::ToolGroup(g) if g.item_count > 1 => {
+                        let held = g.group_id == sel
+                            || tl
+                                .expanded_groups
+                                .get(&g.group_id)
+                                .is_some_and(|list| list.iter().any(|c| c.id == sel));
+                        held.then(|| g.group_id.clone())
+                    }
+                    _ => None,
+                },
                 Block::Group { start, end } => {
                     let key = tl.block_key(b)?.to_string();
                     let held = key == sel || tl.items[start..end].iter().any(|i| i.id == sel);
                     (held && tl.folds(start, end)).then_some(key)
                 }
-                _ => None,
             });
         match key {
             Some(key) => {

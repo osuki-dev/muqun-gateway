@@ -328,14 +328,10 @@ impl EventContext {
     ) {
         match self
             .mirror
-            .upsert_tool_call(asid, message_id, call_id, patch)
+            .record_tool_call(asid, message_id, call_id, patch)
             .await
         {
-            Some((seq, item)) => self.emit(AgentDomainEvent::TimelineUpsert {
-                asid: asid.clone(),
-                items: vec![item],
-                seq,
-            }),
+            Some((event, _)) => self.emit(event),
             None => {
                 tracing::debug!(asid = %asid.0, call_id, "tool event dropped: not a tool row");
             }
@@ -1943,31 +1939,24 @@ impl AgentManager {
             text_item_id(msg_id, ordinal)
         };
 
-        let seq = if event_type.ends_with(".delta") {
+        let event = if event_type.ends_with(".delta") {
             let Some(delta) = data.get("delta").and_then(Value::as_str) else {
                 return;
             };
             ctx.mirror
-                .append_text_delta(&asid, &item_id, msg_id, ordinal, delta, is_reasoning)
+                .record_text_delta(&asid, &item_id, msg_id, ordinal, delta, is_reasoning)
                 .await
         } else {
             let Some(text) = data.get("text").and_then(Value::as_str) else {
                 return;
             };
             ctx.mirror
-                .set_text_content(&asid, &item_id, msg_id, ordinal, text, is_reasoning)
+                .record_text_content(&asid, &item_id, msg_id, ordinal, text, is_reasoning)
                 .await
         };
 
-        let Some(seq) = seq else {
-            return;
-        };
-        if let Some(item) = ctx.mirror.get_timeline_item(&asid, &item_id).await {
-            ctx.emit(AgentDomainEvent::TimelineUpsert {
-                asid,
-                items: vec![item],
-                seq,
-            });
+        if let Some(event) = event {
+            ctx.emit(event);
         }
     }
 

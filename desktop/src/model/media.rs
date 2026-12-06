@@ -116,37 +116,48 @@ fn wanted_url(asset: &MessageImageAsset) -> Option<&str> {
 pub fn missing(items: &[TimelineItem]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for item in items {
-        let assets = item.image_assets.iter().flatten();
-        // Bare attachments only where the gateway described no assets.
-        let attached = item
-            .attachments
-            .iter()
-            .flatten()
-            .filter(|a| item.image_assets.is_none() && file_name(a).is_some());
-        let has_image_assets =
-            item.image_assets.iter().flatten().any(|asset| {
-                asset.unavailable_reason.is_none() && asset.mime.starts_with("image/")
-            });
-        let tool_refs = match &item.part {
-            muqun_gateway::agents::AgentPart::Tool(call) if !has_image_assets => {
-                tool_image_refs(call)
-                    .into_iter()
-                    .filter(|r| file_name(r).is_some())
-                    .collect()
+        collect_missing_item(item, &mut out);
+        if let muqun_gateway::agents::AgentPart::ToolGroup(group) = &item.part {
+            if let Some(single) = group.single_item.as_deref() {
+                collect_missing_item(single, &mut out);
             }
-            _ => Vec::new(),
-        };
-        let urls = assets
-            .filter_map(wanted_url)
-            .chain(attached.map(String::as_str))
-            .chain(tool_refs.iter().map(String::as_str));
-        for url in urls {
-            if cached(url).is_none() && !out.iter().any(|u| u == url) {
-                out.push(url.to_string());
+            for surfaced in &group.surfaced {
+                collect_missing_item(surfaced, &mut out);
             }
         }
     }
     out
+}
+
+fn collect_missing_item(item: &TimelineItem, out: &mut Vec<String>) {
+    let assets = item.image_assets.iter().flatten();
+    // Bare attachments only where the gateway described no assets.
+    let attached = item
+        .attachments
+        .iter()
+        .flatten()
+        .filter(|a| item.image_assets.is_none() && file_name(a).is_some());
+    let has_image_assets = item
+        .image_assets
+        .iter()
+        .flatten()
+        .any(|asset| asset.unavailable_reason.is_none() && asset.mime.starts_with("image/"));
+    let tool_refs = match &item.part {
+        muqun_gateway::agents::AgentPart::Tool(call) if !has_image_assets => tool_image_refs(call)
+            .into_iter()
+            .filter(|r| file_name(r).is_some())
+            .collect(),
+        _ => Vec::new(),
+    };
+    let urls = assets
+        .filter_map(wanted_url)
+        .chain(attached.map(String::as_str))
+        .chain(tool_refs.iter().map(String::as_str));
+    for url in urls {
+        if cached(url).is_none() && !out.iter().any(|u| u == url) {
+            out.push(url.to_string());
+        }
+    }
 }
 
 /// Gateway media URLs carried by queued prompts that are not yet cached locally.

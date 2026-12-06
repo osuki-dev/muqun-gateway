@@ -351,6 +351,15 @@ impl SessionHub for DynamicHub {
         Box::pin(async move { active.earlier(asid).await })
     }
 
+    fn timeline_group<'a>(
+        &'a self,
+        asid: &'a AgentSessionId,
+        group_id: &'a str,
+    ) -> HubFuture<'a, Vec<TimelineItem>> {
+        let active = self.active();
+        Box::pin(async move { active.timeline_group(asid, group_id).await })
+    }
+
     fn prompt<'a>(&'a self, asid: &'a AgentSessionId, text: &'a str) -> HubFuture<'a, ()> {
         let active = self.active();
         Box::pin(async move { active.prompt(asid, text).await })

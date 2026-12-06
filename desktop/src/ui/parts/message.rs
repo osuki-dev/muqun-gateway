@@ -604,6 +604,7 @@ pub fn part(cx: &Tcx, item: &TimelineItem) -> El {
         }
         // Drawn by their own modules; listed for exhaustiveness.
         AgentPart::Tool(_)
+        | AgentPart::ToolGroup(_)
         | AgentPart::Approval { .. }
         | AgentPart::Form { .. }
         | AgentPart::Diff { .. }

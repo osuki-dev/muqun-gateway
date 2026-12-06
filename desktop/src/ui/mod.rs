@@ -1188,8 +1188,30 @@ impl UiState {
     /// Every open timeline follows the "Group tool calls" setting.
     fn sync_tool_grouping(&mut self) {
         let flat = self.cfg.general.flat_tool_calls;
-        for tl in self.timelines.values_mut() {
+        let mut to_load: Vec<(String, String)> = Vec::new();
+        for (asid, tl) in &mut self.timelines {
             tl.set_flat(flat);
+            if flat {
+                let gids: Vec<String> = tl
+                    .items
+                    .iter()
+                    .filter_map(|i| match &i.part {
+                        muqun_gateway::agents::AgentPart::ToolGroup(g)
+                            if g.single_item.is_none() =>
+                        {
+                            Some(g.group_id.clone())
+                        }
+                        _ => None,
+                    })
+                    .filter(|gid| tl.needs_group_load(gid))
+                    .collect();
+                for gid in gids {
+                    to_load.push((asid.clone(), gid));
+                }
+            }
+        }
+        for (asid, gid) in to_load {
+            self.request_group_items(&asid, &gid);
         }
     }
 
@@ -2581,6 +2603,40 @@ impl UiState {
                     }
                     muqun_gateway::agents::AgentPart::System { text, description } => {
                         contains(text) || description.as_ref().is_some_and(|d| contains(d))
+                    }
+                    muqun_gateway::agents::AgentPart::ToolGroup(group) => {
+                        let item_matches =
+                            |child: &muqun_gateway::agents::TimelineItem| match &child.part {
+                                muqun_gateway::agents::AgentPart::Reasoning { text, .. } => {
+                                    prose_matches(text)
+                                }
+                                muqun_gateway::agents::AgentPart::Tool(tool) => {
+                                    contains(&tool.name)
+                                        || tool.title.as_ref().is_some_and(|t| contains(t))
+                                        || contains(&tool.input.to_string())
+                                        || tool
+                                            .output
+                                            .as_ref()
+                                            .is_some_and(|o| contains(&o.to_string()))
+                                }
+                                muqun_gateway::agents::AgentPart::Shell {
+                                    command, output, ..
+                                } => {
+                                    contains(command)
+                                        || output.as_ref().is_some_and(|text| contains(text))
+                                }
+                                muqun_gateway::agents::AgentPart::Diff { file, diff } => {
+                                    contains(file) || contains(diff)
+                                }
+                                _ => false,
+                            };
+                        group.single_item.as_deref().is_some_and(item_matches)
+                            || group.latest.as_deref().is_some_and(item_matches)
+                            || group.surfaced.iter().any(item_matches)
+                            || tl
+                                .expanded_groups
+                                .get(&group.group_id)
+                                .is_some_and(|list| list.iter().any(item_matches))
                     }
                     _ => false,
                 };
@@ -4525,6 +4581,20 @@ impl UiState {
                         tl.prepend(items, exhausted);
                     }
                 }
+                Update::TimelineGroupLoaded {
+                    asid,
+                    group_id,
+                    result,
+                } => {
+                    if let Ok(ref items) = result {
+                        if self.timelines.contains_key(&asid) {
+                            self.remember_timeline_lineage(&asid, items);
+                        }
+                    }
+                    if let Some(tl) = self.timelines.get_mut(&asid) {
+                        tl.on_group_loaded(group_id, result);
+                    }
+                }
                 Update::Composer(update) => self.on_composer(*update),
                 Update::Theme(update) => self.on_theme(*update),
                 Update::Directories(found) => self.directories.extend(found),
@@ -5166,7 +5236,10 @@ impl UiState {
             |s: &Self, asid: &AgentSessionId| s.selected.as_deref() == Some(asid.0.as_str());
         match event {
             AgentDomainEvent::TimelineUpsert {
-                asid, mut items, ..
+                asid,
+                mut items,
+                mut groups,
+                ..
             } => {
                 if !self.timelines.contains_key(&asid.0) {
                     return;
@@ -5188,10 +5261,28 @@ impl UiState {
                     muqun_gateway::agents::message_images::enrich_timeline(
                         &asid.0, directory, &mut items,
                     );
+                    if !groups.is_empty() {
+                        muqun_gateway::agents::message_images::enrich_timeline(
+                            &asid.0,
+                            directory,
+                            &mut groups,
+                        );
+                    }
                 }
                 self.remember_timeline_lineage(&asid.0, &items);
+                if !groups.is_empty() {
+                    self.remember_timeline_lineage(&asid.0, &groups);
+                }
+                let mut open_unloaded_gid = None;
                 if let Some(tl) = self.timelines.get_mut(&asid.0) {
-                    tl.upsert(items);
+                    tl.upsert_with_groups(items, groups);
+                    open_unloaded_gid = tl
+                        .flipped
+                        .iter()
+                        .find_map(|k| tl.needs_group_load(k).then(|| k.clone()));
+                }
+                if let Some(gid) = open_unloaded_gid {
+                    self.request_group_items(&asid.0, &gid);
                 }
                 self.echo_rows(&asid.0);
             }

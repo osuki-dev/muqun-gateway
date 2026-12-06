@@ -460,12 +460,38 @@ pub(super) fn locate(
     item_id: &str,
     message_id: &str,
 ) -> Option<String> {
+    let matches_group =
+        |it: &muqun_gateway::agents::TimelineItem,
+         hit: &dyn Fn(&muqun_gateway::agents::TimelineItem) -> bool| {
+            if hit(it) {
+                return true;
+            }
+            if let muqun_gateway::agents::AgentPart::ToolGroup(group) = &it.part {
+                if (!item_id.is_empty()
+                    && (group.first_item_id == item_id || group.last_item_id == item_id))
+                    || group.single_item.as_deref().is_some_and(hit)
+                    || group.latest.as_deref().is_some_and(hit)
+                    || group.surfaced.iter().any(hit)
+                    || tl
+                        .expanded_groups
+                        .get(&group.group_id)
+                        .is_some_and(|list| list.iter().any(hit))
+                {
+                    return true;
+                }
+            }
+            false
+        };
     let find = |hit: &dyn Fn(&muqun_gateway::agents::TimelineItem) -> bool| {
         tl.blocks
             .iter()
             .enumerate()
             .find_map(|(b, block)| match *block {
-                Block::Item(i) => tl.items.get(i).filter(|it| hit(it)).map(|it| it.id.clone()),
+                Block::Item(i) => tl
+                    .items
+                    .get(i)
+                    .filter(|it| matches_group(it, hit))
+                    .map(|it| it.id.clone()),
                 Block::Group { start, end } => tl
                     .items
                     .get(start..end)

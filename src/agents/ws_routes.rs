@@ -154,14 +154,18 @@ pub(crate) struct HistoryRequest {
     pub operation: String,
     pub limit: Option<usize>,
     pub if_seq: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::routes::deserialize_bool_param")]
     pub retained: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::routes::deserialize_bool_param")]
     pub refresh: bool,
+    #[serde(default, deserialize_with = "super::routes::deserialize_bool_param")]
+    pub grouped: bool,
     #[serde(default)]
     pub after: u64,
     #[serde(default)]
     pub cursor: Option<String>,
+    #[serde(default)]
+    pub group_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -214,12 +218,16 @@ impl ClientFrame {
                 validate_asid(&request.asid)?;
                 validate_asid(&request.request_id)?;
                 if request.request_id.len() > 128
-                    || !["snapshot", "earlier", "delta", "window", "page"]
+                    || !["snapshot", "earlier", "delta", "window", "page", "group"]
                         .contains(&request.operation.as_str())
                     || request
                         .cursor
                         .as_ref()
                         .is_some_and(|c| c.is_empty() || c.len() > 4096)
+                    || request.group_id.as_ref().is_some_and(|g| {
+                        g.is_empty() || g.len() > 4096 || g.chars().any(char::is_control)
+                    })
+                    || (request.operation == "group" && request.group_id.is_none())
                     || request.after > 9_007_199_254_740_991
                 {
                     return Err(FrameError::InvalidFrame);

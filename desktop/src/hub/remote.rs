@@ -672,8 +672,16 @@ impl RemoteHub {
         asid: &AgentSessionId,
         query: &[(&str, &str)],
     ) -> Result<AgentSessionSnapshot, HubError> {
+        let grouped = self
+            .has_capability(super::TIMELINE_GROUPS_CAPABILITY)
+            .await
+            .unwrap_or(false);
+        let mut pairs = query.to_vec();
+        if grouped && !pairs.iter().any(|(k, _)| *k == "grouped") {
+            pairs.push(("grouped", "1"));
+        }
         let mut json = self
-            .session_call(Method::GET, asid, &["timeline", "window"], query, None)
+            .session_call(Method::GET, asid, &["timeline", "window"], &pairs, None)
             .await?;
         // Taken, not cloned: a long session's window is tens of megabytes.
         let data = json.get_mut("data").map(Value::take).unwrap_or(Value::Null);
@@ -1458,19 +1466,30 @@ impl SessionHub for RemoteHub {
 
     fn earlier<'a>(&'a self, asid: &'a AgentSessionId) -> HubFuture<'a, Vec<TimelineItem>> {
         Box::pin(async move {
+            let grouped = self
+                .has_capability(super::TIMELINE_GROUPS_CAPABILITY)
+                .await
+                .unwrap_or(false);
             let cursor = self.cursors.lock().unwrap().get(&asid.0).cloned();
             let (json, paged) = match cursor {
-                Some(cursor) => (
-                    self.session_call(
-                        Method::POST,
-                        asid,
-                        &["timeline", "page"],
-                        &[],
-                        Some(json!({"cursor": cursor})),
+                Some(cursor) => {
+                    let body = if grouped {
+                        json!({"cursor": cursor, "grouped": true})
+                    } else {
+                        json!({"cursor": cursor})
+                    };
+                    (
+                        self.session_call(
+                            Method::POST,
+                            asid,
+                            &["timeline", "page"],
+                            &[],
+                            Some(body),
+                        )
+                        .await?,
+                        true,
                     )
-                    .await?,
-                    true,
-                ),
+                }
                 None => (
                     self.session_call(Method::POST, asid, &["timeline", "earlier"], &[], None)
                         .await?,
@@ -1486,6 +1505,47 @@ impl SessionHub for RemoteHub {
                     None => cursors.remove(&asid.0),
                 };
             }
+            let mut items: Vec<TimelineItem> = decode(
+                data.get_mut("items")
+                    .map(Value::take)
+                    .unwrap_or(Value::Null),
+            )?;
+            if self.is_loopback() {
+                let directory = self.snapshot_directory(asid).await;
+                muqun_gateway::agents::message_images::enrich_timeline(
+                    &asid.0,
+                    directory.as_deref(),
+                    &mut items,
+                );
+            }
+            Ok(items)
+        })
+    }
+
+    fn timeline_group<'a>(
+        &'a self,
+        asid: &'a AgentSessionId,
+        group_id: &'a str,
+    ) -> HubFuture<'a, Vec<TimelineItem>> {
+        Box::pin(async move {
+            if !self
+                .has_capability(super::TIMELINE_GROUPS_CAPABILITY)
+                .await?
+            {
+                return Err(HubError::Agent(AgentError::Unsupported(
+                    "agent_timeline_groups_v1".into(),
+                )));
+            }
+            let mut json = self
+                .session_call(
+                    Method::GET,
+                    asid,
+                    &["timeline", "groups", group_id],
+                    &[],
+                    None,
+                )
+                .await?;
+            let mut data = json.get_mut("data").map(Value::take).unwrap_or(Value::Null);
             let mut items: Vec<TimelineItem> = decode(
                 data.get_mut("items")
                     .map(Value::take)
@@ -2579,9 +2639,17 @@ impl SessionHub for RemoteHub {
         after: u64,
     ) -> HubFuture<'a, TimelineCatchUp> {
         Box::pin(async move {
+            let grouped = self
+                .has_capability(super::TIMELINE_GROUPS_CAPABILITY)
+                .await
+                .unwrap_or(false);
             let after = after.to_string();
+            let mut query = vec![("after", after.as_str())];
+            if grouped {
+                query.push(("grouped", "1"));
+            }
             let json = self
-                .session_call(Method::GET, asid, &["timeline"], &[("after", &after)], None)
+                .session_call(Method::GET, asid, &["timeline"], &query, None)
                 .await?;
             let data = json.get("data").cloned().unwrap_or(Value::Null);
             let mut items: Vec<TimelineItem> = decode(
@@ -5349,6 +5417,174 @@ mod tests {
         let kw_comp = hub.directories("osuki").await.unwrap();
         assert_eq!(kw_comp.directories.len(), 1);
         assert_eq!(kw_comp.directories[0].path, "/home/ryu/Work/osuki");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_hub_negotiates_timeline_groups_capability_for_window_page_delta_and_group_detail(
+    ) {
+        let (url, server) = spawn_http_mock(|method, path, body| async move {
+            match (method.as_str(), path.as_str()) {
+                ("GET", "/api/meta") => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "gatewayVersion": "0.14.2",
+                        "capabilities": ["agent_timeline_groups_v1"]
+                    })
+                    .to_string(),
+                ),
+                ("GET", "/api/agent-sessions/s1/timeline/window?grouped=1") => (
+                    200,
+                    json!({
+                        "data": {
+                            "info": {
+                                "asid": "s1",
+                                "agent_id": "opencode",
+                                "title": "Grouped",
+                                "status": "idle",
+                                "updated_ms": 1
+                            },
+                            "timeline": [{
+                                "id": "grp_t1",
+                                "message_id": "m1",
+                                "role": "assistant",
+                                "seq": 5,
+                                "updated_ms": 10,
+                                "ordinal": 0,
+                                "part": {
+                                    "type": "tool_group",
+                                    "group_id": "grp_t1",
+                                    "first_item_id": "t1",
+                                    "last_item_id": "t2",
+                                    "sort_rank": 2,
+                                    "calls": 2,
+                                    "thoughts": 0,
+                                    "item_count": 2,
+                                    "failed": 0
+                                }
+                            }],
+                            "permissions": [],
+                            "forms": [],
+                            "inbox": [],
+                            "seq": 5,
+                            "history_cursor": "cur-1"
+                        }
+                    })
+                    .to_string(),
+                ),
+                ("POST", "/api/agent-sessions/s1/timeline/page") => {
+                    let parsed: Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(parsed["cursor"], "cur-1");
+                    assert_eq!(parsed["grouped"], true);
+                    (
+                        200,
+                        json!({
+                            "data": {
+                                "items": [{
+                                    "id": "u0",
+                                    "message_id": "m0",
+                                    "role": "user",
+                                    "seq": 1,
+                                    "updated_ms": 1,
+                                    "ordinal": 0,
+                                    "part": { "type": "text", "text": "Hello" }
+                                }],
+                                "history_cursor": null,
+                                "exhausted": true
+                            }
+                        })
+                        .to_string(),
+                    )
+                }
+                ("GET", "/api/agent-sessions/s1/timeline?after=5&grouped=1") => (
+                    200,
+                    json!({
+                        "data": {
+                            "items": [],
+                            "resync": false,
+                            "latest_seq": 5
+                        }
+                    })
+                    .to_string(),
+                ),
+                ("GET", "/api/agent-sessions/s1/timeline/groups/grp_t1") => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "data": {
+                            "group_id": "grp_t1",
+                            "items": [
+                                {
+                                    "id": "t1",
+                                    "message_id": "m1",
+                                    "role": "assistant",
+                                    "seq": 4,
+                                    "updated_ms": 9,
+                                    "ordinal": 0,
+                                    "part": {
+                                        "type": "tool",
+                                        "id": "c1",
+                                        "name": "read_file",
+                                        "input": {"path": "a.rs"},
+                                        "state": "completed",
+                                        "status": "completed"
+                                    }
+                                },
+                                {
+                                    "id": "t2",
+                                    "message_id": "m1",
+                                    "role": "assistant",
+                                    "seq": 5,
+                                    "updated_ms": 10,
+                                    "ordinal": 1,
+                                    "part": {
+                                        "type": "tool",
+                                        "id": "c2",
+                                        "name": "read_file",
+                                        "input": {"path": "b.rs"},
+                                        "state": "completed",
+                                        "status": "completed"
+                                    }
+                                }
+                            ]
+                        }
+                    })
+                    .to_string(),
+                ),
+                _ => (404, json!({"error": {"message": path}}).to_string()),
+            }
+        })
+        .await;
+
+        let hub = RemoteHub::for_gateway(LocalGateway {
+            url,
+            token: "tok".into(),
+            device_id: None,
+            transport_key: None,
+        })
+        .unwrap();
+        let asid = AgentSessionId("s1".into());
+
+        let snap = hub.snapshot(&asid).await.unwrap();
+        assert_eq!(snap.timeline.len(), 1);
+        assert!(matches!(
+            snap.timeline[0].part,
+            muqun_gateway::agents::AgentPart::ToolGroup(_)
+        ));
+
+        let older = hub.earlier(&asid).await.unwrap();
+        assert_eq!(older.len(), 1);
+        assert_eq!(older[0].id, "u0");
+
+        let delta = hub.timeline_after(&asid, 5).await.unwrap();
+        assert!(!delta.resync);
+
+        let raw_group = hub.timeline_group(&asid, "grp_t1").await.unwrap();
+        assert_eq!(raw_group.len(), 2);
+        assert_eq!(raw_group[0].id, "t1");
+        assert_eq!(raw_group[1].id, "t2");
 
         server.abort();
     }

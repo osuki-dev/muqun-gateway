@@ -60,11 +60,15 @@ impl SessionState {
     }
 
     fn encode_cursor(&self, item: &TimelineItem, snapshot_revision: Option<u64>) -> String {
+        self.encode_cursor_id(&item.id, snapshot_revision)
+    }
+
+    fn encode_cursor_id(&self, anchor_id: &str, snapshot_revision: Option<u64>) -> String {
         let cursor = Cursor {
             session: self.info.asid.0.clone(),
             epoch: self.history_epoch.clone(),
             generation: self.history_removal_generation,
-            anchor: item.id.clone(),
+            anchor: anchor_id.to_owned(),
             snapshot_revision,
         };
         // This concrete struct contains only strings and an integer.
@@ -266,6 +270,285 @@ impl MemoryMirror {
             .next()
             .is_none_or(|first| first.id == oldest_page_item_id);
         reached
+    }
+
+    /// `(raw_items, grouped_blocks, oldest_visible_is_activity)` diagnostics
+    /// for `agent_timeline_groups_v1` window pre-paging.
+    pub(crate) async fn grouped_density(
+        &self,
+        asid: &AgentSessionId,
+        plumbing: crate::tasks::transcript::Plumbing,
+    ) -> Option<(usize, usize, bool)> {
+        use crate::agents::domain::{display_class, TimelineDisplayClass};
+        let sessions = self.sessions.read().await;
+        let state = sessions.get(asid)?;
+        let raw_len = state.timeline.len();
+        if plumbing.task {
+            let mut cleaned: Vec<TimelineItem> = state.timeline.ordered().cloned().collect();
+            crate::tasks::transcript::hide_in_items(&mut cleaned, plumbing);
+            let blocks = count_visible_blocks(&cleaned);
+            let oldest_is_activity = cleaned
+                .iter()
+                .map(display_class)
+                .find(|c| *c != TimelineDisplayClass::Invisible)
+                .is_some_and(|c| c == TimelineDisplayClass::Activity);
+            return Some((raw_len, blocks, oldest_is_activity));
+        }
+        let visible_iter = || {
+            state
+                .timeline
+                .ordered()
+                .filter(|item| !crate::tasks::transcript::is_always_hidden_row(item))
+        };
+        let blocks = count_visible_blocks(visible_iter());
+        let oldest_is_activity = visible_iter()
+            .map(display_class)
+            .find(|c| *c != TimelineDisplayClass::Invisible)
+            .is_some_and(|c| c == TimelineDisplayClass::Activity);
+        Some((raw_len, blocks, oldest_is_activity))
+    }
+
+    pub(crate) async fn history_window_grouped(
+        &self,
+        asid: &AgentSessionId,
+        cursor: Option<&str>,
+        limit: usize,
+        if_seq: Option<u64>,
+        exhausted: bool,
+        plumbing: crate::tasks::transcript::Plumbing,
+    ) -> Result<HistoryWindow, AgentError> {
+        use crate::agents::domain::{
+            group_timeline_items, item_wire_bytes, raw_anchor_id, AgentPart, HARD_MAX_SLICE_BYTES,
+        };
+        let sessions = self.sessions.read().await;
+        let state = sessions.get(asid).ok_or(AgentError::HistoryCursorLost)?;
+        let decoded = cursor.map(|value| state.decode_cursor(value)).transpose()?;
+        let unchanged = if_seq == Some(state.current_seq)
+            && decoded.as_ref().and_then(|c| c.snapshot_revision) == Some(state.snapshot_state_seq);
+        let perms: Vec<_> = state.permissions.values().cloned().collect();
+
+        let (mut blocks, history_cursor) = match decoded.as_ref() {
+            Some(decoded_cursor) => {
+                let anchor = state.anchor(decoded_cursor)?;
+                if !state.timeline.contains_key(&anchor.id) {
+                    return Err(AgentError::HistoryCursorLost);
+                }
+                if unchanged {
+                    (Vec::new(), cursor.map(str::to_owned))
+                } else {
+                    let blocks = if plumbing.task {
+                        let mut cleaned: Vec<TimelineItem> =
+                            state.timeline.from(anchor).cloned().collect();
+                        crate::tasks::transcript::hide_in_items(&mut cleaned, plumbing);
+                        group_timeline_items(&cleaned, &perms)
+                    } else {
+                        group_timeline_items(
+                            state
+                                .timeline
+                                .from(anchor)
+                                .filter(|i| !crate::tasks::transcript::is_always_hidden_row(i)),
+                            &perms,
+                        )
+                    };
+                    let oldest_anchor = blocks
+                        .first()
+                        .map(raw_anchor_id)
+                        .unwrap_or(anchor.id.as_str());
+                    let next_cursor =
+                        state.encode_cursor_id(oldest_anchor, Some(state.snapshot_state_seq));
+                    (blocks, Some(next_cursor))
+                }
+            }
+            None => {
+                let mut grouped = if plumbing.task {
+                    let mut cleaned: Vec<TimelineItem> =
+                        state.timeline.ordered().cloned().collect();
+                    crate::tasks::transcript::hide_in_items(&mut cleaned, plumbing);
+                    group_timeline_items(&cleaned, &perms)
+                } else {
+                    group_timeline_items(
+                        state
+                            .timeline
+                            .ordered()
+                            .filter(|i| !crate::tasks::transcript::is_always_hidden_row(i)),
+                        &perms,
+                    )
+                };
+                if grouped.len() > limit {
+                    grouped.drain(..grouped.len() - limit);
+                } else if !exhausted
+                    && grouped.len() > 1
+                    && matches!(grouped[0].part, AgentPart::ToolGroup(_))
+                {
+                    grouped.remove(0);
+                }
+                trim_blocks_to_wire_budget(&mut grouped, HARD_MAX_SLICE_BYTES, item_wire_bytes);
+                let next_cursor = grouped.first().map(|first| {
+                    state.encode_cursor_id(raw_anchor_id(first), Some(state.snapshot_state_seq))
+                });
+                (grouped, next_cursor)
+            }
+        };
+
+        if unchanged {
+            blocks.clear();
+        }
+        Ok(HistoryWindow {
+            unchanged,
+            omit_cursor: false,
+            history_cursor,
+            snapshot: AgentSessionSnapshot {
+                info: state.info.clone(),
+                timeline: blocks,
+                permissions: perms,
+                forms: state.forms.values().cloned().collect(),
+                inbox: state.inbox.clone(),
+                seq: state.current_seq,
+            },
+        })
+    }
+
+    /// Build a grouped older history page strictly before `boundary`.
+    /// Returns `(page, total_grouped_before_boundary, oldest_before_is_group)`.
+    pub(crate) async fn history_page_grouped(
+        &self,
+        asid: &AgentSessionId,
+        cursor: &str,
+        boundary: &TimelineItem,
+        fetched: &[TimelineItem],
+        exhausted: bool,
+        plumbing: crate::tasks::transcript::Plumbing,
+    ) -> Result<(HistoryPage, usize, bool), AgentError> {
+        use crate::agents::domain::{
+            build_tool_group_from_refs, display_class, item_wire_bytes, raw_anchor_id, AgentPart,
+            TimelineDisplayClass, HARD_MAX_SLICE_BYTES,
+        };
+        let mut sessions = self.sessions.write().await;
+        let state = sessions
+            .get_mut(asid)
+            .ok_or(AgentError::HistoryCursorLost)?;
+        if state.decode_cursor(cursor)?.anchor != boundary.id {
+            return Err(AgentError::HistoryCursorLost);
+        }
+        let boundary_key = state
+            .timeline
+            .get(&boundary.id)
+            .unwrap_or(boundary)
+            .sort_key();
+        let boundary_owned = state.timeline.get(&boundary.id).unwrap_or(boundary).clone();
+        let perms: Vec<_> = state.permissions.values().cloned().collect();
+
+        let cleaned_storage: Vec<TimelineItem>;
+        let raw_refs: Vec<&TimelineItem> = if plumbing.task {
+            let mut raw: Vec<TimelineItem> =
+                state.timeline.before(&boundary_owned).cloned().collect();
+            for row in fetched {
+                if !state.timeline.contains_key(&row.id) && row.sort_key() < boundary_key {
+                    raw.push(row.clone());
+                }
+            }
+            raw.sort_unstable_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+            crate::tasks::transcript::hide_in_items(&mut raw, plumbing);
+            cleaned_storage = raw;
+            cleaned_storage.iter().collect()
+        } else {
+            let mut refs: Vec<&TimelineItem> = state
+                .timeline
+                .before(&boundary_owned)
+                .filter(|i| !crate::tasks::transcript::is_always_hidden_row(i))
+                .collect();
+            if !fetched.is_empty() {
+                refs.extend(fetched.iter().filter(|row| {
+                    !state.timeline.contains_key(&row.id)
+                        && row.sort_key() < boundary_key
+                        && !crate::tasks::transcript::is_always_hidden_row(row)
+                }));
+                refs.sort_unstable_by_key(|row| row.sort_key());
+            }
+            refs
+        };
+
+        // Collapse strictly-before-boundary items; none of these are the live
+        // session tail because `boundary` sits after them.
+        let mut grouped = Vec::new();
+        let mut run: Vec<&TimelineItem> = Vec::new();
+        for &item in &raw_refs {
+            match display_class(item) {
+                TimelineDisplayClass::Invisible => {}
+                TimelineDisplayClass::Activity => run.push(item),
+                TimelineDisplayClass::Standalone => {
+                    if !run.is_empty() {
+                        if let Some(group) = build_tool_group_from_refs(&run, &perms, false) {
+                            grouped.push(group);
+                        }
+                        run.clear();
+                    }
+                    grouped.push(item.clone());
+                }
+            }
+        }
+        if !run.is_empty() {
+            if let Some(group) = build_tool_group_from_refs(&run, &perms, false) {
+                grouped.push(group);
+            }
+        }
+
+        let total_grouped = grouped.len();
+        let oldest_is_group = grouped
+            .first()
+            .is_some_and(|b| matches!(b.part, AgentPart::ToolGroup(_)));
+
+        if grouped.len() > PAGE_ROWS {
+            grouped.drain(..grouped.len() - PAGE_ROWS);
+        } else if !exhausted && grouped.len() > 1 && oldest_is_group {
+            grouped.remove(0);
+        }
+        trim_blocks_to_wire_budget(&mut grouped, HARD_MAX_SLICE_BYTES, item_wire_bytes);
+
+        let next_cursor = if let Some(first) = grouped.first() {
+            let anchor_id = raw_anchor_id(first);
+            if !state.timeline.contains_key(anchor_id) {
+                if let Some(&raw_anchor) = raw_refs.iter().find(|r| r.id == anchor_id) {
+                    state.history_frontier = Some(raw_anchor.clone());
+                }
+            }
+            state.encode_cursor_id(anchor_id, None)
+        } else {
+            cursor.to_owned()
+        };
+
+        Ok((
+            HistoryPage {
+                history_cursor: Some(next_cursor),
+                exhausted: exhausted && grouped.is_empty(),
+                items: grouped,
+            },
+            total_grouped,
+            oldest_is_group,
+        ))
+    }
+}
+
+fn trim_blocks_to_wire_budget(
+    blocks: &mut Vec<TimelineItem>,
+    max_bytes: usize,
+    wire_bytes: fn(&TimelineItem) -> usize,
+) {
+    if blocks.len() <= 1 {
+        return;
+    }
+    let mut kept_from = blocks.len();
+    let mut bytes = 0usize;
+    for (idx, item) in blocks.iter().enumerate().rev() {
+        let next = bytes.saturating_add(wire_bytes(item));
+        if kept_from < blocks.len() && next > max_bytes {
+            break;
+        }
+        bytes = next;
+        kept_from = idx;
+    }
+    if kept_from > 0 {
+        blocks.drain(..kept_from);
     }
 }
 

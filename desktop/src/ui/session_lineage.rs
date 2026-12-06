@@ -373,38 +373,58 @@ impl UiState {
             .is_some_and(|info| self.is_subagent_session(info))
             || self.subagent_context(ancestor).is_some();
         for item in items {
-            if let AgentPart::Tool(call) = &item.part {
-                if let Some(child) = &call.child_session_id {
-                    // Collab tools inside a subagent (e.g. sendInput / wait / message)
-                    // may reference the parent or sibling thread; only spawn operations
-                    // inside a subagent can establish new parent→child lineage.
-                    if ancestor_is_subagent {
-                        let op = call
-                            .input
-                            .get("operation")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or_default();
-                        if !op.is_empty() && !op.to_ascii_lowercase().contains("spawn") {
-                            continue;
-                        }
-                    }
-                    // Never demote a known root session that already owns children.
-                    let child_is_known_root = self
-                        .session_by_id(child)
-                        .is_some_and(|info| !child_metadata(info))
-                        && self
-                            .lineage_computer(child, Some(ancestor))
-                            .is_some_and(|comp| {
-                                self.cfg.ui.subagent_contexts.iter().any(|ctx| {
-                                    ctx.computer == comp
-                                        && ctx.ancestor.as_deref() == Some(child.as_str())
-                                })
-                            });
-                    if child_is_known_root {
-                        continue;
-                    }
-                    self.remember_subagent_context(child, Some(ancestor));
+            self.remember_item_lineage(ancestor, ancestor_is_subagent, item);
+            if let AgentPart::ToolGroup(group) = &item.part {
+                if let Some(single) = group.single_item.as_deref() {
+                    self.remember_item_lineage(ancestor, ancestor_is_subagent, single);
                 }
+                if let Some(latest) = group.latest.as_deref() {
+                    self.remember_item_lineage(ancestor, ancestor_is_subagent, latest);
+                }
+                for surfaced in &group.surfaced {
+                    self.remember_item_lineage(ancestor, ancestor_is_subagent, surfaced);
+                }
+            }
+        }
+    }
+
+    fn remember_item_lineage(
+        &mut self,
+        ancestor: &str,
+        ancestor_is_subagent: bool,
+        item: &TimelineItem,
+    ) {
+        if let AgentPart::Tool(call) = &item.part {
+            if let Some(child) = &call.child_session_id {
+                // Collab tools inside a subagent (e.g. sendInput / wait / message)
+                // may reference the parent or sibling thread; only spawn operations
+                // inside a subagent can establish new parent→child lineage.
+                if ancestor_is_subagent {
+                    let op = call
+                        .input
+                        .get("operation")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    if !op.is_empty() && !op.to_ascii_lowercase().contains("spawn") {
+                        return;
+                    }
+                }
+                // Never demote a known root session that already owns children.
+                let child_is_known_root = self
+                    .session_by_id(child)
+                    .is_some_and(|info| !child_metadata(info))
+                    && self
+                        .lineage_computer(child, Some(ancestor))
+                        .is_some_and(|comp| {
+                            self.cfg.ui.subagent_contexts.iter().any(|ctx| {
+                                ctx.computer == comp
+                                    && ctx.ancestor.as_deref() == Some(child.as_str())
+                            })
+                        });
+                if child_is_known_root {
+                    return;
+                }
+                self.remember_subagent_context(child, Some(ancestor));
             }
         }
     }
