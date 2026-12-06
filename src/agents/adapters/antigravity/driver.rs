@@ -91,14 +91,21 @@ impl AcpProvider for AntigravityProvider {
         });
     }
     fn account_limits_with_state<'a>(
-        _binary: &'a str,
+        binary: &'a str,
         _directory: &'a str,
         store: &'a ObservedLimitsStore,
         signin_failure: Option<u64>,
         stop: &'a CancellationToken,
     ) -> AgentFuture<'a, AccountLimits> {
         Box::pin(async move {
-            Ok(super::account_limits::read_account_limits(store, signin_failure, stop, None).await)
+            Ok(super::account_limits::read_account_limits(
+                Some(binary),
+                store,
+                signin_failure,
+                stop,
+                None,
+            )
+            .await)
         })
     }
     fn signed_in_account<'a>(stop: &'a CancellationToken) -> AgentFuture<'a, Option<u64>> {

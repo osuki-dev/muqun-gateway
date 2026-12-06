@@ -179,4 +179,4 @@ cannot be seen.
 | Session listing without a process | Native index | Implemented |
 | History | `session/load` replay | Implemented |
 | Idle retirement | Native conversation store | Implemented |
-| Account limits | Official `aicode.googleapis.com/v1alpha:fetchQuotaStatus` + `cloudcode-pa.googleapis.com/v1internal:loadCodeAssist` (`retrieveUserQuotaSummary` fallback), merged with live ACP `_meta.antigravity.tier` and quota-reset countdowns | Implemented (5h & weekly model-group quota windows, reset dates, plan tier, Google One AI credits, banked resets, and offline ACP fallback) |
+| Account limits | Official `agy usage --json` CLI, merged with live ACP `_meta.antigravity.tier` and quota-reset countdowns | Implemented (5h & weekly model-group quota windows, reset dates, plan tier, and offline ACP fallback) |
