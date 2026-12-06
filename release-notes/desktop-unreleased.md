@@ -13,6 +13,9 @@
 
 Notes below about the terminal daemon describe earlier previews; that daemon no longer exists.
 
+- **Server-side timeline tool-call grouping (`agent_timeline_groups_v1`) and OpenAI/Codex `sandbox:` file links**:
+  - **Gateway-grouped timelines & lazy expansion**: Desktop negotiates `grouped=1` / `grouped: true` against Gateways advertising `agent_timeline_groups_v1`, rendering compact server-aggregated `tool_group` rows (with 1-item runs unwrapped inline as plain rows, O(1) live `groups` updates, and on-demand `timeline_group` expansion on click) so heavy 100+ tool-call turns open instantly and never split across history pages.
+  - **OpenAI/Codex `sandbox:` local file links**: Clicking Markdown links or file chips using OpenAI/Codex's `sandbox:` URI prefix (`sandbox:/…`, `sandbox:///…`, `sandbox:~/…`) resolves and opens the local or linked-computer file identically to `file://`.
 - **Rune `40eb4ae5` sync, background Git Commit & Push, folder autocomplete & keyword search, Shepherd orchestration UI, and Wayland/split-pane polish**:
   - **Synced Rune UI engine to `anomalyco/rune@40eb4ae5`** (`ryuhzk/rune@1da936d5`), scoping Linux Wayland backdrop blur to individual panels (`sidebar`, `card-floor`, `tile`, `right-panel`) so see-through `split_gap` strips stay sharp and unblurred with clean rounded corners and unclipped top split-tile headers.
   - **Background ephemeral-session Git `Commit` & `Commit & Push`**: Clicking `Commit` or `Commit & Push` in the Git panel now generates a convention-matching commit message in a hidden ephemeral session (automatically downshifted to minimal/low reasoning effort with compact source-focused diff context), destroys the temporary session immediately, and commits/pushes deterministically without touching the active conversation or composer draft.
