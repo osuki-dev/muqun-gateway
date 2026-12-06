@@ -831,7 +831,7 @@ fn session_children_block(
                     })
                     .truncate(),
             );
-        let item = k.interactive(item);
+        let item = k.interactive(item).control_click_presses();
         list = list.child(item.on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
             let mods = tx.mods();
             if mods.ctrl || mods.cmd || mods.alt || mods.shift {
@@ -1017,6 +1017,7 @@ fn session_row(
     })
     .on_double_click(move |s: &mut UiState, _: &mut Tx| start_rename(s, &rename_comp, &rename_id))
     .build(&row_k)
+    .control_click_presses()
     .key(if is_active_computer {
         format!("session-{asid}")
     } else {

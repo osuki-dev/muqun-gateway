@@ -225,7 +225,7 @@ mod real_core {
         let ready_file = scratch.path().join("ready");
 
         let py_cmd = format!(
-            "python3 -c 'import os,sys,termios,tty; fd=sys.stdin.fileno(); old=termios.tcgetattr(fd); tty.setraw(fd); open({:?},\"w\").write(\"ok\"); buf=bytearray()\nwhile b\"DONE\" not in buf:\n  buf.extend(os.read(fd, 256))\ntermios.tcsetattr(fd, termios.TCSADRAIN, old); open({:?},\"w\").write(bytes(buf).hex())'\r",
+            "python3 -c 'import os,pathlib,sys,termios,tty; fd=sys.stdin.fileno(); old=termios.tcgetattr(fd); tty.setraw(fd); r=pathlib.Path({:?}); rt=r.with_suffix(\".tmp\"); rt.write_text(\"ok\"); os.replace(rt,r); buf=bytearray()\nwhile b\"DONE\" not in buf:\n  buf.extend(os.read(fd, 256))\ntermios.tcsetattr(fd, termios.TCSADRAIN, old); o=pathlib.Path({:?}); ot=o.with_suffix(\".tmp\"); ot.write_text(bytes(buf).hex()); os.replace(ot,o)'\r",
             ready_file.to_string_lossy(),
             out_file.to_string_lossy()
         );
@@ -235,7 +235,7 @@ mod real_core {
             .unwrap();
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while !ready_file.exists() {
+        while !std::fs::read_to_string(&ready_file).is_ok_and(|s| s == "ok") {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "raw reader in PTY did not start"
@@ -264,15 +264,18 @@ mod real_core {
         .collect();
         backend.send_keys(&pane, &seq).await.unwrap();
 
-        while !out_file.exists() {
+        let got_hex = loop {
+            if let Ok(hex) = std::fs::read_to_string(&out_file) {
+                if !hex.is_empty() {
+                    break hex;
+                }
+            }
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "raw reader in PTY did not finish"
             );
             tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-
-        let got_hex = std::fs::read_to_string(&out_file).unwrap();
+        };
         let expected: Vec<u8> = [
             &b" "[..],
             &b" "[..],

@@ -111,12 +111,12 @@ opt-level = 3
 
 # Rune platform patches, pinned with the UI framework.
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/ryuhzk/rune", rev = "1da936d54c72fe781cb03614c5bc0edf34209396" }
-naga = { git = "https://github.com/ryuhzk/rune", rev = "1da936d54c72fe781cb03614c5bc0edf34209396" }
-winit = { git = "https://github.com/ryuhzk/rune", rev = "1da936d54c72fe781cb03614c5bc0edf34209396" }
-sctk-adwaita = { git = "https://github.com/ryuhzk/rune", rev = "1da936d54c72fe781cb03614c5bc0edf34209396" }
-parley_engine = { git = "https://github.com/ryuhzk/rune", rev = "1da936d54c72fe781cb03614c5bc0edf34209396" }
-accesskit_windows = { git = "https://github.com/ryuhzk/rune", rev = "1da936d54c72fe781cb03614c5bc0edf34209396" }
-accesskit_atspi_common = { git = "https://github.com/ryuhzk/rune", rev = "1da936d54c72fe781cb03614c5bc0edf34209396" }
-accesskit_unix = { git = "https://github.com/ryuhzk/rune", rev = "1da936d54c72fe781cb03614c5bc0edf34209396" }
-accesskit_macos = { git = "https://github.com/ryuhzk/rune", rev = "1da936d54c72fe781cb03614c5bc0edf34209396" }
+wgpu-hal = { git = "https://github.com/ryuhzk/rune", rev = "99dbf7315ad006b0a2c9b3b6c5b3914eee18029e" }
+naga = { git = "https://github.com/ryuhzk/rune", rev = "99dbf7315ad006b0a2c9b3b6c5b3914eee18029e" }
+winit = { git = "https://github.com/ryuhzk/rune", rev = "99dbf7315ad006b0a2c9b3b6c5b3914eee18029e" }
+sctk-adwaita = { git = "https://github.com/ryuhzk/rune", rev = "99dbf7315ad006b0a2c9b3b6c5b3914eee18029e" }
+parley_engine = { git = "https://github.com/ryuhzk/rune", rev = "99dbf7315ad006b0a2c9b3b6c5b3914eee18029e" }
+accesskit_windows = { git = "https://github.com/ryuhzk/rune", rev = "99dbf7315ad006b0a2c9b3b6c5b3914eee18029e" }
+accesskit_atspi_common = { git = "https://github.com/ryuhzk/rune", rev = "99dbf7315ad006b0a2c9b3b6c5b3914eee18029e" }
+accesskit_unix = { git = "https://github.com/ryuhzk/rune", rev = "99dbf7315ad006b0a2c9b3b6c5b3914eee18029e" }
+accesskit_macos = { git = "https://github.com/ryuhzk/rune", rev = "99dbf7315ad006b0a2c9b3b6c5b3914eee18029e" }
