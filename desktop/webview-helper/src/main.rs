@@ -1,12 +1,4 @@
 use serde_json::Value;
-use std::{
-    io::{self, Write},
-    sync::{
-        Arc,
-        atomic::{AtomicU8, Ordering},
-        mpsc,
-    },
-};
 
 /// GTK allocates in its monitor's integer scale. WebKit zoom reconciles it
 /// with the owning Rune window (which can also have a fractional scale).
@@ -62,83 +54,58 @@ mod draft;
 mod frames;
 #[cfg(target_os = "linux")]
 mod input;
+#[cfg(unix)]
+mod ipc;
 #[cfg(target_os = "macos")]
 mod macos;
 mod navigation;
 
-fn spawn_writer(idle: Arc<AtomicU8>) -> mpsc::SyncSender<Vec<u8>> {
-    // Only the writer owns the previous frame. The capture loop backs off
-    // after repeated identical images, and resumes immediately on host input.
-    let (pixels, writer) = mpsc::sync_channel::<Vec<u8>>(1);
-    std::thread::spawn(move || {
-        let mut out = io::stdout().lock();
-        let mut previous = Vec::new();
-        for frame in writer {
-            let metadata = frame.starts_with(&[0; 4]);
-            if !metadata && frame == previous {
-                let old = idle.load(Ordering::Relaxed);
-                let _ = idle.compare_exchange(
-                    old,
-                    old.saturating_add(1),
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                );
-                continue;
-            }
-            if out.write_all(&frame).and_then(|_| out.flush()).is_err() {
-                return;
-            }
-            if !metadata {
-                idle.store(0, Ordering::Relaxed);
-                previous = frame;
-            }
-        }
-    });
-    pixels
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let read = io::stdin();
-    let mut start = String::new();
-    read.read_line(&mut start)?;
-    let event: Value = serde_json::from_str(&start)?;
-    let url = event["url"].as_str().ok_or("Expected URL")?.to_owned();
-    let uri = url::Url::parse(&url)?;
-    let browser = event["mode"] == "browser";
-    if event["type"] != "open"
-        || !navigation::allowed(&uri, None)
-        || (!browser && (uri.scheme() != "http" || uri.host_str() != Some("127.0.0.1")))
+    #[cfg(unix)]
     {
-        return Err("Expected a local panel".into());
-    }
-    let idle = Arc::new(AtomicU8::new(0));
-    let pixels = spawn_writer(Arc::clone(&idle));
+        use std::io::BufRead;
+        let (ipc, mut reader) = ipc::open_from_args_or_env()?;
+        let mut start = String::new();
+        reader.read_line(&mut start)?;
+        let event: Value = serde_json::from_str(&start)?;
+        let url = event["url"].as_str().ok_or("Expected URL")?.to_owned();
+        let uri = url::Url::parse(&url)?;
+        let browser = event["mode"] == "browser";
+        if event["type"] != "open"
+            || !navigation::allowed(&uri, None)
+            || (!browser && (uri.scheme() != "http" || uri.host_str() != Some("127.0.0.1")))
+        {
+            return Err("Expected a local panel".into());
+        }
 
-    #[cfg(target_os = "linux")]
-    {
-        run_linux(read, event, &url, uri, browser, pixels, idle)
+        #[cfg(target_os = "linux")]
+        {
+            run_linux(reader, ipc, event, &url, uri, browser)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            macos::run(reader, ipc, event, url, uri, browser)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (reader, ipc, event, url, uri, browser);
+            Err("Embedded WebView helper is only supported on Linux and macOS".into())
+        }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(not(unix))]
     {
-        let _ = read;
-        macos::run(event, url, uri, browser, pixels, idle)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (read, event, url, uri, browser, pixels, idle);
         Err("Embedded WebView helper is only supported on Linux and macOS".into())
     }
 }
 
 #[cfg(target_os = "linux")]
 fn run_linux(
-    read: io::Stdin,
+    reader: std::io::BufReader<std::fs::File>,
+    ipc: ipc::IpcSender,
     event: Value,
     url: &str,
     uri: url::Url,
     browser: bool,
-    pixels: mpsc::SyncSender<Vec<u8>>,
-    idle: Arc<AtomicU8>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use futures_util::StreamExt;
     use gtk::glib;
@@ -151,13 +118,16 @@ fn run_linux(
     configure_linux_renderer();
     gtk::init()?;
     let window = gtk::OffscreenWindow::new();
-    // Once realized, GtkOffscreenWindow reports scale 1 even though WebKit
-    // retains the display scale it used to create its backing store.
-    let backing_scale = window.scale_factor().max(1);
-    let initial = viewport(&event, backing_scale);
-    let (w, h) = initial.widget;
+    // GtkOffscreenWindow's backing Cairo ImageSurface has device_scale == 1.0
+    // and exact pixel dimensions matching widget allocation. Sizing the widget
+    // at raster resolution with WebKit zoom = requested_scale gives crisp
+    // Retina BGRA8 output while keeping CSS innerWidth/innerHeight exact.
+    let initial = viewport(&event, 1);
+    let (w, h) = initial.raster;
     let area = gtk::Box::new(gtk::Orientation::Vertical, 0);
     area.set_size_request(w, h);
+    window.set_default_size(w, h);
+    window.resize(w, h);
     window.add(&area);
     let origin = uri.origin();
     let mut context = (!browser).then(|| context::Bridge::new(&origin));
@@ -184,22 +154,24 @@ fn run_linux(
         gtk::main_quit();
     });
     window.show_all();
+
     let (tx, mut rx) = futures_channel::mpsc::unbounded();
     std::thread::spawn(move || {
-        for line in read.lock().lines().map_while(Result::ok) {
+        for line in reader.lines().map_while(Result::ok) {
             if let Ok(command) = serde_json::from_str::<Value>(&line)
                 && tx.unbounded_send(command).is_err()
             {
                 break;
             }
         }
+        let _ = tx.unbounded_send(serde_json::json!({"type": "close"}));
     });
-    // Earlier Desktop versions only understand navigation records on this stream.
+
     if event["capabilities"]
         .as_array()
         .is_some_and(|values| values.iter().any(|v| v == "cursor"))
     {
-        cursor::observe(&web, pixels.clone());
+        cursor::observe(&web, ipc.clone());
     }
     let draft_in_flight = std::rc::Rc::new(Cell::new(false));
     if let Some(nonce) = event["draftNonce"].as_str().filter(|_| !browser) {
@@ -207,28 +179,36 @@ fn run_linux(
             &web,
             uri.origin(),
             nonce.to_owned(),
-            pixels.clone(),
+            ipc.clone(),
             draft_in_flight.clone(),
         );
     }
     if browser {
-        navigation::observe(&web, pixels.clone());
+        navigation::observe(&web, ipc.clone());
     }
     view.load_url(url)?;
-    let frames = frames::Frames::new(web.clone(), pixels, initial.raster, idle);
+    let render_node = event["renderNode"].as_str();
+    let frames = frames::Frames::new(window.clone(), &web, ipc, initial.raster, render_node);
     let inner = web.clone();
     let buttons = Cell::new(0u32);
     glib::MainContext::default().spawn_local(async move {
         while let Some(e) = rx.next().await {
-            frames.input();
             match e["type"].as_str() {
+                Some("releaseSlot") => {
+                    if let (Some(g), Some(s)) = (e["generation"].as_u64(), e["slot"].as_u64()) {
+                        frames.release_slot(g, s as usize);
+                    }
+                }
+                Some("fallbackShm") => {
+                    frames.fallback_shm();
+                }
                 Some("resize") => {
-                    let viewport = viewport(&e, backing_scale);
-                    let (w, h) = viewport.widget;
-                    inner.set_zoom_level(viewport.zoom);
-                    frames.size.set(viewport.raster);
+                    let vp = viewport(&e, 1);
+                    let (w, h) = vp.raster;
+                    inner.set_zoom_level(vp.zoom);
                     area.set_size_request(w, h);
                     window.resize(w, h);
+                    frames.resize(vp.raster);
                 }
                 Some("focus") => input::set_focus(&inner, e["focused"] == true),
                 Some("draftReply") if draft_in_flight.replace(false) => {
@@ -274,27 +254,15 @@ fn run_linux(
     Ok(())
 }
 
-/// WebKitGTK drawing into an offscreen GDK window needs a usable EGL context.
-/// NVIDIA GLVND can abort the process during GTK initialization on Wayland.
-/// Select Mesa software rendering for this helper on affected systems only.
+/// Disable WebKitGTK's Wayland/EGL DMA-BUF widget surface target when painting
+/// into a `GtkOffscreenWindow`: WebKit composites in its WebProcess and pushes
+/// damaged regions into `window.surface()` without triggering NVIDIA EGL crashes.
 #[cfg(target_os = "linux")]
 fn configure_linux_renderer() {
-    use std::{env, path::Path};
-    let mesa = "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
-    let wayland = env::var_os("WAYLAND_DISPLAY").is_some()
-        && env::var("GDK_BACKEND")
-            .map(|v| v.split(',').next() == Some("wayland"))
-            .unwrap_or(true);
-    if wayland
-        && Path::new("/sys/module/nvidia").exists()
-        && Path::new(mesa).is_file()
-        && env::var_os("__EGL_VENDOR_LIBRARY_FILENAMES").is_none()
-        && env::var_os("LIBGL_ALWAYS_SOFTWARE").is_none()
-    {
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
         // SAFETY: this standalone helper is still single-threaded before gtk::init.
         unsafe {
-            env::set_var("__EGL_VENDOR_LIBRARY_FILENAMES", mesa);
-            env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
         }
     }
 }
@@ -307,7 +275,9 @@ mod dpi_tests {
     #[test]
     fn viewport_preserves_css_layout_across_mixed_dpi_and_bounded_frames() {
         for (w, h, display, gtk) in [
-            (640, 360, 1.0, 2),
+            (640, 360, 1.0, 1),
+            (640, 360, 1.25, 1),
+            (2560, 1440, 2.0, 1),
             (640, 360, 1.25, 2),
             (2560, 1440, 2.0, 2),
             (5101, 2941, 2.0, 3),

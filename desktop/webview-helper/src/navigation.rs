@@ -1,12 +1,13 @@
 //! Emit location and history state after WebKit navigation. An idle browser
 //! has no navigation timer. Backpressure coalesces updates to the latest state.
 #[cfg(target_os = "linux")]
+use crate::ipc::IpcSender;
+#[cfg(target_os = "linux")]
 use gtk::{glib, prelude::*};
 #[cfg(target_os = "linux")]
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::mpsc::{SyncSender, TrySendError},
     time::Duration,
 };
 #[cfg(target_os = "linux")]
@@ -50,7 +51,7 @@ pub fn clean_title(value: &str) -> String {
 
 #[cfg(target_os = "linux")]
 struct Updates {
-    frames: SyncSender<Vec<u8>>,
+    ipc: IpcSender,
     web: glib::WeakRef<webkit2gtk::WebView>,
     sent: RefCell<Vec<u8>>,
     queued: Cell<bool>,
@@ -80,33 +81,30 @@ impl Updates {
                 .filter(|(url, _)| url == uri.as_str() && !signal.provisional.get())
                 .map(|(_, title)| title.as_str());
             let committed = title.is_some();
-            let payload = serde_json::to_vec(&serde_json::json!({
-                "url":uri.as_str(),
-                "back":web.can_go_back(),
-                "forward":web.can_go_forward(),
-                "title":title.unwrap_or_default(),
-                "favicon":if committed { signal.dynamic_icon.borrow().clone().or_else(|| favicon(&web)) } else { None }
-            }))
-            .expect("navigation contains only JSON primitives");
+            let value = serde_json::json!({
+                "type": "navigation",
+                "url": uri.as_str(),
+                "back": web.can_go_back(),
+                "forward": web.can_go_forward(),
+                "title": title.unwrap_or_default(),
+                "favicon": if committed { signal.dynamic_icon.borrow().clone().or_else(|| favicon(&web)) } else { None },
+            });
+            let payload =
+                serde_json::to_vec(&value).expect("navigation contains only JSON primitives");
             if payload.len() >= 65536 || *signal.sent.borrow() == payload {
                 return;
             }
-            let mut packet = vec![0; 4];
-            packet.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-            packet.extend_from_slice(&payload);
-            match signal.frames.try_send(packet) {
-                Ok(()) => *signal.sent.borrow_mut() = payload,
-                Err(TrySendError::Full(_)) => signal.queue(Duration::from_millis(80)),
-                Err(TrySendError::Disconnected(_)) => {}
+            if signal.ipc.send_json(&value).is_ok() {
+                *signal.sent.borrow_mut() = payload;
             }
         });
     }
 }
 
 #[cfg(target_os = "linux")]
-pub fn observe(web: &webkit2gtk::WebView, frames: SyncSender<Vec<u8>>) {
+pub fn observe(web: &webkit2gtk::WebView, ipc: IpcSender) {
     let state = Rc::new(Updates {
-        frames,
+        ipc,
         web: web.downgrade(),
         sent: RefCell::default(),
         queued: Cell::new(false),

@@ -1,10 +1,11 @@
 //! Draw a bounded stream of offscreen browser frames in a normal Rune element.
-//! Browser I/O runs off the UI thread. The latest frame replaces the previous one.
+//! Browser I/O runs off the UI thread; `rune::NativeSurface` wakes the window
+//! directly as zero-copy GPU frames arrive.
 use std::{
     fmt,
     fs::OpenOptions,
-    io::{BufReader, BufWriter, Read, Write},
-    process::{Child, Command, Stdio},
+    io::Write,
+    process::{Child, Command},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, SyncSender, TrySendError},
@@ -14,17 +15,22 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use rune::{el, text, Cursor, El, Key, KeyEvent, Phase, Pixels, PointerButton, Tx};
+use rune::{
+    el, text, Align, Cursor, El, Key, KeyEvent, NativeSurface, Phase, Pixels, PointerButton,
+    SurfaceFit, Tx,
+};
 use rune_kit::Kit;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::ui::UiState;
+use crate::{
+    platform::plugin_webview::{spawn_webview, HelperEvent, HelperWriter},
+    ui::UiState,
+};
 
 type SurfaceShortcut = fn(&mut UiState, &KeyEvent, &mut Tx) -> bool;
 
 const MAX_EDGE: u32 = 8192;
-const MAX_FRAME_PIXELS: u64 = 16_777_216;
 const MIN_EDGE: u32 = 64;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -86,7 +92,7 @@ fn page_cursor(shape: &str) -> Cursor {
 
 struct State {
     id: u64,
-    pixels: Pixels,
+    surface: NativeSurface,
     pending_draft: Mutex<Option<DraftRequest>>,
     navigation: Mutex<Navigation>,
     cursor: Mutex<Cursor>,
@@ -122,6 +128,7 @@ impl State {
 struct Inner {
     state: Arc<State>,
     tx: SyncSender<Value>,
+    writer: HelperWriter,
     child: Mutex<Option<Child>>,
     layout: Mutex<[f32; 3]>,
     plugin_context: Mutex<Option<super::context::WebContext>>,
@@ -131,8 +138,11 @@ struct Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         let _ = self.tx.try_send(json!({"type":"close"}));
+        let writer = self.writer.clone();
         if let Some(mut child) = self.child.get_mut().unwrap().take() {
             thread::spawn(move || {
+                let _ = writer.send_json(&json!({"type":"close"}));
+                writer.shutdown();
                 for _ in 0..25 {
                     if child.try_wait().ok().flatten().is_some() {
                         return;
@@ -166,26 +176,21 @@ impl Surface {
     ) -> Result<Self, String> {
         Self::start(helper, url, Some(context), draft_access)
     }
+
     pub(crate) fn browser(helper: Command, url: String) -> Result<Self, String> {
         Self::start(helper, url, None, None)
     }
+
     fn start(
-        mut helper: Command,
+        helper: Command,
         url: String,
         context: Option<super::context::WebContext>,
         draft_access: Option<Option<super::draft::Target>>,
     ) -> Result<Self, String> {
-        let mut child = helper
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("Could not start the WebView helper: {e}"))?;
-        let mut input = BufWriter::new(child.stdin.take().unwrap());
-        let output = child.stdout.take().unwrap();
-        let (tx, rx) = mpsc::sync_channel::<Value>(192);
+        let native_surface = NativeSurface::new();
         let state = Arc::new(State {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            pixels: Pixels::new(),
+            surface: native_surface.clone(),
             pending_draft: Mutex::default(),
             navigation: Mutex::new(Navigation {
                 url: url.clone(),
@@ -198,11 +203,46 @@ impl Surface {
             visible: AtomicBool::new(true),
             metrics: std::env::var_os("MUQUN_WEBVIEW_METRICS_FILE").map(Into::into),
         });
+
+        let event_state = Arc::clone(&state);
+        let closed_state = Arc::clone(&state);
+        let mut count = 0u64;
+        let mut last = Instant::now();
+        let proc = spawn_webview(
+            helper,
+            native_surface,
+            move |event| match event {
+                HelperEvent::Metadata(raw) => {
+                    let _ = apply_metadata(&raw, &event_state);
+                }
+                HelperEvent::Frame {
+                    width,
+                    height,
+                    transport,
+                } => {
+                    count += 1;
+                    if event_state.metrics.is_some()
+                        && (count == 1 || last.elapsed() >= Duration::from_secs(1))
+                    {
+                        event_state.metric(json!({
+                            "frames": count,
+                            "width": width,
+                            "height": height,
+                            "transport": transport,
+                            "visible": event_state.visible.load(Ordering::Acquire),
+                        }));
+                        last = Instant::now();
+                    }
+                }
+            },
+            move || closed_state.fail("The WebView connection closed."),
+        )?;
+
+        let (tx, rx) = mpsc::sync_channel::<Value>(192);
+        let cmd_writer = proc.writer.clone();
         thread::spawn(move || {
             for command in rx {
-                if serde_json::to_writer(&mut input, &command).is_err()
-                    || input.write_all(b"\n").and_then(|_| input.flush()).is_err()
-                {
+                if cmd_writer.send_json(&command).is_err() {
                     break;
                 }
                 if command["type"] == "close" {
@@ -210,12 +250,7 @@ impl Surface {
                 }
             }
         });
-        let frames = state.clone();
-        thread::spawn(move || {
-            if read_frames(BufReader::new(output), &frames).is_err() {
-                frames.fail("The WebView connection closed.");
-            }
-        });
+
         let mut open = json!({
             "type": "open",
             "mode": if context.is_some() { "plugin" } else { "browser" },
@@ -223,6 +258,7 @@ impl Surface {
             "width": 800,
             "height": 600,
             "capabilities": ["cursor"],
+            "renderNode": proc.render_node,
         });
         if draft_access.is_some() {
             open["draftNonce"] = json!(uuid::Uuid::new_v4());
@@ -233,7 +269,8 @@ impl Surface {
         let surface = Self(Arc::new(Inner {
             state,
             tx,
-            child: Mutex::new(Some(child)),
+            writer: proc.writer,
+            child: Mutex::new(Some(proc.child)),
             layout: Mutex::new([800., 600., 1.]),
             plugin_context: Mutex::new(context),
             draft_target: draft_access.flatten(),
@@ -409,7 +446,8 @@ impl Surface {
             .label("Web content")
             .focusable(true)
             .cursor(*self.0.state.cursor.lock().unwrap())
-            .pixels(&self.0.state.pixels)
+            .native_surface(&self.0.state.surface, SurfaceFit::Fill)
+            .surface_anchor(Align::Start, Align::Start)
             .on_layout(move |_: &mut UiState, [_, _, w, h]| layout.resize(w, h, scale))
             .pointer_buttons([PointerButton::Middle])
             .on_drag(move |_: &mut UiState, event, tx: &mut Tx| {
@@ -463,53 +501,24 @@ fn edge(value: f32) -> u32 {
     (value.round() as u32).clamp(MIN_EDGE, MAX_EDGE)
 }
 
-fn read_frames(mut stream: impl Read, state: &State) -> std::io::Result<()> {
-    let mut count = 0u64;
-    let mut bytes = 0u64;
-    let mut last = Instant::now();
-    loop {
-        let mut header = [0; 8];
-        stream.read_exact(&mut header)?;
-        let width = u32::from_le_bytes(header[..4].try_into().unwrap());
-        let height = u32::from_le_bytes(header[4..].try_into().unwrap());
-        if width == 0 && (1..=65536).contains(&height) {
-            let mut metadata = vec![0; height as usize];
-            stream.read_exact(&mut metadata)?;
-            match serde_json::from_slice(&metadata)? {
-                Metadata::Draft { draft } => {
-                    *state.pending_draft.lock().unwrap() = Some(draft);
-                }
-                Metadata::Navigation(location) => *state.navigation.lock().unwrap() = location,
-                Metadata::Cursor { cursor } => {
-                    let shape = page_cursor(&cursor);
-                    let mut current = state.cursor.lock().unwrap();
-                    if *current == shape {
-                        continue;
-                    }
-                    *current = shape;
-                    state.metric(json!({"cursor": format!("{shape:?}")}));
-                }
+fn apply_metadata(metadata: &[u8], state: &State) -> std::io::Result<()> {
+    match serde_json::from_slice(metadata)? {
+        Metadata::Draft { draft } => {
+            *state.pending_draft.lock().unwrap() = Some(draft);
+        }
+        Metadata::Navigation(location) => *state.navigation.lock().unwrap() = location,
+        Metadata::Cursor { cursor } => {
+            let shape = page_cursor(&cursor);
+            let mut current = state.cursor.lock().unwrap();
+            if *current == shape {
+                return Ok(());
             }
-            state.dirty.store(true, Ordering::Release);
-            continue;
+            *current = shape;
+            state.metric(json!({"cursor": format!("{shape:?}")}));
         }
-        if !(1..=MAX_EDGE).contains(&width)
-            || !(1..=MAX_EDGE).contains(&height)
-            || u64::from(width) * u64::from(height) > MAX_FRAME_PIXELS
-        {
-            return Err(std::io::Error::other("Invalid WebView frame size"));
-        }
-        let len = (width * height * 4) as usize;
-        let mut rgba = vec![0; len];
-        stream.read_exact(&mut rgba)?;
-        count += 1;
-        bytes += len as u64;
-        if state.metrics.is_some() && (count == 1 || last.elapsed() >= Duration::from_secs(1)) {
-            state.metric(json!({"frames":count,"bytes":bytes,"width":width,"height":height,"visible":state.visible.load(Ordering::Acquire)}));
-            last = Instant::now();
-        }
-        state.pixels.set(width, height, rgba);
     }
+    state.dirty.store(true, Ordering::Release);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -517,10 +526,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cursor_update_and_invalid_frame_preserve_navigation_and_last_complete_pixels() {
+    fn metadata_updates_navigation_cursor_and_draft_state() {
         let state = State {
             id: 1,
-            pixels: Pixels::new(),
+            surface: NativeSurface::new(),
             pending_draft: Mutex::default(),
             navigation: Mutex::default(),
             cursor: Mutex::default(),
@@ -530,25 +539,22 @@ mod tests {
             visible: AtomicBool::new(true),
             metrics: None,
         };
-        let nav = br#"{"url":"https://example.com/","back":true,"forward":false}"#;
-        let mut bytes = Vec::new();
-        bytes.extend(0u32.to_le_bytes());
-        bytes.extend((nav.len() as u32).to_le_bytes());
-        bytes.extend(nav);
-        let cursor = br#"{"cursor":"text"}"#;
-        bytes.extend(0u32.to_le_bytes());
-        bytes.extend((cursor.len() as u32).to_le_bytes());
-        bytes.extend(cursor);
-        bytes.extend(2u32.to_le_bytes());
-        bytes.extend(1u32.to_le_bytes());
-        bytes.extend([255; 8]);
-        bytes.extend(u32::MAX.to_le_bytes());
-        bytes.extend(u32::MAX.to_le_bytes());
+        let nav =
+            br#"{"type":"navigation","url":"https://example.com/","back":true,"forward":false}"#;
+        apply_metadata(nav, &state).unwrap();
+        let cursor = br#"{"type":"cursor","cursor":"text"}"#;
+        apply_metadata(cursor, &state).unwrap();
+        let draft =
+            br#"{"type":"draft","draft":{"id":"550e8400-e29b-41d4-a716-446655440000","text":"hi"}}"#;
+        apply_metadata(draft, &state).unwrap();
+        assert!(apply_metadata(b"{invalid", &state).is_err());
 
-        assert!(read_frames(bytes.as_slice(), &state).is_err());
-        assert_eq!(state.pixels.size(), (2, 1));
         assert_eq!(*state.cursor.lock().unwrap(), Cursor::Text);
         assert!(state.navigation.lock().unwrap().back);
+        assert_eq!(
+            state.pending_draft.lock().unwrap().as_ref().unwrap().text,
+            "hi"
+        );
         assert!(state.dirty.load(Ordering::Acquire));
     }
 }

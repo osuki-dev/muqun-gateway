@@ -980,6 +980,7 @@ dependencies = [
  "futures-channel",
  "futures-util",
  "gtk",
+ "libc",
  "serde_json",
  "url",
  "webkit2gtk",

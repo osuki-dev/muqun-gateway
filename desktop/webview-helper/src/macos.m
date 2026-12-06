@@ -3,6 +3,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <QuartzCore/QuartzCore.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <IOSurface/IOSurface.h>
 #import <dispatch/dispatch.h>
 #import <math.h>
 #import <stdint.h>
@@ -12,12 +13,19 @@
 typedef struct MuqunMacCallbacks {
     void *ctx;
     int (*allow_navigation)(void *ctx, const char *url);
-    void (*on_frame)(void *ctx, uint32_t width, uint32_t height, const uint8_t *rgba, size_t len);
+    void (*on_iosurface_frame)(
+        void *ctx,
+        uint64_t generation,
+        uint32_t slot,
+        uint32_t iosurface_id,
+        uint32_t width,
+        uint32_t height,
+        uint64_t frame_id
+    );
     void (*on_nav)(void *ctx, const char *url, int back, int forward, const char *title, int committed);
     void (*on_browser_icon)(void *ctx, const char *page_url, const char *msg_json);
     void (*on_draft)(void *ctx, const char *page_url, const char *msg_json);
     void (*on_cursor)(void *ctx, const char *cursor_name);
-    uint8_t (*get_idle)(void *ctx);
     void (*on_terminated)(void *ctx);
 } MuqunMacCallbacks;
 
@@ -29,6 +37,10 @@ typedef struct MuqunMacCallbacks {
 @property (nonatomic, assign) BOOL snapshotPending;
 @property (nonatomic, assign) BOOL provisional;
 @property (nonatomic, assign) BOOL stopped;
+@property (nonatomic, assign) BOOL dirtyOnce;
+@property (nonatomic, assign) BOOL dirtyPendingSlot;
+@property (nonatomic, assign) NSTimeInterval activeUntil;
+@property (nonatomic, assign) NSTimeInterval lastCaptureStart;
 @property (nonatomic, assign) int32_t logicalW;
 @property (nonatomic, assign) int32_t logicalH;
 @property (nonatomic, assign) int32_t rasterW;
@@ -41,12 +53,16 @@ typedef struct MuqunMacCallbacks {
 @property (nonatomic, copy) NSString *draftScript;
 @property (nonatomic, copy) NSString *faviconScript;
 @property (nonatomic, copy) NSString *cursorScript;
+@property (nonatomic, copy) NSString *dirtyScript;
 @property (nonatomic, assign) NSTimeInterval lastClickTime;
 @property (nonatomic, assign) NSPoint lastClickPoint;
 @property (nonatomic, assign) NSInteger clickCount;
 @property (nonatomic, assign) NSUInteger pressedButtons;
 - (void)scheduleCaptureWithDelay:(NSTimeInterval)delay;
+- (void)armActiveFor:(NSTimeInterval)duration;
 - (void)captureNow;
+- (void)releaseSlot:(uint32_t)slot generation:(uint64_t)generation;
+- (void)releaseRing;
 - (void)emitNav;
 - (void)rebuildUserScripts;
 @end
@@ -98,10 +114,89 @@ static NSString *MuqunNSString(const char *s) {
     return out ? out : @"";
 }
 
-@implementation MuqunMacSurface
+@implementation MuqunMacSurface {
+    IOSurfaceRef _ring[3];
+    BOOL _slotInFlight[3];
+    uint32_t _nextSlot;
+    int32_t _ringW;
+    int32_t _ringH;
+    uint64_t _ringGen;
+    uint64_t _frameId;
+}
+
+- (void)dealloc {
+    [self releaseRing];
+}
+
+- (void)releaseRing {
+    for (int i = 0; i < 3; i++) {
+        if (_ring[i] != NULL) {
+            CFRelease(_ring[i]);
+            _ring[i] = NULL;
+        }
+        _slotInFlight[i] = NO;
+    }
+    _ringW = 0;
+    _ringH = 0;
+    _nextSlot = 0;
+}
+
+- (BOOL)ensureRingWidth:(int32_t)w height:(int32_t)h {
+    if (w <= 0 || h <= 0) return NO;
+    if (_ringW == w && _ringH == h && _ring[0] != NULL && _ring[1] != NULL && _ring[2] != NULL) {
+        return YES;
+    }
+    [self releaseRing];
+    _ringGen++;
+    size_t bytesPerRow = (((size_t)w * 4 + 63) & ~(size_t)63);
+    size_t allocSize = bytesPerRow * (size_t)h;
+    NSDictionary *props = @{
+        (__bridge NSString *)kIOSurfaceWidth: @(w),
+        (__bridge NSString *)kIOSurfaceHeight: @(h),
+        (__bridge NSString *)kIOSurfaceBytesPerElement: @4,
+        (__bridge NSString *)kIOSurfaceBytesPerRow: @(bytesPerRow),
+        (__bridge NSString *)kIOSurfaceAllocSize: @(allocSize),
+        (__bridge NSString *)kIOSurfacePixelFormat: @(0x42475241u),
+        (__bridge NSString *)kIOSurfaceIsGlobal: @YES,
+    };
+    for (int i = 0; i < 3; i++) {
+        IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+        if (!surf) {
+            [self releaseRing];
+            return NO;
+        }
+        _ring[i] = surf;
+    }
+    _ringW = w;
+    _ringH = h;
+    return YES;
+}
+
+- (int)claimFreeSlot {
+    for (uint32_t i = 0; i < 3; i++) {
+        uint32_t idx = (_nextSlot + i) % 3;
+        if (!_slotInFlight[idx] && _ring[idx] != NULL && !IOSurfaceIsInUse(_ring[idx])) {
+            return (int)idx;
+        }
+    }
+    for (uint32_t i = 0; i < 3; i++) {
+        uint32_t idx = (_nextSlot + i) % 3;
+        if (!_slotInFlight[idx] && _ring[idx] != NULL) {
+            return (int)idx;
+        }
+    }
+    return -1;
+}
 
 - (void)rebuildUserScripts {
     [self.ucc removeAllUserScripts];
+    if (self.dirtyScript.length > 0) {
+        WKUserScript *script = [[WKUserScript alloc]
+            initWithSource:self.dirtyScript
+            injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+            forMainFrameOnly:NO];
+        [self.ucc addUserScript:script];
+    }
     if (self.contextScript.length > 0) {
         WKUserScript *script = [[WKUserScript alloc]
             initWithSource:self.contextScript
@@ -180,18 +275,19 @@ static NSString *MuqunNSString(const char *s) {
 - (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
     self.provisional = YES;
     [self emitNav];
+    [self armActiveFor:0.5];
 }
 
 - (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
     self.provisional = NO;
     [self emitNav];
-    [self scheduleCaptureWithDelay:0.0];
+    [self armActiveFor:0.5];
 }
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     self.provisional = NO;
     [self emitNav];
-    [self scheduleCaptureWithDelay:0.0];
+    [self armActiveFor:0.5];
 }
 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
@@ -215,6 +311,10 @@ static NSString *MuqunNSString(const char *s) {
 - (void)userContentController:(WKUserContentController *)userContentController
       didReceiveScriptMessage:(WKScriptMessage *)message {
     if (self.stopped) return;
+    if ([message.name isEqualToString:@"muqunDirty"]) {
+        [self armActiveFor:0.12];
+        return;
+    }
     NSString *pageUrl = self.webView.URL.absoluteString ?: @"";
     if ([message.name isEqualToString:@"muqunDraft"] && [message.body isKindOfClass:[NSString class]]) {
         self.cb.on_draft(self.cb.ctx, pageUrl.UTF8String, ((NSString *)message.body).UTF8String);
@@ -241,23 +341,54 @@ static NSString *MuqunNSString(const char *s) {
     }];
 }
 
-- (void)wakeCapture {
-    if (self.stopped || !self.visible) return;
-    if (self.captureTimer) {
-        [self.captureTimer invalidate];
-        self.captureTimer = nil;
+- (void)armActiveFor:(NSTimeInterval)duration {
+    if (self.stopped) return;
+    NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
+    if (now + duration > self.activeUntil) {
+        self.activeUntil = now + duration;
     }
-    [self scheduleCaptureWithDelay:0.0];
+    self.dirtyOnce = YES;
+    if (!self.visible || self.snapshotPending || self.captureTimer != nil) {
+        return;
+    }
+    NSTimeInterval elapsed = now - self.lastCaptureStart;
+    NSTimeInterval delay = (elapsed >= 0.016) ? 0.0 : (0.016 - elapsed);
+    [self scheduleCaptureWithDelay:delay];
+}
+
+- (void)releaseSlot:(uint32_t)slot generation:(uint64_t)generation {
+    if (self.stopped || generation != _ringGen || slot >= 3) return;
+    _slotInFlight[slot] = NO;
+    NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
+    if (self.visible && (self.dirtyPendingSlot || self.dirtyOnce || now < self.activeUntil)) {
+        self.dirtyPendingSlot = NO;
+        NSTimeInterval elapsed = now - self.lastCaptureStart;
+        NSTimeInterval delay = (elapsed >= 0.016) ? 0.0 : (0.016 - elapsed);
+        [self scheduleCaptureWithDelay:delay];
+    }
 }
 
 - (void)captureNow {
     if (self.stopped || !self.visible || self.snapshotPending) return;
-    self.snapshotPending = YES;
-    NSDate *started = [NSDate date];
     int32_t targetW = self.rasterW;
     int32_t targetH = self.rasterH;
     int32_t logW = self.logicalW;
     int32_t logH = self.logicalH;
+    if (targetW <= 0 || targetH <= 0 || logW <= 0 || logH <= 0) return;
+
+    if (![self ensureRingWidth:targetW height:targetH]) return;
+    int slot = [self claimFreeSlot];
+    if (slot < 0) {
+        self.dirtyPendingSlot = YES;
+        return;
+    }
+
+    uint64_t gen = _ringGen;
+    _slotInFlight[slot] = YES;
+    _nextSlot = ((uint32_t)slot + 1) % 3;
+    self.dirtyOnce = NO;
+    self.snapshotPending = YES;
+    self.lastCaptureStart = [[NSProcessInfo processInfo] systemUptime];
 
     WKSnapshotConfiguration *cfg = [[WKSnapshotConfiguration alloc] init];
     cfg.rect = CGRectMake(0, 0, (CGFloat)logW, (CGFloat)logH);
@@ -269,66 +400,67 @@ static NSString *MuqunNSString(const char *s) {
         __strong typeof(weakSelf) s = weakSelf;
         if (!s) return;
         s.snapshotPending = NO;
-        if (s.stopped || !s.visible) return;
+        if (s.stopped || !s.visible || gen != s->_ringGen || s.rasterW != targetW || s.rasterH != targetH) {
+            if (gen == s->_ringGen) {
+                s->_slotInFlight[slot] = NO;
+            }
+            return;
+        }
 
-        if (image && !error && s.rasterW == targetW && s.rasterH == targetH && targetW > 0 && targetH > 0) {
+        BOOL sent = NO;
+        IOSurfaceRef surf = s->_ring[slot];
+        if (image && !error && surf != NULL) {
             NSRect rect = NSMakeRect(0, 0, image.size.width, image.size.height);
             CGImageRef cgImg = [image CGImageForProposedRect:&rect context:nil hints:nil];
             if (cgImg) {
-                size_t byteLen = (size_t)targetW * (size_t)targetH * 4;
-                uint8_t *buf = (uint8_t *)calloc(1, byteLen);
-                if (buf) {
+                IOSurfaceLock(surf, 0, NULL);
+                void *base = IOSurfaceGetBaseAddress(surf);
+                size_t bpr = IOSurfaceGetBytesPerRow(surf);
+                if (base && bpr >= (size_t)targetW * 4) {
                     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
                     CGContextRef ctx = CGBitmapContextCreate(
-                        buf,
+                        base,
                         (size_t)targetW,
                         (size_t)targetH,
                         8,
-                        (size_t)targetW * 4,
+                        bpr,
                         cs,
-                        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
+                        (CGBitmapInfo)kCGImageAlphaPremultipliedFirst | (CGBitmapInfo)kCGBitmapByteOrder32Little
                     );
                     if (ctx) {
                         CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
                         CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)targetW, (CGFloat)targetH), cgImg);
                         CGContextRelease(ctx);
-                        // Unpremultiply to straight RGBA expected by Rune Pixels.
-                        for (size_t i = 0; i < byteLen; i += 4) {
-                            uint8_t a = buf[i + 3];
-                            if (a == 0) {
-                                buf[i] = 0; buf[i + 1] = 0; buf[i + 2] = 0;
-                            } else if (a < 255) {
-                                uint16_t alpha = (uint16_t)a;
-                                buf[i]     = (uint8_t)(((uint16_t)buf[i]     * 255 + alpha / 2) / alpha);
-                                buf[i + 1] = (uint8_t)(((uint16_t)buf[i + 1] * 255 + alpha / 2) / alpha);
-                                buf[i + 2] = (uint8_t)(((uint16_t)buf[i + 2] * 255 + alpha / 2) / alpha);
-                            }
-                        }
-                        s.cb.on_frame(s.cb.ctx, (uint32_t)targetW, (uint32_t)targetH, buf, byteLen);
+                        sent = YES;
                     }
                     CGColorSpaceRelease(cs);
-                    free(buf);
+                }
+                IOSurfaceUnlock(surf, 0, NULL);
+                if (sent) {
+                    uint32_t sid = IOSurfaceGetID(surf);
+                    uint64_t fid = ++s->_frameId;
+                    s.cb.on_iosurface_frame(
+                        s.cb.ctx,
+                        gen,
+                        (uint32_t)slot,
+                        sid,
+                        (uint32_t)targetW,
+                        (uint32_t)targetH,
+                        fid
+                    );
                 }
             }
         }
-
-        uint8_t idleCount = s.cb.get_idle ? s.cb.get_idle(s.cb.ctx) : 0;
-        double intervalMs;
-        if (idleCount <= 3) {
-            uint64_t pixels = (uint64_t)targetW * (uint64_t)targetH;
-            double calc = (double)(pixels * 1000ULL / 90000000ULL);
-            if (calc < 16.0) calc = 16.0;
-            if (calc > 160.0) calc = 160.0;
-            intervalMs = calc;
-        } else if (idleCount <= 7) {
-            intervalMs = 240.0;
-        } else {
-            intervalMs = 800.0;
+        if (!sent && gen == s->_ringGen) {
+            s->_slotInFlight[slot] = NO;
         }
-        double elapsedMs = -[started timeIntervalSinceNow] * 1000.0;
-        double delaySec = (intervalMs - elapsedMs) / 1000.0;
-        if (delaySec < 0.0) delaySec = 0.0;
-        [s scheduleCaptureWithDelay:delaySec];
+
+        NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
+        if (!s.stopped && s.visible && (s.dirtyOnce || now < s.activeUntil)) {
+            NSTimeInterval elapsed = now - s.lastCaptureStart;
+            NSTimeInterval delay = (elapsed >= 0.016) ? 0.0 : (0.016 - elapsed);
+            [s scheduleCaptureWithDelay:delay];
+        }
     }];
 }
 
@@ -340,7 +472,12 @@ static NSString *MuqunNSString(const char *s) {
     NSRect winFrame = NSMakeRect(-16000.0, -16000.0, (CGFloat)lw, (CGFloat)lh);
     [self.window setFrame:winFrame display:NO];
     [self.webView setFrame:NSMakeRect(0.0, 0.0, (CGFloat)lw, (CGFloat)lh)];
-    [self wakeCapture];
+    if (self.captureTimer) {
+        [self.captureTimer invalidate];
+        self.captureTimer = nil;
+    }
+    self.lastCaptureStart = 0.0;
+    [self armActiveFor:0.5];
 }
 
 - (void)setVisibleFlag:(BOOL)show {
@@ -350,8 +487,10 @@ static NSString *MuqunNSString(const char *s) {
         self.captureTimer = nil;
     }
     if (show) {
-        [self scheduleCaptureWithDelay:0.0];
+        self.lastCaptureStart = 0.0;
+        [self armActiveFor:0.25];
     } else {
+        self.dirtyPendingSlot = NO;
         [self.window makeFirstResponder:nil];
     }
 }
@@ -362,6 +501,7 @@ static NSString *MuqunNSString(const char *s) {
     } else {
         [self.window makeFirstResponder:nil];
     }
+    [self armActiveFor:0.15];
 }
 
 - (void)forwardPointerPhase:(int)phase x:(double)x y:(double)y button:(int)button mods:(NSUInteger)mods {
@@ -440,7 +580,7 @@ static NSString *MuqunNSString(const char *s) {
         case NSEventTypeMouseMoved:        [target mouseMoved:ev]; break;
         default: break;
     }
-    [self wakeCapture];
+    [self armActiveFor:(phase == 2 && self.pressedButtons == 0) ? 0.15 : 0.5];
 }
 
 - (void)forwardWheelX:(double)x y:(double)y dx:(double)dx dy:(double)dy mods:(NSUInteger)mods {
@@ -468,7 +608,7 @@ static NSString *MuqunNSString(const char *s) {
             [target scrollWheel:nsEv];
         }
     }
-    [self wakeCapture];
+    [self armActiveFor:0.5];
 }
 
 - (void)forwardKey:(NSString *)name down:(BOOL)down mods:(NSUInteger)mods {
@@ -477,13 +617,13 @@ static NSString *MuqunNSString(const char *s) {
     if (down && (mods & NSEventModifierFlagCommand) && !(mods & NSEventModifierFlagControl)) {
         NSString *lower = name.lowercaseString;
         if ([lower isEqualToString:@"c"]) { [NSApp sendAction:@selector(copy:) to:nil from:nil]; return; }
-        if ([lower isEqualToString:@"v"]) { [NSApp sendAction:@selector(paste:) to:nil from:nil]; [self wakeCapture]; return; }
-        if ([lower isEqualToString:@"x"]) { [NSApp sendAction:@selector(cut:) to:nil from:nil]; [self wakeCapture]; return; }
-        if ([lower isEqualToString:@"a"]) { [NSApp sendAction:@selector(selectAll:) to:nil from:nil]; [self wakeCapture]; return; }
+        if ([lower isEqualToString:@"v"]) { [NSApp sendAction:@selector(paste:) to:nil from:nil]; [self armActiveFor:0.5]; return; }
+        if ([lower isEqualToString:@"x"]) { [NSApp sendAction:@selector(cut:) to:nil from:nil]; [self armActiveFor:0.5]; return; }
+        if ([lower isEqualToString:@"a"]) { [NSApp sendAction:@selector(selectAll:) to:nil from:nil]; [self armActiveFor:0.5]; return; }
         if ([lower isEqualToString:@"z"]) {
             SEL sel = (mods & NSEventModifierFlagShift) ? @selector(redo:) : @selector(undo:);
             [NSApp sendAction:sel to:nil from:nil];
-            [self wakeCapture];
+            [self armActiveFor:0.5];
             return;
         }
     }
@@ -509,7 +649,7 @@ static NSString *MuqunNSString(const char *s) {
     } else {
         [resp keyUp:ev];
     }
-    [self wakeCapture];
+    [self armActiveFor:0.5];
 }
 
 @end
@@ -528,6 +668,7 @@ void muqun_macos_run(
     const char *draft_js,
     const char *favicon_js,
     const char *cursor_js,
+    const char *dirty_js,
     MuqunMacCallbacks cb
 ) {
     @autoreleasepool {
@@ -548,11 +689,13 @@ void muqun_macos_run(
         if (draft_js && draft_js[0]) surface.draftScript = MuqunNSString(draft_js);
         if (favicon_js && favicon_js[0]) surface.faviconScript = MuqunNSString(favicon_js);
         if (cursor_js && cursor_js[0]) surface.cursorScript = MuqunNSString(cursor_js);
+        if (dirty_js && dirty_js[0]) surface.dirtyScript = MuqunNSString(dirty_js);
 
         WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
         config.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
         WKUserContentController *ucc = [[WKUserContentController alloc] init];
         surface.ucc = ucc;
+        [ucc addScriptMessageHandler:surface name:@"muqunDirty"];
         if (surface.draftScript.length > 0) {
             [ucc addScriptMessageHandler:surface name:@"muqunDraft"];
         }
@@ -605,7 +748,7 @@ void muqun_macos_run(
         if (nsUrl) {
             [webView loadRequest:[NSURLRequest requestWithURL:nsUrl]];
         }
-        [surface scheduleCaptureWithDelay:0.05];
+        [surface armActiveFor:0.5];
 
         [NSApp run];
 
@@ -622,14 +765,24 @@ void muqun_macos_run(
                 [webView removeObserver:surface forKeyPath:@"canGoForward"];
             } @catch (__unused NSException *e) {}
         }
+        [ucc removeScriptMessageHandlerForName:@"muqunDirty"];
         [ucc removeScriptMessageHandlerForName:@"muqunDraft"];
         [ucc removeScriptMessageHandlerForName:@"browserIcon"];
         [ucc removeScriptMessageHandlerForName:@"muqunCursor"];
         webView.navigationDelegate = nil;
         webView.UIDelegate = nil;
+        [surface releaseRing];
         [window close];
         gSurface = nil;
     }
+}
+
+void muqun_macos_release_slot(uint64_t generation, uint32_t slot) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gSurface && !gSurface.stopped) {
+            [gSurface releaseSlot:slot generation:generation];
+        }
+    });
 }
 
 void muqun_macos_resize(int32_t lw, int32_t lh, int32_t rw, int32_t rh) {
@@ -661,7 +814,10 @@ void muqun_macos_navigate(const char *url) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (gSurface && !gSurface.stopped) {
             NSURL *u = [NSURL URLWithString:s];
-            if (u) [gSurface.webView loadRequest:[NSURLRequest requestWithURL:u]];
+            if (u) {
+                [gSurface.webView loadRequest:[NSURLRequest requestWithURL:u]];
+                [gSurface armActiveFor:0.5];
+            }
         }
     });
 }
@@ -672,7 +828,7 @@ void muqun_macos_history(int action) {
         if (action == 0) [gSurface.webView goBack];
         else if (action == 1) [gSurface.webView goForward];
         else [gSurface.webView reload];
-        [gSurface wakeCapture];
+        [gSurface armActiveFor:0.5];
     });
 }
 

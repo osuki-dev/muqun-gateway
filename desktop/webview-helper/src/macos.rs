@@ -1,28 +1,26 @@
-//! macOS offscreen WKWebView backend bridging `macos.m` to the shared
-//! stdin/stdout JSON + RGBA wire protocol.
+//! macOS offscreen WKWebView backend bridging `macos.m`'s 3-slot global
+//! `IOSurface` BGRA ring to the framed Unix-socket IPC stream.
+use crate::{ipc::IpcSender, navigation};
 use serde_json::{Value, json};
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
-    io::{self, BufRead},
+    fs::File,
+    io::{BufRead, BufReader},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, Ordering},
-        mpsc::SyncSender,
+        atomic::{AtomicBool, Ordering},
     },
 };
-
-use crate::navigation;
 
 #[repr(C)]
 struct MuqunMacCallbacks {
     ctx: *mut c_void,
     allow_navigation: extern "C" fn(*mut c_void, *const c_char) -> c_int,
-    on_frame: extern "C" fn(*mut c_void, u32, u32, *const u8, usize),
+    on_iosurface_frame: extern "C" fn(*mut c_void, u64, u32, u32, u32, u32, u64),
     on_nav: extern "C" fn(*mut c_void, *const c_char, c_int, c_int, *const c_char, c_int),
     on_browser_icon: extern "C" fn(*mut c_void, *const c_char, *const c_char),
     on_draft: extern "C" fn(*mut c_void, *const c_char, *const c_char),
     on_cursor: extern "C" fn(*mut c_void, *const c_char),
-    get_idle: extern "C" fn(*mut c_void) -> u8,
     on_terminated: extern "C" fn(*mut c_void),
 }
 
@@ -39,8 +37,10 @@ unsafe extern "C" {
         draft_js: *const c_char,
         favicon_js: *const c_char,
         cursor_js: *const c_char,
+        dirty_js: *const c_char,
         cb: MuqunMacCallbacks,
     );
+    fn muqun_macos_release_slot(generation: u64, slot: u32);
     fn muqun_macos_resize(lw: i32, lh: i32, rw: i32, rh: i32);
     fn muqun_macos_focus(focused: c_int);
     fn muqun_macos_visible(show: c_int);
@@ -114,14 +114,6 @@ fn draft_script_source(origin: &url::Origin, nonce: &str) -> String {
     )
 }
 
-fn metadata_packet(payload: &[u8]) -> Vec<u8> {
-    let mut packet = Vec::with_capacity(8 + payload.len());
-    packet.extend_from_slice(&[0u8; 4]);
-    packet.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    packet.extend_from_slice(payload);
-    packet
-}
-
 #[derive(Default)]
 struct NavCache {
     last_sent: Vec<u8>,
@@ -138,8 +130,7 @@ struct SharedState {
     origin: url::Origin,
     draft_nonce: Option<String>,
     draft_in_flight: AtomicBool,
-    idle: Arc<AtomicU8>,
-    pixels: SyncSender<Vec<u8>>,
+    ipc: IpcSender,
     nav: Mutex<NavCache>,
     last_cursor: Mutex<String>,
 }
@@ -159,18 +150,19 @@ impl SharedState {
         } else {
             None
         };
-        let payload = serde_json::to_vec(&json!({
+        let value = json!({
+            "type": "navigation",
             "url": cache.last_url,
             "back": cache.last_back,
             "forward": cache.last_forward,
             "title": title,
             "favicon": favicon,
-        }))
-        .expect("navigation contains only JSON primitives");
+        });
+        let payload = serde_json::to_vec(&value).expect("navigation contains only JSON primitives");
         if payload.len() >= 65536 || cache.last_sent == payload {
             return;
         }
-        if self.pixels.try_send(metadata_packet(&payload)).is_ok() {
+        if self.ipc.send_json(&value).is_ok() {
             cache.last_sent = payload;
         }
     }
@@ -187,17 +179,25 @@ extern "C" fn cb_allow_navigation(ctx: *mut c_void, url: *const c_char) -> c_int
     c_int::from(ok)
 }
 
-extern "C" fn cb_on_frame(ctx: *mut c_void, width: u32, height: u32, rgba: *const u8, len: usize) {
+extern "C" fn cb_on_iosurface_frame(
+    ctx: *mut c_void,
+    generation: u64,
+    slot: u32,
+    iosurface_id: u32,
+    width: u32,
+    height: u32,
+    frame_id: u64,
+) {
     let state = unsafe { &*(ctx as *const SharedState) };
-    if rgba.is_null() || len != width as usize * height as usize * 4 {
-        return;
-    }
-    let slice = unsafe { std::slice::from_raw_parts(rgba, len) };
-    let mut frame = Vec::with_capacity(8 + len);
-    frame.extend_from_slice(&width.to_le_bytes());
-    frame.extend_from_slice(&height.to_le_bytes());
-    frame.extend_from_slice(slice);
-    let _ = state.pixels.try_send(frame);
+    let _ = state.ipc.send_json(&json!({
+        "type": "iosurfaceFrame",
+        "generation": generation,
+        "slot": slot,
+        "iosurfaceId": iosurface_id,
+        "width": width,
+        "height": height,
+        "frameId": frame_id,
+    }));
 }
 
 extern "C" fn cb_on_nav(
@@ -307,13 +307,8 @@ extern "C" fn cb_on_draft(ctx: *mut c_void, page_url: *const c_char, msg_json: *
     else {
         return;
     };
-    let payload = json!({"draft":{"text":text,"id":id}}).to_string();
-    if state.draft_in_flight.swap(true, Ordering::AcqRel)
-        || state
-            .pixels
-            .try_send(metadata_packet(payload.as_bytes()))
-            .is_err()
-    {
+    let packet = json!({"type": "draft", "draft": {"text": text, "id": id}});
+    if state.draft_in_flight.swap(true, Ordering::AcqRel) || state.ipc.send_json(&packet).is_err() {
         state.draft_in_flight.store(false, Ordering::Release);
         let reply = format!(
             "window.__muqunDraftReply?.({},{})",
@@ -335,13 +330,9 @@ extern "C" fn cb_on_cursor(ctx: *mut c_void, cursor_name: *const c_char) {
         return;
     }
     *last = name.to_owned();
-    let payload = json!({"cursor": name}).to_string();
-    let _ = state.pixels.try_send(metadata_packet(payload.as_bytes()));
-}
-
-extern "C" fn cb_get_idle(ctx: *mut c_void) -> u8 {
-    let state = unsafe { &*(ctx as *const SharedState) };
-    state.idle.load(Ordering::Relaxed)
+    let _ = state
+        .ipc
+        .send_json(&json!({"type": "cursor", "cursor": name}));
 }
 
 extern "C" fn cb_on_terminated(_ctx: *mut c_void) {
@@ -349,12 +340,12 @@ extern "C" fn cb_on_terminated(_ctx: *mut c_void) {
 }
 
 pub fn run(
+    reader: BufReader<File>,
+    ipc: IpcSender,
     event: Value,
     url: String,
     uri: url::Url,
     browser: bool,
-    pixels: SyncSender<Vec<u8>>,
-    idle: Arc<AtomicU8>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let initial = crate::viewport(&event, 1);
     let logical_w = event["width"].as_i64().unwrap_or(800).clamp(64, 8192) as i32;
@@ -383,27 +374,30 @@ pub fn run(
     } else {
         ""
     };
+    let dirty_js = include_str!("dirty.js");
 
     let shared = Arc::new(SharedState {
         browser,
         origin: uri.origin(),
         draft_nonce,
         draft_in_flight: AtomicBool::new(false),
-        idle: Arc::clone(&idle),
-        pixels,
+        ipc,
         nav: Mutex::new(NavCache::default()),
         last_cursor: Mutex::new("default".into()),
     });
 
     let reader_state = Arc::clone(&shared);
     std::thread::spawn(move || {
-        let stdin = io::stdin();
-        for line in stdin.lock().lines().map_while(Result::ok) {
+        for line in reader.lines().map_while(Result::ok) {
             let Ok(e) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            reader_state.idle.store(0, Ordering::Relaxed);
             match e["type"].as_str() {
+                Some("releaseSlot") => {
+                    if let (Some(g), Some(s)) = (e["generation"].as_u64(), e["slot"].as_u64()) {
+                        unsafe { muqun_macos_release_slot(g, s as u32) };
+                    }
+                }
                 Some("resize") => {
                     let vp = crate::viewport(&e, 1);
                     let lw = e["width"].as_i64().unwrap_or(800).clamp(64, 8192) as i32;
@@ -481,16 +475,16 @@ pub fn run(
     let c_draft = cstr_or_empty(&draft_js);
     let c_favicon = cstr_or_empty(favicon_js);
     let c_cursor = cstr_or_empty(cursor_js);
+    let c_dirty = cstr_or_empty(dirty_js);
 
     let cb = MuqunMacCallbacks {
         ctx: Arc::as_ptr(&shared) as *mut c_void,
         allow_navigation: cb_allow_navigation,
-        on_frame: cb_on_frame,
+        on_iosurface_frame: cb_on_iosurface_frame,
         on_nav: cb_on_nav,
         on_browser_icon: cb_on_browser_icon,
         on_draft: cb_on_draft,
         on_cursor: cb_on_cursor,
-        get_idle: cb_get_idle,
         on_terminated: cb_on_terminated,
     };
 
@@ -507,6 +501,7 @@ pub fn run(
             c_draft.as_ptr(),
             c_favicon.as_ptr(),
             c_cursor.as_ptr(),
+            c_dirty.as_ptr(),
             cb,
         );
     }

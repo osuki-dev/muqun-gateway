@@ -1,47 +1,31 @@
 //! Forward the cursor WebKit chooses during native hit testing, including
 //! controls inside frames. GDK3 exposes named cursors as opaque pixmaps.
-use gtk::{gdk, glib, prelude::*};
-use std::{
-    cell::Cell,
-    rc::Rc,
-    sync::mpsc::{SyncSender, TrySendError},
-    time::Duration,
-};
+use crate::ipc::IpcSender;
+use gtk::{gdk, prelude::*};
+use std::{cell::Cell, rc::Rc};
 use webkit2gtk::{HitTestResultExt, WebViewExt};
 
 struct CursorState {
-    sink: SyncSender<Vec<u8>>,
-    wanted: Cell<&'static str>,
+    ipc: IpcSender,
     sent: Cell<&'static str>,
-    retrying: Cell<bool>,
 }
 
 impl CursorState {
-    fn send(self: &Rc<Self>, name: &'static str) {
-        self.wanted.set(name);
-        if self.sent.get() == name || self.retrying.get() {
+    fn send(&self, name: &'static str) {
+        if self.sent.get() == name {
             return;
         }
-        let payload = serde_json::json!({"cursor":name}).to_string();
-        let mut packet = vec![0; 4];
-        packet.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        packet.extend_from_slice(payload.as_bytes());
-        match self.sink.try_send(packet) {
-            Ok(()) => self.sent.set(name),
-            Err(TrySendError::Full(_)) => {
-                self.retrying.set(true);
-                let state = self.clone();
-                glib::timeout_add_local_once(Duration::from_millis(32), move || {
-                    state.retrying.set(false);
-                    state.send(state.wanted.get());
-                });
-            }
-            Err(TrySendError::Disconnected(_)) => {}
+        if self
+            .ipc
+            .send_json(&serde_json::json!({"type": "cursor", "cursor": name}))
+            .is_ok()
+        {
+            self.sent.set(name);
         }
     }
 }
 
-pub fn observe(web: &webkit2gtk::WebView, sink: SyncSender<Vec<u8>>) {
+pub fn observe(web: &webkit2gtk::WebView, ipc: IpcSender) {
     let Some(window) = web.window() else {
         return;
     };
@@ -78,10 +62,8 @@ pub fn observe(web: &webkit2gtk::WebView, sink: SyncSender<Vec<u8>>) {
     .filter_map(|name| Some((gdk::Cursor::from_name(&display, name)?, name)))
     .collect();
     let state = Rc::new(CursorState {
-        sink,
-        wanted: Cell::new("default"),
+        ipc,
         sent: Cell::new("default"),
-        retrying: Cell::new(false),
     });
     let native = Rc::new(Cell::new(None));
     let target = Rc::new(Cell::new("default"));

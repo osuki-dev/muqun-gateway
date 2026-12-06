@@ -1,4 +1,5 @@
 //! Muqun Desktop composition root — Rune UI + tokio agents plane.
+#![recursion_limit = "256"]
 
 mod branding;
 mod config;

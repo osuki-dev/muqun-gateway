@@ -1,7 +1,8 @@
 //! Privileged IPC for a user-activated append to the opening conversation.
+use crate::ipc::IpcSender;
 use gtk::{gio, prelude::*};
 use serde_json::{Value, json};
-use std::{cell::Cell, rc::Rc, sync::mpsc::SyncSender};
+use std::{cell::Cell, rc::Rc};
 use webkit2gtk::{
     UserContentInjectedFrames, UserContentManagerExt, UserScript, UserScriptInjectionTime, WebView,
     WebViewExt,
@@ -19,7 +20,7 @@ pub fn install(
     web: &WebView,
     origin: url::Origin,
     nonce: String,
-    sink: SyncSender<Vec<u8>>,
+    ipc: IpcSender,
     in_flight: Rc<Cell<bool>>,
 ) {
     let Some(manager) = web.user_content_manager() else {
@@ -63,11 +64,8 @@ pub fn install(
         else {
             return;
         };
-        let payload = json!({"draft":{"text":text,"id":id}}).to_string();
-        let mut packet = vec![0; 4];
-        packet.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        packet.extend_from_slice(payload.as_bytes());
-        if in_flight.get() || sink.try_send(packet).is_err() {
+        let packet = json!({"type": "draft", "draft": {"text": text, "id": id}});
+        if in_flight.get() || ipc.send_json(&packet).is_err() {
             reply(&web, &data["id"], &json!("Desktop is busy. Try again."));
         } else {
             in_flight.set(true);
