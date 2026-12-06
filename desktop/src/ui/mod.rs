@@ -342,6 +342,8 @@ impl TileContent {
 pub struct Tile {
     pub content: TileContent,
     pub asid: Option<String>,
+    /// Owning computer id (`"local"` or a remote `server_id`) for session tiles.
+    pub computer: Option<String>,
     pub term_tab: Option<usize>,
     pub slot: SessionSlot,
     /// Whether this tile is popped out as a pinned floating overlay window (Omarchy `Super+O`).
@@ -362,6 +364,17 @@ impl Tile {
         Self {
             content: TileContent::Session(asid.clone()),
             asid: Some(asid),
+            ..Self::default()
+        }
+    }
+
+    pub fn session_on(computer: impl Into<String>, asid: impl Into<String>) -> Self {
+        let asid = asid.into();
+        let computer = crate::config::normalize_active_computer(&computer.into());
+        Self {
+            content: TileContent::Session(asid.clone()),
+            asid: Some(asid),
+            computer: Some(computer),
             ..Self::default()
         }
     }
@@ -388,6 +401,18 @@ impl Tile {
 
     pub fn set_session(&mut self, asid: impl Into<String>) {
         let asid = asid.into();
+        if self.asid.as_deref() != Some(asid.as_str()) {
+            self.computer = None;
+        }
+        self.asid = Some(asid.clone());
+        self.term_tab = None;
+        self.content = TileContent::Session(asid);
+    }
+
+    pub fn set_session_on(&mut self, computer: impl Into<String>, asid: impl Into<String>) {
+        let asid = asid.into();
+        let computer = crate::config::normalize_active_computer(&computer.into());
+        self.computer = Some(computer);
         self.asid = Some(asid.clone());
         self.term_tab = None;
         self.content = TileContent::Session(asid);
@@ -395,14 +420,43 @@ impl Tile {
 
     pub fn set_terminal(&mut self) {
         self.asid = None;
+        self.computer = None;
         self.content = TileContent::Terminal;
     }
 
     pub fn set_terminal_tab(&mut self, tab: usize) {
         self.asid = None;
+        self.computer = None;
         self.term_tab = Some(tab);
         self.content = TileContent::Terminal;
     }
+
+    pub fn to_persist_key(&self, default_computer: &str) -> Option<String> {
+        match &self.content {
+            TileContent::Session(id) => match self.computer.as_deref() {
+                Some(comp) if !comp.is_empty() && comp != default_computer => {
+                    Some(format!("session@{comp}:{id}"))
+                }
+                _ => Some(id.clone()),
+            },
+            other => other.to_persist_key(),
+        }
+    }
+}
+
+fn parse_persisted_session_key(key: &str) -> Option<(Option<&str>, &str)> {
+    if key == "terminal" || key.starts_with("diff:") || key.starts_with("custom:") {
+        return None;
+    }
+    if let Some(rest) = key.strip_prefix("session@") {
+        if let Some((comp, asid)) = rest.split_once(':') {
+            return Some((Some(comp), asid));
+        }
+    }
+    if let Some(asid) = key.strip_prefix("session:") {
+        return Some((None, asid));
+    }
+    Some((None, key))
 }
 
 /// How many sessions/windows may be open side by side.
@@ -553,6 +607,8 @@ pub struct UiState {
     pub local_computer_name: Option<String>,
     /// Per-computer cached state for instant switching between workspaces.
     pub computer_data: HashMap<String, ComputerData>,
+    /// Remembered owning computer per `asid` across fleet & tile opens.
+    pub session_computers: HashMap<String, String>,
     /// Esc dismissed a composer popup at this query start; forgotten when the
     /// trigger leaves the draft (App `dismissedAt`).
     pub popup_dismissed_at: Option<usize>,
@@ -633,8 +689,9 @@ pub struct UiState {
     pub jump: Option<search::PendingJump>,
     /// Why the link to the gateway is down, while it is.
     pub hub_down: Option<String>,
-    /// Inline rename of a session row (its asid) and the text being typed.
+    /// Inline rename of a session row (its asid and computer) and the text being typed.
     pub rename_asid: Option<String>,
+    pub rename_computer: Option<String>,
     pub rename_edit: TextEdit,
     /// Inline rename of a project row (its id) and the text being typed.
     pub rename_project: Option<String>,
@@ -903,6 +960,7 @@ impl UiState {
             peers: Vec::new(),
             local_computer_name: None,
             computer_data: HashMap::new(),
+            session_computers: HashMap::new(),
             popup_dismissed_at: None,
             popup_active: None,
             mention_file_tokens: Vec::new(),
@@ -956,6 +1014,7 @@ impl UiState {
             jump: None,
             hub_down: None,
             rename_asid: None,
+            rename_computer: None,
             rename_edit: TextEdit::new(""),
             rename_project: None,
             project_edit: TextEdit::new(""),
@@ -1357,7 +1416,101 @@ impl UiState {
     }
 
     pub fn session_by_id(&self, asid: &str) -> Option<&AgentSessionInfo> {
-        self.sessions.iter().find(|s| s.asid.0 == asid)
+        if self.selected.as_deref() == Some(asid) {
+            if let Some(comp) = self
+                .tiles
+                .get(self.focus)
+                .filter(|t| t.asid.as_deref() == Some(asid))
+                .and_then(|t| t.computer.as_deref())
+            {
+                if let Some(info) = self.session_on_computer(comp, asid) {
+                    return Some(info);
+                }
+            }
+        }
+        if let Some(comp) = self
+            .tiles
+            .iter()
+            .find(|t| t.asid.as_deref() == Some(asid))
+            .and_then(|t| t.computer.as_deref())
+        {
+            if let Some(info) = self.session_on_computer(comp, asid) {
+                return Some(info);
+            }
+        }
+        if let Some(info) = self.sessions.iter().find(|s| s.asid.0 == asid) {
+            return Some(info);
+        }
+        if let Some(comp) = self.session_computers.get(asid) {
+            if let Some(info) = self.session_on_computer(comp, asid) {
+                return Some(info);
+            }
+        }
+        for (cid, data) in &self.computer_data {
+            if cid == "all" || self.forgotten_computers.contains(cid) {
+                continue;
+            }
+            if let Some(info) = data.sessions.iter().find(|s| s.asid.0 == asid) {
+                return Some(info);
+            }
+        }
+        None
+    }
+
+    pub fn session_mut_by_id(&mut self, asid: &str) -> Option<&mut AgentSessionInfo> {
+        let target: Option<(Option<String>, usize)> = (|| {
+            if let Some(comp) = self.computer_of_session(asid) {
+                if comp == self.current_computer() {
+                    if let Some(pos) = self.sessions.iter().position(|s| s.asid.0 == asid) {
+                        return Some((None, pos));
+                    }
+                } else if let Some(data) = self.computer_data.get(&comp) {
+                    if let Some(pos) = data.sessions.iter().position(|s| s.asid.0 == asid) {
+                        return Some((Some(comp), pos));
+                    }
+                }
+            }
+            if let Some(pos) = self.sessions.iter().position(|s| s.asid.0 == asid) {
+                return Some((None, pos));
+            }
+            for (cid, data) in &self.computer_data {
+                if cid == "all" || self.forgotten_computers.contains(cid) {
+                    continue;
+                }
+                if let Some(pos) = data.sessions.iter().position(|s| s.asid.0 == asid) {
+                    return Some((Some(cid.clone()), pos));
+                }
+            }
+            None
+        })();
+        match target {
+            Some((None, pos)) => self.sessions.get_mut(pos),
+            Some((Some(comp), pos)) => self
+                .computer_data
+                .get_mut(&comp)
+                .and_then(|d| d.sessions.get_mut(pos)),
+            None => None,
+        }
+    }
+
+    pub fn agents_for_computer(&self, computer: &str) -> &[AgentDiscoveryInfo] {
+        let computer = crate::config::normalize_active_computer(computer);
+        if computer == self.current_computer() {
+            &self.agents
+        } else {
+            self.computer_data
+                .get(&computer)
+                .map(|d| d.agents.as_slice())
+                .filter(|a| !a.is_empty())
+                .unwrap_or(&self.agents)
+        }
+    }
+
+    pub fn agents_for_session(&self, asid: &str) -> &[AgentDiscoveryInfo] {
+        match self.computer_of_session(asid) {
+            Some(comp) => self.agents_for_computer(&comp),
+            None => &self.agents,
+        }
     }
 
     /// Whole-session forking does not imply a message cutoff is supported.
@@ -1371,7 +1524,7 @@ impl UiState {
         }) {
             return false;
         }
-        self.agents
+        self.agents_for_session(asid)
             .iter()
             .find(|agent| agent.id == session.agent_id)
             .is_some_and(|agent| {
@@ -1400,6 +1553,18 @@ impl UiState {
     }
 
     pub fn agent_name(&self, id: &str) -> String {
+        if let Some(found) = self.agents.iter().find(|a| a.id == id || a.kind == id) {
+            if !found.name.is_empty() {
+                return found.name.clone();
+            }
+        }
+        for data in self.computer_data.values() {
+            if let Some(found) = data.agents.iter().find(|a| a.id == id || a.kind == id) {
+                if !found.name.is_empty() {
+                    return found.name.clone();
+                }
+            }
+        }
         agents::name(id, &self.agents)
     }
 
@@ -1508,12 +1673,19 @@ impl UiState {
 
     /// Activity state for a session on `computer` (supports non-active peers in sidebar).
     pub fn activity_on(&self, computer: &str, info: &AgentSessionInfo) -> Activity {
+        let computer = crate::config::normalize_active_computer(computer);
+        if (computer == self.current_computer()
+            || self.session_open_on_computer(&computer, &info.asid.0))
+            && self.session_waiting(&info.asid.0)
+        {
+            return Activity::NeedsYou;
+        }
         if computer == self.current_computer() {
             return self.activity(info);
         }
         if self
             .fleet_pending
-            .get(computer)
+            .get(&computer)
             .is_some_and(|items| items.iter().any(|p| p.asid == info.asid.0))
         {
             return Activity::NeedsYou;
@@ -1638,6 +1810,16 @@ impl UiState {
             .unwrap_or(false)
     }
 
+    pub(crate) fn computer_needs_pairing(&self, computer_id: &str) -> bool {
+        if matches!(computer_id, "" | "local" | "self" | "all") {
+            return false;
+        }
+        if self.is_computer_paired(computer_id) {
+            return false;
+        }
+        self.peer_by_id(computer_id).is_some() || self.cfg.computers.contains_key(computer_id)
+    }
+
     pub fn peer_by_id(&self, computer_id: &str) -> Option<&PeerMention> {
         self.peers
             .iter()
@@ -1657,7 +1839,159 @@ impl UiState {
             .or_else(|| profile.and_then(|p| p.url.clone()))
     }
 
+    pub fn resolve_computer_id(&self, name_or_id: &str) -> Option<String> {
+        let trimmed = name_or_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if matches!(trimmed, "local" | "self") {
+            return Some("local".to_string());
+        }
+        if self.cfg.computers.contains_key(trimmed) {
+            return Some(trimmed.to_string());
+        }
+        if let Some(peer) = self
+            .peers
+            .iter()
+            .find(|p| p.server_id == trimmed || p.name == trimmed)
+        {
+            return Some(crate::config::normalize_active_computer(&peer.server_id));
+        }
+        for (id, profile) in &self.cfg.computers {
+            if profile.name == trimmed {
+                return Some(id.clone());
+            }
+        }
+        None
+    }
+
+    pub fn tile_computer(&self, i: usize) -> String {
+        self.tiles
+            .get(i)
+            .and_then(|t| {
+                t.computer.clone().or_else(|| {
+                    t.asid.as_deref().and_then(|asid| {
+                        let curr = self.current_computer();
+                        if curr != "all" && self.sessions.iter().any(|s| s.asid.0 == asid) {
+                            return Some(curr.to_string());
+                        }
+                        for (cid, cdata) in &self.computer_data {
+                            if cid != "all" && cdata.sessions.iter().any(|s| s.asid.0 == asid) {
+                                return Some(cid.clone());
+                            }
+                        }
+                        self.session_computers.get(asid).cloned()
+                    })
+                })
+            })
+            .unwrap_or_else(|| self.current_computer().to_string())
+    }
+
+    pub fn tile_of_on(&self, computer: &str, asid: &str) -> Option<usize> {
+        let computer = crate::config::normalize_active_computer(computer);
+        self.tiles
+            .iter()
+            .enumerate()
+            .position(|(i, t)| t.asid.as_deref() == Some(asid) && self.tile_computer(i) == computer)
+    }
+
+    pub fn has_cross_computer_tiles(&self) -> bool {
+        let curr = self.current_computer();
+        let mut seen: Option<String> = None;
+        for (i, t) in self.tiles.iter().enumerate() {
+            if t.asid.is_none() {
+                continue;
+            }
+            let comp = self.tile_computer(i);
+            if comp != curr {
+                return true;
+            }
+            if let Some(ref prev) = seen {
+                if prev != &comp {
+                    return true;
+                }
+            } else {
+                seen = Some(comp);
+            }
+        }
+        false
+    }
+
+    pub fn has_any_open_session_on(&self, computer: &str) -> bool {
+        let computer = crate::config::normalize_active_computer(computer);
+        if !self.in_split() {
+            return self.selected.is_some() && self.active_session_computer() == computer;
+        }
+        self.tiles
+            .iter()
+            .enumerate()
+            .any(|(i, t)| t.asid.is_some() && self.tile_computer(i) == computer)
+    }
+
+    pub fn session_open_on_computer(&self, computer: &str, asid: &str) -> bool {
+        let computer = crate::config::normalize_active_computer(computer);
+        if self.tile_of_on(&computer, asid).is_some() {
+            return true;
+        }
+        if !self.in_split()
+            && self.selected.as_deref() == Some(asid)
+            && self.active_session_computer() == computer
+        {
+            return true;
+        }
+        self.detail_asids().iter().any(|d| d == asid)
+            && self.computer_of_session(asid).as_deref() == Some(computer.as_str())
+    }
+
+    fn has_open_session_on_other_computer(&self, asid: &str, computer: &str) -> bool {
+        let computer = crate::config::normalize_active_computer(computer);
+        if self.in_split() {
+            return self.tiles.iter().enumerate().any(|(i, t)| {
+                t.asid.as_deref() == Some(asid) && self.tile_computer(i) != computer
+            });
+        }
+        self.selected.as_deref() == Some(asid) && self.active_session_computer() != computer
+    }
+
+    pub(crate) fn sync_session_computer(&self, computer: &str, asid: &str) {
+        let computer = crate::config::normalize_active_computer(computer);
+        if !asid.starts_with("new-") && computer != self.current_computer() {
+            self.send(Command::BindSessionComputer {
+                computer,
+                asid: AgentSessionId(asid.to_owned()),
+            });
+        }
+    }
+
+    pub(crate) fn send_open_tile(&self, computer: Option<&str>, asid: &str) {
+        if asid.starts_with("new-") {
+            return;
+        }
+        if let Some(comp) = computer {
+            self.sync_session_computer(comp, asid);
+        }
+        self.send(Command::OpenTile(AgentSessionId(asid.to_owned())));
+    }
+
     pub fn computer_of_session(&self, asid: &str) -> Option<String> {
+        if self.selected.as_deref() == Some(asid) {
+            if let Some(comp) = self
+                .tiles
+                .get(self.focus)
+                .filter(|t| t.asid.as_deref() == Some(asid))
+                .and_then(|t| t.computer.as_ref())
+            {
+                return Some(comp.clone());
+            }
+        }
+        if let Some(comp) = self
+            .tiles
+            .iter()
+            .find(|t| t.asid.as_deref() == Some(asid))
+            .and_then(|t| t.computer.as_ref())
+        {
+            return Some(comp.clone());
+        }
         let curr = self.current_computer();
         if curr != "all" && self.sessions.iter().any(|s| s.asid.0 == asid) {
             return Some(curr.to_string());
@@ -1670,6 +2004,9 @@ impl UiState {
                 return Some(cid.clone());
             }
         }
+        if let Some(comp) = self.session_computers.get(asid) {
+            return Some(comp.clone());
+        }
         if self.sessions.iter().any(|s| s.asid.0 == asid) {
             return Some("local".to_string());
         }
@@ -1678,6 +2015,13 @@ impl UiState {
 
     /// The computer that owns the active session (or the currently selected computer).
     pub fn active_session_computer(&self) -> String {
+        if let Some(tile) = self.tiles.get(self.focus) {
+            if tile.asid.as_deref() == self.selected.as_deref() && self.selected.is_some() {
+                if let Some(ref comp) = tile.computer {
+                    return comp.clone();
+                }
+            }
+        }
         if let Some(asid) = self.selected.as_deref() {
             if let Some(comp) = self.computer_of_session(asid) {
                 return comp;
@@ -1719,18 +2063,20 @@ impl UiState {
         })
     }
 
-    fn route_session(&mut self, asid: &str) {
-        if let Some(computer) = self.computer_of_session(asid) {
-            if computer != self.current_computer() {
-                self.switch_computer(computer);
-            }
-        }
-    }
-
     pub fn retry_open_session(&mut self, asid: &str) {
-        self.route_session(asid);
+        let computer = self
+            .computer_of_session(asid)
+            .unwrap_or_else(|| self.current_computer().to_string());
+        if !self.in_split() && computer != self.current_computer() {
+            self.switch_computer(computer.clone());
+        }
         self.session_open_errors.remove(asid);
-        self.send(Command::OpenSession(AgentSessionId(asid.to_owned())));
+        self.sync_session_computer(&computer, asid);
+        if self.in_split() && self.selected.as_deref() != Some(asid) {
+            self.send(Command::OpenTile(AgentSessionId(asid.to_owned())));
+        } else {
+            self.send(Command::OpenSession(AgentSessionId(asid.to_owned())));
+        }
     }
 
     pub fn open_manual_pairing(&mut self) {
@@ -1986,13 +2332,18 @@ impl UiState {
         let sessions: Vec<_> = self
             .tiles
             .iter()
-            .filter_map(|tile| tile.asid.clone())
+            .filter_map(|tile| tile.asid.clone().map(|asid| (tile.computer.clone(), asid)))
             .collect();
-        for asid in sessions.into_iter().filter(|id| !id.starts_with("new-")) {
+        for (comp, asid) in sessions
+            .into_iter()
+            .filter(|(_, id)| !id.starts_with("new-"))
+        {
             self.session_open_errors.remove(&asid);
-            self.send(Command::OpenTile(AgentSessionId(asid)));
+            self.send_open_tile(comp.as_deref(), &asid);
         }
         if let Some(asid) = self.selected.clone() {
+            let active_comp = self.active_session_computer();
+            self.sync_session_computer(&active_comp, &asid);
             self.send(Command::FocusSession(AgentSessionId(asid)));
         }
         self.sync_watch();
@@ -2173,7 +2524,9 @@ impl UiState {
             .values()
             .flatten()
             .filter(|p| {
-                if p.computer != self.current_computer() {
+                let open_here = p.computer == self.current_computer()
+                    || self.session_open_on_computer(&p.computer, &p.asid);
+                if !open_here {
                     return true;
                 }
                 if let Some(id) = p.request.strip_prefix("p:") {
@@ -2196,16 +2549,60 @@ impl UiState {
     /// Show session `asid`. In split view it joins as a new pane (or takes
     /// focus where it already is); otherwise it fills the main card.
     pub fn open_session(&mut self, asid: &str) {
-        self.route_session(asid);
-        self.open_session_current(asid);
+        let computer = self
+            .computer_of_session(asid)
+            .unwrap_or_else(|| self.current_computer().to_string());
+        self.open_session_on(&computer, asid);
     }
 
     pub fn open_session_on(&mut self, computer: &str, asid: &str) {
         let computer = crate::config::normalize_active_computer(computer);
-        if self.current_computer() != computer {
-            self.switch_computer(computer);
+        if self.computer_needs_pairing(&computer) {
+            self.open_pairing(computer);
+            return;
         }
+        if self.in_split() {
+            self.session_open_errors.remove(asid);
+            if !self.has_open_session_on_other_computer(asid, &computer) {
+                self.session_computers
+                    .insert(asid.to_string(), computer.clone());
+            }
+            self.bump_sidebar_opened(&computer, asid);
+            self.sidebar_all_sessions = false;
+            self.release_plugin_page();
+            crate::platform::notify::withdraw(&crate::model::fleet_attention::notice_key(
+                &computer, asid,
+            ));
+            if let Some(i) = self.tile_of_on(&computer, asid) {
+                self.focus_tile(i);
+            } else {
+                self.open_in_tile_on(&computer, asid);
+            }
+            return;
+        }
+        if self.current_computer() != computer {
+            self.switch_computer(computer.clone());
+        }
+        self.session_computers.insert(asid.to_string(), computer);
         self.open_session_current(asid);
+    }
+
+    fn bump_sidebar_opened(&mut self, computer: &str, asid: &str) {
+        let computer = crate::config::normalize_active_computer(computer);
+        if let Some(root) = self.sidebar_root(asid).map(str::to_owned) {
+            let key = format!("{computer}:{root}");
+            self.sidebar_opened.insert(key, now_ms());
+        }
+        if self.sidebar_opened.len() > 256 {
+            if let Some(oldest) = self
+                .sidebar_opened
+                .iter()
+                .min_by_key(|(_, time)| *time)
+                .map(|(id, _)| id.clone())
+            {
+                self.sidebar_opened.remove(&oldest);
+            }
+        }
     }
 
     pub fn open_notification(&mut self, key: &str) {
@@ -2238,49 +2635,52 @@ impl UiState {
     }
 
     fn open_session_current(&mut self, asid: &str) {
+        let curr = self.current_computer().to_string();
         self.session_open_errors.remove(asid);
-        if let Some(root) = self.sidebar_root(asid).map(str::to_owned) {
-            let key = format!("{}:{root}", self.current_computer());
-            self.sidebar_opened.insert(key, now_ms());
-        }
-        if self.sidebar_opened.len() > 256 {
-            if let Some(oldest) = self
-                .sidebar_opened
-                .iter()
-                .min_by_key(|(_, time)| *time)
-                .map(|(id, _)| id.clone())
-            {
-                self.sidebar_opened.remove(&oldest);
-            }
-        }
+        self.bump_sidebar_opened(&curr, asid);
         self.sidebar_all_sessions = false;
         self.release_plugin_page();
-        if self.in_split() && self.tile_of(asid).is_none() {
+        if self.in_split() && self.tile_of_on(&curr, asid).is_none() {
             crate::platform::notify::withdraw(&crate::model::fleet_attention::notice_key(
-                self.current_computer(),
-                asid,
+                &curr, asid,
             ));
-            self.open_in_tile_current(asid);
+            self.open_in_tile_on(&curr, asid);
             return;
         }
-        self.open_here(asid);
+        self.open_here_on(&curr, asid);
     }
 
     /// Show session `asid` in the focused pane (the main card outside split
     /// view), in place of what it showed.
     fn open_here(&mut self, asid: &str) {
+        let comp = self
+            .computer_of_session(asid)
+            .unwrap_or_else(|| self.current_computer().to_string());
+        self.open_here_on(&comp, asid);
+    }
+
+    fn open_here_on(&mut self, computer: &str, asid: &str) {
+        let computer = crate::config::normalize_active_computer(computer);
         crate::platform::notify::withdraw(&crate::model::fleet_attention::notice_key(
-            self.current_computer(),
-            asid,
+            &computer, asid,
         ));
-        if let Some(i) = self.tile_of(asid) {
+        if let Some(i) = self.tile_of_on(&computer, asid) {
             if i != self.focus {
                 self.focus_tile(i);
                 return;
             }
         }
+        if !self.has_open_session_on_other_computer(asid, &computer) {
+            self.session_computers
+                .insert(asid.to_string(), computer.clone());
+        }
         let prev = self.selected.clone();
-        let changed = self.selected.as_deref() != Some(asid);
+        let changed = self.selected.as_deref() != Some(asid)
+            || self
+                .tiles
+                .get(self.focus)
+                .and_then(|t| t.computer.as_deref())
+                .is_some_and(|c| c != computer);
         if changed && prev.as_deref() != Some(asid) && prev.is_some() {
             self.last_selected = prev;
         }
@@ -2289,11 +2689,11 @@ impl UiState {
         self.show_diff = false;
         if changed {
             if let Some(tile) = self.tiles.get_mut(self.focus) {
-                tile.set_session(asid);
+                tile.set_session_on(&computer, asid);
                 self.persist_tiles();
                 self.sync_watch();
             }
-            self.load_draft(asid);
+            self.load_draft_on(&computer, asid);
             self.clear_composer_popup_state();
             self.menu = None;
             self.timelines.remove(asid);
@@ -2313,6 +2713,7 @@ impl UiState {
                 .as_ref()
                 .is_some_and(|(pending, _)| pending == asid);
         if !is_optimistic {
+            self.sync_session_computer(&computer, asid);
             self.send(Command::OpenSession(AgentSessionId(asid.to_string())));
         }
         self.send(Command::Compose(
@@ -2825,16 +3226,24 @@ impl UiState {
             Slot::Session => self
                 .selected
                 .as_deref()
-                .map(|asid| self.session_draft_key(asid)),
+                .map(|asid| self.session_draft_key_on(&self.active_session_computer(), asid)),
+        }
+    }
+
+    pub(crate) fn session_draft_key_on(&self, computer: &str, asid: &str) -> String {
+        let computer = crate::config::normalize_active_computer(computer);
+        if computer == "local" {
+            asid.to_owned()
+        } else {
+            format!("computer:{computer}:{asid}")
         }
     }
 
     pub(crate) fn session_draft_key(&self, asid: &str) -> String {
-        if self.current_computer() == "local" {
-            asid.to_owned()
-        } else {
-            format!("computer:{}:{asid}", self.current_computer())
-        }
+        let computer = self
+            .computer_of_session(asid)
+            .unwrap_or_else(|| self.current_computer().to_string());
+        self.session_draft_key_on(&computer, asid)
     }
 
     /// Remember the unsent text of a composer (the config store writes it
@@ -2854,12 +3263,12 @@ impl UiState {
     }
 
     /// Put the remembered draft of `asid` in the session composer.
-    fn load_draft(&mut self, asid: &str) {
+    fn load_draft_on(&mut self, computer: &str, asid: &str) {
         let text = self
             .cfg
             .general
             .drafts
-            .get(&self.session_draft_key(asid))
+            .get(&self.session_draft_key_on(computer, asid))
             .cloned()
             .unwrap_or_default();
         self.draft = TextEdit::new(text).rich();
@@ -2936,6 +3345,12 @@ impl UiState {
             return;
         }
         let root = self.session_tree_root_id(asid).to_owned();
+        if let Some(comp) = self
+            .computer_of_session(&root)
+            .or_else(|| self.computer_of_session(asid))
+        {
+            self.sync_session_computer(&comp, &root);
+        }
         self.send(Command::LoadDescendants {
             asid: AgentSessionId(root),
         });
@@ -3411,6 +3826,9 @@ impl UiState {
             return;
         }
         self.next_token += 1;
+        if let Some(comp) = self.computer_of_session(&info.asid.0) {
+            self.sync_session_computer(&comp, &info.asid.0);
+        }
         self.send(Command::Compose(
             crate::model::compose::ComposeCommand::Catalog {
                 request,
@@ -3664,13 +4082,21 @@ impl UiState {
 
     /// Tell the core which sessions are on screen in split tiles, and who is focused.
     fn sync_watch(&self) {
-        let mut watched: Vec<AgentSessionId> = self
-            .tiles
-            .iter()
-            .filter_map(|t| t.asid.clone())
-            .filter(|asid| !asid.starts_with("new-"))
-            .map(AgentSessionId)
-            .collect();
+        let mut watched: Vec<AgentSessionId> = Vec::new();
+        for (i, t) in self.tiles.iter().enumerate() {
+            let Some(asid) = t.asid.as_deref() else {
+                continue;
+            };
+            if asid.starts_with("new-") {
+                continue;
+            }
+            let comp = self.tile_computer(i);
+            self.sync_session_computer(&comp, asid);
+            let id = AgentSessionId(asid.to_owned());
+            if !watched.contains(&id) {
+                watched.push(id);
+            }
+        }
         for asid in self.orchestration.tracked_asids() {
             if !watched.contains(&asid) {
                 watched.push(asid);
@@ -3679,6 +4105,8 @@ impl UiState {
         self.send(Command::WatchSessions(watched));
         if let Some(ref asid) = self.selected {
             if !asid.starts_with("new-") {
+                let active_comp = self.active_session_computer();
+                self.sync_session_computer(&active_comp, asid);
                 self.send(Command::FocusSession(AgentSessionId(asid.clone())));
             }
         }
@@ -3689,50 +4117,69 @@ impl UiState {
     /// panes takes the focused pane's place. The pane it lands in takes
     /// focus; a session already in a pane just takes focus.
     pub fn open_in_tile(&mut self, asid: &str) {
-        self.route_session(asid);
-        self.open_in_tile_current(asid);
+        let computer = self
+            .computer_of_session(asid)
+            .unwrap_or_else(|| self.current_computer().to_string());
+        self.open_in_tile_on(&computer, asid);
     }
 
     pub fn open_in_tile_on(&mut self, computer: &str, asid: &str) {
         let computer = crate::config::normalize_active_computer(computer);
-        if self.current_computer() != computer {
-            self.switch_computer(computer);
+        if self.computer_needs_pairing(&computer) {
+            self.open_pairing(computer);
+            return;
         }
-        self.open_in_tile_current(asid);
-    }
-
-    fn open_in_tile_current(&mut self, asid: &str) {
         self.session_open_errors.remove(asid);
-        if let Some(i) = self.tile_of(asid) {
+        crate::platform::notify::withdraw(&crate::model::fleet_attention::notice_key(
+            &computer, asid,
+        ));
+        self.bump_sidebar_opened(&computer, asid);
+        self.sidebar_all_sessions = false;
+        self.release_plugin_page();
+        if let Some(i) = self.tile_of_on(&computer, asid) {
             self.focus_tile(i);
             return;
         }
-        self.right_open = false;
-        self.right.set_open(false);
-        if self.tiles.is_empty() {
+        if !self.in_split() {
             let Some(current) = self.selected.clone() else {
-                self.open_here(asid);
+                // Nothing open yet to split beside: open as primary session.
+                self.open_session_on(&computer, asid);
                 return;
             };
-            self.tiles.push(Tile::session(current));
+            let current_comp = self.active_session_computer();
+            if current == asid && current_comp == computer {
+                self.mode = Mode::Session;
+                return;
+            }
+            if self.tiles.is_empty() {
+                self.tiles.push(Tile::session_on(&current_comp, current));
+            } else {
+                self.tiles[0].set_session_on(&current_comp, current);
+            }
             self.focus = 0;
             self.tile_tree = crate::config::TileNode::Leaf(0);
         }
+        if !self.has_open_session_on_other_computer(asid, &computer) {
+            self.session_computers
+                .insert(asid.to_string(), computer.clone());
+        }
+        self.right_open = false;
+        self.right.set_open(false);
         let at = match self.tiles.iter().position(|t| t.is_empty()) {
             Some(empty) => empty,
             None if self.tiles.len() < MAX_TILES => self.add_tile(),
             None => {
-                self.open_here(asid);
+                self.open_here_on(&computer, asid);
                 return;
             }
         };
-        self.tiles[at].set_session(asid);
+        self.tiles[at].set_session_on(&computer, asid);
         self.tiles[at].slot = SessionSlot {
             draft: TextEdit::new(
                 self.cfg
                     .general
                     .drafts
-                    .get(&self.session_draft_key(asid))
+                    .get(&self.session_draft_key_on(&computer, asid))
                     .cloned()
                     .unwrap_or_default(),
             )
@@ -3746,7 +4193,7 @@ impl UiState {
                 .as_ref()
                 .is_some_and(|(pending, _)| pending == asid);
         if !is_optimistic {
-            self.send(Command::OpenTile(AgentSessionId(asid.to_string())));
+            self.send_open_tile(Some(&computer), asid);
         }
         self.focus_tile(at);
         self.sync_watch();
@@ -3770,16 +4217,22 @@ impl UiState {
             self.remove_dock_tab("terminal", false);
         }
 
-        if self.tiles.is_empty() {
+        if !self.in_split() {
             let current = self.selected.clone();
-            self.tiles.push(Tile {
-                content: match &current {
-                    Some(asid) => TileContent::Session(asid.clone()),
-                    None => TileContent::Empty,
-                },
-                asid: current,
-                ..Tile::default()
-            });
+            let current_comp = current.as_ref().map(|_| self.active_session_computer());
+            if self.tiles.is_empty() {
+                self.tiles.push(Tile {
+                    content: match &current {
+                        Some(asid) => TileContent::Session(asid.clone()),
+                        None => TileContent::Empty,
+                    },
+                    asid: current,
+                    computer: current_comp,
+                    ..Tile::default()
+                });
+            } else if let (Some(asid), Some(comp)) = (current, current_comp) {
+                self.tiles[0].set_session_on(comp, asid);
+            }
             self.focus = 0;
             self.tile_tree = crate::config::TileNode::Leaf(0);
         }
@@ -3916,11 +4369,16 @@ impl UiState {
         self.right_open = false;
         self.right.set_open(false);
         self.zoomed_tile = None;
-        if self.tiles.is_empty() {
+        if !self.in_split() {
             let Some(current) = self.selected.clone() else {
                 return;
             };
-            self.tiles.push(Tile::session(current));
+            let current_comp = self.active_session_computer();
+            if self.tiles.is_empty() {
+                self.tiles.push(Tile::session_on(current_comp, current));
+            } else {
+                self.tiles[0].set_session_on(current_comp, current);
+            }
             self.focus = 0;
             self.tile_tree = crate::config::TileNode::Leaf(0);
         }
@@ -4031,11 +4489,16 @@ impl UiState {
         self.right_open = false;
         self.right.set_open(false);
         self.zoomed_tile = None;
-        if self.tiles.is_empty() {
+        if !self.in_split() {
             let Some(current) = self.selected.clone() else {
                 return;
             };
-            self.tiles.push(Tile::session(current));
+            let current_comp = self.active_session_computer();
+            if self.tiles.is_empty() {
+                self.tiles.push(Tile::session_on(current_comp, current));
+            } else {
+                self.tiles[0].set_session_on(current_comp, current);
+            }
             self.focus = 0;
             self.tile_tree = crate::config::TileNode::Leaf(0);
         }
@@ -4070,6 +4533,7 @@ impl UiState {
                 self.zoomed_tile = Some(z - 1);
             }
         }
+        let gone_comp = self.tile_computer(i);
         if i == self.focus {
             // Hand focus to a neighbour first so its state comes to the top.
             let next = if i + 1 < self.tiles.len() {
@@ -4096,15 +4560,17 @@ impl UiState {
             // the Recent sessions sidebar: bump its recent-opened timestamp so
             // it stays right at the top for immediate re-entry.
             if let Some(root) = self.sidebar_root(asid).map(str::to_owned) {
-                let key = format!("{}:{root}", self.current_computer());
+                let key = format!("{gone_comp}:{root}");
                 self.sidebar_opened.insert(key, now_ms());
             }
-            if self.selected.as_deref() != Some(asid) {
+            if self.selected.as_deref() != Some(asid)
+                && !self.tiles.iter().any(|t| t.asid.as_deref() == Some(asid))
+            {
                 self.timelines.remove(asid);
             }
         }
         if let Some(asid) = gone.asid {
-            let key = self.session_draft_key(&asid);
+            let key = self.session_draft_key_on(&gone_comp, &asid);
             let text = gone.slot.draft.text.clone();
             let stored = self.cfg.general.drafts.get(&key).map_or("", String::as_str);
             if stored != text {
@@ -4113,6 +4579,7 @@ impl UiState {
         }
         if self.tiles.len() <= 1 {
             self.zoomed_tile = None;
+            let last_comp = (!self.tiles.is_empty()).then(|| self.tile_computer(0));
             let last_tile = self.tiles.pop();
             self.tiles.clear();
             self.term.clear_tile_surfaces();
@@ -4120,7 +4587,29 @@ impl UiState {
             self.focus = 0;
             if let Some(tile) = last_tile {
                 if let Some(asid) = tile.asid {
-                    self.open_session(&asid);
+                    let target_comp = last_comp
+                        .or(tile.computer)
+                        .or_else(|| self.computer_of_session(&asid))
+                        .unwrap_or_else(|| self.current_computer().to_string());
+                    let carried_tl = (target_comp != self.current_computer())
+                        .then(|| self.timelines.remove(&asid))
+                        .flatten();
+                    let carried_cat = (target_comp != self.current_computer())
+                        .then(|| {
+                            if self.selected.as_deref() == Some(asid.as_str()) {
+                                self.catalog.clone()
+                            } else {
+                                tile.slot.catalog.clone()
+                            }
+                        })
+                        .flatten();
+                    self.open_session_on(&target_comp, &asid);
+                    if let Some(tl) = carried_tl {
+                        self.timelines.entry(asid).or_insert(tl);
+                    }
+                    if self.catalog.is_none() {
+                        self.catalog = carried_cat;
+                    }
                 } else if tile.is_terminal() {
                     self.open_terminal();
                 } else if let TileContent::Custom { kind, .. } = tile.content {
@@ -4185,10 +4674,11 @@ impl UiState {
         if self.pending_start.is_some() {
             return;
         }
+        let curr = self.current_computer().to_string();
         let asids: Vec<String> = self
             .tiles
             .iter()
-            .filter_map(|t| t.content.to_persist_key())
+            .filter_map(|t| t.to_persist_key(&curr))
             .collect();
         let mut layout = (self.tiles.len() >= 2).then(|| self.tile_layout());
         for (i, t) in self.tiles.iter().enumerate().rev() {
@@ -4211,18 +4701,24 @@ impl UiState {
             self.tiles_restored = true;
             return;
         }
+        let curr = self.current_computer().to_string();
         let saved: Vec<String> = self
             .cfg
             .ui
             .tiles
             .iter()
             .filter(|key| {
-                if key.as_str() == "terminal" {
+                if key.as_str() == "terminal"
+                    || key.starts_with("diff:")
+                    || key.starts_with("custom:")
+                {
                     true
-                } else if let Some(asid) = key.strip_prefix("session:") {
-                    self.session_by_id(asid).is_some()
+                } else if let Some((Some(comp), asid)) = parse_persisted_session_key(key) {
+                    self.session_on_computer(comp, asid).is_some()
+                } else if let Some((None, asid)) = parse_persisted_session_key(key) {
+                    self.session_on_computer(&curr, asid).is_some()
                 } else {
-                    self.session_by_id(key).is_some()
+                    false
                 }
             })
             .cloned()
@@ -4247,6 +4743,11 @@ impl UiState {
         self.tiles.clear();
         let mut term_idx = 0usize;
         for key in &saved {
+            if let Some((comp_opt, asid)) = parse_persisted_session_key(key) {
+                let comp = comp_opt.unwrap_or(&curr);
+                self.tiles.push(Tile::session_on(comp, asid));
+                continue;
+            }
             match TileContent::from_persist_key(key) {
                 TileContent::Terminal => {
                     let mut tile = Tile::terminal();
@@ -4254,7 +4755,7 @@ impl UiState {
                     term_idx += 1;
                     self.tiles.push(tile);
                 }
-                TileContent::Session(asid) => self.tiles.push(Tile::session(asid)),
+                TileContent::Session(asid) => self.tiles.push(Tile::session_on(&curr, asid)),
                 TileContent::Diff(path) => self.tiles.push(Tile {
                     content: TileContent::Diff(path),
                     ..Tile::default()
@@ -4266,22 +4767,23 @@ impl UiState {
                 TileContent::Empty => self.tiles.push(Tile::empty()),
             }
         }
-        if let Some(first_asid) = self.tiles.iter().find_map(|t| t.asid.clone()) {
-            self.open_session(&first_asid);
+        let session_tiles: Vec<(String, String)> = self
+            .tiles
+            .iter()
+            .enumerate()
+            .filter_map(|(i, tile)| tile.asid.clone().map(|asid| (self.tile_computer(i), asid)))
+            .collect();
+        if let Some((first_comp, first_asid)) = session_tiles.first().cloned() {
+            self.open_here_on(&first_comp, &first_asid);
             // Watching only subscribes to future events. Every restored pane
             // needs its initial snapshot, including panes nobody has clicked.
-            for asid in self
-                .tiles
-                .iter()
-                .filter_map(|tile| tile.asid.clone())
-                .collect::<Vec<_>>()
-            {
+            for (comp, asid) in session_tiles {
                 if let Some(root) = self.sidebar_root(&asid).map(str::to_owned) {
-                    let key = format!("{}:{root}", self.current_computer());
+                    let key = format!("{comp}:{root}");
                     self.sidebar_opened.insert(key, now_ms());
                 }
-                if asid != first_asid && !asid.starts_with("new-") {
-                    self.send(Command::OpenTile(AgentSessionId(asid)));
+                if !(asid == first_asid && comp == first_comp) && !asid.starts_with("new-") {
+                    self.send_open_tile(Some(&comp), &asid);
                 }
             }
         }
@@ -4292,6 +4794,7 @@ impl UiState {
             }
         }
         self.focus_tile(0);
+        self.sync_watch();
         self.persist_tiles();
     }
 
@@ -4299,6 +4802,14 @@ impl UiState {
     fn parked_slot(&mut self, asid: &str) -> Option<&mut SessionSlot> {
         let i = self.tile_of(asid)?;
         (i != self.focus || self.selected.as_deref() != Some(asid)).then(|| &mut self.tiles[i].slot)
+    }
+
+    fn parked_slot_on(&mut self, computer: &str, asid: &str) -> Option<&mut SessionSlot> {
+        let i = self.tile_of_on(computer, asid)?;
+        let is_focused = i == self.focus
+            && self.selected.as_deref() == Some(asid)
+            && self.active_session_computer() == crate::config::normalize_active_computer(computer);
+        (!is_focused).then(|| &mut self.tiles[i].slot)
     }
 
     // ---- core → UI ---------------------------------------------------------------
@@ -4332,11 +4843,7 @@ impl UiState {
                             if active {
                                 self.apply_updates(vec![update]);
                             } else {
-                                self.computer_data
-                                    .entry(computer.clone())
-                                    .or_default()
-                                    .pending_receipts
-                                    .push(update);
+                                self.apply_background_receipt(&computer, update);
                             }
                             continue;
                         }
@@ -4345,22 +4852,8 @@ impl UiState {
                         }
                         if active {
                             self.apply_updates(vec![update]);
-                        } else if let Update::AgentSessions { agent, sessions } = update {
-                            let children: HashSet<_> = self
-                                .computer_data
-                                .get(&computer)
-                                .into_iter()
-                                .flat_map(|data| &data.sessions)
-                                .filter(|info| self.is_subagent_session_on(&computer, info))
-                                .map(|info| info.asid.0.clone())
-                                .collect();
-                            for info in &sessions {
-                                self.remember_session_lineage_on(&computer, info);
-                            }
-                            let data = self.computer_data.entry(computer.clone()).or_default();
-                            data.sessions
-                                .retain(|s| s.agent_id != agent || children.contains(&s.asid.0));
-                            data.sessions.extend(sessions);
+                        } else {
+                            self.apply_background_computer_update(&computer, update);
                         }
                     }
                 }
@@ -4847,27 +5340,36 @@ impl UiState {
                     }
                     for info in &sessions {
                         self.remember_session_lineage_on(&computer, info);
+                        if !self.has_open_session_on_other_computer(&info.asid.0, &computer) {
+                            self.session_computers
+                                .insert(info.asid.0.clone(), computer.clone());
+                        }
                     }
                     if self.current_computer() == computer {
                         if self.sessions.is_empty() && !sessions.is_empty() {
                             self.sessions = sessions;
+                            self.restore_tiles();
                         }
                     } else {
-                        let preserved_children: Vec<AgentSessionInfo> = self
+                        let preserved: Vec<AgentSessionInfo> = self
                             .computer_data
                             .get(&computer)
                             .into_iter()
                             .flat_map(|data| data.sessions.iter())
-                            .filter(|info| self.is_subagent_session_on(&computer, info))
+                            .filter(|info| {
+                                self.is_subagent_session_on(&computer, info)
+                                    || self.session_open_on_computer(&computer, &info.asid.0)
+                            })
                             .cloned()
                             .collect();
                         let data = self.computer_data.entry(computer).or_default();
                         data.sessions = sessions;
-                        for child in preserved_children {
-                            if !data.sessions.iter().any(|s| s.asid == child.asid) {
-                                data.sessions.push(child);
+                        for kept in preserved {
+                            if !data.sessions.iter().any(|s| s.asid == kept.asid) {
+                                data.sessions.push(kept);
                             }
                         }
+                        self.restore_tiles();
                     }
                 }
                 Update::Voice(event) => self.on_voice(event),
@@ -4981,11 +5483,13 @@ impl UiState {
         }
         self.fleet_pending.insert(computer.clone(), change.pending);
         for attention in change.raised {
-            let on_screen = self.current_computer() == computer
+            let on_screen = (self.current_computer() == computer
+                || self.session_open_on_computer(&computer, &attention.asid))
                 && crate::platform::notify::window_focused()
                 && self.mode == Mode::Session
-                && (self.selected.as_deref() == Some(attention.asid.as_str())
-                    || self.tile_of(&attention.asid).is_some());
+                && ((self.selected.as_deref() == Some(attention.asid.as_str())
+                    && self.active_session_computer() == computer)
+                    || self.tile_of_on(&computer, &attention.asid).is_some());
             if !self.cfg.notifications.enabled || on_screen {
                 continue;
             }
@@ -5114,6 +5618,12 @@ impl UiState {
 
     fn merge_sessions(&mut self, incoming: Vec<AgentSessionInfo>) {
         let computer = self.current_computer().to_string();
+        self.merge_sessions_on(&computer, incoming);
+    }
+
+    fn merge_sessions_on(&mut self, computer: &str, incoming: Vec<AgentSessionInfo>) {
+        let computer = crate::config::normalize_active_computer(computer);
+        let is_current = computer == self.current_computer();
         for mut info in incoming {
             if let Some(preserved) = self.orchestration.preserved_titles.get(&info.asid.0) {
                 if !preserved.trim().is_empty() {
@@ -5128,15 +5638,32 @@ impl UiState {
                     info.model = Some(staged);
                 }
             }
-            self.remember_session_lineage(&info);
-            match self.sessions.iter_mut().find(|s| s.asid.0 == info.asid.0) {
+            self.remember_session_lineage_on(&computer, &info);
+            if !self.has_open_session_on_other_computer(&info.asid.0, &computer) {
+                self.session_computers
+                    .insert(info.asid.0.clone(), computer.clone());
+            }
+            let target = if is_current {
+                &mut self.sessions
+            } else {
+                &mut self
+                    .computer_data
+                    .entry(computer.clone())
+                    .or_default()
+                    .sessions
+            };
+            match target.iter_mut().find(|s| s.asid.0 == info.asid.0) {
                 Some(slot) => *slot = info,
-                None => self.sessions.push(info),
+                None => target.push(info),
             }
         }
-        self.sessions
-            .sort_by_key(|s| std::cmp::Reverse(s.updated_ms));
-        self.sessions.truncate(SESSIONS_KEPT);
+        let target = if is_current {
+            &mut self.sessions
+        } else {
+            &mut self.computer_data.entry(computer).or_default().sessions
+        };
+        target.sort_by_key(|s| std::cmp::Reverse(s.updated_ms));
+        target.truncate(SESSIONS_KEPT);
     }
 
     pub(super) fn adopt_created_session(&mut self, asid: &str) {
@@ -5172,18 +5699,30 @@ impl UiState {
     }
 
     fn on_snapshot(&mut self, snapshot: muqun_gateway::agents::ports::AgentSessionSnapshot) {
+        let computer = self.current_computer().to_string();
+        self.on_snapshot_on(&computer, snapshot);
+    }
+
+    fn on_snapshot_on(
+        &mut self,
+        computer: &str,
+        snapshot: muqun_gateway::agents::ports::AgentSessionSnapshot,
+    ) {
+        let computer = crate::config::normalize_active_computer(computer);
         self.session_open_errors.remove(&snapshot.info.asid.0);
         let asid = snapshot.info.asid.0.clone();
         // Navigation belongs to the action that opened a pane. A delayed read can
         // update its existing pane, but cannot claim the current Home submission.
-        let selected = self.selected.as_deref() == Some(&asid);
+        let selected =
+            self.selected.as_deref() == Some(&asid) && self.active_session_computer() == computer;
+        let in_tile = self.tile_of_on(&computer, &asid).is_some();
         let tracked = self.orchestration.is_tracked(&asid);
-        if !selected && self.tile_of(&asid).is_none() && !tracked {
+        if !selected && !in_tile && !tracked {
             return;
         }
         let focused = selected && self.mode == Mode::Session;
         let first_read = !self.timelines.contains_key(&asid);
-        self.merge_sessions(vec![snapshot.info.clone()]);
+        self.merge_sessions_on(&computer, vec![snapshot.info.clone()]);
         self.remember_timeline_lineage(&asid, &snapshot.timeline);
         let count = snapshot.timeline.len();
         let flat = self.cfg.general.flat_tool_calls;
@@ -5195,7 +5734,7 @@ impl UiState {
             .insert(asid.clone(), snapshot.permissions);
         self.waiting_forms.insert(asid.clone(), snapshot.forms);
         let queue = InboxItem::list(&snapshot.inbox);
-        self.apply_session_inbox(&asid, queue, snapshot.seq);
+        self.apply_session_inbox_on(&computer, &asid, queue, snapshot.seq);
         if tracked {
             orchestration::on_session_status(self, &asid, snapshot.info.status);
         }
@@ -5203,7 +5742,8 @@ impl UiState {
             return;
         }
         self.status = format!("{count} messages");
-        if self.error.as_ref().is_some_and(|e| e.unreachable) {
+        if self.current_computer() == computer && self.error.as_ref().is_some_and(|e| e.unreachable)
+        {
             self.error = None;
         }
         if first_read {
@@ -5211,8 +5751,25 @@ impl UiState {
         }
     }
 
-    fn apply_session_inbox(&mut self, asid: &str, items: Vec<InboxItem>, seq: u64) {
-        if self.selected.as_deref() != Some(asid) && self.tile_of(asid).is_none() {
+    #[cfg(test)]
+    pub(super) fn apply_session_inbox(&mut self, asid: &str, items: Vec<InboxItem>, seq: u64) {
+        let comp = self
+            .computer_of_session(asid)
+            .unwrap_or_else(|| self.current_computer().to_string());
+        self.apply_session_inbox_on(&comp, asid, items, seq);
+    }
+
+    fn apply_session_inbox_on(
+        &mut self,
+        computer: &str,
+        asid: &str,
+        items: Vec<InboxItem>,
+        seq: u64,
+    ) {
+        let computer = crate::config::normalize_active_computer(computer);
+        let is_selected =
+            self.selected.as_deref() == Some(asid) && self.active_session_computer() == computer;
+        if !is_selected && self.tile_of_on(&computer, asid).is_none() {
             return;
         }
         if !self
@@ -5224,16 +5781,24 @@ impl UiState {
             return;
         }
         self.echo_inbox(asid, &items);
-        if self.selected.as_deref() == Some(asid) {
+        if is_selected {
             self.queue = items;
-        } else if let Some(slot) = self.parked_slot(asid) {
+        } else if let Some(slot) = self.parked_slot_on(&computer, asid) {
             slot.queue = items;
         }
     }
 
     pub(super) fn apply_event(&mut self, event: AgentDomainEvent) {
-        let current =
-            |s: &Self, asid: &AgentSessionId| s.selected.as_deref() == Some(asid.0.as_str());
+        let computer = self.current_computer().to_string();
+        self.apply_event_on(&computer, event);
+    }
+
+    fn apply_event_on(&mut self, computer: &str, event: AgentDomainEvent) {
+        let computer = crate::config::normalize_active_computer(computer);
+        let is_focused = |s: &Self, asid: &AgentSessionId| {
+            s.selected.as_deref() == Some(asid.0.as_str())
+                && s.active_session_computer() == computer
+        };
         match event {
             AgentDomainEvent::TimelineUpsert {
                 asid,
@@ -5248,23 +5813,21 @@ impl UiState {
                 // the WS frame. Running `enrich_timeline` on the UI thread for a
                 // remote computer would run blocking `std::fs::canonicalize`
                 // against another machine's paths on every streamed delta.
-                let comp = self.computer_of_session(&asid.0);
-                let is_remote = Self::is_remote_computer_id(
-                    comp.as_deref().unwrap_or_else(|| self.current_computer()),
-                );
+                let is_remote = Self::is_remote_computer_id(&computer);
                 if !is_remote {
                     let directory = self
-                        .sessions
-                        .iter()
-                        .find(|s| s.asid == asid)
-                        .and_then(|s| s.directory.as_deref());
+                        .session_on_computer(&computer, &asid.0)
+                        .and_then(|s| s.directory.as_deref())
+                        .map(str::to_owned);
                     muqun_gateway::agents::message_images::enrich_timeline(
-                        &asid.0, directory, &mut items,
+                        &asid.0,
+                        directory.as_deref(),
+                        &mut items,
                     );
                     if !groups.is_empty() {
                         muqun_gateway::agents::message_images::enrich_timeline(
                             &asid.0,
-                            directory,
+                            directory.as_deref(),
                             &mut groups,
                         );
                     }
@@ -5282,6 +5845,7 @@ impl UiState {
                         .find_map(|k| tl.needs_group_load(k).then(|| k.clone()));
                 }
                 if let Some(gid) = open_unloaded_gid {
+                    self.sync_session_computer(&computer, &asid.0);
                     self.request_group_items(&asid.0, &gid);
                 }
                 self.echo_rows(&asid.0);
@@ -5291,7 +5855,9 @@ impl UiState {
                     tl.remove(&ids);
                 }
             }
-            AgentDomainEvent::SessionUpdated { info, .. } => self.merge_sessions(vec![*info]),
+            AgentDomainEvent::SessionUpdated { info, .. } => {
+                self.merge_sessions_on(&computer, vec![*info]);
+            }
             AgentDomainEvent::StatusChanged {
                 asid,
                 status,
@@ -5299,25 +5865,38 @@ impl UiState {
                 ..
             } => {
                 let mut started_new_turn = false;
-                if let Some(slot) = self.sessions.iter_mut().find(|s| s.asid == asid) {
+                let sessions = if computer == self.current_computer() {
+                    Some(&mut self.sessions)
+                } else {
+                    self.computer_data
+                        .get_mut(&computer)
+                        .map(|d| &mut d.sessions)
+                };
+                if let Some(slot) =
+                    sessions.and_then(|list| list.iter_mut().find(|s| s.asid == asid))
+                {
                     started_new_turn = slot.status != AgentSessionStatus::Busy
                         && status == AgentSessionStatus::Busy;
                     slot.status = status;
                 }
                 if started_new_turn {
-                    let key = (self.current_computer().to_string(), asid.0.clone());
+                    let key = (computer.clone(), asid.0.clone());
                     self.staged_session_models.remove(&key);
                 }
                 orchestration::on_session_status(self, &asid.0, status);
                 if let Some(err) = error {
-                    let message = crate::model::inbox::clean_error_message(&err.message);
-                    self.error_at = Some(std::time::Instant::now());
-                    self.error = Some(UiError {
-                        message,
-                        detail: Some(err.name),
-                        unreachable: false,
-                    });
-                    HAS_TOASTS.store(true, Ordering::Release);
+                    if computer == self.current_computer()
+                        || self.session_open_on_computer(&computer, &asid.0)
+                    {
+                        let message = crate::model::inbox::clean_error_message(&err.message);
+                        self.error_at = Some(std::time::Instant::now());
+                        self.error = Some(UiError {
+                            message,
+                            detail: Some(err.name),
+                            unreachable: false,
+                        });
+                        HAS_TOASTS.store(true, Ordering::Release);
+                    }
                 }
             }
             AgentDomainEvent::PermissionPending { asid, request, .. } => {
@@ -5357,19 +5936,19 @@ impl UiState {
                         self.compacting_sessions.remove(&asid.0);
                     }
                 }
-                if current(self, &asid) {
+                if is_focused(self, &asid) {
                     self.status = format!("Compaction {status:?}").to_lowercase();
                 }
             }
             AgentDomainEvent::RevertChanged { asid, revert, .. } => {
-                if current(self, &asid) {
+                if is_focused(self, &asid) {
                     self.revert_staged = revert.is_some();
-                } else if let Some(slot) = self.parked_slot(&asid.0) {
+                } else if let Some(slot) = self.parked_slot_on(&computer, &asid.0) {
                     slot.revert_staged = revert.is_some();
                 }
             }
             AgentDomainEvent::InboxChanged { asid, items, seq } => {
-                self.apply_session_inbox(&asid.0, InboxItem::list(&items), seq);
+                self.apply_session_inbox_on(&computer, &asid.0, InboxItem::list(&items), seq);
             }
             AgentDomainEvent::WorktreeChanged { .. } => {
                 if (self.right_open && self.active_plugin_drawer.as_deref() == Some("git"))
@@ -5379,11 +5958,405 @@ impl UiState {
                 }
             }
             AgentDomainEvent::Resync { asid, .. } => {
-                let ours = asid.0.is_empty() || current(self, &asid);
-                if let (true, Some(open)) = (ours, self.selected.clone()) {
-                    self.send(Command::OpenSession(AgentSessionId(open)));
+                if asid.0.is_empty() {
+                    let tiled: Vec<String> = self
+                        .tiles
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, t)| {
+                            (self.tile_computer(i) == computer)
+                                .then(|| t.asid.clone())
+                                .flatten()
+                        })
+                        .collect();
+                    if !tiled.is_empty() {
+                        for tid in tiled {
+                            if self.selected.as_deref() == Some(tid.as_str())
+                                && self.active_session_computer() == computer
+                            {
+                                self.sync_session_computer(&computer, &tid);
+                                self.send(Command::OpenSession(AgentSessionId(tid)));
+                            } else {
+                                self.send_open_tile(Some(&computer), &tid);
+                            }
+                        }
+                    } else if self.active_session_computer() == computer {
+                        if let Some(open) = self.selected.clone() {
+                            self.sync_session_computer(&computer, &open);
+                            self.send(Command::OpenSession(AgentSessionId(open)));
+                        }
+                    }
+                } else if is_focused(self, &asid) {
+                    self.sync_session_computer(&computer, &asid.0);
+                    self.send(Command::OpenSession(asid));
+                } else if self.tile_of_on(&computer, &asid.0).is_some() {
+                    self.send_open_tile(Some(&computer), &asid.0);
                 }
             }
+        }
+    }
+
+    fn apply_background_receipt(&mut self, computer: &str, update: Update) {
+        let computer = crate::config::normalize_active_computer(computer);
+        match update {
+            Update::Composer(composer) => {
+                if let ComposerUpdate::Submitted { token, .. } = *composer {
+                    let matches_live = self.echoes.values().flatten().any(|e| e.token == token)
+                        || self.pending_submit.is_some_and(|(p, _)| p == token)
+                        || self
+                            .pending_start
+                            .as_ref()
+                            .is_some_and(|(_, p)| *p == token);
+                    if matches_live {
+                        self.on_composer_on(&computer, *composer);
+                        return;
+                    }
+                }
+                self.computer_data
+                    .entry(computer)
+                    .or_default()
+                    .pending_receipts
+                    .push(Update::Composer(composer));
+            }
+            Update::SessionCreated(info, start_token) => {
+                if let Some(token) = start_token {
+                    let matches_pending = self
+                        .pending_start
+                        .as_ref()
+                        .is_some_and(|(_, t)| *t == token);
+                    if matches_pending {
+                        let asid = info.asid.clone();
+                        self.merge_sessions_on(&computer, vec![(*info).clone()]);
+                        orchestration::on_session_created(self, token, &info);
+                        self.adopt_created_session(&asid.0);
+                        if self.mode == Mode::Session && self.selected.as_deref() == Some(&asid.0) {
+                            self.sync_session_computer(&computer, &asid.0);
+                            self.send(Command::FocusSession(asid));
+                            self.session_opened(&info);
+                        } else if self.tile_of_on(&computer, &asid.0).is_some()
+                            && self.mode == Mode::Session
+                        {
+                            self.send_open_tile(Some(&computer), &asid.0);
+                        }
+                        return;
+                    }
+                } else if self.has_any_open_session_on(&computer) {
+                    // ForkSession on a cross-computer split tile opens the fork right beside it!
+                    let asid = info.asid.0.clone();
+                    self.merge_sessions_on(&computer, vec![(*info).clone()]);
+                    self.open_in_tile_on(&computer, &asid);
+                    return;
+                }
+                self.computer_data
+                    .entry(computer)
+                    .or_default()
+                    .pending_receipts
+                    .push(Update::SessionCreated(info, start_token));
+            }
+            other => {
+                self.computer_data
+                    .entry(computer)
+                    .or_default()
+                    .pending_receipts
+                    .push(other);
+            }
+        }
+    }
+
+    fn apply_background_computer_update(&mut self, computer: &str, update: Update) {
+        let computer = crate::config::normalize_active_computer(computer);
+        match update {
+            Update::Agents(agents) => {
+                self.computer_data.entry(computer).or_default().agents = agents;
+                self.restore_tiles();
+            }
+            Update::AgentSessions { agent, sessions } => {
+                let children: HashSet<String> = self
+                    .computer_data
+                    .get(&computer)
+                    .into_iter()
+                    .flat_map(|data| &data.sessions)
+                    .filter(|info| self.is_subagent_session_on(&computer, info))
+                    .map(|info| info.asid.0.clone())
+                    .collect();
+                let keep_open: HashSet<String> = self
+                    .computer_data
+                    .get(&computer)
+                    .into_iter()
+                    .flat_map(|data| &data.sessions)
+                    .filter(|s| {
+                        s.agent_id == agent
+                            && (matches!(
+                                self.activity_on(&computer, s),
+                                Activity::Working | Activity::NeedsYou
+                            ) || self.session_open_on_computer(&computer, &s.asid.0))
+                    })
+                    .map(|s| s.asid.0.clone())
+                    .collect();
+                if let Some(data) = self.computer_data.get_mut(&computer) {
+                    data.sessions.retain(|s| {
+                        s.agent_id != agent
+                            || children.contains(&s.asid.0)
+                            || keep_open.contains(&s.asid.0)
+                    });
+                }
+                self.merge_sessions_on(&computer, sessions);
+                self.restore_tiles();
+            }
+            Update::Snapshot(snapshot) => {
+                if self.session_open_on_computer(&computer, &snapshot.info.asid.0)
+                    || self.orchestration.is_tracked(&snapshot.info.asid.0)
+                {
+                    self.on_snapshot_on(&computer, *snapshot);
+                }
+            }
+            Update::Event(event) => {
+                let should_apply = match &*event {
+                    AgentDomainEvent::SessionUpdated { .. }
+                    | AgentDomainEvent::StatusChanged { .. } => true,
+                    AgentDomainEvent::Resync { asid, .. } => {
+                        if asid.0.is_empty() {
+                            self.has_any_open_session_on(&computer)
+                        } else {
+                            self.session_open_on_computer(&computer, &asid.0)
+                        }
+                    }
+                    AgentDomainEvent::WorktreeChanged { .. } => {
+                        self.has_any_open_session_on(&computer)
+                    }
+                    AgentDomainEvent::TimelineUpsert { asid, .. }
+                    | AgentDomainEvent::TimelineRemoved { asid, .. }
+                    | AgentDomainEvent::PermissionPending { asid, .. }
+                    | AgentDomainEvent::PermissionResolved { asid, .. }
+                    | AgentDomainEvent::FormPending { asid, .. }
+                    | AgentDomainEvent::FormResolved { asid, .. }
+                    | AgentDomainEvent::CompactionChanged { asid, .. }
+                    | AgentDomainEvent::RevertChanged { asid, .. }
+                    | AgentDomainEvent::InboxChanged { asid, .. } => {
+                        self.session_open_on_computer(&computer, &asid.0)
+                    }
+                };
+                if should_apply {
+                    self.apply_event_on(&computer, *event);
+                }
+            }
+            Update::SessionOpenFailed { asid, message } => {
+                if self.session_open_on_computer(&computer, &asid) {
+                    self.session_open_errors.insert(asid, message);
+                }
+            }
+            Update::SessionGone(asid) => {
+                if let Some(data) = self.computer_data.get_mut(&computer) {
+                    data.sessions.retain(|s| s.asid.0 != asid);
+                }
+                if self.session_open_on_computer(&computer, &asid) {
+                    self.waiting_perms.remove(&asid);
+                    self.waiting_forms.remove(&asid);
+                    if let Some(i) = self.tile_of_on(&computer, &asid) {
+                        if self.in_split() {
+                            self.close_tile(i);
+                        }
+                    }
+                    self.timelines.remove(&asid);
+                    if !self.in_split()
+                        && self.selected.as_deref() == Some(asid.as_str())
+                        && self.active_session_computer() == computer
+                    {
+                        self.selected = None;
+                        self.mode = Mode::Home;
+                    }
+                }
+            }
+            Update::Earlier {
+                asid,
+                items,
+                exhausted,
+            } => {
+                if self.session_open_on_computer(&computer, &asid) {
+                    self.remember_timeline_lineage(&asid, &items);
+                    if let Some(tl) = self.timelines.get_mut(&asid) {
+                        tl.prepend(items, exhausted);
+                    }
+                }
+            }
+            Update::TimelineGroupLoaded {
+                asid,
+                group_id,
+                result,
+            } => {
+                if self.session_open_on_computer(&computer, &asid) {
+                    if let Ok(ref items) = result {
+                        self.remember_timeline_lineage(&asid, items);
+                    }
+                    if let Some(tl) = self.timelines.get_mut(&asid) {
+                        tl.on_group_loaded(group_id, result);
+                    }
+                }
+            }
+            Update::Detail { asid, result } => {
+                if self.session_open_on_computer(&computer, &asid) {
+                    self.on_detail(asid, result);
+                }
+            }
+            Update::Diff(stat) => {
+                if self.session_open_on_computer(&computer, &stat.asid) {
+                    let patch: String = stat
+                        .paths
+                        .iter()
+                        .map(|f| f.patch.as_str())
+                        .filter(|p| !p.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let diff = (!patch.is_empty()).then(|| DiffState::new(parse(&patch)));
+                    let is_focused = self.selected.as_deref() == Some(stat.asid.as_str())
+                        && self.active_session_computer() == computer;
+                    if is_focused {
+                        let keep_path = self
+                            .diff
+                            .as_ref()
+                            .and_then(|d| d.files().get(self.diff_active_file))
+                            .map(|f| f.path().to_string())
+                            .or_else(|| (!self.status.is_empty()).then(|| self.status.clone()));
+                        self.diff = diff;
+                        self.diff_stat = stat;
+                        if let (Some(d), Some(target)) = (&self.diff, keep_path.as_deref()) {
+                            if let Some(idx) = d.file_index(target) {
+                                self.diff_active_file = idx;
+                            } else if self.diff_active_file >= d.files().len() {
+                                self.diff_active_file = 0;
+                            }
+                        } else {
+                            self.diff_active_file = 0;
+                        }
+                    } else if let Some(slot) = self.parked_slot_on(&computer, &stat.asid.clone()) {
+                        slot.diff = diff;
+                        slot.diff_stat = stat;
+                    }
+                }
+            }
+            Update::DiffFilePatch { asid, file } => {
+                if self.session_open_on_computer(&computer, &asid) {
+                    let target_path = file.path.clone();
+                    let merge = |stat: &mut DiffStat, f: crate::model::types::DiffFile| {
+                        stat.asid = asid.clone();
+                        if let Some(existing) = stat.paths.iter_mut().find(|p| p.path == f.path) {
+                            *existing = f;
+                        } else {
+                            stat.paths.push(f);
+                        }
+                        stat.files = stat.files.max(stat.paths.len());
+                        stat.added = stat.paths.iter().map(|p| p.added).sum();
+                        stat.removed = stat.paths.iter().map(|p| p.removed).sum();
+                        let patch: String = stat
+                            .paths
+                            .iter()
+                            .map(|p| p.patch.as_str())
+                            .filter(|p| !p.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        (!patch.is_empty()).then(|| DiffState::new(parse(&patch)))
+                    };
+                    let is_focused = self.selected.as_deref() == Some(asid.as_str())
+                        && self.active_session_computer() == computer;
+                    if is_focused {
+                        let diff = merge(&mut self.diff_stat, file);
+                        if let Some(ref d) = diff {
+                            if let Some(idx) = d.file_index(&target_path) {
+                                self.diff_active_file = idx;
+                            }
+                        }
+                        self.diff = diff;
+                    } else if let Some(slot) = self.parked_slot_on(&computer, &asid.clone()) {
+                        slot.diff = merge(&mut slot.diff_stat, file);
+                    }
+                }
+            }
+            Update::Descendants { asid, sessions } => {
+                let open_matches = self.session_open_on_computer(&computer, &asid)
+                    || self.tiles.iter().enumerate().any(|(i, t)| {
+                        self.tile_computer(i) == computer
+                            && t.asid
+                                .as_deref()
+                                .is_some_and(|tid| self.session_tree_root_id(tid) == asid)
+                    });
+                if open_matches {
+                    self.descendants_by_root
+                        .insert(asid.clone(), sessions.clone());
+                    for info in &sessions {
+                        self.remember_session_lineage_on(&computer, info);
+                        self.remember_subagent_context(
+                            &info.asid.0,
+                            info.parent_id.as_deref().or(Some(&asid)),
+                        );
+                    }
+                    let matches_selected = self.active_session_computer() == computer
+                        && self.selected.as_deref().is_some_and(|sel| {
+                            sel == asid || self.session_tree_root_id(sel) == asid
+                        });
+                    if matches_selected {
+                        self.descendants = sessions.clone();
+                    }
+                    let matching_tiles: Vec<usize> = self
+                        .tiles
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, tile)| {
+                            self.tile_computer(*i) == computer
+                                && (*i != self.focus || !matches_selected)
+                                && tile.asid.as_deref().is_some_and(|tid| {
+                                    tid == asid || self.session_tree_root_id(tid) == asid
+                                })
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    for idx in matching_tiles {
+                        self.tiles[idx].slot.descendants = sessions.clone();
+                    }
+                }
+            }
+            Update::SavedPermissions { asid, items } => {
+                if self.session_open_on_computer(&computer, &asid) {
+                    if self.selected.as_deref() == Some(asid.as_str())
+                        && self.active_session_computer() == computer
+                    {
+                        self.saved_permissions = items;
+                    } else if let Some(slot) = self.parked_slot_on(&computer, &asid) {
+                        slot.saved_permissions = items;
+                    }
+                }
+            }
+            Update::VcsOverviewLoaded { ref asid, .. }
+            | Update::VcsCommitsLoaded { ref asid, .. }
+            | Update::VcsPrsLoaded { ref asid, .. }
+            | Update::VcsActionResult { ref asid, .. } => {
+                if self.session_open_on_computer(&computer, asid) {
+                    self.apply_updates(vec![update]);
+                }
+            }
+            Update::Composer(composer) => self.on_composer_on(&computer, *composer),
+            Update::MediaReady => {
+                if self.has_any_open_session_on(&computer) {
+                    for tl in self.timelines.values_mut() {
+                        tl.rev += 1;
+                    }
+                }
+            }
+            Update::RemoteFileLoaded {
+                computer: file_comp,
+                path,
+                result,
+            } => self.remote_file_loaded(&file_comp, &path, result),
+            Update::Error(mut err)
+                if !err.unreachable && self.has_any_open_session_on(&computer) =>
+            {
+                self.compacting_sessions.clear();
+                err.message = crate::model::inbox::clean_error_message(&err.message);
+                self.status = err.message.clone();
+                self.error_at = Some(std::time::Instant::now());
+                self.error = Some(err);
+                HAS_TOASTS.store(true, Ordering::Release);
+            }
+            _ => {}
         }
     }
 
@@ -5497,19 +6470,34 @@ impl UiState {
     }
 
     fn on_composer(&mut self, update: ComposerUpdate) {
+        let computer = self.current_computer().to_string();
+        self.on_composer_on(&computer, update);
+    }
+
+    fn on_composer_on(&mut self, computer: &str, update: ComposerUpdate) {
+        let computer = crate::config::normalize_active_computer(computer);
+        let is_current_computer = computer == self.current_computer();
         match update {
             ComposerUpdate::Files { generation, hits } => {
-                if generation == self.file_search_generation {
+                if generation == self.file_search_generation
+                    && (is_current_computer || self.active_session_computer() == computer)
+                {
                     self.file_hits = hits;
                 }
             }
             ComposerUpdate::SessionCatalogChanged(asid) => {
-                if let Some(info) = self.session_by_id(&asid.0).cloned() {
-                    self.request_session_catalog(&info);
+                if is_current_computer || self.session_open_on_computer(&computer, &asid.0) {
+                    if let Some(info) = self
+                        .session_on_computer(&computer, &asid.0)
+                        .or_else(|| self.session_by_id(&asid.0))
+                        .cloned()
+                    {
+                        self.request_session_catalog(&info);
+                    }
                 }
             }
             ComposerUpdate::ModelSwitchFailed(asid) => {
-                let key = (self.current_computer().to_string(), asid.0);
+                let key = (computer, asid.0);
                 self.staged_session_models.remove(&key);
             }
             ComposerUpdate::Catalog {
@@ -5520,20 +6508,34 @@ impl UiState {
                 view,
             } => {
                 if let Some(asid) = asid {
+                    if !is_current_computer && !self.session_open_on_computer(&computer, &asid.0) {
+                        return;
+                    }
                     let Some(view) = view else { return };
-                    if self.selected.as_deref() == Some(asid.0.as_str()) {
+                    let focused_matches = self.selected.as_deref() == Some(asid.0.as_str())
+                        && self.active_session_computer() == computer;
+                    if focused_matches {
                         if self.catalog_request == request {
                             self.catalog = Some(view);
                         }
-                    } else if let Some(tile) = self
-                        .tiles
-                        .iter_mut()
-                        .find(|t| t.asid.as_deref() == Some(asid.0.as_str()))
-                    {
-                        if tile.slot.catalog_request == request {
-                            tile.slot.catalog = Some(view);
+                    } else if let Some(tile_idx) = self.tile_of_on(&computer, &asid.0) {
+                        if self.tiles[tile_idx].slot.catalog_request == request {
+                            self.tiles[tile_idx].slot.catalog = Some(view);
+                        }
+                    } else if is_current_computer {
+                        if let Some(tile) = self
+                            .tiles
+                            .iter_mut()
+                            .find(|t| t.asid.as_deref() == Some(asid.0.as_str()))
+                        {
+                            if tile.slot.catalog_request == request {
+                                tile.slot.catalog = Some(view);
+                            }
                         }
                     }
+                    return;
+                }
+                if !is_current_computer {
                     return;
                 }
                 if let Some(ref view_arc) = view {
@@ -5614,9 +6616,14 @@ impl UiState {
                 }
             }
             ComposerUpdate::Branch { cwd, info } => {
-                self.branches.insert(cwd, info);
+                if is_current_computer || self.has_any_open_session_on(&computer) {
+                    self.branches.insert(cwd, info);
+                }
             }
             ComposerUpdate::Peers { peers } => {
+                if !is_current_computer {
+                    return;
+                }
                 let curr = self.current_computer().to_string();
                 if Self::is_remote_computer_id(&curr) {
                     // A remote gateway reports *itself* as `"self"` and lists its
@@ -5663,8 +6670,10 @@ impl UiState {
                 }
             }
             ComposerUpdate::AutoApprove { asid, enabled } => {
-                if let Some(on) = enabled {
-                    self.auto_approve.insert(asid, on);
+                if is_current_computer || self.session_open_on_computer(&computer, &asid) {
+                    if let Some(on) = enabled {
+                        self.auto_approve.insert(asid, on);
+                    }
                 }
             }
         }
@@ -5842,7 +6851,7 @@ impl UiState {
     /// Start the clock of every session that began working, stop the rest.
     fn note_busy(&mut self) {
         let now = now_ms();
-        let working: HashSet<String> = self
+        let mut working: HashSet<String> = self
             .sessions
             .iter()
             .filter(|i| {
@@ -5853,6 +6862,19 @@ impl UiState {
             })
             .map(|i| i.asid.0.clone())
             .collect();
+        for (idx, tile) in self.tiles.iter().enumerate() {
+            if let Some(asid) = tile.asid.as_deref() {
+                let comp = self.tile_computer(idx);
+                if self.session_on_computer(&comp, asid).is_some_and(|i| {
+                    matches!(
+                        i.status,
+                        AgentSessionStatus::Busy | AgentSessionStatus::Retry
+                    )
+                }) {
+                    working.insert(asid.to_owned());
+                }
+            }
+        }
         self.busy_since.retain(|asid, _| working.contains(asid));
         for asid in working {
             self.busy_since.entry(asid).or_insert(now);
@@ -6980,5 +8002,214 @@ mod tests {
             !list.iter().any(|p| p.server_id == "coding-id"),
             "remote gateway's own unpaired peers must not pollute local switcher: {list:?}"
         );
+    }
+
+    #[test]
+    fn all_computers_ctrl_click_splits_cross_computer_and_same_computer_in_both_directions() {
+        use rune::{Env, Mods, PhysicalInput, Runtime};
+
+        let make_session = |asid: &str, title: &str, agent: &str, dir: &str, updated_ms: u64| {
+            let mut info = session_fixture(asid);
+            info.title = title.into();
+            info.agent_id = agent.into();
+            info.directory = Some(dir.into());
+            info.updated_ms = updated_ms;
+            info
+        };
+
+        // 1. Forward direction: viewing local ("osk-1"), sidebar = "all", Ctrl+Click "mini-1" on "mini".
+        let (tx, mut rx) = commands::channel();
+        let mut s = UiState::new(tx);
+        s.demo = false;
+        s.splash = None;
+        s.cfg.current_computer = "local".into();
+        s.cfg.sidebar_computer = "all".into();
+        s.local_computer_name = Some("osk".into());
+        s.cfg.computers.insert(
+            "mini".into(),
+            crate::config::ComputerProfile {
+                name: "mini".into(),
+                url: Some("https://mini.example".into()),
+                token: Some("tok-mini".into()),
+                ..Default::default()
+            },
+        );
+        let now = now_ms();
+        s.sessions = vec![
+            make_session("osk-1", "OSK Main", "codex", "/work/osk", now),
+            make_session("osk-2", "OSK Second", "codex", "/work/osk", now - 10),
+        ];
+        s.computer_data.insert(
+            "mini".into(),
+            ComputerData {
+                sessions: vec![
+                    make_session("mini-1", "Mini Build", "claude", "/Users/ryu/mini", now - 5),
+                    make_session(
+                        "mini-2",
+                        "Mini Fastlane",
+                        "claude",
+                        "/Users/ryu/mini",
+                        now - 20,
+                    ),
+                ],
+                ..Default::default()
+            },
+        );
+
+        // Also exercise the post-switch_computer `[Tile::default()]` single-pane shape!
+        s.tiles = vec![Tile::default()];
+        s.open_session_on("local", "osk-1");
+        assert!(!s.in_split());
+        assert_eq!(s.current_computer(), "local");
+        assert_eq!(s.selected.as_deref(), Some("osk-1"));
+        while rx.try_recv().is_ok() {}
+
+        // Render full Desktop UI and Ctrl+Click the remote "mini-1" row in the "All computers" sidebar!
+        let mut rt = Runtime::new(s, view, (1440.0, 900.0), Env::new(true, 1.0));
+        for f in 0..8 {
+            rt.frame(f as f64 / 60.0);
+        }
+        let (mx, my) = rt
+            .find("session-mini-mini-1")
+            .expect("All computers sidebar must render mini-1 row");
+        rt.physical_input(PhysicalInput::Modifiers(Mods {
+            ctrl: true,
+            ..Mods::default()
+        }));
+        rt.frame(8.0 / 60.0);
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(9.0 / 60.0);
+        rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+        for f in 10..16 {
+            rt.frame(f as f64 / 60.0);
+        }
+
+        let s = &mut rt.state;
+        assert!(s.in_split(), "Ctrl+Click on mini-1 must enter split view");
+        assert_eq!(
+            s.current_computer(),
+            "local",
+            "Ctrl+Click must NOT switch_computer away from local workspace"
+        );
+        assert!(
+            !s.computer_data.contains_key("local"),
+            "osk-1 must NOT be stashed into computer_data[local]"
+        );
+        assert_eq!(s.tiles.len(), 2);
+        assert_eq!(
+            (s.tiles[0].asid.as_deref(), s.tile_computer(0).as_str()),
+            (Some("osk-1"), "local")
+        );
+        assert_eq!(
+            (s.tiles[1].asid.as_deref(), s.tile_computer(1).as_str()),
+            (Some("mini-1"), "mini")
+        );
+        assert_eq!(s.focus, 1);
+        assert_eq!(s.selected.as_deref(), Some("mini-1"));
+        assert_eq!(s.active_session_computer(), "mini");
+
+        let mut saw_switch_computer = false;
+        let mut saw_bind_mini = false;
+        let mut saw_open_tile_mini = false;
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                Command::SwitchComputer(_) => saw_switch_computer = true,
+                Command::BindSessionComputer { computer, asid }
+                    if computer == "mini" && asid.0 == "mini-1" =>
+                {
+                    saw_bind_mini = true;
+                }
+                Command::OpenTile(asid) if asid.0 == "mini-1" => saw_open_tile_mini = true,
+                _ => {}
+            }
+        }
+        assert!(
+            !saw_switch_computer,
+            "must never emit SwitchComputer on split"
+        );
+        assert!(saw_bind_mini, "must bind mini-1 to mini computer");
+        assert!(saw_open_tile_mini, "must open mini-1 tile");
+
+        // Focusing between tile 0 (local) and tile 1 (mini) updates active_session_computer without wiping tiles.
+        s.focus_tile(0);
+        assert_eq!(s.tiles.len(), 2);
+        assert_eq!(s.selected.as_deref(), Some("osk-1"));
+        assert_eq!(s.active_session_computer(), "local");
+        s.focus_tile(1);
+        assert_eq!(s.selected.as_deref(), Some("mini-1"));
+        assert_eq!(s.active_session_computer(), "mini");
+
+        // Plain-clicking another session while ALREADY in_split() keeps split view intact!
+        s.open_session_on("mini", "mini-2");
+        assert_eq!(s.current_computer(), "local");
+        assert_eq!(s.tiles.len(), 3);
+        assert_eq!(
+            (s.tiles[2].asid.as_deref(), s.tile_computer(2).as_str()),
+            (Some("mini-2"), "mini")
+        );
+
+        // Same-computer Ctrl+Click in All computers also splits in the same window!
+        s.open_in_tile_on("local", "osk-2");
+        assert_eq!(s.tiles.len(), 4);
+        assert_eq!(
+            (s.tiles[3].asid.as_deref(), s.tile_computer(3).as_str()),
+            (Some("osk-2"), "local")
+        );
+
+        // Persisted tile keys preserve cross-computer ownership and round-trip via restore_tiles.
+        assert_eq!(
+            s.cfg.ui.tiles,
+            vec![
+                "osk-1".to_string(),
+                "session@mini:mini-1".to_string(),
+                "session@mini:mini-2".to_string(),
+                "osk-2".to_string(),
+            ]
+        );
+
+        // Closing tiles down to 1 remaining remote tile ("mini-1") transitions cleanly while keeping its timeline!
+        let mut tl = timeline::SessionTimeline::default();
+        tl.replace(vec![serde_json::from_value(serde_json::json!({
+            "id": "item-1",
+            "message_id": "m-1",
+            "role": "assistant",
+            "part": {"type": "text", "text": "from mini"},
+            "seq": 1,
+            "updated_ms": 1,
+            "ordinal": 0
+        }))
+        .unwrap()]);
+        s.timelines.insert("mini-1".into(), tl);
+        s.close_tile(3); // close osk-2
+        s.close_tile(2); // close mini-2
+        s.close_tile(0); // close osk-1 -> only mini-1 remains!
+        assert!(!s.in_split());
+        assert_eq!(s.current_computer(), "mini");
+        assert_eq!(s.selected.as_deref(), Some("mini-1"));
+        assert_eq!(
+            s.timelines.get("mini-1").map(|t| t.items.len()),
+            Some(1),
+            "collapsing split to single remote tile must preserve its loaded timeline"
+        );
+
+        // 2. Reverse direction: viewing "mini-1" on "mini", sidebar = "all", open_in_tile_on("local", "osk-1")!
+        s.open_in_tile_on("local", "osk-1");
+        assert!(s.in_split());
+        assert_eq!(
+            s.current_computer(),
+            "mini",
+            "reverse cross-computer split must keep current_computer == mini without stashing mini-1"
+        );
+        assert_eq!(s.tiles.len(), 2);
+        assert_eq!(
+            (s.tiles[0].asid.as_deref(), s.tile_computer(0).as_str()),
+            (Some("mini-1"), "mini")
+        );
+        assert_eq!(
+            (s.tiles[1].asid.as_deref(), s.tile_computer(1).as_str()),
+            (Some("osk-1"), "local")
+        );
+        assert_eq!(s.active_session_computer(), "local");
     }
 }

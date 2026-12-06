@@ -246,7 +246,7 @@ impl Controls {
             })
             .unwrap_or_default();
         let auto_feature = s
-            .agents
+            .agents_for_session(asid)
             .iter()
             .find(|a| a.id == info.agent_id)
             .and_then(|a| a.features.extra.get("autoApprove"));

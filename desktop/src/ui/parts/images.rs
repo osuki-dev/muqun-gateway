@@ -119,10 +119,13 @@ fn push_asset(
 pub fn item_image_paths(s: &UiState, asid: &str, item: &TimelineItem) -> Vec<PathBuf> {
     let remote = session_is_remote(s, asid);
     let directory = (!remote).then(|| session_directory(s, asid)).flatten();
+    let comp = s
+        .computer_of_session(asid)
+        .unwrap_or_else(|| s.current_computer().to_string());
     let mut paths = Vec::new();
     let assets = item.image_assets.as_deref();
     for src in item.attachments.iter().flatten() {
-        if let Some(path) = crate::model::media::cached_upload(s.current_computer(), src) {
+        if let Some(path) = crate::model::media::cached_upload(&comp, src) {
             if !paths.contains(&path) {
                 paths.push(path);
             }

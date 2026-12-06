@@ -220,24 +220,46 @@ fn panel_transition(s: &UiState) -> rune::Transition {
 const PICK_ROWS: usize = 6;
 
 /// Put session `asid` into empty tile `i`.
+#[allow(dead_code)]
 fn fill_tile(s: &mut UiState, i: usize, asid: &str) {
+    let comp = s
+        .computer_of_session(asid)
+        .unwrap_or_else(|| s.current_computer().to_string());
+    fill_tile_on(s, i, &comp, asid);
+}
+
+fn fill_tile_on(s: &mut UiState, i: usize, computer: &str, asid: &str) {
+    let computer = crate::config::normalize_active_computer(computer);
+    if s.computer_needs_pairing(&computer) {
+        s.open_pairing(computer);
+        return;
+    }
     if s.tiles.get(i).is_none_or(|t| !t.is_empty()) {
         return;
     }
-    if let Some(open) = s.tile_of(asid) {
+    if let Some(open) = s.tile_of_on(&computer, asid) {
         s.focus_tile(open);
         return;
     }
-    s.tiles[i].set_session(asid);
+    s.session_computers
+        .insert(asid.to_string(), computer.clone());
+    s.tiles[i].set_session_on(&computer, asid);
     s.tile_pick_query = rune::TextEdit::new("");
     s.tile_pick_selected = 0;
+    let draft_key = s.session_draft_key_on(&computer, asid);
     s.tiles[i].slot = super::SessionSlot {
-        draft: rune::TextEdit::new(s.cfg.general.drafts.get(asid).cloned().unwrap_or_default()),
+        draft: rune::TextEdit::new(
+            s.cfg
+                .general
+                .drafts
+                .get(&draft_key)
+                .cloned()
+                .unwrap_or_default(),
+        )
+        .rich(),
         ..Default::default()
     };
-    s.send(Command::OpenTile(muqun_gateway::agents::AgentSessionId(
-        asid.to_string(),
-    )));
+    s.send_open_tile(Some(&computer), asid);
     s.focus_tile(i);
     s.sync_watch();
     s.persist_tiles();
@@ -349,9 +371,21 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
     let title_color = if focused { accent } else { k.c.text_muted };
     match content {
         super::TileContent::Session(asid) => {
-            let info = s.session_by_id(asid);
+            let tile_comp = s.tile_computer(i);
+            let info = s
+                .session_on_computer(&tile_comp, asid)
+                .or_else(|| s.session_by_id(asid));
             if let Some(info) = info {
-                let activity = s.activity(info);
+                let activity = s.activity_on(&tile_comp, info);
+                let agent_label = if s.sidebar_computer() == "all" || s.has_cross_computer_tiles() {
+                    format!(
+                        "{} · {}",
+                        s.computer_short_name(&tile_comp),
+                        s.agent_name(&info.agent_id)
+                    )
+                } else {
+                    s.agent_name(&info.agent_id)
+                };
                 head = head
                     .child(super::agents::mark(&info.agent_id, 14.0, s.dark).a11y_hidden())
                     .child(
@@ -366,7 +400,7 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
                             .min_w(48.0),
                     )
                     .child(
-                        text(s.agent_name(&info.agent_id))
+                        text(agent_label)
                             .key("tile-agent")
                             .font(k.ty.small)
                             .color(k.c.text_faint)
@@ -557,20 +591,28 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
             if has_section {
                 menu = menu.separator();
             }
+            let tile_comp = s.tile_computer(i);
             let a = a.clone();
             let fork_id = a.clone();
+            let fork_comp = tile_comp.clone();
             let compact_id = a.clone();
-            let busy = s.session_by_id(&a).is_some_and(|x| {
-                matches!(
-                    x.status,
-                    muqun_gateway::agents::AgentSessionStatus::Busy
-                        | muqun_gateway::agents::AgentSessionStatus::Retry
-                )
-            });
+            let compact_comp = tile_comp.clone();
+            let only_comp = tile_comp.clone();
+            let busy = s
+                .session_on_computer(&tile_comp, &a)
+                .or_else(|| s.session_by_id(&a))
+                .is_some_and(|x| {
+                    matches!(
+                        x.status,
+                        muqun_gateway::agents::AgentSessionStatus::Busy
+                            | muqun_gateway::agents::AgentSessionStatus::Retry
+                    )
+                });
             menu = menu
                 .item(MenuItem::new(tr(language, "Fork session")).on_select(
                     move |s: &mut UiState| {
                         s.menu = None;
+                        s.sync_session_computer(&fork_comp, &fork_id);
                         s.send(Command::ForkSession {
                             asid: muqun_gateway::agents::AgentSessionId(fork_id.clone()),
                             message_id: None,
@@ -582,6 +624,7 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
                         .disabled(busy)
                         .on_select(move |s: &mut UiState| {
                             s.menu = None;
+                            s.sync_session_computer(&compact_comp, &compact_id);
                             s.send(Command::CompactSession {
                                 asid: muqun_gateway::agents::AgentSessionId(compact_id.clone()),
                             });
@@ -590,16 +633,17 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
                 .separator()
                 .item(MenuItem::new(tr(language, "Show only this one")).on_select(
                     move |s: &mut UiState| {
-                        if let Some(at) = s.tile_of(&a) {
+                        if let Some(at) = s.tile_of_on(&only_comp, &a).or_else(|| s.tile_of(&a)) {
                             s.focus_tile(at);
                         }
                         let mut j = s.tiles.len();
                         while j > 0 {
                             j -= 1;
-                            if s.tiles
-                                .get(j)
-                                .is_some_and(|t| t.asid.as_deref() != Some(a.as_str()))
-                            {
+                            let keep = s.tiles.get(j).is_some_and(|t| {
+                                t.asid.as_deref() == Some(a.as_str())
+                                    && s.tile_computer(j) == only_comp
+                            });
+                            if !keep {
                                 s.close_tile(j);
                             }
                         }
@@ -982,26 +1026,42 @@ fn parked_composer(s: &UiState, k: &Kit, look: &Look, i: usize, layer: &mut Vec<
 
 fn picker_candidates<'a>(
     s: &'a UiState,
-    open: &[&str],
+    open: &[(String, &str)],
     query: &str,
-) -> Vec<&'a muqun_gateway::agents::AgentSessionInfo> {
+) -> Vec<(String, &'a muqun_gateway::agents::AgentSessionInfo)> {
     let needle = query.trim().to_ascii_lowercase();
-    let mut rows: Vec<&muqun_gateway::agents::AgentSessionInfo> = s
-        .sessions
-        .iter()
-        .filter(|x| !open.contains(&x.asid.0.as_str()))
-        .filter(|x| !super::sessions::is_hidden_sidebar_session(s, x))
-        .filter(|x| {
+    let mut source = s.sidebar_sessions();
+    if source.is_empty() && !s.sessions.is_empty() {
+        let curr = s.current_computer().to_string();
+        source = s
+            .sessions
+            .iter()
+            .filter(|x| !s.is_hidden_sidebar_session_on(&curr, x))
+            .map(|x| (curr.clone(), x))
+            .collect();
+    }
+    let mut rows: Vec<(String, &muqun_gateway::agents::AgentSessionInfo)> = source
+        .into_iter()
+        .filter(|(comp, x)| {
+            !open
+                .iter()
+                .any(|(c, id)| c == comp && *id == x.asid.0.as_str())
+        })
+        .filter(|(comp, x)| {
             if needle.is_empty() {
                 return true;
             }
             let title = title_of(x).to_ascii_lowercase();
             let dir = x.directory.as_deref().unwrap_or("").to_ascii_lowercase();
             let agent = s.agent_name(&x.agent_id).to_ascii_lowercase();
-            title.contains(&needle) || dir.contains(&needle) || agent.contains(&needle)
+            let comp_name = s.computer_short_name(comp).to_ascii_lowercase();
+            title.contains(&needle)
+                || dir.contains(&needle)
+                || agent.contains(&needle)
+                || comp_name.contains(&needle)
         })
         .collect();
-    rows.sort_by_key(|info| std::cmp::Reverse(info.updated_ms));
+    rows.sort_by_key(|(_, info)| std::cmp::Reverse(info.updated_ms));
     rows
 }
 
@@ -1009,14 +1069,22 @@ fn picker_candidates<'a>(
 fn picker(s: &UiState, k: &Kit, look: &Look, i: usize) -> El {
     let language = s.cfg.general.language;
     let now = now_ms();
-    let open: Vec<&str> = s.tiles.iter().filter_map(|t| t.asid.as_deref()).collect();
+    let open: Vec<(String, &str)> = s
+        .tiles
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, t)| t.asid.as_deref().map(|id| (s.tile_computer(idx), id)))
+        .collect();
     let candidates = picker_candidates(s, &open, &s.tile_pick_query.text);
     let selected = if candidates.is_empty() {
         0
     } else {
         s.tile_pick_selected.min(candidates.len() - 1)
     };
-    let match_ids: Vec<String> = candidates.iter().map(|c| c.asid.0.clone()).collect();
+    let match_ids: Vec<(String, String)> = candidates
+        .iter()
+        .map(|(comp, c)| (comp.clone(), c.asid.0.clone()))
+        .collect();
 
     let mut search_input = rune_kit::TextInput::new(&s.tile_pick_query)
         .placeholder(tr_ref(language, "Search sessions"))
@@ -1044,7 +1112,8 @@ fn picker(s: &UiState, k: &Kit, look: &Look, i: usize) -> El {
                 }
                 Key::Enter if !ev.mods.shift && !ids.is_empty() => {
                     let pick = s.tile_pick_selected.min(ids.len() - 1);
-                    fill_tile(s, i, &ids[pick]);
+                    let (ref comp, ref asid) = ids[pick];
+                    fill_tile_on(s, i, comp, asid);
                     true
                 }
                 Key::Escape if !s.tile_pick_query.text.is_empty() => {
@@ -1082,9 +1151,11 @@ fn picker(s: &UiState, k: &Kit, look: &Look, i: usize) -> El {
                 .child(text(msg).font(k.ty.small).color(k.c.text_faint)),
         );
     } else {
-        for (idx, info) in candidates.iter().take(PICK_ROWS * 3).enumerate() {
+        let show_comp = s.sidebar_computer() == "all";
+        for (idx, (comp, info)) in candidates.iter().take(PICK_ROWS * 3).enumerate() {
             let asid = info.asid.0.clone();
-            let activity = s.activity(info);
+            let pick_comp = comp.clone();
+            let activity = s.activity_on(comp, info);
             let is_sel = idx == selected;
             let folder = info
                 .directory
@@ -1092,22 +1163,23 @@ fn picker(s: &UiState, k: &Kit, look: &Look, i: usize) -> El {
                 .and_then(|d| std::path::Path::new(d).file_name())
                 .and_then(|n| n.to_str())
                 .unwrap_or("");
-            let subtitle = if folder.is_empty() {
-                format!(
-                    "{} · {}",
-                    s.agent_name(&info.agent_id),
-                    ago(info.updated_ms, now, language)
-                )
+            let mut sub_parts = Vec::with_capacity(4);
+            if show_comp {
+                sub_parts.push(s.computer_short_name(comp));
+            }
+            sub_parts.push(s.agent_name(&info.agent_id));
+            if !folder.is_empty() {
+                sub_parts.push(folder.to_string());
+            }
+            sub_parts.push(ago(info.updated_ms, now, language));
+            let subtitle = sub_parts.join(" · ");
+            let row_key = if comp == s.current_computer() {
+                format!("pick-{}", info.asid.0)
             } else {
-                format!(
-                    "{} · {} · {}",
-                    s.agent_name(&info.agent_id),
-                    folder,
-                    ago(info.updated_ms, now, language)
-                )
+                format!("pick-{comp}-{}", info.asid.0)
             };
             let mut line = row()
-                .key(format!("pick-{}", info.asid.0))
+                .key(row_key)
                 .w_full()
                 .h(46.0)
                 .px(12.0)
@@ -1118,7 +1190,7 @@ fn picker(s: &UiState, k: &Kit, look: &Look, i: usize) -> El {
                 .on_hover(move |s: &mut UiState| {
                     s.tile_pick_selected = idx;
                 })
-                .on_press(move |s: &mut UiState| fill_tile(s, i, &asid))
+                .on_press(move |s: &mut UiState| fill_tile_on(s, i, &pick_comp, &asid))
                 .child(super::agents::mark(&info.agent_id, 16.0, s.dark).a11y_hidden())
                 .child(
                     col()
@@ -3293,12 +3365,13 @@ mod tests {
             ),
         ];
 
-        let all = picker_candidates(&s, &["s-open"], "");
-        let ids: Vec<&str> = all.iter().map(|c| c.asid.0.as_str()).collect();
+        let open = [(s.current_computer().to_string(), "s-open")];
+        let all = picker_candidates(&s, &open, "");
+        let ids: Vec<&str> = all.iter().map(|(_, c)| c.asid.0.as_str()).collect();
         assert_eq!(ids, vec!["s-new", "s-old"]);
 
-        let filtered = picker_candidates(&s, &["s-open"], "auth");
-        let fids: Vec<&str> = filtered.iter().map(|c| c.asid.0.as_str()).collect();
+        let filtered = picker_candidates(&s, &open, "auth");
+        let fids: Vec<&str> = filtered.iter().map(|(_, c)| c.asid.0.as_str()).collect();
         assert_eq!(fids, vec!["s-old"]);
     }
 

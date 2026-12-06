@@ -594,8 +594,15 @@ fn detail(s: &UiState, k: &Kit, item: &Item<'_>) -> El {
             .child(
                 Button::new(tr(language, "Open session"))
                     .variant(ButtonVariant::Submit)
-                    .on_press(move |s: &mut UiState| s.open_session_on(&computer, &asid))
-                    .build(k),
+                    .build(k)
+                    .on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
+                        let mods = tx.mods();
+                        if mods.ctrl || mods.cmd || mods.alt || mods.shift {
+                            s.open_in_tile_on(&computer, &asid);
+                        } else {
+                            s.open_session_on(&computer, &asid);
+                        }
+                    }),
             );
     }
     let look = s.look();

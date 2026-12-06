@@ -54,22 +54,30 @@ pub fn insert_image_pill(draft: &mut TextEdit, token: u64) -> usize {
 
 pub fn stage_png(s: &mut UiState, png: Vec<u8>) {
     let id = s.next_token;
+    let computer = if s.mode == super::Mode::Session {
+        s.active_session_computer()
+    } else {
+        s.current_computer().to_owned()
+    };
     s.pending_image_uploads.insert(id);
     s.next_token += 1;
     s.send(Command::Compose(ComposeCommand::Stage {
         id,
         name: "pasted.png".into(),
         source: Source::Png(png),
+        computer: Some(computer),
     }));
 }
 
 pub fn stage_path(s: &mut UiState, path: PathBuf) {
     let id = s.next_token;
-    let target = (s.mode == super::Mode::Session)
-        .then(|| s.selected.clone())
-        .flatten();
+    let (target_computer, target) = if s.mode == super::Mode::Session {
+        (s.active_session_computer(), s.selected.clone())
+    } else {
+        (s.current_computer().to_owned(), None)
+    };
     s.pending_file_targets
-        .insert(id, (s.current_computer().to_owned(), target));
+        .insert(id, (target_computer.clone(), target));
     s.next_token += 1;
     let name = path
         .file_name()
@@ -78,6 +86,7 @@ pub fn stage_path(s: &mut UiState, path: PathBuf) {
         id,
         name,
         source: Source::Path(path),
+        computer: Some(target_computer),
     }));
 }
 
@@ -150,9 +159,9 @@ fn draft_of(s: &UiState, slot: Slot) -> &TextEdit {
 
 pub(super) fn ready_to_send(s: &UiState, slot: Slot) -> bool {
     let draft = draft_of(s, slot);
-    let target = match slot {
-        Slot::Start => None,
-        Slot::Session => s.selected.as_ref(),
+    let (active_comp, target) = match slot {
+        Slot::Start => (s.current_computer().to_owned(), None),
+        Slot::Session => (s.active_session_computer(), s.selected.as_ref()),
     };
     (!draft.text.trim().is_empty() || !s.staged.is_empty())
         && !draft.pills().any(|(_, id)| {
@@ -165,7 +174,7 @@ pub(super) fn ready_to_send(s: &UiState, slot: Slot) -> bool {
             .iter()
             .any(|(id, (computer, session))| {
                 !s.pending_image_uploads.contains(id)
-                    && computer == s.current_computer()
+                    && computer == &active_comp
                     && session.as_ref() == target
             })
 }
@@ -182,14 +191,17 @@ fn agent_descriptor(
     s: &UiState,
     slot: Slot,
 ) -> Option<&muqun_gateway::platform::discovery::AgentDiscoveryInfo> {
-    let id = match slot {
-        Slot::Session => s.current()?.agent_id.as_str(),
-        Slot::Start => s.start_agent.as_str(),
+    let (id, agents) = match slot {
+        Slot::Session => {
+            let info = s.current()?;
+            (info.agent_id.as_str(), s.agents_for_session(&info.asid.0))
+        }
+        Slot::Start => (s.start_agent.as_str(), s.agents.as_slice()),
     };
     if id.is_empty() {
         return None;
     }
-    s.agents.iter().find(|a| a.id == id || a.kind == id)
+    agents.iter().find(|a| a.id == id || a.kind == id)
 }
 
 fn can_slash_commands(s: &UiState, slot: Slot) -> bool {
@@ -700,11 +712,16 @@ fn sync_mention_file_search(s: &mut UiState, slot: Slot) {
     };
     s.file_search_generation = s.file_search_generation.wrapping_add(1);
     let generation = s.file_search_generation;
+    let computer = match slot {
+        Slot::Session => Some(s.active_session_computer()),
+        Slot::Start => Some(s.current_computer().to_owned()),
+    };
     s.send(Command::Compose(ComposeCommand::FindFiles {
         generation,
         agent,
         directory,
         query,
+        computer,
     }));
 }
 
@@ -856,11 +873,15 @@ pub(super) fn queued_file_thumbs(
     if files.is_empty() {
         return None;
     }
-    let computer = s.current_computer();
-    let remote = s.is_remote_session();
+    let computer = if s.mode == super::Mode::Session {
+        s.active_session_computer()
+    } else {
+        s.current_computer().to_owned()
+    };
+    let remote = UiState::is_remote_computer_id(&computer);
     let mut row = row().key(format!("{prefix}-thumbs")).gap(4.0).center_y();
     for (i, file) in files.iter().take(4).enumerate() {
-        if let Some(resolved) = crate::model::media::resolve_queued_image(computer, remote, file) {
+        if let Some(resolved) = crate::model::media::resolve_queued_image(&computer, remote, file) {
             let thumb = chip_thumb(
                 k,
                 s.images.as_ref(),
@@ -925,9 +946,14 @@ fn image_thumbs(s: &UiState, k: &Kit, prefix: &str, paths: &[&str]) -> Option<El
     if paths.is_empty() {
         return None;
     }
+    let comp = if s.mode == super::Mode::Session {
+        s.active_session_computer()
+    } else {
+        s.current_computer().to_owned()
+    };
     let mut row = row().key(format!("{prefix}-thumbs")).gap(4.0).center_y();
     for (i, path) in paths.iter().take(4).enumerate() {
-        let cached = crate::model::media::cached_upload(s.current_computer(), path);
+        let cached = crate::model::media::cached_upload(&comp, path);
         let path = cached.as_deref().unwrap_or_else(|| Path::new(path));
         let thumb = chip_thumb(
             k,
@@ -962,7 +988,12 @@ fn staged_chip(
     parked: Option<usize>,
 ) -> El {
     let language = s.cfg.general.language;
-    let preview_path = crate::model::media::cached_upload(s.current_computer(), &file.path);
+    let comp = match parked {
+        Some(idx) => s.tile_computer(idx),
+        None if s.mode == super::Mode::Session => s.active_session_computer(),
+        None => s.current_computer().to_owned(),
+    };
+    let preview_path = crate::model::media::cached_upload(&comp, &file.path);
     let preview_path = preview_path
         .as_deref()
         .unwrap_or_else(|| Path::new(&file.path));
@@ -2183,17 +2214,19 @@ pub(super) fn choose_model(
 }
 
 fn apply_session_model(s: &mut UiState, asid: String, model: ModelRef) {
+    let comp = s
+        .computer_of_session(&asid)
+        .unwrap_or_else(|| s.current_computer().to_string());
     let mut is_codex = false;
-    if let Some(info) = s.sessions.iter_mut().find(|i| i.asid.0 == asid) {
+    if let Some(info) = s.session_mut_by_id(&asid) {
         is_codex = info.agent_id == "codex";
         info.model = Some(model.clone());
     }
     if is_codex {
-        s.staged_session_models.insert(
-            (s.current_computer().to_string(), asid.clone()),
-            model.clone(),
-        );
+        s.staged_session_models
+            .insert((comp.clone(), asid.clone()), model.clone());
     }
+    s.sync_session_computer(&comp, &asid);
     s.send(Command::Compose(ComposeCommand::SwitchModel {
         asid: AgentSessionId(asid),
         model,
@@ -2239,9 +2272,13 @@ pub(super) fn switch_mode(s: &mut UiState, mode: String) {
     let Some(asid) = s.selected.clone() else {
         return;
     };
-    if let Some(info) = s.sessions.iter_mut().find(|i| i.asid.0 == asid) {
+    let comp = s
+        .computer_of_session(&asid)
+        .unwrap_or_else(|| s.current_computer().to_string());
+    if let Some(info) = s.session_mut_by_id(&asid) {
         info.mode = Some(mode.clone());
     }
+    s.sync_session_computer(&comp, &asid);
     s.send(Command::Compose(ComposeCommand::SwitchMode {
         asid: AgentSessionId(asid),
         mode,
@@ -4205,15 +4242,12 @@ mod tests {
 
 /// Deliver completed uploads only when their original composer is visible again.
 pub(super) fn restore_attachments(s: &mut UiState) {
-    let target = match s.mode {
-        super::Mode::Home => None,
-        super::Mode::Session => s.selected.clone(),
+    let (comp, target) = match s.mode {
+        super::Mode::Home => (s.current_computer().to_owned(), None),
+        super::Mode::Session => (s.active_session_computer(), s.selected.clone()),
         _ => return,
     };
-    if let Some(files) = s
-        .deferred_attachments
-        .remove(&(s.current_computer().to_owned(), target))
-    {
+    if let Some(files) = s.deferred_attachments.remove(&(comp, target)) {
         s.staged.extend(files.into_iter().filter(|file| {
             file.draft_token.is_none_or(|id| match s.mode {
                 super::Mode::Home => has_image_pill(&s.start_draft, id),
@@ -4261,13 +4295,46 @@ pub(super) fn finish_staging(
         }
     };
     if let Some((computer, slot)) = &target {
-        if computer != s.current_computer() {
-            file.draft_token = linked.then_some(id);
-            s.deferred_attachments
-                .entry((computer.clone(), slot.clone()))
-                .or_default()
-                .push(file);
-            return;
+        match slot {
+            None => {
+                if computer != s.current_computer() || s.mode != super::Mode::Home {
+                    file.draft_token = linked.then_some(id);
+                    s.deferred_attachments
+                        .entry((computer.clone(), None))
+                        .or_default()
+                        .push(file);
+                    return;
+                }
+            }
+            Some(asid) => {
+                let is_focused_here = s.mode == super::Mode::Session
+                    && s.selected.as_deref() == Some(asid.as_str())
+                    && s.active_session_computer() == *computer;
+                if !is_focused_here {
+                    if let Some(tile_idx) = s.tile_of_on(computer, asid) {
+                        if !linked {
+                            s.tiles[tile_idx].slot.staged.push(file);
+                            return;
+                        }
+                        file.draft_token = Some(id);
+                        if has_image_pill(&s.tiles[tile_idx].slot.draft, id) {
+                            s.tiles[tile_idx].slot.staged.push(file);
+                        }
+                        return;
+                    }
+                    if computer != s.current_computer()
+                        || (s.selected.as_deref() == Some(asid.as_str())
+                            && s.active_session_computer() == *computer)
+                    {
+                        file.draft_token = linked.then_some(id);
+                        s.deferred_attachments
+                            .entry((computer.clone(), Some(asid.clone())))
+                            .or_default()
+                            .push(file);
+                        return;
+                    }
+                }
+            }
         }
     }
     let target = target.map(|(_, slot)| slot);

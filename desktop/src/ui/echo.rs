@@ -460,12 +460,14 @@ pub fn view(cx: &Tcx, echo: &Echo) -> El {
         .pt(10.0)
         .pb(4.0)
         .items_end();
+    let comp =
+        cx.s.computer_of_session(cx.asid)
+            .unwrap_or_else(|| cx.s.current_computer().to_string());
     let paths: Vec<PathBuf> = echo
         .images
         .iter()
         .map(|path| {
-            crate::model::media::cached_upload(cx.s.current_computer(), path)
-                .unwrap_or_else(|| PathBuf::from(path))
+            crate::model::media::cached_upload(&comp, path).unwrap_or_else(|| PathBuf::from(path))
         })
         .collect();
     if let Some(g) = super::parts::images::gallery_sized(cx, &key, &paths, 0, 150.0) {

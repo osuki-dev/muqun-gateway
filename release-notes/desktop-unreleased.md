@@ -13,6 +13,7 @@
 
 Notes below about the terminal daemon describe earlier previews; that daemon no longer exists.
 
+- **Cross-computer split view from `All computers`**: Holding `Ctrl` / `Cmd` / `Alt` / `Shift` + clicking any session in the `All computers` sidebar (or choosing **Add to split view** from the session menu, empty-tile session picker, Inbox, Tasks, or Running, or clicking another computer's session while already in split view) now splits local and linked-computer sessions side by side in the same window instead of switching workspaces away, with concurrent live timelines, approvals/questions, composer model/mode catalogs, and file/image lookups per pane.
 - **Server-side timeline tool-call grouping (`agent_timeline_groups_v1`) and OpenAI/Codex `sandbox:` file links**:
   - **Gateway-grouped timelines & lazy expansion**: Desktop negotiates `grouped=1` / `grouped: true` against Gateways advertising `agent_timeline_groups_v1`, rendering compact server-aggregated `tool_group` rows (with 1-item runs unwrapped inline as plain rows, O(1) live `groups` updates, and on-demand `timeline_group` expansion on click) so heavy 100+ tool-call turns open instantly and never split across history pages.
   - **OpenAI/Codex `sandbox:` local file links**: Clicking Markdown links or file chips using OpenAI/Codex's `sandbox:` URI prefix (`sandbox:/…`, `sandbox:///…`, `sandbox:~/…`) resolves and opens the local or linked-computer file identically to `file://`.

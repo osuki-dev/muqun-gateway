@@ -306,7 +306,15 @@ pub fn key(s: &mut UiState, action: Action) -> bool {
             if let Some(asid) = t.asid.clone() {
                 let task = t.clone();
                 remember_task_lineage(s, &task);
-                s.open_session(&asid);
+                if let Some(comp) = task
+                    .machine
+                    .as_deref()
+                    .and_then(|m| s.resolve_computer_id(m))
+                {
+                    s.open_session_on(&comp, &asid);
+                } else {
+                    s.open_session(&asid);
+                }
             } else if t.cwd.is_some() || t.pane_id.is_some() {
                 let pane_id = t.pane_id.clone();
                 let cwd = t.cwd.clone();
@@ -1271,10 +1279,20 @@ fn actions(s: &UiState, k: &Kit, t: &TaskRow) -> El {
                 .on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
                     remember_task_lineage(s, &task_row);
                     let mods = tx.mods();
+                    let comp = task_row
+                        .machine
+                        .as_deref()
+                        .and_then(|m| s.resolve_computer_id(m));
                     if mods.ctrl || mods.cmd || mods.alt || mods.shift {
-                        s.open_in_tile(&asid);
+                        match comp {
+                            Some(comp) => s.open_in_tile_on(&comp, &asid),
+                            None => s.open_in_tile(&asid),
+                        }
                     } else {
-                        s.open_session(&asid);
+                        match comp {
+                            Some(comp) => s.open_session_on(&comp, &asid),
+                            None => s.open_session(&asid),
+                        }
                     }
                 }),
         );

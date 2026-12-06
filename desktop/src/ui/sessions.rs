@@ -55,13 +55,17 @@ fn recent_sessions(
             .then_with(|| a.asid.0.cmp(&b.asid.0))
             .then_with(|| ca.cmp(cb))
     });
-    let curr = s.current_computer();
+    let active_comp = s.active_session_computer();
     let selected_root = s.selected.as_deref().and_then(|id| s.sidebar_root(id));
-    let open_tile_roots: std::collections::HashSet<&str> = s
+    let open_tile_roots: std::collections::HashSet<(String, String)> = s
         .tiles
         .iter()
-        .filter_map(|tile| tile.asid.as_deref())
-        .filter_map(|open| s.sidebar_root(open))
+        .enumerate()
+        .filter_map(|(i, tile)| {
+            let open = tile.asid.as_deref()?;
+            let root = s.sidebar_root(open).unwrap_or(open).to_string();
+            Some((s.tile_computer(i), root))
+        })
         .collect();
     let active_roots: std::collections::HashSet<(String, String)> = sessions
         .iter()
@@ -72,13 +76,10 @@ fn recent_sessions(
             )
         })
         .map(|(computer, info)| {
-            let root = if computer == curr {
-                s.sidebar_root(&info.asid.0)
-                    .unwrap_or(&info.asid.0)
-                    .to_string()
-            } else {
-                info.asid.0.clone()
-            };
+            let root = s
+                .sidebar_root(&info.asid.0)
+                .unwrap_or(&info.asid.0)
+                .to_string();
             (computer.clone(), root)
         })
         .collect();
@@ -86,8 +87,8 @@ fn recent_sessions(
     sessions.retain(|entry| {
         let (computer, info) = entry;
         let id = &info.asid.0;
-        if (computer == curr
-            && (selected_root == Some(id.as_str()) || open_tile_roots.contains(id.as_str())))
+        if (computer == &active_comp && selected_root == Some(id.as_str()))
+            || open_tile_roots.contains(&(computer.clone(), id.clone()))
             || s.cfg.general.pinned.contains(id)
             || active_roots.contains(&(computer.clone(), id.clone()))
         {
@@ -524,14 +525,26 @@ fn commit_rename(s: &mut UiState, _: &mut Tx) {
     let Some(asid) = s.rename_asid.take() else {
         return;
     };
+    let comp = s
+        .rename_computer
+        .take()
+        .or_else(|| s.computer_of_session(&asid))
+        .unwrap_or_else(|| s.current_computer().to_string());
     let title = s.rename_edit.text.trim().to_string();
     if title.is_empty() {
         return;
     }
-    if let Some(info) = s.sessions.iter_mut().find(|i| i.asid.0 == asid) {
-        info.title = title.clone();
+    if comp == s.current_computer() {
+        if let Some(info) = s.sessions.iter_mut().find(|i| i.asid.0 == asid) {
+            info.title = title.clone();
+        }
+    } else if let Some(data) = s.computer_data.get_mut(&comp) {
+        if let Some(info) = data.sessions.iter_mut().find(|i| i.asid.0 == asid) {
+            info.title = title.clone();
+        }
     }
     super::orchestration::on_user_renamed_session(s, &asid, &title);
+    s.sync_session_computer(&comp, &asid);
     s.send(Command::RenameSession {
         asid: AgentSessionId(asid),
         title,
@@ -539,14 +552,16 @@ fn commit_rename(s: &mut UiState, _: &mut Tx) {
 }
 
 fn start_rename(s: &mut UiState, computer: &str, asid: &str) {
-    if s.current_computer() != computer {
-        s.switch_computer(computer.to_string());
+    let computer = crate::config::normalize_active_computer(computer);
+    if !s.in_split() && s.current_computer() != computer {
+        s.switch_computer(computer.clone());
     }
     let title = s
-        .session_on_computer(computer, asid)
+        .session_on_computer(&computer, asid)
         .map(title_of)
         .unwrap_or_default();
     s.menu = None;
+    s.rename_computer = Some(computer);
     s.rename_asid = Some(asid.to_string());
     s.rename_edit = TextEdit::new(title);
     s.rename_edit.focused = true;
@@ -599,8 +614,10 @@ fn session_menu(s: &UiState, k: &Kit, layer: &mut Vec<El>, computer: &str, asid:
         )
         .item(MenuItem::new(t("Fork")).on_select(move |s: &mut UiState| {
             s.menu = None;
-            if s.current_computer() != fork_comp {
+            if !s.in_split() && s.current_computer() != fork_comp {
                 s.switch_computer(fork_comp.clone());
+            } else {
+                s.sync_session_computer(&fork_comp, &fork_id);
             }
             s.send(Command::ForkSession {
                 asid: AgentSessionId(fork_id.clone()),
@@ -613,8 +630,10 @@ fn session_menu(s: &UiState, k: &Kit, layer: &mut Vec<El>, computer: &str, asid:
                 .danger(true)
                 .on_select(move |s: &mut UiState| {
                     s.menu = None;
-                    if s.current_computer() != delete_comp {
+                    if !s.in_split() && s.current_computer() != delete_comp {
                         s.switch_computer(delete_comp.clone());
+                    } else {
+                        s.sync_session_computer(&delete_comp, &delete_id);
                     }
                     s.send(Command::DeleteSession(AgentSessionId(delete_id.clone())));
                 }),
@@ -747,6 +766,7 @@ fn session_children_block(
     children: &[muqun_gateway::agents::AgentSessionInfo],
 ) -> El {
     let is_active_computer = computer == s.current_computer();
+    let is_focused_computer = computer == s.active_session_computer();
     let language = s.cfg.general.language;
     let look = s.look();
     let [accent, _, _] = look.highlight_colors(k);
@@ -761,7 +781,9 @@ fn session_children_block(
     for child in children.iter().take(16) {
         let cid = child.asid.0.clone();
         let activity = s.activity_on(computer, child);
-        let selected = is_active_computer && s.selected.as_deref() == Some(cid.as_str());
+        let selected = is_focused_computer
+            && s.mode == Mode::Session
+            && s.selected.as_deref() == Some(cid.as_str());
         let role = child_role_label(s, child, language);
         let right_meta = if matches!(activity, Activity::Working | Activity::NeedsYou) {
             role
@@ -853,6 +875,7 @@ fn session_row(
 ) -> El {
     let asid = info.asid.0.as_str();
     let is_active_computer = computer == s.current_computer();
+    let is_focused_computer = computer == s.active_session_computer();
     let look = s.look();
     let mut activity = s.activity_on(computer, info);
     if activity == super::Activity::Idle
@@ -881,7 +904,7 @@ fn session_row(
         subtitle_parts.push(dir);
     }
     let subtitle = subtitle_parts.join(" · ");
-    let row_is_selected = is_active_computer
+    let row_is_selected = is_focused_computer
         && if expanded && s.search.text.trim().is_empty() {
             s.mode == super::Mode::Session && s.selected.as_deref() == Some(asid)
         } else {
@@ -901,13 +924,20 @@ fn session_row(
     .selected(row_is_selected);
     let id = asid.to_string();
     let comp = computer.to_string();
-    let renaming = is_active_computer && s.rename_asid.as_deref() == Some(asid);
+    let renaming = s.rename_asid.as_deref() == Some(asid)
+        && s.rename_computer
+            .as_deref()
+            .unwrap_or_else(|| s.current_computer())
+            == computer;
     if renaming {
         row = row.renaming(
             &s.rename_edit,
             |s: &mut UiState| &mut s.rename_edit,
             commit_rename,
-            |s: &mut UiState, _: &mut Tx| s.rename_asid = None,
+            |s: &mut UiState, _: &mut Tx| {
+                s.rename_asid = None;
+                s.rename_computer = None;
+            },
         );
     } else if child_count > 0 {
         let toggle_comp = comp.clone();

@@ -26,9 +26,6 @@ fn child_metadata(info: &AgentSessionInfo) -> bool {
 
 impl UiState {
     fn lineage_computer(&self, asid: &str, ancestor: Option<&str>) -> Option<String> {
-        if self.sessions.iter().any(|s| s.asid.0 == asid) {
-            return Some(self.current_computer().to_owned());
-        }
         self.computer_of_session(asid)
             .or_else(|| ancestor.and_then(|id| self.computer_of_session(id)))
             .or_else(|| Some(self.current_computer().to_owned()))
@@ -216,12 +213,14 @@ impl UiState {
         if self.sidebar_collapsed_groups.contains(&key) {
             return false;
         }
-        let viewing_child = computer == self.current_computer()
+        let viewing_child = computer == self.active_session_computer()
             && self
                 .selected
                 .as_deref()
                 .is_some_and(|sel| sel != root_asid && self.sidebar_root(sel) == Some(root_asid));
-        viewing_child || (computer == self.current_computer() && has_working_child)
+        let live_on_computer =
+            computer == self.current_computer() || self.has_any_open_session_on(computer);
+        viewing_child || (live_on_computer && has_working_child)
     }
 
     pub(super) fn toggle_session_group(

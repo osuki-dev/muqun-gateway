@@ -600,6 +600,14 @@ struct ConnectionState {
     fetching: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
+struct SecondaryConnection {
+    generation: u64,
+    hub: Arc<dyn SessionHub>,
+    state: Arc<ConnectionState>,
+    events_task: Option<tokio::task::AbortHandle>,
+    agents_loaded: bool,
+}
+
 struct Core {
     connection: Mutex<crate::hub::ConnectionContext>,
     local_hub: Option<Arc<dyn SessionHub>>,
@@ -612,6 +620,8 @@ struct Core {
     inbox: Arc<Inbox>,
     config: Arc<ConfigStore>,
     state: Mutex<(u64, Arc<ConnectionState>)>,
+    secondary_states: Mutex<HashMap<String, SecondaryConnection>>,
+    session_computers: Mutex<HashMap<AgentSessionId, String>>,
     completions: watch::Sender<Option<(crate::hub::ConnectionContext, String)>>,
     /// Bumped on every edit; the saver waits for it to go quiet.
     edits: watch::Sender<u64>,
@@ -675,6 +685,8 @@ pub fn spawn(
         inbox,
         config,
         state: Mutex::new((0, Arc::new(ConnectionState::default()))),
+        secondary_states: Mutex::new(HashMap::new()),
+        session_computers: Mutex::new(HashMap::new()),
         completions,
         edits,
         remote_poll_epochs: Mutex::new(HashMap::new()),
@@ -704,16 +716,293 @@ impl Core {
     }
 
     fn state(&self) -> Arc<ConnectionState> {
-        let state = self.state.lock().unwrap();
+        let primary_computer = self.connection.lock().unwrap().computer.clone();
         match crate::hub::connection_origin() {
-            Some((_, generation)) if generation != state.0 => Arc::new(ConnectionState::default()),
-            _ => state.1.clone(),
+            Some((computer, generation)) if computer != primary_computer => self
+                .secondary_states
+                .lock()
+                .unwrap()
+                .get(&computer)
+                .filter(|sec| sec.generation == generation)
+                .map(|sec| sec.state.clone())
+                .unwrap_or_else(|| Arc::new(ConnectionState::default())),
+            Some((_, generation)) => {
+                let state = self.state.lock().unwrap();
+                if generation != state.0 {
+                    Arc::new(ConnectionState::default())
+                } else {
+                    state.1.clone()
+                }
+            }
+            None => self.state.lock().unwrap().1.clone(),
         }
     }
 
     fn connection_is_current(&self) -> bool {
-        crate::hub::connection_origin()
-            .is_none_or(|(_, generation)| generation == self.state.lock().unwrap().0)
+        let primary_computer = self.connection.lock().unwrap().computer.clone();
+        match crate::hub::connection_origin() {
+            Some((computer, generation)) if computer != primary_computer => self
+                .secondary_states
+                .lock()
+                .unwrap()
+                .get(&computer)
+                .is_some_and(|sec| sec.generation == generation),
+            Some((_, generation)) => generation == self.state.lock().unwrap().0,
+            None => true,
+        }
+    }
+
+    fn bind_session_computer(&self, computer: &str, asid: AgentSessionId) {
+        let norm = crate::config::normalize_active_computer(computer);
+        self.session_computers.lock().unwrap().insert(asid, norm);
+    }
+
+    fn session_computer(&self, asid: &AgentSessionId) -> Option<String> {
+        self.session_computers.lock().unwrap().get(asid).cloned()
+    }
+
+    fn clear_active_except(&self, keep_computer: &str) {
+        let primary_computer = self.connection.lock().unwrap().computer.clone();
+        if primary_computer != keep_computer {
+            *self.state.lock().unwrap().1.active.lock().unwrap() = None;
+        }
+        let secs = self.secondary_states.lock().unwrap();
+        for (comp, sec) in secs.iter() {
+            if comp != keep_computer {
+                *sec.state.active.lock().unwrap() = None;
+            }
+        }
+    }
+
+    fn target_computer_for(&self, command: &Command) -> Option<String> {
+        match command {
+            Command::OpenSession(asid)
+            | Command::OpenTile(asid)
+            | Command::FocusSession(asid)
+            | Command::ReadDetail(asid)
+            | Command::SendPrompt { asid, .. }
+            | Command::Interrupt(asid)
+            | Command::ReplyPermission { asid, .. }
+            | Command::ReplyForm { asid, .. }
+            | Command::OpenDiff { asid, .. }
+            | Command::RefreshDiff(asid)
+            | Command::StageRevert { asid, .. }
+            | Command::CommitRevert { asid }
+            | Command::ClearRevert { asid }
+            | Command::CompactSession { asid }
+            | Command::LoadEarlier(asid)
+            | Command::LoadTimelineGroup { asid, .. }
+            | Command::RenameSession { asid, .. }
+            | Command::DeleteSession(asid)
+            | Command::ForkSession { asid, .. }
+            | Command::LoadDescendants { asid }
+            | Command::LoadSavedPermissions { asid }
+            | Command::ForgetSavedPermission { asid, .. }
+            | Command::BackgroundSession { asid }
+            | Command::VcsLoadOverview { asid, .. }
+            | Command::VcsStage { asid, .. }
+            | Command::VcsUnstage { asid, .. }
+            | Command::VcsDiscard { asid, .. }
+            | Command::VcsCheckout { asid, .. }
+            | Command::VcsCommit { asid, .. }
+            | Command::VcsAgentCommit { asid, .. }
+            | Command::VcsSync { asid, .. }
+            | Command::VcsLoadCommits { asid, .. }
+            | Command::VcsLoadPrs { asid, .. } => self.session_computer(asid),
+            Command::ReadRemoteFile { computer, .. } => {
+                Some(crate::config::normalize_active_computer(computer))
+            }
+            Command::Compose(compose_cmd) => match compose_cmd {
+                ComposeCommand::Catalog {
+                    asid: Some(asid), ..
+                }
+                | ComposeCommand::Submit {
+                    target: Target::Session(asid),
+                    ..
+                }
+                | ComposeCommand::SwitchModel { asid, .. }
+                | ComposeCommand::SwitchMode { asid, .. }
+                | ComposeCommand::AutoApprove { asid }
+                | ComposeCommand::SetAutoApprove { asid, .. }
+                | ComposeCommand::InboxCancel { asid, .. }
+                | ComposeCommand::InboxDelivery { asid, .. }
+                | ComposeCommand::DiscardFile {
+                    asid: Some(asid), ..
+                } => self.session_computer(asid),
+                ComposeCommand::FindFiles {
+                    computer: Some(comp),
+                    ..
+                }
+                | ComposeCommand::Stage {
+                    computer: Some(comp),
+                    ..
+                } => Some(crate::config::normalize_active_computer(comp)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    async fn resolve_hub_for_computer(&self, target: &str) -> Option<Arc<dyn SessionHub>> {
+        if let Some(hub) = self.fleet.hub(target) {
+            return Some(hub);
+        }
+        let cfg = self.config.get();
+        let hub: Option<Arc<dyn SessionHub>> = if target == "local" || target == "self" {
+            if let Some(gw) = crate::hub::discover_local_gateway().await {
+                crate::hub::RemoteHub::start_local(gw)
+                    .ok()
+                    .map(|h| h as Arc<dyn SessionHub>)
+            } else {
+                self.local_hub.clone()
+            }
+        } else if let Some(profile) = cfg.computers.get(target) {
+            if let (Some(url), Some(token)) = (&profile.url, &profile.token) {
+                if !url.is_empty() && !token.is_empty() {
+                    crate::hub::RemoteHub::start(crate::hub::LocalGateway {
+                        url: url.clone(),
+                        token: token.clone(),
+                        device_id: profile.device_id.clone(),
+                        transport_key: profile.transport_key.clone(),
+                    })
+                    .ok()
+                    .map(|h| h as Arc<dyn SessionHub>)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(ref new_hub) = hub {
+            if self.fleet.hub(target).is_none() {
+                self.fleet.insert(
+                    target.to_string(),
+                    new_hub.clone(),
+                    self.inbox.clone(),
+                    &self.config,
+                );
+            }
+        }
+        hub
+    }
+
+    async fn ensure_secondary_context(
+        self: &Arc<Self>,
+        target: &str,
+    ) -> Option<crate::hub::ConnectionContext> {
+        let target = crate::config::normalize_active_computer(target);
+        if target == "all" {
+            return None;
+        }
+        {
+            let primary = self.connection.lock().unwrap().clone();
+            if primary.computer == target {
+                return self.connected.load(Ordering::Acquire).then_some(primary);
+            }
+        }
+        let hub = self.resolve_hub_for_computer(&target).await?;
+        let mut need_events = false;
+        let mut need_agents = false;
+        let ctx = {
+            let mut secs = self.secondary_states.lock().unwrap();
+            let entry = match secs.get_mut(&target) {
+                Some(existing) if Arc::ptr_eq(&existing.hub, &hub) => existing,
+                _ => {
+                    if let Some(old) = secs.remove(&target) {
+                        if let Some(handle) = old.events_task {
+                            handle.abort();
+                        }
+                    }
+                    let generation = self.connection_generation.fetch_add(1, Ordering::AcqRel) + 1;
+                    secs.entry(target.clone()).or_insert(SecondaryConnection {
+                        generation,
+                        hub: hub.clone(),
+                        state: Arc::new(ConnectionState::default()),
+                        events_task: None,
+                        agents_loaded: false,
+                    })
+                }
+            };
+            if entry
+                .events_task
+                .as_ref()
+                .is_none_or(|handle| handle.is_finished())
+            {
+                need_events = true;
+            }
+            if !entry.agents_loaded {
+                entry.agents_loaded = true;
+                need_agents = true;
+            }
+            crate::hub::ConnectionContext::new(target.clone(), entry.generation, entry.hub.clone())
+        };
+        if need_events {
+            let core = self.clone();
+            let ev_ctx = ctx.clone();
+            let task = tokio::spawn(ev_ctx.scope(async move {
+                core.events().await;
+            }));
+            if let Some(entry) = self.secondary_states.lock().unwrap().get_mut(&target) {
+                if entry.generation == ctx.generation {
+                    entry.events_task = Some(task.abort_handle());
+                } else {
+                    task.abort();
+                }
+            }
+        }
+        if need_agents {
+            let core = self.clone();
+            let ag_ctx = ctx.clone();
+            tokio::spawn(ag_ctx.scope(async move {
+                if let Ok(agents) = core.hub.agents().await {
+                    core.inbox.push(Update::Agents(agents));
+                }
+            }));
+        }
+        Some(ctx)
+    }
+
+    async fn fail_secondary_command(&self, target: &str, command: Command) {
+        let generation = {
+            let secs = self.secondary_states.lock().unwrap();
+            secs.get(target)
+                .map(|s| s.generation)
+                .unwrap_or_else(|| self.connection_generation.fetch_add(1, Ordering::AcqRel) + 1)
+        };
+        let dummy = self.hub.connection(target.to_string(), generation);
+        dummy
+            .scope(async {
+                if let Command::OpenSession(asid) | Command::OpenTile(asid) = &command {
+                    self.inbox.push(Update::SessionOpenFailed {
+                        asid: asid.0.clone(),
+                        message:
+                            "Computer connection failed. Select the computer again to reconnect."
+                                .into(),
+                    });
+                }
+                if let Command::Compose(ComposeCommand::Submit { token, .. }) = command {
+                    self.inbox
+                        .push(Update::Composer(Box::new(ComposerUpdate::Submitted {
+                            token,
+                            ok: false,
+                        })));
+                }
+                if let Command::VcsAgentCommit { asid, push, .. } = &command {
+                    self.inbox.push(Update::VcsActionResult {
+                        asid: asid.0.clone(),
+                        action: if *push {
+                            "commit_push".into()
+                        } else {
+                            "commit".into()
+                        },
+                        result: Err("Computer is not connected".into()),
+                    });
+                }
+            })
+            .await;
     }
 
     fn start_subscriptions(self: &Arc<Self>) {
@@ -766,8 +1055,11 @@ impl Core {
                     let connection = self.connection.lock().unwrap().clone();
                     let _ = self.completions.send(Some((connection, prefix)));
                 }
-                // In this loop, not a task: edits must apply in the order sent.
+                // In this loop, not a task: edits and session-computer bindings apply in order.
                 Command::Edit(edit) => self.edit(edit),
+                Command::BindSessionComputer { computer, asid } => {
+                    self.bind_session_computer(&computer, asid);
+                }
                 Command::CheckpointForUpdateRestart => {
                     let store = self.config.clone();
                     let saved = tokio::task::spawn_blocking(move || store.flush_checked())
@@ -819,7 +1111,35 @@ impl Core {
     }
 
     async fn run(self: Arc<Self>, command: Command) {
-        if !self.connected.load(Ordering::Acquire)
+        if let Command::BindSessionComputer { computer, asid } = command {
+            self.bind_session_computer(&computer, asid);
+            return;
+        }
+        if let Some(target) = self.target_computer_for(&command) {
+            let current_origin = crate::hub::connection_origin().map(|(c, _)| c);
+            let primary = self.connection.lock().unwrap().computer.clone();
+            let effective = current_origin.as_deref().unwrap_or(primary.as_str());
+            if target != effective {
+                match self.ensure_secondary_context(&target).await {
+                    Some(ctx) => {
+                        Box::pin(ctx.scope(self.run_in_context(command))).await;
+                    }
+                    None => {
+                        self.fail_secondary_command(&target, command).await;
+                    }
+                }
+                return;
+            }
+        }
+        self.run_in_context(command).await;
+    }
+
+    async fn run_in_context(self: Arc<Self>, command: Command) {
+        let primary_computer = self.connection.lock().unwrap().computer.clone();
+        let on_secondary = crate::hub::connection_origin()
+            .is_some_and(|(computer, _)| computer != primary_computer);
+        if !on_secondary
+            && !self.connected.load(Ordering::Acquire)
             && !matches!(
                 command,
                 Command::SwitchComputer(_)
@@ -977,6 +1297,10 @@ impl Core {
                 });
             }
             Command::OpenSession(asid) => {
+                let current_comp = crate::hub::connection_origin()
+                    .map(|(c, _)| c)
+                    .unwrap_or_else(|| self.connection.lock().unwrap().computer.clone());
+                self.clear_active_except(&current_comp);
                 *self.state().active.lock().unwrap() = Some(asid.clone());
                 self.open(&asid).await;
             }
@@ -1081,13 +1405,42 @@ impl Core {
                 self.open(&asid).await;
             }
             Command::FocusSession(asid) => {
+                let current_comp = crate::hub::connection_origin()
+                    .map(|(c, _)| c)
+                    .unwrap_or_else(|| self.connection.lock().unwrap().computer.clone());
+                self.clear_active_except(&current_comp);
                 *self.state().active.lock().unwrap() = Some(asid.clone());
                 self.watch_viewed(&asid);
                 crate::hub::spawn_connected(self.clone().diff(asid.clone()));
                 crate::hub::spawn_connected(self.clone().descendants(asid.clone()));
             }
             Command::WatchSessions(asids) => {
-                *self.state().watched.lock().unwrap() = asids;
+                let primary_computer = self.connection.lock().unwrap().computer.clone();
+                let mut by_computer: HashMap<String, Vec<AgentSessionId>> = HashMap::new();
+                for asid in asids {
+                    let comp = self
+                        .session_computer(&asid)
+                        .unwrap_or_else(|| primary_computer.clone());
+                    by_computer.entry(comp).or_default().push(asid);
+                }
+                let primary_watched = by_computer.remove(&primary_computer).unwrap_or_default();
+                *self.state.lock().unwrap().1.watched.lock().unwrap() = primary_watched;
+                {
+                    let secs = self.secondary_states.lock().unwrap();
+                    for (comp, sec) in secs.iter() {
+                        if !by_computer.contains_key(comp) {
+                            sec.state.watched.lock().unwrap().clear();
+                        }
+                    }
+                }
+                for (comp, comp_asids) in by_computer {
+                    if let Some(ctx) = self.ensure_secondary_context(&comp).await {
+                        if let Some(sec) = self.secondary_states.lock().unwrap().get(&ctx.computer)
+                        {
+                            *sec.state.watched.lock().unwrap() = comp_asids;
+                        }
+                    }
+                }
             }
             Command::CreateSession { agent, cwd } => match self.hub.create(&agent, &cwd).await {
                 Ok(info) => {
@@ -2491,7 +2844,9 @@ impl Core {
                     self.inbox.push(Update::Ui(action));
                 }
             }
-            Command::CompleteDirectory { .. } | Command::Edit(_) => {
+            Command::CompleteDirectory { .. }
+            | Command::Edit(_)
+            | Command::BindSessionComputer { .. } => {
                 unreachable!("handled in the command loop")
             }
         }
@@ -2717,6 +3072,12 @@ impl Core {
         for task in self.subscriptions.lock().unwrap().drain(..) {
             task.abort();
         }
+        for (_, sec) in self.secondary_states.lock().unwrap().drain() {
+            if let Some(handle) = sec.events_task {
+                handle.abort();
+            }
+        }
+        self.session_computers.lock().unwrap().clear();
         let generation = self.connection_generation.fetch_add(1, Ordering::AcqRel) + 1;
         *self.connection.lock().unwrap() = self.hub.connection(target.clone(), generation);
         *self.state.lock().unwrap() = (generation, Arc::new(ConnectionState::default()));
@@ -3500,7 +3861,10 @@ impl Core {
                 Arc::clone(&self.inbox),
                 Arc::clone(&self.state().fetching),
             );
-            let slots = picture_slots(&self.connection.lock().unwrap().computer.clone());
+            let slot_comp = crate::hub::connection_origin()
+                .map(|(c, _)| c)
+                .unwrap_or_else(|| self.connection.lock().unwrap().computer.clone());
+            let slots = picture_slots(&slot_comp);
             crate::hub::spawn_connected(async move {
                 let _slot = slots.acquire_owned().await;
                 let landed = match hub.media(&url).await {
@@ -3550,7 +3914,7 @@ impl Core {
             return;
         }
         let parsed = super::compose::InboxItem::list(items);
-        let remote = self.connection.lock().unwrap().computer != "local";
+        let remote = !crate::hub::is_local_connection();
         let urls = super::media::missing_inbox(&parsed, remote);
         self.fetch_media_urls(urls);
     }
@@ -4198,6 +4562,11 @@ impl Core {
         if let Some(computer) = changed_login {
             self.bump_remote_poll_epoch(&computer);
             self.fleet.invalidate(&computer);
+            if let Some(sec) = self.secondary_states.lock().unwrap().remove(&computer) {
+                if let Some(handle) = sec.events_task {
+                    handle.abort();
+                }
+            }
             if self.connection.lock().unwrap().computer == computer {
                 self.connected.store(false, Ordering::Release);
             }
@@ -4902,6 +5271,8 @@ mod tests {
             inbox: Arc::new(Inbox::new()),
             config: ConfigStore::new(PathBuf::new(), DesktopConfig::default()),
             state: Mutex::new((0, Arc::new(ConnectionState::default()))),
+            secondary_states: Mutex::new(HashMap::new()),
+            session_computers: Mutex::new(HashMap::new()),
             completions: watch::channel(None).0,
             edits: watch::channel(0).0,
             remote_poll_epochs: Mutex::new(HashMap::new()),
@@ -6097,6 +6468,8 @@ mod tests {
             inbox: Arc::new(Inbox::new()),
             config: ConfigStore::new(PathBuf::new(), DesktopConfig::default()),
             state: Mutex::new((0, Arc::new(ConnectionState::default()))),
+            secondary_states: Mutex::new(HashMap::new()),
+            session_computers: Mutex::new(HashMap::new()),
             completions: watch::channel(None).0,
             edits: watch::channel(0).0,
             remote_poll_epochs: Mutex::new(HashMap::new()),
@@ -6746,5 +7119,296 @@ mod tests {
             .expect("ok")
             .expect("non-empty diff");
         assert!(gen_only.contains("generated-noise-hunk"));
+    }
+
+    #[tokio::test]
+    async fn cross_computer_split_tiles_route_commands_and_stream_live_events_concurrently() {
+        use super::compose::{ComposeCommand, Deliver, Target};
+        use muqun_gateway::agents::ports::AgentSessionSnapshot;
+        use muqun_gateway::agents::{AgentPart, PermissionRequest, TimelineItem, TimelineRole};
+
+        let make_snap = |asid: &str, agent: &str, text: &str| AgentSessionSnapshot {
+            info: fake_session_info(asid, agent, AgentSessionStatus::Idle),
+            timeline: vec![TimelineItem {
+                id: format!("{asid}-init"),
+                message_id: format!("m-{asid}-1"),
+                role: TimelineRole::Assistant,
+                part: AgentPart::Text { text: text.into() },
+                seq: 1,
+                updated_ms: 1,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            }],
+            permissions: Vec::new(),
+            forms: Vec::new(),
+            inbox: Vec::new(),
+            seq: 1,
+        };
+
+        let local_fake = FakeCommitHub::new(FakeCommitHubState {
+            created: Vec::new(),
+            sent: Vec::new(),
+            denied_permissions: Vec::new(),
+            deleted: Vec::new(),
+            committed: Vec::new(),
+            synced: Vec::new(),
+            snapshot_calls: 0,
+            files: crate::hub::GitChangedFiles::default(),
+            patches: HashMap::new(),
+            recent_commits: crate::hub::GitCommitsPage::default(),
+            snapshots: vec![
+                make_snap("osk-1", "codex", "initial osk message"),
+                make_snap("osk-1", "codex", "initial osk message"),
+            ],
+            commit_result: Ok(String::new()),
+            push_result: Ok(String::new()),
+            listed_sessions: vec![fake_session_info(
+                "osk-1",
+                "codex",
+                AgentSessionStatus::Idle,
+            )],
+        });
+        let mini_fake = FakeCommitHub::new(FakeCommitHubState {
+            created: Vec::new(),
+            sent: Vec::new(),
+            denied_permissions: Vec::new(),
+            deleted: Vec::new(),
+            committed: Vec::new(),
+            synced: Vec::new(),
+            snapshot_calls: 0,
+            files: crate::hub::GitChangedFiles::default(),
+            patches: HashMap::new(),
+            recent_commits: crate::hub::GitCommitsPage::default(),
+            snapshots: vec![
+                make_snap("mini-1", "claude", "initial mini message"),
+                make_snap("mini-1", "claude", "initial mini message"),
+            ],
+            commit_result: Ok(String::new()),
+            push_result: Ok(String::new()),
+            listed_sessions: vec![fake_session_info(
+                "mini-1",
+                "claude",
+                AgentSessionStatus::Idle,
+            )],
+        });
+
+        let local_dyn: Arc<dyn crate::hub::SessionHub> = local_fake.clone();
+        let mini_dyn: Arc<dyn crate::hub::SessionHub> = mini_fake.clone();
+        let hub = DynamicHub::new(local_dyn.clone());
+        let inbox = Arc::new(Inbox::new());
+        let mut cfg = DesktopConfig {
+            current_computer: "local".into(),
+            sidebar_computer: "all".into(),
+            ..Default::default()
+        };
+        cfg.computers.insert(
+            "mini".into(),
+            crate::config::ComputerProfile {
+                name: "mini".into(),
+                url: Some("https://mini.example".into()),
+                token: Some("tok-mini".into()),
+                ..Default::default()
+            },
+        );
+        let config_store = ConfigStore::new(PathBuf::new(), cfg.clone());
+        let ephemeral_sessions = Arc::new(Mutex::new(EphemeralSessions::default()));
+        let fleet = Arc::new(super::super::fleet_attention::Fleet::with_ephemeral(
+            ephemeral_sessions.clone(),
+        ));
+        fleet.insert("mini".into(), mini_dyn, inbox.clone(), &config_store);
+
+        let core = Arc::new(Core {
+            connection: Mutex::new(hub.connection("local".into(), 1)),
+            local_hub: Some(local_dyn),
+            fleet,
+            ephemeral_sessions,
+            connection_generation: AtomicU64::new(1),
+            connected: std::sync::atomic::AtomicBool::new(true),
+            subscriptions: Mutex::new(Vec::new()),
+            hub,
+            inbox: inbox.clone(),
+            config: config_store,
+            state: Mutex::new((1, Arc::new(ConnectionState::default()))),
+            secondary_states: Mutex::new(HashMap::new()),
+            session_computers: Mutex::new(HashMap::new()),
+            completions: watch::channel(None).0,
+            edits: watch::channel(0).0,
+            remote_poll_epochs: Mutex::new(HashMap::new()),
+        });
+        let primary_ctx = core.connection.lock().unwrap().clone();
+        let primary_events = tokio::spawn(primary_ctx.scope(core.clone().events()));
+
+        let (tx, rx) = crate::model::commands::channel();
+        let core_loop = tokio::spawn(core.clone().commands(rx));
+
+        let mut ui = crate::ui::UiState::new(tx.clone());
+        ui.demo = false;
+        ui.cfg = cfg;
+        ui.sessions = vec![fake_session_info(
+            "osk-1",
+            "codex",
+            AgentSessionStatus::Idle,
+        )];
+        ui.apply_updates(vec![Update::FleetSessions {
+            computer: "mini".into(),
+            sessions: vec![fake_session_info(
+                "mini-1",
+                "claude",
+                AgentSessionStatus::Idle,
+            )],
+        }]);
+
+        // Open osk-1 on local, then split mini-1 from mini into the same window!
+        ui.open_session_on("local", "osk-1");
+        ui.open_in_tile_on("mini", "mini-1");
+        assert_eq!(ui.tiles.len(), 2);
+
+        async fn drain_until(
+            inbox: &Inbox,
+            ui: &mut crate::ui::UiState,
+            pred: impl Fn(&crate::ui::UiState) -> bool,
+        ) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline {
+                let batch = inbox.take();
+                if !batch.is_empty() {
+                    ui.apply_updates(batch);
+                }
+                if pred(ui) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            let batch = inbox.take();
+            if !batch.is_empty() {
+                ui.apply_updates(batch);
+            }
+            assert!(pred(ui), "timed out waiting for cross-computer UI state");
+        }
+
+        drain_until(&inbox, &mut ui, |u| {
+            u.timelines
+                .get("osk-1")
+                .is_some_and(|t| !t.items.is_empty())
+                && u.timelines
+                    .get("mini-1")
+                    .is_some_and(|t| !t.items.is_empty())
+        })
+        .await;
+
+        // Concurrent live TimelineUpsert + PermissionPending on BOTH local and mini!
+        let _ = local_fake.events.send(AgentDomainEvent::TimelineUpsert {
+            asid: id("osk-1"),
+            items: vec![TimelineItem {
+                id: "osk-live-2".into(),
+                message_id: "m-osk-2".into(),
+                role: TimelineRole::Assistant,
+                part: AgentPart::Text {
+                    text: "live delta from osk".into(),
+                },
+                seq: 2,
+                updated_ms: 2,
+                ordinal: 1,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            }],
+            groups: Vec::new(),
+            seq: 2,
+        });
+        let _ = mini_fake.events.send(AgentDomainEvent::TimelineUpsert {
+            asid: id("mini-1"),
+            items: vec![TimelineItem {
+                id: "mini-live-2".into(),
+                message_id: "m-mini-2".into(),
+                role: TimelineRole::Assistant,
+                part: AgentPart::Text {
+                    text: "live delta from mini".into(),
+                },
+                seq: 2,
+                updated_ms: 2,
+                ordinal: 1,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            }],
+            groups: Vec::new(),
+            seq: 2,
+        });
+        let _ = mini_fake.events.send(AgentDomainEvent::PermissionPending {
+            asid: id("mini-1"),
+            request: PermissionRequest {
+                id: "perm-mini-1".into(),
+                asid: id("mini-1"),
+                action: "exec".into(),
+                resources: vec!["fastlane beta".into()],
+                save: Vec::new(),
+                prompt: "Run fastlane on mini?".into(),
+                tool: Some("bash".into()),
+                source_message_id: None,
+                source_tool_call_id: None,
+                metadata: None,
+                message: None,
+                options: Vec::new(),
+            },
+            seq: 3,
+        });
+
+        drain_until(&inbox, &mut ui, |u| {
+            u.timelines.get("osk-1").is_some_and(|t| t.items.len() == 2)
+                && u.timelines
+                    .get("mini-1")
+                    .is_some_and(|t| t.items.len() == 2)
+                && u.waiting_perms
+                    .get("mini-1")
+                    .is_some_and(|p| p.len() == 1 && p[0].id == "perm-mini-1")
+        })
+        .await;
+
+        // Send prompts to mini-1 AND osk-1: each must route to its owning hub!
+        let _ = tx.send(Command::Compose(ComposeCommand::Submit {
+            token: 501,
+            target: Target::Session(id("mini-1")),
+            deliver: Deliver::Prompt("deploy on mini".into()),
+            attachments: Vec::new(),
+            computer_ids: Vec::new(),
+            delivery: None,
+            auto_approve: false,
+        }));
+        let _ = tx.send(Command::Compose(ComposeCommand::Submit {
+            token: 502,
+            target: Target::Session(id("osk-1")),
+            deliver: Deliver::Prompt("test on osk".into()),
+            attachments: Vec::new(),
+            computer_ids: Vec::new(),
+            delivery: None,
+            auto_approve: false,
+        }));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            let local_sent = local_fake.state.lock().unwrap().sent.len();
+            let mini_sent = mini_fake.state.lock().unwrap().sent.len();
+            if local_sent == 1 && mini_sent == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(
+            local_fake.state.lock().unwrap().sent,
+            vec![(id("osk-1"), "test on osk".to_string())]
+        );
+        assert_eq!(
+            mini_fake.state.lock().unwrap().sent,
+            vec![(id("mini-1"), "deploy on mini".to_string())]
+        );
+
+        core_loop.abort();
+        primary_events.abort();
     }
 }

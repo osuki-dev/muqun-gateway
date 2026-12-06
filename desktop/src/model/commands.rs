@@ -98,6 +98,12 @@ pub enum Command {
     /// Open a session into a split tile: read its snapshot and stream its
     /// events, without taking the active (focused) place.
     OpenTile(AgentSessionId),
+    /// Bind a session to its owning computer so cross-computer split tiles
+    /// route reads, composer actions, and live events to the right hub.
+    BindSessionComputer {
+        computer: String,
+        asid: AgentSessionId,
+    },
     /// Focus an already open session (e.g. switching between split tiles):
     /// updates the active session and heartbeat without reloading snapshot.
     FocusSession(AgentSessionId),

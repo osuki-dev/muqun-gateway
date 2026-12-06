@@ -453,16 +453,18 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 struct ComputerUpdates {
-    generation: u64,
+    generations: HashMap<String, u64>,
     states: HashMap<(String, u64), State>,
 }
 
 impl ComputerUpdates {
     fn accept(&mut self, origin: (String, u64), update: Update) -> bool {
-        self.generation = self.generation.max(origin.1);
+        let latest = self.generations.entry(origin.0.clone()).or_default();
+        *latest = (*latest).max(origin.1);
+        let latest = *latest;
         // A delivery already sent to an old connection must still settle its
         // parked draft. Other old reads cannot update the new workspace.
-        if origin.1 < self.generation
+        if origin.1 < latest
             && !matches!(&update, Update::SessionCreated(..))
             && !matches!(&update,
             Update::Composer(value) if matches!(**value, super::compose::ComposerUpdate::Submitted { .. }))
@@ -565,10 +567,10 @@ impl Inbox {
                 });
             }
         }
-        let generation = computers.generation;
+        let generations = computers.generations.clone();
         computers
             .states
-            .retain(|(_, epoch), _| *epoch == generation);
+            .retain(|(computer, epoch), _| generations.get(computer).copied() == Some(*epoch));
         pending.sort_by_key(|update| match update {
             Update::Computer { generation, .. } => *generation,
             _ => 0,
@@ -944,5 +946,104 @@ mod tests {
         };
         assert_eq!(tg.calls, 2);
         assert_eq!(tg.last_item_id, "t2");
+    }
+
+    #[tokio::test]
+    async fn per_computer_generations_keep_concurrent_updates_from_local_and_remote_split_tiles() {
+        use super::super::compose::ComposerUpdate;
+        use crate::hub::{ConnectionContext, SessionHub};
+
+        let dummy_hub: Arc<dyn SessionHub> =
+            crate::hub::RemoteHub::for_gateway(crate::hub::LocalGateway {
+                url: "http://127.0.0.1:9".into(),
+                token: "tok".into(),
+                device_id: None,
+                transport_key: None,
+            })
+            .unwrap();
+        let local_ctx = ConnectionContext::new("local".into(), 1, dummy_hub.clone());
+        let mini_old = ConnectionContext::new("mini".into(), 4, dummy_hub.clone());
+        let mini_cur = ConnectionContext::new("mini".into(), 5, dummy_hub);
+
+        let inbox = Arc::new(Inbox::new());
+
+        // "mini" advances to generation 5 first; "local" is at generation 1 (< 5).
+        mini_cur
+            .clone()
+            .scope({
+                let inbox = inbox.clone();
+                async move {
+                    inbox.push(upsert("mini-1", 1, vec![item("m1", "hello from mini")]));
+                }
+            })
+            .await;
+        local_ctx
+            .clone()
+            .scope({
+                let inbox = inbox.clone();
+                async move {
+                    inbox.push(upsert("osk-1", 1, vec![item("l1", "hello from osk")]));
+                }
+            })
+            .await;
+
+        // Stale non-receipt update on "mini" (gen 4 < 5) is dropped, while receipt still passes.
+        mini_old
+            .scope({
+                let inbox = inbox.clone();
+                async move {
+                    inbox.push(upsert("mini-1", 2, vec![item("m2", "stale mini")]));
+                    inbox.push(Update::Composer(Box::new(ComposerUpdate::Submitted {
+                        token: 77,
+                        ok: true,
+                    })));
+                }
+            })
+            .await;
+
+        let batch = inbox.take();
+        let mut saw_local = false;
+        let mut saw_mini_live = false;
+        let mut saw_mini_receipt = false;
+        for u in batch {
+            if let Update::Computer {
+                computer,
+                generation,
+                updates,
+            } = u
+            {
+                match (computer.as_str(), generation) {
+                    ("local", 1) => {
+                        assert_eq!(updates.len(), 1);
+                        assert_eq!(texts(&updates[0]), ["l1=hello from osk"]);
+                        saw_local = true;
+                    }
+                    ("mini", 5) => {
+                        assert_eq!(updates.len(), 1);
+                        assert_eq!(texts(&updates[0]), ["m1=hello from mini"]);
+                        saw_mini_live = true;
+                    }
+                    ("mini", 4) => {
+                        assert_eq!(updates.len(), 1);
+                        assert!(matches!(
+                            &updates[0],
+                            Update::Composer(c)
+                                if matches!(**c, ComposerUpdate::Submitted { token: 77, ok: true })
+                        ));
+                        saw_mini_receipt = true;
+                    }
+                    other => panic!("unexpected computer batch: {other:?}"),
+                }
+            }
+        }
+        assert!(
+            saw_local,
+            "local updates must not be dropped by higher mini generation"
+        );
+        assert!(saw_mini_live, "current mini updates must be delivered");
+        assert!(
+            saw_mini_receipt,
+            "old-generation receipt on mini must still settle"
+        );
     }
 }

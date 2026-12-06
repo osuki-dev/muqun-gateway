@@ -116,13 +116,20 @@ pub fn elapsed(ms: u64, language: Language) -> String {
     localize(language, text)
 }
 
-fn open_entry(s: &mut UiState, asid: Option<String>, in_tile: bool) {
+fn open_entry(s: &mut UiState, machine: Option<&str>, asid: Option<String>, in_tile: bool) {
     match asid {
         Some(asid) => {
+            let comp = machine.and_then(|m| s.resolve_computer_id(m));
             if in_tile {
-                s.open_in_tile(&asid);
+                match comp {
+                    Some(comp) => s.open_in_tile_on(&comp, &asid),
+                    None => s.open_in_tile(&asid),
+                }
             } else {
-                s.open_session(&asid);
+                match comp {
+                    Some(comp) => s.open_session_on(&comp, &asid),
+                    None => s.open_session(&asid),
+                }
             }
         }
         None => s.go(Mode::Tasks),
@@ -134,7 +141,7 @@ fn entry_row(s: &UiState, k: &Kit, e: &Entry<'_>, now: u64) -> El {
     let language = s.cfg.general.language;
     let look = s.look();
     let waiting = e.waiting(s);
-    let (key, title, agent, asid, mut step) = match e {
+    let (key, title, agent, asid, machine, mut step) = match e {
         Entry::Session { info, task } => {
             let step = task.and_then(|t| t.progress.clone()).or_else(|| {
                 UiState::folder_name(info)
@@ -145,6 +152,7 @@ fn entry_row(s: &UiState, k: &Kit, e: &Entry<'_>, now: u64) -> El {
                 title_of(info),
                 Some(info.agent_id.clone()),
                 Some(info.asid.0.clone()),
+                task.and_then(|t| t.machine.clone()),
                 step.unwrap_or_else(|| s.agent_name(&info.agent_id)),
             )
         }
@@ -174,6 +182,7 @@ fn entry_row(s: &UiState, k: &Kit, e: &Entry<'_>, now: u64) -> El {
                 t.title.clone(),
                 t.agent_id.clone(),
                 t.asid.clone(),
+                t.machine.clone(),
                 parts.join(" · "),
             )
         }
@@ -219,7 +228,7 @@ fn entry_row(s: &UiState, k: &Kit, e: &Entry<'_>, now: u64) -> El {
     r.on_select(move |s: &mut UiState, tx: &mut Tx| {
         let mods = tx.mods();
         let in_tile = mods.ctrl || mods.cmd || mods.alt || mods.shift;
-        open_entry(s, asid.clone(), in_tile);
+        open_entry(s, machine.as_deref(), asid.clone(), in_tile);
     })
     .build(k)
     .key(format!("running-{key}"))

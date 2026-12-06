@@ -61,7 +61,7 @@ pub(crate) fn agent_supports_saved_permissions_for(s: &UiState, asid: &str) -> b
     let Some(info) = s.session_by_id(asid) else {
         return false;
     };
-    s.agents.iter().any(|agent| {
+    s.agents_for_session(asid).iter().any(|agent| {
         agent.id == info.agent_id
             && agent
                 .features
@@ -82,7 +82,7 @@ pub(crate) fn agent_supports_shells_for(s: &UiState, asid: &str) -> bool {
     let Some(info) = s.session_by_id(asid) else {
         return false;
     };
-    s.agents
+    s.agents_for_session(asid)
         .iter()
         .any(|agent| agent.id == info.agent_id && agent.features.background_shells)
 }
@@ -94,7 +94,7 @@ pub(crate) fn can_background_turn_for(s: &UiState, asid: &str) -> bool {
     if info.status != AgentSessionStatus::Busy {
         return false;
     }
-    s.agents
+    s.agents_for_session(asid)
         .iter()
         .any(|agent| agent.id == info.agent_id && agent.features.background_shells)
 }

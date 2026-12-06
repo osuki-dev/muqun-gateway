@@ -34,6 +34,14 @@ tokio::task_local! {
 }
 
 impl ConnectionContext {
+    pub fn new(computer: String, generation: u64, hub: Arc<dyn SessionHub>) -> Self {
+        Self {
+            computer,
+            generation,
+            hub,
+        }
+    }
+
     pub async fn scope<F: std::future::Future>(self, future: F) -> F::Output {
         CONNECTION.scope(self, future).await
     }

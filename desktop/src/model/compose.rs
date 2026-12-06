@@ -355,6 +355,7 @@ pub enum ComposeCommand {
     /// `@word`: files under the folder, after a quiet period; only the
     /// newest generation is answered.
     FindFiles {
+        computer: Option<String>,
         generation: u64,
         agent: String,
         directory: String,
@@ -367,6 +368,7 @@ pub enum ComposeCommand {
         asid: Option<AgentSessionId>,
     },
     Stage {
+        computer: Option<String>,
         #[allow(dead_code)]
         id: u64,
         name: String,
@@ -635,6 +637,7 @@ pub async fn run(
 ) -> Option<HubError> {
     match command {
         ComposeCommand::FindFiles {
+            computer: _,
             generation,
             agent,
             directory,
@@ -696,7 +699,12 @@ pub async fn run(
             );
             None
         }
-        ComposeCommand::Stage { id, name, source } => {
+        ComposeCommand::Stage {
+            computer: _,
+            id,
+            name,
+            source,
+        } => {
             let result = stage(hub.as_ref(), &name, source).await;
             push(&inbox, ComposerUpdate::Staged { id, result });
             None
