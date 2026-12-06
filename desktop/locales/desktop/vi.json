@@ -1570,5 +1570,9 @@
   "Expand all": "Expand all",
   "Collapse all": "Collapse all",
   "Split gap": "Split gap",
-  "Space between tiled split panes, down to a 1pt divider.": "Space between tiled split panes, down to a 1pt divider."
+  "Space between tiled split panes, down to a 1pt divider.": "Space between tiled split panes, down to a 1pt divider.",
+  "Waiting for macOS folder permission on {host}": "Đang chờ quyền truy cập thư mục macOS trên {host}",
+  "Waiting for macOS folder permission": "Đang chờ quyền truy cập thư mục macOS",
+  "Shell startup has not produced output yet. Unlock {host} and click “Allow” if macOS is asking “{app}” for access to Documents, Desktop, Downloads, or an external disk (or check System Settings → Privacy & Security → Files and Folders).": "Shell chưa có đầu ra. Hãy mở khóa {host} và nhấn “Cho phép” nếu macOS đang hỏi quyền cho “{app}” truy cập Tài liệu, Màn hình nền, Tải về hoặc ổ đĩa ngoài (hoặc kiểm tra Cài đặt Hệ thống → Quyền riêng tư & Bảo mật → Tệp và Thư mục).",
+  "Shell startup has not produced output yet. Click “Allow” if macOS is asking “{app}” for access to Documents, Desktop, Downloads, or an external disk, or check System Settings → Privacy & Security → Files and Folders.": "Shell chưa có đầu ra. Hãy nhấn “Cho phép” nếu macOS đang hỏi quyền cho “{app}” truy cập Tài liệu, Màn hình nền, Tải về hoặc ổ đĩa ngoài, hoặc kiểm tra Cài đặt Hệ thống → Quyền riêng tư & Bảo mật → Tệp và Thư mục."
 }

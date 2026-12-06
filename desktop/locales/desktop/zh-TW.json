@@ -1570,5 +1570,9 @@
   "Expand all": "全部展開",
   "Collapse all": "全部摺疊",
   "Split gap": "分屏間距",
-  "Space between tiled split panes, down to a 1pt divider.": "平鋪分屏之間的間距，最小可調至 1pt 細分割線。"
+  "Space between tiled split panes, down to a 1pt divider.": "平鋪分屏之間的間距，最小可調至 1pt 細分割線。",
+  "Waiting for macOS folder permission on {host}": "正在等待 {host} 上的 macOS 資料夾訪問授權",
+  "Waiting for macOS folder permission": "正在等待 macOS 資料夾訪問授權",
+  "Shell startup has not produced output yet. Unlock {host} and click “Allow” if macOS is asking “{app}” for access to Documents, Desktop, Downloads, or an external disk (or check System Settings → Privacy & Security → Files and Folders).": "Shell 尚未輸出提示符。若 {host} 上的 macOS 正在彈出“{app}”訪問“文稿”“桌面”“下載”或外接磁碟的提示，請解鎖 {host} 點選“允許”（或檢查“系統設定 → 隱私與安全性 → 檔案與資料夾”）。",
+  "Shell startup has not produced output yet. Click “Allow” if macOS is asking “{app}” for access to Documents, Desktop, Downloads, or an external disk, or check System Settings → Privacy & Security → Files and Folders.": "Shell 尚未輸出提示符。若 macOS 正在彈出“{app}”訪問“文稿”“桌面”“下載”或外接磁碟的提示，請點選“允許”，或檢查“系統設定 → 隱私與安全性 → 檔案與資料夾”。"
 }

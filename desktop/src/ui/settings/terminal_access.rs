@@ -19,7 +19,7 @@ use crate::ui::UiState;
 
 /// System Settings → Privacy & Security → Files and Folders. Undocumented and
 /// on some versions lands on Privacy & Security only; the card says where to go.
-const FILES_AND_FOLDERS: &str =
+pub(crate) const FILES_AND_FOLDERS: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders";
 
 #[derive(Default)]

@@ -2519,6 +2519,14 @@ impl UiState {
         }
         let gate_pending = self.term.waker.is_some() && self.active_terminal_surface().is_some();
         let active_target = self.measured_terminal_size();
+        if self
+            .term
+            .session
+            .as_ref()
+            .is_some_and(Session::take_ui_dirty)
+        {
+            changed = true;
+        }
         if let Some(frame) = self.term.session.as_ref().and_then(Session::take_frame) {
             let dispatch_pending = !gate_pending
                 || active_target.is_some_and(|sz| frame.cols == sz.cols && frame.rows == sz.rows);
@@ -2542,6 +2550,9 @@ impl UiState {
             .collect();
         for (i, tab) in self.term.tabs.iter_mut().enumerate() {
             if i != self.term.active_tab {
+                if tab.session.as_ref().is_some_and(Session::take_ui_dirty) {
+                    changed |= shown.contains(&i);
+                }
                 let target = self.term.tab_sizes.get(&tab.id).copied();
                 if let Some(frame) = tab.session.as_ref().and_then(Session::take_frame) {
                     let dispatch_pending = !gate_pending
@@ -3188,6 +3199,17 @@ pub fn view(
         );
     } else if let Some(ended) = ended {
         body = body.child(ended_notice(k, language, ended, "", None));
+    } else if let Some(wait) = s.term.session.as_ref().and_then(Session::access_wait) {
+        let remote_host =
+            tab_remote_computer(s, s.term.active_tab).map(|comp| s.computer_name(comp));
+        body = body.child(macos_access_notice(
+            k,
+            language,
+            &wait,
+            remote_host,
+            "",
+            Some(s.term.active_tab),
+        ));
     }
     col()
         .key("terminal-panel")
@@ -3239,6 +3261,18 @@ impl UiState {
             }
         }
         self.focus_terminal_tx(tx);
+    }
+
+    pub(crate) fn dismiss_terminal_access_wait(&mut self, tab_idx: Option<usize>) {
+        let target = tab_idx.unwrap_or(self.term.active_tab);
+        if target == self.term.active_tab {
+            if let Some(sess) = &self.term.session {
+                sess.dismiss_access_wait();
+            }
+        }
+        if let Some(sess) = self.term.tabs.get(target).and_then(|t| t.session.as_ref()) {
+            sess.dismiss_access_wait();
+        }
     }
 }
 
@@ -3491,7 +3525,26 @@ fn tile_body_only_on(
         (_, Some(ended)) => {
             body = body.child(ended_notice(k, language, ended, &sfx, tile_idx));
         }
-        _ => {}
+        _ => {
+            let active_session = if live {
+                s.term.session.as_ref()
+            } else {
+                bg_tab.and_then(|t| t.session.as_ref())
+            };
+            if let Some(wait) = active_session.and_then(Session::access_wait) {
+                let remote_host = shown_tab
+                    .and_then(|idx| tab_remote_computer(s, idx))
+                    .map(|comp| s.computer_name(comp));
+                body = body.child(macos_access_notice(
+                    k,
+                    language,
+                    &wait,
+                    remote_host,
+                    &sfx,
+                    shown_tab,
+                ));
+            }
+        }
     }
 
     col()
@@ -3662,6 +3715,100 @@ fn terminal_search_bar(s: &UiState, k: &Kit) -> El {
 
 /// What a shell that ended badly says under its last screen: how it ended,
 /// and a new one a press (or Return) away.
+fn macos_access_notice(
+    k: &Kit,
+    language: crate::config::Language,
+    wait: &gateway_pty::MacosAccessWait,
+    remote_host: Option<String>,
+    sfx: &str,
+    tab_idx: Option<usize>,
+) -> El {
+    let title = match &remote_host {
+        Some(host) => tr_ref(language, "Waiting for macOS folder permission on {host}")
+            .replace("{host}", host),
+        None => tr_ref(language, "Waiting for macOS folder permission").to_owned(),
+    };
+    let mut detail = match &remote_host {
+        Some(host) => tr_ref(
+            language,
+            "Shell startup has not produced output yet. Unlock {host} and click “Allow” if macOS is asking “{app}” for access to Documents, Desktop, Downloads, or an external disk (or check System Settings → Privacy & Security → Files and Folders).",
+        )
+        .replace("{host}", host)
+        .replace("{app}", &wait.app_name),
+        None => tr_ref(
+            language,
+            "Shell startup has not produced output yet. Click “Allow” if macOS is asking “{app}” for access to Documents, Desktop, Downloads, or an external disk, or check System Settings → Privacy & Security → Files and Folders.",
+        )
+        .replace("{app}", &wait.app_name),
+    };
+    if !wait.denied_paths.is_empty() {
+        detail.push_str(&format!(
+            " ({}: {})",
+            tr_ref(language, "Not allowed"),
+            wait.denied_paths.join(", ")
+        ));
+    }
+
+    let mut actions = row().gap(6.0).center_y();
+    if remote_host.is_none() {
+        actions = actions.child(
+            Button::new(tr_ref(language, "Open Privacy & Security"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|_: &mut UiState| {
+                    crate::platform::shell::open_url(
+                        crate::ui::settings::terminal_access::FILES_AND_FOLDERS,
+                    )
+                })
+                .build(k)
+                .key(format!("terminal-access-open{sfx}"))
+                .preserve_focus_on_press(true),
+        );
+    }
+    actions = actions.child(
+        Button::new(tr_ref(language, "Dismiss"))
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut UiState| s.dismiss_terminal_access_wait(tab_idx))
+            .build(k)
+            .key(format!("terminal-access-dismiss{sfx}"))
+            .preserve_focus_on_press(true),
+    );
+
+    col()
+        .key(format!("terminal-macos-access-wait{sfx}"))
+        .w_full()
+        .gap(4.0)
+        .px(10.0)
+        .py(8.0)
+        .radius(k.radius.md)
+        .fill(k.c.warning.bg.alpha(0.36))
+        .border(1.0, k.c.warning.border.alpha(0.48))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(title)
+                        .key(format!("terminal-macos-access-title{sfx}"))
+                        .font(k.ty.small_medium)
+                        .color(k.c.warning.fg)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(actions),
+        )
+        .child(
+            text(detail)
+                .key(format!("terminal-macos-access-detail{sfx}"))
+                .font(k.ty.caption())
+                .color(k.c.text_muted)
+                .wrap(),
+        )
+}
+
 fn ended_notice(
     k: &Kit,
     language: crate::config::Language,

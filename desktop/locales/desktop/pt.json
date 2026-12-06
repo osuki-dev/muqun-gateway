@@ -1570,5 +1570,9 @@
   "Expand all": "Expand all",
   "Collapse all": "Collapse all",
   "Split gap": "Split gap",
-  "Space between tiled split panes, down to a 1pt divider.": "Space between tiled split panes, down to a 1pt divider."
+  "Space between tiled split panes, down to a 1pt divider.": "Space between tiled split panes, down to a 1pt divider.",
+  "Waiting for macOS folder permission on {host}": "Aguardando permissão de pasta do macOS em {host}",
+  "Waiting for macOS folder permission": "Aguardando permissão de pasta do macOS",
+  "Shell startup has not produced output yet. Unlock {host} and click “Allow” if macOS is asking “{app}” for access to Documents, Desktop, Downloads, or an external disk (or check System Settings → Privacy & Security → Files and Folders).": "O shell ainda não produziu saída. Desbloqueie {host} e clique em “Permitir” se o macOS estiver pedindo acesso de “{app}” a Documentos, Mesa, Downloads ou um disco externo (ou verifique Ajustes do Sistema → Privacidade e Segurança → Arquivos e Pastas).",
+  "Shell startup has not produced output yet. Click “Allow” if macOS is asking “{app}” for access to Documents, Desktop, Downloads, or an external disk, or check System Settings → Privacy & Security → Files and Folders.": "O shell ainda não produziu saída. Clique em “Permitir” se o macOS estiver pedindo acesso de “{app}” a Documentos, Mesa, Downloads ou um disco externo, ou verifique Ajustes do Sistema → Privacidade e Segurança → Arquivos e Pastas."
 }

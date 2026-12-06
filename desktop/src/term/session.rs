@@ -76,6 +76,9 @@ pub enum Msg {
     /// Marks the end of early reattach bytes so the emulator can resize to
     /// any newer `target_size` received while `await_opened` was in flight.
     FinishReattach,
+    /// Wake the UI when out-of-band driver state (such as a macOS permission
+    /// wait banner) changes without new terminal bytes.
+    Wake,
     /// The terminal ended otherwise than by its shell's exit.
     End(Ended),
     /// The panel closed: detach (the terminal keeps running) and stop.
@@ -190,6 +193,29 @@ impl Session {
         self.gateway
             .as_ref()
             .and_then(|g| g.terminal_id.lock().unwrap().clone())
+    }
+
+    /// Active macOS folder/disk permission wait notice when the shell has
+    /// opened on a macOS Gateway without producing startup output yet.
+    pub fn access_wait(&self) -> Option<gateway_pty::MacosAccessWait> {
+        self.gateway
+            .as_ref()
+            .and_then(|g| g.access_wait.lock().unwrap().clone())
+    }
+
+    /// Hide the macOS permission wait notice for the rest of this session.
+    pub fn dismiss_access_wait(&self) {
+        if let Some(g) = &self.gateway {
+            g.dismiss_access_wait();
+        }
+    }
+
+    /// Consume any pending out-of-band driver state change so `poll_terminal`
+    /// triggers a view rebuild even when no new grid frame arrived.
+    pub fn take_ui_dirty(&self) -> bool {
+        self.gateway
+            .as_ref()
+            .is_some_and(|g| g.ui_dirty.swap(false, std::sync::atomic::Ordering::AcqRel))
     }
 
     /// `cmd` instead of the owner's shell, through a local pty.
@@ -371,7 +397,7 @@ impl Session {
                                     how = Some(Ended::Shell(exit));
                                     until = Instant::now() + LAST_WORDS;
                                 }
-                                Msg::Reset(_) | Msg::FinishReattach => {}
+                                Msg::Reset(_) | Msg::FinishReattach | Msg::Wake => {}
                                 Msg::End(end) => {
                                     how = Some(end);
                                     until = Instant::now() + LAST_WORDS;
@@ -546,6 +572,10 @@ fn emulate_gateway(
                     if engine.size() != target_size {
                         log(engine.resize(target_size));
                     }
+                }
+                Msg::Wake => {
+                    wake();
+                    continue;
                 }
                 #[cfg(all(test, unix))]
                 Msg::Eof => {}
@@ -1346,6 +1376,220 @@ mod tests {
                 .any(|row| row.plain_text().contains(&wide_line)),
             "120-column output after FinishReattach must render at 145x35 without 80-col wrapping"
         );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn silent_macos_shell_surfaces_permission_hint_ignores_pty_echo_and_clears_on_prompt() {
+        use base64::Engine as _;
+        use futures::{SinkExt as _, StreamExt as _};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio_tungstenite::tungstenite::Message;
+
+        // 1. Direct heuristic checks for echoed input vs real shell output.
+        assert!(!gateway_pty::output_is_shell_response(b"", 0, 0));
+        assert!(gateway_pty::output_is_shell_response(b"okk@mini % ", 0, 11));
+        // User typed `ls\r` (3 bytes) while shell was hung; kernel TTY echoed `ls\r\n` (4 bytes).
+        assert!(!gateway_pty::output_is_shell_response(b"ls\r\n", 3, 4));
+        // ANSI/OSC prompt escape or substantial output always clears the wait.
+        assert!(gateway_pty::output_is_shell_response(
+            b"\x1b[32mokk@mini % ",
+            3,
+            20
+        ));
+
+        // 2. End-to-end live session against a simulated silent macOS Gateway.
+        let (http_addr_tx, http_addr_rx) = std::sync::mpsc::channel();
+        let (release_prompt_tx, release_prompt_rx) = tokio::sync::oneshot::channel::<()>();
+        let (stop_srv_tx, mut stop_srv_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                http_addr_tx.send(listener.local_addr().unwrap()).unwrap();
+                let mut release_rx = Some(release_prompt_rx);
+
+                loop {
+                    let accepted = tokio::select! {
+                        _ = &mut stop_srv_rx => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut tcp, _)) = accepted else {
+                        break;
+                    };
+                    let mut peek_buf = [0u8; 256];
+                    let mut n = 0;
+                    for _ in 0..20 {
+                        n = tcp.peek(&mut peek_buf).await.unwrap_or(0);
+                        if peek_buf[..n].contains(&b'\n') {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    let head = String::from_utf8_lossy(&peek_buf[..n]);
+                    if head.starts_with("GET /api/pty/ws ") {
+                        let release_rx = release_rx.take();
+                        tokio::spawn(async move {
+                            let mut sock = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                            sock.send(Message::text(
+                                json!({"t": "hello", "connection_id": "c1", "protocol": 1})
+                                    .to_string(),
+                            ))
+                            .await
+                            .unwrap();
+                            let _ = sock.next().await; // open
+                            sock.send(Message::text(
+                                json!({
+                                    "t": "opened",
+                                    "cwd": "/Users/okk",
+                                    "terminal_id": "t-mac-1",
+                                    "persistent": true
+                                })
+                                .to_string(),
+                            ))
+                            .await
+                            .unwrap();
+                            // Echo typed `ls\r` like kernel PTY ECHO while zsh is stuck on TCC.
+                            while let Some(Ok(Message::Text(raw))) = sock.next().await {
+                                let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                                if v["t"] == "input" {
+                                    sock.send(Message::text(
+                                        json!({
+                                            "t": "output",
+                                            "data": base64::engine::general_purpose::STANDARD
+                                                .encode(b"ls\r\n")
+                                        })
+                                        .to_string(),
+                                    ))
+                                    .await
+                                    .unwrap();
+                                    break;
+                                }
+                            }
+                            if let Some(rx) = release_rx {
+                                let _ = rx.await;
+                            }
+                            sock.send(Message::text(
+                                json!({
+                                    "t": "output",
+                                    "data": base64::engine::general_purpose::STANDARD
+                                        .encode(b"\x1b[0mokk@mini ~ % ")
+                                })
+                                .to_string(),
+                            ))
+                            .await
+                            .unwrap();
+                            sock.send(Message::text(json!({"t": "exit", "code": 0}).to_string()))
+                                .await
+                                .unwrap();
+                        });
+                    } else {
+                        let mut req = [0u8; 2048];
+                        let _ = tcp.read(&mut req).await;
+                        let body = if head.starts_with("GET /api/meta ") {
+                            json!({
+                                "platform": "macos",
+                                "capabilities": ["persistent_pty_v1", "pty_terminals_v2", "terminal_access_v1"],
+                                "__test_silent_delay_ms": 50,
+                            })
+                        } else {
+                            json!({
+                                "supported": true,
+                                "name": "Muqun Terminal",
+                                "locations": [
+                                    {"id": "volume", "path": "/Volumes/T7", "state": "denied"},
+                                    {"id": "documents", "path": "/Users/okk/Documents", "state": "allowed"}
+                                ]
+                            })
+                        };
+                        let payload = body.to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        tcp.write_all(resp.as_bytes()).await.unwrap();
+                    }
+                }
+            });
+        });
+
+        let addr = http_addr_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let gateway = crate::hub::LocalGateway {
+            url: format!("http://{addr}"),
+            token: "tok".into(),
+            device_id: None,
+            transport_key: None,
+        };
+        let session = Session::start_gateway(
+            Some("mini".into()),
+            Spec {
+                credentials: gateway_pty::fixed(gateway),
+                terminal_id: None,
+                cwd: PathBuf::from("/Users/okk"),
+                size: Size {
+                    cols: 80,
+                    rows: 24,
+                    cell_w: 8,
+                    cell_h: 17,
+                },
+                label: None,
+            },
+            Colors {
+                fg: crate::term::grid::Rgb(255, 255, 255),
+                bg: crate::term::grid::Rgb(0, 0, 0),
+                cursor: crate::term::grid::Rgb(255, 255, 255),
+                selection: crate::term::grid::Rgb(64, 64, 64),
+                ansi: [crate::term::grid::Rgb(128, 128, 128); 16],
+            },
+            Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::Relaxed);
+            }),
+        )
+        .unwrap();
+
+        // Wait for the 50ms silent-shell detector to surface the macOS TCC notice.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut wait_info = None;
+        while Instant::now() < deadline {
+            if let Some(w) = session.access_wait() {
+                wait_info = Some(w);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let wait_info = wait_info.expect("silent macOS shell must surface MacosAccessWait");
+        assert_eq!(wait_info.app_name, "Muqun Terminal");
+        assert_eq!(wait_info.denied_paths, vec!["/Volumes/T7".to_owned()]);
+        assert!(session.take_ui_dirty());
+        assert!(wakes.load(Ordering::Relaxed) >= 1);
+
+        // User impatiently types `ls\n`; kernel PTY echoes `ls\r\n` — hint MUST stay visible!
+        session.send(Msg::Text("ls\n".into()));
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            session.access_wait().is_some(),
+            "kernel PTY echo alone must not clear the macOS permission wait banner"
+        );
+
+        // User clicks Allow on mini -> real shell prompt arrives -> hint clears automatically!
+        release_prompt_tx.send(()).unwrap();
+        let clear_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < clear_deadline && session.access_wait().is_some() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            session.access_wait().is_none(),
+            "real shell prompt output must clear MacosAccessWait automatically"
+        );
+        let _ = stop_srv_tx.send(());
         server.join().unwrap();
     }
 }

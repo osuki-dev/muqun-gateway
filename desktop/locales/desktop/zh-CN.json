@@ -1570,5 +1570,9 @@
   "Expand all": "全部展开",
   "Collapse all": "全部折叠",
   "Split gap": "分屏间距",
-  "Space between tiled split panes, down to a 1pt divider.": "平铺分屏之间的间距，最小可调至 1pt 细分割线。"
+  "Space between tiled split panes, down to a 1pt divider.": "平铺分屏之间的间距，最小可调至 1pt 细分割线。",
+  "Waiting for macOS folder permission on {host}": "正在等待 {host} 上的 macOS 文件夹访问授权",
+  "Waiting for macOS folder permission": "正在等待 macOS 文件夹访问授权",
+  "Shell startup has not produced output yet. Unlock {host} and click “Allow” if macOS is asking “{app}” for access to Documents, Desktop, Downloads, or an external disk (or check System Settings → Privacy & Security → Files and Folders).": "Shell 尚未输出提示符。若 {host} 上的 macOS 正在弹出“{app}”访问“文稿”“桌面”“下载”或外置磁盘的提示，请解锁 {host} 点击“允许”（或检查“系统设置 → 隐私与安全性 → 文件与文件夹”）。",
+  "Shell startup has not produced output yet. Click “Allow” if macOS is asking “{app}” for access to Documents, Desktop, Downloads, or an external disk, or check System Settings → Privacy & Security → Files and Folders.": "Shell 尚未输出提示符。若 macOS 正在弹出“{app}”访问“文稿”“桌面”“下载”或外置磁盘的提示，请点击“允许”，或检查“系统设置 → 隐私与安全性 → 文件与文件夹”。"
 }

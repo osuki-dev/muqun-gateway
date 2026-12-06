@@ -11,6 +11,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -43,6 +44,19 @@ const BACKOFF_MAX: Duration = Duration::from_secs(15);
 /// Tries at a terminal that does not exist yet before giving up on it.
 const NEW_TERMINAL_TRIES: u32 = 4;
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
+/// If a newly opened shell on a macOS Gateway produces no output within this
+/// window, surface an inline macOS Privacy & Security folder-permission hint.
+pub const SILENT_MACOS_SHELL_DELAY: Duration = Duration::from_millis(2500);
+const ACCESS_HINT_TIMEOUT: Duration = Duration::from_millis(800);
+
+/// Active macOS TCC / folder-permission wait state for a silent shell startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacosAccessWait {
+    /// Executable name macOS displays in its prompt (`Muqun Terminal`).
+    pub app_name: String,
+    /// Specific protected paths previously recorded as `denied`, if any.
+    pub denied_paths: Vec<String>,
+}
 
 /// Where a terminal's gateway is and how to sign in to it, read again on
 /// every connect.
@@ -85,6 +99,37 @@ pub(super) enum Out {
 pub struct Shared {
     /// The kept terminal's id, once the gateway named it.
     pub terminal_id: Mutex<Option<String>>,
+    /// Set when a macOS terminal has opened its PTY but the login shell has
+    /// produced no startup output (e.g. blocked on a macOS folder/volume TCC prompt).
+    pub access_wait: Mutex<Option<MacosAccessWait>>,
+    /// Owner dismissed the inline macOS permission hint for this session.
+    pub access_wait_dismissed: AtomicBool,
+    /// Signals `poll_terminal` to rebuild UI even when no new PTY grid frame arrived.
+    pub ui_dirty: AtomicBool,
+}
+
+impl Shared {
+    pub(super) fn set_access_wait(&self, wait: Option<MacosAccessWait>) -> bool {
+        if wait.is_some() && self.access_wait_dismissed.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut slot = self.access_wait.lock().unwrap();
+        if *slot == wait {
+            return false;
+        }
+        *slot = wait;
+        drop(slot);
+        self.ui_dirty.store(true, Ordering::Release);
+        true
+    }
+
+    pub fn dismiss_access_wait(&self) {
+        self.access_wait_dismissed.store(true, Ordering::Release);
+        let mut slot = self.access_wait.lock().unwrap();
+        if slot.take().is_some() {
+            self.ui_dirty.store(true, Ordering::Release);
+        }
+    }
 }
 
 /// The driver's line to the emulator thread.
@@ -104,6 +149,10 @@ impl ToEmulator {
 
     fn notice(&self, text: &str) {
         self.bytes(format!("\r\n[{text}]\r\n").into_bytes());
+    }
+
+    fn wake(&self) {
+        let _ = self.tx.send(Msg::Wake);
     }
 }
 
@@ -156,6 +205,81 @@ fn capability_list(body: &Value) -> Vec<String> {
         .filter_map(Value::as_str)
         .map(str::to_owned)
         .collect()
+}
+
+fn is_macos_meta(body: &Value) -> bool {
+    body["platform"].as_str() == Some("macos")
+        || capability_list(body)
+            .iter()
+            .any(|c| c == "terminal_access_v1")
+}
+
+fn silent_delay_from_meta(body: &Value) -> Duration {
+    #[cfg(test)]
+    if let Some(ms) = body["__test_silent_delay_ms"].as_u64() {
+        return Duration::from_millis(ms);
+    }
+    let _ = body;
+    SILENT_MACOS_SHELL_DELAY
+}
+
+/// Read-only status lookup (`GET /api/system/terminal-access`) — never triggers
+/// macOS prompts; surfaces the terminal service name and any previously denied paths.
+async fn fetch_macos_access_wait(gateway: &LocalGateway) -> MacosAccessWait {
+    let default_name = || "Muqun Terminal".to_owned();
+    let Ok(hub) = http(gateway) else {
+        return MacosAccessWait {
+            app_name: default_name(),
+            denied_paths: Vec::new(),
+        };
+    };
+    let res = tokio::time::timeout(
+        ACCESS_HINT_TIMEOUT,
+        hub.status_json(
+            Method::GET,
+            &["api", "system", "terminal-access"],
+            &[],
+            None,
+        ),
+    )
+    .await;
+    let Ok(Ok((200, body))) = res else {
+        return MacosAccessWait {
+            app_name: default_name(),
+            denied_paths: Vec::new(),
+        };
+    };
+    let app_name = body["name"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map_or_else(default_name, str::to_owned);
+    let denied_paths = body["locations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|loc| loc["state"].as_str() == Some("denied"))
+        .filter_map(|loc| loc["path"].as_str().map(str::to_owned))
+        .collect();
+    MacosAccessWait {
+        app_name,
+        denied_paths,
+    }
+}
+
+/// Distinguish real shell output from kernel PTY line-discipline `ECHO` when
+/// the user types while a login shell is still blocked before its first prompt.
+pub(crate) fn output_is_shell_response(
+    chunk: &[u8],
+    sent_input_bytes: usize,
+    received_output_bytes: usize,
+) -> bool {
+    if chunk.is_empty() {
+        return false;
+    }
+    if sent_input_bytes == 0 || chunk.contains(&0x1b) {
+        return true;
+    }
+    received_output_bytes > sent_input_bytes.saturating_mul(2).saturating_add(8)
 }
 
 /// Why a gateway's `/api/meta` offers no kept terminals, in words: a gateway
@@ -306,6 +430,12 @@ struct Driver<'a> {
     /// Whether the terminal is (to be) a kept one; decided once per new
     /// terminal from the capabilities.
     kept: Option<bool>,
+    is_macos: Option<bool>,
+    silent_delay: Duration,
+    shell_responded: bool,
+    sent_input_bytes: usize,
+    received_output_bytes: usize,
+    access_notice_checked: bool,
     opened: bool,
     /// The last connection reached `opened`.
     reached: bool,
@@ -319,6 +449,12 @@ impl<'a> Driver<'a> {
             size: spec.size,
             pending_inputs: VecDeque::new(),
             kept: id.is_some().then_some(true),
+            is_macos: None,
+            silent_delay: SILENT_MACOS_SHELL_DELAY,
+            shell_responded: false,
+            sent_input_bytes: 0,
+            received_output_bytes: 0,
+            access_notice_checked: false,
             id,
             spec,
             to,
@@ -423,6 +559,13 @@ impl<'a> Driver<'a> {
                 Attempt::Unreachable("Gateway is not running".into())
             };
         };
+        self.shell_responded = false;
+        self.sent_input_bytes = 0;
+        self.received_output_bytes = 0;
+        self.access_notice_checked = false;
+        if self.shared.set_access_wait(None) {
+            self.to.wake();
+        }
         if self.kept.is_none() {
             match meta(&gateway).await {
                 Ok(body) => {
@@ -430,6 +573,8 @@ impl<'a> Driver<'a> {
                     if !kept {
                         self.to.notice(unkept_notice(&body));
                     }
+                    self.is_macos = Some(is_macos_meta(&body));
+                    self.silent_delay = silent_delay_from_meta(&body);
                     self.kept = Some(kept);
                 }
                 Err(err) => return Attempt::Unreachable(format!("Could not reach Gateway: {err}")),
@@ -514,7 +659,11 @@ impl<'a> Driver<'a> {
         }
         self.opened = true;
         self.reached = true;
-        self.pump(&mut link, out).await
+        let attempt = self.pump(&mut link, out, &gateway).await;
+        if self.shared.set_access_wait(None) {
+            self.to.wake();
+        }
+        attempt
     }
 
     /// Up to and including `opened`. Output before it is held so a
@@ -534,7 +683,7 @@ impl<'a> Driver<'a> {
                 Attempt::Unreachable(why.into())
             }
         };
-        let mut early = Vec::new();
+        let mut early: Vec<Vec<u8>> = Vec::new();
         loop {
             let frame = match tokio::time::timeout(STEP_TIMEOUT, link.recv()).await {
                 Ok(Some(frame)) => frame,
@@ -575,6 +724,11 @@ impl<'a> Driver<'a> {
                         }
                     }
                     for bytes in early {
+                        if !bytes.is_empty() {
+                            self.received_output_bytes =
+                                self.received_output_bytes.saturating_add(bytes.len());
+                            self.shell_responded = true;
+                        }
                         self.to.bytes(bytes);
                     }
                     if reattached {
@@ -672,6 +826,7 @@ impl<'a> Driver<'a> {
             }
         }
         while let Some(bytes) = self.pending_inputs.pop_front() {
+            self.sent_input_bytes = self.sent_input_bytes.saturating_add(bytes.len());
             let frame = json!({
                 "t": "input",
                 "data": base64::engine::general_purpose::STANDARD.encode(bytes),
@@ -683,11 +838,20 @@ impl<'a> Driver<'a> {
         None
     }
 
-    async fn pump(&mut self, link: &mut Link, out: &mut UnboundedReceiver<Out>) -> Attempt {
+    async fn pump(
+        &mut self,
+        link: &mut Link,
+        out: &mut UnboundedReceiver<Out>,
+        gateway: &LocalGateway,
+    ) -> Attempt {
         if let Some(ended) = self.flush_outbound(link, out, None).await {
             return ended;
         }
+        let silent_deadline = tokio::time::Instant::now() + self.silent_delay;
         loop {
+            let watch_silent = !self.shell_responded
+                && !self.access_notice_checked
+                && self.is_macos != Some(false);
             tokio::select! {
                 biased;
                 cmd = out.recv() => {
@@ -705,13 +869,45 @@ impl<'a> Driver<'a> {
                     };
                     match frame["t"].as_str() {
                         Some("output") => {
-                            if !self.to.bytes(decode_output(&frame)) {
+                            let bytes = decode_output(&frame);
+                            self.received_output_bytes =
+                                self.received_output_bytes.saturating_add(bytes.len());
+                            if !self.shell_responded
+                                && output_is_shell_response(
+                                    &bytes,
+                                    self.sent_input_bytes,
+                                    self.received_output_bytes,
+                                )
+                            {
+                                self.shell_responded = true;
+                                self.shared.set_access_wait(None);
+                            }
+                            if !self.to.bytes(bytes) {
                                 return Attempt::Closed;
                             }
                         }
                         Some("exit") => return Attempt::Exited(exit_of(&frame)),
                         Some("error") => return self.refusal(&frame),
                         _ => {}
+                    }
+                }
+                _ = tokio::time::sleep_until(silent_deadline), if watch_silent => {
+                    self.access_notice_checked = true;
+                    if self.is_macos.is_none() {
+                        if let Ok(body) = meta(gateway).await {
+                            self.is_macos = Some(is_macos_meta(&body));
+                        } else {
+                            self.is_macos = Some(false);
+                        }
+                    }
+                    if self.is_macos == Some(true)
+                        && !self.shell_responded
+                        && !self.shared.access_wait_dismissed.load(Ordering::Acquire)
+                    {
+                        let wait = fetch_macos_access_wait(gateway).await;
+                        if !self.shell_responded && self.shared.set_access_wait(Some(wait)) {
+                            self.to.wake();
+                        }
                     }
                 }
             }

@@ -1570,5 +1570,9 @@
   "Expand all": "Expand all",
   "Collapse all": "Collapse all",
   "Split gap": "Split gap",
-  "Space between tiled split panes, down to a 1pt divider.": "Space between tiled split panes, down to a 1pt divider."
+  "Space between tiled split panes, down to a 1pt divider.": "Space between tiled split panes, down to a 1pt divider.",
+  "Waiting for macOS folder permission on {host}": "กำลังรอการอนุญาตเข้าถึงโฟลเดอร์ macOS บน {host}",
+  "Waiting for macOS folder permission": "กำลังรอการอนุญาตเข้าถึงโฟลเดอร์ macOS",
+  "Shell startup has not produced output yet. Unlock {host} and click “Allow” if macOS is asking “{app}” for access to Documents, Desktop, Downloads, or an external disk (or check System Settings → Privacy & Security → Files and Folders).": "เชลล์ยังไม่มีข้อความตอบกลับ โปรดปลดล็อก {host} แล้วคลิก “อนุญาต” หาก macOS กำลังขอสิทธิ์ให้ “{app}” เข้าถึงเอกสาร เดสก์ท็อป ดาวน์โหลด หรือดิสก์ภายนอก (หรือตรวจสอบการตั้งค่าระบบ → ความเป็นส่วนตัวและความปลอดภัย → ไฟล์และโฟลเดอร์)",
+  "Shell startup has not produced output yet. Click “Allow” if macOS is asking “{app}” for access to Documents, Desktop, Downloads, or an external disk, or check System Settings → Privacy & Security → Files and Folders.": "เชลล์ยังไม่มีข้อความตอบกลับ คลิก “อนุญาต” หาก macOS กำลังขอสิทธิ์ให้ “{app}” เข้าถึงเอกสาร เดสก์ท็อป ดาวน์โหลด หรือดิสก์ภายนอก หรือตรวจสอบการตั้งค่าระบบ → ความเป็นส่วนตัวและความปลอดภัย → ไฟล์และโฟลเดอร์"
 }

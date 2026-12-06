@@ -1570,5 +1570,9 @@
   "Expand all": "Expand all",
   "Collapse all": "Collapse all",
   "Split gap": "Split gap",
-  "Space between tiled split panes, down to a 1pt divider.": "Space between tiled split panes, down to a 1pt divider."
+  "Space between tiled split panes, down to a 1pt divider.": "Space between tiled split panes, down to a 1pt divider.",
+  "Waiting for macOS folder permission on {host}": "Ожидание разрешения macOS на доступ к папкам на {host}",
+  "Waiting for macOS folder permission": "Ожидание разрешения macOS на доступ к папкам",
+  "Shell startup has not produced output yet. Unlock {host} and click “Allow” if macOS is asking “{app}” for access to Documents, Desktop, Downloads, or an external disk (or check System Settings → Privacy & Security → Files and Folders).": "Оболочка ещё не вывела приглашение. Разблокируйте {host} и нажмите «Разрешить», если macOS запрашивает для «{app}» доступ к Документам, Рабочему столу, Загрузкам или внешнему диску (или проверьте Системные настройки → Конфиденциальность и безопасность → Файлы и папки).",
+  "Shell startup has not produced output yet. Click “Allow” if macOS is asking “{app}” for access to Documents, Desktop, Downloads, or an external disk, or check System Settings → Privacy & Security → Files and Folders.": "Оболочка ещё не вывела приглашение. Нажмите «Разрешить», если macOS запрашивает для «{app}» доступ к Документам, Рабочему столу, Загрузкам или внешнему диску, или проверьте Системные настройки → Конфиденциальность и безопасность → Файлы и папки."
 }

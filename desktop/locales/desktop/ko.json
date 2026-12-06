@@ -1570,5 +1570,9 @@
   "Expand all": "Expand all",
   "Collapse all": "Collapse all",
   "Split gap": "Split gap",
-  "Space between tiled split panes, down to a 1pt divider.": "Space between tiled split panes, down to a 1pt divider."
+  "Space between tiled split panes, down to a 1pt divider.": "Space between tiled split panes, down to a 1pt divider.",
+  "Waiting for macOS folder permission on {host}": "{host}에서 macOS 폴더 접근 권한 대기 중",
+  "Waiting for macOS folder permission": "macOS 폴더 접근 권한 대기 중",
+  "Shell startup has not produced output yet. Unlock {host} and click “Allow” if macOS is asking “{app}” for access to Documents, Desktop, Downloads, or an external disk (or check System Settings → Privacy & Security → Files and Folders).": "셸 출력이 아직 없습니다. {host}의 macOS에서 “{app}”에 문서, 데스크탑, 다운로드 또는 외장 디스크 접근 권한을 요청 중이라면 {host}의 잠금을 해제하고 “허용”을 클릭하세요(또는 시스템 설정 → 개인정보 보호 및 보안 → 파일 및 폴더 확인).",
+  "Shell startup has not produced output yet. Click “Allow” if macOS is asking “{app}” for access to Documents, Desktop, Downloads, or an external disk, or check System Settings → Privacy & Security → Files and Folders.": "셸 출력이 아직 없습니다. macOS에서 “{app}”에 문서, 데스크탑, 다운로드 또는 외장 디스크 접근 권한을 요청 중이라면 “허용”을 클릭하거나 시스템 설정 → 개인정보 보호 및 보안 → 파일 및 폴더를 확인하세요."
 }
