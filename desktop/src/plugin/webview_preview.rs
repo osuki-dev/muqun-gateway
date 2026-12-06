@@ -479,9 +479,10 @@ impl Surface {
                 context.pointer("down", event.x, event.y, 3);
                 context.pointer("up", event.x, event.y, 3);
             })
-            .on_wheel(move |_: &mut UiState, event, _| {
+            .on_wheel(move |_: &mut UiState, event, tx| {
                 let (x, y) = scroll.point(event.x, event.y);
                 scroll.send(json!({"type":"wheel","x":x,"y":y,"dx":-event.dx,"dy":-event.dy}));
+                tx.live_only();
                 true
             })
             .on_key(move |s: &mut UiState, event, tx| {

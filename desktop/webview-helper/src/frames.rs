@@ -211,7 +211,7 @@ impl DmabufSlot {
         ok
     }
 
-    fn write_cairo(&self, image: &cairo::ImageSurface) -> bool {
+    fn paint_webview(&self, web: &webkit2gtk::WebView, native_scale: i32) -> bool {
         let mut map_stride = 0u32;
         let mut map_data = std::ptr::null_mut();
         let ptr = unsafe {
@@ -229,8 +229,9 @@ impl DmabufSlot {
         if ptr.is_null() {
             return false;
         }
-        let ok = copy_cairo_to_bgra(
-            image,
+        let ok = paint_webview_to_bgra(
+            web,
+            native_scale,
             self.width,
             self.height,
             ptr.cast::<u8>(),
@@ -295,9 +296,10 @@ impl ShmSlot {
         ))
     }
 
-    fn write_cairo(&self, image: &cairo::ImageSurface) -> bool {
-        copy_cairo_to_bgra(
-            image,
+    fn paint_webview(&self, web: &webkit2gtk::WebView, native_scale: i32) -> bool {
+        paint_webview_to_bgra(
+            web,
+            native_scale,
             self.width,
             self.height,
             self.ptr,
@@ -420,12 +422,15 @@ impl Ring {
 
 pub struct Frames {
     window: gtk::OffscreenWindow,
+    web: webkit2gtk::WebView,
     ipc: IpcSender,
     gbm: RefCell<Option<Rc<GbmDevice>>>,
     ring: RefCell<Option<Ring>>,
     next_generation: Cell<u64>,
     next_frame_id: Cell<u64>,
-    size: Cell<(i32, i32)>,
+    widget_size: Cell<(i32, i32)>,
+    raster_size: Cell<(i32, i32)>,
+    native_scale: Cell<i32>,
     visible: Cell<bool>,
     dirty_pending: Cell<bool>,
     idle_queued: Cell<bool>,
@@ -436,18 +441,23 @@ impl Frames {
         window: gtk::OffscreenWindow,
         web: &webkit2gtk::WebView,
         ipc: IpcSender,
-        size: (i32, i32),
+        widget_size: (i32, i32),
+        raster_size: (i32, i32),
+        native_scale: i32,
         render_node: Option<&str>,
     ) -> Rc<Self> {
         let gbm = render_node.and_then(GbmDevice::open);
         let this = Rc::new(Self {
             window: window.clone(),
+            web: web.clone(),
             ipc,
             gbm: RefCell::new(gbm),
             ring: RefCell::new(None),
             next_generation: Cell::new(0),
             next_frame_id: Cell::new(0),
-            size: Cell::new(size),
+            widget_size: Cell::new(widget_size),
+            raster_size: Cell::new(raster_size),
+            native_scale: Cell::new(native_scale.max(1)),
             visible: Cell::new(true),
             dirty_pending: Cell::new(false),
             idle_queued: Cell::new(false),
@@ -472,8 +482,16 @@ impl Frames {
         this
     }
 
-    pub fn resize(self: &Rc<Self>, size: (i32, i32)) {
-        if self.size.replace(size) != size {
+    pub fn resize(
+        self: &Rc<Self>,
+        widget_size: (i32, i32),
+        raster_size: (i32, i32),
+        native_scale: i32,
+    ) {
+        let prev_w = self.widget_size.replace(widget_size);
+        let prev_r = self.raster_size.replace(raster_size);
+        let prev_s = self.native_scale.replace(native_scale.max(1));
+        if (prev_w, prev_r, prev_s) != (widget_size, raster_size, native_scale.max(1)) {
             self.dirty_pending.set(false);
             self.request_capture();
         }
@@ -536,17 +554,13 @@ impl Frames {
         if !self.visible.get() {
             return;
         }
-        let (w, h) = self.size.get();
-        if w <= 0 || h <= 0 {
+        let (ww, wh) = self.widget_size.get();
+        let (w, h) = self.raster_size.get();
+        let native_scale = self.native_scale.get();
+        if ww <= 0 || wh <= 0 || w <= 0 || h <= 0 {
             return;
         }
-        let Some(surface) = self.window.surface() else {
-            return;
-        };
-        let Ok(image) = cairo::ImageSurface::try_from(surface) else {
-            return;
-        };
-        if (image.width(), image.height()) != (w, h) {
+        if (self.web.allocated_width(), self.web.allocated_height()) != (ww, wh) {
             return;
         }
         let (width, height) = (w as u32, h as u32);
@@ -580,8 +594,8 @@ impl Frames {
         };
 
         let wrote = match &ring.kind {
-            RingKind::Dmabuf(slots) => slots[slot].write_cairo(&image),
-            RingKind::Shm(slots) => slots[slot].write_cairo(&image),
+            RingKind::Dmabuf(slots) => slots[slot].paint_webview(&self.web, native_scale),
+            RingKind::Shm(slots) => slots[slot].paint_webview(&self.web, native_scale),
         };
         if !wrote {
             if matches!(ring.kind, RingKind::Dmabuf(_)) {
@@ -605,6 +619,62 @@ impl Frames {
             "frameId": frame_id,
         }));
     }
+}
+
+/// Paint `WebKitWebView`'s composited Retina backing store directly into the
+/// destination BGRA8 (`DRM_FORMAT_ARGB8888`) slot buffer without going through
+/// `GtkOffscreenWindow`'s 1x `ImageSurface` or a second full-frame CPU copy.
+fn paint_webview_to_bgra(
+    web: &webkit2gtk::WebView,
+    native_scale: i32,
+    width: u32,
+    height: u32,
+    dst_ptr: *mut u8,
+    dst_stride: usize,
+) -> bool {
+    let row_bytes = width as usize * 4;
+    if dst_ptr.is_null() || width == 0 || height == 0 || dst_stride < row_bytes {
+        return false;
+    }
+    let scale = f64::from(native_scale.max(1));
+
+    #[cfg(target_endian = "little")]
+    if dst_stride.is_multiple_of(4)
+        && let Ok(stride_i32) = i32::try_from(dst_stride)
+        && let Ok(surface) = unsafe {
+            cairo::ImageSurface::create_for_data_unsafe(
+                dst_ptr,
+                cairo::Format::ARgb32,
+                width as i32,
+                height as i32,
+                stride_i32,
+            )
+        }
+    {
+        surface.set_device_scale(scale, scale);
+        let ok = if let Ok(cr) = cairo::Context::new(&surface) {
+            web.draw(&cr);
+            true
+        } else {
+            false
+        };
+        surface.flush();
+        surface.finish();
+        return ok;
+    }
+
+    let Ok(staging) =
+        cairo::ImageSurface::create(cairo::Format::ARgb32, width as i32, height as i32)
+    else {
+        return false;
+    };
+    staging.set_device_scale(scale, scale);
+    let Ok(cr) = cairo::Context::new(&staging) else {
+        return false;
+    };
+    web.draw(&cr);
+    drop(cr);
+    copy_cairo_to_bgra(&staging, width, height, dst_ptr, dst_stride)
 }
 
 fn copy_cairo_to_bgra(

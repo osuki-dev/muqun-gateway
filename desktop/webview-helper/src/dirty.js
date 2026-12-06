@@ -10,19 +10,24 @@
         } catch {}
     };
 
+    function hasRunningAnimations() {
+        if (typeof document.getAnimations === "function") {
+            const running = document
+                .getAnimations()
+                .filter(a => a.playState === "running").length;
+            activeAnims = running;
+            return running > 0;
+        }
+        return activeAnims > 0;
+    }
+
     function flush() {
         queued = false;
-        post(activeAnims > 0 ? "anim" : "dirty");
-        if (activeAnims > 0) {
-            if (typeof document.getAnimations === "function") {
-                activeAnims = document.getAnimations().filter(
-                    a => a.playState === "running",
-                ).length;
-            }
-            if (activeAnims > 0) {
-                queued = true;
-                origRAF(flush);
-            }
+        const animating = hasRunningAnimations();
+        post(animating ? "anim" : "dirty");
+        if (animating) {
+            queued = true;
+            origRAF(flush);
         }
     }
 
@@ -37,6 +42,15 @@
         mark();
         return origRAF(cb);
     };
+
+    if (typeof Element !== "undefined" && typeof Element.prototype.animate === "function") {
+        const origAnimate = Element.prototype.animate;
+        Element.prototype.animate = function (...args) {
+            activeAnims++;
+            mark();
+            return origAnimate.apply(this, args);
+        };
+    }
 
     const observeRoot = () => {
         const root = document.documentElement || document;

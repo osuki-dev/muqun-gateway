@@ -392,6 +392,8 @@ static NSString *MuqunNSString(const char *s) {
 
     WKSnapshotConfiguration *cfg = [[WKSnapshotConfiguration alloc] init];
     cfg.rect = CGRectMake(0, 0, (CGFloat)logW, (CGFloat)logH);
+    CGFloat backingScale = MAX(self.window.backingScaleFactor, 1.0);
+    cfg.snapshotWidth = @((CGFloat)targetW / backingScale);
     cfg.afterScreenUpdates = NO;
 
     __weak typeof(self) weakSelf = self;
