@@ -1,10 +1,57 @@
 use super::*;
 
 #[test]
-fn an_uppercase_letter_keeps_its_shift() {
-    assert_eq!(translate_gateway_key("A").unwrap(), "shift+a");
-    assert_eq!(translate_gateway_key("ctrl+c").unwrap(), "ctrl+c");
-    assert_eq!(translate_gateway_key("escape").unwrap(), "esc");
+fn encodes_classic_shifted_utf8_and_extended_chords_to_xterm_bytes() {
+    assert_eq!(encode_gateway_key(" ").unwrap(), b" ");
+    assert_eq!(encode_gateway_key("space").unwrap(), b" ");
+    assert_eq!(encode_gateway_key("ctrl+space").unwrap(), b"\x00");
+    assert_eq!(encode_gateway_key("alt+space").unwrap(), b"\x1b ");
+    assert_eq!(encode_gateway_key("shift+space").unwrap(), b"\x1b[32;2u");
+
+    assert_eq!(encode_gateway_key("A").unwrap(), b"A");
+    assert_eq!(encode_gateway_key("shift+a").unwrap(), b"A");
+    assert_eq!(encode_gateway_key("!").unwrap(), b"!");
+    assert_eq!(encode_gateway_key("_").unwrap(), b"_");
+    assert_eq!(encode_gateway_key("+").unwrap(), b"+");
+    assert_eq!(encode_gateway_key("~").unwrap(), b"~");
+    assert_eq!(encode_gateway_key("\\").unwrap(), b"\\");
+    assert_eq!(encode_gateway_key("中").unwrap(), "中".as_bytes());
+    assert_eq!(
+        encode_gateway_key("alt+中").unwrap(),
+        [b"\x1b", "中".as_bytes()].concat()
+    );
+
+    assert_eq!(encode_gateway_key("ctrl+c").unwrap(), b"\x03");
+    assert_eq!(encode_gateway_key("ctrl+C").unwrap(), b"\x03");
+    assert_eq!(encode_gateway_key("ctrl+\\").unwrap(), b"\x1c");
+    assert_eq!(encode_gateway_key("ctrl+_").unwrap(), b"\x1f");
+    assert_eq!(encode_gateway_key("ctrl+shift+a").unwrap(), b"\x1b[97;6u");
+    assert_eq!(encode_gateway_key("ctrl++").unwrap(), b"\x1b[43;5u");
+
+    assert_eq!(encode_gateway_key("enter").unwrap(), b"\r");
+    assert_eq!(encode_gateway_key("shift+enter").unwrap(), b"\x1b[13;2u");
+    assert_eq!(encode_gateway_key("ctrl+enter").unwrap(), b"\x1b[13;5u");
+    assert_eq!(encode_gateway_key("escape").unwrap(), b"\x1b");
+    assert_eq!(encode_gateway_key("tab").unwrap(), b"\t");
+    assert_eq!(encode_gateway_key("shift+tab").unwrap(), b"\x1b[Z");
+    assert_eq!(encode_gateway_key("backspace").unwrap(), b"\x7f");
+    assert_eq!(encode_gateway_key("ctrl+backspace").unwrap(), b"\x08");
+    assert_eq!(encode_gateway_key("alt+backspace").unwrap(), b"\x1b\x7f");
+
+    assert_eq!(encode_gateway_key("up").unwrap(), b"\x1b[A");
+    assert_eq!(encode_gateway_key("ctrl+up").unwrap(), b"\x1b[1;5A");
+    assert_eq!(encode_gateway_key("alt+left").unwrap(), b"\x1b[1;3D");
+    assert_eq!(encode_gateway_key("pageup").unwrap(), b"\x1b[5~");
+    assert_eq!(encode_gateway_key("ctrl+pageup").unwrap(), b"\x1b[5;5~");
+    assert_eq!(encode_gateway_key("f1").unwrap(), b"\x1bOP");
+    assert_eq!(encode_gateway_key("shift+f1").unwrap(), b"\x1b[1;2P");
+    assert_eq!(encode_gateway_key("f5").unwrap(), b"\x1b[15~");
+    assert_eq!(encode_gateway_key("ctrl+f5").unwrap(), b"\x1b[15;5~");
+
+    assert!(matches!(
+        encode_gateway_key("hyper+a"),
+        Err(BackendError::KeyUnsupported(_))
+    ));
 }
 
 #[test]
@@ -56,7 +103,7 @@ mod real_core {
         ));
         let pane = new_tab(&backend).await;
         assert!(matches!(
-            backend.send_keys(&pane, &["ctrl+shift+a".to_owned()]).await,
+            backend.send_keys(&pane, &["hyper+a".to_owned()]).await,
             Err(BackendError::KeyUnsupported(_))
         ));
         backend.close_pane(&pane).await.unwrap();
@@ -157,9 +204,92 @@ mod real_core {
             .unwrap();
         assert!(
             started.elapsed() < Duration::from_secs(1),
-            "terminal.keys waited {:?} for keyboard quiet",
+            "send_keys waited {:?} for keyboard quiet",
             started.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn send_keys_delivers_space_punctuation_extended_chords_and_sequences_to_real_pty() {
+        let core = TestCore::start();
+        let backend = backend(&core);
+
+        let meta = backend.metadata().await.unwrap();
+        let vocab = backend.keyboard(&meta).await.unwrap().unwrap();
+        assert!(vocab.extended, "herdr-core advertises extended keyboard");
+        let pane = new_tab(&backend).await;
+        assert_eq!(backend.pane_extended_keys(&pane).await.unwrap(), Some(true));
+
+        let scratch = tempfile::tempdir().unwrap();
+        let out_file = scratch.path().join("captured.hex");
+        let ready_file = scratch.path().join("ready");
+
+        let py_cmd = format!(
+            "python3 -c 'import os,sys,termios,tty; fd=sys.stdin.fileno(); old=termios.tcgetattr(fd); tty.setraw(fd); open({:?},\"w\").write(\"ok\"); buf=bytearray()\nwhile b\"DONE\" not in buf:\n  buf.extend(os.read(fd, 256))\ntermios.tcsetattr(fd, termios.TCSADRAIN, old); open({:?},\"w\").write(bytes(buf).hex())'\r",
+            ready_file.to_string_lossy(),
+            out_file.to_string_lossy()
+        );
+        backend
+            .send_text(&pane, &py_cmd, SendTextMode::Keys)
+            .await
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !ready_file.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "raw reader in PTY did not start"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+
+        let seq: Vec<String> = [
+            " ",
+            "space",
+            "!",
+            "_",
+            "shift+tab",
+            "ctrl+shift+a",
+            "ctrl+enter",
+            "shift+enter",
+            "ctrl+up",
+            "f1",
+            "D",
+            "O",
+            "N",
+            "E",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        backend.send_keys(&pane, &seq).await.unwrap();
+
+        while !out_file.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "raw reader in PTY did not finish"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+
+        let got_hex = std::fs::read_to_string(&out_file).unwrap();
+        let expected: Vec<u8> = [
+            &b" "[..],
+            &b" "[..],
+            &b"!"[..],
+            &b"_"[..],
+            &b"\x1b[Z"[..],
+            &b"\x1b[97;6u"[..],
+            &b"\x1b[13;5u"[..],
+            &b"\x1b[13;2u"[..],
+            &b"\x1b[1;5A"[..],
+            &b"\x1bOP"[..],
+            &b"DONE"[..],
+        ]
+        .concat();
+        let expected_hex: String = expected.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(got_hex, expected_hex);
+        backend.close_pane(&pane).await.unwrap();
     }
 
     #[tokio::test]

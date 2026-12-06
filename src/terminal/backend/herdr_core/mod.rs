@@ -473,8 +473,12 @@ impl HerdrCoreBackend {
     /// Type `bytes` into a live terminal without resizing it (review B1): a
     /// `resumed` attach at the terminal's current size takes no size until it
     /// types, and then takes the one the terminal already has.
-    #[cfg(unix)]
     pub async fn send_input(&self, id: &str, bytes: &[u8]) -> Result<(), BackendError> {
+        self.send_input_chunks(id, &[bytes]).await
+    }
+
+    #[cfg(unix)]
+    async fn send_input_chunks(&self, id: &str, chunks: &[&[u8]]) -> Result<(), BackendError> {
         let socket = self.socket.as_deref().ok_or(BackendError::Unavailable)?;
         let term = self.live_terminal(id).await?;
         let mut attach = HcAttach::connect(
@@ -489,7 +493,15 @@ impl HerdrCoreBackend {
         )
         .await?;
         let unavailable = |_| BackendError::Unavailable;
-        attach.send(wire::DATA, bytes).await.map_err(unavailable)?;
+        for (i, chunk) in chunks.iter().enumerate() {
+            if chunk.is_empty() {
+                continue;
+            }
+            attach.send(wire::DATA, chunk).await.map_err(unavailable)?;
+            if *chunk == b"\x1b" && i + 1 < chunks.len() {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }
         attach.detach().await.map_err(unavailable)?;
         // Leave only once herdr-core has acknowledged the detach (its CLOSE
         // on this channel, or the end of the stream): that is the proof it
@@ -514,7 +526,7 @@ impl HerdrCoreBackend {
     }
 
     #[cfg(not(unix))]
-    pub async fn send_input(&self, _id: &str, _bytes: &[u8]) -> Result<(), BackendError> {
+    async fn send_input_chunks(&self, _id: &str, _chunks: &[&[u8]]) -> Result<(), BackendError> {
         Err(BackendError::Unavailable)
     }
 
@@ -567,46 +579,167 @@ impl HerdrCoreBackend {
     }
 }
 
-/// The app's key names in herdr-core's spelling (`enter`, `ctrl+c`, `a`).
-fn translate_gateway_key(raw: &str) -> Result<String, BackendError> {
+fn ascii_ctrl_byte(c: char) -> Option<u8> {
+    match c {
+        'a'..='z' => Some((c as u8) - b'a' + 1),
+        '@' | '2' => Some(0x00),
+        '[' | '3' => Some(0x1b),
+        '\\' | '4' => Some(0x1c),
+        ']' | '5' => Some(0x1d),
+        '^' | '6' => Some(0x1e),
+        '_' | '/' | '7' => Some(0x1f),
+        '?' | '8' => Some(0x7f),
+        _ => None,
+    }
+}
+
+/// Encode a validated [`KeyChord`] into standard xterm / CSI-u PTY bytes.
+fn encode_gateway_key(raw: &str) -> Result<Vec<u8>, BackendError> {
     let chord = KeyChord::parse(raw).ok_or_else(|| unknown_key(raw))?;
-    let mut shift = chord.shift;
-    let key = match chord.base {
-        KeyBase::Named(named) => named.name().into_owned(),
-        KeyBase::Char(c) => {
-            if c.is_ascii_uppercase() {
-                shift = true;
+    let xterm_mod = 1 + u8::from(chord.shift) + 2 * u8::from(chord.alt) + 4 * u8::from(chord.ctrl);
+
+    let bytes = match chord.base {
+        KeyBase::Named(named) => match named {
+            NamedKey::Space => match (chord.ctrl, chord.alt, chord.shift) {
+                (false, false, false) => b" ".to_vec(),
+                (true, false, false) => b"\x00".to_vec(),
+                (true, true, false) => b"\x1b\x00".to_vec(),
+                (false, true, false) => b"\x1b ".to_vec(),
+                _ => format!("\x1b[32;{xterm_mod}u").into_bytes(),
+            },
+            NamedKey::Enter => match (chord.ctrl, chord.alt, chord.shift) {
+                (false, false, false) => b"\r".to_vec(),
+                (false, true, false) => b"\x1b\r".to_vec(),
+                _ => format!("\x1b[13;{xterm_mod}u").into_bytes(),
+            },
+            NamedKey::Esc => match (chord.ctrl, chord.alt, chord.shift) {
+                (false, false, false) => b"\x1b".to_vec(),
+                (false, true, false) => b"\x1b\x1b".to_vec(),
+                _ => format!("\x1b[27;{xterm_mod}u").into_bytes(),
+            },
+            NamedKey::Tab => match (chord.ctrl, chord.alt, chord.shift) {
+                (false, false, false) => b"\t".to_vec(),
+                (false, false, true) => b"\x1b[Z".to_vec(),
+                (false, true, false) => b"\x1b\t".to_vec(),
+                (false, true, true) => b"\x1b\x1b[Z".to_vec(),
+                _ => format!("\x1b[9;{xterm_mod}u").into_bytes(),
+            },
+            NamedKey::Backspace => match (chord.ctrl, chord.alt, chord.shift) {
+                (false, false, false) => b"\x7f".to_vec(),
+                (false, true, false) => b"\x1b\x7f".to_vec(),
+                (true, false, false) => b"\x08".to_vec(),
+                (true, true, false) => b"\x1b\x08".to_vec(),
+                _ => format!("\x1b[127;{xterm_mod}u").into_bytes(),
+            },
+            NamedKey::Up
+            | NamedKey::Down
+            | NamedKey::Right
+            | NamedKey::Left
+            | NamedKey::Home
+            | NamedKey::End => {
+                let suffix = match named {
+                    NamedKey::Up => 'A',
+                    NamedKey::Down => 'B',
+                    NamedKey::Right => 'C',
+                    NamedKey::Left => 'D',
+                    NamedKey::Home => 'H',
+                    NamedKey::End => 'F',
+                    _ => unreachable!(),
+                };
+                if xterm_mod == 1 {
+                    format!("\x1b[{suffix}").into_bytes()
+                } else {
+                    format!("\x1b[1;{xterm_mod}{suffix}").into_bytes()
+                }
             }
-            match c.to_ascii_lowercase() {
-                c @ ('a'..='z'
-                | '0'..='9'
-                | '`'
-                | '['
-                | ']'
-                | ','
-                | '='
-                | '-'
-                | '.'
-                | '\''
-                | ';'
-                | '/') => c.to_string(),
-                '\\' => "backslash".to_owned(),
-                _ => return Err(unknown_key(raw)),
+            NamedKey::Insert | NamedKey::Delete | NamedKey::PageUp | NamedKey::PageDown => {
+                let code = match named {
+                    NamedKey::Insert => 2,
+                    NamedKey::Delete => 3,
+                    NamedKey::PageUp => 5,
+                    NamedKey::PageDown => 6,
+                    _ => unreachable!(),
+                };
+                if xterm_mod == 1 {
+                    format!("\x1b[{code}~").into_bytes()
+                } else {
+                    format!("\x1b[{code};{xterm_mod}~").into_bytes()
+                }
             }
-        }
+            NamedKey::F(n) => {
+                if n <= 4 {
+                    let suffix = match n {
+                        1 => 'P',
+                        2 => 'Q',
+                        3 => 'R',
+                        _ => 'S',
+                    };
+                    if xterm_mod == 1 {
+                        format!("\x1bO{suffix}").into_bytes()
+                    } else {
+                        format!("\x1b[1;{xterm_mod}{suffix}").into_bytes()
+                    }
+                } else {
+                    let code = match n {
+                        5 => 15,
+                        6 => 17,
+                        7 => 18,
+                        8 => 19,
+                        9 => 20,
+                        10 => 21,
+                        11 => 23,
+                        _ => 24,
+                    };
+                    if xterm_mod == 1 {
+                        format!("\x1b[{code}~").into_bytes()
+                    } else {
+                        format!("\x1b[{code};{xterm_mod}~").into_bytes()
+                    }
+                }
+            }
+        },
+        KeyBase::Char(c) => match (chord.ctrl, chord.alt, chord.shift) {
+            (false, false, false) => c.to_string().into_bytes(),
+            (false, false, true) => {
+                if c.is_alphabetic() {
+                    c.to_uppercase().to_string().into_bytes()
+                } else {
+                    format!("\x1b[{};{xterm_mod}u", c as u32).into_bytes()
+                }
+            }
+            (false, true, false) => {
+                let mut out = vec![0x1b];
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                out
+            }
+            (false, true, true) => {
+                if c.is_alphabetic() {
+                    let mut out = vec![0x1b];
+                    for upper in c.to_uppercase() {
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(upper.encode_utf8(&mut buf).as_bytes());
+                    }
+                    out
+                } else {
+                    format!("\x1b[{};{xterm_mod}u", c as u32).into_bytes()
+                }
+            }
+            (true, alt, false) => {
+                if let Some(ctrl_b) = ascii_ctrl_byte(c) {
+                    if alt {
+                        vec![0x1b, ctrl_b]
+                    } else {
+                        vec![ctrl_b]
+                    }
+                } else {
+                    format!("\x1b[{};{xterm_mod}u", c as u32).into_bytes()
+                }
+            }
+            (true, _, true) => format!("\x1b[{};{xterm_mod}u", c as u32).into_bytes(),
+        },
     };
-    let mut parts: Vec<&str> = Vec::with_capacity(4);
-    if chord.ctrl {
-        parts.push("ctrl");
-    }
-    if chord.alt {
-        parts.push("alt");
-    }
-    if shift {
-        parts.push("shift");
-    }
-    parts.push(&key);
-    Ok(parts.join("+"))
+    Ok(bytes)
 }
 
 fn translate_event_to_activity(event_val: &Value) -> Option<BackendActivity> {
@@ -1134,26 +1267,12 @@ impl TerminalBackend for HerdrCoreBackend {
             if keys.is_empty() {
                 return Ok(());
             }
-            let translated = keys
+            let encoded = keys
                 .iter()
-                .map(|raw| translate_gateway_key(raw))
+                .map(|raw| encode_gateway_key(raw))
                 .collect::<Result<Vec<_>, _>>()?;
-            match self
-                .call(
-                    "terminal.keys",
-                    json!({ "terminal": id.as_str(), "keys": translated }),
-                )
-                .await
-            {
-                Ok(_) => Ok(()),
-                // herdr-core names the key it cannot press.
-                Err(BackendError::Refused { code, message })
-                    if code.as_deref() == Some("invalid_params") =>
-                {
-                    Err(BackendError::KeyUnsupported(message))
-                }
-                Err(error) => Err(error),
-            }
+            let chunks: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
+            self.send_input_chunks(id.as_str(), &chunks).await
         })
     }
 
@@ -1161,8 +1280,11 @@ impl TerminalBackend for HerdrCoreBackend {
         &'a self,
         _metadata: &'a BackendMetadata,
     ) -> BackendFuture<'a, Option<KeyboardVocabulary>> {
-        // herdr-core refuses chords such as ctrl+shift+a: not extended.
-        Box::pin(async move { Ok(Some(KeyboardVocabulary::new(&NamedKey::ALL, false))) })
+        Box::pin(async move { Ok(Some(KeyboardVocabulary::new(&NamedKey::ALL, true))) })
+    }
+
+    fn pane_extended_keys<'a>(&'a self, _id: &'a PaneId) -> BackendFuture<'a, Option<bool>> {
+        Box::pin(async { Ok(Some(true)) })
     }
 }
 
