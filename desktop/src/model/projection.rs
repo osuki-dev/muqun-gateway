@@ -937,9 +937,9 @@ impl Core {
             Command::ReadRemoteFile { computer, .. } => {
                 Some(crate::config::normalize_active_computer(computer))
             }
-            Command::Orchestration {
-                computer, request, ..
-            } if is_settings_request(request) => {
+            // Every orchestration request goes to the gateway it names: a
+            // run's command reaches the run's own computer, shown or not.
+            Command::Orchestration { computer, .. } => {
                 Some(crate::config::normalize_active_computer(computer))
             }
             Command::Compose(compose_cmd) => match compose_cmd {
@@ -1102,7 +1102,7 @@ impl Core {
                 .map(|s| s.generation)
                 .unwrap_or_else(|| self.connection_generation.fetch_add(1, Ordering::AcqRel) + 1)
         };
-        self.answer_unsent_settings(&command);
+        self.answer_unsent_orchestration(&command);
         let dummy = self.hub.connection(target.to_string(), generation);
         dummy
             .scope(async {
@@ -1136,26 +1136,35 @@ impl Core {
             .await;
     }
 
-    /// A settings request that cannot be sent still gets its answer, so the
-    /// UI never waits on it.
-    fn answer_unsent_settings(&self, command: &Command) {
+    /// An orchestration request that cannot be sent still gets its answer,
+    /// so the UI never waits on it and never takes silence for success.
+    fn answer_unsent_orchestration(&self, command: &Command) {
         if let Command::Orchestration {
             computer,
             ticket,
             request,
         } = command
         {
-            if is_settings_request(request) {
-                self.inbox.push(Update::OrchestrationSettingsAnswer {
-                    computer: computer.clone(),
-                    ticket: *ticket,
-                    result: Err(crate::hub::OrchestrationError {
-                        message: "Computer is not connected".into(),
-                        uncertain: false,
-                        unsupported: false,
-                    }),
-                });
-            }
+            let computer = computer.clone();
+            let ticket = *ticket;
+            let result = Err(crate::hub::OrchestrationError {
+                message: "Computer is not connected".into(),
+                uncertain: false,
+                unsupported: false,
+            });
+            self.inbox.push(if is_settings_request(request) {
+                Update::OrchestrationSettingsAnswer {
+                    computer,
+                    ticket,
+                    result,
+                }
+            } else {
+                Update::Orchestration {
+                    computer,
+                    ticket,
+                    result,
+                }
+            });
         }
     }
 
@@ -1339,7 +1348,7 @@ impl Core {
                     | Command::MintRemotePairingCode { .. }
             )
         {
-            self.answer_unsent_settings(&command);
+            self.answer_unsent_orchestration(&command);
             if let Command::OpenSession(asid) | Command::OpenTile(asid) = &command {
                 self.inbox.push(Update::SessionOpenFailed {
                     asid: asid.0.clone(),
@@ -5449,6 +5458,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_run_command_reaches_the_runs_own_computer_or_is_answered_with_an_error() {
+        let shown = FakeCommitHub::empty();
+        let peer = FakeCommitHub::empty();
+        let shown_dyn: Arc<dyn crate::hub::SessionHub> = shown.clone();
+        let peer_dyn: Arc<dyn crate::hub::SessionHub> = peer.clone();
+        let core = test_core();
+        core.hub.switch(shown_dyn);
+        *core.connection.lock().unwrap() = core.hub.connection("local".into(), 0);
+        core.fleet
+            .insert("peer-b".into(), peer_dyn, core.inbox.clone(), &core.config);
+        let pause = |computer: &str, ticket: u64| Command::Orchestration {
+            computer: computer.into(),
+            ticket,
+            request: crate::hub::OrchestrationRequest::Call {
+                method: crate::hub::CallMethod::Post,
+                path: "o_1/pause".into(),
+                body: Some(serde_json::json!({"mode": "freeze"})),
+            },
+        };
+
+        // What the inbox holds, unwrapped from the computer it came from.
+        let take = |core: &Core| {
+            let mut out = Vec::new();
+            for update in core.inbox.take() {
+                match update {
+                    Update::Computer { updates, .. } => out.extend(updates),
+                    other => out.push(other),
+                }
+            }
+            out
+        };
+
+        core.clone().run(pause("peer-b", 5)).await;
+        let sent = |hub: &FakeCommitHub| hub.orchestrated.lock().unwrap().len();
+        assert_eq!((sent(&peer), sent(&shown)), (1, 0));
+        let updates = take(&core);
+        assert!(
+            updates.iter().any(|u| matches!(
+                u,
+                Update::Orchestration { computer, ticket: 5, result: Ok(_) } if computer == "peer-b"
+            )),
+            "{updates:?}"
+        );
+
+        // A computer with no connection answers with an error.
+        core.clone().run(pause("peer-c", 6)).await;
+        assert_eq!((sent(&peer), sent(&shown)), (1, 0));
+        let updates = take(&core);
+        assert!(
+            updates.iter().any(|u| matches!(
+                u,
+                Update::Orchestration { computer, ticket: 6, result: Err(_) } if computer == "peer-c"
+            )),
+            "{updates:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn manual_pairing_uses_verified_identity_and_switches_once_after_saving() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6110,6 +6177,8 @@ mod tests {
         events: broadcast::Sender<AgentDomainEvent>,
         faults: Mutex<Faults>,
         link: watch::Sender<Option<String>>,
+        /// The orchestration requests this gateway was sent.
+        orchestrated: Mutex<Vec<crate::hub::OrchestrationRequest>>,
     }
 
     /// How the fake gateway misbehaves.
@@ -6138,6 +6207,26 @@ mod tests {
                 events,
                 faults: Mutex::default(),
                 link: watch::channel(None).0,
+                orchestrated: Mutex::default(),
+            })
+        }
+
+        fn empty() -> Arc<Self> {
+            Self::new(FakeCommitHubState {
+                created: Vec::new(),
+                sent: Vec::new(),
+                denied_permissions: Vec::new(),
+                deleted: Vec::new(),
+                committed: Vec::new(),
+                synced: Vec::new(),
+                snapshot_calls: 0,
+                files: crate::hub::GitChangedFiles::default(),
+                patches: HashMap::new(),
+                recent_commits: crate::hub::GitCommitsPage::default(),
+                snapshots: Vec::new(),
+                commit_result: Ok(String::new()),
+                push_result: Ok(String::new()),
+                listed_sessions: Vec::new(),
             })
         }
     }
@@ -6180,6 +6269,13 @@ mod tests {
     impl SessionHub for FakeCommitHub {
         fn mode(&self) -> crate::hub::HubMode {
             crate::hub::HubMode::LocalGateway
+        }
+        fn orchestration(
+            &self,
+            request: crate::hub::OrchestrationRequest,
+        ) -> crate::hub::HubFuture<'_, serde_json::Value> {
+            self.orchestrated.lock().unwrap().push(request);
+            Box::pin(async { Ok(serde_json::json!({"run": {"id": "o_1"}, "rev": 2})) })
         }
         fn agents(
             &self,

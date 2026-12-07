@@ -6486,6 +6486,9 @@ impl UiState {
             Update::OrchestrationFeed { live, .. } => {
                 orchestration::note_gateway_feed(self, &computer, live)
             }
+            // The answer to a command for a run on this computer: the run is
+            // held whichever computer is shown.
+            Update::Orchestration { .. } => self.apply_updates(vec![update]),
             Update::MediaReady => {
                 if self.has_any_open_session_on(&computer) {
                     for tl in self.timelines.values_mut() {

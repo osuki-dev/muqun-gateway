@@ -3,7 +3,7 @@
 //! The gateway says what may be done with a run (`attention.actions`); each
 //! offered action becomes one button, and a press sends one command to the
 //! run's own computer. Nothing here changes a run: its next state arrives as
-//! a view from the gateway.
+//! a view, in the command's answer or as an event.
 
 use super::*;
 use crate::hub::{CallMethod, OrchestrationRequest};
@@ -17,82 +17,93 @@ pub(super) enum Place {
 }
 
 /// One button of a run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Act {
     Resume,
-    RetryItem,
+    /// The item is the one named when the button was drawn.
+    RetryItem(String),
     Rework,
     Approve,
     Pause,
     Freeze,
-    SkipItem,
+    SkipItem(String),
     Cancel,
     /// Today's compact banner on a run whose review asked for changes:
-    /// opens the inspector (a gateway without the step-2 controls).
+    /// opens the inspector (a run without `attention`).
     Review,
     /// Today's banner on a run that failed for quota: moves the session to
-    /// the next healthy agent (a gateway without the step-2 controls).
+    /// the next healthy agent (a run without `attention`).
     SwitchToFallback,
+}
+
+/// A command sent for a button, until its answer arrives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlPress {
+    pub run: String,
+    /// Sent with the command, so a resend of the same press is one command
+    /// to the gateway.
+    pub client_ref: String,
+    /// The note sent with it: the field keeps it until the command succeeds.
+    pub note: Option<String>,
+    /// A rework: its success is announced.
+    pub rework: bool,
 }
 
 /// The gateway's action names, in the order their buttons are drawn: the
 /// primary ones first.
-const ORDER: [(Act, &str); 8] = [
-    (Act::Resume, "resume"),
-    (Act::RetryItem, "retry_item"),
-    (Act::Rework, "rework"),
-    (Act::Approve, "approve"),
-    (Act::Pause, "pause"),
-    (Act::Freeze, "freeze"),
-    (Act::SkipItem, "skip_item"),
-    (Act::Cancel, "cancel"),
-];
-
-/// Actions only a gateway with `agent_orchestration_control_v2` offers.
-const V2_ONLY: [&str; 6] = [
-    "requirement",
-    "pause",
-    "freeze",
+const ORDER: [&str; 8] = [
     "resume",
     "retry_item",
+    "rework",
+    "approve",
+    "pause",
+    "freeze",
     "skip_item",
+    "cancel",
 ];
 
-/// Whether `run`'s gateway takes the step-2 controls
-/// (`agent_orchestration_control_v2`). The desktop keeps no capability list
-/// per computer, so the run's own view tells: such a gateway sends `hold`
-/// with every run, and offers `requirement` on every unfinished one.
-pub(super) fn speaks_v2(run: &MaoRun) -> bool {
-    !run.v2.hold.kind.is_empty()
-        || run
-            .attention
-            .as_ref()
-            .is_some_and(|a| a.actions.iter().any(|x| V2_ONLY.contains(&x.as_str())))
-}
-
-/// The buttons `run` gets at `place`, in drawing order.
+/// The buttons `run` gets at `place`, in drawing order. A run with an
+/// `attention` gets exactly the actions it lists; only a run without one
+/// keeps the buttons of its phase.
 pub(super) fn offered(s: &UiState, run: &MaoRun, place: Place) -> Vec<Act> {
-    if !speaks_v2(run) {
-        return todays(s, run, place);
-    }
     let Some(attention) = run.attention.as_ref() else {
-        return Vec::new();
+        return todays(s, run, place);
     };
     let item = attention
         .params
         .item
         .as_deref()
-        .is_some_and(|i| !i.is_empty());
+        .filter(|item| plain_segment(item))
+        .map(str::to_string);
     ORDER
         .iter()
-        .filter(|(_, name)| attention.actions.iter().any(|a| a == name))
-        .map(|(act, _)| *act)
-        // An item action names its item.
-        .filter(|act| item || !matches!(act, Act::RetryItem | Act::SkipItem))
+        .filter(|name| attention.actions.iter().any(|a| a == *name))
+        .filter_map(|name| {
+            Some(match *name {
+                "resume" => Act::Resume,
+                "retry_item" => Act::RetryItem(item.clone()?),
+                "rework" => Act::Rework,
+                "approve" => Act::Approve,
+                "pause" => Act::Pause,
+                "freeze" => Act::Freeze,
+                "skip_item" => Act::SkipItem(item.clone()?),
+                _ => Act::Cancel,
+            })
+        })
         .collect()
 }
 
-/// The buttons of a gateway without the step-2 controls, by phase.
+/// Whether `id` can stand as one segment of a URL path.
+fn plain_segment(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// The buttons of a run the gateway sent no `attention` for, by phase.
 fn todays(s: &UiState, run: &MaoRun, place: Place) -> Vec<Act> {
     match (&run.phase, place) {
         (MaoPhase::ChangesRequested { .. } | MaoPhase::Failed { .. }, Place::Detail) => {
@@ -113,17 +124,27 @@ fn todays(s: &UiState, run: &MaoRun, place: Place) -> Vec<Act> {
     }
 }
 
-/// One button per offered action.
+/// Whether a command for run `run_id` is waiting for its answer.
+pub(super) fn pending(s: &UiState, run_id: &str) -> bool {
+    s.orchestration
+        .control_tickets
+        .values()
+        .any(|press| press.run == run_id)
+}
+
+/// One button per offered action; disabled while a command for the run is
+/// in flight.
 pub(super) fn buttons(s: &UiState, k: &Kit, run: &MaoRun, place: Place) -> Vec<El> {
     let language = s.cfg.general.language;
     let banner = place != Place::Detail;
     let prefix = if banner { "mao-banner" } else { "mao-detail" };
+    let busy = pending(s, &run.id);
     offered(s, run, place)
         .into_iter()
         .map(|act| {
-            let (label, variant, key) = match act {
+            let (label, variant, key) = match &act {
                 Act::Resume => (tr(language, "Resume"), ButtonVariant::Submit, "resume"),
-                Act::RetryItem => (tr(language, "Retry"), ButtonVariant::Submit, "retry-item"),
+                Act::RetryItem(_) => (tr(language, "Retry"), ButtonVariant::Submit, "retry-item"),
                 Act::Rework => (rework_label(s, run, place), ButtonVariant::Submit, "rework"),
                 Act::Approve if banner => (
                     tr(language, "Mark approved"),
@@ -137,7 +158,7 @@ pub(super) fn buttons(s: &UiState, k: &Kit, run: &MaoRun, place: Place) -> Vec<E
                 ),
                 Act::Pause => (tr(language, "Pause"), ButtonVariant::Neutral, "pause"),
                 Act::Freeze => (tr(language, "Freeze"), ButtonVariant::GhostMuted, "freeze"),
-                Act::SkipItem => (tr(language, "Skip"), ButtonVariant::Neutral, "skip-item"),
+                Act::SkipItem(_) => (tr(language, "Skip"), ButtonVariant::Neutral, "skip-item"),
                 Act::Cancel => (tr(language, "Stop"), ButtonVariant::GhostMuted, "stop"),
                 Act::Review => (tr(language, "Review"), ButtonVariant::Submit, "review"),
                 Act::SwitchToFallback => (
@@ -150,11 +171,17 @@ pub(super) fn buttons(s: &UiState, k: &Kit, run: &MaoRun, place: Place) -> Vec<E
             Button::new(label)
                 .variant(variant)
                 .control_size(ControlSize::Small)
-                .on_press(move |s: &mut UiState| press(s, &id, act))
+                .disabled(busy && sends(&act))
+                .on_press(move |s: &mut UiState| press(s, &id, act.clone()))
                 .build(k)
                 .key(format!("{prefix}-{key}"))
         })
         .collect()
+}
+
+/// Whether `act` sends a command to the gateway.
+fn sends(act: &Act) -> bool {
+    !matches!(act, Act::Review | Act::SwitchToFallback)
 }
 
 fn rework_label(s: &UiState, run: &MaoRun, place: Place) -> String {
@@ -186,14 +213,18 @@ fn rework_label(s: &UiState, run: &MaoRun, place: Place) -> String {
 /// The inspector's other choices for a failed item: run it again on a pool
 /// entry instead of the same model. Empty unless `retry_item` is offered.
 pub(super) fn retry_choices(s: &UiState, k: &Kit, run: &MaoRun) -> Option<El> {
-    if !speaks_v2(run) || !offered(s, run, Place::Detail).contains(&Act::RetryItem) {
-        return None;
-    }
+    let item = offered(s, run, Place::Detail)
+        .into_iter()
+        .find_map(|act| match act {
+            Act::RetryItem(item) => Some(item),
+            _ => None,
+        })?;
     let language = s.cfg.general.language;
     let pool = build_role_slice_json(&s.cfg.ui.mao.agent_pool);
     if pool.is_empty() {
         return None;
     }
+    let busy = pending(s, &run.id);
     let mut choices = row()
         .key("mao-detail-retry-with")
         .w_full()
@@ -216,11 +247,13 @@ pub(super) fn retry_choices(s: &UiState, k: &Kit, run: &MaoRun) -> Option<El> {
             None => s.agent_name(agent),
         };
         let id = run.id.clone();
+        let item = item.clone();
         choices = choices.child(
             Button::new(label)
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
-                .on_press(move |s: &mut UiState| retry_item(s, &id, Some(spec.clone())))
+                .disabled(busy)
+                .on_press(move |s: &mut UiState| retry_item(s, &id, &item, Some(spec.clone())))
                 .build(k)
                 .key(format!("mao-detail-retry-with-{idx}")),
         );
@@ -228,20 +261,34 @@ pub(super) fn retry_choices(s: &UiState, k: &Kit, run: &MaoRun) -> Option<El> {
     Some(choices)
 }
 
-/// What pressing `act` on run `run_id` does.
+/// What pressing `act` on run `run_id` does. A press while a command for
+/// the run is in flight sends nothing.
 pub(super) fn press(s: &mut UiState, run_id: &str, act: Act) {
+    if sends(&act) && pending(s, run_id) {
+        return;
+    }
     match act {
-        Act::Rework => continue_rework(s, run_id),
-        Act::Approve => mark_approved(s, run_id),
-        Act::Cancel => cancel_run(s, run_id),
+        Act::Rework => rework(s, run_id),
+        Act::Approve => {
+            call(s, run_id, "approve", serde_json::json!({}), None);
+        }
+        Act::Cancel => {
+            call(s, run_id, "cancel", serde_json::json!({}), None);
+        }
         Act::Pause => pause(s, run_id, "after_turn"),
         Act::Freeze => pause(s, run_id, "freeze"),
-        Act::Resume => resume(s, run_id),
-        Act::RetryItem => retry_item(s, run_id, None),
-        Act::SkipItem => {
-            if let Some(item) = failed_item(s, run_id) {
-                call(s, run_id, format!("{run_id}/items/{item}/skip"), None);
+        Act::Resume => {
+            let note = typed_note(s, run_id);
+            let mut body = serde_json::json!({});
+            if let Some(note) = &note {
+                body["note"] = serde_json::json!(note);
             }
+            call(s, run_id, "resume", body, note);
+        }
+        Act::RetryItem(item) => retry_item(s, run_id, &item, None),
+        Act::SkipItem(item) => {
+            let path = format!("items/{item}/skip");
+            call(s, run_id, &path, serde_json::json!({}), None);
         }
         Act::Review => open_run_inspector(s, run_id),
         Act::SwitchToFallback => {
@@ -260,96 +307,118 @@ pub(super) fn press(s: &mut UiState, run_id: &str, act: Act) {
 
 fn pause(s: &mut UiState, run_id: &str, mode: &str) {
     let body = serde_json::json!({ "mode": mode });
-    call(s, run_id, format!("{run_id}/pause"), Some(body));
+    call(s, run_id, "pause", body, None);
 }
 
-/// Resume, with the note typed for this run, if any.
-fn resume(s: &mut UiState, run_id: &str) {
-    let body = take_note(s, run_id).map(|note| serde_json::json!({ "note": note }));
-    call(s, run_id, format!("{run_id}/resume"), body);
-}
-
-/// Run the failed item again: with `agent` (a pool entry), or on the same
-/// model when `None`.
-pub(super) fn retry_item(s: &mut UiState, run_id: &str, agent: Option<serde_json::Value>) {
-    let Some(item) = failed_item(s, run_id) else {
+/// Another round, with the findings picked and the note typed for it.
+fn rework(s: &mut UiState, run_id: &str) {
+    let note = typed_note(s, run_id);
+    let Some(run) = s.orchestration.runs.iter().find(|r| r.id == run_id) else {
         return;
     };
-    let body = agent.map(|agent| serde_json::json!({ "agent": agent }));
-    call(s, run_id, format!("{run_id}/items/{item}/retry"), body);
+    let mut body = serde_json::json!({});
+    if let Some(note) = &note {
+        let prior = run.review_summary.trim();
+        body["feedback"] = serde_json::json!(if prior.is_empty() {
+            note.clone()
+        } else {
+            format!("{prior}\n\nAdditional user guidance:\n{note}")
+        });
+    }
+    if !run.findings.is_empty() {
+        let excluded = s.orchestration.excluded_findings.get(run_id);
+        let indices: Vec<usize> = (0..run.findings.len())
+            .filter(|i| excluded.is_none_or(|ex| !ex.contains(i)))
+            .collect();
+        body["selected_findings"] = serde_json::json!(indices);
+    }
+    if let Some(ticket) = call(s, run_id, "rework", body, note) {
+        if let Some(press) = s.orchestration.control_tickets.get_mut(&ticket) {
+            press.rework = true;
+        }
+    }
 }
 
-/// The item the run's attention names.
-fn failed_item(s: &UiState, run_id: &str) -> Option<String> {
-    s.orchestration
-        .runs
-        .iter()
-        .find(|r| r.id == run_id)?
-        .attention
-        .as_ref()?
-        .params
-        .item
-        .clone()
-        .filter(|item| !item.is_empty())
+/// Run the failed `item` again: with `agent` (a pool entry), or on the same
+/// model when `None`.
+pub(super) fn retry_item(
+    s: &mut UiState,
+    run_id: &str,
+    item: &str,
+    agent: Option<serde_json::Value>,
+) {
+    if pending(s, run_id) || !plain_segment(item) {
+        return;
+    }
+    let mut body = serde_json::json!({});
+    if let Some(agent) = agent {
+        body["agent"] = agent;
+    }
+    call(s, run_id, &format!("items/{item}/retry"), body, None);
 }
 
-/// The note typed in the inspector for `run_id`, taken out of the field.
-pub(super) fn take_note(s: &mut UiState, run_id: &str) -> Option<String> {
+/// The note typed in the inspector for `run_id`. It stays in its field until
+/// the command it goes with succeeds.
+fn typed_note(s: &UiState, run_id: &str) -> Option<String> {
     let mine = s
         .orchestration
         .rework_note_run
         .as_deref()
         .is_none_or(|id| id == run_id);
-    let note = s.orchestration.rework_note.text.trim().to_string();
-    if !mine || note.is_empty() {
-        return None;
-    }
-    s.orchestration.rework_note = TextEdit::new("");
-    s.orchestration.rework_note_run = None;
-    Some(note)
+    let note = s.orchestration.rework_note.text.trim();
+    (mine && !note.is_empty()).then(|| note.to_string())
 }
 
-fn call(s: &mut UiState, run_id: &str, path: String, body: Option<serde_json::Value>) {
-    send(
-        s,
-        run_id,
-        OrchestrationRequest::Call {
-            method: CallMethod::Post,
-            path,
-            body,
-        },
-    );
-}
-
-/// Send `request` about run `run_id` to the computer the run lives on, which
-/// need not be the one shown.
-pub(super) fn send(s: &mut UiState, run_id: &str, request: OrchestrationRequest) {
-    let Some(computer) = s
+/// POST `{run}/{action}` with `body` and a fresh `client_ref`, to the
+/// computer the run lives on (which need not be the one shown). Returns the
+/// ticket, or `None` when the run is not held.
+fn call(
+    s: &mut UiState,
+    run_id: &str,
+    action: &str,
+    mut body: serde_json::Value,
+    note: Option<String>,
+) -> Option<u64> {
+    let computer = s
         .orchestration
         .runs
         .iter()
         .find(|r| r.id == run_id)
-        .map(|r| crate::config::normalize_active_computer(&r.computer))
-    else {
-        return;
-    };
+        .map(|r| crate::config::normalize_active_computer(&r.computer))?;
+    let client_ref = format!("desk-{}", uuid::Uuid::new_v4().simple());
+    body["client_ref"] = serde_json::json!(client_ref);
     let ticket = s.next_token;
     s.next_token += 1;
+    s.orchestration.control_tickets.insert(
+        ticket,
+        ControlPress {
+            run: run_id.to_string(),
+            client_ref,
+            note,
+            rework: false,
+        },
+    );
     s.send(Command::Orchestration {
         computer,
         ticket,
-        request,
+        request: OrchestrationRequest::Call {
+            method: CallMethod::Post,
+            path: format!("{run_id}/{action}"),
+            body: Some(body),
+        },
     });
+    Some(ticket)
 }
 
-/// The gateway's answer to a button: an error shows the error toast; a
-/// refusal (`409 action_unavailable`, `{"conflict": {"run": <view>}}`) and an
-/// accepted command both carry the run as it now stands, which is taken.
-// Called from `on_gateway_orchestration` once it knows a button's tickets.
-#[allow(dead_code)]
+/// The gateway's answer to a button.
+/// - An error shows the error toast; the note stays in its field.
+/// - A refusal (`409 action_unavailable`, `{"conflict": {"run": <view>}}`)
+///   shows a warning and takes the run as the answer shows it.
+/// - Success takes the run from the answer and clears the note sent.
 pub(super) fn on_control_answer(
     s: &mut UiState,
     computer: &str,
+    press: ControlPress,
     result: Result<serde_json::Value, crate::hub::OrchestrationError>,
 ) {
     let language = s.cfg.general.language;
@@ -373,7 +442,22 @@ pub(super) fn on_control_answer(
             );
             conflict.get("run").cloned()
         }
-        None => Some(answer),
+        None => {
+            if let Some(note) = &press.note {
+                if s.orchestration.rework_note.text.trim() == note {
+                    s.orchestration.rework_note = TextEdit::new("");
+                    s.orchestration.rework_note_run = None;
+                }
+            }
+            if press.rework {
+                s.notify(
+                    ToastLevel::Info,
+                    tr(language, "Shepherd rework dispatched"),
+                    None,
+                );
+            }
+            Some(answer)
+        }
     };
     let Some(view) = view else {
         return;
@@ -381,8 +465,12 @@ pub(super) fn on_control_answer(
     let Some(run) = view.get("run") else {
         return;
     };
-    let computer = crate::config::normalize_active_computer(computer);
-    if merge_gateway_run(s, &computer, run, Some(&view)).is_some() {
+    let computer = if computer.is_empty() || computer == "self" {
+        "local"
+    } else {
+        computer
+    };
+    if merge_gateway_run(s, computer, run, Some(&view)).is_some() {
         s.sync_watch();
         persist_runs(s);
     }

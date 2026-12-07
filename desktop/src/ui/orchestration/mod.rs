@@ -568,6 +568,8 @@ pub struct View {
     pub expanded_turns: HashSet<String>,
     pub dismissed_runs: HashSet<String>,
     pub dismissed_quota_banners: HashSet<String>,
+    /// Commands sent for run buttons, by ticket, until their answer.
+    pub control_tickets: HashMap<u64, actions::ControlPress>,
 }
 
 fn runs_state_path() -> Option<PathBuf> {
@@ -681,6 +683,7 @@ impl Default for View {
             expanded_turns: HashSet::new(),
             dismissed_runs: HashSet::new(),
             dismissed_quota_banners: HashSet::new(),
+            control_tickets: HashMap::new(),
         }
     }
 }

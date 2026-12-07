@@ -1,8 +1,9 @@
-//! Shepherd buttons: what each press sends, and to which computer.
+//! Shepherd buttons: what each press sends, to which computer, and what its
+//! answer does.
 
 use super::super::actions::{self, Act, Place};
 use super::*;
-use crate::hub::{CallMethod, OrchestrationRequest};
+use crate::hub::{CallMethod, OrchestrationError, OrchestrationRequest};
 
 fn state() -> (UiState, crate::model::commands::CommandReceiver) {
     let (tx, rx) = crate::model::commands::channel();
@@ -12,10 +13,10 @@ fn state() -> (UiState, crate::model::commands::CommandReceiver) {
     (s, rx)
 }
 
-/// A run held on computer `peer-b`, as a step-2 gateway shows it.
-fn run_with(code: &str, actions: &[&str], params: MaoAttentionParams) -> MaoRun {
-    let mut run = MaoRun {
-        id: "o_r".into(),
+/// A run held on computer `peer-b`, with the attention a gateway sent.
+fn run_with(id: &str, code: &str, actions: &[&str], params: MaoAttentionParams) -> MaoRun {
+    MaoRun {
+        id: id.into(),
         computer: "peer-b".into(),
         coder_asid: "coder-1".into(),
         rev: 3,
@@ -27,70 +28,98 @@ fn run_with(code: &str, actions: &[&str], params: MaoAttentionParams) -> MaoRun 
             params,
         }),
         ..Default::default()
-    };
-    run.v2.hold.kind = "none".into();
-    run
+    }
 }
 
-/// Each command sent since the last call: the computer it went to, and
-/// what it asks.
-fn sent(rx: &mut crate::model::commands::CommandReceiver) -> Vec<(String, String)> {
+/// One command sent: its ticket, the computer it went to, what it asks
+/// (without its `client_ref`), and its `client_ref`.
+struct Sent {
+    ticket: u64,
+    computer: String,
+    what: String,
+    client_ref: String,
+}
+
+fn sent(rx: &mut crate::model::commands::CommandReceiver) -> Vec<Sent> {
     let mut out = Vec::new();
     while let Ok(cmd) = rx.try_recv() {
         let Command::Orchestration {
-            computer, request, ..
+            computer,
+            ticket,
+            request:
+                OrchestrationRequest::Call {
+                    method,
+                    path,
+                    body: Some(mut body),
+                },
         } = cmd
         else {
             continue;
         };
-        let what = match request {
-            OrchestrationRequest::Approve(run) => format!("approve {run}"),
-            OrchestrationRequest::Cancel(run) => format!("cancel {run}"),
-            OrchestrationRequest::Rework { run, feedback, .. } => {
-                format!("rework {run} {}", feedback.unwrap_or_default())
-            }
-            OrchestrationRequest::Call { method, path, body } => {
-                assert_eq!(method, CallMethod::Post);
-                match body {
-                    Some(body) => format!("POST {path} {body}"),
-                    None => format!("POST {path}"),
-                }
-            }
-            OrchestrationRequest::SettingsRead | OrchestrationRequest::SettingsWrite(_) => continue,
-            other => format!("{other:?}"),
-        };
-        out.push((computer, what));
+        assert_eq!(method, CallMethod::Post);
+        let client_ref = body
+            .as_object_mut()
+            .and_then(|map| map.remove("client_ref"))
+            .and_then(|v| v.as_str().map(str::to_string))
+            .expect("every command carries a client_ref");
+        out.push(Sent {
+            ticket,
+            computer,
+            what: format!("POST {path} {body}"),
+            client_ref,
+        });
     }
     out
+}
+
+/// The gateway's view of run `id` at `rev`, in phase `phase`, offering
+/// `actions`.
+fn view(id: &str, rev: u64, phase: &str, code: &str, actions: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "run": gateway_run_json(id, rev, phase),
+        "rev": rev,
+        "attention": {"state": "needs_you", "line": "line", "actions": actions,
+                      "code": code, "params": {"round": 1, "max_rounds": 2}},
+        "subtasks": []
+    })
+}
+
+fn held(s: &UiState, id: &str) -> (u64, MaoPhase) {
+    let run = s.orchestration.runs.iter().find(|r| r.id == id).unwrap();
+    (run.rev, run.phase.clone())
 }
 
 #[test]
 fn each_offered_action_becomes_one_button_and_nothing_else() {
     let (mut s, mut rx) = state();
-    let item_failed = run_with(
-        "item_failed",
-        &["cancel", "skip_item", "requirement", "retry_item", "dance"],
-        MaoAttentionParams {
-            item: Some("t_7".into()),
-            title: Some("Write the tests".into()),
-            ..Default::default()
-        },
-    );
-    let paused = MaoRun {
-        id: "o_p".into(),
-        ..run_with(
-            "paused",
-            &["requirement", "cancel", "resume"],
-            MaoAttentionParams::default(),
+    let failed_item = |item: &str| {
+        run_with(
+            "o_r",
+            "item_failed",
+            &["cancel", "skip_item", "requirement", "retry_item", "dance"],
+            MaoAttentionParams {
+                item: Some(item.into()),
+                title: Some("Write the tests".into()),
+                ..Default::default()
+            },
         )
     };
+    let item_failed = failed_item("t_7");
+    let paused = run_with(
+        "o_p",
+        "paused",
+        &["requirement", "cancel", "resume"],
+        MaoAttentionParams::default(),
+    );
     s.orchestration.runs = vec![item_failed.clone(), paused.clone()];
     let k = Kit::neutral(false);
 
+    let retry = Act::RetryItem("t_7".into());
+    let skip = Act::SkipItem("t_7".into());
     for place in [Place::Banner, Place::BannerCompact, Place::Detail] {
         assert_eq!(
             actions::offered(&s, &item_failed, place),
-            [Act::RetryItem, Act::SkipItem, Act::Cancel],
+            [retry.clone(), skip.clone(), Act::Cancel],
             "{place:?}"
         );
         assert_eq!(
@@ -99,95 +128,118 @@ fn each_offered_action_becomes_one_button_and_nothing_else() {
             "{place:?}"
         );
         assert_eq!(actions::buttons(&s, &k, &item_failed, place).len(), 3);
+        // An item id that is not one plain path segment gets no item button.
+        assert_eq!(
+            actions::offered(&s, &failed_item("../t_7"), place),
+            [Act::Cancel]
+        );
     }
 
+    // Each press waits for its answer before the run takes another.
+    let mut what = Vec::new();
+    let mut refs = Vec::new();
+    let mut press = |s: &mut UiState, run: &str, act: Act| {
+        actions::press(s, run, act);
+        let mut out = sent(&mut rx);
+        assert_eq!(out.len(), 1);
+        let one = out.remove(0);
+        on_gateway_orchestration(s, "peer-b", one.ticket, Ok(serde_json::json!({})));
+        what.push(one.what);
+        refs.push(one.client_ref);
+    };
     for act in actions::offered(&s, &item_failed, Place::Detail) {
-        actions::press(&mut s, "o_r", act);
+        press(&mut s, "o_r", act);
     }
-    // The resume carries the note typed for its run.
     s.orchestration.rework_note = TextEdit::new("Use the smaller fixture");
     s.orchestration.rework_note_run = Some("o_p".into());
     for act in actions::offered(&s, &paused, Place::Detail) {
-        actions::press(&mut s, "o_p", act);
+        press(&mut s, "o_p", act);
     }
-    let what: Vec<String> = sent(&mut rx).into_iter().map(|(_, what)| what).collect();
     assert_eq!(
         what,
         [
-            "POST o_r/items/t_7/retry",
-            "POST o_r/items/t_7/skip",
-            "cancel o_r",
+            "POST o_r/items/t_7/retry {}",
+            "POST o_r/items/t_7/skip {}",
+            "POST o_r/cancel {}",
             r#"POST o_p/resume {"note":"Use the smaller fixture"}"#,
-            "cancel o_p",
+            "POST o_p/cancel {}",
         ]
     );
-    assert!(s.orchestration.rework_note.text.is_empty());
+    let unique: HashSet<&String> = refs.iter().collect();
+    assert_eq!(unique.len(), refs.len(), "one client_ref per press");
+    assert!(
+        s.orchestration.rework_note.text.is_empty(),
+        "the note goes once its resume succeeded"
+    );
 }
 
 #[test]
-fn a_button_goes_to_the_runs_own_computer() {
+fn a_button_goes_to_the_runs_own_computer_once_until_answered() {
     let (mut s, mut rx) = state();
     s.cfg.current_computer = "peer-a".into();
     s.orchestration.runs = vec![run_with(
-        "changes_requested",
-        &["rework", "approve", "cancel", "requirement"],
+        "o_r",
+        "working",
+        &["pause", "freeze", "cancel", "requirement"],
         MaoAttentionParams::default(),
     )];
-    for act in [Act::Rework, Act::Approve, Act::Freeze, Act::Pause] {
-        actions::press(&mut s, "o_r", act);
-    }
-    let sent = sent(&mut rx);
-    assert_eq!(sent.len(), 4, "{sent:?}");
-    assert!(
-        sent.iter().all(|(computer, _)| computer == "peer-b"),
-        "{sent:?}"
+    actions::press(&mut s, "o_r", Act::Freeze);
+    // A double click: the second press finds the first in flight.
+    actions::press(&mut s, "o_r", Act::Freeze);
+    actions::press(&mut s, "o_r", Act::Cancel);
+    let first = sent(&mut rx);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].computer, "peer-b");
+    assert_eq!(first[0].what, r#"POST o_r/pause {"mode":"freeze"}"#);
+    assert!(actions::pending(&s, "o_r"));
+
+    on_gateway_orchestration(
+        &mut s,
+        "peer-b",
+        first[0].ticket,
+        Err(OrchestrationError {
+            message: "unreachable".into(),
+            uncertain: true,
+            unsupported: false,
+        }),
     );
-    assert_eq!(sent[2].1, r#"POST o_r/pause {"mode":"freeze"}"#);
-    assert_eq!(sent[3].1, r#"POST o_r/pause {"mode":"after_turn"}"#);
+    assert!(!actions::pending(&s, "o_r"));
+    actions::press(&mut s, "o_r", Act::Pause);
+    let second = sent(&mut rx);
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].computer, "peer-b");
+    assert_eq!(second[0].what, r#"POST o_r/pause {"mode":"after_turn"}"#);
 }
 
 #[test]
-fn approve_and_cancel_wait_for_the_gateway() {
+fn a_press_changes_nothing_until_the_gateway_answers() {
     let (mut s, mut rx) = state();
-    let view = |rev: u64, phase: &str| {
-        serde_json::json!({
-            "run": gateway_run_json("o_w", rev, phase),
-            "rev": rev,
-            "attention": {"state": "needs_you", "line": "Review requested changes",
-                          "actions": ["rework", "approve", "cancel", "requirement"],
-                          "code": "changes_requested", "params": {"round": 1, "max_rounds": 2}},
-            "subtasks": []
-        })
-    };
-    on_gateway_orchestration(&mut s, "local", 0, Ok(view(3, "changes_requested")));
-    let held = |s: &UiState| {
-        let run = s.orchestration.runs.iter().find(|r| r.id == "o_w").unwrap();
-        (
-            run.rev,
-            run.phase.clone(),
-            run.steps.len(),
-            run.attention.clone(),
-        )
-    };
-    let before = held(&s);
-    assert!(matches!(before.1, MaoPhase::ChangesRequested { .. }));
+    let actions = ["rework", "approve", "cancel", "requirement"];
+    on_gateway_orchestration(
+        &mut s,
+        "local",
+        0,
+        Ok(view(
+            "o_w",
+            3,
+            "changes_requested",
+            "changes_requested",
+            &actions,
+        )),
+    );
+    let steps = s.orchestration.runs[0].steps.len();
+    let before = held(&s, "o_w");
 
     actions::press(&mut s, "o_w", Act::Approve);
-    actions::press(&mut s, "o_w", Act::Cancel);
-    let what: Vec<String> = sent(&mut rx).into_iter().map(|(_, what)| what).collect();
-    assert_eq!(what, ["approve o_w", "cancel o_w"]);
-    assert_eq!(
-        held(&s),
-        before,
-        "nothing changes before the gateway says so"
-    );
+    let out = sent(&mut rx);
+    assert_eq!(out[0].what, "POST o_w/approve {}");
+    assert_eq!(held(&s, "o_w"), before);
+    assert_eq!(s.orchestration.runs[0].steps.len(), steps);
 
-    let mut approved = view(4, "approved");
-    approved["attention"] = serde_json::json!({
-        "state": "done", "line": "Approved", "actions": [], "code": "approved", "params": {}
-    });
-    on_gateway_orchestration(&mut s, "local", 0, Ok(approved));
-    let after = held(&s);
+    let mut approved = view("o_w", 4, "approved", "approved", &[]);
+    approved["attention"]["state"] = serde_json::json!("done");
+    on_gateway_orchestration(&mut s, "local", out[0].ticket, Ok(approved));
+    let after = held(&s, "o_w");
     assert_eq!(after.0, 4);
     assert!(
         matches!(after.1, MaoPhase::Approved { .. }),
@@ -198,77 +250,83 @@ fn approve_and_cancel_wait_for_the_gateway() {
 
 #[test]
 fn a_refused_action_takes_the_run_from_the_answer() {
-    let (mut s, _rx) = state();
+    let (mut s, mut rx) = state();
     on_gateway_orchestration(
         &mut s,
         "local",
         0,
-        Ok(serde_json::json!({ "run": gateway_run_json("o_c", 3, "coding"), "rev": 3 })),
+        Ok(view("o_c", 3, "coding", "working", &["pause", "cancel"])),
     );
+    actions::press(&mut s, "o_c", Act::Pause);
+    let ticket = sent(&mut rx)[0].ticket;
     // The run stopped before the press reached the gateway.
-    let conflict = serde_json::json!({ "conflict": {
-        "code": "action_unavailable",
-        "run": {
-            "run": gateway_run_json("o_c", 5, "cancelled"),
-            "rev": 5,
-            "attention": {"state": "cancelled", "line": "Stopped", "actions": [],
-                          "code": "cancelled", "params": {}}
-        }
-    }});
-    actions::on_control_answer(&mut s, "local", Ok(conflict));
-    let run = s.orchestration.runs.iter().find(|r| r.id == "o_c").unwrap();
-    assert_eq!((run.rev, run.phase.clone()), (5, MaoPhase::Cancelled));
-    assert!(actions::offered(&s, run, Place::Detail).is_empty());
+    let mut stopped = view("o_c", 5, "cancelled", "cancelled", &[]);
+    stopped["attention"]["state"] = serde_json::json!("cancelled");
+    let conflict =
+        serde_json::json!({ "conflict": {"code": "action_unavailable", "run": stopped} });
+    on_gateway_orchestration(&mut s, "local", ticket, Ok(conflict));
+
+    assert_eq!(held(&s, "o_c"), (5, MaoPhase::Cancelled));
+    let run = s.orchestration.runs[0].clone();
+    assert!(actions::offered(&s, &run, Place::Detail).is_empty());
+    assert!(!actions::pending(&s, "o_c"));
 }
 
 #[test]
-fn an_older_gateway_keeps_todays_buttons() {
+fn a_failed_command_keeps_the_note_for_another_try() {
     let (mut s, mut rx) = state();
-    // A step-1 gateway: no `hold`, and only `approve`, `rework`, `cancel`.
-    let old = |phase: MaoPhase, actions: &[&str]| {
-        let mut run = run_with("working", actions, MaoAttentionParams::default());
-        run.v2 = MaoV2::default();
-        run.phase = phase;
-        run
-    };
-    let failed = old(
-        MaoPhase::Failed {
-            error: "boom".into(),
-        },
-        &["rework"],
-    );
-    let working = old(MaoPhase::Coding { round: 1 }, &["cancel"]);
-    let review = old(
-        MaoPhase::ChangesRequested {
-            round: 1,
-            feedback: "Fix it".into(),
-        },
+    s.orchestration.runs = vec![run_with(
+        "o_n",
+        "changes_requested",
         &["rework", "approve", "cancel"],
+        MaoAttentionParams::default(),
+    )];
+    s.orchestration.rework_note = TextEdit::new("Only the high-priority ones");
+    s.orchestration.rework_note_run = Some("o_n".into());
+    actions::press(&mut s, "o_n", Act::Rework);
+    let first = sent(&mut rx);
+    assert!(first[0].what.contains("Only the high-priority ones"));
+    on_gateway_orchestration(
+        &mut s,
+        "peer-b",
+        first[0].ticket,
+        Err(OrchestrationError {
+            message: "Computer is not connected".into(),
+            uncertain: false,
+            unsupported: false,
+        }),
     );
-    s.orchestration.runs = vec![failed.clone()];
-
     assert_eq!(
-        actions::offered(&s, &failed, Place::Detail),
+        s.orchestration.rework_note.text,
+        "Only the high-priority ones"
+    );
+    actions::press(&mut s, "o_n", Act::Rework);
+    let second = sent(&mut rx);
+    assert_eq!(second[0].what, first[0].what);
+}
+
+#[test]
+fn a_run_with_attention_gets_exactly_its_actions() {
+    let (s, _rx) = state();
+    // A step-1 gateway offers only `rework` on a failed run.
+    let mut failed = run_with("o_f", "failed", &["rework"], MaoAttentionParams::default());
+    failed.phase = MaoPhase::Failed {
+        error: "provider answered 429: quota exceeded".into(),
+    };
+    for place in [Place::Banner, Place::BannerCompact, Place::Detail] {
+        assert_eq!(
+            actions::offered(&s, &failed, place),
+            [Act::Rework],
+            "{place:?}"
+        );
+    }
+    // Only a run the gateway sent no attention for keeps its phase buttons.
+    let bare = MaoRun {
+        attention: None,
+        ..failed
+    };
+    assert_eq!(
+        actions::offered(&s, &bare, Place::Detail),
         [Act::Rework, Act::Approve]
     );
-    assert_eq!(actions::offered(&s, &working, Place::Detail), [Act::Cancel]);
-    assert_eq!(actions::offered(&s, &working, Place::Banner), [Act::Cancel]);
-    assert_eq!(
-        actions::offered(&s, &review, Place::Banner),
-        [Act::Approve, Act::Rework]
-    );
-    assert_eq!(
-        actions::offered(&s, &review, Place::BannerCompact),
-        [Act::Review]
-    );
-    // The same failed run from a step-2 gateway offers what it lists.
-    let mut v2 = failed.clone();
-    v2.v2.hold.kind = "none".into();
-    assert_eq!(actions::offered(&s, &v2, Place::Detail), [Act::Rework]);
-
-    for act in actions::offered(&s, &failed, Place::Detail) {
-        actions::press(&mut s, "o_r", act);
-    }
-    let what: Vec<String> = sent(&mut rx).into_iter().map(|(_, what)| what).collect();
-    assert_eq!(what, ["rework o_r ", "approve o_r"]);
 }

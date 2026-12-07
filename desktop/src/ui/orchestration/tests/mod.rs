@@ -817,37 +817,6 @@ fn gateway_dispatch_start_and_cross_machine_reviewer_control_actions() {
         "optimistic echo should reconcile against wrapped orchestration prompt"
     );
 
-    // Control actions on o_* runs forward to Gateway endpoints (with optional extra rework note).
-    s.orchestration.rework_note = TextEdit::new("Also add a regression unit test.");
-    s.orchestration.rework_note_run = Some("o_gw_99".into());
-    continue_rework(&mut s, "o_gw_99");
-    assert!(s.orchestration.rework_note.text.is_empty());
-    mark_approved(&mut s, "o_gw_99");
-    cancel_run(&mut s, "o_gw_99");
-    let mut saw = (false, false, false);
-    while let Ok(cmd) = rx.try_recv() {
-        if let Command::Orchestration { request, .. } = cmd {
-            match request {
-                crate::hub::OrchestrationRequest::Rework { run, feedback, .. }
-                    if run == "o_gw_99" =>
-                {
-                    assert!(feedback
-                        .as_deref()
-                        .is_some_and(|f| f.contains("regression unit test")));
-                    saw.0 = true;
-                }
-                crate::hub::OrchestrationRequest::Approve(run) if run == "o_gw_99" => {
-                    saw.1 = true;
-                }
-                crate::hub::OrchestrationRequest::Cancel(run) if run == "o_gw_99" => {
-                    saw.2 = true;
-                }
-                _ => {}
-            }
-        }
-    }
-    assert_eq!(saw, (true, true, true));
-
     // Active Gateway run polling emits Read(id) and throttles rapid repeats.
     s.orchestration.runs[0].phase = MaoPhase::Reviewing { round: 1 };
     s.orchestration.last_gateway_poll_ms = 0;
@@ -2579,21 +2548,21 @@ fn signal_cascade_session_grouping_hidden_children_advisor_and_selective_rework(
         },
     ];
     toggle_finding_selected(&mut s, "o_turn_2", 1);
-    continue_rework(&mut s, "o_turn_2");
+    actions::press(&mut s, "o_turn_2", actions::Act::Rework);
     let mut saw_rework = false;
     while let Ok(cmd) = rx.try_recv() {
         if let Command::Orchestration {
             request:
-                crate::hub::OrchestrationRequest::Rework {
-                    run,
-                    selected_findings,
+                crate::hub::OrchestrationRequest::Call {
+                    path,
+                    body: Some(body),
                     ..
                 },
             ..
         } = cmd
         {
-            assert_eq!(run, "o_turn_2");
-            assert_eq!(selected_findings, Some(vec![0]));
+            assert_eq!(path, "o_turn_2/rework");
+            assert_eq!(body["selected_findings"], serde_json::json!([0]));
             saw_rework = true;
         }
     }

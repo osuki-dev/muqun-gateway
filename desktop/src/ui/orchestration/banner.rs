@@ -36,52 +36,12 @@ pub fn session_banner_for(s: &UiState, k: &Kit, asid: &str, compact: bool) -> Op
         language,
     );
 
-    let (pill_label, pill_status, pill_agent) = match &run.phase {
-        MaoPhase::Coding { round } => (
-            if !run.subtasks.is_empty() {
-                let done = run
-                    .subtasks
-                    .iter()
-                    .filter(|t| matches!(t.state.as_str(), "done" | "idle_unconfirmed"))
-                    .count();
-                format!(
-                    "{} {done}/{}",
-                    tr_ref(language, "Subtasks"),
-                    run.subtasks.len()
-                )
-            } else {
-                format!("{} #{round}", tr_ref(language, "Coding"))
-            },
-            "running",
-            run.coder.agent.as_str(),
-        ),
-        MaoPhase::Reviewing { round } => (
-            format!("{} {round}/{}", tr_ref(language, "Review"), run.max_rounds),
-            "running",
-            run.reviewer.agent.as_str(),
-        ),
-        MaoPhase::Approved { .. } => {
-            if run.has_external_review() && !(run.skip_review && run.files.is_empty()) {
-                (
-                    tr(language, "Reviewed"),
-                    "completed",
-                    run.reviewer.agent.as_str(),
-                )
-            } else {
-                (tr(language, "Done"), "completed", run.coder.agent.as_str())
-            }
+    let (pill_label, pill_status) = pill(run, language);
+    let pill_agent = match &run.phase {
+        MaoPhase::Reviewing { .. } | MaoPhase::ChangesRequested { .. } => {
+            run.reviewer.agent.as_str()
         }
-        MaoPhase::ChangesRequested { round, .. } => (
-            format!(
-                "{} {round}/{}",
-                tr_ref(language, "Needs fix"),
-                run.max_rounds
-            ),
-            "warning",
-            run.reviewer.agent.as_str(),
-        ),
-        MaoPhase::Failed { .. } => (tr(language, "Failed"), "failed", run.coder.agent.as_str()),
-        MaoPhase::Cancelled => (tr(language, "Stopped"), "idle", run.coder.agent.as_str()),
+        _ => run.coder.agent.as_str(),
     };
     let (p_fill, _p_border, p_ink) = gate_status_colors(k, pill_status);
     let open_id_pill = run.id.clone();
@@ -454,7 +414,7 @@ pub(super) fn shown(run: &MaoRun, language: Language) -> Shown {
                 run.phase.clone()
             }
             _ => MaoPhase::Failed {
-                error: attention.line.clone(),
+                error: gateway_text(&attention.line),
             },
         },
         "approved" | "completed_model_led" => MaoPhase::Approved {
@@ -475,9 +435,9 @@ pub(super) fn shown(run: &MaoRun, language: Language) -> Shown {
             if let Some(text) = worded(code, params, language) {
                 return Shown::Text(text);
             }
-            match attention.line.trim() {
-                "" => run.phase.clone(),
-                line => return Shown::Text(line.to_string()),
+            match gateway_text(&attention.line) {
+                line if line.is_empty() => run.phase.clone(),
+                line => return Shown::Text(line),
             }
         }
     })
@@ -486,9 +446,17 @@ pub(super) fn shown(run: &MaoRun, language: Language) -> Shown {
 /// The desktop's words for a step-2 `attention.code`; `None` for a code it
 /// does not know.
 fn worded(code: &str, params: &MaoAttentionParams, language: Language) -> Option<String> {
-    let fill = |key: &str, name: &str, value: Option<&str>| {
-        tr(language, key).replace(name, value.unwrap_or_default())
+    let param = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(gateway_text)
+            .filter(|text| !text.is_empty())
     };
+    let (title, command, agent) = (
+        param(&params.title),
+        param(&params.command),
+        param(&params.agent),
+    );
     Some(match code {
         "pausing" => tr(language, "Pausing after the current turn"),
         "paused" => tr(language, "Paused"),
@@ -505,23 +473,106 @@ fn worded(code: &str, params: &MaoAttentionParams, language: Language) -> Option
             language,
             "Out of quota. Resume when an agent has quota again",
         ),
-        "item_failed" => match params.title.as_deref().filter(|t| !t.is_empty()) {
-            Some(title) => fill("Task failed: {title}", "{title}", Some(title)),
+        "item_failed" => match title {
+            Some(title) => tr(language, "Task failed: {title}").replace("{title}", &title),
             None => tr(language, "A task failed"),
         },
         "verifying" => tr(language, "Running verification"),
-        "verify_failed" => match params.command.as_deref().filter(|c| !c.is_empty()) {
-            Some(command) => fill("Verification failed: {command}", "{command}", Some(command)),
+        "verify_failed" => match command {
+            Some(command) => {
+                tr(language, "Verification failed: {command}").replace("{command}", &command)
+            }
             None => tr(language, "Verification failed"),
         },
         "taking_over" => tr(language, "{agent} is taking over {title}")
-            .replace("{agent}", params.agent.as_deref().unwrap_or("Bot"))
-            .replace("{title}", params.title.as_deref().unwrap_or_default()),
+            .replace("{agent}", agent.as_deref().unwrap_or("Bot"))
+            .replace("{title}", title.as_deref().unwrap_or_default()),
         "completed" => tr(language, "Completed"),
         "completed_unverified" => tr(language, "Completed, not verified"),
         "completed_self_reviewed" => tr(language, "Completed, not independently reviewed"),
         _ => return None,
     })
+}
+
+/// Longest gateway-written text drawn, in characters.
+const GATEWAY_TEXT_CHARS: usize = 160;
+
+/// Text the gateway or a model wrote, made safe to draw: one line, no
+/// control or invisible formatting characters, at most
+/// [`GATEWAY_TEXT_CHARS`] characters.
+pub(super) fn gateway_text(raw: &str) -> String {
+    let invisible = |c: char| {
+        matches!(c,
+            '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{180E}'
+            | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
+            | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}')
+    };
+    let spaced: String = raw
+        .chars()
+        .filter(|c| !invisible(*c))
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let line = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= GATEWAY_TEXT_CHARS {
+        return line;
+    }
+    let mut cut: String = line.chars().take(GATEWAY_TEXT_CHARS - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// The run's short label and status (`running`, `completed`, `warning`,
+/// `failed` or `idle`) for its pill and badge, from the same [`shown`] as
+/// its line, so the two never disagree.
+pub(super) fn pill(run: &MaoRun, language: Language) -> (String, &'static str) {
+    match shown(run, language) {
+        Shown::Phase(MaoPhase::Coding { round }) => {
+            let label = if run.subtasks.is_empty() {
+                format!("{} #{round}", tr_ref(language, "Coding"))
+            } else {
+                let done = run
+                    .subtasks
+                    .iter()
+                    .filter(|t| matches!(t.state.as_str(), "done" | "idle_unconfirmed"))
+                    .count();
+                format!(
+                    "{} {done}/{}",
+                    tr_ref(language, "Subtasks"),
+                    run.subtasks.len()
+                )
+            };
+            (label, "running")
+        }
+        Shown::Phase(MaoPhase::Reviewing { round }) => (
+            format!("{} {round}/{}", tr_ref(language, "Review"), run.max_rounds),
+            "running",
+        ),
+        Shown::Phase(MaoPhase::Approved { .. }) => (tr(language, "Done"), "completed"),
+        Shown::Phase(MaoPhase::ChangesRequested { round, .. }) => (
+            format!(
+                "{} {round}/{}",
+                tr_ref(language, "Needs fix"),
+                run.max_rounds
+            ),
+            "warning",
+        ),
+        Shown::Phase(MaoPhase::Failed { .. }) => (tr(language, "Failed"), "failed"),
+        Shown::Phase(MaoPhase::Cancelled) => (tr(language, "Stopped"), "idle"),
+        Shown::Text(_) => {
+            let state = run.attention.as_ref().map_or("", |a| a.state.as_str());
+            match state {
+                "waiting_children" => (tr(language, "Subtasks"), "running"),
+                "paused" => (tr(language, "Paused"), "idle"),
+                "waiting_quota" => (tr(language, "Waiting for quota"), "warning"),
+                "needs_you" => (tr(language, "Needs you"), "warning"),
+                "done" => (tr(language, "Done"), "completed"),
+                "failed" => (tr(language, "Failed"), "failed"),
+                "cancelled" => (tr(language, "Stopped"), "idle"),
+                _ => (tr(language, "Running"), "running"),
+            }
+        }
+    }
 }
 
 pub(super) fn phase_summary_line(
@@ -661,31 +712,11 @@ pub(super) fn phase_color(k: &Kit, phase: &MaoPhase) -> Color {
 }
 
 pub(super) fn phase_badge_for_run(k: &Kit, run: &MaoRun, language: Language) -> El {
-    let (label, variant) = match &run.phase {
-        MaoPhase::Coding { round } => (
-            if *round > 1 {
-                format!("{} #{round}", tr_ref(language, "Rework"))
-            } else {
-                tr(language, "Running")
-            },
-            BadgeVariant::Accent,
-        ),
-        MaoPhase::Reviewing { round } => (
-            format!("{} #{round}", tr_ref(language, "Reviewing")),
-            BadgeVariant::Neutral,
-        ),
-        MaoPhase::Approved { .. } => {
-            if run.has_external_review() {
-                (tr(language, "Reviewed"), BadgeVariant::Neutral)
-            } else {
-                (tr(language, "Done"), BadgeVariant::Neutral)
-            }
-        }
-        MaoPhase::ChangesRequested { .. } => {
-            (tr(language, "Changes requested"), BadgeVariant::Neutral)
-        }
-        MaoPhase::Failed { .. } => (tr(language, "Failed"), BadgeVariant::Subtle),
-        MaoPhase::Cancelled => (tr(language, "Stopped"), BadgeVariant::Subtle),
+    let (label, status) = pill(run, language);
+    let variant = match status {
+        "running" => BadgeVariant::Accent,
+        "failed" | "idle" => BadgeVariant::Subtle,
+        _ => BadgeVariant::Neutral,
     };
     Badge::new(label).variant(variant).build(k)
 }

@@ -490,8 +490,8 @@ pub(super) fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -
     // The note goes with the next round, or with the resume.
     let note_for = offered
         .iter()
-        .copied()
-        .find(|act| matches!(act, actions::Act::Rework | actions::Act::Resume));
+        .find(|act| matches!(act, actions::Act::Rework | actions::Act::Resume))
+        .cloned();
     let diff_target = (!run.coder_asid.starts_with("new-")).then(|| run.coder_asid.clone());
 
     // Compact turn navigator (replaces cluttered multi-row grey turn pills).
@@ -782,7 +782,7 @@ pub(super) fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -
             })
             .on_submit(move |s: &mut UiState, _: &mut Tx| {
                 s.orchestration.rework_note_run = Some(note_run_submit.clone());
-                actions::press(s, &note_run_submit, act);
+                actions::press(s, &note_run_submit, act.clone());
             })
             .build(k)
             .key("mao-detail-rework-note")

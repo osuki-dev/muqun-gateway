@@ -1,4 +1,4 @@
-//! Session status, rework, findings toggles, approval and cancel.
+//! Session status, findings toggles and failure wording.
 
 use super::*;
 
@@ -53,44 +53,6 @@ pub fn on_session_status(s: &mut UiState, asid: &str, status: AgentSessionStatus
     for run_id in &gateway_reads {
         request_gateway_read(s, run_id);
     }
-}
-
-pub fn continue_rework(s: &mut UiState, run_id: &str) {
-    let extra_note = actions::take_note(s, run_id);
-    let run_ref = s.orchestration.runs.iter().find(|r| r.id == run_id);
-    let feedback = extra_note.map(|note| {
-        let prior = run_ref
-            .map(|r| r.review_summary.trim())
-            .filter(|summary| !summary.is_empty());
-        match prior {
-            Some(prev) => format!("{prev}\n\nAdditional user guidance:\n{note}"),
-            None => note,
-        }
-    });
-    let selected_findings = run_ref.and_then(|r| {
-        if r.findings.is_empty() {
-            return None;
-        }
-        let excluded = s.orchestration.excluded_findings.get(run_id);
-        let indices: Vec<usize> = (0..r.findings.len())
-            .filter(|i| excluded.is_none_or(|ex| !ex.contains(i)))
-            .collect();
-        Some(indices)
-    });
-    actions::send(
-        s,
-        run_id,
-        crate::hub::OrchestrationRequest::Rework {
-            run: run_id.to_string(),
-            feedback,
-            selected_findings,
-        },
-    );
-    s.notify(
-        ToastLevel::Info,
-        tr(s.cfg.general.language, "Shepherd rework dispatched"),
-        None,
-    );
 }
 
 pub(super) fn toggle_finding_selected(s: &mut UiState, run_id: &str, index: usize) {
@@ -229,24 +191,4 @@ pub(super) fn humanize_failure_reason(run: &MaoRun, raw: &str, language: Languag
         );
     }
     clean_one_line(raw)
-}
-
-/// Accept the run as it stands. The gateway's view of the run, when it
-/// arrives, shows it approved.
-pub fn mark_approved(s: &mut UiState, run_id: &str) {
-    actions::send(
-        s,
-        run_id,
-        crate::hub::OrchestrationRequest::Approve(run_id.to_string()),
-    );
-}
-
-/// Stop the run. The gateway stops its sessions; its view of the run, when
-/// it arrives, shows it stopped.
-pub fn cancel_run(s: &mut UiState, run_id: &str) {
-    actions::send(
-        s,
-        run_id,
-        crate::hub::OrchestrationRequest::Cancel(run_id.to_string()),
-    );
 }
