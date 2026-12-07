@@ -7832,9 +7832,41 @@ mod isolation_tests {
             })
             .await
             .unwrap();
+        let task = crate::tasks::domain::Task {
+            id: crate::tasks::domain::TaskId::new(),
+            kind: crate::tasks::domain::TaskKind::Delegation,
+            goal: "work for the run".into(),
+            cwd: None,
+            binding: crate::tasks::domain::TaskBinding::AgentSession {
+                agent_id: "qoder".into(),
+                asid: "run-session".into(),
+            },
+            state: crate::tasks::domain::TaskState::Working,
+            summary: None,
+            exit_code: None,
+            created_by: crate::tasks::domain::TaskPrincipal {
+                kind: crate::tasks::domain::PrincipalKind::Device,
+                id: "phone".into(),
+            },
+            created_ms: 0,
+            updated_ms: 0,
+            seq: 1,
+            parent: None,
+            origin: crate::tasks::domain::TaskOrigin::Mcp,
+            label: None,
+            requester_name: None,
+            session_title: None,
+            mentions: Vec::new(),
+            client_ref: None,
+            requester_server_id: None,
+            reopened_ms: None,
+            reopen_count: 0,
+        };
+        let task = state.tasks.insert_for_test(&task).await;
+        state.tasks.assign_run(&task, "o_r").await.unwrap();
         let binding = TokenBinding::Run {
             run_id: "o_r".into(),
-            task_id: "t_run".into(),
+            task_id: task.0.clone(),
             attempt: 1,
             role: "bot".into(),
             agent_id: "qoder".into(),

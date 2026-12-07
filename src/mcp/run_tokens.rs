@@ -23,16 +23,21 @@
 //! - a deleted agent session takes its token and its record with it
 //!   ([`session_deleted`]).
 //!
-//! A row of `run_session_credentials` is in one of these states:
-//! - `token_id` NULL: the session was recorded without a token (one that
-//!   existed before it became a Lead); its next load mints one;
-//! - `token_id` names a live token: the session's current credential;
-//! - `token_id` names a token that is revoked or gone, or is `"ended"`, or
-//!   the attempts ledger says the attempt ended: the attempt ended. While
-//!   the run is live the session is never given a token again, nor the
-//!   shared credential (`session_tokens::session_isolated`);
-//! - `token_id` is `"released"`, or the run is no longer live: the session
-//!   is ordinary again.
+//! Whether a run is live is told afresh at every use ([`run_liveness`]):
+//! `Live` (a phase known to be in progress), `Over` (a finished phase, or
+//! the run is gone) or `Unknown` (anything else, or the store cannot say).
+//! Only `Live` authorises a token. A session of an `Over` run gets the
+//! ordinary credential; one of an `Unknown` run gets no tools.
+//!
+//! A row of `run_session_credentials` (`token_id`):
+//! - NULL: recorded without a token (one that existed before it became a
+//!   Lead); its next load in a live run mints one;
+//! - a token id: the session's current credential; every load in a live run
+//!   replaces it;
+//! - `"ended"`: its attempt ended ([`revoke_attempt`]); a row with an empty
+//!   `agent_id` marks an attempt that ended before any session was recorded;
+//! - `"released"`: its run let go of it ([`revoke_run`]); decided by
+//!   liveness alone, so a run that comes back to life takes it back.
 #![allow(dead_code)]
 
 use std::sync::RwLock;
@@ -90,12 +95,13 @@ fn endpoint() -> Option<String> {
     Some(super::local_url(&listen))
 }
 
-/// The `token_id` of a recorded session whose attempt ended before it was
-/// ever given a token: it names no token, so the row reads as ended.
-const NO_TOKEN_ENDED: &str = "ended";
+/// The `token_id` that marks an attempt ended ([`revoke_attempt`]). It
+/// names no token (token ids are UUIDs).
+const ENDED: &str = "ended";
 
-/// The `token_id` of a recorded session its finished run released
-/// ([`revoke_run`]): it names no token, and the session is ordinary again.
+/// The `token_id` that marks a session its finished run let go of
+/// ([`revoke_run`]). It names no token, decides nothing on its own (liveness
+/// does), and is cleared by the next load of a live run or by [`record`].
 const RELEASED: &str = "released";
 
 /// A `/mcp` caller attributed to a run.
@@ -172,31 +178,80 @@ pub(crate) fn scope_for(binding: &TokenBinding, task: Option<&Task>) -> Option<T
     }
 }
 
-/// SQL that is true while run `run` (an SQL expression) is live: it exists
-/// and its phase is not one that ends a run. The phases are those
-/// `orchestration::attention::finished` reads as done, failed or cancelled;
-/// that module is not reachable from here.
-fn run_live(run: &str) -> String {
-    format!(
-        "EXISTS(SELECT 1 FROM orchestration_runs r WHERE r.id = {run} \
-         AND COALESCE(json_extract(r.state_json, '$.mao_phase'), '') \
-         NOT IN ('approved', 'cancelled', 'failed'))"
-    )
+/// What a run is to the credentials of its sessions, told afresh at every
+/// use and never remembered.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Liveness {
+    /// The run exists and its phase is one known to be in progress.
+    Live,
+    /// The run exists and its phase is one that ends it, or it is gone.
+    Over,
+    /// The phase is missing, not a string or not known to this build, or
+    /// the store could not be read. Never authorised, never released.
+    Unknown,
 }
 
-/// SQL that is true when attempt `attempt` of task `task` (SQL expressions)
-/// has ended in the attempts ledger, or a later attempt of the task began.
-fn attempt_ended(task: &str, attempt: &str) -> String {
-    format!(
-        "EXISTS(SELECT 1 FROM task_attempts a WHERE a.task_id = {task} \
-         AND ((a.n = {attempt} AND a.ended_ms IS NOT NULL) OR a.n > {attempt}))"
-    )
+/// The phases on this branch that mean a run is in progress.
+const LIVE_PHASES: &[&str] = &["coding", "reviewing", "changes_requested"];
+/// The phases on this branch that mean a run is over (those
+/// `orchestration::attention::finished` reads as done, failed or cancelled).
+const OVER_PHASES: &[&str] = &["approved", "cancelled", "failed"];
+
+/// Whether run `run_id` is live, over, or cannot be told. The integration
+/// replaces this body with the shared predicate on `orchestration`.
+pub(crate) fn run_liveness(c: &Connection, run_id: &str) -> Liveness {
+    let stored = c
+        .query_row(
+            "SELECT state_json FROM orchestration_runs WHERE id = ?1",
+            [run_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional();
+    let json = match stored {
+        Ok(None) => return Liveness::Over,
+        Ok(Some(Some(json))) => json,
+        Ok(Some(None)) | Err(_) => return Liveness::Unknown,
+    };
+    let state = serde_json::from_str::<Value>(&json).ok();
+    match state.as_ref().and_then(|state| state["mao_phase"].as_str()) {
+        Some(phase) if LIVE_PHASES.contains(&phase) => Liveness::Live,
+        Some(phase) if OVER_PHASES.contains(&phase) => Liveness::Over,
+        _ => Liveness::Unknown,
+    }
 }
 
-/// SQL that is true when the token a row names is not live: revoked,
-/// expired, gone, or one of the markers (`:now` is the time).
-const TOKEN_DEAD: &str = "(token_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM assistant_tokens t \
-     WHERE t.id = token_id AND t.revoked_ms IS NULL AND t.expires_ms > :now))";
+/// Whether attempt `attempt` of task `task_id` has ended: the attempts
+/// ledger says so (or a later attempt began), or [`revoke_attempt`] marked it.
+fn attempt_ended(c: &Connection, task_id: &str, attempt: u32) -> anyhow::Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_attempts WHERE task_id = ?1 \
+           AND ((n = ?2 AND ended_ms IS NOT NULL) OR n > ?2)) \
+         OR EXISTS(SELECT 1 FROM run_session_credentials WHERE task_id = ?1 \
+           AND attempt = ?2 AND token_id = ?3)",
+        params![task_id, attempt, ENDED],
+        |row| row.get(0),
+    )?)
+}
+
+/// Whether the attempt may hold a token now: its run is live, the attempt
+/// has not ended, and its task exists, is filed under the run, and has not
+/// failed or been cancelled.
+fn attempt_may_act(
+    c: &Connection,
+    run_id: &str,
+    task_id: &str,
+    attempt: u32,
+) -> anyhow::Result<bool> {
+    if run_liveness(c, run_id) != Liveness::Live || attempt_ended(c, task_id, attempt)? {
+        return Ok(false);
+    }
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND run_id = ?2 \
+         AND state NOT IN ('failed', 'cancelled'))",
+        params![task_id, run_id],
+        |row| row.get(0),
+    )?)
+}
 
 /// The task a task-bound or run-bound token acts for, while it may: for a
 /// `Task` binding, `issue::task_authority`; for a `Run` binding, see the
@@ -231,21 +286,14 @@ pub(crate) async fn bound_task(
                 return Ok(None);
             }
             let (run, task_key, attempt) = (run_id.clone(), task_id.clone(), *attempt);
-            let standing = state
+            let acts = state
                 .db
                 .call(move |c| {
-                    Ok(c.query_row(
-                        &format!(
-                            "SELECT {} AND NOT {}",
-                            run_live("?1"),
-                            attempt_ended("?2", "?3")
-                        ),
-                        params![run, task_key, attempt],
-                        |row| row.get::<_, bool>(0),
-                    )?)
+                    Ok(run_liveness(c, &run) == Liveness::Live
+                        && !attempt_ended(c, &task_key, attempt)?)
                 })
                 .await?;
-            Ok(standing.then_some(task))
+            Ok(acts.then_some(task))
         }
         TokenBinding::Pane { .. } | TokenBinding::Agent { .. } | TokenBinding::Runtime { .. } => {
             Ok(None)
@@ -263,12 +311,39 @@ fn servers(url: &str, token: &str) -> Value {
     }])
 }
 
+/// Store a new token for `binding` (a run binding of `agent`) inside `tx`:
+/// only its hash is kept. The token and its id.
+fn insert_token(
+    tx: &rusqlite::Transaction<'_>,
+    binding: &TokenBinding,
+    agent: &str,
+    now: i64,
+) -> anyhow::Result<(String, String)> {
+    let token = crate::generate_token();
+    let token_id = uuid::Uuid::new_v4().to_string();
+    tx.execute(
+        "INSERT INTO assistant_tokens(id, token_hash, binding, owner_key, label, issued_ms, \
+         expires_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            token_id,
+            crate::hash_token(&token),
+            serde_json::to_string(binding)?,
+            binding.owner_key(),
+            format!("{agent}{LABEL_SUFFIX}"),
+            now,
+            NO_EXPIRY as i64,
+        ],
+    )?;
+    Ok((token, token_id))
+}
+
 /// Mint the token for one attempt: the token as issued and the MCP server
-/// entry that carries it. Call it only after `task_id` has been filed under
-/// `run_id` (`TaskService::assign_run`, or inherited from its parent): a
-/// token whose task is not in its run acts for nothing and is revoked at its
-/// first use. Record the session it is handed to with [`record`] as soon as
-/// the session exists, before its first prompt.
+/// entry that carries it. Refused, in the same transaction that stores the
+/// token, unless the run is live, the attempt has not ended, and `task_id`
+/// is filed under `run_id` (`TaskService::assign_run`, or inherited from its
+/// parent) and has not failed or been cancelled: call it after the task is
+/// filed. Record the session it is handed to with [`record`] as soon as the
+/// session exists, before its first prompt.
 pub(crate) async fn mint(
     state: &AppState,
     run_id: &str,
@@ -278,21 +353,47 @@ pub(crate) async fn mint(
     agent_id: &str,
 ) -> anyhow::Result<(IssuedToken, Value)> {
     remember_endpoint(state);
-    let issued = state
-        .mcp_tokens
-        .issue(
-            TokenBinding::Run {
-                run_id: run_id.to_owned(),
-                task_id: task_id.to_owned(),
+    let binding = TokenBinding::Run {
+        run_id: run_id.to_owned(),
+        task_id: task_id.to_owned(),
+        attempt,
+        role: role_text(role),
+        agent_id: agent_id.to_owned(),
+    };
+    let label = format!("{agent_id}{LABEL_SUFFIX}");
+    let (stored, agent) = (binding.clone(), agent_id.to_owned());
+    let (token, token_id) = state
+        .db
+        .call(move |c| {
+            let tx = c.transaction()?;
+            let TokenBinding::Run {
+                run_id,
+                task_id,
                 attempt,
-                role: role_text(role),
-                agent_id: agent_id.to_owned(),
-            },
-            format!("{agent_id}{LABEL_SUFFIX}"),
-            NO_EXPIRY,
-        )
+                ..
+            } = &stored
+            else {
+                unreachable!("a run binding was built above");
+            };
+            anyhow::ensure!(
+                attempt_may_act(&tx, run_id, task_id, *attempt)?,
+                "the run is not live or the attempt has ended"
+            );
+            let minted = insert_token(&tx, &stored, &agent, now_ms() as i64)?;
+            tx.commit()?;
+            Ok(minted)
+        })
         .await?;
-    let servers = servers(&super::local_url(&state.config.listen), &issued.token);
+    let servers = servers(&super::local_url(&state.config.listen), &token);
+    let issued = IssuedToken {
+        token,
+        session: AssistantSession {
+            token_id,
+            binding,
+            label,
+            expires_ms: None,
+        },
+    };
     Ok((issued, servers))
 }
 
@@ -300,11 +401,13 @@ pub(crate) async fn mint(
 /// `TokenBinding::Run`) with token `token_id`, or with none yet (`None`: an
 /// existing session that keeps its shared credential until its next load).
 /// The session is from now on never given the shared credential while the
-/// run is live.
+/// run is live or cannot be told.
 ///
-/// In one transaction: the token the session held before, if another, is
-/// revoked. Refused when the token given is not live, the run is not live,
-/// or the attempt has ended (ledger, or a session of it that ended).
+/// In one transaction: the token the session held before, if another, and
+/// the live tokens of other sessions of the same attempt are revoked; a
+/// released mark is cleared. Refused when the run is not live, the attempt
+/// has ended or its task may not act, or the token given is not live or is
+/// for another binding; the token given is then revoked before it returns.
 pub(crate) async fn record(
     state: &AppState,
     asid: &str,
@@ -321,51 +424,43 @@ pub(crate) async fn record(
     else {
         anyhow::bail!("only a run binding is recorded for a run session");
     };
+    let expected = binding.clone();
     let (asid, token_id) = (asid.to_owned(), token_id.map(str::to_owned));
     state
         .db
         .call(move |c| {
             let tx = c.transaction()?;
             let now = now_ms() as i64;
-            if let Some(token_id) = &token_id {
-                let live: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM assistant_tokens WHERE id = ?1 \
-                     AND revoked_ms IS NULL AND expires_ms > ?2)",
-                    params![token_id, now],
-                    |row| row.get(0),
-                )?;
-                anyhow::ensure!(live, "the token to record is not live");
+            let token_fits = match &token_id {
+                None => true,
+                Some(token_id) => tx
+                    .query_row(
+                        "SELECT binding FROM assistant_tokens WHERE id = ?1 \
+                         AND revoked_ms IS NULL AND expires_ms > ?2",
+                        params![token_id, now],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .and_then(|stored| serde_json::from_str::<TokenBinding>(&stored).ok())
+                    .is_some_and(|stored| stored == expected),
+            };
+            if !token_fits || !attempt_may_act(&tx, &run_id, &task_id, attempt)? {
+                if let Some(token_id) = &token_id {
+                    tx.execute(
+                        "UPDATE assistant_tokens SET revoked_ms = ?1 WHERE id = ?2 \
+                         AND revoked_ms IS NULL",
+                        params![now, token_id],
+                    )?;
+                }
+                tx.commit()?;
+                anyhow::bail!("the run, the attempt or the token cannot be recorded");
             }
-            let refused: bool = tx.query_row(
-                &format!(
-                    "SELECT NOT {} OR {} OR EXISTS(SELECT 1 FROM run_session_credentials \
-                     WHERE task_id = :task AND attempt = :attempt AND {TOKEN_DEAD})",
-                    run_live(":run"),
-                    attempt_ended(":task", ":attempt"),
-                ),
-                rusqlite::named_params! {
-                    ":run": run_id, ":task": task_id, ":attempt": attempt, ":now": now,
-                },
-                |row| row.get(0),
+            tx.execute(
+                "UPDATE assistant_tokens SET revoked_ms = ?1 WHERE revoked_ms IS NULL \
+                 AND id IS NOT ?6 AND id IN (SELECT token_id FROM run_session_credentials \
+                   WHERE (agent_id = ?2 AND asid = ?3) OR (task_id = ?4 AND attempt = ?5))",
+                params![now, agent_id, asid, task_id, attempt, token_id],
             )?;
-            anyhow::ensure!(!refused, "the run or the attempt has ended");
-            let previous: Option<String> = tx
-                .query_row(
-                    "SELECT token_id FROM run_session_credentials \
-                     WHERE agent_id = ?1 AND asid = ?2",
-                    params![agent_id, asid],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .flatten();
-            if let Some(previous) = previous.filter(|previous| Some(previous) != token_id.as_ref())
-            {
-                tx.execute(
-                    "UPDATE assistant_tokens SET revoked_ms = ?1 WHERE id = ?2 \
-                     AND revoked_ms IS NULL",
-                    params![now, previous],
-                )?;
-            }
             tx.execute(
                 "INSERT INTO run_session_credentials(agent_id, asid, run_id, task_id, attempt, \
                  role, token_id, created_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
@@ -380,18 +475,18 @@ pub(crate) async fn record(
         .await
 }
 
-/// Whether session `asid` of `agent_id` is recorded for a live run and not
-/// released. Such a session never gets the agent's shared credential.
+/// Whether session `asid` of `agent_id` is recorded for a run that is live
+/// or cannot be told. Such a session never gets the agent's shared
+/// credential; a session of a run that is over is ordinary again.
 pub(crate) fn recorded(c: &Connection, agent_id: &str, asid: &str) -> anyhow::Result<bool> {
-    Ok(c.query_row(
-        &format!(
-            "SELECT EXISTS(SELECT 1 FROM run_session_credentials s WHERE s.agent_id = ?1 \
-             AND s.asid = ?2 AND s.token_id IS NOT ?3 AND {})",
-            run_live("s.run_id")
-        ),
-        params![agent_id, asid, RELEASED],
-        |row| row.get::<_, bool>(0),
-    )?)
+    let run: Option<String> = c
+        .query_row(
+            "SELECT run_id FROM run_session_credentials WHERE agent_id = ?1 AND asid = ?2",
+            params![agent_id, asid],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(run.is_some_and(|run| run_liveness(c, &run) != Liveness::Over))
 }
 
 /// The session `(agent_id, asid)` token `token_id` was handed to.
@@ -431,11 +526,18 @@ pub(crate) async fn caller_session(
 /// The live run tokens a `WHERE` clause over the binding's JSON picks.
 const LIVE_RUN_TOKEN: &str = "revoked_ms IS NULL AND json_extract(binding, '$.kind') = 'run'";
 
-/// End `task_id`'s attempt `attempt`: revoke every live token of it, each by
-/// its id (never by owner key, which every attempt of a Lead shares), and
-/// mark its recorded sessions ended, in one transaction, so a reload cannot
-/// slip a new token in between. The sessions' records stay: while the run is
-/// live they are given neither a run token nor the shared credential again.
+/// The `agent_id` of the row that marks an attempt ended when no session of
+/// it was recorded; no agent has an empty kind.
+const ATTEMPT_MARK_AGENT: &str = "";
+
+/// End `task_id`'s attempt `attempt` for good: revoke every live token of it,
+/// each by its id (never by owner key, which every attempt of a Lead
+/// shares), mark its recorded sessions ended, and leave a mark for the
+/// attempt itself even when no session was recorded yet, all in one
+/// transaction. From then on [`mint`], [`record`] and every load refuse the
+/// attempt, and while the run is live its sessions are given neither a run
+/// token nor the shared credential. End the attempt in the attempts ledger
+/// before, or together with, this call.
 pub(crate) async fn revoke_attempt(
     state: &AppState,
     task_id: &str,
@@ -446,18 +548,33 @@ pub(crate) async fn revoke_attempt(
         .db
         .call(move |c| {
             let tx = c.transaction()?;
+            let now = now_ms() as i64;
             tx.execute(
                 &format!(
                     "UPDATE assistant_tokens SET revoked_ms = ?1 WHERE {LIVE_RUN_TOKEN} \
                      AND json_extract(binding, '$.task_id') = ?2 \
                      AND json_extract(binding, '$.attempt') = ?3"
                 ),
-                params![now_ms() as i64, task_id, attempt],
+                params![now, task_id, attempt],
             )?;
             tx.execute(
                 "UPDATE run_session_credentials SET token_id = ?3 \
-                 WHERE task_id = ?1 AND attempt = ?2 AND token_id IS NULL",
-                params![task_id, attempt, NO_TOKEN_ENDED],
+                 WHERE task_id = ?1 AND attempt = ?2",
+                params![task_id, attempt, ENDED],
+            )?;
+            tx.execute(
+                "INSERT INTO run_session_credentials(agent_id, asid, run_id, task_id, attempt, \
+                 role, token_id, created_ms) VALUES(?1, ?2, \
+                 COALESCE((SELECT run_id FROM tasks WHERE id = ?3), ''), ?3, ?4, '', ?5, ?6) \
+                 ON CONFLICT(agent_id, asid) DO NOTHING",
+                params![
+                    ATTEMPT_MARK_AGENT,
+                    format!("attempt:{task_id}:{attempt}"),
+                    task_id,
+                    attempt,
+                    ENDED,
+                    now
+                ],
             )?;
             tx.commit()?;
             Ok(())
@@ -465,11 +582,13 @@ pub(crate) async fn revoke_attempt(
         .await
 }
 
-/// The run has finished: revoke every live token of it, each by its id, and
-/// release its sessions to the ordinary credential (their records are kept,
-/// marked released, so the agent driver knows to drop what it cached for
-/// them), in one transaction. A session of a run that is no longer live is
-/// released anyway; this makes it immediate. How many tokens were revoked.
+/// The run has finished: revoke every live token of it, each by its id, in
+/// one transaction, and mark its sessions released. A session of a run that
+/// is over gets the ordinary credential at its next load, whether or not
+/// this was called; the mark only says the run let go of it. If the run
+/// comes back to life, a session whose attempt has not ended is given a
+/// fresh run token at its next load, and the mark is cleared. How many
+/// tokens were revoked.
 pub(crate) async fn revoke_run(state: &AppState, run_id: &str) -> anyhow::Result<usize> {
     let run_id = run_id.to_owned();
     state
@@ -484,8 +603,9 @@ pub(crate) async fn revoke_run(state: &AppState, run_id: &str) -> anyhow::Result
                 params![now_ms() as i64, run_id],
             )?;
             tx.execute(
-                "UPDATE run_session_credentials SET token_id = ?2 WHERE run_id = ?1",
-                params![run_id, RELEASED],
+                "UPDATE run_session_credentials SET token_id = ?2 \
+                 WHERE run_id = ?1 AND token_id IS NOT ?3",
+                params![run_id, RELEASED, ENDED],
             )?;
             tx.commit()?;
             Ok(revoked)
@@ -519,25 +639,25 @@ pub(crate) async fn session_deleted(state: &AppState, agent_id: &str, asid: &str
     }
 }
 
-/// What a session being (re)started is to the run credentials.
-#[derive(Debug, PartialEq)]
+/// What a session being (re)started is to the run credentials. No `Debug`:
+/// [`RunSession::Fresh`] carries a token.
 pub(crate) enum RunSession {
     /// Not a run session: the agent driver's ordinary rules apply.
     NotRun,
-    /// It was a run session; its run released it or is no longer live. Drop
-    /// anything cached for it, then the ordinary rules apply.
+    /// A session of a run that is over. Drop anything cached for it, then
+    /// the ordinary rules apply.
     Released,
-    /// A session of a live run that may not have tools: its attempt ended,
-    /// the gateway's address is not known yet, or the store cannot answer.
-    /// It gets none, cached or not.
+    /// A session that may not have tools: its run cannot be told, its
+    /// attempt ended or its task may not act, the gateway's address is not
+    /// known yet, or the store cannot answer. It gets none, cached or not.
     NoTools,
-    /// A live run session: its fresh MCP server entry. Nothing is cached.
+    /// A session of a live run: its fresh MCP server entry. Nothing is cached.
     Fresh(Value),
 }
 
 /// For session `asid` of `agent` being (re)started: see [`RunSession`]. A
-/// live run session gets a fresh token for its recorded attempt, and the one
-/// it held before is revoked, in one transaction.
+/// session of a live run gets a fresh token for its recorded attempt, and
+/// the one it held before is revoked, in one transaction.
 pub(crate) async fn session_servers(db: &SqliteStore, agent: &str, asid: &str) -> RunSession {
     let url = endpoint();
     let can_mint = url.is_some();
@@ -559,8 +679,8 @@ pub(crate) async fn session_servers(db: &SqliteStore, agent: &str, asid: &str) -
 
 /// For session `asid` of `agent` being (re)started: a fresh token for its
 /// recorded attempt and the MCP server entry that carries it, revoking the
-/// token it held before. `None` when it is not a live run session or may not
-/// have tools ([`session_servers`] tells which).
+/// token it held before. `None` when it is not a session of a live run or
+/// may not have tools ([`session_servers`] tells which).
 pub(crate) async fn servers_for_session(
     db: &SqliteStore,
     agent: &str,
@@ -579,24 +699,18 @@ enum Rotated {
     Token(String),
 }
 
-/// In one transaction: tell what the session is, and for a live run session
-/// (when `can_mint`) mint its next token, revoke the one before and record
-/// the new one. The token itself is returned once.
+/// In one transaction: tell what the session is, and for a session of a live
+/// run whose attempt may act (when `can_mint`) mint its next token, revoke
+/// the one before and record the new one, which clears a released mark. The
+/// token itself is returned once.
 fn rotate(c: &mut Connection, agent: &str, asid: &str, can_mint: bool) -> anyhow::Result<Rotated> {
     let tx = c.transaction()?;
     let now = now_ms() as i64;
     let row = tx
         .query_row(
-            &format!(
-                "SELECT run_id, task_id, attempt, role, token_id, \
-                 token_id IS :released OR NOT {}, {TOKEN_DEAD} OR {} \
-                 FROM run_session_credentials WHERE agent_id = :agent AND asid = :asid",
-                run_live("run_id"),
-                attempt_ended("task_id", "attempt"),
-            ),
-            rusqlite::named_params! {
-                ":agent": agent, ":asid": asid, ":released": RELEASED, ":now": now,
-            },
+            "SELECT run_id, task_id, attempt, role, token_id FROM run_session_credentials \
+             WHERE agent_id = ?1 AND asid = ?2",
+            params![agent, asid],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -604,19 +718,19 @@ fn rotate(c: &mut Connection, agent: &str, asid: &str, can_mint: bool) -> anyhow
                     row.get::<_, u32>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, Option<String>>(4)?,
-                    row.get::<_, bool>(5)?,
-                    row.get::<_, bool>(6)?,
                 ))
             },
         )
         .optional()?;
-    let Some((run_id, task_id, attempt, role, previous, released, ended)) = row else {
+    let Some((run_id, task_id, attempt, role, previous)) = row else {
         return Ok(Rotated::NotRun);
     };
-    if released {
-        return Ok(Rotated::Released);
+    match run_liveness(&tx, &run_id) {
+        Liveness::Over => return Ok(Rotated::Released),
+        Liveness::Unknown => return Ok(Rotated::NoTools),
+        Liveness::Live => {}
     }
-    if ended || !can_mint {
+    if !can_mint || !attempt_may_act(&tx, &run_id, &task_id, attempt)? {
         return Ok(Rotated::NoTools);
     }
     let binding = TokenBinding::Run {
@@ -626,21 +740,7 @@ fn rotate(c: &mut Connection, agent: &str, asid: &str, can_mint: bool) -> anyhow
         role,
         agent_id: agent.to_owned(),
     };
-    let token = crate::generate_token();
-    let token_id = uuid::Uuid::new_v4().to_string();
-    tx.execute(
-        "INSERT INTO assistant_tokens(id, token_hash, binding, owner_key, label, issued_ms, \
-         expires_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
-            token_id,
-            crate::hash_token(&token),
-            serde_json::to_string(&binding)?,
-            binding.owner_key(),
-            format!("{agent}{LABEL_SUFFIX}"),
-            now,
-            NO_EXPIRY as i64,
-        ],
-    )?;
+    let (token, token_id) = insert_token(&tx, &binding, agent, now)?;
     if let Some(previous) = previous {
         tx.execute(
             "UPDATE assistant_tokens SET revoked_ms = ?1 WHERE id = ?2 AND revoked_ms IS NULL",

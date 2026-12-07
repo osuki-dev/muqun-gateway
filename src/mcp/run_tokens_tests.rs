@@ -202,6 +202,42 @@ async fn run_task(
     id
 }
 
+/// Move `task` to `to`, as its run would.
+async fn move_task(state: &AppState, task: &TaskId, to: TaskState) {
+    state
+        .tasks
+        .move_to(
+            task,
+            TaskChange {
+                to,
+                source: "test".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// A run token for `task` stored as is, with none of `mint`'s checks.
+async fn raw_token(state: &AppState, run_id: &str, task: &TaskId, attempt: u32) -> String {
+    state
+        .mcp_tokens
+        .issue(
+            TokenBinding::Run {
+                run_id: run_id.into(),
+                task_id: task.0.clone(),
+                attempt,
+                role: "lead".into(),
+                agent_id: AGENT.into(),
+            },
+            "claude (run session)".into(),
+            crate::mcp::tokens::NO_EXPIRY,
+        )
+        .await
+        .unwrap()
+        .token
+}
+
 /// Mint attempt `attempt`'s token for `task` and record it as handed to
 /// `asid`. Returns the token and its id.
 async fn handed(
@@ -416,8 +452,9 @@ async fn a_reopened_lead_task_keeps_its_credential() {
             "{task_state:?}"
         );
     }
-    let lead = run_task(&state, "lead-asid", TaskState::Cancelled, 0).await;
+    let lead = run_task(&state, "lead-asid", TaskState::Working, 0).await;
     let (token, _) = handed(&state, &lead, 1, Role::Lead, "lead-asid").await;
+    move_task(&state, &lead, TaskState::Cancelled).await;
     let (status, _) = tools(&state, &token).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(!live(&state, &token).await);
@@ -586,13 +623,13 @@ async fn the_sweep_revokes_run_tokens_whose_task_is_over() {
     let (lead_token, _) = handed(&state, &lead, 1, Role::Lead, "lead-asid").await;
     let done = run_task(&state, "done-asid", TaskState::Done, 0).await;
     let (done_token, _) = handed(&state, &done, 1, Role::Bot, "done-asid").await;
-    let failed = run_task(&state, "failed-asid", TaskState::Failed, 0).await;
+    let failed = run_task(&state, "failed-asid", TaskState::Working, 0).await;
     let (failed_token, _) = handed(&state, &failed, 1, Role::Bot, "failed-asid").await;
-    let cancelled = run_task(&state, "cancelled-asid", TaskState::Cancelled, 0).await;
+    move_task(&state, &failed, TaskState::Failed).await;
+    let cancelled = run_task(&state, "cancelled-asid", TaskState::Working, 0).await;
     let (cancelled_token, _) = handed(&state, &cancelled, 1, Role::Bot, "cancelled-asid").await;
-    let (elsewhere, _) = mint(&state, "o_another-run", &lead.0, 1, Role::Lead, AGENT)
-        .await
-        .unwrap();
+    move_task(&state, &cancelled, TaskState::Cancelled).await;
+    let elsewhere = raw_token(&state, "o_another-run", &lead, 1).await;
     // The attempts ledger says attempt 1 of this task ended.
     let ended = run_task(&state, "ended-asid", TaskState::Working, 0).await;
     let (ended_token, _) = handed(&state, &ended, 1, Role::Bot, "ended-asid").await;
@@ -618,7 +655,7 @@ async fn the_sweep_revokes_run_tokens_whose_task_is_over() {
     );
     assert!(!live(&state, &failed_token).await);
     assert!(!live(&state, &cancelled_token).await);
-    assert!(!live(&state, &elsewhere.token).await, "not that run's task");
+    assert!(!live(&state, &elsewhere).await, "not that run's task");
     assert!(!live(&state, &ended_token).await, "its attempt ended");
 
     set_phase(&state, RUN, "approved").await;
@@ -634,6 +671,7 @@ async fn a_finished_run_releases_its_sessions() {
     let lead = run_task(&state, "lead-asid", TaskState::Working, 0).await;
     let (token, _) = handed(&state, &lead, 1, Role::Lead, "lead-asid").await;
     assert!(isolated(&state, "lead-asid").await);
+    set_phase(&state, RUN, "approved").await;
     assert_eq!(revoke_run(&state, RUN).await.unwrap(), 1);
     assert!(!live(&state, &token).await);
     assert!(!isolated(&state, "lead-asid").await);
@@ -677,10 +715,11 @@ async fn a_finished_runs_lead_credential_is_refused() {
         })
         .await
         .unwrap();
-    let (issued, _) = mint(&state, gone, &task.0, 1, Role::Lead, AGENT)
+    assert!(mint(&state, gone, &task.0, 1, Role::Lead, AGENT)
         .await
-        .unwrap();
-    let (status, _) = tools(&state, &issued.token).await;
+        .is_err());
+    let token = raw_token(&state, gone, &task, 1).await;
+    let (status, _) = tools(&state, &token).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "a missing run");
 }
 
@@ -751,7 +790,46 @@ async fn record_never_leaves_a_second_live_token() {
     assert!(record(&state, "another-asid", &binding, None)
         .await
         .is_err());
-    let (issued, _) = mint(&state, RUN, &lead.0, 1, Role::Lead, AGENT)
+    assert_eq!(
+        servers_for_session(&state.db, AGENT, "lead-asid").await,
+        None
+    );
+}
+
+/// Ruling C: an ended attempt never gets a live token again. `mint` refuses
+/// it even when no session of it was ever recorded, and a `record` that is
+/// refused revokes the token it was given.
+#[tokio::test]
+async fn an_ended_attempt_never_gets_a_live_token_again() {
+    let state = with_agent().await;
+    let lead = run_task(&state, "lead-asid", TaskState::Working, 0).await;
+    let (unrecorded, _) = mint(&state, RUN, &lead.0, 1, Role::Lead, AGENT)
+        .await
+        .unwrap();
+    revoke_attempt(&state, &lead.0, 1).await.unwrap();
+    assert!(!live(&state, &unrecorded.token).await);
+    assert!(
+        mint(&state, RUN, &lead.0, 1, Role::Lead, AGENT)
+            .await
+            .is_err(),
+        "the same attempt is not minted again"
+    );
+
+    // The ledger ends attempt 2 between its mint and its record.
+    let (issued, _) = mint(&state, RUN, &lead.0, 2, Role::Lead, AGENT)
+        .await
+        .unwrap();
+    let id = lead.0.clone();
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "INSERT INTO task_attempts(task_id, n, agent, started_ms, ended_ms, end_reason) \
+                 VALUES(?1, 2, 'claude', 0, 1, 'takeover')",
+                [id],
+            )?;
+            Ok(())
+        })
         .await
         .unwrap();
     assert!(record(
@@ -762,10 +840,95 @@ async fn record_never_leaves_a_second_live_token() {
     )
     .await
     .is_err());
+    assert!(
+        !live(&state, &issued.token).await,
+        "the refused token is revoked"
+    );
+    let (status, _) = tools(&state, &issued.token).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // A token recorded against another attempt's binding is refused too.
+    let (third, _) = mint(&state, RUN, &lead.0, 3, Role::Lead, AGENT)
+        .await
+        .unwrap();
+    let other = TokenBinding::Run {
+        run_id: RUN.into(),
+        task_id: lead.0.clone(),
+        attempt: 4,
+        role: "lead".into(),
+        agent_id: AGENT.into(),
+    };
+    assert!(
+        record(&state, "lead-asid", &other, Some(&third.session.token_id))
+            .await
+            .is_err()
+    );
+    assert!(!live(&state, &third.token).await);
+}
+
+/// Ruling B: a run that failed and was let go of comes back to life with a
+/// rework; its Lead's session is loaded with a run credential again, never
+/// the ordinary entry, and the token is served.
+#[tokio::test]
+async fn a_reworked_run_gives_its_sessions_run_credentials_again() {
+    let state = with_agent().await;
+    let lead = run_task(&state, "lead-asid", TaskState::Working, 0).await;
+    let (token, _) = handed(&state, &lead, 1, Role::Lead, "lead-asid").await;
+
+    set_phase(&state, RUN, "failed").await;
+    revoke_run(&state, RUN).await.unwrap();
+    assert!(!live(&state, &token).await);
     assert_eq!(
         servers_for_session(&state.db, AGENT, "lead-asid").await,
         None
     );
+    assert!(!isolated(&state, "lead-asid").await, "ordinary while over");
+
+    set_phase(&state, RUN, "coding").await;
+    assert!(
+        isolated(&state, "lead-asid").await,
+        "never the ordinary entry"
+    );
+    let servers = servers_for_session(&state.db, AGENT, "lead-asid").await;
+    let fresh = token_of(&servers.expect("a run entry again"));
+    let (status, names) = tools(&state, &fresh).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(names.iter().any(|n| n == "tasks.delegate"));
+}
+
+/// Ruling A: a phase this build does not know is neither live nor over. The
+/// token is refused and the session gets no tools at all, not the ordinary
+/// entry; so does a run whose phase is missing.
+#[tokio::test]
+async fn an_unknown_phase_refuses_the_token_and_gives_no_tools() {
+    let state = with_agent().await;
+    let lead = run_task(&state, "lead-asid", TaskState::Working, 0).await;
+    let (token, _) = handed(&state, &lead, 1, Role::Lead, "lead-asid").await;
+    set_phase(&state, RUN, "merging").await;
+    let (status, _) = tools(&state, &token).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        servers_for_session(&state.db, AGENT, "lead-asid").await,
+        None
+    );
+    assert!(isolated(&state, "lead-asid").await, "no ordinary entry");
+
+    state
+        .db
+        .call(|c| {
+            c.execute(
+                "UPDATE orchestration_runs SET state_json = json_remove(state_json, '$.mao_phase')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        servers_for_session(&state.db, AGENT, "lead-asid").await,
+        None
+    );
+    assert!(isolated(&state, "lead-asid").await, "a missing phase");
 }
 
 /// A run token whose role this build cannot read acts for nothing.
