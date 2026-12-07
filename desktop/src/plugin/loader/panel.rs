@@ -194,6 +194,20 @@ impl ExternalPlugin {
         if let Ok(path) = std::env::current_exe() {
             command.env("MUQUN_DESKTOP_EXECUTABLE", path);
         }
+        if let Some(data_dir) = crate::plugin::packages::plugin_data_dir(self.id) {
+            command.env("MUQUN_PLUGIN_DATA_DIR", data_dir);
+        }
+        command.env_remove("MUQUN_GATEWAY_BRIDGE_URL");
+        command.env_remove("MUQUN_GATEWAY_BRIDGE_TOKEN");
+        if self.manifest.gateway_bridge {
+            if let Some(bridge) = crate::plugin::gateway_bridge::shared() {
+                command.env("MUQUN_GATEWAY_BRIDGE_URL", bridge.base_url());
+                command.env(
+                    "MUQUN_GATEWAY_BRIDGE_TOKEN",
+                    bridge.issue_token(Duration::from_secs(24 * 60 * 60)),
+                );
+            }
+        }
         let context = crate::plugin::context::web_context(s, true);
         command.env(
             "MUQUN_PLUGIN_CONTEXT",

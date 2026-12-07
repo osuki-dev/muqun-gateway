@@ -140,6 +140,19 @@ fn install_source(input: &str) -> Result<String> {
 const SDK_NAME: &str = "@muqun/desktop";
 const PROJECT: &str = r#"{"private":true,"dependencies":{"@muqun/desktop":"file:./sdk"}}"#;
 
+/// Persistent per-plugin data directory (`MUQUN_PLUGIN_DATA_DIR`), preserved across package updates.
+pub fn plugin_data_dir(plugin_id: &str) -> Option<PathBuf> {
+    if !valid_name(plugin_id) {
+        return None;
+    }
+    let safe_key = plugin_id.replace('/', "__");
+    let dir = dirs::data_dir()?
+        .join("muqun-desktop/plugin-data")
+        .join(safe_key);
+    fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
 fn write_sdk(stage: &Path) -> Result<()> {
     let sdk = stage.join("sdk");
     fs::create_dir(&sdk)?;
@@ -147,6 +160,14 @@ fn write_sdk(stage: &Path) -> Result<()> {
     fs::write(
         sdk.join("webview-context.ts"),
         include_bytes!("../../sdk/webview-context.ts"),
+    )?;
+    fs::write(
+        sdk.join("manifest.ts"),
+        include_bytes!("../../sdk/manifest.ts"),
+    )?;
+    fs::write(
+        sdk.join("testing.ts"),
+        include_bytes!("../../sdk/testing.ts"),
     )?;
     let mut manifest: serde_json::Map<String, serde_json::Value> =
         serde_json::from_slice(include_bytes!("../../sdk/package.json"))?;

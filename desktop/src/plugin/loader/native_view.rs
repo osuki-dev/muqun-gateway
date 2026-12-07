@@ -12,10 +12,81 @@ pub(super) struct SelectOption {
     selected: bool,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct KeyValueItem {
+    label: String,
+    value: String,
+    #[serde(default)]
+    tone: Option<Tone>,
+    #[serde(default)]
+    mono: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct EmptyStateAction {
+    label: String,
+    action: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct SelectFieldOption {
+    value: String,
+    label: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct StatusBadgePayload {
+    pub(super) text: String,
+    #[serde(default)]
+    pub(super) tone: Tone,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub(super) enum ViewEffect {
+    Toast {
+        title: String,
+        #[serde(default)]
+        detail: Option<String>,
+        #[serde(default)]
+        level: Option<String>,
+    },
+    CopyText {
+        text: String,
+    },
+    OpenExternalUrl {
+        url: String,
+    },
+    OpenFile {
+        path: String,
+        #[serde(default)]
+        line: Option<u32>,
+    },
+    OpenTerminal {
+        entry: String,
+    },
+    StatusBadge {
+        #[serde(default)]
+        badge: Option<StatusBadgePayload>,
+    },
+    AppendDraft {
+        text: String,
+    },
+    PrefillNewSession {
+        prompt: String,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+    },
+}
+
 #[derive(Deserialize)]
 pub(super) struct Response {
     pub version: u16,
     pub view: Node,
+    #[serde(default)]
+    pub effects: Vec<ViewEffect>,
 }
 
 #[derive(Deserialize)]
@@ -83,6 +154,44 @@ pub(super) enum Node {
     },
     Heading {
         text: String,
+        #[serde(default)]
+        tone: Option<Tone>,
+        #[serde(default)]
+        level: Option<u8>,
+    },
+    Divider {
+        #[serde(default)]
+        tone: Option<Tone>,
+    },
+    CodeBlock {
+        code: String,
+        #[serde(default)]
+        language: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default, rename = "maxHeight")]
+        max_height: Option<f32>,
+    },
+    KeyValue {
+        items: Vec<KeyValueItem>,
+    },
+    EmptyState {
+        title: String,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        action: Option<EmptyStateAction>,
+    },
+    LinkButton {
+        label: String,
+        #[serde(default)]
+        href: Option<String>,
+        #[serde(default)]
+        file: Option<String>,
+        #[serde(default)]
+        line: Option<u32>,
+        #[serde(flatten)]
+        presentation: ButtonPresentation,
     },
     Markdown {
         text: String,
@@ -204,15 +313,16 @@ pub(super) enum Axis {
     Vertical,
 }
 
-#[derive(Clone, Copy, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub(super) enum Tone {
+pub(crate) enum Tone {
     #[default]
     Muted,
     Accent,
     Info,
     Success,
     Warning,
+    Danger,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -251,13 +361,14 @@ fn avatar_size() -> f32 {
     25.0
 }
 
-fn tone_color(k: &rune_kit::Kit, tone: Tone) -> rune::Color {
+pub(crate) fn tone_color(k: &rune_kit::Kit, tone: Tone) -> rune::Color {
     match tone {
         Tone::Muted => k.c.text_muted,
         Tone::Accent => k.c.text_accent,
         Tone::Info => k.c.info.icon,
         Tone::Success => k.c.success.icon,
         Tone::Warning => k.c.warning.icon,
+        Tone::Danger => k.c.danger.icon,
     }
 }
 
@@ -324,6 +435,45 @@ pub(super) enum Field {
         #[serde(default)]
         placeholder: String,
     },
+    #[serde(rename = "checkboxfield")]
+    Checkbox {
+        name: String,
+        label: String,
+        #[serde(default)]
+        checked: bool,
+        #[serde(default)]
+        description: Option<String>,
+    },
+    #[serde(rename = "selectfield")]
+    Select {
+        name: String,
+        label: String,
+        #[serde(default)]
+        value: String,
+        options: Vec<SelectFieldOption>,
+    },
+}
+
+impl Field {
+    fn name_and_initial(&self) -> (&str, String) {
+        match self {
+            Self::Text { name, value, .. } => (name, value.clone()),
+            Self::Checkbox { name, checked, .. } => (name, checked.to_string()),
+            Self::Select {
+                name,
+                value,
+                options,
+                ..
+            } => {
+                let initial = if !value.is_empty() && options.iter().any(|o| o.value == *value) {
+                    value.clone()
+                } else {
+                    options.first().map(|o| o.value.clone()).unwrap_or_default()
+                };
+                (name, initial)
+            }
+        }
+    }
 }
 
 impl Node {
@@ -433,6 +583,36 @@ impl Node {
                     }
                     None
                 }
+                Self::CodeBlock { max_height, .. } => {
+                    if max_height.is_some_and(|value| !bounded(value, 32.0, 2048.0)) {
+                        return Err(invalid("Native codeblock height exceeds its limit"));
+                    }
+                    None
+                }
+                Self::LinkButton {
+                    href,
+                    file,
+                    presentation,
+                    ..
+                } => {
+                    if href.as_deref().is_none_or(|s| s.trim().is_empty())
+                        && file.as_deref().is_none_or(|s| s.trim().is_empty())
+                    {
+                        return Err(invalid(
+                            "Native linkbutton requires an HTTP(S) href or workspace file",
+                        ));
+                    }
+                    if presentation
+                        .width
+                        .is_some_and(|value| !bounded(value, 1.0, 4096.0))
+                        || presentation
+                            .height
+                            .is_some_and(|value| !bounded(value, 1.0, 4096.0))
+                    {
+                        return Err(invalid("Native linkbutton dimensions exceed their limits"));
+                    }
+                    None
+                }
                 _ => None,
             };
             if let Some(key) = key {
@@ -456,12 +636,19 @@ impl Node {
                 Self::Form {
                     action, children, ..
                 } => {
-                    for Field::Text { name, value, .. } in children {
-                        if name.is_empty()
+                    if action.trim().is_empty() {
+                        return Err(ScriptFailure {
+                            reason: Outcome::InvalidResponse,
+                            detail: "Form requires a nonempty action".into(),
+                        });
+                    }
+                    for child in children {
+                        let (name, initial) = child.name_and_initial();
+                        if name.trim().is_empty()
                             || fields
                                 .insert(
-                                    (action.clone(), name.clone()),
-                                    rune::TextEdit::new(value.clone()),
+                                    (action.clone(), name.to_owned()),
+                                    rune::TextEdit::new(initial),
                                 )
                                 .is_some()
                         {
@@ -823,11 +1010,235 @@ impl Node {
                 }
                 label
             }
-            Self::Heading { text: value } => text(value.clone())
-                .selectable(true)
-                .font(k.ty.body_medium)
-                .color(k.c.text_accent)
-                .wrap(),
+            Self::Heading {
+                text: value,
+                tone,
+                level,
+            } => {
+                let font = match level.unwrap_or(2) {
+                    1 => rune::TextStyle {
+                        size: k.ty.body_medium.size + 3.0,
+                        line_height: k.ty.body_medium.line_height + 4.0,
+                        ..k.ty.body_medium
+                    },
+                    3 => k.ty.ui_medium,
+                    _ => k.ty.body_medium,
+                };
+                text(value.clone())
+                    .selectable(true)
+                    .font(font)
+                    .color(tone.map_or(k.c.text_accent, |t| tone_color(k, t)))
+                    .wrap()
+            }
+            Self::Divider { tone } => el().w_full().h(1.0).fill(k.alpha(
+                tone.map_or(k.c.border_weak, |t| tone_color(k, t)),
+                if tone.is_some() { 0.45 } else { 0.85 },
+            )),
+            Self::CodeBlock {
+                code,
+                language,
+                label,
+                max_height,
+            } => {
+                let lang = ctx.s.cfg.general.language;
+                let copy_label = tr_ref(lang, "Copy");
+                let copied_toast = tr_ref(lang, "Copied to clipboard").to_owned();
+                let copy_payload = code.clone();
+                let mut header = row()
+                    .w_full()
+                    .px(10.0)
+                    .py(5.0)
+                    .gap(8.0)
+                    .center_y()
+                    .fill(k.alpha(k.c.layer_02, 0.55));
+                if let Some(title) = label.as_deref().filter(|s| !s.trim().is_empty()) {
+                    header = header.child(
+                        text(title)
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base)
+                            .truncate(),
+                    );
+                }
+                if let Some(code_lang) = language.as_deref().filter(|s| !s.trim().is_empty()) {
+                    header =
+                        header.child(text(code_lang).font(k.ty.caption()).color(k.c.text_muted));
+                }
+                header = header.child(el().grow(1.0)).child(
+                    Button::new(copy_label)
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut UiState, tx: &mut rune::Tx| {
+                            tx.copy(copy_payload.clone());
+                            s.status = copied_toast.clone();
+                        })
+                        .build(k),
+                );
+                let code_el = col().w_full().px(12.0).py(10.0).child(
+                    text(code.clone())
+                        .selectable(true)
+                        .font(k.ty.mono)
+                        .color(k.c.text_base)
+                        .wrap(),
+                );
+                let body = if let Some(limit) = max_height {
+                    col()
+                        .w_full()
+                        .max_h(*limit)
+                        .min_h(0.0)
+                        .child(code_el)
+                        .scroll(rune::ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .scroll_bar(k)
+                } else {
+                    code_el
+                };
+                col()
+                    .w_full()
+                    .min_w(0.0)
+                    .radius(k.radius.md)
+                    .clip_rounded(k.radius.md)
+                    .fill(k.alpha(k.c.layer_01, if k.dark { 0.35 } else { 0.55 }))
+                    .border(1.0, k.c.border_weak)
+                    .child(header)
+                    .child(body)
+            }
+            Self::KeyValue { items } => items.iter().fold(
+                col().w_full().min_w(0.0).gap(6.0),
+                |acc,
+                 KeyValueItem {
+                     label,
+                     value,
+                     tone,
+                     mono,
+                 }| {
+                    let mut val = text(value.clone())
+                        .selectable(true)
+                        .color(tone.map_or(k.c.text_base, |t| tone_color(k, t)))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .wrap();
+                    if *mono {
+                        val = val.font(k.ty.mono);
+                    }
+                    acc.child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(12.0)
+                            .items_start()
+                            .child(
+                                text(label.clone())
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_muted)
+                                    .w(132.0)
+                                    .min_w(96.0)
+                                    .truncate(),
+                            )
+                            .child(val),
+                    )
+                },
+            ),
+            Self::EmptyState {
+                title,
+                description,
+                action,
+            } => {
+                let mut card = col()
+                    .w_full()
+                    .min_w(0.0)
+                    .px(18.0)
+                    .py(20.0)
+                    .gap(8.0)
+                    .items_center()
+                    .radius(k.radius.md)
+                    .fill(k.alpha(k.c.layer_01, 0.24))
+                    .border(1.0, k.alpha(k.c.border_weak, 0.6))
+                    .child(
+                        text(title.clone())
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base)
+                            .wrap(),
+                    );
+                if let Some(desc) = description.as_deref().filter(|s| !s.trim().is_empty()) {
+                    card = card.child(
+                        text(desc.to_owned())
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .wrap(),
+                    );
+                }
+                if let Some(act) = action {
+                    card = card.child(
+                        Node::Button {
+                            label: act.label.clone(),
+                            action: act.action.clone(),
+                            presentation: ButtonPresentation {
+                                size: Some(ButtonSize::Small),
+                                ..ButtonPresentation::default()
+                            },
+                        }
+                        .render_child(ctx, id, false, layer),
+                    );
+                }
+                card
+            }
+            Self::LinkButton {
+                label,
+                href,
+                file,
+                line,
+                presentation,
+            } => {
+                let href = href.clone();
+                let file = file.clone();
+                let line = *line;
+                let mut button = Button::new(label.clone())
+                    .variant(
+                        if matches!(presentation.variant, Some(ButtonStyle::Ghost)) {
+                            ButtonVariant::GhostMuted
+                        } else {
+                            ButtonVariant::Outline
+                        },
+                    )
+                    .control_size(if matches!(presentation.size, Some(ButtonSize::Small)) {
+                        ControlSize::Small
+                    } else {
+                        ControlSize::Regular
+                    });
+                if let Some(name) = &presentation.aria_label {
+                    button = button.help(name);
+                } else if let Some(target_hint) = href.as_deref().or(file.as_deref()) {
+                    button = button.help(target_hint);
+                }
+                let mut button = button
+                    .on_press(move |s: &mut UiState| {
+                        if let Some(url) = href
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+                        {
+                            crate::platform::shell::open_url(url);
+                        } else if let Some(path) =
+                            file.as_deref().map(str::trim).filter(|p| !p.is_empty())
+                        {
+                            let target = match line {
+                                Some(ln) if ln > 0 => format!("{path}#L{ln}"),
+                                _ => path.to_owned(),
+                            };
+                            s.open_timeline_file(&target);
+                        }
+                    })
+                    .build(k);
+                if let Some(width) = presentation.width {
+                    button = button.w(width).min_w(width);
+                }
+                if let Some(height) = presentation.height {
+                    button = button.h(height);
+                }
+                button
+            }
             Self::Markdown { text, anchor } => {
                 let prefix = format!(
                     "plugin-anchor:{}:{}:",
@@ -869,59 +1280,147 @@ impl Node {
                     .w_full()
                     .min_w(0.0)
                     .gap(8.0);
-                for Field::Text {
-                    name,
-                    label,
-                    value,
-                    multiline,
-                    placeholder,
-                } in children
-                {
-                    let owner = owner.clone();
-                    let field = (action.clone(), name.clone());
-                    let initial = value.clone();
+                for child in children {
+                    let (field_name, initial) = child.name_and_initial();
+                    let owner_slot = owner.clone();
+                    let field = (action.clone(), field_name.to_owned());
                     let edit = ctx
                         .s
                         .plugin_fields
-                        .get(&owner)
+                        .get(&owner_slot)
                         .and_then(|m| m.get(&field))
                         .cloned()
                         .unwrap_or_else(|| rune::TextEdit::new(initial.clone()));
-                    let key = format!("plugin-input-{owner:?}-{field:?}");
-                    let input = if *multiline {
-                        rune_kit::TextArea::new(&edit)
-                            .label(label.clone())
-                            .placeholder(placeholder.clone())
-                            .auto_grow(3, 12)
-                            .on_edit(move |s: &mut UiState| {
-                                s.plugin_fields
-                                    .entry(owner.clone())
-                                    .or_default()
-                                    .entry(field.clone())
-                                    .or_insert_with(|| rune::TextEdit::new(initial.clone()))
-                            })
-                            .build(k)
-                    } else {
-                        rune_kit::TextInput::new(&edit)
-                            .label(label.clone())
-                            .placeholder(placeholder.clone())
-                            .on_edit(move |s: &mut UiState| {
-                                s.plugin_fields
-                                    .entry(owner.clone())
-                                    .or_default()
-                                    .entry(field.clone())
-                                    .or_insert_with(|| rune::TextEdit::new(initial.clone()))
-                            })
-                            .build(k)
-                    };
-                    if *show_labels {
-                        form = form.child(text(label.clone()).color(k.c.text_base));
+                    let key = format!("plugin-input-{owner_slot:?}-{field:?}");
+                    match child {
+                        Field::Text {
+                            label,
+                            multiline,
+                            placeholder,
+                            ..
+                        } => {
+                            let input = if *multiline {
+                                rune_kit::TextArea::new(&edit)
+                                    .label(label.clone())
+                                    .placeholder(placeholder.clone())
+                                    .auto_grow(3, 12)
+                                    .on_edit(move |s: &mut UiState| {
+                                        s.plugin_fields
+                                            .entry(owner_slot.clone())
+                                            .or_default()
+                                            .entry(field.clone())
+                                            .or_insert_with(|| rune::TextEdit::new(initial.clone()))
+                                    })
+                                    .build(k)
+                            } else {
+                                rune_kit::TextInput::new(&edit)
+                                    .label(label.clone())
+                                    .placeholder(placeholder.clone())
+                                    .on_edit(move |s: &mut UiState| {
+                                        s.plugin_fields
+                                            .entry(owner_slot.clone())
+                                            .or_default()
+                                            .entry(field.clone())
+                                            .or_insert_with(|| rune::TextEdit::new(initial.clone()))
+                                    })
+                                    .build(k)
+                            };
+                            if *show_labels {
+                                form = form.child(text(label.clone()).color(k.c.text_base));
+                            }
+                            form = form.child(if *inline {
+                                input.key(key).grow(1.0).min_w(0.0)
+                            } else {
+                                input.key(key).w_full()
+                            });
+                        }
+                        Field::Checkbox {
+                            label, description, ..
+                        } => {
+                            let checked = matches!(edit.text.as_str(), "true" | "1" | "on");
+                            let toggle = rune_kit::Switch::new(checked)
+                                .label(label.clone())
+                                .on_toggle(move |s: &mut UiState| {
+                                    let entry = s
+                                        .plugin_fields
+                                        .entry(owner_slot.clone())
+                                        .or_default()
+                                        .entry(field.clone())
+                                        .or_insert_with(|| rune::TextEdit::new(initial.clone()));
+                                    let next = !matches!(entry.text.as_str(), "true" | "1" | "on");
+                                    *entry = rune::TextEdit::new(next.to_string());
+                                })
+                                .build(k);
+                            let mut line = row().key(key).gap(8.0).center_y().child(toggle).child(
+                                text(label.clone())
+                                    .font(k.ty.ui)
+                                    .color(k.c.text_base)
+                                    .wrap(),
+                            );
+                            if let Some(desc) =
+                                description.as_deref().filter(|s| !s.trim().is_empty())
+                            {
+                                line = line.child(
+                                    text(desc.to_owned())
+                                        .font(k.ty.small)
+                                        .color(k.c.text_muted)
+                                        .wrap(),
+                                );
+                            }
+                            form = form.child(line);
+                        }
+                        Field::Select { label, options, .. } => {
+                            use crate::ui::OpenMenu;
+                            let menu_key = format!("plugin-form-select-{key}");
+                            let state = OpenMenu::PluginSelect(menu_key.clone());
+                            let open = ctx.s.menu.as_ref() == Some(&state);
+                            let current_label = options
+                                .iter()
+                                .find(|o| o.value == edit.text)
+                                .map(|o| o.label.as_str());
+                            let trigger =
+                                rune_kit::Select::new::<&str>(format!("{menu_key}-field"), &[])
+                                    .label(label.clone())
+                                    .placeholder(label.clone())
+                                    .current(current_label)
+                                    .disabled(options.is_empty())
+                                    .open(open)
+                                    .on_toggle(move |s: &mut UiState| {
+                                        s.menu = (!open).then(|| state.clone())
+                                    })
+                                    .trigger(k);
+                            let mut menu = rune_kit::Menu::new(menu_key)
+                                .trigger(trigger)
+                                .min_width(180.0)
+                                .open(open)
+                                .on_close(|s: &mut UiState| s.menu = None);
+                            if open {
+                                for option in options {
+                                    let val = option.value.clone();
+                                    let owner_pick = owner_slot.clone();
+                                    let field_pick = field.clone();
+                                    menu = menu.item(
+                                        rune_kit::MenuItem::new(option.label.clone())
+                                            .checked(option.value == edit.text)
+                                            .on_select(move |s: &mut UiState| {
+                                                s.menu = None;
+                                                s.plugin_fields
+                                                    .entry(owner_pick.clone())
+                                                    .or_default()
+                                                    .insert(
+                                                        field_pick.clone(),
+                                                        rune::TextEdit::new(val.clone()),
+                                                    );
+                                            }),
+                                    );
+                                }
+                            }
+                            if *show_labels && !*inline {
+                                form = form.child(text(label.clone()).color(k.c.text_base));
+                            }
+                            form = form.child(menu.build(k, layer).key(key));
+                        }
                     }
-                    form = form.child(if *inline {
-                        input.key(key).grow(1.0).min_w(0.0)
-                    } else {
-                        input.key(key).w_full()
-                    });
                 }
                 form.child(
                     Node::Button {
@@ -1520,5 +2019,84 @@ mod tests {
             assert!(avatar_bytes(source).is_none());
         }
         assert!(avatar_bytes(&format!("data:image/png;base64,{}", "A".repeat(32768))).is_none());
+    }
+
+    #[test]
+    fn rich_native_nodes_typed_form_fields_and_effects_validate_and_render() {
+        let raw = serde_json::json!({
+            "version": 1,
+            "view": {
+                "type": "column",
+                "key": "root",
+                "children": [
+                    {"type": "heading", "text": "PR #42", "tone": "danger", "level": 1},
+                    {"type": "divider", "tone": "muted"},
+                    {"type": "keyvalue", "items": [
+                        {"label": "Branch", "value": "feat/sdk", "tone": "accent", "mono": true}
+                    ]},
+                    {"type": "codeblock", "code": "cargo test --locked", "language": "sh", "label": "Verify", "maxHeight": 160},
+                    {"type": "linkbutton", "label": "Open main.rs", "file": "src/main.rs", "line": 12},
+                    {"type": "emptystate", "title": "No blockers", "description": "All checks green", "action": {"label": "Refresh", "action": "refresh"}},
+                    {"type": "form", "action": "save", "submitLabel": "Apply", "children": [
+                        {"type": "textfield", "name": "query", "label": "Filter", "value": "is:open"},
+                        {"type": "checkboxfield", "name": "drafts", "label": "Include drafts", "checked": true},
+                        {"type": "selectfield", "name": "sort", "label": "Sort", "value": "updated", "options": [
+                            {"value": "updated", "label": "Updated"},
+                            {"value": "created", "label": "Created"}
+                        ]}
+                    ]}
+                ]
+            },
+            "effects": [
+                {"type": "toast", "title": "Synced", "level": "success"},
+                {"type": "copyText", "text": "PR #42"},
+                {"type": "statusBadge", "badge": {"text": "4 PRs", "tone": "info"}},
+                {"type": "appendDraft", "text": "Review notes"}
+            ]
+        });
+        let parsed: Response = serde_json::from_value(raw).unwrap();
+        let fields = parsed.view.fields(&HashMap::new()).unwrap();
+        assert_eq!(fields[&("save".into(), "query".into())].text, "is:open");
+        assert_eq!(fields[&("save".into(), "drafts".into())].text, "true");
+        assert_eq!(fields[&("save".into(), "sort".into())].text, "updated");
+        assert_eq!(parsed.effects.len(), 4);
+
+        let (tx, _) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        let kit = rune_kit::Kit::neutral(true);
+        let look = s.look();
+        let _rendered = parsed.view.render(
+            &PluginViewContext::new(&s, &kit, &look, "modal", 1.0, PluginSlot::Modal),
+            "radar",
+        );
+
+        let manifest = PluginManifest::from_package(serde_json::json!({
+            "name": "radar",
+            "version": "1.0.0",
+            "main": "main.ts",
+            "muqun": {
+                "surfaces": ["drawer", "modal"],
+                "permissions": ["composer.draft.append"]
+            }
+        }))
+        .unwrap()
+        .unwrap();
+        let plugin = ExternalPlugin::new(manifest, std::env::temp_dir());
+        let mut rune_tx = rune::Tx::default();
+        plugin.apply_view_effects(&mut s, &mut rune_tx, parsed.effects, None);
+        assert_eq!(s.toasts.len(), 1);
+        assert_eq!(s.toasts[0].title, "Synced");
+        assert!(
+            s.start_draft.text.contains("Review notes") || s.draft.text.contains("Review notes")
+        );
+        assert_eq!(
+            plugin
+                .status_badge
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(t, _)| t.as_str()),
+            Some("4 PRs")
+        );
     }
 }

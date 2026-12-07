@@ -303,3 +303,106 @@ Give each option a display `label` and its plugin `action`. Set
 `selected: true` on the current option. Choosing an item invokes its action
 in the same plugin instance. The picker label names the control for assistive
 technology and appears as the placeholder when no option is selected.
+
+
+## Modular subpath exports and end-to-end TypeScript safety (`>=0.0.9-dev`)
+
+`@muqun/desktop` provides subpath entry points so browser bundles stay free of Node/Bun globals:
+
+- `@muqun/desktop` — native-view components, typed routers/forms, host effects, persistent storage, media writers, notification/command runners, and `runWebViewService`.
+- `@muqun/desktop/webview` — zero-Node/Bun browser helpers (`getWebViewContext`, `onWebViewContextChange`, `appendToDraft`, `MUQUN_CSS_VARS`, `muqunCssVar`, `defineWebViewRpc`, `createWebViewRpcClient`).
+- `@muqun/desktop/manifest` — `definePackageManifest` and `definePluginManifest` for compile-time and runtime validation of `package.json#muqun` and `plugin.json`.
+- `@muqun/desktop/testing` — `validateView`, `createMockContext`, and `renderTestPlugin` for catching host layout/key/size violations directly inside `bun test`.
+
+### Type-safe action routing and forms
+
+Use `defineActions` + `createPluginRouter` and `defineForm` + `field` to eliminate untyped action strings and `Record<string, string>` form lookups:
+
+```ts
+import {
+  Button,
+  Column,
+  Heading,
+  action,
+  createPluginRouter,
+  defineActions,
+  defineForm,
+  effect,
+  field,
+  runPlugin,
+} from "@muqun/desktop";
+import { definePackageManifest } from "@muqun/desktop/manifest";
+
+export const manifest = definePackageManifest({
+  name: "pr-radar",
+  version: "0.2.0",
+  main: "main.ts",
+  muqun: {
+    displayName: "PR Radar",
+    surfaces: ["drawer", "page", "modal"],
+    permissions: ["composer.draft.append"],
+    commands: [
+      { id: "radar.open", title: "Open PR Radar", shortcut: "Ctrl+Shift+R", target: { surface: "drawer" } },
+    ],
+    contributes: {
+      composerTools: [{ id: "attach-pr", label: "Attach PR", surface: "modal", action: "open" }],
+      toolCardActions: [{ id: "inspect-diff", label: "Review diff", surface: "drawer", action: "inspectDiff" }],
+      statusBadge: { surface: "drawer" },
+    },
+  },
+});
+
+const routes = defineActions({
+  open: action.void(),
+  saveFilter: action.void(),
+  inspectDiff: action.void(),
+  inspectPr: action.json<{ number: number }>(),
+});
+
+const filterForm = defineForm(routes.saveFilter(), {
+  query: field.text({ label: "Filter", default: "is:open" }),
+  includeDrafts: field.checkbox({ label: "Include drafts", default: false }),
+  state: field.select({ label: "State", options: ["open", "merged"] as const, default: "open" }),
+});
+
+export const plugin = createPluginRouter<typeof routes, typeof manifest>(routes, {
+  open: () =>
+    Column({
+      children: [
+        Heading({ text: "Pull Requests", level: 1 }),
+        filterForm.render({ submitLabel: "Apply" }),
+        Button({ label: "Inspect #42", action: routes.inspectPr({ number: 42 }) }),
+      ],
+    }),
+  saveFilter: (_payload, ctx) => {
+    const prefs = filterForm.parse(ctx);
+    return {
+      view: Heading({ text: `${prefs.state}: ${prefs.query}` }),
+      effects: [effect.toast({ title: "Filter saved", level: "success" })],
+    };
+  },
+  inspectDiff: (_payload, ctx) => ({
+    view: Heading({ text: ctx.target?.diffPath ?? "Workspace diff" }),
+  }),
+  inspectPr: ({ number }) => ({
+    view: Heading({ text: `PR #${number}` }),
+    effects: [effect.appendDraft(`Please review PR #${number}.`)],
+  }),
+});
+
+if (import.meta.main) {
+  await runPlugin(plugin);
+}
+```
+
+### Simplified permissions and default host context
+
+90% of plugins require **zero `permissions` configuration**:
+
+- **Out of the box (no permissions required)**:
+  - Enriched `context` (`locale`, `theme`, `surface`, `workspace` with `computer`, `isRemote` and cached `git` branch/dirty summary, active sanitized `session` metadata, and contextual `target`);
+  - Crash-safe persistent storage across package upgrades via `MUQUN_PLUGIN_DATA_DIR` and `createPluginStore({ name, defaults })`;
+  - Local UI components (`Divider`, `CodeBlock`, `KeyValue`, `EmptyState`, `LinkButton`, `CheckboxField`, `SelectField`) and side-effects (`effect.toast`, `effect.copyText`, `effect.openFile`, `effect.openExternalUrl`, `effect.openTerminal`, `effect.statusBadge`).
+- **Explicit permissions (`muqun.permissions`)**:
+  1. `"composer.draft.append"` — enables `effect.appendDraft`, `effect.prefillNewSession`, and WebView `appendToDraft`.
+  2. `"gateway.bridge"` — provides `context.gateway` (`createGatewayBridgeClient()`) backed by an ephemeral loopback proxy (`MUQUN_GATEWAY_BRIDGE_URL`) so plugins can query multi-computer status, sessions, orchestrations, and configured MCP tools without ever receiving raw Gateway pairing keys.

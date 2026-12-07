@@ -302,3 +302,80 @@ pub fn chrome(id: &str, ctx: &PluginViewContext<'_>, body: El, layer: &mut Vec<E
         )
         .child(body.h(0.0).grow(1.0).min_h(0.0))
 }
+
+/// Mount an active `PluginSlot::Modal` surface into the root overlay layer.
+pub fn mount_modal(s: &crate::ui::UiState, k: &rune_kit::Kit, scale: f32, layer: &mut Vec<El>) {
+    let Some(plugin_id) = s.active_plugin_modal.as_deref() else {
+        return;
+    };
+    let Some(plugin) = s.plugins.get_enabled(plugin_id, &s.cfg.plugins_disabled) else {
+        return;
+    };
+    let look = s.look();
+    let lang = s.cfg.general.language;
+    let ctx = PluginViewContext {
+        s,
+        k,
+        look: &look,
+        tile_id: "modal",
+        scale,
+        surface: PluginSlot::Modal,
+    };
+    let Some(body) = plugin.render_surface(&ctx, layer) else {
+        return;
+    };
+    let raw_title = plugin.window_title(s).unwrap_or_else(|| plugin.title(lang));
+    let close_label = crate::ui::copy::tr_ref(lang, "Close");
+    let header = row()
+        .key(format!("plugin-modal-header-{plugin_id}"))
+        .w_full()
+        .h(rune_kit::shell::TOOLBAR_HEIGHT)
+        .pl(14.0)
+        .pr(8.0)
+        .gap(8.0)
+        .center_y()
+        .child(plugin.render_icon(s, 15.0, k.c.text_accent).a11y_hidden())
+        .child(
+            text(sanitize_window_title(&raw_title))
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .single_line()
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(
+            crate::ui::icons::header_button(k.glyph.close, close_label)
+                .on_press(|s: &mut crate::ui::UiState| s.close_plugin_modal())
+                .build(k)
+                .key(format!("plugin-modal-close-{plugin_id}")),
+        );
+
+    let dialog = col()
+        .key(format!("plugin-modal-{plugin_id}"))
+        .w(680.0)
+        .max_w(720.0)
+        .max_h(560.0)
+        .min_h(160.0)
+        .child(header)
+        .child(el().w_full().h(1.0).fill(k.c.border_muted))
+        .child(col().w_full().grow(1.0).min_h(0.0).child(body));
+
+    let dialog = look.floating_surface(k, dialog, k.radius.xl);
+    let dialog = look
+        .dialog_motion(dialog)
+        .modal(true, |s: &mut crate::ui::UiState| s.close_plugin_modal());
+
+    layer.push(look.modal_scrim(k, "plugin-modal-scrim"));
+    layer.push(
+        col()
+            .key("plugin-modal-layer")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .padding(24.0)
+            .items_center()
+            .justify_center()
+            .child(dialog),
+    );
+}

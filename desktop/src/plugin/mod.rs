@@ -25,6 +25,7 @@ use crate::ui::{Mode, ToastLevel, UiState};
 pub(crate) mod browser;
 pub(crate) mod context;
 pub(crate) mod draft;
+pub(crate) mod gateway_bridge;
 pub mod loader;
 pub mod manifest;
 pub mod packages;
@@ -34,8 +35,9 @@ pub use window::WindowKind;
 
 pub use loader::{discover_plugins, BunScriptResponse, BunToastResponse, ExternalPlugin};
 pub use manifest::{
-    PluginCategory, PluginCommandManifest, PluginManifest, PluginRenderKind, PluginRepository,
-    PluginSlot, PluginSurface, PluginTileManifest,
+    PluginActionHook, PluginCategory, PluginCommandManifest, PluginCommandTarget,
+    PluginContributes, PluginManifest, PluginRenderKind, PluginRepository, PluginSlot,
+    PluginStatusBadge, PluginSurface, PluginTileManifest,
 };
 
 /// Built-in plugins that stay on; their Settings toggle is disabled.
@@ -279,6 +281,11 @@ pub trait DesktopPlugin: Send + Sync {
         None
     }
 
+    /// Explicit cross-boundary permissions declared by this plugin.
+    fn permissions(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
+
     /// Display surfaces supported by this plugin.
     fn surfaces(&self) -> Vec<PluginSlot> {
         vec![PluginSlot::Tile, PluginSlot::Page, PluginSlot::Drawer]
@@ -341,6 +348,17 @@ pub trait DesktopPlugin: Send + Sync {
     /// Handle invocation of a plugin command.
     fn on_command(&self, s: &mut UiState, command_id: &str) -> bool {
         let _ = (s, command_id);
+        false
+    }
+
+    /// Dispatch a contextual UI hook (composer tool, session action, diff card action, or status badge).
+    fn on_hook_action(
+        &self,
+        _s: &mut UiState,
+        _slot: Option<PluginSlot>,
+        _action: &str,
+        _target: serde_json::Value,
+    ) -> bool {
         false
     }
 
@@ -2401,8 +2419,10 @@ mod tests {
                 shortcut: Some("Ctrl+Shift+Y".to_string()),
                 action: Some("Triggered via shortcut!".to_string()),
                 script: None,
+                target: None,
             }],
             tile: None,
+            ..Default::default()
         };
         s.plugins.register(Arc::new(ExternalPlugin::new(
             manifest,

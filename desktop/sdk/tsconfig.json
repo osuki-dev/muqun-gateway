@@ -12,6 +12,9 @@
   },
   "include": [
     "index.ts",
+    "manifest.ts",
+    "testing.ts",
+    "webview-context.ts",
     "tests"
   ]
 }

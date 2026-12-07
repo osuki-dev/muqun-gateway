@@ -248,6 +248,21 @@ fn deserialize_repository<'de, D: serde::Deserializer<'de>>(
     }))
 }
 
+/// Target invoked by a declarative plugin command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PluginCommandTarget {
+    Surface {
+        surface: PluginSlot,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action: Option<String>,
+    },
+    Background {
+        #[serde(rename = "backgroundAction")]
+        background_action: String,
+    },
+}
+
 /// Declarative command contributed by a plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PluginCommandManifest {
@@ -259,6 +274,48 @@ pub struct PluginCommandManifest {
     pub action: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<PluginCommandTarget>,
+}
+
+/// Declarative action hook mounted into Desktop's composer, session header, or diff cards.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginActionHook {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tooltip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<PluginSlot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+}
+
+/// Declarative status pill mounted in the session header.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginStatusBadge {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<PluginSlot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+}
+
+/// Declarative host UI extension points contributed by an external plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginContributes {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub composer_tools: Vec<PluginActionHook>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_actions: Vec<PluginActionHook>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_card_actions: Vec<PluginActionHook>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_badge: Option<PluginStatusBadge>,
 }
 
 /// Tile view configuration for plugins that support split view panes.
@@ -306,12 +363,22 @@ pub struct PluginManifest {
     pub entry: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub surfaces: Vec<PluginSlot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permissions: Vec<String>,
     #[serde(skip)]
     pub composer_draft: bool,
     #[serde(skip)]
+    pub gateway_bridge: bool,
+    #[serde(
+        default,
+        rename = "notificationEntry",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub notification_entry: Option<String>,
     #[serde(default)]
     pub commands: Vec<PluginCommandManifest>,
+    #[serde(default)]
+    pub contributes: PluginContributes,
     #[serde(default)]
     pub tile: Option<PluginTileManifest>,
 }
@@ -349,6 +416,10 @@ impl PluginManifest {
             category: Option<PluginCategory>,
             #[serde(default)]
             surfaces: Vec<PluginSlot>,
+            #[serde(default)]
+            commands: Vec<PluginCommandManifest>,
+            #[serde(default)]
+            contributes: PluginContributes,
         }
         let package: Package = serde_json::from_value(value)?;
         anyhow::ensure!(
@@ -379,13 +450,21 @@ impl PluginManifest {
             .muqun
             .display_name
             .unwrap_or_else(|| package.name.clone());
+        let composer_draft = package
+            .muqun
+            .permissions
+            .iter()
+            .any(|p| p == "composer.draft.append");
+        let gateway_bridge = package
+            .muqun
+            .permissions
+            .iter()
+            .any(|p| p == "gateway.bridge");
         Ok(Some(Self {
             notification_entry: package.muqun.notification_entry,
-            composer_draft: package
-                .muqun
-                .permissions
-                .iter()
-                .any(|p| p == "composer.draft.append"),
+            composer_draft,
+            gateway_bridge,
+            permissions: package.muqun.permissions,
             id: package.name,
             name: title.clone(),
             version: package.version,
@@ -397,6 +476,8 @@ impl PluginManifest {
             surfaces: package.muqun.surfaces,
             icon: package.muqun.icon,
             category: package.muqun.category.or_else(default_category),
+            commands: package.muqun.commands,
+            contributes: package.muqun.contributes,
             tile: Some(PluginTileManifest {
                 title,
                 kind: "native-view".into(),
@@ -406,15 +487,31 @@ impl PluginManifest {
         }))
     }
 
+    fn sync_derived_permissions(&mut self) {
+        if self
+            .permissions
+            .iter()
+            .any(|p| p == "composer.draft.append")
+        {
+            self.composer_draft = true;
+        }
+        if self.permissions.iter().any(|p| p == "gateway.bridge") {
+            self.gateway_bridge = true;
+        }
+    }
+
     /// Parse a plugin manifest from a JSON string.
     pub fn parse(json_str: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(json_str)
+        let mut manifest: Self = serde_json::from_str(json_str)?;
+        manifest.sync_derived_permissions();
+        Ok(manifest)
     }
 
     /// Read and parse a plugin manifest from a file.
     pub fn from_file<P: AsRef<std::path::Path>>(path: P) -> anyhow::Result<Self> {
         let content = std::fs::read_to_string(path)?;
-        let manifest = serde_json::from_str(&content)?;
+        let mut manifest: Self = serde_json::from_str(&content)?;
+        manifest.sync_derived_permissions();
         Ok(manifest)
     }
 
@@ -737,6 +834,7 @@ mod tests {
                 shortcut: None,
                 action: None,
                 script: None,
+                target: None,
             }],
             tile: Some(PluginTileManifest {
                 kind: "webview".to_string(),
@@ -745,6 +843,7 @@ mod tests {
                 command: None,
                 cwd: None,
             }),
+            ..Default::default()
         };
 
         let serialized = serde_json::to_string(&manifest).expect("serialize");
@@ -813,5 +912,61 @@ mod tests {
     fn invalid_manifest_fails() {
         let bad_json = r#"{"name": "No ID Plugin"}"#;
         assert!(PluginManifest::parse(bad_json).is_err());
+    }
+
+    #[test]
+    fn package_manifest_parses_commands_contributes_modal_and_simplified_permissions() {
+        let pkg = serde_json::json!({
+            "name": "pr-radar",
+            "version": "0.3.0",
+            "main": "src/main.ts",
+            "description": "Pull request radar",
+            "muqun": {
+                "displayName": "PR Radar",
+                "surfaces": ["drawer", "modal", "page"],
+                "permissions": ["composer.draft.append", "gateway.bridge"],
+                "commands": [
+                    {
+                        "id": "radar.open",
+                        "title": "Open PR Radar",
+                        "shortcut": "Ctrl+Shift+R",
+                        "target": { "surface": "modal", "action": "quick-pick" }
+                    }
+                ],
+                "contributes": {
+                    "composerTools": [{ "id": "attach-pr", "label": "Attach PR", "surface": "modal" }],
+                    "sessionActions": [{ "id": "session-pr", "label": "PRs" }],
+                    "toolCardActions": [{ "id": "review-diff", "label": "Review diff", "action": "inspect-diff" }],
+                    "statusBadge": { "label": "3 PRs", "surface": "drawer" }
+                }
+            }
+        });
+        let manifest = PluginManifest::from_package(pkg).unwrap().unwrap();
+        assert_eq!(manifest.id, "pr-radar");
+        assert!(manifest.composer_draft);
+        assert!(manifest.gateway_bridge);
+        assert_eq!(
+            manifest.supported_surfaces(),
+            vec![PluginSlot::Drawer, PluginSlot::Modal, PluginSlot::Page]
+        );
+        assert_eq!(manifest.commands.len(), 1);
+        assert_eq!(
+            manifest.commands[0].target,
+            Some(PluginCommandTarget::Surface {
+                surface: PluginSlot::Modal,
+                action: Some("quick-pick".into()),
+            })
+        );
+        assert_eq!(manifest.contributes.composer_tools.len(), 1);
+        assert_eq!(manifest.contributes.session_actions.len(), 1);
+        assert_eq!(manifest.contributes.tool_card_actions.len(), 1);
+        assert_eq!(
+            manifest
+                .contributes
+                .status_badge
+                .as_ref()
+                .and_then(|b| b.label.as_deref()),
+            Some("3 PRs")
+        );
     }
 }

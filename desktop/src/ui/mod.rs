@@ -846,6 +846,8 @@ pub struct UiState {
     moving_plugin_view: Option<(String, String)>,
     /// Active plugin opened in the right-hand Drawer slot (`PluginSlot::Drawer`).
     pub active_plugin_drawer: Option<String>,
+    /// Active plugin opened in the centered Modal slot (`PluginSlot::Modal`).
+    pub active_plugin_modal: Option<String>,
     pub(crate) dock_tabs: Vec<String>,
     hidden_dock_tab: Option<String>,
     pub(crate) browser: crate::plugin::browser::Browser,
@@ -1115,6 +1117,7 @@ impl UiState {
             plugin_page_origin: None,
             moving_plugin_view: None,
             active_plugin_drawer: None,
+            active_plugin_modal: None,
             dock_tabs: Vec::new(),
             hidden_dock_tab: None,
             browser: Default::default(),
@@ -7128,6 +7131,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         }
     }
     palette::mount(s, &k, &mut layer);
+    crate::plugin::window::mount_modal(s, &k, cx.env().scale, &mut layer);
     shortcuts::mount(s, &k, &mut layer);
     pair_computer::mount(s, &k, &mut layer);
     desktop_update::mount(s, &k, &mut layer);

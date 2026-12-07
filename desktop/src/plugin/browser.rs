@@ -366,6 +366,25 @@ impl DesktopPlugin for BrowserPlugin {
                     .grow(1.0)
                     .min_w(0.0),
             );
+        let external_url = address_url(&s.browser.address.text)
+            .map(|u| u.to_string())
+            .or_else(|| address_url(&tab.location).map(|u| u.to_string()));
+        let open_external_label = tr_ref(lang, "Open in Browser");
+        bar = bar.child(
+            IconButton::new(&icons::OPEN_EXTERNAL)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .label(open_external_label)
+                .help(open_external_label)
+                .disabled(external_url.is_none())
+                .on_press(move |_: &mut UiState| {
+                    if let Some(url) = &external_url {
+                        crate::platform::shell::open_url(url);
+                    }
+                })
+                .build(k)
+                .key("browser-open-external"),
+        );
         if ctx.surface != PluginSlot::Drawer {
             let label = tr_ref(lang, "New browser tab");
             bar = bar.child(

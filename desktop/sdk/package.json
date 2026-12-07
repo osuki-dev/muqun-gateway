@@ -1,10 +1,13 @@
 {
   "name": "@muqun/desktop",
-  "version": "0.0.8-dev",
+  "version": "0.0.9-dev",
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./index.ts"
+    ".": "./index.ts",
+    "./webview": "./webview-context.ts",
+    "./manifest": "./manifest.ts",
+    "./testing": "./testing.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",

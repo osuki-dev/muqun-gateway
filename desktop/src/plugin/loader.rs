@@ -29,7 +29,8 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Markdown, ScrollBar};
 use crate::config::Language;
 use crate::diagnostics::{Attempt, EventKind, Outcome};
 use crate::plugin::manifest::{
-    PluginCategory, PluginCommandManifest, PluginManifest, PluginRenderKind, PluginSlot,
+    PluginActionHook, PluginCategory, PluginCommandManifest, PluginCommandTarget, PluginManifest,
+    PluginRenderKind, PluginSlot,
 };
 use crate::plugin::{DesktopPlugin, PluginCommand, PluginViewContext};
 use crate::ui::copy::tr_ref;
@@ -125,6 +126,8 @@ pub struct ExternalPlugin {
     view_errors: Mutex<HashMap<String, String>>,
     tui_launched: Mutex<HashSet<String>>,
     jobs: Mutex<HashMap<Option<String>, ScriptJob>>,
+    pending_targets: Mutex<HashMap<String, serde_json::Value>>,
+    status_badge: Mutex<Option<(String, native_view::Tone)>>,
     notifications: Mutex<notifications::Poll>,
     web_surfaces: Mutex<HashMap<String, super::webview_preview::Surface>>,
     /// Optional override for the Bun binary resolution:
@@ -172,6 +175,19 @@ impl ExternalPlugin {
         let notifications = Mutex::new(notifications::Poll::new(
             manifest.notification_entry.is_some(),
         ));
+        let initial_badge = manifest
+            .contributes
+            .status_badge
+            .as_ref()
+            .and_then(|b| b.label.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|label| {
+                (
+                    label.chars().take(48).collect::<String>(),
+                    native_view::Tone::Accent,
+                )
+            });
         Self {
             id,
             manifest,
@@ -185,6 +201,8 @@ impl ExternalPlugin {
             tui_launched: Mutex::default(),
             panels: Mutex::default(),
             jobs: Mutex::default(),
+            pending_targets: Mutex::default(),
+            status_badge: Mutex::new(initial_badge),
             notifications,
             web_surfaces: Mutex::default(),
             bun_binary_override: Mutex::new(None),
@@ -387,9 +405,39 @@ impl ExternalPlugin {
         let session_id = s.selected.clone().unwrap_or_default();
 
         let media_dir = view.and_then(|_| native_media::invocation_dir().ok());
+        let data_dir = super::packages::plugin_data_dir(self.id);
+        let bridge = self
+            .manifest
+            .gateway_bridge
+            .then(super::gateway_bridge::shared)
+            .flatten();
         let mut context = serde_json::json!(super::context::web_context(s, true));
-        context["capabilities"] = serde_json::json!({"webviewEntry":webview_helper().is_some(), "nativeLayout":true, "nativePresentation":true, "nativeImages":media_dir.is_some(), "fillLayout":true, "markdownAnchors":true,"nativeSelect":true});
+        context["capabilities"] = serde_json::json!({
+            "webviewEntry": webview_helper().is_some(),
+            "nativeLayout": true,
+            "nativePresentation": true,
+            "nativeImages": media_dir.is_some(),
+            "fillLayout": true,
+            "markdownAnchors": true,
+            "nativeSelect": true,
+            "nativeEffects": true,
+            "persistentDataDir": data_dir.is_some(),
+            "gatewayBridge": bridge.is_some(),
+        });
         if let Some((instance, action)) = view {
+            let slot_name = match instance {
+                "page" => "page",
+                "drawer" => "drawer",
+                "modal" => "modal",
+                _ => "tile",
+            };
+            context["surface"] = serde_json::json!({
+                "slot": slot_name,
+                "instance": instance,
+            });
+            if let Some(target) = self.pending_targets.lock().unwrap().remove(instance) {
+                context["target"] = target;
+            }
             if let Some(fields) = s
                 .plugin_fields
                 .get(&(self.id.to_owned(), instance.to_owned()))
@@ -403,6 +451,12 @@ impl ExternalPlugin {
                     .collect();
                 context["form"] = values.into();
             }
+        } else if let Some(mut target) = self.pending_targets.lock().unwrap().remove("__command__")
+        {
+            if let Some(obj) = target.as_object_mut() {
+                obj.remove("__backgroundAction");
+            }
+            context["target"] = target;
         }
         let encoded = context.to_string();
         if encoded.len() > 60 * 1024 {
@@ -416,6 +470,19 @@ impl ExternalPlugin {
         command.env_remove("MUQUN_PLUGIN_MEDIA_DIR");
         if let Some(dir) = &media_dir {
             command.env("MUQUN_PLUGIN_MEDIA_DIR", dir.path());
+        }
+        command.env_remove("MUQUN_PLUGIN_DATA_DIR");
+        if let Some(dir) = &data_dir {
+            command.env("MUQUN_PLUGIN_DATA_DIR", dir);
+        }
+        command.env_remove("MUQUN_GATEWAY_BRIDGE_URL");
+        command.env_remove("MUQUN_GATEWAY_BRIDGE_TOKEN");
+        if let Some(bridge) = bridge {
+            command.env("MUQUN_GATEWAY_BRIDGE_URL", bridge.base_url());
+            command.env(
+                "MUQUN_GATEWAY_BRIDGE_TOKEN",
+                bridge.issue_token(Duration::from_secs(120)),
+            );
         }
         if let Ok(exe) = std::env::current_exe() {
             command.env("MUQUN_DESKTOP_EXECUTABLE", exe);
@@ -437,6 +504,14 @@ impl ExternalPlugin {
 
         if let Some((_, action)) = view {
             command.env("MUQUN_PLUGIN_ACTION", action);
+        } else if let Some(bg_action) = self
+            .pending_targets
+            .lock()
+            .unwrap()
+            .remove("__bg_action__")
+            .and_then(|v| v.as_str().map(str::to_owned))
+        {
+            command.env("MUQUN_PLUGIN_ACTION", bg_action);
         }
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -581,6 +656,224 @@ impl ExternalPlugin {
 
         None
     }
+
+    fn preferred_hook_surface(&self, requested: Option<PluginSlot>) -> PluginSlot {
+        if let Some(slot) = requested.filter(|slot| self.supports_surface(*slot)) {
+            return slot;
+        }
+        [
+            PluginSlot::Drawer,
+            PluginSlot::Modal,
+            PluginSlot::Page,
+            PluginSlot::Tile,
+        ]
+        .into_iter()
+        .find(|slot| self.supports_surface(*slot))
+        .unwrap_or(PluginSlot::Drawer)
+    }
+
+    fn trigger_hook_surface(
+        &self,
+        s: &mut UiState,
+        requested_slot: Option<PluginSlot>,
+        action: &str,
+        target: serde_json::Value,
+    ) {
+        let slot = self.preferred_hook_surface(requested_slot);
+        let action = if action.trim().is_empty() {
+            "open"
+        } else {
+            action
+        };
+        let known_instance = match slot {
+            PluginSlot::Drawer => Some("drawer".to_owned()),
+            PluginSlot::Page => Some("page".to_owned()),
+            PluginSlot::Modal => Some("modal".to_owned()),
+            PluginSlot::Tile | PluginSlot::Toolbar => None,
+        };
+        if let Some(inst) = &known_instance {
+            self.pending_targets
+                .lock()
+                .unwrap()
+                .insert(inst.clone(), target.clone());
+        }
+        s.switch_plugin_surface(self.id, slot);
+        let instance = known_instance.or_else(|| {
+            s.tile_of_plugin(self.id)
+                .and_then(|i| s.tiles.get(i))
+                .and_then(|tile| match &tile.content {
+                    crate::ui::TileContent::Custom { id, .. } => Some(id.clone()),
+                    _ => None,
+                })
+        });
+        let Some(instance) = instance else {
+            return;
+        };
+        if action != "open" || self.pending_targets.lock().unwrap().contains_key(&instance) {
+            if let Some(in_flight) = self.jobs.lock().unwrap().remove(&Some(instance.clone())) {
+                in_flight.cancel();
+            }
+            self.pending_targets
+                .lock()
+                .unwrap()
+                .insert(instance.clone(), target);
+            self.on_view_action(s, &instance, action);
+        }
+    }
+
+    fn render_hook_buttons(
+        &self,
+        hooks: &[PluginActionHook],
+        k: &rune_kit::Kit,
+        key_prefix: &str,
+        source: &'static str,
+        session_id: Option<String>,
+        diff_path: Option<String>,
+    ) -> Option<El> {
+        if hooks.is_empty() {
+            return None;
+        }
+        let pid = self.id.to_owned();
+        let mut bar = row()
+            .key(format!("{key_prefix}-{}", self.id))
+            .gap(4.0)
+            .center_y();
+        for hook in hooks {
+            let pid_click = pid.clone();
+            let slot = hook.surface;
+            let action = hook.action.clone().unwrap_or_else(|| "open".to_owned());
+            let sid = session_id.clone();
+            let dpath = diff_path.clone();
+            let mut btn = Button::new(hook.label.clone())
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small);
+            if let Some(tip) = hook.tooltip.as_deref().filter(|t| !t.trim().is_empty()) {
+                btn = btn.help(tip);
+            }
+            let btn = btn
+                .on_press(move |s: &mut UiState| {
+                    let Some(plugin) = s.plugins.get_enabled(&pid_click, &s.cfg.plugins_disabled)
+                    else {
+                        return;
+                    };
+                    let target = serde_json::json!({
+                        "source": source,
+                        "sessionId": sid.clone().or_else(|| s.selected.clone()),
+                        "diffPath": dpath.clone(),
+                    });
+                    if !plugin.on_hook_action(s, slot, &action, target) {
+                        let resolved = slot.unwrap_or(PluginSlot::Drawer);
+                        s.switch_plugin_surface(plugin.id(), resolved);
+                    }
+                })
+                .build(k)
+                .key(format!("{key_prefix}-{}-{}", self.id, hook.id));
+            bar = bar.child(btn);
+        }
+        Some(bar)
+    }
+
+    fn apply_view_effects(
+        &self,
+        s: &mut UiState,
+        tx: &mut rune::Tx,
+        effects: Vec<native_view::ViewEffect>,
+        draft_target: Option<&super::draft::Target>,
+    ) {
+        for effect in effects {
+            match effect {
+                native_view::ViewEffect::Toast {
+                    title,
+                    detail,
+                    level,
+                } => {
+                    if title.trim().is_empty() {
+                        continue;
+                    }
+                    let toast_level = match level
+                        .as_deref()
+                        .unwrap_or("info")
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "success" | "ok" => ToastLevel::Success,
+                        "warning" | "warn" => ToastLevel::Warning,
+                        "error" | "err" | "danger" => ToastLevel::Error,
+                        _ => ToastLevel::Info,
+                    };
+                    s.notify(toast_level, title, detail);
+                }
+                native_view::ViewEffect::CopyText { text } => {
+                    if !text.is_empty() && text.len() <= 256 * 1024 {
+                        tx.copy(text);
+                    }
+                }
+                native_view::ViewEffect::OpenExternalUrl { url } => {
+                    let trimmed = url.trim();
+                    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+                        crate::platform::shell::open_url(trimmed);
+                    }
+                }
+                native_view::ViewEffect::OpenFile { path, line } => {
+                    let trimmed = path.trim();
+                    if !trimmed.is_empty() {
+                        let target = match line {
+                            Some(ln) if ln > 0 => format!("{trimmed}#L{ln}"),
+                            _ => trimmed.to_owned(),
+                        };
+                        s.open_timeline_file(&target);
+                    }
+                }
+                native_view::ViewEffect::OpenTerminal { entry } => {
+                    self.open_terminal_entry(s, &entry);
+                }
+                native_view::ViewEffect::StatusBadge { badge } => {
+                    *self.status_badge.lock().unwrap() = badge
+                        .filter(|b| !b.text.trim().is_empty())
+                        .map(|b| (b.text.chars().take(48).collect(), b.tone));
+                }
+                native_view::ViewEffect::AppendDraft { text } => {
+                    if !self.manifest.composer_draft {
+                        s.notify(
+                            ToastLevel::Warning,
+                            self.manifest.name.clone(),
+                            Some("Missing permission `composer.draft.append`.".into()),
+                        );
+                        continue;
+                    }
+                    if let Some(target) = draft_target {
+                        if let Err(reason) = target.append(s, &text) {
+                            s.toast_error(self.manifest.name.clone(), Some(reason.into()));
+                        }
+                    } else {
+                        s.insert_into_composer(&text);
+                    }
+                }
+                native_view::ViewEffect::PrefillNewSession { prompt, cwd, title } => {
+                    if !self.manifest.composer_draft {
+                        s.notify(
+                            ToastLevel::Warning,
+                            self.manifest.name.clone(),
+                            Some("Missing permission `composer.draft.append`.".into()),
+                        );
+                        continue;
+                    }
+                    if prompt.trim().is_empty() {
+                        continue;
+                    }
+                    s.go(crate::ui::Mode::Home);
+                    if let Some(dir) = cwd.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+                        s.start_cwd = rune::TextEdit::new(dir);
+                    }
+                    let composed = match title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                        Some(heading) => format!("# {heading}\n\n{}", prompt.trim()),
+                        None => prompt,
+                    };
+                    s.insert_into_composer(&composed);
+                }
+            }
+        }
+    }
 }
 
 impl DesktopPlugin for ExternalPlugin {
@@ -620,6 +913,17 @@ impl DesktopPlugin for ExternalPlugin {
 
     fn repository(&self) -> Option<&super::PluginRepository> {
         self.manifest.repository.as_ref()
+    }
+
+    fn permissions(&self) -> Vec<&'static str> {
+        let mut perms = Vec::new();
+        if self.manifest.composer_draft {
+            perms.push("composer.draft.append");
+        }
+        if self.manifest.gateway_bridge {
+            perms.push("gateway.bridge");
+        }
+        perms
     }
 
     fn surfaces(&self) -> Vec<PluginSlot> {
@@ -1262,8 +1566,10 @@ impl DesktopPlugin for ExternalPlugin {
                             });
                         }
                         let fields = parsed.view.fields(&media)?;
+                        let draft_target = job.draft_target;
+                        self.apply_view_effects(s, tx, parsed.effects, draft_target.as_ref());
                         if let native_view::Node::WebView { entry } = &parsed.view {
-                            self.start_panel(s, &instance, entry, job.draft_target)
+                            self.start_panel(s, &instance, entry, draft_target)
                                 .map_err(|detail| ScriptFailure {
                                     reason: Outcome::ProcessFailed,
                                     detail,
@@ -1510,7 +1816,60 @@ impl DesktopPlugin for ExternalPlugin {
         }
 
         if let Some(cmd) = self.manifest.commands.iter().find(|c| c.id == command_id) {
+            let cmd_target = serde_json::json!({
+                "source": "command",
+                "sessionId": s.selected.clone(),
+            });
+            if let Some(target_spec) = &cmd.target {
+                match target_spec {
+                    PluginCommandTarget::Surface { surface, action } => {
+                        self.trigger_hook_surface(
+                            s,
+                            Some(*surface),
+                            action.as_deref().unwrap_or("open"),
+                            cmd_target,
+                        );
+                        return true;
+                    }
+                    PluginCommandTarget::Background { background_action } => {
+                        if let PluginRenderKind::BunScript { entry } = self.manifest.render_kind() {
+                            {
+                                let mut pending = self.pending_targets.lock().unwrap();
+                                pending.insert("__command__".into(), cmd_target);
+                                pending.insert(
+                                    "__bg_action__".into(),
+                                    serde_json::Value::String(background_action.clone()),
+                                );
+                            }
+                            let script_path = self.resolve_script_path(&entry);
+                            return self.start_script(
+                                s,
+                                &cmd.id,
+                                &cmd.title,
+                                &script_path,
+                                None,
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+            if self
+                .manifest
+                .tile
+                .as_ref()
+                .is_some_and(|t| t.kind == "native-view")
+                && cmd.script.is_none()
+            {
+                let action = cmd.action.as_deref().unwrap_or("open");
+                self.trigger_hook_surface(s, None, action, cmd_target);
+                return true;
+            }
             if let Some(script_path) = self.script_for_command(cmd) {
+                self.pending_targets
+                    .lock()
+                    .unwrap()
+                    .insert("__command__".into(), cmd_target);
                 return self.execute_bun_script(s, command_id, &cmd.title, &script_path, false);
             }
             if let Some(action) = &cmd.action {
@@ -1526,6 +1885,108 @@ impl DesktopPlugin for ExternalPlugin {
         } else {
             false
         }
+    }
+
+    fn render_composer_tools(
+        &self,
+        _s: &UiState,
+        k: &rune_kit::Kit,
+        _layer: &mut Vec<El>,
+        _slot: crate::ui::Slot,
+    ) -> Option<El> {
+        self.render_hook_buttons(
+            &self.manifest.contributes.composer_tools,
+            k,
+            "plugin-composer-tools",
+            "composer",
+            None,
+            None,
+        )
+    }
+
+    fn render_session_header_action(
+        &self,
+        s: &UiState,
+        k: &rune_kit::Kit,
+        tile_index: Option<usize>,
+    ) -> Option<El> {
+        let session_id = tile_index
+            .and_then(|idx| s.tiles.get(idx))
+            .and_then(|t| t.asid.clone())
+            .or_else(|| s.selected.clone());
+        let badge_el = self
+            .status_badge
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|(label, tone)| {
+                let color = native_view::tone_color(k, tone);
+                let cfg = self.manifest.contributes.status_badge.clone();
+                let pid = self.id.to_owned();
+                let sid = session_id.clone();
+                let pill = rune_kit::Badge::new(label)
+                    .variant(rune_kit::BadgeVariant::Subtle)
+                    .build(k)
+                    .fill(k.alpha(color, 0.14));
+                k.interactive(pill.px(6.0).py(2.0).radius(k.radius.sm))
+                    .role("button")
+                    .focusable(true)
+                    .on_press(move |s: &mut UiState| {
+                        let slot = cfg.as_ref().and_then(|c| c.surface);
+                        let action = cfg
+                            .as_ref()
+                            .and_then(|c| c.action.as_deref())
+                            .unwrap_or("open");
+                        let target = serde_json::json!({
+                            "source": "status-badge",
+                            "sessionId": sid.clone().or_else(|| s.selected.clone()),
+                        });
+                        if let Some(plugin) = s.plugins.get_enabled(&pid, &s.cfg.plugins_disabled) {
+                            plugin.on_hook_action(s, slot, action, target);
+                        }
+                    })
+                    .key(format!("plugin-status-badge-{}-{tile_index:?}", self.id))
+            });
+        let hooks_el = self.render_hook_buttons(
+            &self.manifest.contributes.session_actions,
+            k,
+            &format!("plugin-session-actions-{tile_index:?}"),
+            "session",
+            session_id,
+            None,
+        );
+        match (badge_el, hooks_el) {
+            (None, None) => None,
+            (Some(b), None) => Some(b),
+            (None, Some(h)) => Some(h),
+            (Some(b), Some(h)) => Some(row().gap(4.0).center_y().child(b).child(h)),
+        }
+    }
+
+    fn render_tool_card_action(
+        &self,
+        cx: &crate::ui::parts::Tcx<'_>,
+        diff_path: &str,
+    ) -> Option<El> {
+        self.render_hook_buttons(
+            &self.manifest.contributes.tool_card_actions,
+            cx.k,
+            &format!("plugin-tool-card-actions-{}", diff_path),
+            "tool-card",
+            Some(cx.asid.to_owned()),
+            Some(diff_path.to_owned()),
+        )
+    }
+
+    fn on_hook_action(
+        &self,
+        s: &mut UiState,
+        slot: Option<PluginSlot>,
+        action: &str,
+        target: serde_json::Value,
+    ) -> bool {
+        self.trigger_hook_surface(s, slot, action, target);
+        true
     }
 }
 
@@ -2081,6 +2542,7 @@ printf '%s' '{"version":1,"view":{"type":"text","text":"saved"}}'
                 shortcut: Some("Ctrl+R".to_string()),
                 action: Some("Executed test".to_string()),
                 script: None,
+                target: None,
             }],
             tile: Some(PluginTileManifest {
                 kind: "command".to_string(),
@@ -2089,6 +2551,7 @@ printf '%s' '{"version":1,"view":{"type":"text","text":"saved"}}'
                 command: None,
                 cwd: None,
             }),
+            ..Default::default()
         };
 
         let plugin = ExternalPlugin::new(manifest, PathBuf::from("/tmp"));
@@ -2316,6 +2779,7 @@ printf '{"toast":{"title":"Bun Executed %s","detail":"session=%s cmd=%s","level"
                 shortcut: Some(shortcut.clone()),
                 action: None,
                 script: None,
+                target: None,
             }],
             ..Default::default()
         };

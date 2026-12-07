@@ -76,6 +76,9 @@ impl UiState {
         if self.active_plugin_drawer.as_deref() == Some(id) {
             self.close_plugin_drawer();
         }
+        if self.active_plugin_modal.as_deref() == Some(id) {
+            self.close_plugin_modal();
+        }
         while let Some(i) = self.tile_of_plugin(id) {
             self.close_tile(i);
         }
@@ -151,6 +154,36 @@ impl UiState {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Open a plugin in the centered Modal slot (`PluginSlot::Modal`).
+    pub fn open_plugin_modal(&mut self, plugin_id: &str) {
+        if self
+            .plugins
+            .get_enabled(plugin_id, &self.cfg.plugins_disabled)
+            .is_none()
+        {
+            return;
+        }
+        if let Some(previous) = self
+            .active_plugin_modal
+            .take()
+            .filter(|prev| prev != plugin_id)
+        {
+            self.release_plugin_view(&previous, "modal");
+        }
+        let opening = self.active_plugin_modal.as_deref() != Some(plugin_id);
+        self.active_plugin_modal = Some(plugin_id.to_owned());
+        if opening {
+            self.mount_plugin_view(plugin_id, "modal");
+        }
+    }
+
+    /// Close the active plugin modal overlay.
+    pub fn close_plugin_modal(&mut self) {
+        if let Some(id) = self.active_plugin_modal.take() {
+            self.release_plugin_view(&id, "modal");
         }
     }
 
@@ -472,8 +505,9 @@ impl UiState {
             let to = match target {
                 PluginSlot::Drawer => Some("drawer".to_owned()),
                 PluginSlot::Page => Some("page".to_owned()),
+                PluginSlot::Modal => Some("modal".to_owned()),
                 PluginSlot::Tile => tile_instance(self),
-                _ => None,
+                PluginSlot::Toolbar => None,
             };
             if let (Some(plugin), Some(to)) = (plugin, to) {
                 if to != from {
@@ -551,7 +585,10 @@ impl UiState {
                 }
                 self.open_plugin_tile(plugin_id);
             }
-            _ => {}
+            PluginSlot::Modal => {
+                self.open_plugin_modal(plugin_id);
+            }
+            PluginSlot::Toolbar => {}
         }
     }
 }

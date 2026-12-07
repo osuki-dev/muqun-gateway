@@ -131,9 +131,28 @@ impl ExternalPlugin {
         cmd.arg("run")
             .arg(self.dir.join(entry))
             .current_dir(&self.dir)
+            .env("MUQUN_PLUGIN_ID", self.id)
+            .env("MUQUN_PLUGIN_DIR", self.dir.as_os_str())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(data_dir) = crate::plugin::packages::plugin_data_dir(self.id) {
+            cmd.env("MUQUN_PLUGIN_DATA_DIR", data_dir);
+        }
+        if let Ok(encoded) = serde_json::to_string(&crate::plugin::context::web_context(s, true)) {
+            cmd.env("MUQUN_PLUGIN_CONTEXT", encoded);
+        }
+        cmd.env_remove("MUQUN_GATEWAY_BRIDGE_URL");
+        cmd.env_remove("MUQUN_GATEWAY_BRIDGE_TOKEN");
+        if self.manifest.gateway_bridge {
+            if let Some(bridge) = crate::plugin::gateway_bridge::shared() {
+                cmd.env("MUQUN_GATEWAY_BRIDGE_URL", bridge.base_url());
+                cmd.env(
+                    "MUQUN_GATEWAY_BRIDGE_TOKEN",
+                    bridge.issue_token(Duration::from_secs(120)),
+                );
+            }
+        }
         let (send, result) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         poll.worker = Some(Worker {

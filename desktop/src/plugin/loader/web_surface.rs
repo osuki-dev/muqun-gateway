@@ -48,6 +48,7 @@ impl ExternalPlugin {
             let visible = match instance.as_str() {
                 "drawer" => s.selected_dock_tab() == Some(self.id),
                 "page" => s.active_plugin_page.as_deref() == Some(self.id),
+                "modal" => s.active_plugin_modal.as_deref() == Some(self.id),
                 _ => s.active_plugin_page.is_none()
                     && s.mode == Mode::Session
                     && s.tiles.iter().enumerate().any(|(index, tile)| {

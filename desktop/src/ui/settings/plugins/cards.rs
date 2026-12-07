@@ -31,9 +31,14 @@ fn matches_search(plugin: &dyn DesktopPlugin, language: Language, query: &str) -
 }
 
 fn default_surface(plugin: &dyn DesktopPlugin) -> Option<PluginSlot> {
-    [PluginSlot::Page, PluginSlot::Drawer, PluginSlot::Tile]
-        .into_iter()
-        .find(|slot| plugin.supports_surface(*slot))
+    [
+        PluginSlot::Page,
+        PluginSlot::Drawer,
+        PluginSlot::Tile,
+        PluginSlot::Modal,
+    ]
+    .into_iter()
+    .find(|slot| plugin.supports_surface(*slot))
 }
 
 fn surface_label(slot: PluginSlot, language: Language) -> &'static str {
@@ -41,7 +46,8 @@ fn surface_label(slot: PluginSlot, language: Language) -> &'static str {
         PluginSlot::Page => tr_ref(language, "Page"),
         PluginSlot::Drawer => tr_ref(language, "Dock"),
         PluginSlot::Tile => tr_ref(language, "Tile"),
-        _ => "",
+        PluginSlot::Modal => tr_ref(language, "Modal"),
+        PluginSlot::Toolbar => tr_ref(language, "Toolbar"),
     }
 }
 
@@ -165,7 +171,12 @@ fn card(s: &UiState, k: &Kit, plugin: &dyn DesktopPlugin, width: f32) -> El {
             );
         }
     } else {
-        for slot in [PluginSlot::Page, PluginSlot::Drawer, PluginSlot::Tile] {
+        for slot in [
+            PluginSlot::Page,
+            PluginSlot::Drawer,
+            PluginSlot::Tile,
+            PluginSlot::Modal,
+        ] {
             if plugin.supports_surface(slot) {
                 let lbl = surface_label(slot, language);
                 if !lbl.is_empty() {
@@ -184,6 +195,26 @@ fn card(s: &UiState, k: &Kit, plugin: &dyn DesktopPlugin, width: f32) -> El {
                 }
             }
         }
+    }
+    for perm in plugin.permissions() {
+        let perm_label = match perm {
+            "composer.draft.append" => tr_ref(language, "Draft access"),
+            "gateway.bridge" => tr_ref(language, "Gateway bridge"),
+            _ => perm,
+        };
+        tags = tags.child(
+            el().key(format!("plugin-perm-{id}-{perm}"))
+                .px(6.0)
+                .py(2.0)
+                .radius(k.radius.sm)
+                .fill(k.c.bg_accent.alpha(0.12))
+                .child(
+                    text(perm_label)
+                        .font(k.ty.small)
+                        .color(k.c.text_accent)
+                        .single_line(),
+                ),
+        );
     }
 
     let mut actions = row().gap(4.0).center_y();
