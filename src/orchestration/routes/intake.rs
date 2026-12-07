@@ -132,6 +132,15 @@ async fn session_owner(state: &AppState, asid: &str) -> Option<String> {
     Some(manager.agent().kind().to_owned())
 }
 
+/// No connected agent owns the session, so its switch cannot be told.
+fn session_not_found() -> (StatusCode, Json<Value>) {
+    api_error(
+        StatusCode::NOT_FOUND,
+        "session_not_found",
+        "No connected agent owns this session",
+    )
+}
+
 fn invalid_session() -> (StatusCode, Json<Value>) {
     api_error(
         StatusCode::BAD_REQUEST,
@@ -151,13 +160,12 @@ pub(super) async fn read_session_switch(
     if !valid_name(&asid) {
         return Err(invalid_session());
     }
-    // No agent owns the session now: no stored value can be told apart.
-    let enabled = match session_owner(&state, &asid).await {
-        Some(agent) => settings::session_switch(&state.db, &agent, &asid)
-            .await
-            .map_err(internal)?,
-        None => None,
-    };
+    let agent = session_owner(&state, &asid)
+        .await
+        .ok_or_else(session_not_found)?;
+    let enabled = settings::session_switch(&state.db, &agent, &asid)
+        .await
+        .map_err(internal)?;
     Ok(Json(json!({"asid": asid, "enabled": enabled})))
 }
 
@@ -175,13 +183,9 @@ pub(super) async fn write_session_switch(
     if !valid_name(&asid) {
         return Err(invalid_session());
     }
-    let Some(agent) = session_owner(&state, &asid).await else {
-        return Err(api_error(
-            StatusCode::NOT_FOUND,
-            "session_not_found",
-            "No connected agent owns this session",
-        ));
-    };
+    let agent = session_owner(&state, &asid)
+        .await
+        .ok_or_else(session_not_found)?;
     let changed = settings::set_session_switch(&state.db, &agent, &asid, enabled, &caller)
         .await
         .map_err(internal)?;

@@ -14,19 +14,29 @@ use crate::platform::store::sqlite::{Migration, SqliteStore};
 pub(crate) const SESSIONS_MIGRATION: Migration = Migration {
     namespace: "orchestration_sessions",
     steps: &[
-        "
-CREATE TABLE orchestration_session_switches(agent TEXT NOT NULL, asid TEXT NOT NULL,
-  enabled INTEGER NOT NULL, updated_ms INTEGER NOT NULL, updated_by TEXT NOT NULL,
-  PRIMARY KEY(agent, asid));
-",
+        SWITCHES_BY_ASID,
         "
 CREATE TABLE orchestration_intake_refs(owner TEXT NOT NULL, client_ref TEXT NOT NULL,
   body_hash TEXT NOT NULL, routed TEXT NOT NULL, run_id TEXT, at_ms INTEGER NOT NULL,
   PRIMARY KEY(owner, client_ref));
 CREATE INDEX orchestration_intake_refs_by_age ON orchestration_intake_refs(at_ms);
 ",
+        // Rows are not carried over: an old row does not say which agent's session it was.
+        "
+DROP TABLE orchestration_session_switches;
+CREATE TABLE orchestration_session_switches(agent TEXT NOT NULL, asid TEXT NOT NULL,
+  enabled INTEGER NOT NULL, updated_ms INTEGER NOT NULL, updated_by TEXT NOT NULL,
+  PRIMARY KEY(agent, asid));
+",
     ],
 };
+
+/// Step 0 as it shipped: the switch keyed by the session id alone, which is
+/// only unique within its agent. Replaced by the last step.
+const SWITCHES_BY_ASID: &str = "
+CREATE TABLE orchestration_session_switches(asid TEXT PRIMARY KEY, enabled INTEGER NOT NULL,
+  updated_ms INTEGER NOT NULL, updated_by TEXT NOT NULL);
+";
 
 /// Most entries one pool may hold, as on a start request.
 pub(crate) const MAX_POOL: usize = 12;
@@ -242,4 +252,47 @@ pub(crate) async fn set_session_switch(
         Ok(true)
     })
     .await
+}
+
+#[cfg(test)]
+mod session_switch_tests {
+    use super::*;
+
+    /// A store that applied only the first, asid-keyed step and holds a
+    /// switch opens with today's steps and then keeps switches per agent.
+    #[tokio::test]
+    async fn a_store_with_the_asid_keyed_switch_table_moves_to_agent_keyed_switches() {
+        let path = crate::test_state_dir()
+            .join(format!("switch-migration-{}.sqlite3", uuid::Uuid::new_v4()));
+        let first = Migration {
+            namespace: SESSIONS_MIGRATION.namespace,
+            steps: &[SWITCHES_BY_ASID],
+        };
+        {
+            let old = SqliteStore::open(&path, None, &[first]).unwrap();
+            old.call(|db| {
+                db.execute(
+                    "INSERT INTO orchestration_session_switches(asid,enabled,updated_ms,updated_by)
+                     VALUES('s1',0,1,'owner')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+        let store = SqliteStore::open_scratch(&path, &[SESSIONS_MIGRATION]);
+        assert_eq!(
+            session_switch(&store, "opencode", "s1").await.unwrap(),
+            None
+        );
+        assert!(set_session_switch(&store, "opencode", "s1", true, "owner")
+            .await
+            .unwrap());
+        assert_eq!(
+            session_switch(&store, "opencode", "s1").await.unwrap(),
+            Some(true)
+        );
+        assert_eq!(session_switch(&store, "codex", "s1").await.unwrap(), None);
+    }
 }

@@ -2635,14 +2635,15 @@ where `<entry>` is a start request's pool entry
   answers `{"asid", "enabled"}`, with `enabled` `null` when no device has set
   it for that session. The switch belongs to the agent that owns the session
   (a session id is only unique within its agent); the gateway finds that
-  agent as it finds a session's Lead, and `enabled` is `null` when no
-  connected agent owns the session. `PUT /api/orchestrations/sessions/{asid}`
-  takes `{"enabled": <bool>}` and answers the same object, or
+  agent as it finds a session's Lead. `PUT /api/orchestrations/sessions/{asid}`
+  takes `{"enabled": <bool>}` and answers the same object. Both answer
   `404 session_not_found` when no connected agent owns the session. A write that changes the
   stored value sends every `subscribe_orchestrations` socket one
   `orchestration.settings` frame with `seq` 0 and data `{"asid", "enabled"}`;
   a write that changes nothing sends none. A start in a session switched off
-  is refused with `400 shepherd_off`. Deleting the session forgets its switch.
+  is refused with `400 shepherd_off`, and a start naming a session no
+  connected agent owns with `409 lead_unavailable` (its switch cannot be
+  read). Deleting the session forgets its switch.
 - With `agent_orchestration_intake_v1`, `coordinator` on
   `POST /api/orchestrations` is optional, and a request without it is routed
   by the gateway. The answer carries `routed`:

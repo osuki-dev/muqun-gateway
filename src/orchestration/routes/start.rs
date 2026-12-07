@@ -156,18 +156,15 @@ pub(super) async fn start(
             // gateway-wide value: the Desktop switches a session on and sends
             // the message as two requests, and a default-off fallback would
             // refuse the first message after switching on.
-            // The session's agent is found as the Lead is (`pick_lead`); a
-            // session no connected agent owns cannot lead a run either.
-            let session_agent = match request.asid.as_deref() {
-                Some(asid) => state
-                    .agent_runtime
-                    .manager_for_session(asid)
-                    .await
-                    .map(|manager| (manager.agent().kind().to_owned(), asid)),
-                None => None,
-            };
-            if let Some((agent, asid)) = session_agent {
-                if settings::session_switch(&state.db, &agent, asid)
+            // The session's agent is found as the Lead is (`pick_lead`). A
+            // session no connected agent owns is refused: its switch cannot
+            // be read, and unknown is never "on".
+            if let Some(asid) = request.asid.as_deref() {
+                let Some(manager) = state.agent_runtime.manager_for_session(asid).await else {
+                    return Err(lead_unavailable());
+                };
+                let agent = manager.agent().kind();
+                if settings::session_switch(&state.db, agent, asid)
                     .await
                     .map_err(internal)?
                     == Some(false)

@@ -231,6 +231,27 @@ async fn a_session_switched_off_starts_no_run() {
     assert!(prompts.lock().unwrap().is_empty());
 }
 
+/// A start naming a session no connected agent owns is refused: that
+/// session's switch cannot be read, and unknown is never "on". The body
+/// names its Lead, so nothing else would have stopped it.
+#[tokio::test]
+async fn a_start_in_a_session_no_agent_owns_is_refused() {
+    let state = state();
+    let mut lead = FakeAgent::new("opencode");
+    lead.mcp = Some(Arc::new(Mutex::new(FakeMcp::default())));
+    let prompts = lead.prompts.clone();
+    state.agent_runtime.attach_for_test(lead.manager()).await;
+
+    let mut body = request();
+    body.client_ref = "unowned-1".into();
+    body.asid = Some("nobody-s".into());
+    let (status, answer) = call(&state, "token", "POST", "/api/orchestrations", json!(body)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"]["code"], "lead_unavailable");
+    assert_eq!(run_count(&state).await, 0);
+    assert!(prompts.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn session_switch_round_trip() {
     let state = state();
@@ -247,7 +268,8 @@ async fn session_switch_round_trip() {
     assert_eq!(written, json!({"asid": "s1", "enabled": true}));
     let (_, read) = call(&state, "token", "GET", path, json!(null)).await;
     assert_eq!(read, json!({"asid": "s1", "enabled": true}));
-    let (_, other) = call(
+    // No connected agent owns `s2`: its switch can be neither read nor set.
+    let (status, other) = call(
         &state,
         "token",
         "GET",
@@ -255,8 +277,7 @@ async fn session_switch_round_trip() {
         json!(null),
     )
     .await;
-    assert_eq!(other["enabled"], json!(null));
-    // No connected agent owns `s2`: its switch cannot be set.
+    assert_eq!(status, StatusCode::NOT_FOUND, "{other}");
     let (status, _) = call(
         &state,
         "token",
