@@ -63,3 +63,221 @@ async fn a_second_run_in_the_same_lead_session_is_briefed_again() {
     assert!(sent[0].contains(SHEPHERD_LEAD_PREFIX), "{}", sent[0]);
     assert!(sent[1].contains(SHEPHERD_LEAD_PREFIX), "{}", sent[1]);
 }
+
+fn routed_body(client_ref: &str, goal: &str) -> serde_json::Value {
+    json!({
+        "client_ref": client_ref,
+        "goal": goal,
+        "cwd": std::env::temp_dir().to_string_lossy(),
+    })
+}
+
+async fn run_count(state: &crate::AppState) -> usize {
+    let (status, list) = call(state, "token", "GET", "/api/orchestrations", json!(null)).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    list["runs"].as_array().unwrap().len()
+}
+
+#[tokio::test]
+async fn a_conversational_message_starts_no_run() {
+    let state = state();
+    let mut lead = FakeAgent::new("opencode");
+    lead.mcp = Some(Arc::new(Mutex::new(FakeMcp::default())));
+    let prompts = lead.prompts.clone();
+    state.agent_runtime.attach_for_test(lead.manager()).await;
+
+    let body = routed_body("plain-1", "what does this function do?");
+    let (status, answer) = call(&state, "token", "POST", "/api/orchestrations", body).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer, json!({"routed": "plain"}));
+    assert_eq!(run_count(&state).await, 0);
+    assert!(prompts.lock().unwrap().is_empty());
+
+    // A body that names its Lead is an older client's: it starts a run as
+    // before, whatever the message is.
+    let mut older = request();
+    older.client_ref = "older-1".into();
+    older.goal = "what does this function do?".into();
+    let (status, answer) = call(&state, "token", "POST", "/api/orchestrations", json!(older)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["routed"], "run");
+    assert_eq!(run_count(&state).await, 1);
+}
+
+#[tokio::test]
+async fn a_start_without_coordinator_takes_the_lead_from_the_stored_pool() {
+    let state = state();
+    let mut lead = FakeAgent::new("opencode");
+    lead.mcp = Some(Arc::new(Mutex::new(FakeMcp::default())));
+    let prompts = lead.prompts.clone();
+    state.agent_runtime.attach_for_test(lead.manager()).await;
+    let pools = json!({
+        "shepherd_pool": [
+            {"agent": "codex", "model": "openai/gpt-6"},
+            {"agent": "opencode", "model": "deepseek/deepseek-pro", "variant": "high"},
+        ],
+        "agent_pool": [{"agent": "opencode"}],
+    });
+    let (status, stored) = call(
+        &state,
+        "token",
+        "PUT",
+        "/api/orchestrations/settings",
+        pools,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+
+    // `codex` is not connected, so the Lead is the next entry.
+    let body = routed_body("pick-1", "Add a retry to the upload and verify it");
+    let (status, first) = call(&state, "token", "POST", "/api/orchestrations", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["routed"], "run");
+    let picked = &first["run"]["request"];
+    assert_eq!(picked["coordinator"], "opencode", "{first}");
+    assert_eq!(picked["model"], "deepseek/deepseek-pro");
+    assert_eq!(picked["variant"], "high");
+    assert!(first["route_decision"].is_object(), "{first}");
+    {
+        // No review-mode keys: the Lead still gets the Shepherd Lead briefing.
+        let sent = prompts.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains(SHEPHERD_LEAD_PREFIX), "{}", sent[0]);
+    }
+
+    // The repeat answers the same run, even once the pool has changed.
+    let change = json!({"shepherd_pool": [{"agent": "opencode"}]});
+    let (status, _) = call(
+        &state,
+        "token",
+        "PUT",
+        "/api/orchestrations/settings",
+        change,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, again) = call(&state, "token", "POST", "/api/orchestrations", body).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["run"]["id"], first["run"]["id"]);
+    assert_eq!(again["routed"], "run");
+    assert_eq!(prompts.lock().unwrap().len(), 1);
+    assert_eq!(run_count(&state).await, 1);
+}
+
+#[tokio::test]
+async fn a_start_in_an_existing_session_keeps_that_session_as_the_lead() {
+    let state = state();
+    let now = crate::tasks::domain::now_ms();
+    let mut first_in_pool = FakeAgent::new("codex");
+    first_in_pool.mcp = Some(Arc::new(Mutex::new(FakeMcp::default())));
+    let pool_prompts = first_in_pool.prompts.clone();
+    let mut owner = FakeAgent::new("opencode").with_sessions(&[("s1", now)]);
+    owner.mcp = Some(Arc::new(Mutex::new(FakeMcp::default())));
+    let prompts = owner.prompts.clone();
+    state
+        .agent_runtime
+        .attach_for_test(first_in_pool.manager())
+        .await;
+    state.agent_runtime.attach_for_test(owner.manager()).await;
+    let pools = json!({
+        "shepherd_pool": [{"agent": "codex"}, {"agent": "opencode"}],
+        "agent_pool": [{"agent": "codex"}],
+    });
+    let (status, _) = call(
+        &state,
+        "token",
+        "PUT",
+        "/api/orchestrations/settings",
+        pools,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let mut body = routed_body("session-1", "Add a retry to the upload and verify it");
+    body["asid"] = json!("s1");
+    let (status, run) = call(&state, "token", "POST", "/api/orchestrations", body).await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    assert_eq!(run["routed"], "run");
+    assert_eq!(run["run"]["request"]["coordinator"], "opencode", "{run}");
+    assert_eq!(run["coder"]["asid"], "s1", "{run}");
+    assert_eq!(prompts.lock().unwrap().len(), 1);
+    assert!(pool_prompts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_session_switched_off_starts_no_run() {
+    let state = state();
+    let lead = FakeAgent::new("opencode").with_sessions(&[("s1", 1)]);
+    let prompts = lead.prompts.clone();
+    state.agent_runtime.attach_for_test(lead.manager()).await;
+    let path = "/api/orchestrations/sessions/s1";
+    let (status, _) = call(&state, "token", "PUT", path, json!({"enabled": false})).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let mut body = routed_body("off-1", "Add a retry to the upload and verify it");
+    body["asid"] = json!("s1");
+    let (status, answer) = call(&state, "token", "POST", "/api/orchestrations", body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert_eq!(answer["error"]["code"], "shepherd_off");
+    assert_eq!(run_count(&state).await, 0);
+    assert!(prompts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn session_switch_round_trip() {
+    let state = state();
+    let path = "/api/orchestrations/sessions/s1";
+    let (status, read) = call(&state, "token", "GET", path, json!(null)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(read, json!({"asid": "s1", "enabled": null}));
+
+    let (status, written) =
+        call(&state, "other-token", "PUT", path, json!({"enabled": true})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(written, json!({"asid": "s1", "enabled": true}));
+    let (_, read) = call(&state, "token", "GET", path, json!(null)).await;
+    assert_eq!(read, json!({"asid": "s1", "enabled": true}));
+    let (_, other) = call(
+        &state,
+        "token",
+        "GET",
+        "/api/orchestrations/sessions/s2",
+        json!(null),
+    )
+    .await;
+    assert_eq!(other["enabled"], json!(null));
+
+    let (status, _) = call(&state, "token", "PUT", path, json!({"enabled": "yes"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, read) = call(&state, "token", "GET", path, json!(null)).await;
+    assert_eq!(read["enabled"], true);
+
+    // Only a write that changes the stored value counts as a change, which
+    // is what decides whether listeners are told.
+    use crate::orchestration::settings::set_session_switch;
+    assert!(!set_session_switch(&state.db, "s1", true, "owner")
+        .await
+        .unwrap());
+    assert!(set_session_switch(&state.db, "s1", false, "owner")
+        .await
+        .unwrap());
+    assert!(set_session_switch(&state.db, "s2", false, "owner")
+        .await
+        .unwrap());
+}
+
+#[test]
+fn classify_tells_questions_from_work() {
+    use crate::orchestration::intake::{classify, Intake::*};
+    let long_question = format!("{}?", "why is this slow ".repeat(20));
+    for (text, expected) in [
+        ("what does this function do?", Conversational),
+        ("explain the retry loop in the uploader", Conversational),
+        ("can you fix the login redirect?", Work),
+        ("the login page is blank after a refresh", Work),
+        (long_question.as_str(), Work),
+        ("   ", Work),
+    ] {
+        assert_eq!(classify(text), expected, "{text:?}");
+    }
+}

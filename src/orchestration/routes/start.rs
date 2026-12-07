@@ -4,16 +4,18 @@ use axum::{
     Json,
 };
 use futures::future::FutureExt;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::write::write_run;
 use super::{agent_asid, internal, repeated, view};
 use crate::orchestration::candidates::{
-    dispatch_cwd_for_machine, is_self_machine, mark_candidate_exhausted, select_fallback_candidate,
+    check_candidate_quota, dispatch_cwd_for_machine, is_self_machine, mark_candidate_exhausted,
+    select_fallback_candidate,
 };
+use crate::orchestration::intake::{classify, Intake};
 use crate::orchestration::{
-    candidate_display, candidate_key, concise_excerpt, is_quota_or_capacity_error, store,
-    PipelineStep, ReviewerSpec, Run, Start,
+    attention, candidate_display, candidate_key, concise_excerpt, is_quota_or_capacity_error,
+    settings, store, PipelineStep, ReviewerSpec, Run, Start,
 };
 use crate::tasks::{
     domain::{now_ms, ForwardingContext, PrincipalKind, Requested, TaskOrigin, TaskPrincipal},
@@ -21,6 +23,20 @@ use crate::tasks::{
 };
 use crate::{api_error, require_device, ApiResult, AppState};
 
+/// Add how the gateway took the message to an answer that carries a run.
+fn routed(answer: ApiResult<Json<Value>>, how: &str) -> ApiResult<Json<Value>> {
+    answer.map(|Json(mut view)| {
+        view["routed"] = json!(how);
+        Json(view)
+    })
+}
+
+/// `POST /api/orchestrations`. A body without `coordinator` leaves the
+/// routing to the gateway: in a session whose run is unfinished the message
+/// is a requirement for that run, a question is answered as a plain message
+/// (`routed: "plain"`, no run), and anything else starts a run whose Lead is
+/// the first available entry of the Shepherd pool. A body that names its
+/// `coordinator` starts a run as it always did.
 pub(super) async fn start(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -34,7 +50,14 @@ pub(super) async fn start(
             "Invalid orchestration request",
         )
     };
-    let Json(body) = body.map_err(|_| invalid())?;
+    let Json(mut body) = body.map_err(|_| invalid())?;
+    let picks_lead = body.get("coordinator").is_none_or(Value::is_null);
+    if picks_lead {
+        // Named once the Lead is picked, below.
+        if let Some(fields) = body.as_object_mut() {
+            fields.insert("coordinator".into(), json!(""));
+        }
+    }
     // A request that names neither pool runs on the stored ones.
     let sends_pools = ["shepherd_pool", "agent_pool", "worker_pool"]
         .iter()
@@ -64,7 +87,7 @@ pub(super) async fn start(
     if !valid_goal(&request.goal)
         || request.goal.len() > 24 * 1024
         || !valid_name(&request.client_ref)
-        || !valid_name(&request.coordinator)
+        || (!picks_lead && !valid_name(&request.coordinator))
         || request.model.as_deref().is_some_and(|v| !valid_name(v))
         || request.variant.as_deref().is_some_and(|v| !valid_name(v))
         || request.asid.as_deref().is_some_and(|v| !valid_name(v))
@@ -89,7 +112,44 @@ pub(super) async fn start(
             request.shepherd_pool = existing.request.shepherd_pool.clone();
             request.agent_pool = existing.request.agent_pool.clone();
         }
-        return repeated(&state, existing, request).await;
+        if picks_lead {
+            take_lead(&mut request, &existing.request);
+        }
+        return routed(repeated(&state, existing, request).await, "run");
+    }
+    if let Some(asid) = request.asid.as_deref() {
+        if settings::session_switch(&state.db, asid)
+            .await
+            .map_err(internal)?
+            == Some(false)
+        {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "shepherd_off",
+                "Orchestration is switched off for this session",
+            ));
+        }
+    }
+    if picks_lead {
+        if let Some(asid) = request.asid.as_deref() {
+            let active = store::latest_for_caller(&state.db, Some(asid), None)
+                .await
+                .map_err(internal)?
+                .filter(|run| !attention::finished(run));
+            if let Some(run) = active {
+                let answer = super::intake::submit_requirement(
+                    &state,
+                    &run,
+                    request.goal,
+                    Some(request.client_ref),
+                )
+                .await;
+                return routed(answer, "requirement");
+            }
+        }
+        if classify(&request.goal) == Intake::Conversational {
+            return Ok(Json(json!({"routed": "plain"})));
+        }
     }
     // Before anything is routed or reserved, so the stored request shows the
     // pools the run actually used.
@@ -97,6 +157,21 @@ pub(super) async fn start(
         let stored = super::settings::read(&state.db).await.map_err(internal)?;
         request.shepherd_pool = stored.shepherd_pool;
         request.agent_pool = stored.agent_pool;
+    }
+    if picks_lead {
+        let Some(lead) = pick_lead(&state, &request).await else {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                "coordinator_unavailable",
+                "No Lead in the Shepherd pool is available",
+            ));
+        };
+        request.coordinator = lead.agent;
+        request.model = lead.model;
+        request.variant = lead.variant;
+        if lead.machine.is_some() {
+            request.machine = lead.machine;
+        }
     }
     let expanded =
         crate::agents::directories::expand_directory_param(Some(&request.cwd)).unwrap_or_default();
@@ -279,7 +354,11 @@ pub(super) async fn start(
         .await
         .map_err(internal)?;
     if !fresh {
-        return repeated(&state, reserved, request).await;
+        let mut request = request;
+        if picks_lead {
+            take_lead(&mut request, &reserved.request);
+        }
+        return routed(repeated(&state, reserved, request).await, "run");
     }
     // Resolve linked computers so the Lead Coordinator can start remote sessions / commands across the fleet.
     let mut resolved_mentions = request.mentions.clone();
@@ -380,18 +459,15 @@ pub(super) async fn start(
             name: None,
             server_id: None,
         };
-        let dispatch_goal = if run.request.reviewer.is_some() || run.request.auto_review == Some(false)
-        {
-            run.coding_prompt()
-        } else {
-            run.prompt()
-        };
+        // `reviewer`, `auto_review` and `max_review_rounds` are kept on the
+        // request but no longer choose how the Lead is started.
+        let dispatch_goal = run.coding_prompt();
         run.state.worker_statuses = worker_statuses.clone();
-        // Deliver a compact Turn-1 Shepherd Lead briefing with live Worker Pool quota %
-        // and `tasks.send` stateful worker communication instructions (never re-injected on warm follow-ups).
+        // Deliver a compact Shepherd Lead briefing with the live quota % of the
+        // Bot pool and how to talk to a running Bot through `tasks.send`
+        // (skipped when an earlier prompt in this session already carries it).
         let extra_pool_inst = if !already_briefed
             && !decision.skip_review
-            && (run.request.reviewer.is_some() || run.request.auto_review == Some(false))
             && (!run.request.agent_pool.is_empty()
                 || !run.request.shepherd_pool.is_empty()
                 || worker_statuses.len() >= 2
@@ -555,5 +631,48 @@ pub(super) async fn start(
         }),
     )
     .await?;
-    view(&state, &run.id).await
+    routed(view(&state, &run.id).await, "run")
+}
+
+/// A repeat of a start whose Lead the gateway picked names the Lead it
+/// picked then, whatever the pool says now.
+fn take_lead(request: &mut Start, stored: &Start) {
+    request.coordinator = stored.coordinator.clone();
+    request.model = stored.model.clone();
+    request.variant = stored.variant.clone();
+    request.machine = stored.machine.clone();
+}
+
+/// The Lead of a start that names none. In an existing session it is that
+/// session's agent and model, as the person chose them (a Lead out of quota
+/// is replaced from the pool further on, as for a named one). Otherwise it
+/// is the first entry of the Shepherd pool that is connected, has the Muqun
+/// tools and has quota left.
+async fn pick_lead(state: &AppState, request: &Start) -> Option<ReviewerSpec> {
+    if let Some(asid) = request.asid.as_deref() {
+        if let Some(manager) = state.agent_runtime.manager_for_session(asid).await {
+            let model = match manager.sessions().get_session(asid).await {
+                Ok(info) => info.model,
+                Err(_) => None,
+            };
+            return Some(ReviewerSpec {
+                agent: manager.agent().kind().to_string(),
+                model: model.as_ref().map(|model| {
+                    if model.provider_id.is_empty() {
+                        model.model_id.clone()
+                    } else {
+                        format!("{}/{}", model.provider_id, model.model_id)
+                    }
+                }),
+                variant: model.and_then(|model| model.variant),
+                machine: None,
+            });
+        }
+    }
+    for spec in &request.shepherd_pool {
+        if check_candidate_quota(state, spec, true).await.is_ok() {
+            return Some(spec.clone());
+        }
+    }
+    None
 }
