@@ -1039,5 +1039,6 @@ pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                 )
                 .child(worker_list),
         )
+        .child(super::bots_view::section(s, k, layer))
         .child(footer_options)
 }

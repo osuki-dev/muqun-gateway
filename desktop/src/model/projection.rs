@@ -67,13 +67,17 @@ fn picture_slots(computer: &str) -> Arc<tokio::sync::Semaphore> {
         .clone()
 }
 
-/// Shepherd settings requests name the computer whose gateway they are for,
-/// whichever computer is shown.
+/// Shepherd settings and named Bot requests name the computer whose gateway
+/// they are for, whichever computer is shown.
 fn is_settings_request(request: &crate::hub::OrchestrationRequest) -> bool {
     matches!(
         request,
         crate::hub::OrchestrationRequest::SettingsRead
             | crate::hub::OrchestrationRequest::SettingsWrite(_)
+    ) || matches!(
+        request,
+        crate::hub::OrchestrationRequest::Call { path, .. }
+            if path == "bots" || path.starts_with("bots/")
     )
 }
 

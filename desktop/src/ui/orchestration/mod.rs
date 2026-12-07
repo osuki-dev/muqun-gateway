@@ -32,6 +32,8 @@ use super::{art, icons, model_picker, parts, timeline, AdoptionRead, SettingsTab
 
 mod actions;
 mod banner;
+pub(crate) mod bots;
+mod bots_view;
 mod composer_bar;
 mod control;
 mod detail;
@@ -570,6 +572,7 @@ pub struct View {
     pub expanded_turns: HashSet<String>,
     pub dismissed_runs: HashSet<String>,
     pub dismissed_quota_banners: HashSet<String>,
+    pub bots: bots::Bots,
 }
 
 fn runs_state_path() -> Option<PathBuf> {
@@ -683,6 +686,7 @@ impl Default for View {
             expanded_turns: HashSet::new(),
             dismissed_runs: HashSet::new(),
             dismissed_quota_banners: HashSet::new(),
+            bots: Default::default(),
         }
     }
 }

@@ -5733,6 +5733,7 @@ impl UiState {
             }
             // This computer's Shepherd settings, whichever computer is shown.
             orchestration::ensure_settings_read(self);
+            orchestration::bots::ensure_local_read(self);
         } else if !self.start_agent.is_empty()
             && self.start_catalog.is_none()
             && self.start_catalog_request == 0

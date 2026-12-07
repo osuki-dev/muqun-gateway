@@ -599,6 +599,7 @@ pub fn note_gateway_feed(s: &mut UiState, computer: &str, live: bool) {
 pub fn on_gateway_feed(s: &mut UiState, computer: &str, live: bool) {
     note_gateway_feed(s, computer, live);
     request_settings_read(s, computer);
+    super::bots::on_feed(s, computer);
     if crate::config::normalize_active_computer(computer)
         == crate::config::normalize_active_computer(s.current_computer())
     {
@@ -706,6 +707,9 @@ pub fn on_gateway_orchestration(
     ticket: u64,
     result: Result<serde_json::Value, crate::hub::OrchestrationError>,
 ) {
+    if super::bots::on_answer(s, ticket, &result) {
+        return;
+    }
     // A settings answer belongs to the gateway its request went to.
     if let Some((target, settings)) = s.orchestration.settings_tickets.remove(&ticket) {
         on_settings_answer(s, &target, ticket, settings, result);
