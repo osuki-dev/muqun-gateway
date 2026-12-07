@@ -331,12 +331,17 @@ pub(crate) async fn sweep_task_tokens(state: &AppState) -> usize {
     };
     let mut revoked = 0;
     for row in rows {
-        let TokenBinding::Task { task_id } = row.binding else {
+        if !matches!(
+            row.binding,
+            TokenBinding::Task { .. } | TokenBinding::Run { .. }
+        ) {
             continue;
-        };
+        }
         // Store failure does not prove a task was deleted.
-        if matches!(task_authority(state, &task_id).await, Ok(None))
-            && matches!(state.mcp_tokens.revoke(&row.id).await, Ok(true))
+        if matches!(
+            super::run_tokens::bound_task(state, &row.binding).await,
+            Ok(None)
+        ) && matches!(state.mcp_tokens.revoke(&row.id).await, Ok(true))
         {
             revoked += 1;
         }

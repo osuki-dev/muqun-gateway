@@ -115,10 +115,11 @@ pub(crate) fn scoped_session(c: &Connection, agent_id: &str, asid: &str) -> anyh
 }
 
 /// Whether session `asid` of `agent_id` must never be given the agent's
-/// shared credential: it was started with a task's own, or it is restricted
-/// (it ran work from another computer or an unattributed assistant).
+/// shared credential: it was started with a task's own, it was recorded for
+/// a run (`run_tokens::recorded`), or it is restricted (it ran work from
+/// another computer or an unattributed assistant).
 pub(crate) fn session_isolated(c: &Connection, agent_id: &str, asid: &str) -> anyhow::Result<bool> {
-    if scoped_session(c, agent_id, asid)? {
+    if scoped_session(c, agent_id, asid)? || super::run_tokens::recorded(c, agent_id, asid)? {
         return Ok(true);
     }
     Ok(crate::tasks::store_sqlite::runtime_block(c, agent_id)?
@@ -222,6 +223,7 @@ pub(crate) async fn end_after_restart(state: &AppState) {
             "ended the tasks from other computers the last run left open"
         );
     }
+    super::run_tokens::after_restart(state).await;
 }
 
 /// Revoke a task's tokens as soon as it ends or is deleted. A listener

@@ -8,6 +8,9 @@
 //!   assistant started by `exec.run`).
 //! - **Task-bound token**: the immutable task selected by the authenticated
 //!   launch helper, even when a shared daemon has no task-pane ancestry.
+//! - **Run-bound token** (`run_tokens`): its task in the run, while
+//!   `run_tokens::bound_task` holds; the calling session is the one the
+//!   token was recorded as handed to, never guessed.
 //! - **Agent-bound token** (the agent service the gateway runs; every one of
 //!   its sessions shares the token): among the open delegations to that
 //!   agent, the one whose session is running this very call right now -- its
@@ -136,8 +139,8 @@ async fn bound_parent(
 ) -> Result<Option<TaskId>, crate::tasks::service::TaskError> {
     use crate::tasks::service::TaskError;
     match binding {
-        TokenBinding::Task { task_id } | TokenBinding::Run { task_id, .. } => {
-            super::issue::task_authority(state, task_id)
+        TokenBinding::Task { .. } | TokenBinding::Run { .. } => {
+            super::run_tokens::bound_task(state, binding)
                 .await
                 .map_err(|_| TaskError::LineageUnresolved)?
                 .map(|task| Some(task.id))
@@ -195,7 +198,13 @@ pub(crate) async fn caller_session(
         // Shared runtime calls always return a task handle. Do not guess an
         // unsolicited notification destination by reading unrelated sessions.
         TokenBinding::Runtime { .. } => return None,
-        TokenBinding::Task { task_id } | TokenBinding::Run { task_id, .. } => {
+        // A run session is told where it was recorded as working; its
+        // task's binding may name an earlier attempt's session.
+        TokenBinding::Run { .. } => {
+            let (agent_id, asid) = super::run_tokens::caller_session(state, session).await?;
+            return Some(NoticeTarget::Session { agent_id, asid });
+        }
+        TokenBinding::Task { task_id } => {
             let task = super::issue::task_authority(state, task_id).await.ok()??;
             let TaskBinding::Pane {
                 session_id,
@@ -242,7 +251,12 @@ pub(crate) async fn caller_asid(
     call: &Call<'_>,
 ) -> Option<String> {
     let agent_id = match &session.binding {
-        TokenBinding::Task { task_id } | TokenBinding::Run { task_id, .. } => {
+        TokenBinding::Run { .. } => {
+            return super::run_tokens::caller_session(state, session)
+                .await
+                .map(|(_, asid)| asid);
+        }
+        TokenBinding::Task { task_id } => {
             let task = super::issue::task_authority(state, task_id).await.ok()??;
             return match task.binding {
                 TaskBinding::AgentSession { asid, .. } => Some(asid),
@@ -310,8 +324,8 @@ fn runs(item: &TimelineItem, call: &Call<'_>) -> bool {
 }
 
 async fn parent_of(state: &AppState, binding: &TokenBinding, call: &Call<'_>) -> Option<TaskId> {
-    if let TokenBinding::Task { task_id } | TokenBinding::Run { task_id, .. } = binding {
-        return super::issue::task_authority(state, task_id)
+    if let TokenBinding::Task { .. } | TokenBinding::Run { .. } = binding {
+        return super::run_tokens::bound_task(state, binding)
             .await
             .ok()?
             .map(|task| task.id);
@@ -389,8 +403,8 @@ pub(crate) async fn own_task(
 
 /// The open tasks `binding` could be calling from (see the module docs).
 async fn fitting(state: &AppState, binding: &TokenBinding, call: &Call<'_>) -> Vec<Task> {
-    if let TokenBinding::Task { task_id } | TokenBinding::Run { task_id, .. } = binding {
-        return super::issue::task_authority(state, task_id)
+    if let TokenBinding::Task { .. } | TokenBinding::Run { .. } = binding {
+        return super::run_tokens::bound_task(state, binding)
             .await
             .ok()
             .flatten()

@@ -396,20 +396,21 @@ async fn serve(
             Ok(session) => session,
             Err(refusal) => return refusal.into_response(),
         };
-    let mut task_session = false;
-    if let tokens::TokenBinding::Task { task_id } | tokens::TokenBinding::Run { task_id, .. } =
-        &session.binding
-    {
-        let authority = issue::task_authority(&state, task_id).await;
-        task_session = match &authority {
-            Ok(Some(task)) => issue::is_task_session(task),
-            _ => false,
+    let mut scope = run_tokens::ToolScope::All;
+    if let tokens::TokenBinding::Task { .. } | tokens::TokenBinding::Run { .. } = &session.binding {
+        let authority = run_tokens::bound_task(&state, &session.binding).await;
+        let served = match &authority {
+            Ok(Some(task)) => run_tokens::scope_for(&session.binding, task),
+            _ => None,
         };
-        if !matches!(authority, Ok(Some(_))) {
-            // A task-session token outlives nothing: revoked at its first
-            // use after its task ended, if the revoker has not got to it.
+        if let Some(served) = served {
+            scope = served;
+        } else {
+            // A task-session or run token outlives nothing: revoked at its
+            // first use after its task ended, if the revoker has not got to it.
             if matches!(authority, Ok(None))
-                && session_tokens::agent_of_label(&session.label).is_some()
+                && (session_tokens::agent_of_label(&session.label).is_some()
+                    || matches!(session.binding, tokens::TokenBinding::Run { .. }))
             {
                 let _ = state.mcp_tokens.revoke(&session.token_id).await;
             }
@@ -430,11 +431,12 @@ async fn serve(
     let underscore_tool_names = tools::uses_underscore_tool_names(&state, &session).await;
     let service = StreamableHttpService::new(
         move || {
-            Ok(tools::MuqunMcp::new(state.clone(), session.clone())
-                .in_task(in_task)
-                .fleet(fleet.clone())
-                .underscore_tool_names(underscore_tool_names)
-                .task_session(task_session))
+            Ok(
+                tools::MuqunMcp::serving(state.clone(), session.clone(), scope)
+                    .in_task(in_task)
+                    .fleet(fleet.clone())
+                    .underscore_tool_names(underscore_tool_names),
+            )
         },
         Arc::new(NeverSessionManager::default()),
         config(),

@@ -1084,7 +1084,11 @@ mod tests {
         SqliteStore::open(
             &crate::test_state_dir().join(format!("{name}-{}.sqlite3", uuid::Uuid::new_v4())),
             None,
-            &[MIGRATION, crate::mcp::session_tokens::MIGRATION],
+            &[
+                MIGRATION,
+                crate::mcp::session_tokens::MIGRATION,
+                crate::mcp::run_tokens::MIGRATION,
+            ],
         )
         .unwrap()
     }

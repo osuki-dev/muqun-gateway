@@ -1126,9 +1126,8 @@ pub(crate) struct MuqunMcp {
     /// Antigravity whose tool-name validator forbids dots. `tools/call`
     /// always accepts both dotted and underscore spellings.
     underscore_tool_names: bool,
-    /// A task-session token (`session_tokens`): only
-    /// [`super::session_tokens::ALLOWED_TOOLS`] are listed and served.
-    task_session: bool,
+    /// Which tools are listed and served ([`super::run_tokens::ToolScope`]).
+    scope: super::run_tokens::ToolScope,
     tool_router: ToolRouter<Self>,
 }
 
@@ -1242,7 +1241,12 @@ pub(crate) fn builtin_tool_previews() -> Vec<super::hub::UpstreamToolPreview> {
 
 #[tool_router(router = tool_router)]
 impl MuqunMcp {
-    pub(crate) fn new(state: AppState, session: AssistantSession) -> Self {
+    /// The handler for `session`, serving the tools `scope` allows.
+    pub(crate) fn serving(
+        state: AppState,
+        session: AssistantSession,
+        scope: super::run_tokens::ToolScope,
+    ) -> Self {
         let tool_router = CACHED_TOOL_ROUTER.get_or_init(Self::tool_router).clone();
         let underscore_tool_names = session_uses_underscore_tool_names(&session);
         Self {
@@ -1251,20 +1255,19 @@ impl MuqunMcp {
             in_task: false,
             fleet: None,
             underscore_tool_names,
-            task_session: false,
+            scope,
             tool_router,
         }
     }
 
-    /// The handler for a task-session token: its own task, nothing more.
-    pub(crate) fn task_session(mut self, task_session: bool) -> Self {
-        self.task_session = task_session;
-        self
+    #[cfg(test)]
+    pub(crate) fn new(state: AppState, session: AssistantSession) -> Self {
+        Self::serving(state, session, super::run_tokens::ToolScope::All)
     }
 
     /// Whether this caller may call (and see) the tool `name` (canonical).
     fn permits(&self, name: &str) -> bool {
-        !self.task_session || super::session_tokens::ALLOWED_TOOLS.contains(&name)
+        self.scope.permits(name)
     }
 
     /// The computers the task's agent may hand work to ([`fleet_line`]).
@@ -2061,7 +2064,7 @@ impl MuqunMcp {
             .send_to_task(
                 &self.state,
                 &self.by(),
-                !self.task_session,
+                self.scope == super::run_tokens::ToolScope::All,
                 &id,
                 &args.message,
                 args.delivery.as_deref(),
@@ -2672,7 +2675,7 @@ impl ServerHandler for MuqunMcp {
                 "muqun-gateway",
                 env!("CARGO_PKG_VERSION"),
             ))
-            .with_instructions(if self.task_session {
+            .with_instructions(if self.scope == super::run_tokens::ToolScope::TaskSession {
                 let text = TASK_SESSION_INSTRUCTIONS.to_owned();
                 if self.underscore_tool_names {
                     rewrite_tool_names_to_underscore(&text)
@@ -2697,6 +2700,13 @@ impl ServerHandler for MuqunMcp {
             if let Some(canonical) = canonical_tool_name(request.name.as_ref()) {
                 request.name = std::borrow::Cow::Borrowed(canonical);
             }
+        }
+        if self.scope == super::run_tokens::ToolScope::Bot && !self.permits(request.name.as_ref()) {
+            return Ok(fail(
+                "tool_unavailable",
+                "A Bot works on its own task: it cannot delegate, send to, wait on or cancel tasks.",
+            )
+            .into());
         }
         if !self.permits(request.name.as_ref()) {
             return Ok(fail(
@@ -2820,8 +2830,9 @@ impl ServerHandler for MuqunMcp {
         _context: RequestContext<RoleServer>,
     ) -> Result<GetTaskResult, ErrorData> {
         let id = TaskId(request.task_id);
-        // A task-session token owns no task (it cannot start one).
-        if self.task_session {
+        // A task-session token owns no task (it cannot start one); a Bot
+        // reads its own work through tasks.read only.
+        if self.scope != super::run_tokens::ToolScope::All {
             return Err(ErrorData::resource_not_found(
                 format!("task not found: {}", id.0),
                 None,
@@ -2839,7 +2850,7 @@ impl ServerHandler for MuqunMcp {
         _context: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
         let id = TaskId(request.task_id);
-        if self.task_session {
+        if self.scope != super::run_tokens::ToolScope::All {
             return Err(ErrorData::resource_not_found(
                 format!("task not found: {}", id.0),
                 None,

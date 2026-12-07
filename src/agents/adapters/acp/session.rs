@@ -1381,6 +1381,14 @@ impl<P: AcpProvider> AcpDriver<P> {
         if let Some(servers) = self.scoped_servers.lock().unwrap().get(id) {
             return servers.clone();
         }
+        // A run session gets a fresh credential of its own at every load.
+        if let Some(db) = self.store.get() {
+            if let Some(servers) =
+                crate::mcp::run_tokens::servers_for_session(db, P::KIND, id).await
+            {
+                return servers;
+            }
+        }
         if self.isolated(id).await {
             return json!([]);
         }
