@@ -2069,11 +2069,7 @@ mod tests {
         let (tx, _rx) = commands::channel();
         let mut s = UiState::new(tx);
         s.splash = None;
-        let (_, scene) = super::super::scenes::scenes()
-            .iter()
-            .find(|(name, _)| *name == "session")
-            .expect("the session scene");
-        scene(&mut s);
+        crate::ui::test_state::session(&mut s);
         s
     }
 

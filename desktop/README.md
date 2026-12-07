@@ -123,7 +123,7 @@ RUST_LOG=muqun_desktop=debug cargo run -p muqun-desktop --release
 launcher's activation token, which a Wayland compositor needs before it lets a window take focus)
 and open the file it was given — and exits before it starts any agent. Instances are keyed by
 window title, so `MUQUN_WINDOW_TITLE` builds from different worktrees still run side by side, and
-Rune's tooling flags (`--scene`, `--snap`, …) always run on their own. Unix only; on Windows every
+Rune's tooling flags (`--snap`, `--tree`, …) always run on their own. Unix only; on Windows every
 launch is its own (`src/platform/instance.rs`).
 
 `SIGTERM` / `SIGINT` close the window cleanly and exit 0 after saving the config.
@@ -242,16 +242,8 @@ desktop/scripts/lint-theme-tokens.sh     # no colour literals outside theme/{tok
 grep -rn 'cfg(target_os' desktop/src | grep -v 'desktop/src/platform/'   # must be empty
 ```
 
-**Look at it without a screen.** Named demo states live in `src/ui/scenes.rs` (the only place
-demo data may live); Rune renders one headless:
-
-```sh
-./target/debug/muqun-desktop --scene session --snap out.png --size 1440x900 --scale 1 --frames 30
-./target/debug/muqun-desktop --list-scenes
-```
-
-`--theme light|dark`, `--script` for scripted input and `--tree` (dump the element tree) are
-Rune's; see its README. Add a scene for every new state you build.
+**Look at it** in the real app: run it (above) and use it. There are no demo states; view
+tests build the state they need in the test (`src/ui/test_state.rs` holds the shared ones).
 
 **Rune** comes from our fork, pinned by git rev in `desktop/Cargo.toml` (`patches/rune/` lists
 what the fork adds over upstream). To iterate on Rune itself, override the pin with a local

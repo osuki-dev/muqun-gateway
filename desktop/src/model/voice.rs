@@ -88,14 +88,6 @@ impl Default for Meter {
 }
 
 impl Meter {
-    /// A meter whose recording began at `started` (screenshot scenes).
-    pub fn since(started: Instant) -> Self {
-        Self {
-            started,
-            levels: Mutex::new(VecDeque::new()),
-        }
-    }
-
     pub fn push(&self, at: f64, level: f32) {
         let mut levels = self.levels.lock().unwrap();
         levels.push_back((at, level));

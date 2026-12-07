@@ -3104,12 +3104,7 @@ mod tests {
             ("one", Some("deep"))
         );
         assert!(rx.try_recv().is_err());
-        let session = crate::ui::scenes::scenes()
-            .iter()
-            .find(|(name, _)| *name == "composer-idle")
-            .unwrap()
-            .1;
-        session(&mut s);
+        crate::ui::test_state::session(&mut s);
         let sid = s.selected.clone().unwrap();
         s.sessions
             .iter_mut()
@@ -3332,11 +3327,11 @@ mod tests {
             let (tx, _rx) = crate::ui::commands::channel();
             let mut s = UiState::new(tx);
             s.splash = None;
-            let (_, scene) = crate::ui::scenes::scenes()
-                .iter()
-                .find(|(name, _)| *name == scene_name)
-                .unwrap();
-            scene(&mut s);
+            if scene_name == "home" {
+                crate::ui::test_state::home(&mut s);
+            } else {
+                crate::ui::test_state::session(&mut s);
+            }
             let slot = if scene_name == "home" {
                 Slot::Start
             } else {
@@ -3389,11 +3384,7 @@ mod tests {
             let (tx, mut rx) = crate::ui::commands::channel();
             let mut state = UiState::new(tx);
             state.splash = None;
-            let (_, scene) = crate::ui::scenes::scenes()
-                .iter()
-                .find(|(n, _)| *n == "session")
-                .unwrap();
-            scene(&mut state);
+            crate::ui::test_state::session(&mut state);
             let asid = state.selected.clone().unwrap();
             if let Some(info) = state.sessions.iter_mut().find(|i| i.asid.0 == asid) {
                 info.agent_id = agent_id.into();
@@ -3468,11 +3459,11 @@ mod tests {
             let (tx, mut rx) = crate::ui::commands::channel();
             let mut state = UiState::new(tx);
             state.splash = None;
-            let (_, scene) = crate::ui::scenes::scenes()
-                .iter()
-                .find(|(n, _)| *n == name)
-                .unwrap();
-            scene(&mut state);
+            if name == "home" {
+                crate::ui::test_state::home(&mut state);
+            } else {
+                crate::ui::test_state::session(&mut state);
+            }
             let slot = if name == "home" {
                 Slot::Start
             } else {
@@ -3521,11 +3512,11 @@ mod tests {
             let (tx, mut rx) = crate::ui::commands::channel();
             let mut s = UiState::new(tx);
             s.splash = None;
-            let (_, scene) = crate::ui::scenes::scenes()
-                .iter()
-                .find(|(name, _)| *name == scene_name)
-                .unwrap();
-            scene(&mut s);
+            if scene_name == "home" {
+                crate::ui::test_state::home(&mut s);
+            } else {
+                crate::ui::test_state::session(&mut s);
+            }
             s.cfg.keymap.bindings.insert("send".into(), "alt+s".into());
             let slot = if scene_name == "home" {
                 Slot::Start
@@ -3676,11 +3667,7 @@ mod tests {
         let (tx, _rx) = crate::ui::commands::channel();
         let mut s = UiState::new(tx);
         s.splash = None;
-        let (_, scene) = crate::ui::scenes::scenes()
-            .iter()
-            .find(|(name, _)| *name == "session")
-            .expect("session scene");
-        scene(&mut s);
+        crate::ui::test_state::session(&mut s);
         s.draft = fresh("refactor dwindle layout\nand update tests");
 
         let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
@@ -3740,11 +3727,7 @@ mod tests {
         let (tx, _rx) = crate::ui::commands::channel();
         let mut s = UiState::new(tx);
         s.splash = None;
-        let (_, scene) = crate::ui::scenes::scenes()
-            .iter()
-            .find(|(name, _)| *name == "session")
-            .expect("session scene");
-        scene(&mut s);
+        crate::ui::test_state::session(&mut s);
         s.composer_queue_page = None;
         s.composer_queue_expanded = false;
         s.queue = vec![

@@ -644,14 +644,6 @@ impl Engine {
     }
 }
 
-/// Run `bytes` through a fresh terminal of `size` and return what it shows:
-/// the screenshot scenes' fixtures, and tests.
-pub fn render_fixture(bytes: &[u8], size: Size, colors: Colors) -> Option<Frame> {
-    let mut engine = Engine::new(size, colors).ok()?;
-    engine.feed(bytes);
-    engine.frame().ok().flatten()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

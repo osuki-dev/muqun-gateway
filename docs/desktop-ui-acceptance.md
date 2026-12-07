@@ -24,8 +24,10 @@ the earlier transport acceptance is not a visual-design acceptance.
 
 ## UI acceptance method
 
-Run the built Desktop with Rune's GPU headless renderer and scripted pointer/key
-input against existing scenes, using isolated config/data directories. These are
+This review ran the built Desktop with Rune's GPU headless renderer and scripted
+pointer/key input against the demo scenes of the time, using isolated
+config/data directories. (The demo scenes have since been removed; UI checks
+now use the real app.) These are
 the application's real view functions and input handlers with fixture content,
 not live agent or paired-phone acceptance. No approval control in a fixture was
 clicked and no agent prompt was submitted.

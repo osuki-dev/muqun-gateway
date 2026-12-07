@@ -2226,11 +2226,7 @@ mod tests {
         for hover in [false, true] {
             let (tx, mut rx) = crate::model::commands::channel();
             let mut s = UiState::new(tx);
-            crate::ui::scenes::scenes()
-                .iter()
-                .find(|(name, _)| *name == "split2")
-                .unwrap()
-                .1(&mut s);
+            crate::ui::test_state::split(&mut s);
             s.splash = None;
             s.focus_tile(0);
             let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
@@ -2305,11 +2301,7 @@ mod tests {
         use rune::{Env, Runtime};
         let (tx, _) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
-        crate::ui::scenes::scenes()
-            .iter()
-            .find(|(name, _)| *name == "split2")
-            .unwrap()
-            .1(&mut s);
+        crate::ui::test_state::split(&mut s);
         s.cfg.voice.url = "https://voice.example.test/transcribe".into();
         for session in &mut s.sessions {
             session.status = muqun_gateway::agents::AgentSessionStatus::Busy;
@@ -2397,11 +2389,7 @@ mod tests {
         use rune::{Env, Runtime};
         let (tx, _) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
-        crate::ui::scenes::scenes()
-            .iter()
-            .find(|(name, _)| *name == "split2")
-            .unwrap()
-            .1(&mut s);
+        crate::ui::test_state::split(&mut s);
         s.splash = None;
         s.focus_tile(0);
         let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
@@ -2438,11 +2426,7 @@ mod tests {
         use rune::{Env, Runtime};
         let (tx, _) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
-        let (_, scene) = crate::ui::scenes::scenes()
-            .iter()
-            .find(|(name, _)| *name == "split2")
-            .unwrap();
-        scene(&mut s);
+        crate::ui::test_state::split(&mut s);
         s.splash = None;
         let catalog = std::sync::Arc::new(crate::hub::CatalogView {
             catalog: serde_json::from_value(serde_json::json!({
@@ -2530,11 +2514,7 @@ mod tests {
         use rune::{Env, Runtime};
         let (tx, mut rx) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
-        let (_, scene) = crate::ui::scenes::scenes()
-            .iter()
-            .find(|(name, _)| *name == "split2")
-            .unwrap();
-        scene(&mut s);
+        crate::ui::test_state::split(&mut s);
         s.splash = None;
         let asid = s.selected.clone().unwrap();
         let request: PermissionRequest = serde_json::from_value(serde_json::json!({
@@ -2582,11 +2562,7 @@ mod tests {
         for width in [1100.0, 1280.0, 1440.0] {
             let (tx, _) = crate::model::commands::channel();
             let mut s = UiState::new(tx);
-            crate::ui::scenes::scenes()
-                .iter()
-                .find(|(name, _)| *name == "split2")
-                .unwrap()
-                .1(&mut s);
+            crate::ui::test_state::split(&mut s);
             s.splash = None;
             s.tile_tree = crate::config::TileNode::Split {
                 across: true,
@@ -2645,11 +2621,7 @@ mod tests {
 
         let (tx, _rx) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
-        let (_, scene) = crate::ui::scenes::scenes()
-            .iter()
-            .find(|(name, _)| *name == "split2")
-            .unwrap();
-        scene(&mut s);
+        crate::ui::test_state::split(&mut s);
         s.splash = None;
         s.draft = rune::TextEdit::new("first");
         s.tiles[1].slot.draft = rune::TextEdit::new("second");
@@ -3078,11 +3050,7 @@ mod tests {
 
         let (tx, _rx) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
-        crate::ui::scenes::scenes()
-            .iter()
-            .find(|(name, _)| *name == "split2")
-            .unwrap()
-            .1(&mut s);
+        crate::ui::test_state::split(&mut s);
         s.splash = None;
         // Give both sessions long model names and branch info to stress narrow folding.
         for session in &mut s.sessions {

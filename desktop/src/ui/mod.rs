@@ -34,7 +34,6 @@ pub(crate) mod palette;
 mod panes;
 pub(crate) mod parts;
 mod running;
-pub mod scenes;
 mod search;
 mod session_lineage;
 pub(crate) mod session_tree;
@@ -45,6 +44,8 @@ mod shortcuts;
 mod splash;
 pub(crate) mod tasks;
 pub(crate) mod terminal_panel;
+#[cfg(test)]
+mod test_state;
 mod tiles;
 mod timeline;
 mod tray;
@@ -7379,11 +7380,7 @@ mod tests {
     fn message_fork_requires_explicit_cutoff_support_for_that_sessions_agent() {
         let (tx, _) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
-        let (_, scene) = crate::ui::scenes::scenes()
-            .iter()
-            .find(|(name, _)| *name == "split2")
-            .unwrap();
-        scene(&mut s);
+        crate::ui::test_state::split(&mut s);
         let asid = s.selected.clone().unwrap();
         let agent_id = s.session_by_id(&asid).unwrap().agent_id.clone();
         let index = s

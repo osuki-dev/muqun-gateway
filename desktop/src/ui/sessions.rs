@@ -1606,11 +1606,7 @@ mod tests {
         let (tx, _) = crate::model::commands::channel();
         let mut state = UiState::new(tx);
         state.splash = None;
-        let (_, scene) = crate::ui::scenes::scenes()
-            .iter()
-            .find(|(name, _)| *name == "session")
-            .unwrap();
-        scene(&mut state);
+        crate::ui::test_state::session(&mut state);
         let selected = state.selected.clone();
         let mut rt = rune::Runtime::new(
             state,
@@ -1642,11 +1638,7 @@ mod tests {
         let (tx, _) = crate::model::commands::channel();
         let mut state = UiState::new(tx);
         state.splash = None;
-        let (_, scene) = crate::ui::scenes::scenes()
-            .iter()
-            .find(|(name, _)| *name == "session")
-            .unwrap();
-        scene(&mut state);
+        crate::ui::test_state::session(&mut state);
         state.sessions.push(session("paste-target", now_ms()));
         let mut rt = rune::Runtime::new(
             state,
