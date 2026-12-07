@@ -63,8 +63,17 @@ fn body<T: DeserializeOwned + Default>(bytes: &Bytes) -> ApiResult<T> {
     serde_json::from_slice(bytes).map_err(|_| invalid("The request body is not valid"))
 }
 
-fn client_ref(value: Option<String>) -> Option<String> {
-    value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+/// A device's `client_ref`. The kernel's own references are refused, so a
+/// device can never take the place of an action's outcome.
+fn client_ref(value: Option<String>) -> ApiResult<Option<String>> {
+    let value = value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    if value
+        .as_deref()
+        .is_some_and(|s| s.starts_with(kernel::store::RESERVED_REF))
+    {
+        return Err(invalid("client_ref may not start with action:"));
+    }
+    Ok(value)
 }
 
 async fn read_run(state: &AppState, id: &str) -> ApiResult<Run> {
@@ -149,7 +158,7 @@ pub(super) async fn pause(
     let run = read_run(&state, &id).await?;
     let fingerprint = workspace_fingerprint(&run).await;
     let input = Input::Pause { mode, fingerprint };
-    command(&state, &id, input, client_ref(request.client_ref)).await
+    command(&state, &id, input, client_ref(request.client_ref)?).await
 }
 
 /// `POST /api/orchestrations/{id}/resume`
@@ -174,7 +183,7 @@ pub(super) async fn resume(
         agent: request.agent,
         workspace_changed,
     };
-    command(&state, &id, input, client_ref(request.client_ref)).await
+    command(&state, &id, input, client_ref(request.client_ref)?).await
 }
 
 /// `POST /api/orchestrations/{id}/items/{task_id}/retry`
@@ -190,7 +199,7 @@ pub(super) async fn retry_item(
         task_id,
         agent: request.agent,
     };
-    command(&state, &id, input, client_ref(request.client_ref)).await
+    command(&state, &id, input, client_ref(request.client_ref)?).await
 }
 
 /// `POST /api/orchestrations/{id}/items/{task_id}/skip`
@@ -206,7 +215,7 @@ pub(super) async fn skip_item(
         &state,
         &id,
         Input::SkipItem { task_id },
-        client_ref(request.client_ref),
+        client_ref(request.client_ref)?,
     )
     .await
 }

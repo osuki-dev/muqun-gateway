@@ -20,10 +20,21 @@ CREATE TABLE run_inputs(run_id TEXT NOT NULL, client_ref TEXT NOT NULL, at_ms IN
 "],
 };
 
-/// The `client_ref` under which the executor reports an action's outcome, so
-/// an outcome is heard once even when it is reported again after a restart.
+/// References that start with this belong to the kernel: a device may not
+/// use them.
+pub(crate) const RESERVED_REF: &str = "action:";
+
+/// The reference everything an effect creates for action `key` of run
+/// `run_id` carries (as its `client_ref`), so a try repeated after a restart
+/// finds the earlier creation. Unique across runs.
+pub(crate) fn effect_ref(run_id: &str, key: &str) -> String {
+    format!("{RESERVED_REF}{run_id}:{key}")
+}
+
+/// The `client_ref` under which the executor reports an action's outcome to
+/// its run, so the run takes an outcome once even when it is reported again.
 pub(crate) fn done_ref(key: &str) -> String {
-    format!("action:{key}")
+    format!("{RESERVED_REF}done:{key}")
 }
 
 /// An action's kind as stored: its serde tag.
@@ -34,18 +45,10 @@ pub(crate) fn kind_of(action: &Action) -> String {
         .unwrap_or_default()
 }
 
-/// The key of action `index` planned by the decision committed as `rev`.
-pub(crate) fn action_key(rev: u64, index: usize, action: &Action) -> String {
-    format!("{rev}:{index}:{}", kind_of(action))
-}
-
-/// The revision and index of an action key, which order a run's actions.
-pub(crate) fn key_order(key: &str) -> Option<(u64, u32)> {
-    let mut parts = key.splitn(3, ':');
-    let rev = parts.next()?.parse().ok()?;
-    let index = parts.next()?.parse().ok()?;
-    Some((rev, index))
-}
+/// The SQL condition, on `orchestration_runs` columns, of a run that has
+/// finished (the phases `attention::finished` reports as finished).
+const FINISHED: &str =
+    "json_extract(state_json, '$.mao_phase') IN ('approved', 'cancelled', 'failed')";
 
 /// The answer stored for `client_ref` on run `run_id`, if it was taken.
 pub(crate) async fn answer_of(
@@ -70,14 +73,16 @@ pub(crate) async fn answer_of(
     .await
 }
 
-/// Commit `decision` for run `run_id` in one transaction: the new state, its
-/// revision and `run_events` row, every planned action (keyed
-/// `"{rev}:{index}:{kind}"`) and, with a `client_ref`, the answer to repeat.
-/// Any failure rolls all of it back.
+/// Commit `decision` for run `run_id` in one transaction: every planned
+/// action under its own `Planned.key`, the new state, its revision and
+/// `run_events` row and, with a `client_ref`, the answer to repeat. Any
+/// failure rolls all of it back.
 ///
-/// A decision that changes nothing and plans nothing assigns no revision and
-/// returns `None`; its `client_ref` is still taken. When `answer` is an object
-/// with a `rev` key, that key is stored as the revision this commit assigned.
+/// A key the run already has (pending or done) adds no second action; the
+/// stored one stays as it is. A decision that changes no state and adds no
+/// action assigns no revision and returns `None`; its `client_ref` is still
+/// taken. When `answer` is an object with a `rev` key, that key is stored as
+/// the run's revision after this commit.
 pub(crate) async fn commit_decision(
     db: &SqliteStore,
     run_id: &str,
@@ -92,9 +97,10 @@ pub(crate) async fn commit_decision(
         .iter()
         .map(|planned| {
             Ok((
-                planned.action.clone(),
+                planned.key.clone(),
+                kind_of(&planned.action),
                 serde_json::to_string(&planned.action)?,
-                planned.not_before_ms,
+                planned.not_before_ms.min(i64::MAX as u64) as i64,
             ))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -104,41 +110,35 @@ pub(crate) async fn commit_decision(
     db.call(move |db| {
         let now = crate::tasks::domain::now_ms() as i64;
         let tx = db.transaction()?;
-        let stored: Option<String> = tx
+        let (stored, stored_rev): (Option<String>, i64) = tx
             .query_row(
-                "SELECT state_json FROM orchestration_runs WHERE id=?1",
+                "SELECT state_json, rev FROM orchestration_runs WHERE id=?1",
                 [&run_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?
             .ok_or_else(|| anyhow::anyhow!("run {run_id} is not stored"))?;
-        let rev = if stored.as_deref() != Some(json.as_str()) || !actions.is_empty() {
+        let mut added = 0;
+        for (key, kind, body, not_before_ms) in &actions {
+            added += tx.execute(
+                "INSERT INTO run_actions(run_id,key,kind,body,not_before_ms,created_ms)
+                 VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(run_id,key) DO NOTHING",
+                params![run_id, key, kind, body, not_before_ms, now],
+            )?;
+        }
+        let rev = if stored.as_deref() != Some(json.as_str()) || added > 0 {
             tx.execute(
                 "UPDATE orchestration_runs SET state_json=?2 WHERE id=?1",
                 params![run_id, json],
             )?;
-            let rev = next_revision(&tx, &run_id, cause, now)?;
-            for (index, (action, body, not_before_ms)) in actions.iter().enumerate() {
-                tx.execute(
-                    "INSERT INTO run_actions(run_id,key,kind,body,not_before_ms,created_ms)
-                     VALUES(?1,?2,?3,?4,?5,?6)",
-                    params![
-                        run_id,
-                        action_key(rev, index, action),
-                        kind_of(action),
-                        body,
-                        *not_before_ms as i64,
-                        now
-                    ],
-                )?;
-            }
-            Some(rev)
+            Some(next_revision(&tx, &run_id, cause, now)?)
         } else {
             None
         };
         if let Some(client_ref) = client_ref {
-            if let (Some(rev), Some(object)) = (rev, answer.as_object_mut()) {
+            if let Some(object) = answer.as_object_mut() {
                 if object.contains_key("rev") {
+                    let rev = rev.unwrap_or(stored_rev as u64);
                     object.insert("rev".into(), Value::from(rev));
                 }
             }
@@ -179,46 +179,45 @@ pub(crate) struct Pending {
     pub key: String,
     pub body: String,
     pub not_before_ms: u64,
+    /// Tries started so far; a try is counted when it starts.
     pub tries: u32,
 }
 
-impl Pending {
-    /// The decision that planned this action: its run and revision.
-    pub(crate) fn group(&self) -> (String, u64) {
-        (
-            self.run_id.clone(),
-            key_order(&self.key).map_or(0, |(rev, _)| rev),
-        )
-    }
-
-    fn order(&self) -> (u64, u32) {
-        key_order(&self.key).unwrap_or((0, 0))
-    }
+/// Every unfinished action, grouped by run, each run's in commit order.
+pub(crate) async fn pending(db: &SqliteStore) -> anyhow::Result<Vec<Pending>> {
+    db.call(|db| {
+        // `rowid` grows with every insert, so it is the commit order.
+        let mut query = db.prepare(
+            "SELECT run_id,key,body,not_before_ms,tries FROM run_actions
+             WHERE done_ms IS NULL ORDER BY run_id, rowid",
+        )?;
+        let rows = query
+            .query_map([], |row| {
+                Ok(Pending {
+                    run_id: row.get(0)?,
+                    key: row.get(1)?,
+                    body: row.get(2)?,
+                    not_before_ms: row.get::<_, i64>(3)?.max(0) as u64,
+                    tries: row.get::<_, i64>(4)?.max(0) as u32,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    })
+    .await
 }
 
-/// Every unfinished action, in the order each decision planned them.
-pub(crate) async fn pending(db: &SqliteStore) -> anyhow::Result<Vec<Pending>> {
-    let mut rows = db
-        .call(|db| {
-            let mut query = db.prepare(
-                "SELECT run_id,key,body,not_before_ms,tries FROM run_actions WHERE done_ms IS NULL",
-            )?;
-            let rows = query
-                .query_map([], |row| {
-                    Ok(Pending {
-                        run_id: row.get(0)?,
-                        key: row.get(1)?,
-                        body: row.get(2)?,
-                        not_before_ms: row.get::<_, i64>(3)?.max(0) as u64,
-                        tries: row.get::<_, i64>(4)?.max(0) as u32,
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows)
-        })
-        .await?;
-    rows.sort_by(|a, b| (&a.run_id, a.order()).cmp(&(&b.run_id, b.order())));
-    Ok(rows)
+/// Count a try as started, before it runs: a try cut off by a restart counts.
+pub(crate) async fn begin_try(db: &SqliteStore, run_id: &str, key: &str) -> anyhow::Result<()> {
+    let (run_id, key) = (run_id.to_owned(), key.to_owned());
+    db.call(move |db| {
+        db.execute(
+            "UPDATE run_actions SET tries=tries+1 WHERE run_id=?1 AND key=?2 AND done_ms IS NULL",
+            params![run_id, key],
+        )?;
+        Ok(())
+    })
+    .await
 }
 
 /// Put a failed action back for another try at `not_before_ms`.
@@ -231,9 +230,9 @@ pub(crate) async fn retry_at(
     let (run_id, key) = (run_id.to_owned(), key.to_owned());
     db.call(move |db| {
         db.execute(
-            "UPDATE run_actions SET tries=tries+1, not_before_ms=?3
+            "UPDATE run_actions SET not_before_ms=?3
              WHERE run_id=?1 AND key=?2 AND done_ms IS NULL",
-            params![run_id, key, not_before_ms as i64],
+            params![run_id, key, not_before_ms.min(i64::MAX as u64) as i64],
         )?;
         Ok(())
     })
@@ -251,7 +250,7 @@ pub(crate) async fn finish(
     let outcome = serde_json::to_string(outcome)?;
     db.call(move |db| {
         Ok(db.execute(
-            "UPDATE run_actions SET tries=tries+1, done_ms=?3, outcome=?4
+            "UPDATE run_actions SET done_ms=?3, outcome=?4
              WHERE run_id=?1 AND key=?2 AND done_ms IS NULL",
             params![run_id, key, crate::tasks::domain::now_ms() as i64, outcome],
         )? == 1)
@@ -265,14 +264,14 @@ pub(crate) async fn unreported(
     db: &SqliteStore,
 ) -> anyhow::Result<Vec<(String, String, ActionOutcome)>> {
     db.call(|db| {
-        let mut query = db.prepare(
+        let mut query = db.prepare(&format!(
             "SELECT a.run_id, a.key, a.outcome FROM run_actions a
+             JOIN orchestration_runs r ON r.id=a.run_id
              WHERE a.done_ms IS NOT NULL AND a.outcome IS NOT NULL
                AND NOT EXISTS (SELECT 1 FROM run_inputs i
-                               WHERE i.run_id=a.run_id AND i.client_ref='action:'||a.key)
-               AND EXISTS (SELECT 1 FROM orchestration_runs r WHERE r.id=a.run_id)
-             ORDER BY a.done_ms",
-        )?;
+                               WHERE i.run_id=a.run_id AND i.client_ref='{RESERVED_REF}done:'||a.key)
+             ORDER BY a.done_ms"
+        ))?;
         let rows = query
             .query_map([], |row| {
                 Ok((
@@ -292,7 +291,33 @@ pub(crate) async fn unreported(
     .await
 }
 
-/// Whether `asid` is the Lead session of a run held by a pause or a freeze.
+/// Forget the taken references and finished actions of runs that finished
+/// more than `age_ms` ago (by their last revision).
+pub(crate) async fn prune(db: &SqliteStore, age_ms: u64) -> anyhow::Result<()> {
+    let before = crate::tasks::domain::now_ms().saturating_sub(age_ms) as i64;
+    db.call(move |db| {
+        let old = format!(
+            "SELECT r.id FROM orchestration_runs r WHERE {FINISHED}
+               AND COALESCE((SELECT MAX(e.at_ms) FROM run_events e WHERE e.run_id=r.id),
+                            r.created_ms) < ?1"
+        );
+        let tx = db.transaction()?;
+        tx.execute(
+            &format!("DELETE FROM run_inputs WHERE run_id IN ({old})"),
+            [before],
+        )?;
+        tx.execute(
+            &format!("DELETE FROM run_actions WHERE done_ms IS NOT NULL AND run_id IN ({old})"),
+            [before],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
+    .await
+}
+
+/// Whether `asid` is the Lead session of an unfinished run held by a pause
+/// or a freeze.
 pub(crate) async fn lead_is_held(db: &SqliteStore, asid: &str) -> anyhow::Result<bool> {
     let asid = asid.trim().to_owned();
     if asid.is_empty() {
@@ -300,9 +325,12 @@ pub(crate) async fn lead_is_held(db: &SqliteStore, asid: &str) -> anyhow::Result
     }
     db.call(move |db| {
         Ok(db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM orchestration_runs
-             WHERE json_extract(state_json, '$.coder_asid') = ?1
-               AND json_extract(state_json, '$.hold.kind') = 'paused')",
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM orchestration_runs
+                 WHERE json_extract(state_json, '$.hold.kind') = 'paused'
+                   AND json_extract(state_json, '$.coder_asid') = ?1
+                   AND NOT ({FINISHED}))"
+            ),
             [asid],
             |row| row.get::<_, bool>(0),
         )?)

@@ -4,42 +4,119 @@
 //! Every action is read from `run_actions`, so an action stored but not
 //! finished when the gateway stopped is found again after a restart. An
 //! action is finished at most once (`done_ms` is set once), and its outcome
-//! is reported under the `client_ref` `action:{key}`, so the run takes it
-//! once. Effects get the action key to pass as the `client_ref` of what they
-//! create, so a try cut off by a restart finds its earlier creation.
+//! is reported under `store::done_ref(key)`, so the run takes it once.
+//! Effects get the key, and give what they create the reference
+//! `store::effect_ref(run_id, key)`, so a try cut off by a restart finds its
+//! earlier creation.
+//!
+//! Order: actions of one run start in commit order per target task. An
+//! action is not started while an earlier action of its run with a
+//! conflicting lane has started and is unfinished (also while it waits in
+//! backoff) or is due and not yet started. An action without a single
+//! target task is a barrier: it conflicts with every other. A delayed action
+//! that was never tried blocks nothing.
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::HashSet;
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
 use std::time::Duration;
 
+use futures::future::{BoxFuture, FutureExt};
 use futures::stream::{self, StreamExt};
 
 use super::store::{self as kernel_store, Pending};
 use super::types::{Action, ActionOutcome, Input};
-use super::Engine;
-use crate::orchestration::store;
+use super::{Inner, KernelError, Wiring};
+use crate::orchestration::{store, Run};
 use crate::AppState;
 
 /// The waits before the second, third and fourth try. After the fourth
-/// failure the action is finished as `Failed`.
+/// failed try the action is finished as `Failed`.
 pub(super) const BACKOFF_MS: [u64; 3] = [2_000, 10_000, 60_000];
+const MAX_TRIES: u32 = BACKOFF_MS.len() as u32 + 1;
+/// At most this many actions run at once, over all runs.
+pub(super) const ACTION_CAP: usize = 16;
 /// `CancelTasks` cancels this many tasks at once,
 const CANCEL_CONCURRENCY: usize = 8;
 /// and gives each this long.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 /// The longest the executor sleeps without looking at the table.
 const IDLE: Duration = Duration::from_secs(30);
+/// Finished runs keep their taken references and finished actions this long.
+const KEEP_FINISHED_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
-/// The executor's loop. Reports outcomes a restart left unreported, then runs
-/// every decision's due actions, one decision's actions in their order.
-pub(super) async fn run(state: AppState, engine: Engine) {
-    report_unreported(&state, &engine).await;
+const MINUTE: Duration = Duration::from_secs(60);
+
+/// How long one try of `action` may take before it counts as failed.
+fn deadline(action: &Action) -> Duration {
+    match action {
+        Action::PickCandidate { .. } | Action::Interrupt { .. } => 2 * MINUTE,
+        Action::Send { .. } | Action::PrepareWorktree { .. } | Action::RemoveWorktree { .. } => {
+            5 * MINUTE
+        }
+        Action::StartAttempt { .. }
+        | Action::StartReview { .. }
+        | Action::StartHeld { .. }
+        | Action::Merge { .. } => 10 * MINUTE,
+        Action::RunVerify { .. } => 60 * MINUTE,
+        // Bounded per task by `CANCEL_TIMEOUT`.
+        Action::CancelTasks { .. } => CANCEL_TIMEOUT,
+    }
+}
+
+/// What an action must wait for among its run's earlier actions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Lane {
+    Task(String),
+    /// No single target task: waits for, and holds up, every other action.
+    Barrier,
+}
+
+fn lane(action: &Action) -> Lane {
+    match action {
+        Action::PickCandidate { task_id, .. }
+        | Action::StartAttempt { task_id, .. }
+        | Action::Interrupt { task_id, .. }
+        | Action::Send { task_id, .. }
+        | Action::StartHeld { task_id }
+        | Action::PrepareWorktree { task_id }
+        | Action::Merge { task_id }
+        | Action::RemoveWorktree { task_id } => Lane::Task(task_id.clone()),
+        Action::RunVerify { item, .. } => match item {
+            Some(task_id) => Lane::Task(task_id.clone()),
+            None => Lane::Barrier,
+        },
+        Action::CancelTasks { task_ids } => match task_ids.as_slice() {
+            [task_id] => Lane::Task(task_id.clone()),
+            _ => Lane::Barrier,
+        },
+        Action::StartReview { .. } => Lane::Barrier,
+    }
+}
+
+fn conflict(a: &Lane, b: &Lane) -> bool {
+    match (a, b) {
+        (Lane::Task(a), Lane::Task(b)) => a == b,
+        _ => true,
+    }
+}
+
+/// The executor's loop. Forgets what old finished runs left, reports the
+/// outcomes a restart left unreported, then starts due actions as the order
+/// and the cap allow.
+pub(super) async fn run(state: AppState, wiring: Wiring) {
+    if let Err(error) = kernel_store::prune(&state.db, KEEP_FINISHED_MS).await {
+        tracing::warn!(%error, "old run actions could not be pruned");
+    }
+    let reports = tokio::spawn(report_unreported(state.clone(), wiring.clone()));
     let inner = state.orchestration_kernel.inner.clone();
+    inner.track(reports.abort_handle());
     loop {
         // Registered before reading the table, so a commit in between wakes us.
         let woken = inner.wake.notified();
         let sleep = match kernel_store::pending(&state.db).await {
-            Ok(pending) => start_due(&state, &engine, pending),
+            Ok(pending) => start_due(&state, &wiring, &inner, pending),
             Err(error) => {
                 tracing::warn!(%error, "run actions could not be read");
                 Duration::from_secs(2)
@@ -52,125 +129,198 @@ pub(super) async fn run(state: AppState, engine: Engine) {
     }
 }
 
-/// Start a worker for every decision whose next action is due and that has
-/// none running. Returns how long until the next action falls due.
-fn start_due(state: &AppState, engine: &Engine, pending: Vec<Pending>) -> Duration {
+/// Start every action the order and the cap allow. Returns how long until
+/// the next action falls due.
+fn start_due(
+    state: &AppState,
+    wiring: &Wiring,
+    inner: &Arc<Inner>,
+    pending: Vec<Pending>,
+) -> Duration {
     let now = crate::tasks::domain::now_ms();
-    let mut next: BTreeMap<(String, u64), Pending> = BTreeMap::new();
-    for action in pending {
-        // `pending` is in order: the first of each decision is its next.
-        next.entry(action.group()).or_insert(action);
-    }
     let mut sleep = IDLE;
-    let inner = &state.orchestration_kernel.inner;
-    for (group, action) in next {
-        if action.not_before_ms > now {
+    let mut run_id = String::new();
+    // Lanes of the current run's earlier actions that hold up later ones.
+    let mut holding: Vec<Lane> = Vec::new();
+    for action in pending {
+        if action.run_id != run_id {
+            run_id.clone_from(&action.run_id);
+            holding.clear();
+        }
+        // An unreadable action is finished as soon as it runs; until then it
+        // holds up its run.
+        let parsed = serde_json::from_str::<Action>(&action.body).ok();
+        let this = parsed.as_ref().map_or(Lane::Barrier, lane);
+        let running = inner.is_running(&action.run_id, &action.key);
+        let started = running || action.tries > 0;
+        let due = action.not_before_ms <= now;
+        if !due {
             sleep = sleep.min(Duration::from_millis(action.not_before_ms - now));
-            continue;
         }
-        if !inner.begin(&group) {
-            continue;
+        let free = !holding.iter().any(|earlier| conflict(earlier, &this));
+        if due && !running && free {
+            if let Ok(permit) = inner.permits.clone().try_acquire_owned() {
+                let mark = Running::new(inner, &action.run_id, &action.key);
+                let (state, wiring, pending) = (state.clone(), wiring.clone(), action.clone());
+                let task = tokio::spawn(async move {
+                    let finished = execute(&state, &wiring, &pending, parsed).await;
+                    drop(permit);
+                    drop(mark);
+                    if let Some(outcome) = finished {
+                        report(&state, &wiring, &pending.run_id, &pending.key, outcome).await;
+                    }
+                });
+                inner.track(task.abort_handle());
+            }
         }
-        let (state, engine) = (state.clone(), engine.clone());
-        let task = tokio::spawn(async move {
-            work_through(&state, &engine, &group).await;
-            let inner = &state.orchestration_kernel.inner;
-            inner.end(&group);
-            inner.wake.notify_one();
-        });
-        inner.track(task.abort_handle());
+        if started || due {
+            holding.push(this);
+        }
     }
     sleep
 }
 
-/// Run one decision's actions in order while the next is due.
-async fn work_through(state: &AppState, engine: &Engine, group: &(String, u64)) {
-    loop {
-        let next = match kernel_store::pending(&state.db).await {
-            Ok(pending) => pending.into_iter().find(|action| &action.group() == group),
-            Err(error) => {
-                tracing::warn!(%error, "run actions could not be read");
-                return;
-            }
-        };
-        let Some(action) = next else { return };
-        if action.not_before_ms > crate::tasks::domain::now_ms() {
-            return;
-        }
-        if !execute(state, engine, &action).await {
-            return;
+/// The mark of an action being tried in this process. Dropping it (also on a
+/// panic) frees the action and wakes the executor.
+struct Running {
+    inner: Arc<Inner>,
+    id: (String, String),
+}
+
+impl Running {
+    fn new(inner: &Arc<Inner>, run_id: &str, key: &str) -> Self {
+        let id = (run_id.to_owned(), key.to_owned());
+        inner.running_set().insert(id.clone());
+        Self {
+            inner: inner.clone(),
+            id,
         }
     }
 }
 
-/// Try `pending` once. Returns whether it finished (the next action of its
-/// decision may go).
-async fn execute(state: &AppState, engine: &Engine, pending: &Pending) -> bool {
-    let Ok(action) = serde_json::from_str::<Action>(&pending.body) else {
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.inner.running_set().remove(&self.id);
+        self.inner.wake.notify_one();
+    }
+}
+
+impl Inner {
+    fn running_set(&self) -> std::sync::MutexGuard<'_, HashSet<(String, String)>> {
+        self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_running(&self, run_id: &str, key: &str) -> bool {
+        self.running_set()
+            .contains(&(run_id.to_owned(), key.to_owned()))
+    }
+}
+
+/// Try `pending` once. Returns the outcome to report when this try finished
+/// the action.
+async fn execute(
+    state: &AppState,
+    wiring: &Wiring,
+    pending: &Pending,
+    action: Option<Action>,
+) -> Option<ActionOutcome> {
+    let (run_id, key) = (pending.run_id.as_str(), pending.key.as_str());
+    let Some(action) = action else {
         let outcome = ActionOutcome::Failed {
             reason: "the stored action could not be read".into(),
         };
-        return conclude(state, engine, pending, outcome).await;
+        return finish(state, run_id, key, outcome).await;
     };
-    let run = match store::read(&state.db, pending.run_id.clone()).await {
+    if pending.tries >= MAX_TRIES {
+        // Every try so far was cut off (the process stopped during it).
+        let outcome = ActionOutcome::Failed {
+            reason: "the action was cut off on every try".into(),
+        };
+        return finish(state, run_id, key, outcome).await;
+    }
+    let run = match store::read(&state.db, run_id.to_owned()).await {
         Ok(Some(run)) => run,
         Ok(None) => {
             // The run is gone: abandon the action, nobody is left to tell.
             let outcome = ActionOutcome::Failed {
                 reason: "the run no longer exists".into(),
             };
-            return kernel_store::finish(&state.db, &pending.run_id, &pending.key, &outcome)
-                .await
-                .is_ok();
+            finish(state, run_id, key, outcome).await;
+            return None;
         }
         Err(error) => {
             tracing::warn!(%error, "a run could not be read for its action");
-            return false;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            return None;
         }
     };
+    if let Err(error) = kernel_store::begin_try(&state.db, run_id, key).await {
+        tracing::warn!(%error, "an action's try could not be counted");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        return None;
+    }
+    let tries = pending.tries + 1;
     let outcome = match &action {
-        Action::CancelTasks { task_ids } => cancel_all(state, engine, &run, task_ids).await,
-        _ => engine.effects.run(state, &run, &action).await,
+        Action::CancelTasks { task_ids } => cancel_all(state, wiring, &run, key, task_ids).await,
+        _ => {
+            guarded(
+                wiring.effects.run(state, &run, key, &action),
+                deadline(&action),
+            )
+            .await
+        }
     };
     if let ActionOutcome::Failed { .. } = &outcome {
-        if let Some(wait) = BACKOFF_MS.get(pending.tries as usize) {
+        if let Some(wait) = BACKOFF_MS.get(tries as usize - 1) {
             let at = crate::tasks::domain::now_ms() + wait;
-            if let Err(error) =
-                kernel_store::retry_at(&state.db, &pending.run_id, &pending.key, at).await
-            {
-                tracing::warn!(%error, "a failed action could not be rescheduled");
-            }
-            return false;
+            persist("a retry time", || {
+                kernel_store::retry_at(&state.db, run_id, key, at)
+            })
+            .await;
+            return None;
         }
     }
-    conclude(state, engine, pending, outcome).await
+    finish(state, run_id, key, outcome).await
+}
+
+/// One effect call with its deadline; a panic or an expired deadline is a
+/// failed try.
+async fn guarded(effect: BoxFuture<'_, ActionOutcome>, deadline: Duration) -> ActionOutcome {
+    match tokio::time::timeout(deadline, AssertUnwindSafe(effect).catch_unwind()).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(_)) => ActionOutcome::Failed {
+            reason: "the action panicked".into(),
+        },
+        Err(_) => ActionOutcome::Failed {
+            reason: format!("the action took longer than {} s", deadline.as_secs()),
+        },
+    }
 }
 
 /// Cancel each task on its own, at most `CANCEL_CONCURRENCY` at once and
 /// `CANCEL_TIMEOUT` each, so one stuck cancel holds up nothing else.
 async fn cancel_all(
     state: &AppState,
-    engine: &Engine,
-    run: &crate::orchestration::Run,
+    wiring: &Wiring,
+    run: &Run,
+    key: &str,
     task_ids: &[String],
 ) -> ActionOutcome {
-    let outcomes: Vec<(String, Option<ActionOutcome>)> = stream::iter(task_ids.iter().cloned())
+    let failed: Vec<String> = stream::iter(task_ids.iter().cloned())
         .map(|task_id| async move {
             let action = Action::CancelTasks {
                 task_ids: vec![task_id.clone()],
             };
             let outcome =
-                tokio::time::timeout(CANCEL_TIMEOUT, engine.effects.run(state, run, &action)).await;
-            (task_id, outcome.ok())
+                guarded(wiring.effects.run(state, run, key, &action), CANCEL_TIMEOUT).await;
+            (task_id, outcome)
         })
         .buffer_unordered(CANCEL_CONCURRENCY)
+        .filter_map(|(task_id, outcome)| async move {
+            (!matches!(outcome, ActionOutcome::Done { .. })).then_some(task_id)
+        })
         .collect()
         .await;
-    let failed: Vec<String> = outcomes
-        .into_iter()
-        .filter(|(_, outcome)| !matches!(outcome, Some(ActionOutcome::Done { .. })))
-        .map(|(task_id, _)| task_id)
-        .collect();
     if failed.is_empty() {
         ActionOutcome::Done {
             detail: serde_json::json!({ "cancelled": task_ids.len() }),
@@ -182,52 +332,82 @@ async fn cancel_all(
     }
 }
 
-/// Finish the action and report its outcome to the run.
-async fn conclude(
+/// Record the action's final outcome, retrying the write (never the effect)
+/// while the store fails. Returns the outcome when this call finished it.
+async fn finish(
     state: &AppState,
-    engine: &Engine,
-    pending: &Pending,
+    run_id: &str,
+    key: &str,
     outcome: ActionOutcome,
-) -> bool {
-    match kernel_store::finish(&state.db, &pending.run_id, &pending.key, &outcome).await {
-        Ok(true) => {
-            report(state, engine, &pending.run_id, &pending.key, outcome).await;
-            true
-        }
-        Ok(false) => true,
-        Err(error) => {
-            tracing::warn!(%error, "an action's outcome could not be recorded");
-            false
+) -> Option<ActionOutcome> {
+    let finished = persist("an action's outcome", || {
+        kernel_store::finish(&state.db, run_id, key, &outcome)
+    })
+    .await;
+    finished.then_some(outcome)
+}
+
+/// Run `write` until it succeeds, waiting 1 s, 2 s, 4 s... (at most 30 s)
+/// between failures.
+async fn persist<T, F, Fut>(what: &str, mut write: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<T>>,
+{
+    let mut wait = Duration::from_secs(1);
+    loop {
+        match write().await {
+            Ok(value) => return value,
+            Err(error) => {
+                tracing::warn!(%error, "{what} could not be stored; trying again");
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(30));
+            }
         }
     }
 }
 
-async fn report(
+/// Report an action's outcome to its run, retrying while the run cannot take
+/// it. A run that is gone or refuses the outcome is left to the next start.
+pub(super) async fn report(
     state: &AppState,
-    engine: &Engine,
+    wiring: &Wiring,
     run_id: &str,
     key: &str,
     outcome: ActionOutcome,
 ) {
-    let input = Input::ActionDone {
-        key: key.to_owned(),
-        outcome,
-    };
-    let done_ref = kernel_store::done_ref(key);
-    if let Err(error) = super::submit_with(state, engine, run_id, input, Some(done_ref)).await {
-        // Recorded already: the next start reports it again.
-        tracing::warn!(?error, "an action's outcome could not be reported");
+    let mut wait = Duration::from_secs(1);
+    loop {
+        let input = Input::ActionDone {
+            key: key.to_owned(),
+            outcome: outcome.clone(),
+        };
+        let done_ref = Some(kernel_store::done_ref(key));
+        match super::submit_with(state, wiring, run_id, input, done_ref).await {
+            Ok(_) => return,
+            Err(error @ (KernelError::NotFound | KernelError::Refused(_))) => {
+                tracing::warn!(?error, "an action's outcome was not taken");
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    ?error,
+                    "an action's outcome could not be reported; trying again"
+                );
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(60));
+            }
+        }
     }
 }
 
 /// Report the outcomes a restart cut off between recording and reporting.
-async fn report_unreported(state: &AppState, engine: &Engine) {
-    match kernel_store::unreported(&state.db).await {
-        Ok(rows) => {
-            for (run_id, key, outcome) in rows {
-                report(state, engine, &run_id, &key, outcome).await;
-            }
-        }
-        Err(error) => tracing::warn!(%error, "unreported action outcomes could not be read"),
+async fn report_unreported(state: AppState, wiring: Wiring) {
+    let rows = persist("unreported action outcomes", || {
+        kernel_store::unreported(&state.db)
+    })
+    .await;
+    for (run_id, key, outcome) in rows {
+        report(&state, &wiring, &run_id, &key, outcome).await;
     }
 }

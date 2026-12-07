@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 use super::types::Input;
-use super::{store as kernel_store, Engine, KernelError, Submitted};
+use super::{store as kernel_store, KernelError, Submitted, Wiring};
 use crate::orchestration::locks::reconcile_lock;
 use crate::orchestration::{store, Run};
 use crate::AppState;
@@ -24,7 +24,7 @@ pub(super) struct Job {
 const IDLE: Duration = Duration::from_secs(30);
 
 /// Queue `job` on run `run_id`'s loop, starting the loop if it is not running.
-pub(super) fn enqueue(state: &AppState, engine: &Engine, run_id: &str, job: Job) {
+pub(super) fn enqueue(state: &AppState, wiring: &Wiring, run_id: &str, job: Job) {
     let inner = &state.orchestration_kernel.inner;
     // Senders are taken and used under this lock, and a loop only ends after
     // finding its queue empty under it, so no input is ever lost.
@@ -41,7 +41,7 @@ pub(super) fn enqueue(state: &AppState, engine: &Engine, run_id: &str, job: Job)
     runs.insert(run_id.to_owned(), sender);
     let task = tokio::spawn(run(
         state.clone(),
-        engine.clone(),
+        wiring.clone(),
         run_id.to_owned(),
         receiver,
     ));
@@ -50,7 +50,7 @@ pub(super) fn enqueue(state: &AppState, engine: &Engine, run_id: &str, job: Job)
 
 async fn run(
     state: AppState,
-    engine: Engine,
+    wiring: Wiring,
     run_id: String,
     mut jobs: mpsc::UnboundedReceiver<Job>,
 ) {
@@ -68,7 +68,7 @@ async fn run(
                 continue;
             }
         };
-        let answer = apply(&state, &engine, &run_id, job.input, job.client_ref).await;
+        let answer = apply(&state, &wiring, &run_id, job.input, job.client_ref).await;
         if let Some(reply) = job.reply {
             let _ = reply.send(answer);
         }
@@ -78,7 +78,7 @@ async fn run(
 /// Decide and commit one input under the run's lock, then publish.
 async fn apply(
     state: &AppState,
-    engine: &Engine,
+    wiring: &Wiring,
     run_id: &str,
     input: Input,
     client_ref: Option<String>,
@@ -101,15 +101,13 @@ async fn apply(
         .await
         .map_err(KernelError::Store)?
         .ok_or(KernelError::NotFound)?;
-    let decision = (engine.decide)(&read.state, &input, crate::tasks::domain::now_ms());
+    let decision = (wiring.decide)(&read.state, &input, crate::tasks::domain::now_ms());
     if let Some(code) = decision.refused {
         return Err(KernelError::Refused(code));
     }
     let mut next = read.clone();
     next.state = decision.state.clone();
-    if next.state != read.state || !decision.actions.is_empty() {
-        next.rev = read.rev + 1;
-    }
+    // `commit_decision` stores the answer with the revision it assigned.
     let answer = serde_json::to_value(&next).map_err(|error| KernelError::Store(error.into()))?;
     let committed =
         kernel_store::commit_decision(&state.db, run_id, &decision, client_ref.as_deref(), &answer)

@@ -7,7 +7,7 @@
 //! state, its revision, its `run_events` row, its actions and the answer for
 //! its `client_ref` (`store::commit_decision`), and published after. The
 //! executor (`executor`) runs due actions from the table, so a restart loses
-//! none and runs none twice.
+//! none, and an action once finished never runs again.
 #![allow(dead_code)]
 
 pub(crate) mod decide;
@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures::future::{BoxFuture, FutureExt};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, Notify, Semaphore};
 
 /// `kernel::decide(state, input, now_ms)`, as the contract names it.
 #[allow(unused_imports)]
@@ -46,23 +46,38 @@ pub(crate) struct Handle {
 impl std::fmt::Debug for Handle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Handle")
-            .field("started", &self.inner.engine.get().is_some())
+            .field("started", &self.inner.wiring.get().is_some())
             .finish()
     }
 }
 
-#[derive(Default)]
 struct Inner {
     /// What decides and what acts; set once, when the kernel starts.
-    engine: OnceLock<Engine>,
+    wiring: OnceLock<Wiring>,
     /// Each run's input queue, while its loop runs.
     runs: Mutex<HashMap<String, mpsc::UnboundedSender<run_loop::Job>>>,
-    /// Wakes the executor after a commit that planned actions.
+    /// Wakes the executor after a commit that planned actions, and when an
+    /// action's try ends.
     wake: Notify,
-    /// The decisions (run, revision) whose actions are being worked through.
-    working: Mutex<HashSet<(String, u64)>>,
+    /// The actions (run, key) being tried in this process.
+    running: Mutex<HashSet<(String, String)>>,
+    /// One permit per action being tried: the cap over all runs.
+    permits: Arc<Semaphore>,
     /// Every task the kernel started, so a test can stop it like a restart.
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+}
+
+impl Default for Inner {
+    fn default() -> Self {
+        Self {
+            wiring: OnceLock::new(),
+            runs: Mutex::default(),
+            wake: Notify::new(),
+            running: Mutex::default(),
+            permits: Arc::new(Semaphore::new(executor::ACTION_CAP)),
+            tasks: Mutex::default(),
+        }
+    }
 }
 
 impl Inner {
@@ -71,25 +86,11 @@ impl Inner {
         tasks.retain(|task| !task.is_finished());
         tasks.push(task);
     }
-
-    fn begin(&self, group: &(String, u64)) -> bool {
-        self.working
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(group.clone())
-    }
-
-    fn end(&self, group: &(String, u64)) {
-        self.working
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(group);
-    }
 }
 
 /// The pure step the kernel asks, and the effects it runs actions through.
 #[derive(Clone)]
-pub(crate) struct Engine {
+pub(crate) struct Wiring {
     decide: DecideFn,
     effects: Arc<dyn Effects>,
 }
@@ -99,13 +100,13 @@ pub(crate) type DecideFn = fn(&RunState, &Input, u64) -> Decision;
 /// A kernel to start on an `AppState`. Production uses `decide::decide` and,
 /// until the real effects exist, `NoEffects`; tests bring their own.
 pub(crate) struct Kernel {
-    engine: Engine,
+    wiring: Wiring,
 }
 
 impl Kernel {
     pub(crate) fn with(decide: DecideFn, effects: Arc<dyn Effects>) -> Self {
         Self {
-            engine: Engine { decide, effects },
+            wiring: Wiring { decide, effects },
         }
     }
 
@@ -114,25 +115,25 @@ impl Kernel {
     /// nothing, when `state` already has a kernel.
     pub(crate) fn start(self, state: &AppState) -> bool {
         let inner = &state.orchestration_kernel.inner;
-        if inner.engine.set(self.engine.clone()).is_err() {
+        if inner.wiring.set(self.wiring.clone()).is_err() {
             return false;
         }
-        let task = tokio::spawn(executor::run(state.clone(), self.engine));
+        let task = tokio::spawn(executor::run(state.clone(), self.wiring));
         inner.track(task.abort_handle());
         true
     }
 }
 
-/// The engine of `state`'s kernel, starting the production kernel when none
+/// The wiring of `state`'s kernel, starting the production kernel when none
 /// was started.
-fn engine(state: &AppState) -> Engine {
+fn wiring(state: &AppState) -> Wiring {
     let inner = &state.orchestration_kernel.inner;
-    if let Some(engine) = inner.engine.get() {
-        return engine.clone();
+    if let Some(wiring) = inner.wiring.get() {
+        return wiring.clone();
     }
     Kernel::with(decide::decide, Arc::new(NoEffects)).start(state);
     inner
-        .engine
+        .wiring
         .get()
         .cloned()
         .expect("the kernel was just started")
@@ -163,13 +164,13 @@ pub(crate) async fn submit(
     input: Input,
     client_ref: Option<String>,
 ) -> Result<Submitted, KernelError> {
-    let engine = engine(state);
-    submit_with(state, &engine, run_id, input, client_ref).await
+    let wiring = wiring(state);
+    submit_with(state, &wiring, run_id, input, client_ref).await
 }
 
 async fn submit_with(
     state: &AppState,
-    engine: &Engine,
+    wiring: &Wiring,
     run_id: &str,
     input: Input,
     client_ref: Option<String>,
@@ -177,7 +178,7 @@ async fn submit_with(
     let (reply, answer) = tokio::sync::oneshot::channel();
     run_loop::enqueue(
         state,
-        engine,
+        wiring,
         run_id,
         run_loop::Job {
             input,
@@ -192,12 +193,14 @@ async fn submit_with(
     }
 }
 
-/// Submit `input` from the task layer without waiting. Never blocks.
+/// Submit `input` from the task layer without waiting. Never blocks. The
+/// input lives in memory until committed: one lost in a crash is derived
+/// again by the reconcile pass of the integration.
 pub(crate) fn submit_later(state: &AppState, run_id: &str, input: Input) {
-    let engine = engine(state);
+    let wiring = wiring(state);
     run_loop::enqueue(
         state,
-        &engine,
+        &wiring,
         run_id,
         run_loop::Job {
             input,
@@ -207,8 +210,8 @@ pub(crate) fn submit_later(state: &AppState, run_id: &str, input: Input) {
     );
 }
 
-/// Whether `lead_asid` is the Lead session of a paused or frozen run, whose
-/// wake-ups are held.
+/// Whether `lead_asid` is the Lead session of an unfinished, paused or
+/// frozen run, whose wake-ups are held.
 pub(crate) async fn holds_wakes(state: &AppState, lead_asid: &str) -> bool {
     store::lead_is_held(&state.db, lead_asid)
         .await
@@ -220,17 +223,20 @@ pub(crate) async fn holds_wakes(state: &AppState, lead_asid: &str) -> bool {
 
 /// Start the run loops and the executor.
 pub(crate) fn spawn(state: AppState) {
-    engine(&state);
+    wiring(&state);
 }
 
 /// What running an action does to the world. `run` is the run as stored when
-/// the action runs. An effect passes the action's key as the `client_ref` of
-/// anything it creates, so a try repeated after a restart finds it.
+/// the action runs, `key` the action's `Planned.key`. Everything an effect
+/// creates (delegations, commands, review tasks) carries
+/// `store::effect_ref(run_id, key)` as its `client_ref`, so a try repeated
+/// after a restart finds the earlier creation.
 pub(crate) trait Effects: Send + Sync {
     fn run<'a>(
         &'a self,
         state: &'a AppState,
         run: &'a Run,
+        key: &'a str,
         action: &'a Action,
     ) -> BoxFuture<'a, ActionOutcome>;
 }
@@ -243,6 +249,7 @@ impl Effects for NoEffects {
         &'a self,
         _state: &'a AppState,
         _run: &'a Run,
+        _key: &'a str,
         _action: &'a Action,
     ) -> BoxFuture<'a, ActionOutcome> {
         async {
