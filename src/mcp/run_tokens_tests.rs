@@ -896,6 +896,35 @@ async fn a_reworked_run_gives_its_sessions_run_credentials_again() {
     assert!(names.iter().any(|n| n == "tasks.delegate"));
 }
 
+/// Fix round 3: a run whose state cannot be told refuses the call but
+/// revokes nothing. Neither the call, the sweep nor the restart check takes
+/// the token away, and the same token works again once the run's phase is
+/// one known to be in progress.
+#[tokio::test]
+async fn an_unknown_phase_refuses_but_never_revokes() {
+    let state = with_agent().await;
+    let lead = run_task(&state, "lead-asid", TaskState::Working, 0).await;
+    let (lead_token, _) = handed(&state, &lead, 1, Role::Lead, "lead-asid").await;
+    let bot = run_task(&state, "bot-asid", TaskState::Working, 0).await;
+    let (bot_token, _) = handed(&state, &bot, 1, Role::Bot, "bot-asid").await;
+
+    set_phase(&state, RUN, "merging").await;
+    for token in [&lead_token, &bot_token] {
+        let (status, _) = tools(&state, token).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    crate::mcp::issue::sweep_task_tokens(&state).await;
+    crate::mcp::session_tokens::end_after_restart(&state).await;
+    assert!(live(&state, &lead_token).await, "not revoked");
+    assert!(live(&state, &bot_token).await, "not revoked");
+
+    set_phase(&state, RUN, "reviewing").await;
+    for token in [&lead_token, &bot_token] {
+        let (status, _) = tools(&state, token).await;
+        assert_eq!(status, StatusCode::OK, "the same token works again");
+    }
+}
+
 /// Ruling A: a phase this build does not know is neither live nor over. The
 /// token is refused and the session gets no tools at all, not the ordinary
 /// entry; so does a run whose phase is missing.

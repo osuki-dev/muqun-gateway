@@ -233,16 +233,30 @@ fn attempt_ended(c: &Connection, task_id: &str, attempt: u32) -> anyhow::Result<
     )?)
 }
 
+/// The error a run whose state cannot be told ([`Liveness::Unknown`]) gives:
+/// the call is refused, and nothing may be revoked or released on it.
+const RUN_UNKNOWN: &str = "the run's state cannot be told";
+
+/// Whether run `run_id` is live (`Ok(true)`) or over (`Ok(false)`). A run
+/// whose state cannot be told is an error, never an answer.
+fn run_is_live(c: &Connection, run_id: &str) -> anyhow::Result<bool> {
+    match run_liveness(c, run_id) {
+        Liveness::Live => Ok(true),
+        Liveness::Over => Ok(false),
+        Liveness::Unknown => anyhow::bail!(RUN_UNKNOWN),
+    }
+}
+
 /// Whether the attempt may hold a token now: its run is live, the attempt
 /// has not ended, and its task exists, is filed under the run, and has not
-/// failed or been cancelled.
+/// failed or been cancelled. `Err` when the run's state cannot be told.
 fn attempt_may_act(
     c: &Connection,
     run_id: &str,
     task_id: &str,
     attempt: u32,
 ) -> anyhow::Result<bool> {
-    if run_liveness(c, run_id) != Liveness::Live || attempt_ended(c, task_id, attempt)? {
+    if !run_is_live(c, run_id)? || attempt_ended(c, task_id, attempt)? {
         return Ok(false);
     }
     Ok(c.query_row(
@@ -255,8 +269,9 @@ fn attempt_may_act(
 
 /// The task a task-bound or run-bound token acts for, while it may: for a
 /// `Task` binding, `issue::task_authority`; for a `Run` binding, see the
-/// module docs. `Ok(None)` is final (the token may be revoked); `Err` is a
-/// store failure that proves nothing. Other bindings have no bound task.
+/// module docs. `Ok(None)` is final (the token may be revoked); `Err` proves
+/// nothing (a store failure, or a run whose state cannot be told): the call
+/// is refused and nothing is revoked. Other bindings have no bound task.
 pub(crate) async fn bound_task(
     state: &AppState,
     binding: &TokenBinding,
@@ -288,10 +303,7 @@ pub(crate) async fn bound_task(
             let (run, task_key, attempt) = (run_id.clone(), task_id.clone(), *attempt);
             let acts = state
                 .db
-                .call(move |c| {
-                    Ok(run_liveness(c, &run) == Liveness::Live
-                        && !attempt_ended(c, &task_key, attempt)?)
-                })
+                .call(move |c| Ok(run_is_live(c, &run)? && !attempt_ended(c, &task_key, attempt)?))
                 .await?;
             Ok(acts.then_some(task))
         }
@@ -352,6 +364,7 @@ pub(crate) async fn mint(
     role: Role,
     agent_id: &str,
 ) -> anyhow::Result<(IssuedToken, Value)> {
+    anyhow::ensure!(!agent_id.is_empty(), "a run token names its agent");
     remember_endpoint(state);
     let binding = TokenBinding::Run {
         run_id: run_id.to_owned(),
@@ -407,7 +420,10 @@ pub(crate) async fn mint(
 /// the live tokens of other sessions of the same attempt are revoked; a
 /// released mark is cleared. Refused when the run is not live, the attempt
 /// has ended or its task may not act, or the token given is not live or is
-/// for another binding; the token given is then revoked before it returns.
+/// for another binding, or names no agent; the token given is then revoked
+/// before it returns. Any other `Err` (a store failure, or a run whose state
+/// cannot be told) revokes nothing: the caller revokes the token it minted
+/// and does not prompt the session.
 pub(crate) async fn record(
     state: &AppState,
     asid: &str,
@@ -444,7 +460,10 @@ pub(crate) async fn record(
                     .and_then(|stored| serde_json::from_str::<TokenBinding>(&stored).ok())
                     .is_some_and(|stored| stored == expected),
             };
-            if !token_fits || !attempt_may_act(&tx, &run_id, &task_id, attempt)? {
+            if !token_fits
+                || agent_id.is_empty()
+                || !attempt_may_act(&tx, &run_id, &task_id, attempt)?
+            {
                 if let Some(token_id) = &token_id {
                     tx.execute(
                         "UPDATE assistant_tokens SET revoked_ms = ?1 WHERE id = ?2 \
