@@ -104,7 +104,7 @@ impl<'a> LineageIndex<'a> {
             for sub in &r.subtasks {
                 if let Some(sub_id) = sub.asid.as_deref() {
                     mark_child(sub_id);
-                    mao_role.entry(sub_id).or_insert("Worker");
+                    mao_role.entry(sub_id).or_insert("Bot");
                 }
             }
             for st in &r.steps {
