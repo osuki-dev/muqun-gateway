@@ -2,7 +2,6 @@
 //! Lead, while the run is open and not frozen), which agents it may reach
 //! (the run's pools), and which agent and model fill a delegation that names
 //! none (the pool of the work's tier).
-#![allow(dead_code)]
 
 use super::kernel::types::{Hold, PauseMode, Role, Tier, WorkSpec};
 use super::{attention, candidate_key, store, ReviewerSpec, Run};
@@ -288,6 +287,7 @@ fn find_matching_spec<'a>(
         })
 }
 
+#[cfg(test)]
 fn apply_worker_pool_defaults_from_run(
     run: &Run,
     request: &mut crate::tasks::service::DelegateRequest,
@@ -709,6 +709,7 @@ fn pool_rule(
 
 /// The caller's run fills in a new delegation's Bot from its pools, or
 /// refuses it under the pool rule (`pool_rule`).
+#[cfg(test)]
 pub(crate) async fn apply_worker_pool_defaults(
     db: &crate::platform::store::sqlite::SqliteStore,
     caller_asid: Option<&str>,

@@ -20,10 +20,6 @@ mod store;
 mod tests;
 pub(crate) mod workspace;
 
-// Only the orchestration tests call it since `tasks.delegate` admits through
-// `admission::admit_delegation`.
-#[allow(unused_imports)]
-pub(crate) use admission::apply_worker_pool_defaults;
 use kernel::types::{Gates, Hold, Item, Outgoing, Requirement};
 pub(crate) use routes::{mount, spawn_reconciler};
 pub(crate) use store::{all_session_parents, record_session_parent, MIGRATION};

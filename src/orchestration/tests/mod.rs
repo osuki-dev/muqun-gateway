@@ -2411,9 +2411,15 @@ async fn worker_pool_defaults_apply_model_and_effort_to_tasks_delegate() {
         goal: "Subtask A".into(),
         ..Default::default()
     };
-    super::apply_worker_pool_defaults(&state.db, Some("shepherd-asid-1"), None, &mut bare, false)
-        .await
-        .unwrap();
+    super::admission::apply_worker_pool_defaults(
+        &state.db,
+        Some("shepherd-asid-1"),
+        None,
+        &mut bare,
+        false,
+    )
+    .await
+    .unwrap();
     assert_eq!(bare.agent_id.as_deref(), Some("codex"));
     assert_eq!(bare.model.as_deref(), Some("openai/gpt-6.2-sol"));
     assert_eq!(bare.variant.as_deref(), Some("xhigh"));
@@ -2424,7 +2430,7 @@ async fn worker_pool_defaults_apply_model_and_effort_to_tasks_delegate() {
         agent_id: Some("opencode".into()),
         ..Default::default()
     };
-    super::apply_worker_pool_defaults(
+    super::admission::apply_worker_pool_defaults(
         &state.db,
         Some("shepherd-asid-1"),
         None,
@@ -2446,7 +2452,7 @@ async fn worker_pool_defaults_apply_model_and_effort_to_tasks_delegate() {
         model: Some("gpt-6.2-sol".into()),
         ..Default::default()
     };
-    super::apply_worker_pool_defaults(
+    super::admission::apply_worker_pool_defaults(
         &state.db,
         Some("shepherd-asid-1"),
         None,
@@ -2464,7 +2470,7 @@ async fn worker_pool_defaults_apply_model_and_effort_to_tasks_delegate() {
         ..Default::default()
     };
     let mut refused = outside();
-    let refusal = super::apply_worker_pool_defaults(
+    let refusal = super::admission::apply_worker_pool_defaults(
         &state.db,
         Some("shepherd-asid-1"),
         None,
@@ -2482,9 +2488,15 @@ async fn worker_pool_defaults_apply_model_and_effort_to_tasks_delegate() {
         .await
         .unwrap();
     let mut after = outside();
-    super::apply_worker_pool_defaults(&state.db, Some("shepherd-asid-1"), None, &mut after, false)
-        .await
-        .unwrap();
+    super::admission::apply_worker_pool_defaults(
+        &state.db,
+        Some("shepherd-asid-1"),
+        None,
+        &mut after,
+        false,
+    )
+    .await
+    .unwrap();
     assert_eq!(after.agent_id.as_deref(), Some("claude"));
 }
 

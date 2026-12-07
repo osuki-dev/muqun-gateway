@@ -5,7 +5,6 @@
 //! The text is read by a model and carries what earlier agents wrote, so every
 //! section is scrubbed of credentials before it is cut to size, and none of it
 //! is ever logged.
-#![allow(dead_code)]
 
 use super::candidates::{earliest_reset, status_of, usable_in_order, CandidateStatus};
 use super::kernel::types::{Choice, Item, ItemStatus, Requirement, Role, Tier, VerifyRun};
@@ -894,6 +893,7 @@ pub(crate) async fn run_summary(state: &AppState, run_id: &str) -> anyhow::Resul
 ///   A strong tier never falls back to a fast entry.
 /// - Nobody left: wait for the earliest known quota reset of the pools the
 ///   tier may use, else a person has to decide.
+#[allow(dead_code)] // Called once the kernel is wired (I2: PickCandidate, StartAttempt).
 pub(crate) fn next_candidate(
     pools: &Pools,
     health: &[CandidateStatus],
@@ -939,6 +939,7 @@ pub(crate) fn next_candidate(
 /// The entries of the pools `tier` may use that choice skipped because their
 /// agent is not signed in on this computer. When [`next_candidate`] asks for a
 /// person, this says what the person can do: sign in, then re-check. Pure.
+#[allow(dead_code)] // Called once the kernel is wired (I2: PickCandidate, StartAttempt).
 pub(crate) fn skipped_for_signin<'p>(
     pools: &'p Pools,
     health: &[CandidateStatus],
@@ -965,6 +966,7 @@ pub(crate) fn skipped_for_signin<'p>(
 /// How many characters of handoff text fit an agent's context: 15% of the
 /// window at four characters a token, within 8 000..=60 000; 24 000 when the
 /// window is unknown.
+#[allow(dead_code)] // Called once the kernel is wired (I2: PickCandidate, StartAttempt).
 pub(crate) fn budget_for(context_tokens: Option<u64>) -> usize {
     match context_tokens {
         None => 24_000,

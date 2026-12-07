@@ -1,5 +1,4 @@
 //! What a message to the Lead is: work for a run, or conversation.
-#![allow(dead_code)]
 
 use rusqlite::{params, OptionalExtension};
 use sha2::{Digest as _, Sha256};

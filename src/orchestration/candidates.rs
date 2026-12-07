@@ -71,6 +71,7 @@ impl CandidateStatus {
 
 /// The status that speaks for `spec`: its own, else one probed for the
 /// whole agent on the same computer (no model, no variant).
+#[allow(dead_code)] // Called once the kernel is wired (I2: PickCandidate, StartAttempt).
 pub(crate) fn status_of<'h>(
     spec: &ReviewerSpec,
     health: &'h [CandidateStatus],
@@ -91,6 +92,7 @@ pub(crate) fn status_of<'h>(
 
 /// Whether `exclude` names `spec`: by its candidate key, or by its bare agent
 /// id (which leaves out every model of that agent).
+#[allow(dead_code)] // Called once the kernel is wired (I2: PickCandidate, StartAttempt).
 pub(crate) fn is_excluded(spec: &ReviewerSpec, exclude: &[String]) -> bool {
     let key = candidate_key(spec);
     let agent = spec.agent.trim();
@@ -108,6 +110,7 @@ pub(crate) fn is_excluded(spec: &ReviewerSpec, exclude: &[String]) -> bool {
 ///
 /// Pure: everything it reads is an argument, so reviewer choice and named
 /// Bots can order their own pools with it.
+#[allow(dead_code)] // Called once the kernel is wired (I2: PickCandidate, StartAttempt).
 pub(crate) fn usable_in_order<'p>(
     pool: &'p [ReviewerSpec],
     health: &[CandidateStatus],
@@ -142,6 +145,7 @@ pub(crate) const NOT_SIGNED_IN: &str = "is not signed in on this computer";
 impl CandidateStatus {
     /// Refused because the agent is not signed in here: the person has to sign
     /// in and re-check; waiting does not help.
+    #[allow(dead_code)] // Called once the kernel is wired (I2: PickCandidate, StartAttempt).
     pub(crate) fn needs_signin(&self) -> bool {
         self.standing() == Health::Unavailable
             && self
@@ -152,6 +156,7 @@ impl CandidateStatus {
 }
 
 /// The earliest known quota reset among the exhausted entries of `pool`.
+#[allow(dead_code)] // Called once the kernel is wired (I2: PickCandidate, StartAttempt).
 pub(crate) fn earliest_reset(pool: &[ReviewerSpec], health: &[CandidateStatus]) -> Option<u64> {
     pool.iter()
         .filter_map(|spec| status_of(spec, health))
