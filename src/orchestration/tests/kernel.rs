@@ -32,12 +32,26 @@ use crate::AppState;
 struct Recorder {
     delay: Duration,
     hang_once: Vec<&'static str>,
+    /// Task ids whose first cancel panics, and whose first cancel fails.
+    cancel_panic_once: Vec<&'static str>,
+    cancel_fail_once: Vec<&'static str>,
+    /// The first sweep of a stopped run fails, or hangs.
+    sweep_fail_once: bool,
+    sweep_hang_once: bool,
+    sweeps: AtomicUsize,
+    /// Every per-id cancel, by task id.
+    cancels: Mutex<Vec<String>>,
+    /// Tasks alive in the fake world: a review start creates `review`, a
+    /// cancel removes its task, a sweep removes all.
+    alive: Mutex<std::collections::BTreeSet<String>>,
     /// How long dropping a try takes (it is logged at the end).
     slow_drop: Duration,
     slow: Vec<(&'static str, Duration)>,
     fail_once: Vec<&'static str>,
     fail_always: Vec<&'static str>,
     panic_once: bool,
+    /// Keys whose first try panics.
+    panic_key_once: Vec<&'static str>,
     calls: Mutex<Vec<(String, u64)>>,
     events: Mutex<Vec<String>>,
     live: AtomicUsize,
@@ -68,17 +82,70 @@ impl Recorder {
             .rposition(|e| e == event)
             .unwrap_or_else(|| panic!("no {event} in {events:?}"))
     }
+
+    fn cancels_of(&self, id: &str) -> usize {
+        self.cancels
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| *c == id)
+            .count()
+    }
 }
 
 impl Effects for Recorder {
+    fn stop_run<'a>(
+        &'a self,
+        _state: &'a AppState,
+        _run: &'a Run,
+    ) -> BoxFuture<'a, Result<usize, String>> {
+        async move {
+            let n = self.sweeps.fetch_add(1, Ordering::SeqCst) + 1;
+            self.events.lock().unwrap().push("start sweep".into());
+            if self.sweep_hang_once && n == 1 {
+                std::future::pending::<()>().await;
+            }
+            if self.sweep_fail_once && n == 1 {
+                return Err("busy".into());
+            }
+            let mut alive = self.alive.lock().unwrap();
+            let count = alive.len();
+            alive.clear();
+            Ok(count)
+        }
+        .boxed()
+    }
+
     fn run<'a>(
         &'a self,
         _state: &'a AppState,
         _run: &'a Run,
         key: &'a str,
-        _action: &'a Action,
+        action: &'a Action,
     ) -> BoxFuture<'a, ActionOutcome> {
         async move {
+            if let Action::StartReview { .. } = action {
+                self.alive.lock().unwrap().insert("review".into());
+            }
+            if let Action::CancelTasks { task_ids } = action {
+                let id = task_ids[0].as_str();
+                let cancels = {
+                    let mut cancels = self.cancels.lock().unwrap();
+                    cancels.push(id.to_owned());
+                    cancels.iter().filter(|c| *c == id).count()
+                };
+                if self.cancel_panic_once.contains(&id) && cancels == 1 {
+                    panic!("this cancel panics");
+                }
+                if self.cancel_fail_once.contains(&id) && cancels == 1 {
+                    return ActionOutcome::Failed {
+                        reason: "busy".into(),
+                    };
+                }
+                if !self.hang_once.contains(&key) {
+                    self.alive.lock().unwrap().remove(id);
+                }
+            }
             let (n, tries_of_key) = {
                 let mut calls = self.calls.lock().unwrap();
                 calls.push((key.to_owned(), now_ms()));
@@ -93,6 +160,9 @@ impl Effects for Recorder {
             };
             if self.hang_once.contains(&key) && tries_of_key == 1 {
                 std::future::pending::<()>().await;
+            }
+            if self.panic_key_once.contains(&key) && tries_of_key == 1 {
+                panic!("this key's first try panics");
             }
             if self.panic_once && n == 1 {
                 panic!("the first try panics");
@@ -984,7 +1054,7 @@ async fn a_stopped_runs_actions_never_start_and_running_ones_are_dropped() {
     let effects = Arc::new(Recorder {
         slow: vec![("start/t-1", Duration::from_secs(30))],
         // Dropping the start takes a while: the cancel must wait for it.
-        slow_drop: Duration::from_millis(300),
+        slow_drop: Duration::from_millis(100),
         ..Recorder::default()
     });
     Kernel::with(decide, effects.clone()).start(&state);
@@ -1276,12 +1346,12 @@ async fn a_stop_without_actions_or_outside_the_kernel_drops_running_tries_at_onc
 #[tokio::test]
 async fn outcomes_after_a_restart_reach_decide_in_order() {
     static HEARD: Heard = Mutex::new(Vec::new());
-    static REFUSED_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static FAILED_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     fn decide(state: &RunState, input: &Input, now: u64) -> Decision {
         if let Input::ActionDone { key, .. } = input {
             // The first re-send of the earlier outcome cannot be taken.
             assert!(
-                key != "send/t-1" || REFUSED_ONCE.swap(true, Ordering::SeqCst),
+                key != "send/t-1" || FAILED_ONCE.swap(true, Ordering::SeqCst),
                 "not now"
             );
         }
@@ -1322,4 +1392,247 @@ async fn outcomes_after_a_restart_reach_decide_in_order() {
     .await;
     assert_eq!(keys(&HEARD), vec!["send/t-1", "send/t-2"]);
     second.orchestration_kernel.stop();
+}
+
+#[tokio::test]
+async fn a_stopped_runs_sweep_finds_what_an_aborted_try_created() {
+    static HEARD: Heard = Mutex::new(Vec::new());
+    fn decide(state: &RunState, input: &Input, now: u64) -> Decision {
+        heard(&HEARD, input);
+        let review = Action::StartReview {
+            reviewer: ReviewerSpec {
+                agent: "opencode".into(),
+                model: None,
+                variant: None,
+                machine: None,
+            },
+        };
+        match input {
+            Input::Tick => plan(state, vec![planned("review/1", review, now)]),
+            // The stop knows only the Lead, not the review task.
+            Input::Cancel => {
+                let mut next = state.clone();
+                next.mao_phase = "cancelled".into();
+                let cancel = Action::CancelTasks {
+                    task_ids: vec!["lead".into()],
+                };
+                plan(&next, vec![planned("cancel", cancel, now)])
+            }
+            _ => unchanged(state),
+        }
+    }
+    let state = state();
+    let effects = Arc::new(Recorder {
+        slow: vec![("review/1", Duration::from_secs(60))],
+        sweep_fail_once: true,
+        ..Recorder::default()
+    });
+    effects.alive.lock().unwrap().insert("lead".into());
+    Kernel::with(decide, effects.clone()).start(&state);
+    let run = new_run(&state, "sweep").await;
+    kernel::submit(&state, &run.id, Input::Tick, None)
+        .await
+        .unwrap();
+    wait_until("the review to start", Duration::from_secs(5), || {
+        effects.events().contains(&"start review/1".to_string())
+    })
+    .await;
+    kernel::submit(&state, &run.id, Input::Cancel, None)
+        .await
+        .unwrap();
+
+    wait_until("the stop's outcome", Duration::from_secs(10), || {
+        keys(&HEARD).contains(&"cancel".to_string())
+    })
+    .await;
+    // The first sweep failed, so the stop was tried again; it is done only
+    // once a sweep succeeded, and nothing is left alive.
+    assert_eq!(effects.sweeps.load(Ordering::SeqCst), 2);
+    let outcome = HEARD
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(k, _)| k == "cancel")
+        .cloned();
+    assert!(
+        matches!(outcome, Some((_, ActionOutcome::Done { .. }))),
+        "{outcome:?}"
+    );
+    assert!(effects.alive.lock().unwrap().is_empty());
+    assert!(effects.first("drop review/1") < effects.first("start sweep"));
+}
+
+#[tokio::test]
+async fn a_cancel_of_one_task_in_a_live_run_does_not_sweep() {
+    static HEARD: Heard = Mutex::new(Vec::new());
+    fn decide(state: &RunState, input: &Input, now: u64) -> Decision {
+        heard(&HEARD, input);
+        match input {
+            Input::Tick => {
+                let cancel = Action::CancelTasks {
+                    task_ids: vec!["stale-review".into()],
+                };
+                plan(state, vec![planned("cancel/stale-review", cancel, now)])
+            }
+            _ => unchanged(state),
+        }
+    }
+    let state = state();
+    let effects = Arc::new(Recorder::default());
+    Kernel::with(decide, effects.clone()).start(&state);
+    let run = new_run(&state, "no-sweep").await;
+    kernel::submit(&state, &run.id, Input::Tick, None)
+        .await
+        .unwrap();
+
+    wait_until("the outcome", Duration::from_secs(5), || {
+        !HEARD.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(effects.cancels_of("stale-review"), 1);
+    assert_eq!(effects.sweeps.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_stop_with_no_task_listed_still_sweeps_and_a_slow_sweep_is_tried_again() {
+    static HEARD: Heard = Mutex::new(Vec::new());
+    fn decide(state: &RunState, input: &Input, now: u64) -> Decision {
+        heard(&HEARD, input);
+        match input {
+            Input::Cancel => {
+                let mut next = state.clone();
+                next.mao_phase = "cancelled".into();
+                let cancel = Action::CancelTasks { task_ids: vec![] };
+                plan(&next, vec![planned("cancel", cancel, now)])
+            }
+            _ => unchanged(state),
+        }
+    }
+    let state = state();
+    let effects = Arc::new(Recorder {
+        sweep_hang_once: true,
+        ..Recorder::default()
+    });
+    effects.alive.lock().unwrap().insert("unlisted".into());
+    Kernel::with(decide, effects.clone())
+        .with_urgent_deadline(Duration::from_millis(300))
+        .start(&state);
+    let run = new_run(&state, "empty-stop").await;
+    kernel::submit(&state, &run.id, Input::Cancel, None)
+        .await
+        .unwrap();
+
+    wait_until("the outcome", Duration::from_secs(8), || {
+        !HEARD.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(effects.sweeps.load(Ordering::SeqCst), 2);
+    assert!(matches!(
+        HEARD.lock().unwrap()[..],
+        [(_, ActionOutcome::Done { .. })]
+    ));
+    assert!(effects.alive.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_stop_that_panics_or_fails_is_tried_again() {
+    static HEARD: Heard = Mutex::new(Vec::new());
+    fn decide(state: &RunState, input: &Input, now: u64) -> Decision {
+        heard(&HEARD, input);
+        match input {
+            Input::Cancel => {
+                let both = Action::CancelTasks {
+                    task_ids: vec!["t-1".into(), "t-2".into()],
+                };
+                let lone = Action::CancelTasks {
+                    task_ids: vec!["t-3".into()],
+                };
+                let interrupt = Action::Interrupt {
+                    task_id: "t-4".into(),
+                    end: None,
+                };
+                plan(
+                    state,
+                    vec![
+                        planned("cancel", both, now),
+                        planned("cancel/t-3", lone, now),
+                        planned("interrupt/t-4", interrupt, now),
+                    ],
+                )
+            }
+            _ => unchanged(state),
+        }
+    }
+    let state = state();
+    let effects = Arc::new(Recorder {
+        cancel_panic_once: vec!["t-1", "t-3"],
+        cancel_fail_once: vec!["t-2"],
+        panic_key_once: vec!["interrupt/t-4"],
+        ..Recorder::default()
+    });
+    Kernel::with(decide, effects.clone()).start(&state);
+    let run = new_run(&state, "panicking-stops").await;
+    kernel::submit(&state, &run.id, Input::Cancel, None)
+        .await
+        .unwrap();
+
+    wait_until("the outcomes", Duration::from_secs(8), || {
+        HEARD.lock().unwrap().len() == 3
+    })
+    .await;
+    // A panic in a cancel or an interrupt is a failed try like any other:
+    // every stop ran twice and ended done.
+    for id in ["t-1", "t-2", "t-3"] {
+        assert_eq!(effects.cancels_of(id), 2, "{id}");
+    }
+    let interrupts = effects
+        .calls()
+        .iter()
+        .filter(|(k, _)| k == "interrupt/t-4")
+        .count();
+    assert_eq!(interrupts, 2);
+    let heard = HEARD.lock().unwrap();
+    assert!(
+        heard
+            .iter()
+            .all(|(_, o)| matches!(o, ActionOutcome::Done { .. })),
+        "{heard:?}"
+    );
+}
+
+#[tokio::test]
+async fn after_a_stop_only_a_stop_can_be_claimed() {
+    fn decide(state: &RunState, _input: &Input, now: u64) -> Decision {
+        let interrupt = Action::Interrupt {
+            task_id: "t-1".into(),
+            end: None,
+        };
+        plan(
+            state,
+            vec![
+                planned("send/t-1", send("t-1"), now),
+                planned("interrupt/t-1", interrupt, now),
+            ],
+        )
+    }
+    let state = state();
+    let mut run = new_run(&state, "claim-after-stop").await;
+    let decision = decide(&run.state, &Input::Tick, now_ms());
+    kernel_store::commit_decision(&state.db, &run.id, &decision, None, &Value::Null)
+        .await
+        .unwrap();
+    // Read before the stop commits.
+    let read = kernel_store::pending(&state.db).await.unwrap();
+    run.state.mao_phase = "cancelled".into();
+    store::commit(&state.db, run.id.clone(), run.state.clone(), "test")
+        .await
+        .unwrap();
+
+    let effects = Arc::new(Recorder::default());
+    let kernel = Kernel::with(decide, effects.clone());
+    for pending in &read {
+        kernel.try_action(&state, pending).await;
+    }
+    let keys: Vec<_> = effects.calls().into_iter().map(|(k, _)| k).collect();
+    assert_eq!(keys, vec!["interrupt/t-1"]);
 }

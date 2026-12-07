@@ -23,8 +23,10 @@
 //!   finished as stopped: a waiting one never starts, a running one is dropped
 //!   and its outcome discarded. The run's `CancelTasks` starts only once the
 //!   dropped tries are really gone (at most `STOP_WAIT`).
-//! - A deadline or a panic ends an action as failed, except that an urgent
-//!   action whose try ran out of time is tried again.
+//! - A deadline or a panic ends an action as failed, except for urgent
+//!   actions: their tries that ran out of time or panicked are tried again.
+//! - A `CancelTasks` on a stopped run also sweeps the run (`Effects::stop_run`)
+//!   once per try, alongside its per-id cancels.
 //!
 //! The cap: at most `ACTION_CAP` non-urgent actions run at once over all runs;
 //! a free slot goes to the action that has been due longest.
@@ -54,6 +56,8 @@ pub(super) const ACTION_CAP: usize = 16;
 const CANCEL_CONCURRENCY: usize = 8;
 /// and gives each this long.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+/// A stopped run's sweep of every task bound to it gets this long.
+const SWEEP_TIMEOUT: Duration = Duration::from_secs(30);
 /// The longest the executor sleeps without looking at the table.
 const IDLE: Duration = Duration::from_secs(30);
 /// Approved and cancelled runs keep their taken references and finished
@@ -257,6 +261,11 @@ fn start_due(
             .or_default()
             .push(seen);
     }
+    inner
+        .stopping
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|run_id, _| runs.contains_key(run_id));
     let mut ready: Vec<Seen> = Vec::new();
     for (run_id, actions) in runs {
         // `pending` is in commit order within each run.
@@ -546,6 +555,14 @@ pub(super) async fn execute(
     };
     let outcome = match ended {
         Try::Returned(outcome) => outcome,
+        // A stop creates nothing, so a panicked stop is tried again.
+        Try::Panicked if urgent(&action) => {
+            let kind = kernel_store::kind_of(&action);
+            tracing::error!(%run_id, %key, %kind, "a stop panicked");
+            ActionOutcome::Failed {
+                reason: format!("could not stop {}: it panicked", lane_name(&action)),
+            }
+        }
         // Final: work the dropped try spawned may still run, and a retry
         // under the same reference could collide with it.
         Try::Panicked => {
@@ -607,7 +624,10 @@ async fn cancel_all(
     task_ids: &[String],
 ) -> Try {
     let timeout = wiring.urgent_deadline.unwrap_or(CANCEL_TIMEOUT);
-    let ends: Vec<(String, Try)> = stream::iter(task_ids.iter().cloned())
+    let sweep_timeout = wiring.urgent_deadline.unwrap_or(SWEEP_TIMEOUT);
+    let kind = "cancel_tasks";
+    // The listed tasks, each on its own.
+    let per_id = stream::iter(task_ids.iter().cloned())
         .map(|task_id| async move {
             let action = Action::CancelTasks {
                 task_ids: vec![task_id.clone()],
@@ -616,31 +636,70 @@ async fn cancel_all(
             (task_id, ended)
         })
         .buffer_unordered(CANCEL_CONCURRENCY)
-        .collect()
-        .await;
-    if ends.iter().any(|(_, ended)| matches!(ended, Try::Panicked)) {
-        return Try::Panicked;
-    }
-    // A task whose cancel ran out of time could not be cancelled; the whole
-    // action is tried again.
-    let failed: Vec<String> = ends
+        .collect::<Vec<_>>();
+    // A stopped run also sweeps every task bound to it, which finds what an
+    // aborted try created and nobody listed. It runs alongside the per-id
+    // cancels: both only stop things, neither needs the other first, and a
+    // slow sweep must not hold up the listed tasks.
+    let sweep = async {
+        if run.state.mao_phase != "cancelled" {
+            return None;
+        }
+        let swept = AssertUnwindSafe(wiring.effects.stop_run(state, run)).catch_unwind();
+        Some(match tokio::time::timeout(sweep_timeout, swept).await {
+            Ok(Ok(Ok(count))) => Ok(count),
+            Ok(Ok(Err(reason))) => Err(reason),
+            Ok(Err(_)) => {
+                tracing::error!(run_id = %run.id, %key, %kind, "a run's sweep panicked");
+                Err("panicked".into())
+            }
+            Err(_) => Err(format!(
+                "took longer than {} s",
+                sweep_timeout.as_secs_f32()
+            )),
+        })
+    };
+    let (ends, swept) = futures::join!(per_id, sweep);
+    // Every failure of this try is named and the action is tried again:
+    // a cancel creates nothing, so trying again collides with nothing.
+    let mut failed: Vec<String> = ends
         .into_iter()
         .filter_map(|(task_id, ended)| match ended {
             Try::Returned(ActionOutcome::Done { .. }) => None,
+            Try::Returned(ActionOutcome::Failed { reason }) => {
+                Some(format!("{task_id} ({reason})"))
+            }
+            Try::Returned(_) => Some(format!("{task_id} (unexpected answer)")),
             Try::Expired(_) => Some(format!(
                 "{task_id} (took longer than {} s)",
                 timeout.as_secs_f32()
             )),
-            _ => Some(task_id),
+            Try::Panicked => {
+                tracing::error!(run_id = %run.id, %key, %kind, %task_id, "a cancel panicked");
+                Some(format!("{task_id} (panicked)"))
+            }
         })
         .collect();
-    Try::Returned(if failed.is_empty() {
-        ActionOutcome::Done {
-            detail: serde_json::json!({ "cancelled": task_ids.len() }),
+    let swept = match swept {
+        None => None,
+        Some(Ok(count)) => Some(count),
+        Some(Err(reason)) => {
+            failed.push(format!("the run's other tasks ({reason})"));
+            None
         }
+    };
+    Try::Returned(if failed.is_empty() {
+        let mut detail = serde_json::json!({ "cancelled": task_ids.len() });
+        if let Some(count) = swept {
+            detail["swept"] = count.into();
+        }
+        ActionOutcome::Done { detail }
     } else {
         ActionOutcome::Failed {
-            reason: format!("could not cancel {}", failed.join(", ")),
+            reason: format!(
+                "could not stop all of the run's tasks: {}",
+                failed.join(", ")
+            ),
         }
     })
 }

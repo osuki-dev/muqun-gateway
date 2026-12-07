@@ -127,8 +127,9 @@ impl Kernel {
         }
     }
 
-    /// The same kernel with urgent actions (`CancelTasks` per task,
-    /// `Interrupt`) given `deadline` instead of their production deadline.
+    /// The same kernel with urgent actions (`CancelTasks` per task and its
+    /// sweep, `Interrupt`) given `deadline` instead of their production
+    /// deadlines.
     #[cfg(test)]
     pub(crate) fn with_urgent_deadline(mut self, deadline: Duration) -> Self {
         self.wiring.urgent_deadline = Some(deadline);
@@ -255,23 +256,20 @@ pub(crate) fn spawn(state: AppState) {
 /// the action runs, `key` the action's `Planned.key`. Everything an effect
 /// creates (delegations, commands, review tasks) carries
 /// `store::effect_ref(run_id, key)` as its `client_ref`, so a try repeated
-/// after a restart finds the earlier creation.
+/// after a restart finds the earlier creation, and is bound to the run in the
+/// same write that creates it, before anything is created remotely.
 ///
 /// An effect must stop its work when its future is dropped (it owns and
-/// aborts what it spawns, child processes are killed on drop): the kernel
-/// drops it at the action's deadline, when the run is stopped, and on a
-/// panic. A try that reaches its deadline is final, and so is a panic; to be
-/// tried again, an effect returns `ActionOutcome::Failed` instead of hanging.
+/// aborts what it spawns, child processes are killed on drop, nothing is
+/// created from detached work): the kernel drops it at the action's
+/// deadline, when the run is stopped, and on a panic. A try that reaches its
+/// deadline is final, and so is a panic; to be tried again, an effect
+/// returns `ActionOutcome::Failed` instead of hanging.
 ///
-/// `CancelTasks` and `Interrupt` must be idempotent: for them, running out
-/// of time is a failed try, retried with backoff, so a stop is tried until
-/// its tries are used up (the outcome then says what could not be stopped).
-///
-/// Stopping a run drops its running tries before its `CancelTasks` starts,
-/// so what a dropped try already created must still be found: every task an
-/// effect creates is bound to the run in the same write that creates it, and
-/// the `CancelTasks` effect re-reads the run's tasks when it runs. A dropped
-/// try's own outcome is discarded, including a successful creation.
+/// Stops are the exception: `CancelTasks` and `Interrupt` must be idempotent
+/// and create nothing; a try of theirs that runs out of time or panics is
+/// tried again with backoff. `run` with `CancelTasks` gets one task id per
+/// call and cancels that task only.
 pub(crate) trait Effects: Send + Sync {
     fn run<'a>(
         &'a self,
@@ -280,6 +278,17 @@ pub(crate) trait Effects: Send + Sync {
         key: &'a str,
         action: &'a Action,
     ) -> BoxFuture<'a, ActionOutcome>;
+
+    /// Cancel every task bound to `run`, read when called: what tries the
+    /// stop dropped had already created is found here. Idempotent, creates
+    /// nothing; answers how many tasks it stopped. The kernel calls it once
+    /// per try of a `CancelTasks` on a stopped (cancelled) run, after that
+    /// run's running tries were dropped, and never for a run still going.
+    fn stop_run<'a>(
+        &'a self,
+        state: &'a AppState,
+        run: &'a Run,
+    ) -> BoxFuture<'a, Result<usize, String>>;
 }
 
 /// The effects until the real ones exist: every action fails.
@@ -299,6 +308,14 @@ impl Effects for NoEffects {
             }
         }
         .boxed()
+    }
+
+    fn stop_run<'a>(
+        &'a self,
+        _state: &'a AppState,
+        _run: &'a Run,
+    ) -> BoxFuture<'a, Result<usize, String>> {
+        async { Err("stopping a run is not available in this build".into()) }.boxed()
     }
 }
 
