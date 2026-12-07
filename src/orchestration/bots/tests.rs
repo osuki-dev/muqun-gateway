@@ -469,3 +469,63 @@ mod routes {
         );
     }
 }
+
+fn bot(name: &str, spec: ReviewerSpec) -> Bot {
+    Bot {
+        spec,
+        ..bot_for_test(name, "unused")
+    }
+}
+
+fn status(spec: ReviewerSpec, health: &str, remaining_pct: Option<u8>) -> CandidateStatus {
+    CandidateStatus {
+        spec,
+        health: health.into(),
+        reason: None,
+        remaining_pct,
+        resets_at_ms: None,
+    }
+}
+
+fn keys(list: &[ReviewerSpec]) -> Vec<String> {
+    list.iter().map(candidate_key).collect()
+}
+
+#[test]
+fn two_bots_on_one_model_keep_their_names_and_share_quota() {
+    let (ada, rex) = (
+        bot("Ada", spec("claude", Some("opus"))),
+        bot("Rex", spec("claude", Some("opus"))),
+    );
+    let low = status(spec("claude", Some("opus")), "healthy", Some(40));
+    let entries = bot_entries(&[ada.clone(), rex.clone()], &[low]);
+    assert_eq!(
+        entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.health.as_str(), e.remaining_pct))
+            .collect::<Vec<_>>(),
+        [("Ada", "healthy", Some(40)), ("Rex", "healthy", Some(40))]
+    );
+    let gone = status(spec("claude", Some("opus")), "exhausted", None);
+    assert!(bot_entries(&[ada.clone(), rex.clone()], &[gone])
+        .iter()
+        .all(|e| e.health == "exhausted"));
+    assert_eq!(allowed_agents(&[ada, rex]), vec!["claude".to_string()]);
+}
+
+#[test]
+fn takeover_pools_put_the_bots_own_models_first_and_keep_the_tier() {
+    use crate::orchestration::handoff::Pools;
+    use crate::orchestration::kernel::types::Tier;
+    let own = [spec("a", None), spec("b", None), spec("c", None)];
+    let run = Pools {
+        strong: vec![spec("s1", None)],
+        fast: vec![spec("f1", None), spec("b", None)],
+    };
+    let fast = takeover_pools(&own, &run, Tier::Fast);
+    assert_eq!(keys(&fast.fast), ["a|||", "b|||", "c|||", "f1|||"]);
+    assert_eq!(fast.strong, run.strong);
+    let strong = takeover_pools(&own, &run, Tier::Strong);
+    assert_eq!(keys(&strong.strong), ["a|||", "b|||", "c|||", "s1|||"]);
+    assert_eq!(strong.fast, run.fast);
+}

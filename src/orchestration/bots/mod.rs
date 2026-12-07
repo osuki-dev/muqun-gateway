@@ -15,6 +15,8 @@ mod tests;
 use serde::{Deserialize, Serialize};
 
 use super::candidates::CandidateStatus;
+use super::handoff::Pools;
+use super::kernel::types::Tier;
 use super::{candidate_display, candidate_key, ReviewerSpec};
 
 pub(crate) const BOTS_CAPABILITY: &str = "agent_orchestration_bots_v1";
@@ -355,6 +357,49 @@ pub(crate) fn briefing_lines(bots: &[Bot], health: &[CandidateStatus]) -> String
         "{BOT_LIST_PREFIX}call tasks.delegate with bot=<name>; your pools are for anonymous Bots: {}",
         entries.join("; ")
     )
+}
+
+/// The run's pools for a named Bot's takeover: `own` (`[bot.spec] ++
+/// bot.fallback`) first in `tier`'s list, then that list, each model once
+/// (by `candidate_key`); the other tier's list is unchanged. A caller with no
+/// run passes the pools it would start one with, or `Pools::default()`.
+pub(crate) fn takeover_pools(own: &[ReviewerSpec], run: &Pools, tier: Tier) -> Pools {
+    let mut pools = run.clone();
+    let list = match tier {
+        Tier::Fast => &mut pools.fast,
+        Tier::Strong => &mut pools.strong,
+    };
+    let mut seen: Vec<String> = Vec::new();
+    *list = own
+        .iter()
+        .chain(list.iter())
+        .filter(|spec| {
+            let key = candidate_key(spec);
+            let new = !seen.contains(&key);
+            if new {
+                seen.push(key);
+            }
+            new
+        })
+        .cloned()
+        .collect();
+    pools
+}
+
+/// The distinct agent ids (trimmed, ASCII lowercase, as `candidate_key`
+/// compares them) of every Bot's model and fallback models, in list order.
+pub(crate) fn allowed_agents(bots: &[Bot]) -> Vec<String> {
+    let mut agents: Vec<String> = Vec::new();
+    for spec in bots
+        .iter()
+        .flat_map(|bot| std::iter::once(&bot.spec).chain(&bot.fallback))
+    {
+        let agent = spec.agent.trim().to_ascii_lowercase();
+        if !agents.contains(&agent) {
+            agents.push(agent);
+        }
+    }
+    agents
 }
 
 /// One stored change to the Bots, as the `orchestration.bots` frame carries
