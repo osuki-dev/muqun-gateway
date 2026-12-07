@@ -20,7 +20,7 @@ fn delta_deadline_is_from_first_arrival_and_buffer_is_bounded() {
     let start = tokio::time::Instant::now();
     let mut coalescer = DeltaCoalescer::default();
     assert!(coalescer
-        .push(delta("s", "m", "text", 0, "你"), start)
+        .push(delta("s", "m", "text", 0, "é"), start)
         .is_none());
     let second = delta("s", "m", "text", 0, "🙂");
     assert!(coalescer.can_merge(&second));
@@ -28,7 +28,7 @@ fn delta_deadline_is_from_first_arrival_and_buffer_is_bounded() {
         .push(second, start + std::time::Duration::from_millis(39))
         .is_none());
     assert_eq!(coalescer.deadline(), Some(start + DELTA_FLUSH_DELAY));
-    assert_eq!(coalescer.take().unwrap().data["delta"], "你🙂");
+    assert_eq!(coalescer.take().unwrap().data["delta"], "é🙂");
 
     let full = "x".repeat(MAX_PENDING_DELTA_BYTES);
     assert_eq!(
@@ -84,7 +84,7 @@ fn delta_runs_never_cross_identity_metadata_or_non_delta_boundaries() {
 
 #[tokio::test]
 async fn pump_drains_and_final_flush_preserves_whole_rows_and_completion_markers() {
-    let markers = "\nMUQUN_TASK_DONE: 完成🙂\nMUQUN_TASK_BLOCKED: 等待";
+    let markers = "\nMUQUN_TASK_DONE: done🙂\nMUQUN_TASK_BLOCKED: waiting";
     let raws: Vec<_> = (0..1000)
         .map(|_| delta("s", "m", "text", 0, &"x".repeat(32)))
         .chain(std::iter::once(delta("s", "m", "text", 0, markers)))
@@ -160,11 +160,11 @@ async fn pump_flushes_before_status_fulltext_and_lag_then_drains_close() {
     tx.send(delta("s", "m", "text", 0, " plus")).unwrap();
     let mut fulltext = delta("s", "m", "text", 0, "unused");
     fulltext.event_type = "session.text.ended".into();
-    fulltext.data["text"] = json!("authoritative 完成🙂");
+    fulltext.data["text"] = json!("authoritative done🙂");
     tx.send(fulltext).unwrap();
     drop(tx);
     AgentManager::pump_events(rx, context.clone()).await;
-    for expected in ["before", "status", "before plus", "authoritative 完成🙂"] {
+    for expected in ["before", "status", "before plus", "authoritative done🙂"] {
         let event = out.recv().await.unwrap();
         if expected == "status" {
             assert!(matches!(event, AgentDomainEvent::StatusChanged { .. }));
@@ -221,7 +221,8 @@ async fn pump_flush_timer_runs_without_more_upstream_events() {
     let mut out = context.tx.subscribe();
     let (tx, rx) = broadcast::channel(16);
     let pump = tokio::spawn(AgentManager::pump_events(rx, context.clone()));
-    tx.send(delta("s", "m", "reasoning", 0, "思考🙂")).unwrap();
+    tx.send(delta("s", "m", "reasoning", 0, "thinking🙂"))
+        .unwrap();
     let event = tokio::time::timeout(std::time::Duration::from_millis(200), out.recv())
         .await
         .unwrap()
@@ -232,7 +233,7 @@ async fn pump_flush_timer_runs_without_more_upstream_events() {
     assert_eq!(
         items[0].part,
         AgentPart::Reasoning {
-            text: "思考🙂".into(),
+            text: "thinking🙂".into(),
             duration_ms: None
         }
     );
@@ -987,7 +988,7 @@ async fn inbox_delivery_changes_preserve_payload_and_order_until_removed() {
         "/api/session/ses-inbox/message/msg-first",
         get(|| async {
             Json(json!({"data": {
-                "id": "msg-first", "type": "user", "text": "Keep this text 日本語",
+                "id": "msg-first", "type": "user", "text": "Keep this text",
                 "time": {"created": 100}
             }}))
         }),
@@ -996,7 +997,7 @@ async fn inbox_delivery_changes_preserve_payload_and_order_until_removed() {
     let mut rx = ctx.tx.subscribe();
     let asid = AgentSessionId("ses-inbox".into());
     let first = json!({"type": "user", "delivery": "queue", "payload": {
-        "text": "Keep this text 日本語", "attachments": [{"uri": "file:///example"}]
+        "text": "Keep this text", "attachments": [{"uri": "file:///example"}]
     }, "metadata": {"source": "app"}});
     let second = json!({"type": "user", "delivery": "queue", "payload": {"text": "Second"}});
     for (id, item) in [("msg-first", &first), ("msg-second", &second)] {

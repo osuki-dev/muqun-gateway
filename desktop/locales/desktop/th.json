@@ -1557,5 +1557,17 @@
   "Waiting for macOS folder permission on {host}": "กำลังรอการอนุญาตเข้าถึงโฟลเดอร์ macOS บน {host}",
   "Waiting for macOS folder permission": "กำลังรอการอนุญาตเข้าถึงโฟลเดอร์ macOS",
   "Shell startup has not produced output yet. Unlock {host} and click “Allow” if macOS is asking “{app}” for access to Documents, Desktop, Downloads, or an external disk (or check System Settings → Privacy & Security → Files and Folders).": "เชลล์ยังไม่มีข้อความตอบกลับ โปรดปลดล็อก {host} แล้วคลิก “อนุญาต” หาก macOS กำลังขอสิทธิ์ให้ “{app}” เข้าถึงเอกสาร เดสก์ท็อป ดาวน์โหลด หรือดิสก์ภายนอก (หรือตรวจสอบการตั้งค่าระบบ → ความเป็นส่วนตัวและความปลอดภัย → ไฟล์และโฟลเดอร์)",
-  "Shell startup has not produced output yet. Click “Allow” if macOS is asking “{app}” for access to Documents, Desktop, Downloads, or an external disk, or check System Settings → Privacy & Security → Files and Folders.": "เชลล์ยังไม่มีข้อความตอบกลับ คลิก “อนุญาต” หาก macOS กำลังขอสิทธิ์ให้ “{app}” เข้าถึงเอกสาร เดสก์ท็อป ดาวน์โหลด หรือดิสก์ภายนอก หรือตรวจสอบการตั้งค่าระบบ → ความเป็นส่วนตัวและความปลอดภัย → ไฟล์และโฟลเดอร์"
+  "Shell startup has not produced output yet. Click “Allow” if macOS is asking “{app}” for access to Documents, Desktop, Downloads, or an external disk, or check System Settings → Privacy & Security → Files and Folders.": "เชลล์ยังไม่มีข้อความตอบกลับ คลิก “อนุญาต” หาก macOS กำลังขอสิทธิ์ให้ “{app}” เข้าถึงเอกสาร เดสก์ท็อป ดาวน์โหลด หรือดิสก์ภายนอก หรือตรวจสอบการตั้งค่าระบบ → ความเป็นส่วนตัวและความปลอดภัย → ไฟล์และโฟลเดอร์",
+  "{used} of {limit} tokens the model can hold": "{used} of {limit} tokens the model can hold",
+  "in {d}d {h}h": "in {d}d {h}h",
+  "in {h}h {m}m": "in {h}h {m}m",
+  "in {m}m": "in {m}m",
+  "in <1m": "in <1m",
+  "{prefix} {dt} ({rel})": "{prefix} {dt} ({rel})",
+  "{prefix} {dt}": "{prefix} {dt}",
+  "{amount} remaining": "{amount} remaining",
+  "{n}w": "{n}w",
+  "{n}d": "{n}d",
+  "{n}h": "{n}h",
+  "Mo": "Mo"
 }

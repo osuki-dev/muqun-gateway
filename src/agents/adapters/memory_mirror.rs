@@ -3374,8 +3374,8 @@ mod tests {
         // No text/reasoning truncation: one authoritative row alone can be
         // larger than the replay budget, including the completion markers.
         let text = format!(
-            "{}\nMUQUN_TASK_DONE: 完成🙂\nMUQUN_TASK_BLOCKED: 等待",
-            "界🙂".repeat(MAX_EVENT_LOG_BYTES / 7 + 1)
+            "{}\nMUQUN_TASK_DONE: done🙂\nMUQUN_TASK_BLOCKED: waiting",
+            "€🙂".repeat(MAX_EVENT_LOG_BYTES / 7 + 1)
         );
         let oversized_seq = mirror
             .upsert_timeline_items(&asid, vec![text_item("m:t0", "m", &text)])

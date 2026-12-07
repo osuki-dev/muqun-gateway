@@ -345,7 +345,8 @@ mod tests {
                 .child(task_goal(&k, &s.goal))
                 .child(text("Following message").key("following").h(30.0))
         }
-        let goal = "Long delegated task with 中文 and a long unbroken instruction. ".repeat(100);
+        let goal =
+            "Long delegated task with mixed text and a long unbroken instruction. ".repeat(100);
         let mut rt = rune::Runtime::new(
             State { goal: goal.clone() },
             view,
