@@ -166,12 +166,10 @@ pub(crate) async fn serve(router: Router) -> String {
 
 pub(crate) fn test_state(admin_token: &str, devices: Vec<DeviceRecord>) -> AppState {
     let scrollback = Arc::new(Mutex::new(scrollback::ScrollbackStore::default()));
-    let db = platform::store::sqlite::SqliteStore::open(
+    let db = platform::store::sqlite::SqliteStore::open_scratch(
         &test_state_dir().join(format!("{}.sqlite3", uuid::Uuid::new_v4())),
-        None,
         platform::store::sqlite::ALL_MIGRATIONS,
-    )
-    .expect("the test store opens");
+    );
     let config = test_config(admin_token);
     let task_events = tokio::sync::broadcast::channel(crate::tasks::events::TASK_EVENT_CAPACITY).0;
     let presence = Arc::new(crate::fleet::peers::PeerPresence::default());

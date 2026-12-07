@@ -53,6 +53,9 @@ pub(crate) struct SqliteStore {
     /// blocking the tokio worker thread that sent it.
     commands: Option<mpsc::Sender<(Job, Reply)>>,
     worker: Option<std::thread::JoinHandle<()>>,
+    /// A test store's file, removed once the store is closed.
+    #[cfg(test)]
+    scratch: Option<std::path::PathBuf>,
 }
 
 impl SqliteStore {
@@ -82,7 +85,19 @@ impl SqliteStore {
         Ok(Arc::new(SqliteStore {
             commands: Some(tx),
             worker: Some(worker),
+            #[cfg(test)]
+            scratch: None,
         }))
+    }
+
+    /// A store for one test: its files are removed when the last handle is
+    /// dropped, so a test run does not keep a store for every test it ran.
+    #[cfg(test)]
+    pub(crate) fn open_scratch(path: &Path, migrations: &[Migration]) -> Arc<SqliteStore> {
+        let store = Self::open(path, None, migrations).expect("the test store opens");
+        let mut store = Arc::into_inner(store).expect("a new store has one handle");
+        store.scratch = Some(path.to_path_buf());
+        Arc::new(store)
     }
 
     /// Run `job` on the store thread and wait for its result.
@@ -113,6 +128,14 @@ impl Drop for SqliteStore {
         self.commands.take();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
+        }
+        #[cfg(test)]
+        if let Some(path) = self.scratch.take() {
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let mut file = path.clone().into_os_string();
+                file.push(suffix);
+                let _ = std::fs::remove_file(file);
+            }
         }
     }
 }

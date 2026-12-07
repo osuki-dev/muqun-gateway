@@ -134,10 +134,13 @@ impl Scratch {
     }
 }
 
-/// A listener on `address` that records every byte it is sent.
-fn squat(address: (&str, u16)) -> std::sync::Arc<std::sync::Mutex<Vec<u8>>> {
+/// A listener on a free loopback port that records every byte it is sent;
+/// the port it holds. It binds the port itself: a port found free and bound
+/// again later can be taken by a parallel test run in between.
+fn squat() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
     use std::io::Read as _;
-    let listener = TcpListener::bind(address).unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
     let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = received.clone();
     std::thread::spawn(move || {
@@ -158,7 +161,7 @@ fn squat(address: (&str, u16)) -> std::sync::Arc<std::sync::Mutex<Vec<u8>>> {
             });
         }
     });
-    received
+    (port, received)
 }
 
 fn free_port() -> u16 {
@@ -216,8 +219,7 @@ fn a_gateway_on_a_non_loopback_address_whose_port_loopback_already_holds_answers
     };
     // Something else on 127.0.0.1 holds the configured port, so the gateway's
     // loopback listener takes another and records it.
-    let port = free_port();
-    let squatter = squat(("127.0.0.1", port));
+    let (port, squatter) = squat();
     let mut scratch = Scratch::new(&format!("{ip}:{port}"));
     scratch.start();
     scratch.wait_until_answered();
@@ -238,8 +240,7 @@ fn a_stale_record_never_sends_the_admin_token_anywhere() {
         eprintln!("skipped: this machine has no non-loopback IPv4 address");
         return;
     };
-    let port = free_port();
-    let squatter = squat(("127.0.0.1", port));
+    let (port, squatter) = squat();
     let scratch = Scratch::new(&format!("{ip}:{port}"));
     fs::write(
         scratch.root.join("state/local-client.json"),

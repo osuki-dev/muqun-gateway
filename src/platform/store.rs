@@ -9,6 +9,8 @@ use base64::Engine as _;
 pub(crate) mod db_key;
 pub(crate) mod sqlite;
 pub(crate) mod t3_credentials;
+#[cfg(test)]
+mod test_state;
 
 use super::manage::{revoke_managed_device, truncate};
 use super::state_lock;
@@ -113,21 +115,11 @@ pub(crate) fn service_config_dir() -> anyhow::Result<PathBuf> {
 /// installed for the current user -- so running the checks on a machine that
 /// also runs this gateway overwrote its real `devices.json` with a test
 /// fixture, unpairing every device its owner had. A test binary gets its own
-/// directory instead, once per process, and never learns the real one.
+/// directory instead, once per process, and never learns the real one; it
+/// is removed when the process exits (`test_state`).
 #[cfg(test)]
 pub(crate) fn test_state_dir() -> std::path::PathBuf {
-    static TEST_STATE_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-    TEST_STATE_DIR
-        .get_or_init(|| {
-            let dir = std::env::temp_dir().join(format!(
-                "muqun-gateway-test-state-{}-{}",
-                std::process::id(),
-                uuid::Uuid::new_v4()
-            ));
-            std::fs::create_dir_all(&dir).expect("failed to create the test state directory");
-            dir
-        })
-        .clone()
+    test_state::dir()
 }
 
 #[cfg(test)]
