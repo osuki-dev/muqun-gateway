@@ -123,7 +123,43 @@ async fn with_agent() -> AppState {
     state
 }
 
-/// A delegation to session `asid`, filed under [`RUN`].
+/// Run `run_id` exists and is live (its phase is `coding`).
+async fn live_run(state: &AppState, run_id: &str) {
+    let run_id = run_id.to_owned();
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "INSERT OR IGNORE INTO orchestration_runs(id, owner, client_ref, request, \
+                 created_ms, state_json) VALUES(?1, 'phone', ?1, '{}', 0, \
+                 '{\"mao_phase\":\"coding\"}')",
+                [run_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// Run `run_id` reached `phase` (`approved`, `cancelled`, `failed`), with
+/// nothing revoked.
+async fn set_phase(state: &AppState, run_id: &str, phase: &str) {
+    let (run_id, phase) = (run_id.to_owned(), phase.to_owned());
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "UPDATE orchestration_runs SET state_json = json_set(state_json, \
+                 '$.mao_phase', ?2) WHERE id = ?1",
+                rusqlite::params![run_id, phase],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// A delegation to session `asid`, filed under [`RUN`], which is live.
 async fn run_task(
     state: &AppState,
     asid: &str,
@@ -160,6 +196,7 @@ async fn run_task(
         reopened_ms: (reopen_count > 0).then_some(1_700_000_000_000),
         reopen_count,
     };
+    live_run(state, RUN).await;
     let id = state.tasks.insert_for_test(&task).await;
     state.tasks.assign_run(&id, RUN).await.unwrap();
     id
@@ -242,17 +279,33 @@ async fn a_bot_credential_cannot_delegate() {
                 "{role:?} {name}: {body}"
             );
         }
-        // Nor through the protocol's own task methods.
+        // Nor through the protocol's own task methods, even on a task its
+        // own principal owns.
+        let principal = state
+            .mcp_tokens
+            .resolve(&token)
+            .await
+            .unwrap()
+            .live()
+            .unwrap()
+            .principal();
+        let mut owned = state.tasks.get_for_test(&task).await;
+        owned.id = TaskId::new();
+        owned.binding = TaskBinding::None;
+        owned.created_by = principal;
+        let owned = state.tasks.insert_for_test(&owned).await;
         for method in ["tasks/get", "tasks/cancel"] {
-            let request = rpc(&token, method, json!({ "taskId": task.0 }), None);
+            let request = rpc(&token, method, json!({ "taskId": owned.0 }), None);
             let (_, body) = send(&state, request).await;
             assert!(body["error"].is_object(), "{role:?} {method}: {body}");
         }
-        assert_eq!(
-            state.tasks.task(&task).await.unwrap().unwrap().state,
-            TaskState::Working,
-            "nothing reached the task"
-        );
+        for id in [&task, &owned] {
+            assert_eq!(
+                state.tasks.task(id).await.unwrap().unwrap().state,
+                TaskState::Working,
+                "nothing reached the task"
+            );
+        }
 
         let (_, error, body) = call(
             &state,
@@ -270,10 +323,6 @@ async fn a_bot_credential_cannot_delegate() {
             .unwrap()
             .state
             .is_terminal());
-        // Its task is over: so is its credential.
-        let (status, _) = tools(&state, &token).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{role:?}");
-        assert!(!live(&state, &token).await, "{role:?}");
     }
 }
 
@@ -467,7 +516,7 @@ async fn a_run_session_gets_a_fresh_credential_after_restart() {
         .move_to(
             &bot,
             TaskChange {
-                to: TaskState::Done,
+                to: TaskState::Failed,
                 source: "test".into(),
                 ..Default::default()
             },
@@ -489,7 +538,7 @@ async fn a_run_session_gets_a_fresh_credential_after_restart() {
 
     crate::mcp::session_tokens::end_after_restart(&state).await;
     assert!(live(&state, &earlier).await, "a live attempt survives");
-    assert!(!live(&state, &bot_token).await, "its task ended");
+    assert!(!live(&state, &bot_token).await, "its task failed");
     assert!(
         !live(&state, &orphan.token).await,
         "never handed to a session"
@@ -526,23 +575,56 @@ async fn a_run_session_gets_a_fresh_credential_after_restart() {
     );
 }
 
-/// Review item 4: the token sweep revokes a run token whose task is over
-/// or gone, and leaves a Lead between its turns alone.
+/// Review item 4 and ruling 3: the token sweep revokes a run token when
+/// its task failed, was cancelled or is in another run, when its attempt
+/// ended, or when its run is over; it keeps the token of a done task of a
+/// live run whose attempt is still the live one, Lead or Bot.
 #[tokio::test]
 async fn the_sweep_revokes_run_tokens_whose_task_is_over() {
     let state = with_agent().await;
     let lead = run_task(&state, "lead-asid", TaskState::Done, 0).await;
     let (lead_token, _) = handed(&state, &lead, 1, Role::Lead, "lead-asid").await;
-    let bot = run_task(&state, "bot-asid", TaskState::Failed, 0).await;
-    let (bot_token, _) = handed(&state, &bot, 1, Role::Bot, "bot-asid").await;
+    let done = run_task(&state, "done-asid", TaskState::Done, 0).await;
+    let (done_token, _) = handed(&state, &done, 1, Role::Bot, "done-asid").await;
+    let failed = run_task(&state, "failed-asid", TaskState::Failed, 0).await;
+    let (failed_token, _) = handed(&state, &failed, 1, Role::Bot, "failed-asid").await;
+    let cancelled = run_task(&state, "cancelled-asid", TaskState::Cancelled, 0).await;
+    let (cancelled_token, _) = handed(&state, &cancelled, 1, Role::Bot, "cancelled-asid").await;
     let (elsewhere, _) = mint(&state, "o_another-run", &lead.0, 1, Role::Lead, AGENT)
+        .await
+        .unwrap();
+    // The attempts ledger says attempt 1 of this task ended.
+    let ended = run_task(&state, "ended-asid", TaskState::Working, 0).await;
+    let (ended_token, _) = handed(&state, &ended, 1, Role::Bot, "ended-asid").await;
+    let id = ended.0.clone();
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "INSERT INTO task_attempts(task_id, n, agent, started_ms, ended_ms, end_reason) \
+                 VALUES(?1, 1, 'claude', 0, 1, 'takeover')",
+                [id],
+            )?;
+            Ok(())
+        })
         .await
         .unwrap();
 
     crate::mcp::issue::sweep_task_tokens(&state).await;
-    assert!(live(&state, &lead_token).await);
-    assert!(!live(&state, &bot_token).await);
+    assert!(live(&state, &lead_token).await, "a Lead between turns");
+    assert!(
+        live(&state, &done_token).await,
+        "a done Bot awaiting review"
+    );
+    assert!(!live(&state, &failed_token).await);
+    assert!(!live(&state, &cancelled_token).await);
     assert!(!live(&state, &elsewhere.token).await, "not that run's task");
+    assert!(!live(&state, &ended_token).await, "its attempt ended");
+
+    set_phase(&state, RUN, "approved").await;
+    crate::mcp::issue::sweep_task_tokens(&state).await;
+    assert!(!live(&state, &lead_token).await, "its run is over");
+    assert!(!live(&state, &done_token).await, "its run is over");
 }
 
 /// A finished run revokes its tokens and gives its sessions back.
@@ -555,6 +637,170 @@ async fn a_finished_run_releases_its_sessions() {
     assert_eq!(revoke_run(&state, RUN).await.unwrap(), 1);
     assert!(!live(&state, &token).await);
     assert!(!isolated(&state, "lead-asid").await);
+    assert_eq!(
+        servers_for_session(&state.db, AGENT, "lead-asid").await,
+        None
+    );
+}
+
+/// Ruling 1: a run credential is good only while its run is live. A Lead
+/// token of a finished run is refused although nobody called `revoke_run`,
+/// and its session is released to the ordinary credential; so is one whose
+/// run is gone.
+#[tokio::test]
+async fn a_finished_runs_lead_credential_is_refused() {
+    let state = with_agent().await;
+    let lead = run_task(&state, "lead-asid", TaskState::Working, 0).await;
+    let (token, _) = handed(&state, &lead, 1, Role::Lead, "lead-asid").await;
+    set_phase(&state, RUN, "approved").await;
+    let (status, _) = tools(&state, &token).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!live(&state, &token).await);
+    assert_eq!(
+        servers_for_session(&state.db, AGENT, "lead-asid").await,
+        None
+    );
+    assert!(!isolated(&state, "lead-asid").await, "released");
+
+    // A task filed under a run that no longer exists.
+    let gone = "o_deleted-run";
+    let task = run_task(&state, "other-asid", TaskState::Working, 0).await;
+    let id = task.0.clone();
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "UPDATE tasks SET run_id = ?1 WHERE id = ?2",
+                [gone, id.as_str()],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (issued, _) = mint(&state, gone, &task.0, 1, Role::Lead, AGENT)
+        .await
+        .unwrap();
+    let (status, _) = tools(&state, &issued.token).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a missing run");
+}
+
+/// Ruling 3: a Bot's credential follows its attempt, not its task's first
+/// end: done, then reopened for rework in the same attempt, it still reads
+/// and completes its own task, with the revoker running.
+#[tokio::test]
+async fn a_bot_keeps_its_credential_through_rework() {
+    let state = with_agent().await;
+    crate::mcp::session_tokens::spawn_revoker(state.clone());
+    let bot = run_task(&state, "bot-asid", TaskState::Working, 0).await;
+    let (token, _) = handed(&state, &bot, 1, Role::Bot, "bot-asid").await;
+    let (_, error, body) = call(
+        &state,
+        &token,
+        "tasks.complete",
+        json!({ "task_id": bot.0, "summary": "built" }),
+    )
+    .await;
+    assert_eq!(error, None, "{body}");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    crate::mcp::issue::sweep_task_tokens(&state).await;
+    assert!(
+        live(&state, &token).await,
+        "a done task does not end the attempt"
+    );
+
+    let done = state.tasks.get_for_test(&bot).await;
+    state.tasks.reopen(&done, now_ms()).await.unwrap();
+    let (_, error, body) = call(
+        &state,
+        &token,
+        "tasks.read",
+        json!({ "task_id": bot.0, "what": "summary" }),
+    )
+    .await;
+    assert_eq!(error, None, "{body}");
+    let (_, error, body) = call(
+        &state,
+        &token,
+        "tasks.complete",
+        json!({ "task_id": bot.0, "summary": "reworked" }),
+    )
+    .await;
+    assert_eq!(error, None, "{body}");
+}
+
+/// Ruling 4: recording a new token onto a session revokes the one it held
+/// in the same step, and an ended attempt cannot be recorded again.
+#[tokio::test]
+async fn record_never_leaves_a_second_live_token() {
+    let state = with_agent().await;
+    let lead = run_task(&state, "lead-asid", TaskState::Working, 0).await;
+    let (first, _) = handed(&state, &lead, 1, Role::Lead, "lead-asid").await;
+    let (second, _) = handed(&state, &lead, 1, Role::Lead, "lead-asid").await;
+    assert!(!live(&state, &first).await, "replaced");
+    assert!(live(&state, &second).await);
+
+    revoke_attempt(&state, &lead.0, 1).await.unwrap();
+    let binding = TokenBinding::Run {
+        run_id: RUN.into(),
+        task_id: lead.0.clone(),
+        attempt: 1,
+        role: "lead".into(),
+        agent_id: AGENT.into(),
+    };
+    assert!(record(&state, "lead-asid", &binding, None).await.is_err());
+    assert!(record(&state, "another-asid", &binding, None)
+        .await
+        .is_err());
+    let (issued, _) = mint(&state, RUN, &lead.0, 1, Role::Lead, AGENT)
+        .await
+        .unwrap();
+    assert!(record(
+        &state,
+        "lead-asid",
+        &issued.session.binding,
+        Some(&issued.session.token_id)
+    )
+    .await
+    .is_err());
+    assert_eq!(
+        servers_for_session(&state.db, AGENT, "lead-asid").await,
+        None
+    );
+}
+
+/// A run token whose role this build cannot read acts for nothing.
+#[tokio::test]
+async fn an_unreadable_role_answers_403() {
+    let state = with_agent().await;
+    let task = run_task(&state, "odd-asid", TaskState::Working, 0).await;
+    let issued = state
+        .mcp_tokens
+        .issue(
+            TokenBinding::Run {
+                run_id: RUN.into(),
+                task_id: task.0.clone(),
+                attempt: 1,
+                role: "overseer".into(),
+                agent_id: AGENT.into(),
+            },
+            "claude (run session)".into(),
+            crate::mcp::tokens::NO_EXPIRY,
+        )
+        .await
+        .unwrap();
+    let (status, _) = tools(&state, &issued.token).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// A deleted agent session takes its run credential and its record with it.
+#[tokio::test]
+async fn a_deleted_session_loses_its_run_credential() {
+    let state = with_agent().await;
+    let bot = run_task(&state, "bot-asid", TaskState::Working, 0).await;
+    let (token, _) = handed(&state, &bot, 1, Role::Bot, "bot-asid").await;
+    crate::mcp::session_tokens::session_deleted(&state, AGENT, "bot-asid").await;
+    assert!(!live(&state, &token).await);
+    assert!(!isolated(&state, "bot-asid").await);
 }
 
 /// No run token reaches the log, at mint, record, a call, a restart, a

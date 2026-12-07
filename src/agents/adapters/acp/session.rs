@@ -1369,7 +1369,9 @@ impl<P: AcpProvider> AcpDriver<P> {
     }
 
     /// The `mcpServers` for (re)starting the session the App knows as
-    /// `app_id` (`None`: a new session). A session started with its own
+    /// `app_id` (`None`: a new session). A session of a live run gets a
+    /// fresh run credential (`run_tokens::session_servers`), or none when its
+    /// attempt ended. A session started with its own
     /// credential gets that again; one the store says is isolated -- started
     /// for another computer's work, here or by an earlier run -- gets none,
     /// and so does any session when the store cannot answer. Only other
@@ -1378,16 +1380,27 @@ impl<P: AcpProvider> AcpDriver<P> {
         let Some(id) = app_id else {
             return self.mcp_servers.lock().unwrap().clone();
         };
+        // A run session gets a fresh credential of its own at every load,
+        // never one cached here; once released or ended, nothing cached.
+        if let Some(db) = self.store.get() {
+            use crate::mcp::run_tokens::{session_servers, RunSession};
+            match session_servers(db, P::KIND, id).await {
+                RunSession::NotRun => {}
+                RunSession::Released => {
+                    self.scoped_servers.lock().unwrap().remove(id);
+                }
+                RunSession::NoTools => {
+                    self.scoped_servers.lock().unwrap().remove(id);
+                    return json!([]);
+                }
+                RunSession::Fresh(servers) => {
+                    self.scoped_servers.lock().unwrap().remove(id);
+                    return servers;
+                }
+            }
+        }
         if let Some(servers) = self.scoped_servers.lock().unwrap().get(id) {
             return servers.clone();
-        }
-        // A run session gets a fresh credential of its own at every load.
-        if let Some(db) = self.store.get() {
-            if let Some(servers) =
-                crate::mcp::run_tokens::servers_for_session(db, P::KIND, id).await
-            {
-                return servers;
-            }
         }
         if self.isolated(id).await {
             return json!([]);
@@ -7792,5 +7805,117 @@ mod isolation_tests {
         .unwrap();
         assert_eq!(driver.start_servers(Some("ordinary")).await, none);
         assert_eq!(driver.start_servers(None).await, owner);
+    }
+
+    /// A run session is given a rotated run credential at every load, never
+    /// what this process cached for it; once its run is over it gets the
+    /// ordinary entry, within the same process.
+    #[tokio::test]
+    async fn a_run_session_gets_its_own_rotated_credential_and_then_the_ordinary_one() {
+        use crate::mcp::tokens::{Resolved, TokenBinding};
+        let owner = json!([{ "name": "muqun", "owner": true }]);
+        let state = crate::test_state("admin", Vec::new());
+        let driver = driver();
+        driver.attach_store(state.db.clone()).await;
+        // At startup the gateway tells the run credentials its address.
+        crate::mcp::run_tokens::after_restart(&state).await;
+        state
+            .db
+            .call(|c| {
+                c.execute(
+                    "INSERT INTO orchestration_runs(id, owner, client_ref, request, created_ms, \
+                     state_json) VALUES('o_r', 'phone', 'o_r', '{}', 0, \
+                     '{\"mao_phase\":\"coding\"}')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let binding = TokenBinding::Run {
+            run_id: "o_r".into(),
+            task_id: "t_run".into(),
+            attempt: 1,
+            role: "bot".into(),
+            agent_id: "qoder".into(),
+        };
+        let issued = state
+            .mcp_tokens
+            .issue(
+                binding.clone(),
+                "qoder (run session)".into(),
+                crate::mcp::tokens::NO_EXPIRY,
+            )
+            .await
+            .unwrap();
+        crate::mcp::run_tokens::record(
+            &state,
+            "run-session",
+            &binding,
+            Some(&issued.session.token_id),
+        )
+        .await
+        .unwrap();
+        // What the session was created with, cached as `create_scoped_session` does.
+        let cached = json!([{ "name": "muqun", "cached": true }]);
+        driver
+            .scoped_servers
+            .lock()
+            .unwrap()
+            .insert("run-session".into(), cached.clone());
+
+        let token_of = |servers: &Value| {
+            servers[0]["headers"][0]["value"]
+                .as_str()
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .map(str::to_owned)
+        };
+        let loaded = driver.start_servers(Some("run-session")).await;
+        assert_ne!(loaded, cached);
+        let fresh = token_of(&loaded).expect("a run credential");
+        assert!(matches!(
+            state.mcp_tokens.resolve(&fresh).await.unwrap(),
+            Resolved::Live(_)
+        ));
+        assert_eq!(
+            state.mcp_tokens.resolve(&issued.token).await.unwrap(),
+            Resolved::Invalid,
+            "rotated"
+        );
+        assert!(!driver
+            .scoped_servers
+            .lock()
+            .unwrap()
+            .contains_key("run-session"));
+        assert!(token_of(&driver.start_servers(Some("run-session")).await).is_some());
+        assert_eq!(
+            state.mcp_tokens.resolve(&fresh).await.unwrap(),
+            Resolved::Invalid,
+            "rotated at every load"
+        );
+
+        // The run is over (nobody revoked anything): the ordinary entry.
+        driver
+            .scoped_servers
+            .lock()
+            .unwrap()
+            .insert("run-session".into(), cached.clone());
+        state
+            .db
+            .call(|c| {
+                c.execute(
+                    "UPDATE orchestration_runs SET state_json = '{\"mao_phase\":\"approved\"}'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(driver.start_servers(Some("run-session")).await, owner);
+        assert!(!driver
+            .scoped_servers
+            .lock()
+            .unwrap()
+            .contains_key("run-session"));
     }
 }

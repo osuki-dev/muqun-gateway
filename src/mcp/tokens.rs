@@ -71,7 +71,10 @@ impl TokenBinding {
             Self::Task { task_id } => format!("task:{task_id}"),
             // Every attempt of a run's Lead owns what the Lead created, so a
             // Lead that takes over can read and steer its predecessor's
-            // tasks. Any other role owns what its own task created.
+            // tasks. Any other role owns what its own task created in the
+            // run: a key of its own, so revoking a task's task-session
+            // tokens (`task:{id}`) when the task ends never takes a Bot's
+            // run token, which lives as long as its attempt.
             Self::Run {
                 run_id,
                 task_id,
@@ -81,7 +84,7 @@ impl TokenBinding {
                 if role == "lead" {
                     format!("run:{run_id}")
                 } else {
-                    format!("task:{task_id}")
+                    format!("run:{run_id}\u{1f}task:{task_id}")
                 }
             }
         }

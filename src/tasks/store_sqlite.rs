@@ -1088,6 +1088,7 @@ mod tests {
                 MIGRATION,
                 crate::mcp::session_tokens::MIGRATION,
                 crate::mcp::run_tokens::MIGRATION,
+                crate::orchestration::MIGRATION,
             ],
         )
         .unwrap()

@@ -396,32 +396,26 @@ async fn serve(
             Ok(session) => session,
             Err(refusal) => return refusal.into_response(),
         };
-    let mut scope = run_tokens::ToolScope::All;
-    if let tokens::TokenBinding::Task { .. } | tokens::TokenBinding::Run { .. } = &session.binding {
-        let authority = run_tokens::bound_task(&state, &session.binding).await;
-        let served = match &authority {
-            Ok(Some(task)) => run_tokens::scope_for(&session.binding, task),
-            _ => None,
-        };
-        if let Some(served) = served {
-            scope = served;
-        } else {
-            // A task-session or run token outlives nothing: revoked at its
-            // first use after its task ended, if the revoker has not got to it.
-            if matches!(authority, Ok(None))
-                && (session_tokens::agent_of_label(&session.label).is_some()
-                    || matches!(session.binding, tokens::TokenBinding::Run { .. }))
-            {
-                let _ = state.mcp_tokens.revoke(&session.token_id).await;
-            }
-            return crate::api_error(
-                axum::http::StatusCode::FORBIDDEN,
-                "task_not_available",
-                "Task token authority is unavailable",
-            )
-            .into_response();
+    // Every token kind gets its scope from `scope_for`; a task-bound or
+    // run-bound one only while its bound task holds.
+    let authority = run_tokens::bound_task(&state, &session.binding).await;
+    let bound = authority.as_ref().ok().and_then(Option::as_ref);
+    let Some(scope) = run_tokens::scope_for(&session.binding, bound) else {
+        // A task-session or run token outlives nothing: revoked at its
+        // first use after its authority ended, if nothing got to it before.
+        if matches!(authority, Ok(None))
+            && (session_tokens::agent_of_label(&session.label).is_some()
+                || matches!(session.binding, tokens::TokenBinding::Run { .. }))
+        {
+            let _ = state.mcp_tokens.revoke(&session.token_id).await;
         }
-    }
+        return crate::api_error(
+            axum::http::StatusCode::FORBIDDEN,
+            "task_not_available",
+            "Task token authority is unavailable",
+        )
+        .into_response();
+    };
     let in_task = tools::started_for_task(&state, &session).await;
     let fleet = if in_task {
         tools::fleet_line(&state, &session).await

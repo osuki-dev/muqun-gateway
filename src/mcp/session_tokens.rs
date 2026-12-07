@@ -160,6 +160,7 @@ pub(crate) async fn session_deleted(state: &AppState, agent_id: &str, asid: &str
     for task in tasks {
         revoke_for_task(state.mcp_tokens.as_ref(), &task).await;
     }
+    super::run_tokens::session_deleted(state, agent_id, asid).await;
 }
 
 /// At startup, before `/mcp` serves and before the reconcile: every task
