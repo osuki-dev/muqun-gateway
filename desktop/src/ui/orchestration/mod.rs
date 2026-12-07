@@ -261,7 +261,9 @@ pub struct MaoRun {
     /// The gateway's revision of this run; 0 from a gateway that keeps none.
     pub rev: u64,
     pub attention: Option<MaoAttention>,
-    #[serde(default)]
+    /// Read tolerantly: a stored value no version can read becomes the
+    /// default, and the run still loads.
+    #[serde(default, deserialize_with = "wire::lenient_v2")]
     pub v2: MaoV2,
 }
 
