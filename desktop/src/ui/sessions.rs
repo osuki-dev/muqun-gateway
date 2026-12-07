@@ -1009,35 +1009,45 @@ fn group<'p>(s: &UiState, pass: &'p SidebarPass<'_>, computer: &str, asid: &str)
     group_state(s, pass, &group_key(computer, asid), Some(asid), children)
 }
 
-/// The most children a group draws before "More (N)".
+/// Ordinary children a group draws before its "More" row.
 const CHILD_ROWS: usize = 16;
+/// The most rows a group draws before "More" is pressed, children that need
+/// the person included (the run view is gateway data: it bounds nothing).
+const GROUP_ROWS: usize = 64;
+/// The most rows a group draws at all, after "More".
+const GROUP_ROWS_ALL: usize = 512;
 
-/// The children a group draws, and how many it leaves out. A child that
-/// needs the person or is open is always drawn.
+/// The children a group draws, how many it leaves out, and whether "More"
+/// was pressed. Children that need the person (sorted first) are drawn up
+/// to the bound; the open child is always drawn.
 fn drawn_children<'c>(
     s: &UiState,
     pass: &SidebarPass<'_>,
     key: &str,
     children: &'c [(String, Session)],
-) -> (Vec<&'c (String, Session)>, usize) {
-    let cap = if s.sidebar_expanded_groups.contains(&all_rows_key(key)) {
-        usize::MAX
+) -> (Vec<&'c (String, Session)>, usize, bool) {
+    let all = s.sidebar_expanded_groups.contains(&all_rows_key(key));
+    let (cap, bound) = if all {
+        (GROUP_ROWS_ALL, GROUP_ROWS_ALL)
     } else {
-        CHILD_ROWS
+        (CHILD_ROWS, GROUP_ROWS)
     };
     let active = s.active_session_computer();
-    let drawn: Vec<_> = children
-        .iter()
-        .enumerate()
-        .filter(|(i, (comp, child))| {
-            *i < cap
-                || (*comp == active && s.selected.as_deref() == Some(child.asid.0.as_str()))
-                || pass.index.child_needs_you(comp, child)
-        })
-        .map(|(_, c)| c)
-        .collect();
+    let viewed = children.iter().position(|(comp, child)| {
+        *comp == active && s.selected.as_deref() == Some(child.asid.0.as_str())
+    });
+    let mut drawn = Vec::new();
+    for (i, entry) in children.iter().enumerate() {
+        let (comp, child) = entry;
+        // Keep a place for the open child when it comes later.
+        let reserved = usize::from(viewed.is_some_and(|v| v > i));
+        let room = drawn.len() + reserved < bound;
+        if viewed == Some(i) || (room && (i < cap || pass.index.child_needs_you(comp, child))) {
+            drawn.push(entry);
+        }
+    }
     let hidden = children.len() - drawn.len();
-    (drawn, hidden)
+    (drawn, hidden, all)
 }
 
 fn push_session_group<'a>(
@@ -1107,60 +1117,77 @@ fn push_delegated_group(s: &UiState, pass: &SidebarPass<'_>, k: &Kit, out: &mut 
     let (expanded, needs) = (state.expanded, state.needs.clone());
     let language = s.cfg.general.language;
     let title = super::copy::tr(language, "Delegated");
-    let accent = state.working > 0;
+    // Same marks as a Lead's pill: warning while a member needs the person,
+    // accent while one works.
+    let needs_you = !state.needs.is_empty();
+    let (fill, ink) = if needs_you {
+        (k.c.warning.icon.alpha(0.16), k.c.warning.fg)
+    } else if state.working > 0 {
+        (
+            k.c.bg_accent.alpha(if s.dark { 0.20 } else { 0.12 }),
+            k.c.text_accent,
+        )
+    } else {
+        (k.c.text_base.alpha(0.08), k.c.text_faint)
+    };
+    let mut row = rune::row()
+        .key("session-group-delegated")
+        .w_full()
+        .h(30.0)
+        .px(10.0)
+        .gap(6.0)
+        .mt(6.0)
+        .center_y()
+        .radius(k.radius.md)
+        .role("button")
+        .label(title.clone());
+    if needs_you {
+        let look = s.look();
+        let c = k.c.warning.icon;
+        let dot = el()
+            .size(7.0, 7.0)
+            .radius(3.5)
+            .fill(c)
+            .border(1.5, k.c.bg_deep);
+        row = row.help(super::copy::tr_ref(language, "Needs you")).child(
+            look.pulse(el().size(7.0, 7.0).child(look.spark(dot, c)))
+                .a11y_hidden(),
+        );
+    }
     let header = k
         .interactive(
-            rune::row()
-                .key("session-group-delegated")
-                .w_full()
-                .h(30.0)
-                .px(10.0)
-                .gap(6.0)
-                .mt(6.0)
-                .center_y()
-                .radius(k.radius.md)
-                .role("button")
-                .label(title.clone())
-                .child(
-                    rune::text(title)
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .truncate()
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(
-                    rune::row()
-                        .h(16.0)
-                        .px(5.5)
-                        .center()
-                        .radius(k.radius.sm)
-                        .fill(if accent {
-                            k.c.bg_accent.alpha(if s.dark { 0.20 } else { 0.12 })
-                        } else {
-                            k.c.text_base.alpha(0.08)
-                        })
-                        .child(
-                            rune::text(members.len().to_string())
-                                .font(k.ty.caption())
-                                .color(if accent {
-                                    k.c.text_accent
-                                } else {
-                                    k.c.text_faint
-                                }),
-                        ),
-                )
-                .child(super::art::directional_arrow(
-                    s,
-                    k,
-                    9.0,
-                    if expanded {
-                        std::f32::consts::FRAC_PI_2
-                    } else {
-                        0.0
-                    },
-                    k.c.text_faint,
-                )),
+            row.child(
+                rune::text(title)
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(
+                rune::row()
+                    .h(16.0)
+                    .px(5.5)
+                    .center()
+                    .radius(k.radius.sm)
+                    .fill(fill)
+                    .child(
+                        rune::text(members.len().to_string())
+                            .font(k.ty.caption())
+                            .color(ink),
+                    ),
+            )
+            .child(super::art::directional_arrow(
+                s,
+                k,
+                9.0,
+                if expanded {
+                    std::f32::consts::FRAC_PI_2
+                } else {
+                    0.0
+                },
+                k.c.text_faint,
+            )),
         )
         .on_press(move |s: &mut UiState| {
             s.toggle_session_group(key_comp, key_root, expanded, &needs)
@@ -1209,7 +1236,7 @@ pub(super) fn group_of(
 pub(super) fn drawn_of(s: &UiState, computer: &str, root: &str) -> (Vec<String>, usize) {
     let pass = SidebarPass::new(s);
     let state = group(s, &pass, computer, root);
-    let (drawn, hidden) = drawn_children(s, &pass, &group_key(computer, root), state.children);
+    let (drawn, hidden, _) = drawn_children(s, &pass, &group_key(computer, root), state.children);
     (
         drawn.iter().map(|(_, c)| c.asid.0.clone()).collect(),
         hidden,
@@ -1258,7 +1285,7 @@ fn session_children_block(
         .pl(8.0)
         .gap(2.0);
 
-    let (drawn, hidden) = drawn_children(s, pass, group, children);
+    let (drawn, hidden, all_shown) = drawn_children(s, pass, group, children);
     for (child_comp, child) in drawn {
         let cid = child.asid.0.clone();
         let activity = s.activity_on(child_comp, child);
@@ -1327,30 +1354,30 @@ fn session_children_block(
         }));
     }
     if hidden > 0 {
-        let all = all_rows_key(group);
-        list = list.child(
-            k.interactive(
-                rune::row()
-                    .key(format!("session-children-more-{key}"))
-                    .w_full()
-                    .h(28.0)
-                    .px(8.0)
-                    .center_y()
-                    .radius(k.radius.md)
-                    .role("button")
-                    .child(
-                        rune::text(super::copy::localize(
-                            language,
-                            super::copy::tr(language, &format!("More ({hidden})")),
-                        ))
-                        .font(k.ty.caption())
-                        .color(k.c.text_muted),
-                    ),
-            )
-            .on_press(move |s: &mut UiState| {
-                s.sidebar_expanded_groups.insert(all.clone());
-            }),
-        );
+        let more = rune::row()
+            .key(format!("session-children-more-{key}"))
+            .w_full()
+            .h(28.0)
+            .px(8.0)
+            .center_y()
+            .radius(k.radius.md)
+            .child(
+                rune::text(
+                    super::copy::tr_ref(language, "More ({n})").replace("{n}", &hidden.to_string()),
+                )
+                .font(k.ty.caption())
+                .color(k.c.text_muted),
+            );
+        // Past the full view's bound the line only counts what is left.
+        list = list.child(if all_shown {
+            more
+        } else {
+            let all = all_rows_key(group);
+            k.interactive(more.role("button"))
+                .on_press(move |s: &mut UiState| {
+                    s.sidebar_expanded_groups.insert(all.clone());
+                })
+        });
     }
 
     rune::row()

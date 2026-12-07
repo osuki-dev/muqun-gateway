@@ -1512,38 +1512,58 @@ mod tests {
         assert!(sessions::group_of(&state, "local", "lead").1);
     }
 
-    #[test]
-    fn the_row_cap_never_hides_the_child_that_needs_the_person_or_is_open() {
+    /// A Lead whose run has `failing` failed Bot items, `idle` idle Bots,
+    /// and the open Bot "viewed", the oldest of all.
+    fn crowded(failing: usize, idle: usize) -> UiState {
         let now = super::super::now_ms();
         let mut sessions = vec![at("lead", now)];
         let mut items = Vec::new();
-        for n in 0..20 {
-            let id = format!("bot-{n:02}");
-            let mut info = at(&id, now - 100 - n);
-            if n < 17 {
-                info.status = muqun_gateway::agents::AgentSessionStatus::Busy;
-            }
-            sessions.push(info);
-            items.push(bot(&format!("t{n}"), &id));
+        for n in 0..failing + idle {
+            let id = format!("bot-{n:03}");
+            sessions.push(at(&id, now - 100 - n as u64));
+            items.push(if n < failing {
+                json!({"task_id": format!("t{n}"), "role": "bot", "asid": id, "attempt": 1,
+                       "status": {"kind": "failed"}})
+            } else {
+                bot(&format!("t{n}"), &id)
+            });
         }
+        sessions.push(at("viewed", now - 10_000));
+        items.push(bot("t-viewed", "viewed"));
         let mut state = fresh(sessions);
         state
             .orchestration
             .runs
             .push(run("local", "lead", serde_json::Value::Array(items)));
-        // bot-19 is the oldest and idle; it is the one that asks.
+        state.selected = Some("viewed".into());
         state
-            .waiting_forms
-            .insert("bot-19".into(), question("bot-19", "q"));
-        let (drawn, hidden) = sessions::drawn_of(&state, "local", "lead");
-        assert!(drawn.contains(&"bot-19".to_string()));
-        assert_eq!((drawn.len(), hidden), (16, 4));
+    }
 
-        // The open child is drawn too, past the cap.
-        state.selected = Some("bot-18".into());
+    #[test]
+    fn the_row_cap_draws_needing_children_up_to_a_bound_and_always_the_open_one() {
+        // More than 16 children need the person: all of them are drawn,
+        // with the open child placed last; the idle ones fold into "More".
+        let state = crowded(20, 10);
         let (drawn, hidden) = sessions::drawn_of(&state, "local", "lead");
-        assert!(drawn.contains(&"bot-18".to_string()) && drawn.contains(&"bot-19".to_string()));
-        assert_eq!(hidden, 3);
+        assert_eq!((drawn.len(), hidden), (21, 10));
+        assert!(drawn
+            .iter()
+            .filter(|id| id.starts_with("bot-"))
+            .all(|id| id < &"bot-020".to_string()));
+        assert!(drawn.contains(&"viewed".to_string()));
+
+        // Past the bound of 64 rows, the rest folds too; the open child keeps
+        // its place.
+        let mut state = crowded(100, 0);
+        let (drawn, hidden) = sessions::drawn_of(&state, "local", "lead");
+        assert_eq!((drawn.len(), hidden), (64, 37));
+        assert!(drawn.contains(&"viewed".to_string()));
+
+        // "More" shows every child, up to its own bound.
+        state
+            .sidebar_expanded_groups
+            .insert(sessions::need_key("local:lead", "all"));
+        assert_eq!(sessions::drawn_of(&state, "local", "lead").1, 0);
     }
 
     #[test]
