@@ -264,79 +264,12 @@ pub fn session_banner_for(s: &UiState, k: &Kit, asid: &str, compact: bool) -> Op
         );
     }
 
-    match &run.phase {
-        MaoPhase::Coding { .. } | MaoPhase::Reviewing { .. } => {
-            let id = run.id.clone();
-            right_actions = right_actions.child(
-                Button::new(tr_ref(language, "Stop"))
-                    .variant(ButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut UiState| cancel_run(s, &id))
-                    .build(k)
-                    .key("mao-banner-stop"),
-            );
-        }
-        MaoPhase::ChangesRequested { .. } => {
-            if compact {
-                let id_open = run.id.clone();
-                right_actions = right_actions.child(
-                    Button::new(tr_ref(language, "Review"))
-                        .variant(ButtonVariant::Submit)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut UiState| open_run_inspector(s, &id_open))
-                        .build(k)
-                        .key("mao-banner-review"),
-                );
-            } else {
-                let id_rework = run.id.clone();
-                let id_approve = run.id.clone();
-                let excluded = s.orchestration.excluded_findings.get(&run.id);
-                let selected_count = run
-                    .findings
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| excluded.is_none_or(|ex| !ex.contains(i)))
-                    .count();
-                let rework_label = if run.findings.is_empty() {
-                    tr(language, "Continue rework")
-                } else {
-                    format!("{} ({selected_count})", tr_ref(language, "Fix selected"))
-                };
-                right_actions = right_actions
-                    .child(
-                        Button::new(tr_ref(language, "Mark approved"))
-                            .variant(ButtonVariant::GhostMuted)
-                            .control_size(ControlSize::Small)
-                            .on_press(move |s: &mut UiState| mark_approved(s, &id_approve))
-                            .build(k)
-                            .key("mao-banner-approve"),
-                    )
-                    .child(
-                        Button::new(rework_label)
-                            .variant(ButtonVariant::Submit)
-                            .control_size(ControlSize::Small)
-                            .on_press(move |s: &mut UiState| continue_rework(s, &id_rework))
-                            .build(k)
-                            .key("mao-banner-rework"),
-                    );
-            }
-        }
-        MaoPhase::Failed { error }
-            if muqun_gateway::orchestration::is_quota_or_capacity_error(error)
-                && next_healthy_fallback_role(s, &run.coder.agent).is_some() =>
-        {
-            let switch_asid = run.coder_asid.clone();
-            right_actions = right_actions.child(
-                Button::new(tr_ref(language, "Switch & continue"))
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut UiState| switch_session_to_fallback(s, &switch_asid))
-                    .build(k)
-                    .key("mao-banner-switch-quota"),
-            );
-        }
-        _ => {}
-    }
+    let place = if compact {
+        actions::Place::BannerCompact
+    } else {
+        actions::Place::Banner
+    };
+    right_actions = right_actions.children(actions::buttons(s, k, run, place));
 
     let inspect_id = run.id.clone();
     right_actions = right_actions.child(
@@ -538,10 +471,56 @@ pub(super) fn shown(run: &MaoRun, language: Language) -> Shown {
         "waiting_answer" => {
             return Shown::Text(tr(language, "A session is waiting for your answer"))
         }
-        _ => match attention.line.trim() {
-            "" => run.phase.clone(),
-            line => return Shown::Text(line.to_string()),
+        code => {
+            if let Some(text) = worded(code, params, language) {
+                return Shown::Text(text);
+            }
+            match attention.line.trim() {
+                "" => run.phase.clone(),
+                line => return Shown::Text(line.to_string()),
+            }
+        }
+    })
+}
+
+/// The desktop's words for a step-2 `attention.code`; `None` for a code it
+/// does not know.
+fn worded(code: &str, params: &MaoAttentionParams, language: Language) -> Option<String> {
+    let fill = |key: &str, name: &str, value: Option<&str>| {
+        tr(language, key).replace(name, value.unwrap_or_default())
+    };
+    Some(match code {
+        "pausing" => tr(language, "Pausing after the current turn"),
+        "paused" => tr(language, "Paused"),
+        "frozen" => tr(language, "Frozen: every agent is stopped"),
+        "waiting_quota" => match params.resets_at_ms {
+            Some(at) => format!(
+                "{} · {}",
+                tr_ref(language, "Waiting for quota"),
+                super::parts::context::format_reset_time(language, at, now_ms())
+            ),
+            None => tr(language, "Waiting for quota"),
         },
+        "quota_exhausted" => tr(
+            language,
+            "Out of quota. Resume when an agent has quota again",
+        ),
+        "item_failed" => match params.title.as_deref().filter(|t| !t.is_empty()) {
+            Some(title) => fill("Task failed: {title}", "{title}", Some(title)),
+            None => tr(language, "A task failed"),
+        },
+        "verifying" => tr(language, "Running verification"),
+        "verify_failed" => match params.command.as_deref().filter(|c| !c.is_empty()) {
+            Some(command) => fill("Verification failed: {command}", "{command}", Some(command)),
+            None => tr(language, "Verification failed"),
+        },
+        "taking_over" => tr(language, "{agent} is taking over {title}")
+            .replace("{agent}", params.agent.as_deref().unwrap_or("Bot"))
+            .replace("{title}", params.title.as_deref().unwrap_or_default()),
+        "completed" => tr(language, "Completed"),
+        "completed_unverified" => tr(language, "Completed, not verified"),
+        "completed_self_reviewed" => tr(language, "Completed, not independently reviewed"),
+        _ => return None,
     })
 }
 
@@ -582,24 +561,12 @@ pub(super) fn phase_summary_line(
             run.max_rounds,
             tr_ref(language, "is inspecting changed files and diff.")
         ),
-        MaoPhase::Approved { round, .. } => {
-            if !has_rev {
-                let lead_sum = clean_one_line(&run.coder_summary);
-                if lead_sum.is_empty() {
-                    format!("{coder_name} · {}", tr_ref(language, "Completed"))
-                } else {
-                    lead_sum
-                }
+        MaoPhase::Approved { .. } => {
+            let lead_sum = clean_one_line(&run.coder_summary);
+            if lead_sum.is_empty() {
+                format!("{coder_name} · {}", tr_ref(language, "Completed"))
             } else {
-                let rev_sum = run.clean_review_summary();
-                if rev_sum.is_empty() {
-                    format!(
-                        "{reviewer_name} · #{round} {}",
-                        tr_ref(language, "approved the changes.")
-                    )
-                } else {
-                    format!("{reviewer_name} · #{round}: {rev_sum}")
-                }
+                lead_sum
             }
         }
         MaoPhase::ChangesRequested { round, feedback } => {

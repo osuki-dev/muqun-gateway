@@ -449,72 +449,6 @@ fn a_list_sync_reads_each_run_it_advanced() {
 }
 
 #[test]
-fn a_queued_cancel_keeps_the_run_cancelled() {
-    let (tx, mut rx) = crate::model::commands::channel();
-    let mut s = UiState::new(tx);
-    s.demo = false;
-    s.hub_label = "This computer".into();
-    let mut stored = serde_json::json!({
-        "run": gateway_run_json("o_stop", 4, "coding"),
-        "rev": 4,
-        "attention": {"state": "working", "line": "Working (round 1)", "actions": ["cancel"],
-                      "code": "working", "params": {"round": 1}},
-        "subtasks": []
-    });
-    on_gateway_orchestration(&mut s, "local", 0, Ok(stored.clone()));
-    on_gateway_feed(&mut s, "local", true);
-    run_requests(&mut rx);
-
-    cancel_run(&mut s, "o_stop");
-    let ticket = run_requests(&mut rx)
-        .into_iter()
-        .find_map(|(ticket, request)| {
-            matches!(request, crate::hub::OrchestrationRequest::Cancel(_)).then_some(ticket)
-        })
-        .expect("the cancel is sent");
-    // `202`: the write is still queued; the answer is the run as stored.
-    on_gateway_orchestration(
-        &mut s,
-        "local",
-        ticket,
-        Ok(serde_json::json!({ "queued": stored.clone() })),
-    );
-    let held = |s: &UiState| {
-        let run = s
-            .orchestration
-            .runs
-            .iter()
-            .find(|r| r.id == "o_stop")
-            .unwrap();
-        (run.rev, run.phase.clone())
-    };
-    assert_eq!(held(&s), (4, MaoPhase::Cancelled));
-    let idle = AgentLiveSnapshot {
-        status_label: String::new(),
-        activity_line: "editing".into(),
-        waiting_attention: false,
-    };
-    assert_eq!(
-        banner_summary(&s, &s.orchestration.runs[0], true, &idle, &idle),
-        "Shepherd stopped.",
-        "the banner no longer words the run as working"
-    );
-
-    stored["run"] = gateway_run_json("o_stop", 5, "cancelled");
-    stored["rev"] = serde_json::json!(5);
-    stored["attention"] = serde_json::json!({
-        "state": "cancelled", "line": "Stopped", "actions": [], "code": "cancelled", "params": {}
-    });
-    on_gateway_orchestration(&mut s, "local", 0, Ok(stored));
-    assert_eq!(held(&s), (5, MaoPhase::Cancelled));
-    let run = &s.orchestration.runs[0];
-    assert_eq!(
-        run.attention.as_ref().map(|a| a.code.as_str()),
-        Some("cancelled")
-    );
-}
-
-#[test]
 fn the_banner_words_the_gateways_situation_in_the_desktops_language() {
     let (tx, _rx) = crate::model::commands::channel();
     let mut s = UiState::new(tx);
@@ -579,7 +513,7 @@ fn the_banner_words_the_gateways_situation_in_the_desktops_language() {
         findings: vec![],
         model_led: true,
         ..with(
-            approved.clone(),
+            approved,
             "completed_model_led",
             "Completed (model-led)",
             none.clone(),
@@ -629,11 +563,6 @@ fn the_banner_words_the_gateways_situation_in_the_desktops_language() {
                 ),
                 t("The selected agent reached its usage limit. Add backup agents to your pool or retry with another model."),
                 t("Execution paused due to an error"),
-            ),
-            (
-                with(approved, "approved", "Approved", none.clone()),
-                format!("{reviewer} · #1 {}", t("approved the changes.")),
-                format!("{} {reviewer} (#1)", t("Reviewed and approved by")),
             ),
             (
                 model_led,

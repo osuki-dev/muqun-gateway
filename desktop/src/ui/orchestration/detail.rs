@@ -34,19 +34,14 @@ pub(super) fn detail_headline(
             },
             run.max_rounds
         ),
-        MaoPhase::Approved { round, .. } => {
-            if !run.has_external_review() {
-                format!("{} {lead_name}", tr_ref(language, "Completed by"))
-            } else if run.skip_review && !code_task {
+        MaoPhase::Approved { .. } => {
+            if run.skip_review && !code_task {
                 format!(
                     "{lead_name} {}",
                     tr_ref(language, "finished directly on the fast path.")
                 )
             } else {
-                format!(
-                    "{} {reviewer_name} (#{round})",
-                    tr_ref(language, "Reviewed and approved by")
-                )
+                format!("{} {lead_name}", tr_ref(language, "Completed by"))
             }
         }
         MaoPhase::ChangesRequested { .. } => {
@@ -255,17 +250,13 @@ fn pipeline_rail(
                                     },
                                 ))
                                 .child(
-                                    text(format!(
-                                        "{} · {sub_agent_name} · {}",
-                                        tr_ref(language, "Worker"),
-                                        sub.title
-                                    ))
-                                    .font(k.ty.small_medium)
-                                    .color(k.c.text_base)
-                                    .single_line()
-                                    .truncate()
-                                    .grow(1.0)
-                                    .min_w(0.0),
+                                    text(format!("Bot · {sub_agent_name} · {}", sub.title))
+                                        .font(k.ty.small_medium)
+                                        .color(k.c.text_base)
+                                        .single_line()
+                                        .truncate()
+                                        .grow(1.0)
+                                        .min_w(0.0),
                                 ),
                         )
                         .child(
@@ -365,15 +356,22 @@ fn pipeline_rail(
             };
             let rev_subtitle = if matches!(run.phase, MaoPhase::Reviewing { .. }) {
                 format!("{} · {}", rev_live.status_label, rev_live.activity_line)
-            } else if !run.findings.is_empty() {
-                format!(
-                    "{} {} · {}",
-                    run.findings.len(),
-                    tr_ref(language, "issues"),
-                    phase_summary_line(run, &run.phase, &lead_name, &rev_name, language)
-                )
             } else {
-                phase_summary_line(run, &run.phase, &lead_name, &rev_name, language)
+                // What the reviewer said, never a verdict of its own: an
+                // approved run's line is the Lead's.
+                let said = match &run.phase {
+                    MaoPhase::Approved { .. } => run.clean_review_summary().to_string(),
+                    phase => phase_summary_line(run, phase, &lead_name, &rev_name, language),
+                };
+                if run.findings.is_empty() {
+                    said
+                } else {
+                    format!(
+                        "{} {} · {said}",
+                        run.findings.len(),
+                        tr_ref(language, "issues")
+                    )
+                }
             };
             let mut rev_row = row()
                 .key("mao-rail-reviewer")
@@ -486,10 +484,14 @@ pub(super) fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -
         matches!(run.phase, MaoPhase::Reviewing { .. }),
         language,
     );
-    let actionable = matches!(
-        run.phase,
-        MaoPhase::ChangesRequested { .. } | MaoPhase::Failed { .. }
-    );
+    let offered = actions::offered(s, run, actions::Place::Detail);
+    // Findings are picked for a rework.
+    let actionable = offered.contains(&actions::Act::Rework);
+    // The note goes with the next round, or with the resume.
+    let note_for = offered
+        .iter()
+        .copied()
+        .find(|act| matches!(act, actions::Act::Rework | actions::Act::Resume));
     let diff_target = (!run.coder_asid.starts_with("new-")).then(|| run.coder_asid.clone());
 
     // Compact turn navigator (replaces cluttered multi-row grey turn pills).
@@ -677,49 +679,11 @@ pub(super) fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -
         MaoPhase::Cancelled => (k.c.layer_01.alpha(0.55), k.c.text_muted),
     };
     let excluded = s.orchestration.excluded_findings.get(&run.id);
-    let selected_findings_count = run
-        .findings
-        .iter()
-        .enumerate()
-        .filter(|(idx, _)| excluded.is_none_or(|ex| !ex.contains(idx)))
-        .count();
 
     let visible_files = run.workspace_files();
     let mut hero_actions = row().w_full().gap(6.0).center_y().flex_wrap();
     let mut has_hero_actions = false;
-    if actionable {
-        has_hero_actions = true;
-        let id_rework = run.id.clone();
-        let id_approve = run.id.clone();
-        let fix_label = if !run.findings.is_empty() && selected_findings_count > 0 {
-            format!(
-                "{} ({selected_findings_count})",
-                tr_ref(language, "Fix selected issues")
-            )
-        } else if matches!(run.phase, MaoPhase::Failed { .. }) {
-            tr(language, "Retry round")
-        } else {
-            tr(language, "Continue rework")
-        };
-        hero_actions = hero_actions
-            .child(
-                Button::new(fix_label)
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut UiState| continue_rework(s, &id_rework))
-                    .build(k)
-                    .key("mao-detail-rework"),
-            )
-            .child(
-                Button::new(tr_ref(language, "Accept & finish"))
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut UiState| mark_approved(s, &id_approve))
-                    .build(k)
-                    .key("mao-detail-approve"),
-            );
-    } else if run.is_active() {
-        has_hero_actions = true;
+    if run.is_active() {
         let active_target =
             if matches!(run.phase, MaoPhase::Reviewing { .. }) || rev_live.waiting_attention {
                 run.reviewer_asid
@@ -734,6 +698,7 @@ pub(super) fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -
                 || coder_live.waiting_attention
                 || rev_live.waiting_attention
             {
+                has_hero_actions = true;
                 hero_actions = hero_actions.child(
                     Button::new(
                         if coder_live.waiting_attention || rev_live.waiting_attention {
@@ -750,16 +715,10 @@ pub(super) fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -
                 );
             }
         }
-        let id_stop = run.id.clone();
-        hero_actions = hero_actions.child(
-            Button::new(tr_ref(language, "Stop"))
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut UiState| cancel_run(s, &id_stop))
-                .build(k)
-                .key("mao-detail-stop"),
-        );
     }
+    let run_buttons = actions::buttons(s, k, run, actions::Place::Detail);
+    has_hero_actions |= !run_buttons.is_empty();
+    hero_actions = hero_actions.children(run_buttons);
 
     if code_task && !visible_files.is_empty() {
         if let Some(ref target) = diff_target {
@@ -804,14 +763,18 @@ pub(super) fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -
         _ => None,
     };
 
-    let guidance_input = actionable.then(|| {
+    let guidance_input = note_for.map(|act| {
         let note_run_edit = run.id.clone();
         let note_run_submit = run.id.clone();
         TextInput::new(&s.orchestration.rework_note)
-            .placeholder(tr_ref(
-                language,
-                "Optional guidance for the next round (e.g. only fix high-priority items)…",
-            ))
+            .placeholder(if act == actions::Act::Resume {
+                tr_ref(language, "Optional note for the agents when they resume…")
+            } else {
+                tr_ref(
+                    language,
+                    "Optional guidance for the next round (e.g. only fix high-priority items)…",
+                )
+            })
             .width(None)
             .on_edit(move |s: &mut UiState| {
                 s.orchestration.rework_note_run = Some(note_run_edit.clone());
@@ -819,7 +782,7 @@ pub(super) fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -
             })
             .on_submit(move |s: &mut UiState, _: &mut Tx| {
                 s.orchestration.rework_note_run = Some(note_run_submit.clone());
-                continue_rework(s, &note_run_submit);
+                actions::press(s, &note_run_submit, act);
             })
             .build(k)
             .key("mao-detail-rework-note")
@@ -884,7 +847,8 @@ pub(super) fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -
                 .w_full()
         }))
         .children(guidance_input)
-        .children(has_hero_actions.then_some(hero_actions));
+        .children(has_hero_actions.then_some(hero_actions))
+        .children(actions::retry_choices(s, k, run));
 
     // Layer 2: Interactive Issues & Review Findings (promoted ABOVE files!).
     let findings_section = (!run.findings.is_empty()).then(|| {

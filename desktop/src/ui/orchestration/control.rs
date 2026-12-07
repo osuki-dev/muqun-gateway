@@ -56,28 +56,7 @@ pub fn on_session_status(s: &mut UiState, asid: &str, status: AgentSessionStatus
 }
 
 pub fn continue_rework(s: &mut UiState, run_id: &str) {
-    let extra_note = if s
-        .orchestration
-        .rework_note_run
-        .as_deref()
-        .is_none_or(|id| id == run_id)
-    {
-        let trimmed = s.orchestration.rework_note.text.trim().to_string();
-        if !trimmed.is_empty() {
-            s.orchestration.rework_note = TextEdit::new("");
-            s.orchestration.rework_note_run = None;
-            Some(trimmed)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let computer = s.current_computer().to_string();
-    if computer.is_empty() || computer == "all" {
-        return;
-    }
+    let extra_note = actions::take_note(s, run_id);
     let run_ref = s.orchestration.runs.iter().find(|r| r.id == run_id);
     let feedback = extra_note.map(|note| {
         let prior = run_ref
@@ -98,17 +77,15 @@ pub fn continue_rework(s: &mut UiState, run_id: &str) {
             .collect();
         Some(indices)
     });
-    let ticket = s.next_token;
-    s.next_token += 1;
-    s.send(Command::Orchestration {
-        computer,
-        ticket,
-        request: crate::hub::OrchestrationRequest::Rework {
+    actions::send(
+        s,
+        run_id,
+        crate::hub::OrchestrationRequest::Rework {
             run: run_id.to_string(),
             feedback,
             selected_findings,
         },
-    });
+    );
     s.notify(
         ToastLevel::Info,
         tr(s.cfg.general.language, "Shepherd rework dispatched"),
@@ -254,90 +231,22 @@ pub(super) fn humanize_failure_reason(run: &MaoRun, raw: &str, language: Languag
     clean_one_line(raw)
 }
 
+/// Accept the run as it stands. The gateway's view of the run, when it
+/// arrives, shows it approved.
 pub fn mark_approved(s: &mut UiState, run_id: &str) {
-    if run_id.starts_with("o_") {
-        let computer = s.current_computer().to_string();
-        if !computer.is_empty() && computer != "all" {
-            let ticket = s.next_token;
-            s.next_token += 1;
-            s.send(Command::Orchestration {
-                computer,
-                ticket,
-                request: crate::hub::OrchestrationRequest::Approve(run_id.to_string()),
-            });
-        }
-    }
-    let lang = s.cfg.general.language;
-    let now = now_ms();
-    if let Some(run) = s.orchestration.runs.iter_mut().find(|r| r.id == run_id) {
-        let round = run.round;
-        run.phase = MaoPhase::Approved {
-            round,
-            summary: tr(lang, "Accepted manually."),
-        };
-        run.updated_ms = now;
-        run.steps.push(MaoStep {
-            kind: MaoStepKind::Verdict,
-            round,
-            title: tr(lang, "Accepted"),
-            detail: tr(lang, "Marked approved manually."),
-            status: "completed",
-            asid: None,
-            time_ms: now,
-        });
-        s.sync_watch();
-        persist_runs(s);
-    }
+    actions::send(
+        s,
+        run_id,
+        crate::hub::OrchestrationRequest::Approve(run_id.to_string()),
+    );
 }
 
+/// Stop the run. The gateway stops its sessions; its view of the run, when
+/// it arrives, shows it stopped.
 pub fn cancel_run(s: &mut UiState, run_id: &str) {
-    if run_id.starts_with("o_") {
-        let computer = s.current_computer().to_string();
-        if !computer.is_empty() && computer != "all" {
-            let ticket = s.next_token;
-            s.next_token += 1;
-            s.send(Command::Orchestration {
-                computer,
-                ticket,
-                request: crate::hub::OrchestrationRequest::Cancel(run_id.to_string()),
-            });
-        }
-    }
-    let lang = s.cfg.general.language;
-    let now = now_ms();
-    let Some((coder, reviewer)) = (|| {
-        let run = s.orchestration.runs.iter_mut().find(|r| r.id == run_id)?;
-        run.phase = MaoPhase::Cancelled;
-        // The gateway's account still describes the run before the stop.
-        run.attention = None;
-        run.updated_ms = now;
-        for step in &mut run.steps {
-            if step.status == "running" {
-                step.status = "cancelled";
-            }
-        }
-        run.steps.push(MaoStep {
-            kind: MaoStepKind::System,
-            round: run.round,
-            title: tr(lang, "Stopped"),
-            detail: tr(lang, "Orchestration stopped by user."),
-            status: "cancelled",
-            asid: None,
-            time_ms: now,
-        });
-        Some((run.coder_asid.clone(), run.reviewer_asid.clone()))
-    })() else {
-        return;
-    };
-
-    if !coder.is_empty() && !coder.starts_with("new-") {
-        s.send(Command::Interrupt(AgentSessionId(coder)));
-    }
-    if let Some(rev) = reviewer {
-        if !rev.is_empty() && !rev.starts_with("new-") {
-            s.send(Command::Interrupt(AgentSessionId(rev)));
-        }
-    }
-    s.sync_watch();
-    persist_runs(s);
+    actions::send(
+        s,
+        run_id,
+        crate::hub::OrchestrationRequest::Cancel(run_id.to_string()),
+    );
 }
