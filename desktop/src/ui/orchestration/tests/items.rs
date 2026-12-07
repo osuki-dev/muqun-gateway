@@ -63,6 +63,8 @@ fn parse_v2_reads_items_gates_and_hold() {
     let merge = v2.items[1].merge.as_ref().expect("merge");
     assert_eq!(merge.kind, "conflict");
     assert_eq!(merge.files, ["src/a.rs", "src/b.rs"]);
+    assert_eq!(v2.items[1].status.kind, "settled");
+    assert_eq!(v2.items[1].status.state.as_deref(), Some("done"));
     assert_eq!(v2.gates.verification, "failed");
     assert_eq!(v2.gates.runs[0].exit_code, Some(101));
     assert_eq!(v2.gates.review, "changes_requested");
@@ -126,6 +128,9 @@ fn a_stored_run_with_an_unreadable_v2_still_loads() {
     assert_eq!(ids, ["o_a", "o_b"]);
     assert_eq!(runs[0].v2.items.len(), 1);
     assert_eq!(runs[0].v2.items[0].task_id, "t1");
+    // What the Desktop writes, it reads back unchanged.
+    let live = parse_v2(&full_view());
+    assert_eq!(parse_v2(&serde_json::to_value(&live).unwrap()), live);
 }
 
 #[test]
@@ -134,25 +139,93 @@ fn a_pathological_view_parses_to_a_bounded_result() {
     for _ in 0..60 {
         deep = serde_json::json!({ "a": deep });
     }
-    let mut items = vec![
-        serde_json::json!({"task_id": "deep", "title": deep}),
-        serde_json::json!({"task_id": "wide", "result": {"files": vec!["f"; 3000]}}),
-    ];
-    items.extend((2..5000).map(|i| serde_json::json!({"task_id": format!("t{i}"), "role": "bot"})));
-    let run = serde_json::json!({"command": "c", "at_ms": 1});
+    // Padding that is not an object must not take the place of real items.
+    let mut items: Vec<serde_json::Value> = (0..1000).map(|i| serde_json::json!(i)).collect();
+    items.push(serde_json::json!({"task_id": "deep", "role": "bot", "title": deep}));
+    items.push(serde_json::json!({
+        "task_id": "wide", "title": "Generated files", "status": {"kind": "running"},
+        "result": {"files": vec!["f"; 3000]},
+        "attempts": vec![serde_json::json!({"n": 1}); 3000],
+    }));
+    items.extend((2..5000).map(|i| serde_json::json!({"task_id": format!("t{i}")})));
     let view = serde_json::json!({
         "items": items,
-        "gates": {"verification": "failed", "runs": vec![run; 3000]},
         "requirements": vec![serde_json::json!({"text": "r"}); 3000],
     });
 
     let v2 = parse_v2(&view);
 
-    // The first LIST_CAP elements are read; the two oversized ones are dropped.
-    assert_eq!(v2.items.len(), LIST_CAP - 2);
-    assert_eq!(v2.items[0].task_id, "t2");
+    assert_eq!(v2.items.len(), LIST_CAP);
+    assert_eq!(v2.items_truncated, 5000 - LIST_CAP as u64);
+    // An oversized item is shortened, never removed.
+    assert_eq!(v2.items[0].task_id, "deep");
+    assert_eq!(v2.items[0].role, "bot");
+    let wide = &v2.items[1];
+    assert_eq!(wide.title, "Generated files");
+    assert_eq!(wide.status.kind, "running");
+    assert_eq!(wide.result.as_ref().map(|r| r.files.len()), Some(LIST_CAP));
+    assert_eq!(wide.attempts.len(), LIST_CAP);
     assert_eq!(v2.requirements.len(), LIST_CAP);
-    // Gates too large to read fall back to their defaults.
-    assert!(v2.gates.runs.is_empty());
-    assert_eq!(v2.gates.verification, "pending");
+    assert_eq!(v2.requirements_truncated, 3000 - LIST_CAP as u64);
+}
+
+#[test]
+fn oversized_gates_keep_their_status_and_the_newest_runs() {
+    let mut runs: Vec<serde_json::Value> = (0..250)
+        .map(|i| serde_json::json!({"command": "cargo test", "exit_code": 1, "at_ms": i}))
+        .collect();
+    runs.extend([serde_json::json!(null), serde_json::json!(7)]);
+    let issue = serde_json::json!({"severity": "high", "note": "n"});
+    let view = serde_json::json!({"gates": {
+        "verification": "failed",
+        "review": "changes_requested",
+        "runs": runs,
+        "verdict": {"outcome": "changes_requested", "summary": "s", "issues": vec![issue; 3000]},
+    }});
+
+    let gates = parse_v2(&view).gates;
+
+    assert_eq!(gates.verification, "failed");
+    assert_eq!(gates.review, "changes_requested");
+    assert_eq!(gates.runs.len(), LIST_CAP);
+    assert_eq!(gates.runs_truncated, 50);
+    assert_eq!(gates.runs.first().map(|r| r.at_ms), Some(50));
+    assert_eq!(gates.runs.last().map(|r| r.at_ms), Some(249));
+    let verdict = gates.verdict.expect("verdict");
+    assert_eq!(verdict.outcome, "changes_requested");
+    assert_eq!(verdict.issues.len(), LIST_CAP);
+}
+
+#[test]
+fn labels_drop_hidden_characters_and_keep_ordinary_text() {
+    let label = super::super::items_view::label;
+
+    assert_eq!(label("safe\u{202E}txt.exe", 100), "safetxt.exe");
+    assert_eq!(
+        label("Fix\u{E0049}\u{E0067}\u{FE0F}\u{00AD} tests", 100),
+        "Fix tests"
+    );
+    assert_eq!(label("one\ntwo\r\n\u{0007}three", 100), "one two three");
+    assert_eq!(
+        label("cargo test -- src/**/x.rs `git status -s`", 100),
+        "cargo test -- src/**/x.rs `git status -s`"
+    );
+    assert_eq!(label("abcdefgh", 5), "abcd…");
+}
+
+#[test]
+fn only_a_known_session_id_offers_open() {
+    let (tx, _rx) = crate::model::commands::channel();
+    let mut s = UiState::new(tx);
+    s.sessions = vec![
+        super::test_session("ses_1", "codex", "Bot"),
+        super::test_session("ses 2", "codex", "Odd"),
+    ];
+    let run = MaoRun::default();
+    let open = |asid: &str| super::super::items_view::openable_session(&s, &run, Some(asid));
+
+    assert_eq!(open("ses_1"), Some("ses_1".to_string()));
+    assert_eq!(open("ses_9"), None);
+    assert_eq!(open("ses 2"), None);
+    assert_eq!(open("../ses_1"), None);
 }

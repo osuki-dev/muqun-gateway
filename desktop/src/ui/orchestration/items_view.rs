@@ -52,7 +52,9 @@ pub(super) fn panel(s: &UiState, k: &Kit, run: &MaoRun) -> El {
                 .color(k.c.text_base),
         )
         .children((!v2.items.is_empty()).then(|| {
-            Badge::new(format!("{} {}", v2.items.len(), tr_ref(language, "items")))
+            let n = v2.items.len() as u64 + v2.items_truncated;
+            let unit = if n == 1 { "item" } else { "items" };
+            Badge::new(format!("{n} {}", tr(language, unit)))
                 .variant(BadgeVariant::Subtle)
                 .build(k)
         }))
@@ -83,6 +85,9 @@ pub(super) fn panel(s: &UiState, k: &Kit, run: &MaoRun) -> El {
             for (idx, item) in v2.items.iter().enumerate() {
                 rows = rows.child(item_row(s, k, run, v2, idx, item, language));
             }
+            if v2.items_truncated > 0 {
+                rows = rows.child(more_not_shown(k, v2.items_truncated, language));
+            }
             body = body.child(section(k, tr_ref(language, "Who is doing what"), rows));
         }
         body = body.child(section(
@@ -93,6 +98,12 @@ pub(super) fn panel(s: &UiState, k: &Kit, run: &MaoRun) -> El {
         panel = panel.child(body);
     }
     panel
+}
+
+fn more_not_shown(k: &Kit, n: u64, language: Language) -> El {
+    text(format!("+{n} {}", tr_ref(language, "more not shown")))
+        .font(k.ty.caption())
+        .color(k.c.text_faint)
 }
 
 fn section(k: &Kit, title: &str, content: El) -> El {
@@ -110,21 +121,80 @@ fn section(k: &Kit, title: &str, content: El) -> El {
 /// Text from the gateway or a model, made safe for a one-line label: no
 /// control characters, no bidi or zero-width format characters, no line
 /// breaks, at most `max` characters.
-fn label(raw: &str, max: usize) -> String {
+pub(super) fn label(raw: &str, max: usize) -> String {
     let visible: String = raw
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
-        .filter(|c| {
-            !matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{061C}' | '\u{FEFF}')
-        })
+        .filter(|&c| !invisible(c))
         .collect();
-    let line = clean_one_line(&visible);
+    let line = visible.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.chars().count() <= max {
         return line;
     }
     let mut cut: String = line.chars().take(max.saturating_sub(1)).collect();
     cut.push('…');
     cut
+}
+
+/// Format (`Cf`) characters, tag characters, variation selectors and the
+/// blank fillers: nothing a label should carry.
+fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
+}
+
+/// The session behind an item's `asid`, when it may be opened: the id has a
+/// session id's shape and that session is already known on the run's
+/// computer. The view's id alone is never trusted.
+pub(super) fn openable_session(s: &UiState, run: &MaoRun, asid: Option<&str>) -> Option<String> {
+    let id = asid?;
+    let shaped = (1..=128).contains(&id.len())
+        && !id.starts_with("new-")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !shaped {
+        return None;
+    }
+    let computer = match run.computer.as_str() {
+        "" | "self" | "local" => "local",
+        other => other,
+    };
+    let sessions = if computer == s.current_computer() {
+        Some(&s.sessions)
+    } else {
+        s.computer_data.get(computer).map(|d| &d.sessions)
+    };
+    sessions?
+        .iter()
+        .any(|info| info.asid.0 == id && !info.deleted)
+        .then(|| id.to_string())
 }
 
 /// The cap for a name, a branch or a file path.
@@ -164,7 +234,8 @@ fn word(language: Language, raw: &str) -> String {
         "working" => "Working",
         "waiting" => "Waiting",
         "dispatching" => "Starting",
-        "idle_unconfirmed" => "Finished",
+        // The task list's word for a turn that ended without confirmation.
+        "idle_unconfirmed" => "Paused",
         _ => "Other",
     };
     tr(language, english)
@@ -187,7 +258,9 @@ fn status_color(k: &Kit, status: &str) -> Color {
         "running" => k.c.text_accent,
         "passed" | "pass" | "settled" | "done" | "merged" => k.c.success.icon,
         "failed" | "conflict" => k.c.danger.icon,
-        "unverified" | "not_independent" | "changes_requested" | "between" => k.c.warning.icon,
+        "unverified" | "not_independent" | "changes_requested" | "between" | "idle_unconfirmed" => {
+            k.c.warning.icon
+        }
         _ => k.c.text_faint,
     }
 }
@@ -330,7 +403,8 @@ fn item_row(
                 .truncate(),
         );
 
-    // Takeover history: every attempt before the current one.
+    // Takeover history: when there was more than one attempt, every attempt
+    // with its agent and how it ended (the live one reads "Current").
     if item.attempts.len() > 1 {
         for a in &item.attempts {
             let who = a
@@ -400,34 +474,29 @@ fn item_row(
         .as_ref()
         .filter(|a| !a.agent.is_empty())
         .map(|a| agents::mark(&a.agent, 12.0, s.dark));
-    let open = item
-        .asid
-        .as_deref()
-        .filter(|a| !a.is_empty() && !a.starts_with("new-"))
-        .map(|target| {
-            let target = target.to_string();
-            let parent = (!run.coder_asid.is_empty()
-                && !run.coder_asid.starts_with("new-")
-                && run.coder_asid != target)
-                .then(|| run.coder_asid.clone());
-            let agent = item.agent.as_ref().map(|a| a.agent.clone());
-            Button::new(tr_ref(language, "Open"))
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut UiState| {
-                    s.remember_subagent_context_with_agent(
-                        &target,
-                        parent.as_deref(),
-                        agent.as_deref(),
-                    );
-                    match &parent {
-                        Some(p) => s.open_detail(p, &target),
-                        None => s.open_session(&target),
-                    }
-                })
-                .build(k)
-                .key(format!("mao-item-open-{idx}"))
-        });
+    let open = openable_session(s, run, item.asid.as_deref()).map(|target| {
+        let parent = (!run.coder_asid.is_empty()
+            && !run.coder_asid.starts_with("new-")
+            && run.coder_asid != target)
+            .then(|| run.coder_asid.clone());
+        let agent = item.agent.as_ref().map(|a| a.agent.clone());
+        Button::new(tr_ref(language, "Open"))
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut UiState| {
+                s.remember_subagent_context_with_agent(
+                    &target,
+                    parent.as_deref(),
+                    agent.as_deref(),
+                );
+                match &parent {
+                    Some(p) => s.open_detail(p, &target),
+                    None => s.open_session(&target),
+                }
+            })
+            .build(k)
+            .key(format!("mao-item-open-{idx}"))
+    });
     row()
         .key(format!("mao-item-{idx}"))
         .w_full()
@@ -454,6 +523,7 @@ fn gates_block(s: &UiState, k: &Kit, gates: &MaoGates, language: Language) -> El
         &gates.verification,
         language,
     ));
+    // Older runs were cut first, so these are the newest final-gate runs.
     for run in gates.runs.iter().filter(|r| r.item.is_none()) {
         let exit = run
             .exit_code
@@ -467,9 +537,12 @@ fn gates_block(s: &UiState, k: &Kit, gates: &MaoGates, language: Language) -> El
                 } else {
                     k.c.text_muted
                 })
-                .wrap()
-                .w_full(),
+                .single_line()
+                .truncate(),
         );
+    }
+    if gates.runs_truncated > 0 {
+        verification = verification.child(more_not_shown(k, gates.runs_truncated, language));
     }
 
     let mut review = col().w_full().gap(2.0).child(gate_chip(
@@ -505,7 +578,7 @@ fn gates_block(s: &UiState, k: &Kit, gates: &MaoGates, language: Language) -> El
                     label(&issue.note, LONG)
                 ))
                 .font(k.ty.caption())
-                .color(if issue.severity == "high" {
+                .color(if matches!(issue.severity.as_str(), "critical" | "high") {
                     k.c.danger.fg
                 } else {
                     k.c.text_muted
