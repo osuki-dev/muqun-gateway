@@ -2093,11 +2093,7 @@ mod tests {
     fn the_failure_badge_on_a_folded_group_opens_it_at_the_failed_call() {
         let (tx, _rx) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
-        let (_, scene) = crate::ui::scenes::scenes()
-            .iter()
-            .find(|(name, _)| *name == "tool-groups")
-            .expect("the tool groups scene");
-        scene(&mut s);
+        crate::ui::test_state::tool_groups(&mut s);
         let mut rt = rune::Runtime::new(
             s,
             crate::ui::view,
@@ -2136,11 +2132,7 @@ mod tests {
     fn the_latest_pill_shows_off_the_bottom_counts_arrivals_and_jumps_back() {
         let (tx, _rx) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
-        let (_, scene) = crate::ui::scenes::scenes()
-            .iter()
-            .find(|(name, _)| *name == "session")
-            .expect("the session scene");
-        scene(&mut s);
+        crate::ui::test_state::session(&mut s);
         let asid = s.selected.clone().expect("a session");
         let history: Vec<_> = (0..40).map(|i| text_item(&format!("h{i}"))).collect();
         s.timelines

@@ -95,11 +95,7 @@ fn removing_image_pill_preserves_text_and_other_images() {
 fn image_upload_finishes_in_its_original_split_pane() {
     let (tx, _) = crate::model::commands::channel();
     let mut s = UiState::new(tx);
-    let (_, scene) = crate::ui::scenes::scenes()
-        .iter()
-        .find(|(name, _)| *name == "split2")
-        .unwrap();
-    scene(&mut s);
+    crate::ui::test_state::split(&mut s);
     let original = s.focus;
     insert_image_pill(&mut s.draft, 42);
     s.pending_image_uploads.insert(42);

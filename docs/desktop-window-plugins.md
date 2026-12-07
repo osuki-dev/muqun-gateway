@@ -64,11 +64,6 @@ packs missing that asset or a declared direction retain the native arrow, so
 an older pack is never rotated by guesswork. Dropdown, search navigation and
 collapse controls share this path and honour Reduce Motion.
 
-For image-icon acceptance, set `MUQUN_SCENE_PLUGIN_DIR` to a temporary package
-and run `plugin-image-settings`, `plugin-image-tile` or `plugin-image-picker`.
-These scenes register the package only in their isolated process; they do not
-install it or alter the user's plugin directories.
-
 `desktop/examples/plugins/workbench-notes` is a minimal Markdown extension.
 Copy its directory under the platform config/data directory's
 `muqun-desktop/plugins/` and restart Desktop. Development also discovers

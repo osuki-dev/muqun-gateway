@@ -48,8 +48,9 @@ pub struct Dictation {
     eased_at: f64,
 }
 
+#[cfg(test)]
 impl Dictation {
-    /// A recording that is only drawn: the screenshot scenes' state.
+    /// A recording that is only drawn, with no microphone behind it.
     pub(super) fn preview(mode: VoiceMode, meter: Arc<Meter>, partial: &str) -> Self {
         Self {
             phase: Phase::Recording,

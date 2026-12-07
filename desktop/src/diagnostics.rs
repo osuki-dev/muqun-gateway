@@ -193,7 +193,7 @@ pub fn recent() -> std::sync::Arc<Vec<Event>> {
     snapshot
 }
 
-/// Only the primary application persists history; scenes and tests use memory.
+/// Only the primary application persists history; tooling runs and tests use memory.
 pub fn initialize(dir: PathBuf) {
     let path = dir.join("events-v1.json");
     if fs::metadata(&path).is_ok_and(|m| m.len() < 512 * 1024) {

@@ -180,11 +180,6 @@ pub struct TermPanel {
     hover_probe: Option<(Option<usize>, usize, u16)>,
     /// When the Herdr `Ctrl+Space` prefix was armed.
     pub prefix_armed: Option<std::time::Instant>,
-    /// Screenshot scenes: what a program would print at a size, replayed
-    /// into a fresh emulator instead of a live shell.
-    pub fixture: Option<fn(u16, u16) -> Vec<u8>>,
-    /// Screenshot scenes: how the fixture's shell ended.
-    pub fixture_ended: Option<Ended>,
     pub error: Option<String>,
     /// The grid's size the shell and emulator have, in cells.
     pub(crate) size: Option<Size>,
@@ -242,8 +237,6 @@ impl TermPanel {
             hover_link: None,
             hover_probe: None,
             prefix_armed: None,
-            fixture: None,
-            fixture_ended: None,
             error: None,
             size: None,
             surface_sizes: std::collections::HashMap::new(),
@@ -277,7 +270,7 @@ impl TermPanel {
     /// Whether the panel is in the window (open, or sliding shut over a
     /// shell that keeps running).
     pub fn mounted(&self) -> bool {
-        self.open || self.session.is_some() || self.fixture.is_some()
+        self.open || self.session.is_some()
     }
 
     pub fn active_mut(&mut self) -> Option<&mut TermTab> {
@@ -1944,7 +1937,6 @@ impl UiState {
             return;
         }
         if !self.term.restore_tried
-            && self.term.fixture.is_none()
             && self.term.session.is_none()
             && self.term.tabs.is_empty()
             && self.term.waker.is_some()
@@ -2207,7 +2199,7 @@ impl UiState {
     }
 
     fn start_terminal_on(&mut self, remote_computer: Option<String>, cwd: PathBuf) {
-        if self.term.fixture.is_some() || self.term.session.is_some() {
+        if self.term.session.is_some() {
             return;
         }
         if self.should_defer_terminal_spawn() {
@@ -2366,23 +2358,6 @@ impl UiState {
         self.term
             .surface_sizes
             .insert(TermSurfaceKey::Tile(ti), size);
-        // A scene's fixture paints every tile's shell (no real processes).
-        if let Some(fixture) = self.term.fixture {
-            let (Some(tab), Some(colors)) = (self.tile_terminal_tab(ti), self.term.want.get())
-            else {
-                return;
-            };
-            if let Some(t) = self.term.tabs.get_mut(tab) {
-                if t.frame
-                    .as_ref()
-                    .is_none_or(|f| f.cols != size.cols || f.rows != size.rows)
-                {
-                    let bytes = fixture(size.cols, size.rows);
-                    t.frame = crate::term::engine::render_fixture(&bytes, size, colors);
-                }
-            }
-            return;
-        }
         let tab = match self.tile_terminal_tab(ti) {
             Some(tab) => tab,
             None => match self.spawn_background_tab(size) {
@@ -2430,24 +2405,14 @@ impl UiState {
         Some(self.term.tabs.len() - 1)
     }
 
-    /// Give the shell and emulator (or a scene's fixture) a new grid size.
+    /// Give the shell and emulator a new grid size.
     fn resize_terminal(&mut self, size: Size) {
         self.term.size = Some(size);
         if let Some(id) = self.term.tabs.get(self.term.active_tab).map(|t| t.id) {
             self.term.tab_sizes.insert(id, size);
         }
         tracing::debug!(target: "muqun_desktop::term_resize", cols = size.cols, rows = size.rows, "grid resize");
-        if let Some(fixture) = self.term.fixture {
-            if let Some(colors) = self.term.want.get() {
-                let bytes = fixture(size.cols, size.rows);
-                let f = crate::term::engine::render_fixture(&bytes, size, colors);
-                self.term.frame = f.clone();
-                if let Some(t) = self.term.tabs.get_mut(self.term.active_tab) {
-                    t.frame = f;
-                }
-                self.term.sent = Some(colors);
-            }
-        } else if self.term.session.is_some() {
+        if self.term.session.is_some() {
             self.term.send(Msg::Resize(size));
         } else if self.term.restoring.is_some() {
             // Wait for restore to complete; `self.term.size` and `surface_sizes`
@@ -2494,7 +2459,6 @@ impl UiState {
             if let Some(measured) = self.measured_terminal_size() {
                 if self.term.session.is_none()
                     && self.term.restoring.is_none()
-                    && self.term.fixture.is_none()
                     && self.term.error.is_none()
                     && self.term.waker.is_some()
                 {
@@ -2514,30 +2478,13 @@ impl UiState {
         if let Some(want) = self.term.want.get() {
             if self.term.sent.is_none_or(|sent| sent != want) {
                 self.term.sent = Some(want);
-                if let (Some(fixture), Some(size)) = (self.term.fixture, self.term.size) {
-                    let bytes = fixture(size.cols, size.rows);
-                    let f = crate::term::engine::render_fixture(&bytes, size, want);
-                    self.term.frame = f.clone();
-                    self.term.hover_probe = None;
-                    if let Some(t) = self.term.tabs.get_mut(self.term.active_tab) {
-                        t.frame = f;
+                for tab in &self.term.tabs {
+                    if let Some(sess) = &tab.session {
+                        sess.send(Msg::Colors(want));
                     }
-                    for (tab_idx, tab) in self.term.tabs.iter_mut().enumerate() {
-                        if tab_idx != self.term.active_tab {
-                            let f_tab = crate::term::engine::render_fixture(&bytes, size, want);
-                            tab.frame = f_tab;
-                        }
-                    }
-                    changed = true;
-                } else {
-                    for tab in &self.term.tabs {
-                        if let Some(sess) = &tab.session {
-                            sess.send(Msg::Colors(want));
-                        }
-                    }
-                    if let Some(session) = &self.term.session {
-                        session.send(Msg::Colors(want));
-                    }
+                }
+                if let Some(session) = &self.term.session {
+                    session.send(Msg::Colors(want));
                 }
             }
         }
@@ -3167,12 +3114,7 @@ pub fn view(
     let m = metrics();
     let frame = s.term.frame.as_ref();
     let bg = color(frame.map_or(colors.bg, |f| f.bg));
-    let ended = s
-        .term
-        .session
-        .as_ref()
-        .and_then(Session::ended)
-        .or(s.term.fixture_ended.clone());
+    let ended = s.term.session.as_ref().and_then(Session::ended);
 
     let mut header = row()
         .key("terminal-head")
@@ -3197,8 +3139,7 @@ pub fn view(
     }
     let header = header.child(controls);
 
-    let ended_now = s.term.fixture_ended.is_some()
-        || s.term.session.as_ref().is_some_and(|x| x.ended().is_some());
+    let ended_now = s.term.session.as_ref().is_some_and(|x| x.ended().is_some());
     let view = GridView::panel(ended_now);
     let grid = context_menu(s, k, grid(s, k, frame, m, bg, scale, view), layer);
     let mut body = col()
@@ -3498,11 +3439,7 @@ fn tile_body_only_on(
     };
     let bg = color(frame.map_or(colors.bg, |f| f.bg));
     let ended = if live {
-        s.term
-            .session
-            .as_ref()
-            .and_then(Session::ended)
-            .or(s.term.fixture_ended.clone())
+        s.term.session.as_ref().and_then(Session::ended)
     } else {
         bg_tab
             .and_then(|t| t.session.as_ref())

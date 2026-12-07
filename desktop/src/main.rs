@@ -66,7 +66,7 @@ fn main() -> anyhow::Result<()> {
         _ => branding::APP_NAME,
     };
     // A second launch focuses the first (and hands it the file), before
-    // this one starts any agent. Rune's tooling flags (--scene, --snap, …)
+    // this one starts any agent. Rune's tooling flags (--snap, --tree, …)
     // always run on their own.
     let tooling = std::env::args().skip(1).any(|a| a.starts_with("--"));
     // `muqun-desktop <file>` opens the file in the viewer.
@@ -107,24 +107,13 @@ fn main() -> anyhow::Result<()> {
     COMMANDS
         .set(tx.clone())
         .map_err(|_| anyhow::anyhow!("commands already installed"))?;
-    // A screenshot scene (`--scene`, `--snap`) shows demo data and ignores the core:
-    // starting it would launch agents (and their daemons) for nothing.
-    if std::env::args().any(|a| {
-        a == "--scene" || a.starts_with("--scene=") || a == "--snap" || a.starts_with("--snap=")
-    }) {
-        std::thread::spawn(move || {
-            let mut rx = rx;
-            while rx.blocking_recv().is_some() {}
-        });
-    } else {
-        theme::omarchy::watch(inbox.clone(), store.clone());
-        projection::watch_user_config(inbox.clone(), store.clone());
-        if !tooling {
-            platform::gateway_bootstrap::initialize(state_dir.clone(), inbox.clone());
-            term::legacy::notice_once(state_dir.clone(), inbox.clone());
-        }
-        start_core(inbox.clone(), store.clone(), rx)?;
+    theme::omarchy::watch(inbox.clone(), store.clone());
+    projection::watch_user_config(inbox.clone(), store.clone());
+    if !tooling {
+        platform::gateway_bootstrap::initialize(state_dir.clone(), inbox.clone());
+        term::legacy::notice_once(state_dir.clone(), inbox.clone());
     }
+    start_core(inbox.clone(), store.clone(), rx)?;
     commands::send(&tx, Command::Refresh);
     if !tooling {
         commands::send(&tx, Command::CheckDesktopUpdate);
@@ -146,7 +135,6 @@ fn main() -> anyhow::Result<()> {
 
     rune::set_app_id(branding::APP_ID);
     let app = App::new(AppSpec::<UiState> {
-        scenes: ui::scenes::scenes(),
         on_key: Some(ui::on_key),
         setup: Some(|s, waker| s.install_images(waker)),
         poll: Some(UiState::poll_frame),
