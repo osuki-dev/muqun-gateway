@@ -15,8 +15,8 @@
     "type": "tool-block"
   },
   {
-    "fallback_text": " Thinking\n │ 先确认权限码，再动表格操作列。\n │ 用 AlertDialog 做二次确认，成功后刷新查询。",
-    "markdown": "Thinking\n先确认权限码，再动表格操作列。\n用 AlertDialog 做二次确认，成功后刷新查询。",
+    "fallback_text": " Thinking\n │ Check the permission code first, then touch the table's action column.\n │ Confirm with an AlertDialog, then refresh the query on success.",
+    "markdown": "Thinking\nCheck the permission code first, then touch the table's action column.\nConfirm with an AlertDialog, then refresh the query on success.",
     "range": {
       "end": 5,
       "start": 3
@@ -65,19 +65,19 @@
     "type": "text"
   },
   {
-    "fallback_text": "   └ ☑ 查权限码\n     ☐ 加启用/禁用按钮\n     ☐ 跑构建",
+    "fallback_text": "   └ ☑ Check the permission code\n     ☐ Add enable/disable buttons\n     ☐ Run the build",
     "items": [
       {
         "done": true,
-        "text": "查权限码"
+        "text": "Check the permission code"
       },
       {
         "done": false,
-        "text": "加启用/禁用按钮"
+        "text": "Add enable/disable buttons"
       },
       {
         "done": false,
-        "text": "跑构建"
+        "text": "Run the build"
       }
     ],
     "range": {
@@ -129,8 +129,8 @@
     "type": "tool-block"
   },
   {
-    "fallback_text": " ▪ 构建修好了，enable/disable 端点验证通过。",
-    "markdown": "构建修好了，enable/disable 端点验证通过。",
+    "fallback_text": " ▪ The build is fixed, and the enable/disable endpoints check out.",
+    "markdown": "The build is fixed, and the enable/disable endpoints check out.",
     "range": {
       "end": 29,
       "start": 29

@@ -195,7 +195,7 @@ TerminalButton takes a label and a package-relative Bun entry. A user click open
 
 ## Invocation context
 
-The render callback may read its second parameter: `definePlugin((action, { locale }) => Text({ text: locale === "zh-CN" ? "你好" : "Hello" }))`. Existing callbacks that only take `action` continue to work. Import `PluginContext` and `PluginThemeContext` to type reusable code.
+The render callback may read its second parameter: `definePlugin((action, { locale }) => Text({ text: locale === "de" ? "Hallo" : "Hello" }))`. Existing callbacks that only take `action` continue to work. Import `PluginContext` and `PluginThemeContext` to type reusable code.
 
 `runPlugin` reads `MUQUN_PLUGIN_CONTEXT` JSON and passes a readonly, frozen snapshot for that invocation:
 

@@ -31,7 +31,7 @@ This is the first release. It is built from the Gateway repository (`desktop/`) 
 ### Look and language
 
 - **Themes.** The App's theme packs drive colours, glass materials and artwork in light and dark. Six packs are built in; more install from the gallery or import from a `.muqun-theme` file or link, and apply live. Reduce motion and reduce transparency are respected everywhere.
-- **Languages.** English, 简体中文 and 繁體中文 (Taiwan), switchable live in Settings → General.
+- **Languages.** English, Simplified Chinese and Traditional Chinese (Taiwan), switchable live in Settings → General.
 
 ## Install on Linux
 

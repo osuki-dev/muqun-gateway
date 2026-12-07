@@ -177,7 +177,7 @@ launch is its own (`src/platform/instance.rs`).
   now; macOS and Windows build with a no-op.
 * **Settings** — Agents (enable, every config field, T3 pairing, sign-in hints), Appearance
   (light / dark / system, density, reduce motion, reduce transparency), General (language
-  English / 简体中文, default folder, editor for "Open in", notifications), Themes (installed,
+  English / Simplified Chinese, default folder, editor for "Open in", notifications), Themes (installed,
   gallery, import a `.muqun-theme` file or link; applied live), About.
 * **Themes** — the App's theme packs: colours, materials and artwork follow the active pack in
   light and dark. Six are built in (`assets/themes/README.md`).
