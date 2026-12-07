@@ -72,7 +72,12 @@ pub(crate) async fn gather(state: &AppState, run: &Run, task_id: &str) -> Facts 
         workspace_changes(&cwd, &goal, &bases, legacy_base.as_deref())
     })
     .await
-    .unwrap_or_default();
+    .unwrap_or_else(|_| {
+        (
+            String::new(),
+            format!("{UNREADABLE} reading the workspace failed\n"),
+        )
+    });
     Facts {
         goal: run.request.goal.clone(),
         requirements: run.state.requirements.clone(),
@@ -84,14 +89,26 @@ pub(crate) async fn gather(state: &AppState, run: &Run, task_id: &str) -> Facts 
     }
 }
 
+/// Starts a line of `Facts::diff_stat` that says the changes of one place
+/// could not be read, and why. `Facts` has no field for "unknown", so the
+/// line travels in the text; an unread place is never shown as unchanged.
+pub(crate) const UNREADABLE: &str = "changes could not be read:";
+
+/// A stored base is used only when it is a commit id: 7 to 64 hex digits.
+fn is_commit_id(base: &str) -> bool {
+    (7..=64).contains(&base.len()) && base.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// `git status --porcelain` and `git diff --stat` against the base commit of
-/// each repository the run works in.
+/// each repository the run works in. A place whose changes cannot be read
+/// adds an [`UNREADABLE`] line to the diff stat instead.
 fn workspace_changes(
     cwd: &str,
     goal: &str,
     bases: &std::collections::BTreeMap<String, String>,
     legacy_base: Option<&str>,
 ) -> (String, String) {
+    let mut unreadable: Vec<String> = Vec::new();
     let mut repos: Vec<(std::path::PathBuf, Option<String>)> = Vec::new();
     let mut add = |repo: std::path::PathBuf, base: Option<String>| {
         if repos.len() < MAX_REPOS && !repos.iter().any(|(r, _)| *r == repo) {
@@ -99,8 +116,9 @@ fn workspace_changes(
         }
     };
     for (path, base) in bases {
-        if let Some(root) = super::resolve_repo_root(std::path::Path::new(path)) {
-            add(root, Some(base.clone()));
+        match super::resolve_repo_root(std::path::Path::new(path)) {
+            Some(root) => add(root, Some(base.clone())),
+            None => unreadable.push(format!("{path}: not a repository, or gone")),
         }
     }
     for (idx, repo) in super::discover_git_repos(cwd, goal).into_iter().enumerate() {
@@ -109,27 +127,66 @@ fn workspace_changes(
             .flatten();
         add(repo, base);
     }
-    let named = repos.len() > 1;
+    if repos.is_empty() && unreadable.is_empty() {
+        unreadable.push(format!("{}: not a repository", cwd.trim()));
+    }
+    let named = repos.len() + unreadable.len() > 1;
     let mut status = String::new();
     let mut stat = String::new();
     for (repo, base) in &repos {
-        let porcelain = super::run_git_cmd(repo, &["status", "--porcelain"]).unwrap_or_default();
-        let mut args = vec!["diff", "--stat"];
-        if let Some(base) = base {
-            args.push(base);
+        let place = repo.display();
+        let porcelain = super::run_git_cmd(repo, &["status", "--porcelain"]);
+        let diff = match base.as_deref() {
+            Some(base) if !is_commit_id(base) => {
+                unreadable.push(format!("{place}: the stored base is not a commit id"));
+                None
+            }
+            Some(base) => {
+                let diff = super::run_git_cmd(repo, &["diff", "--stat", "--end-of-options", base]);
+                if diff.is_none() {
+                    let exists = super::run_git_cmd(
+                        repo,
+                        &[
+                            "cat-file",
+                            "-e",
+                            "--end-of-options",
+                            &format!("{base}^{{commit}}"),
+                        ],
+                    )
+                    .is_some();
+                    unreadable.push(if exists {
+                        format!("{place}: git diff failed")
+                    } else {
+                        format!("{place}: base commit {} not found", first_chars(base, 12))
+                    });
+                }
+                diff
+            }
+            None => {
+                let diff = super::run_git_cmd(repo, &["diff", "--stat"]);
+                if diff.is_none() {
+                    unreadable.push(format!("{place}: git diff failed"));
+                }
+                diff
+            }
+        };
+        if porcelain.is_none() {
+            unreadable.push(format!("{place}: git status failed"));
         }
-        let diff = super::run_git_cmd(repo, &args).unwrap_or_default();
         for (out, text) in [(&mut status, porcelain), (&mut stat, diff)] {
-            let text = first_lines(&text, MAX_GIT_LINES);
+            let text = first_lines(&text.unwrap_or_default(), MAX_GIT_LINES);
             if text.trim().is_empty() {
                 continue;
             }
             if named {
-                out.push_str(&format!("{}:\n", repo.display()));
+                out.push_str(&format!("{place}:\n"));
             }
             out.push_str(text.trim_end());
             out.push('\n');
         }
+    }
+    for why in unreadable {
+        stat.push_str(&format!("{UNREADABLE} {why}\n"));
     }
     (status, stat)
 }
@@ -366,13 +423,22 @@ fn spec_label(spec: &ReviewerSpec) -> String {
 }
 
 fn changes_body(facts: &Facts) -> String {
-    let (status, stat) = (facts.status.trim(), facts.diff_stat.trim());
-    if status.is_empty() && stat.is_empty() {
+    let (unread, stat): (Vec<&str>, Vec<&str>) = facts
+        .diff_stat
+        .lines()
+        .partition(|line| line.starts_with(UNREADABLE));
+    let (status, stat) = (facts.status.trim(), stat.join("\n"));
+    let stat = stat.trim();
+    if unread.is_empty() && status.is_empty() && stat.is_empty() {
         return "No changes against the run's base.".to_owned();
     }
     let mut out = String::new();
+    for line in &unread {
+        out.push_str(line);
+        out.push('\n');
+    }
     if !status.is_empty() {
-        out.push_str(&format!("git status --porcelain:\n{status}\n"));
+        out.push_str(&format!("\ngit status --porcelain:\n{status}\n"));
     }
     if !stat.is_empty() {
         out.push_str(&format!(
@@ -714,8 +780,17 @@ mod tests {
             fast: vec![spec("a"), spec("b")],
             strong: vec![spec("c")],
         };
-        let health = [status("a", "exhausted"), status("b", "healthy")];
+        let health = [
+            status("a", "exhausted"),
+            status("b", "healthy"),
+            status("c", "healthy"),
+        ];
         let none: &[String] = &[];
+        // Without health read for an entry, the entry is never picked.
+        assert_eq!(
+            next_candidate(&pools, &[], Tier::Fast, none),
+            Choice::NeedsPerson
+        );
         assert_eq!(
             next_candidate(&pools, &health, Tier::Fast, none),
             Choice::Next(spec("b"))
@@ -789,44 +864,63 @@ mod tests {
         );
     }
 
+    fn git(repo: &std::path::Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.email=t@example.invalid", "-c", "user.name=t"])
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    /// A repository with one commit; answers its root and that commit.
+    fn repo_with_base(repo: &std::path::Path) -> (String, String) {
+        git(repo, &["init", "-q"]);
+        std::fs::write(repo.join("kept.txt"), "one\n").unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-qm", "base"]);
+        let base = super::super::run_git_cmd(repo, &["rev-parse", "HEAD"]).unwrap();
+        let root = super::super::resolve_repo_root(repo).unwrap();
+        (root.display().to_string(), base.trim().to_owned())
+    }
+
+    fn run_in(cwd: &std::path::Path, bases: &[(&str, &str)]) -> Run {
+        let mut run: Run = serde_json::from_value(serde_json::json!({
+            "id": "run-1", "owner": "owner", "created_ms": 1, "task_id": null,
+            "request": {"client_ref": "r", "goal": "Add the files",
+                        "cwd": cwd.to_string_lossy(), "coordinator": "claude",
+                        "model": null, "variant": null},
+        }))
+        .unwrap();
+        for (repo, base) in bases {
+            run.state
+                .base_commits
+                .insert((*repo).to_owned(), (*base).to_owned());
+        }
+        run
+    }
+
+    async fn changes_text(run: &Run) -> (Facts, String) {
+        let facts = gather(&test_state("admin", vec![]), run, "").await;
+        let text = render(&facts, budget_for(None));
+        (facts, text)
+    }
+
     #[tokio::test]
     async fn gather_reads_the_workspace_against_the_runs_base() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
-        let git = |args: &[&str]| {
-            let ok = std::process::Command::new("git")
-                .args(["-c", "user.email=t@example.invalid", "-c", "user.name=t"])
-                .arg("-C")
-                .arg(repo)
-                .args(args)
-                .output()
-                .unwrap()
-                .status
-                .success();
-            assert!(ok, "git {args:?}");
-        };
-        git(&["init", "-q"]);
-        std::fs::write(repo.join("kept.txt"), "one\n").unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-qm", "base"]);
-        let base = super::super::run_git_cmd(repo, &["rev-parse", "HEAD"]).unwrap();
+        let (root, base) = repo_with_base(repo);
         // Committed after the base: only a diff against the base shows it.
         std::fs::write(repo.join("committed.txt"), "two\n").unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-qm", "work"]);
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-qm", "work"]);
         std::fs::write(repo.join("new.txt"), "three\n").unwrap();
-
-        let mut run: Run = serde_json::from_value(serde_json::json!({
-            "id": "run-1", "owner": "owner", "created_ms": 1, "task_id": null,
-            "request": {"client_ref": "r", "goal": "Add the files",
-                        "cwd": repo.to_string_lossy(), "coordinator": "claude",
-                        "model": null, "variant": null},
-        }))
-        .unwrap();
-        let root = super::super::resolve_repo_root(repo).unwrap();
-        run.state
-            .base_commits
-            .insert(root.display().to_string(), base.trim().to_owned());
+        let mut run = run_in(repo, &[(&root, &base)]);
         run.state.items = vec![item("t1", "Add files".into())];
 
         let facts = gather(&test_state("admin", vec![]), &run, "").await;
@@ -839,6 +933,51 @@ mod tests {
             facts.diff_stat
         );
         assert!(!facts.diff_stat.contains("kept.txt"), "{}", facts.diff_stat);
+        assert!(!facts.diff_stat.contains(UNREADABLE), "{}", facts.diff_stat);
         assert_eq!(facts.last_text, None);
+    }
+
+    #[tokio::test]
+    async fn changes_that_cannot_be_read_are_never_shown_as_none() {
+        // A clean repository at its base: no changes, and nothing unread.
+        let dir = tempfile::tempdir().unwrap();
+        let (root, base) = repo_with_base(dir.path());
+        let (facts, text) = changes_text(&run_in(dir.path(), &[(&root, &base)])).await;
+        assert!(
+            facts.status.is_empty() && facts.diff_stat.is_empty(),
+            "{facts:?}"
+        );
+        assert!(!text.contains(UNREADABLE), "{text}");
+
+        // A base commit the repository does not have.
+        let gone = "0123456789abcdef0123456789abcdef01234567";
+        let (_, text) = changes_text(&run_in(dir.path(), &[(&root, gone)])).await;
+        assert!(text.contains(UNREADABLE), "{text}");
+        assert!(text.contains("not found"), "{text}");
+
+        // A directory that is not a repository.
+        let plain = tempfile::tempdir().unwrap();
+        let (_, text) = changes_text(&run_in(plain.path(), &[])).await;
+        assert!(text.contains(UNREADABLE), "{text}");
+
+        // A recorded repository that is gone.
+        let missing = plain.path().join("deleted");
+        let (_, text) = changes_text(&run_in(
+            plain.path(),
+            &[(&missing.to_string_lossy(), &base)],
+        ))
+        .await;
+        assert!(text.contains(UNREADABLE), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_base_that_is_not_a_commit_id_never_reaches_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, _) = repo_with_base(dir.path());
+        let written = dir.path().join("written-by-git");
+        let base = format!("--output={}", written.display());
+        let (_, text) = changes_text(&run_in(dir.path(), &[(&root, &base)])).await;
+        assert!(!written.exists(), "git ran with the stored base");
+        assert!(text.contains(UNREADABLE), "{text}");
     }
 }

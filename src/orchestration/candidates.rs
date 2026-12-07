@@ -102,8 +102,9 @@ pub(crate) fn is_excluded(spec: &ReviewerSpec, exclude: &[String]) -> bool {
 
 /// The entries of `pool` that may be picked now, best first: every `Ok` entry
 /// before every `Low` one, each group in pool order (the owner's order).
-/// Excluded, exhausted and unavailable entries are left out; an entry no probe
-/// has reported on counts as `Ok`. Duplicates keep their first place.
+/// Excluded, exhausted and unavailable entries are left out, and so is an
+/// entry no probe has reported on: missing health is never read as healthy.
+/// Duplicates keep their first place.
 ///
 /// Pure: everything it reads is an argument, so reviewer choice and named
 /// Bots can order their own pools with it.
@@ -123,7 +124,9 @@ pub(crate) fn usable_in_order<'p>(
             continue;
         }
         seen.push(key);
-        let standing = status_of(spec, health).map_or(Health::Ok, CandidateStatus::standing);
+        let Some(standing) = status_of(spec, health).map(CandidateStatus::standing) else {
+            continue;
+        };
         if standing.is_usable() {
             ranked.push((standing, spec));
         }
@@ -140,6 +143,39 @@ pub(crate) fn earliest_reset(pool: &[ReviewerSpec], health: &[CandidateStatus]) 
         .filter(|c| c.standing() == Health::Exhausted)
         .filter_map(|c| c.resets_at_ms)
         .min()
+}
+
+/// How often a remembered sign-in failure of one agent is forgotten.
+const SIGNIN_RECHECK_MS: u64 = 60_000;
+
+/// The owner's sign-in re-check (`POST /api/agents/{kind}/signin-check`),
+/// run on its own for an agent that automatic choice skips: forget the
+/// remembered failure, at most once a minute per agent, so the next probe
+/// reads the agent as usable and the next open asks the agent again (and
+/// remembers the failure anew if it is still signed out). Forgetting only
+/// clears a field; nothing is opened and nothing waits.
+fn recheck_signin_later(
+    agent_id: &str,
+    agent: &dyn crate::agents::ports::agent::AgentPort,
+    now: u64,
+) {
+    static LAST: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> =
+        std::sync::OnceLock::new();
+    let key = agent_id.trim().to_ascii_lowercase();
+    {
+        let mut last = LAST
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last
+            .get(&key)
+            .is_some_and(|at| now.saturating_sub(*at) < SIGNIN_RECHECK_MS)
+        {
+            return;
+        }
+        last.insert(key, now);
+    }
+    agent.forget_signin_failure();
 }
 
 fn candidate_agent_key(spec: &ReviewerSpec) -> String {
@@ -309,6 +345,7 @@ pub(super) async fn check_candidate_quota(
         return Err((format!("agent `{}` is not connected", spec.agent), true));
     };
     if manager.agent().signin_failure().is_some() {
+        recheck_signin_later(&spec.agent, manager.agent().as_ref(), now_ms());
         return Err((
             format!("{} is not signed in on this computer", spec.agent),
             true,
@@ -597,15 +634,28 @@ mod tests {
     use crate::agents::ports::agent::{AgentFuture, AgentPort, FileDiffItem};
     use crate::test_support::{test_state, FakeAgent};
 
-    /// A [`FakeAgent`] that remembers a failed sign-in.
-    struct SignedOut(FakeAgent, Option<u64>);
+    /// A [`FakeAgent`] that remembers a failed sign-in, as an adapter does,
+    /// and counts how often it was told to forget it.
+    struct SignedOut(FakeAgent, Arc<SignIn>);
+
+    #[derive(Default)]
+    struct SignIn {
+        failure: std::sync::Mutex<Option<u64>>,
+        forgets: std::sync::atomic::AtomicUsize,
+    }
 
     impl AgentPort for SignedOut {
         fn kind(&self) -> &'static str {
             self.0.kind()
         }
         fn signin_failure(&self) -> Option<u64> {
+            *self.1.failure.lock().unwrap()
+        }
+        fn forget_signin_failure(&self) {
             self.1
+                .forgets
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *self.1.failure.lock().unwrap() = None;
         }
         fn probe(&self) -> AgentFuture<'_, bool> {
             self.0.probe()
@@ -704,9 +754,12 @@ mod tests {
         }
     }
 
-    async fn probe_claude(signin_failure: Option<u64>) -> CandidateStatus {
+    #[tokio::test]
+    async fn an_agent_that_is_not_signed_in_is_not_healthy() {
         let state = test_state("admin", vec![]);
-        let agent = SignedOut(FakeAgent::new("claude"), signin_failure);
+        let signin = Arc::new(SignIn::default());
+        *signin.failure.lock().unwrap() = Some(1);
+        let agent = SignedOut(FakeAgent::new("claude"), signin.clone());
         let manager = crate::agents::manager::AgentManager::for_test(Arc::new(agent));
         state.agent_runtime.attach_for_test(Arc::new(manager)).await;
         let spec = ReviewerSpec {
@@ -715,19 +768,26 @@ mod tests {
             variant: None,
             machine: None,
         };
-        probe_specs(&state, vec![spec], false).await.remove(0)
-    }
+        let probe = || probe_specs(&state, vec![spec.clone()], false);
+        let forgets = || signin.forgets.load(std::sync::atomic::Ordering::SeqCst);
 
-    #[tokio::test]
-    async fn an_agent_that_is_not_signed_in_is_not_healthy() {
-        let signed_out = probe_claude(Some(1)).await;
+        let signed_out = probe().await.remove(0);
         assert_eq!(signed_out.health, "unavailable");
         assert_eq!(signed_out.standing(), Health::Unavailable);
         assert!(signed_out
             .reason
             .as_deref()
             .is_some_and(|r| r.contains("not signed in")));
-        // The same agent with no failed sign-in is picked.
-        assert!(probe_claude(None).await.is_usable());
+        // Skipping it asked for the re-check, so the next choice sees the
+        // agent as it is now: signed in again, usable.
+        assert_eq!(forgets(), 1);
+        assert!(probe().await.remove(0).is_usable());
+
+        // Still signed out at the next open: remembered again, and not
+        // forgotten again within the minute.
+        *signin.failure.lock().unwrap() = Some(2);
+        assert!(!probe().await.remove(0).is_usable());
+        assert!(!probe().await.remove(0).is_usable());
+        assert_eq!(forgets(), 1);
     }
 }
