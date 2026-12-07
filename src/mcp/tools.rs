@@ -1856,36 +1856,42 @@ impl MuqunMcp {
                 None => None,
             }
             .filter(|running| !running.model_id.trim().is_empty());
-            const UNREAD_MODEL: &str = "\u{0}unread";
-            let unread = request.model.is_none() && running.is_none();
+            // A value that cannot be read is never taken for an allowed one:
+            // the probe carries one no pool entry matches.
+            const UNREAD: &str = "\u{0}unread";
+            let unread_model = request.model.is_none() && running.is_none();
+            let running_variant = running
+                .as_ref()
+                .and_then(|running| running.variant.clone())
+                .filter(|variant| !variant.trim().is_empty());
+            let named_variant = request
+                .variant
+                .clone()
+                .filter(|variant| !variant.trim().is_empty());
+            let unread_variant = named_variant.is_none() && running_variant.is_none();
             if request.agent_id.is_none() {
                 request.agent_id = Some(agent_id);
             }
-            // The warm session keeps its agent and model: the run's pools
-            // only decide whether it may be reached, not what it runs.
-            let (model, variant) = match (&request.model, running) {
-                (Some(model), _) => (Some(model.clone()), request.variant.clone()),
-                (None, Some(running)) => {
-                    let model = if running.provider_id.is_empty() {
-                        running.model_id
-                    } else {
-                        format!("{}/{}", running.provider_id, running.model_id)
-                    };
-                    (Some(model), request.variant.clone().or(running.variant))
-                }
-                // A model that cannot be read is never taken for an allowed
-                // one: the probe carries a model no pool entry matches.
-                (None, None) => (Some(UNREAD_MODEL.to_owned()), request.variant.clone()),
+            // The warm session keeps its agent, model and variant: the run's
+            // pools only decide whether it may be reached, not what it runs.
+            let model = match (&request.model, running) {
+                (Some(model), _) => model.clone(),
+                (None, Some(running)) if running.provider_id.is_empty() => running.model_id,
+                (None, Some(running)) => format!("{}/{}", running.provider_id, running.model_id),
+                (None, None) => UNREAD.to_owned(),
             };
+            let variant = named_variant
+                .or(running_variant)
+                .unwrap_or_else(|| UNREAD.to_owned());
             let mut probe = DelegateRequest {
                 goal: request.goal.clone(),
                 agent_id: request.agent_id.clone(),
-                model,
-                variant,
+                model: Some(model),
+                variant: Some(variant),
                 machine: request.machine.clone(),
                 ..Default::default()
             };
-            let admitted = admission::admit_delegation(
+            let admitted = admission::admit(
                 &self.state,
                 run_caller.as_ref(),
                 caller_parent_asid.as_deref(),
@@ -1897,14 +1903,22 @@ impl MuqunMcp {
             .await;
             let run_id = match admitted {
                 Ok(run_id) => run_id,
-                Err(refusal) if unread && refusal.contains(admission::MODELS_OFFERED) => {
+                Err(admission::Refusal::Pool(admission::PoolRefusal { reason, text }))
+                    if (reason == admission::PoolReason::Model && unread_model)
+                        || (reason == admission::PoolReason::Variant && unread_variant) =>
+                {
+                    let what = if reason == admission::PoolReason::Model {
+                        "model"
+                    } else {
+                        "variant"
+                    };
                     return Ok(invalid(&format!(
-                        "the model of the reused session could not be read, and {refusal}; \
-                         name one of them as model, or delegate without reuse_task_id. \
+                        "the {what} of the reused session could not be read, and {text}; \
+                         name one of them as {what}, or delegate without reuse_task_id. \
                          Nothing was started."
                     )));
                 }
-                Err(refusal) => return Ok(admission_refusal(&refusal)),
+                Err(refusal) => return Ok(admission_refusal(&refusal.into_text())),
             };
             let agent = request.agent_id.clone();
             let auto_approve = self.state.config.allow_remote_auto_approve;
@@ -4963,6 +4977,128 @@ for line in sys.stdin:
                     assert!(!message.contains('\u{0}'), "{body}");
                 }
             }
+        }
+
+        /// A variant an entry binds holds on reuse too: a warm session whose
+        /// variant cannot be read, reused by a call that names none, is
+        /// refused; one running the bound variant is admitted (review M-2).
+        #[tokio::test]
+        async fn a_reused_session_whose_variant_is_unknown_is_refused() {
+            let state = test_state("admin", Vec::new());
+            let mut unknown = FakeAgent::new("opencode").with_sessions(&[(ASID, 1)]);
+            let mut known = FakeAgent::new("codex").with_sessions(&[("codex_new", 1)]);
+            for (agent, variant) in [(&mut unknown, None), (&mut known, Some("high"))] {
+                agent.sessions[0].model = Some(crate::agents::domain::ModelRef {
+                    provider_id: "openai".into(),
+                    model_id: "gpt-6.2-sol".into(),
+                    variant: variant.map(str::to_owned),
+                });
+            }
+            for agent in [unknown, known] {
+                state.agent_runtime.attach_for_test(agent.manager()).await;
+            }
+            let lead = pane_task(&state, "%7").await;
+            let high = |agent: &str| ReviewerSpec {
+                variant: Some("high".into()),
+                ..spec(agent)
+            };
+            store_run(
+                &state,
+                Setup {
+                    lead_task: Some(&lead.0),
+                    lead_asid: None,
+                    agent_pool: vec![high("opencode"), high("codex")],
+                    shepherd_pool: Vec::new(),
+                    reviewer: None,
+                    phase: "coding",
+                    frozen: false,
+                },
+            )
+            .await;
+            let mcp = MuqunMcp::new(state.clone(), session("%7"));
+            for (agent, reused) in [("opencode", false), ("codex", true)] {
+                let first = DelegateArgs {
+                    agent_id: Some(agent.into()),
+                    ..goal("part one")
+                };
+                let (error, _, first) = answer(mcp.tasks_delegate(Parameters(first)).await);
+                assert!(!error, "{first}");
+                let first = TaskId(first["task_id"].as_str().unwrap().into());
+                state
+                    .tasks
+                    .complete(&first, "part one done", Outcome::Done)
+                    .await
+                    .unwrap();
+                let again = DelegateArgs {
+                    reuse_task_id: Some(first.0.clone()),
+                    ..goal("part two")
+                };
+                let (error, _, body) = answer(mcp.tasks_delegate(Parameters(again)).await);
+                assert_eq!(!error, reused, "{agent}: {body}");
+                if !reused {
+                    assert_eq!(body["error"], "invalid_arguments", "{body}");
+                    let message = body["message"].as_str().unwrap_or_default();
+                    assert!(message.contains("variant of the reused session"), "{body}");
+                    assert!(!message.contains('\u{0}'), "{body}");
+                }
+            }
+        }
+
+        /// The "could not be read" refusal follows the reason the pool rule
+        /// gives, not its words: an unread model refused for a variant the
+        /// call named is refused for the variant (review M-1).
+        #[tokio::test]
+        async fn an_unread_model_refused_for_its_named_variant_is_not_called_unreadable() {
+            let state = test_state("admin", Vec::new());
+            state
+                .agent_runtime
+                .attach_for_test(
+                    FakeAgent::new("opencode")
+                        .with_sessions(&[(ASID, 1)])
+                        .manager(),
+                )
+                .await;
+            let lead = pane_task(&state, "%7").await;
+            store_run(
+                &state,
+                Setup {
+                    lead_task: Some(&lead.0),
+                    lead_asid: None,
+                    agent_pool: vec![ReviewerSpec {
+                        variant: Some("high".into()),
+                        ..spec("opencode")
+                    }],
+                    shepherd_pool: Vec::new(),
+                    reviewer: None,
+                    phase: "coding",
+                    frozen: false,
+                },
+            )
+            .await;
+            let mcp = MuqunMcp::new(state.clone(), session("%7"));
+            let first = DelegateArgs {
+                agent_id: Some("opencode".into()),
+                ..goal("part one")
+            };
+            let (error, _, first) = answer(mcp.tasks_delegate(Parameters(first)).await);
+            assert!(!error, "{first}");
+            let first = TaskId(first["task_id"].as_str().unwrap().into());
+            state
+                .tasks
+                .complete(&first, "part one done", Outcome::Done)
+                .await
+                .unwrap();
+            let again = DelegateArgs {
+                reuse_task_id: Some(first.0.clone()),
+                variant: Some("low".into()),
+                ..goal("part two")
+            };
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(again)).await);
+            assert!(error, "{body}");
+            assert_eq!(body["error"], "invalid_arguments", "{body}");
+            let message = body["message"].as_str().unwrap_or_default();
+            assert!(!message.contains("could not be read"), "{body}");
+            assert!(message.contains("high"), "{body}");
         }
 
         /// A warm session reused through `reuse_task_id` is judged by the

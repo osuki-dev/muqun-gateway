@@ -15,11 +15,54 @@ use crate::AppState;
 /// any other `Err` text is a sentence about the arguments (the pool rule).
 pub(crate) const RUN_CLOSED: &str = "run_closed";
 pub(crate) const RUN_PAUSED: &str = "run_paused";
-/// The words of the pool refusal that lists the models a named agent may
-/// run, so a caller can tell that refusal apart.
-pub(crate) const MODELS_OFFERED: &str = "takes only these models in this run's pools";
-
 pub(crate) const BOTS_CANNOT_DELEGATE: &str = "bots_cannot_delegate";
+
+/// Why [`admit`] refused a delegation.
+#[derive(Debug)]
+pub(crate) enum Refusal {
+    /// One of [`RUN_CLOSED`], [`RUN_PAUSED`], [`BOTS_CANNOT_DELEGATE`].
+    Code(&'static str),
+    /// The run's pools do not allow the delegation.
+    Pool(PoolRefusal),
+}
+
+impl Refusal {
+    /// The refusal as [`admit_delegation`] answers it: a code, or a sentence.
+    pub(crate) fn into_text(self) -> String {
+        match self {
+            Self::Code(code) => code.to_owned(),
+            Self::Pool(pool) => pool.text,
+        }
+    }
+}
+
+/// A refusal by the pool rule: which part of the delegation no entry allows,
+/// and the sentence that says so.
+#[derive(Debug)]
+pub(crate) struct PoolRefusal {
+    pub(crate) reason: PoolReason,
+    pub(crate) text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PoolReason {
+    /// Unnamed work that no entry takes.
+    Unplaced,
+    /// The named agent has no entry.
+    Agent,
+    /// The named agent's entries are for other computers.
+    Machine,
+    /// No entry of the agent allows the model.
+    Model,
+    /// An entry allows the model, but none the variant.
+    Variant,
+}
+
+impl PoolRefusal {
+    fn new(reason: PoolReason, text: String) -> Self {
+        Self { reason, text }
+    }
+}
 
 /// Where a caller stands: the run it works in and whether it is its Lead.
 pub(crate) struct Standing {
@@ -145,6 +188,29 @@ pub(crate) async fn admit_delegation(
     spec: &WorkSpec,
     remote: bool,
 ) -> Result<Option<String>, String> {
+    admit(
+        state,
+        caller,
+        caller_asid,
+        parent_task_id,
+        request,
+        spec,
+        remote,
+    )
+    .await
+    .map_err(Refusal::into_text)
+}
+
+/// [`admit_delegation`] with the refusal typed.
+pub(crate) async fn admit(
+    state: &AppState,
+    caller: Option<&RunCaller>,
+    caller_asid: Option<&str>,
+    parent_task_id: Option<&str>,
+    request: &mut crate::tasks::service::DelegateRequest,
+    spec: &WorkSpec,
+    remote: bool,
+) -> Result<Option<String>, Refusal> {
     let Some(standing) = standing(state, caller, caller_asid, parent_task_id).await else {
         return Ok(None);
     };
@@ -155,18 +221,18 @@ pub(crate) async fn admit_delegation(
     // credentials are revoked, and a session recorded as a Bot attempt of a
     // run stays unable to delegate.
     if attention::finished(run) {
-        return Err(RUN_CLOSED.into());
+        return Err(Refusal::Code(RUN_CLOSED));
     }
     if frozen(run) {
-        return Err(RUN_PAUSED.into());
+        return Err(Refusal::Code(RUN_PAUSED));
     }
     if !standing.lead {
-        return Err(BOTS_CANNOT_DELEGATE.into());
+        return Err(Refusal::Code(BOTS_CANNOT_DELEGATE));
     }
     let here = Here::of(state);
     let tier = spec.tier.unwrap_or_default();
     apply_pool_defaults_for_tier(run, &here, request, remote, tier);
-    pool_rule(run, &here, request, remote)?;
+    pool_rule(run, &here, request, remote).map_err(Refusal::Pool)?;
     Ok(Some(run.id.clone()))
 }
 
@@ -399,7 +465,9 @@ impl Here {
 
     fn is(&self, machine: &str) -> bool {
         let machine = machine.trim();
-        if machine.is_empty() {
+        // No real name is blank or carries a control character (such as the
+        // NUL the placeholders below are made of).
+        if machine.is_empty() || machine.chars().any(char::is_control) {
             return false;
         }
         if crate::fleet::peers::reserved_name(machine) {
@@ -514,7 +582,7 @@ fn pool_rule(
     here: &Here,
     request: &mut crate::tasks::service::DelegateRequest,
     remote: bool,
-) -> Result<(), String> {
+) -> Result<(), PoolRefusal> {
     let entries: Vec<&ReviewerSpec> = run
         .request
         .agent_pool
@@ -541,12 +609,9 @@ fn pool_rule(
         if run.request.agent_pool.is_empty() && run.request.shepherd_pool.is_empty() {
             return Ok(());
         }
-        return Err(unplaced(
-            &entries,
-            here,
-            remote,
-            machine,
-            request.model.as_deref(),
+        return Err(PoolRefusal::new(
+            PoolReason::Unplaced,
+            unplaced(&entries, here, remote, machine, request.model.as_deref()),
         ));
     };
     let of_agent: Vec<&ReviewerSpec> = entries
@@ -555,8 +620,9 @@ fn pool_rule(
         .filter(|spec| canonical_agent(&spec.agent) == named)
         .collect();
     if of_agent.is_empty() {
-        return Err(format!(
-            "agent `{named}` is not in this run's pools; delegate to one of: {allowed}"
+        return Err(PoolRefusal::new(
+            PoolReason::Agent,
+            format!("agent `{named}` is not in this run's pools; delegate to one of: {allowed}"),
         ));
     }
     let placed: Vec<&ReviewerSpec> = of_agent
@@ -572,25 +638,47 @@ fn pool_rule(
                 bound => bound.name(),
             })
             .collect();
-        return Err(format!(
-            "agent `{named}` runs for this run only on: {}",
-            places.join(", ")
+        return Err(PoolRefusal::new(
+            PoolReason::Machine,
+            format!(
+                "agent `{named}` runs for this run only on: {}",
+                places.join(", ")
+            ),
         ));
     }
     let model = normalized_opt(request.model.as_deref());
     let variant = normalized_opt(request.variant.as_deref());
-    let fits = placed.iter().copied().find(|spec| {
-        let model_ok = match (normalized_opt(spec.model.as_deref()), model) {
-            (Some(only), Some(asked)) => model_id_matches(only, asked),
-            _ => true,
-        };
-        let variant_ok = match (normalized_opt(spec.variant.as_deref()), variant) {
-            (Some(only), Some(asked)) => only.eq_ignore_ascii_case(asked),
-            _ => true,
-        };
-        model_ok && variant_ok
-    });
+    let model_ok = |spec: &ReviewerSpec| match (normalized_opt(spec.model.as_deref()), model) {
+        (Some(only), Some(asked)) => model_id_matches(only, asked),
+        _ => true,
+    };
+    let variant_ok = |spec: &ReviewerSpec| match (normalized_opt(spec.variant.as_deref()), variant)
+    {
+        (Some(only), Some(asked)) => only.eq_ignore_ascii_case(asked),
+        _ => true,
+    };
+    let fits = placed
+        .iter()
+        .copied()
+        .find(|spec| model_ok(spec) && variant_ok(spec));
     let Some(fits) = fits else {
+        if placed.iter().any(|spec| model_ok(spec)) {
+            let mut offered: Vec<&str> = Vec::new();
+            for spec in placed.iter().filter(|spec| model_ok(spec)) {
+                if let Some(variant) = normalized_opt(spec.variant.as_deref()) {
+                    if !offered.contains(&variant) {
+                        offered.push(variant);
+                    }
+                }
+            }
+            return Err(PoolRefusal::new(
+                PoolReason::Variant,
+                format!(
+                    "agent `{named}` takes only these variants in this run's pools: {}",
+                    offered.join(", ")
+                ),
+            ));
+        }
         let offered: Vec<String> = placed
             .iter()
             .filter_map(|spec| {
@@ -601,9 +689,12 @@ fn pool_rule(
                 })
             })
             .collect();
-        return Err(format!(
-            "agent `{named}` {MODELS_OFFERED}: {}",
-            offered.join(", ")
+        return Err(PoolRefusal::new(
+            PoolReason::Model,
+            format!(
+                "agent `{named}` takes only these models in this run's pools: {}",
+                offered.join(", ")
+            ),
         ));
     };
     request.agent_id = Some(named);
@@ -627,7 +718,7 @@ pub(crate) async fn apply_worker_pool_defaults(
 ) -> Result<(), String> {
     if let Ok(Some(run)) = store::latest_for_caller(db, caller_asid, parent_task_id).await {
         apply_worker_pool_defaults_from_run(&run, request, remote);
-        pool_rule(&run, &Here::default(), request, remote)?;
+        pool_rule(&run, &Here::default(), request, remote).map_err(|refusal| refusal.text)?;
     }
     Ok(())
 }
@@ -854,6 +945,18 @@ mod admission_tests {
             ..here
         };
         assert_eq!(shadowed.bound(&on("studio")), Bound::Peer("studio"));
+    }
+
+    /// An entry whose machine is a NUL is never this computer, not even one
+    /// whose server id and label are empty (review M-3).
+    #[test]
+    fn a_nul_machine_never_binds_an_entry_to_this_computer() {
+        let nul = ReviewerSpec {
+            machine: Some("\u{0}".into()),
+            ..opencode()
+        };
+        assert_eq!(Here::default().bound(&nul), Bound::Peer("\u{0}"));
+        assert!(!Here::default().bound(&nul).allows(false, None));
     }
 
     fn caller(run_id: &str, role: Role) -> RunCaller {
