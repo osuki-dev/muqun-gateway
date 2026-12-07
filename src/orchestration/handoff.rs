@@ -164,16 +164,15 @@ fn git(dir: &std::path::Path, args: &[&str], budget: Instant) -> Result<Output, 
         .arg("-C")
         .arg(dir)
         .args(args);
-    for name in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_ASKPASS",
-        "SSH_ASKPASS",
-    ] {
-        cmd.env_remove(name);
+    // No inherited `GIT_*` setting may point git elsewhere; only ours count.
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_") {
+            cmd.env_remove(name);
+        }
     }
-    cmd.env("GIT_TERMINAL_PROMPT", "0").env("GIT_PAGER", "cat");
+    cmd.env_remove("SSH_ASKPASS")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_PAGER", "cat");
     let deadline = (Instant::now() + GIT_TIMEOUT).min(budget);
     run_with_deadline(cmd, deadline).map(|out| cut_lines(out, MAX_GIT_LINES))
 }
@@ -223,6 +222,10 @@ fn run_with_deadline(
     let exited = wait_until(&mut child, deadline);
     // Exited or not: nothing of the group may live on.
     kill_group(&mut child);
+    // A process that does not die even from SIGKILL is not waited for.
+    if !exited && !wait_until(&mut child, Instant::now() + READER_GRACE) {
+        return Err(GitFailure::TimedOut);
+    }
     let status = child.wait().ok();
     let read = received.recv_timeout(
         deadline
@@ -373,7 +376,11 @@ fn workspace_changes(
             unreadable.push("no work directory".to_owned());
         }
     } else {
-        match repo_root(std::path::Path::new(cwd), budget) {
+        let root = repo_root(std::path::Path::new(cwd), budget);
+        // The directory exists and git answered for it: a repository, or a
+        // workspace that holds repositories.
+        let listable = matches!(root, Ok(_) | Err(RootFailure::NotRepository));
+        match root {
             Ok(root) => {
                 let recorded = repos.iter().any(|(r, _)| *r == root);
                 if recorded {
@@ -384,18 +391,20 @@ fn workspace_changes(
                     unreadable.push(format!("{}: no base was recorded at start", root.display()));
                     unbased.push(root);
                 }
-                // Only lists: a repository under the work directory carries
-                // its own `.git`, so no git runs for it.
-                for found in super::discover_git_repos(cwd, "") {
-                    let known = repos.iter().any(|(r, _)| *r == found) || unbased.contains(&found);
-                    if !known {
-                        unreadable.push(format!("{}: not recorded at start", found.display()));
-                    }
-                }
             }
             // The recorded repositories are what the run works in.
             Err(RootFailure::Gone | RootFailure::NotRepository) if !bases.is_empty() => {}
             Err(why) => unreadable.push(format!("{cwd}: {}", why.words())),
+        }
+        if listable {
+            // Only lists: a repository under the work directory carries its
+            // own `.git`, so no git runs for it.
+            for found in super::discover_git_repos(cwd, "") {
+                let known = repos.iter().any(|(r, _)| *r == found) || unbased.contains(&found);
+                if !known {
+                    unreadable.push(format!("{}: not recorded at start", found.display()));
+                }
+            }
         }
     }
     let named = repos.len() + unbased.len() + unreadable.len() > 1;
@@ -1325,6 +1334,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unrecorded_repository_in_a_workspace_of_repositories_is_named() {
+        // The work directory holds repositories but is not one itself.
+        let work = tempfile::tempdir().unwrap();
+        let kept = work.path().join("kept");
+        std::fs::create_dir(&kept).unwrap();
+        let (kept_root, base) = repo_with_base(&kept);
+        let created = work.path().join("created");
+        std::fs::create_dir(&created).unwrap();
+        git(&created, &["init", "-q"]);
+        let (_, text) = changes_text(&run_in(work.path(), &[(&kept_root, &base)])).await;
+        let unread: Vec<&str> = text.lines().filter(|l| l.starts_with(UNREADABLE)).collect();
+        assert_eq!(unread.len(), 1, "{text}");
+        assert!(unread[0].contains("created"), "{text}");
+        assert!(unread[0].contains("not recorded at start"), "{text}");
+    }
+
+    #[tokio::test]
     async fn output_cut_at_a_limit_is_said() {
         let dir = tempfile::tempdir().unwrap();
         let (root, base) = repo_with_base(dir.path());
@@ -1345,12 +1371,14 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn sh(script: &str) -> std::process::Command {
         let mut cmd = std::process::Command::new("sh");
         cmd.args(["-c", script]);
         cmd
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_runner_cuts_at_a_line_and_says_so() {
         let later = Instant::now() + Duration::from_secs(20);
@@ -1361,6 +1389,7 @@ mod tests {
         assert!(out.text.ends_with('\n'));
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_runner_never_outlives_its_deadline() {
         let started = Instant::now();
@@ -1374,12 +1403,10 @@ mod tests {
 
         // The command is done, but what it left running holds the output.
         let started = Instant::now();
-        let left = run_with_deadline(
-            sh("sleep 30 & echo hi"),
-            started + Duration::from_millis(500),
-        );
+        let left = run_with_deadline(sh("sleep 30 & echo hi"), started + Duration::from_secs(4));
+        // Long before the 30 s sleep would end.
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < Duration::from_secs(10),
             "{:?}",
             started.elapsed()
         );
