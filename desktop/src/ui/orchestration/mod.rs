@@ -40,6 +40,8 @@ mod items_view;
 mod live;
 mod page;
 mod prefs;
+mod record_view;
+mod scheduling_view;
 mod settings_view;
 mod window;
 mod wire;

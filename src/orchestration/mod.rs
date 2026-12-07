@@ -12,6 +12,7 @@ pub(crate) mod quality;
 pub mod router;
 mod routes;
 pub(crate) mod schedule;
+pub(crate) mod scheduling;
 pub(crate) mod settings;
 mod store;
 #[cfg(test)]
