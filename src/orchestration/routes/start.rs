@@ -256,11 +256,24 @@ pub(super) async fn start(
             }
         }
     }
+    // A briefing given inside an earlier prompt stays in the conversation, so a
+    // later run in that session skips it. One given as the session's
+    // instruction does not survive: the instruction is dropped when its task
+    // ends and replaced by the next task's, so that Lead is briefed every run.
+    let briefed_by_instruction = crate::mcp::inject::enabled(&state.config)
+        && state
+            .agent_runtime
+            .manager_for_agent(&effective_coder.agent)
+            .await
+            .is_some_and(|manager| {
+                let agent = manager.agent();
+                agent.takes_session_instructions() && !agent.task_sentence_in_prompt()
+            });
     let already_briefed = match effective_asid.as_deref() {
-        Some(asid) => store::session_has_run(&state.db, asid)
+        Some(asid) if !briefed_by_instruction => store::session_has_run(&state.db, asid)
             .await
             .unwrap_or(false),
-        None => false,
+        _ => false,
     };
     let (reserved, fresh) = store::reserve(&state.db, owner.clone(), request.clone())
         .await
