@@ -132,7 +132,7 @@ fn marker_line(line: &str) -> Option<(usize, Marker)> {
             let at_start = !before.chars().any(char::is_alphanumeric);
             let previous = before.chars().next_back();
             // ASCII only: text in a script without spaces runs into the
-            // marker ("已完成MUQUN_TASK_DONE: …") and still counts.
+            // marker (CJK text directly followed by "MUQUN_TASK_DONE: …") and still counts.
             let in_word = previous.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
             let quoted = previous.is_some_and(|c| matches!(c, '`' | '"' | '\'' | '“' | '‘'));
             at_start || !(in_word || quoted)

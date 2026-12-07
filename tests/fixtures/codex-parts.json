@@ -36,12 +36,12 @@
     "type": "text"
   },
   {
-    "fallback_text": "› 看看 kit-pro 是否能够运行",
+    "fallback_text": "› check whether kit-pro runs",
     "range": {
       "end": 20,
       "start": 20
     },
-    "text": "看看 kit-pro 是否能够运行",
+    "text": "check whether kit-pro runs",
     "type": "prompt"
   },
   {
@@ -54,8 +54,8 @@
     "type": "text"
   },
   {
-    "fallback_text": "• 我先快速确认仓库里与 kit-pro 相关的启动入口和依赖配置，先看能否直接运行或启动。先做最小范围探测。",
-    "markdown": "我先快速确认仓库里与 kit-pro 相关的启动入口和依赖配置，先看能否直接运行或启动。先做最小范围探测。",
+    "fallback_text": "• First I'll quickly confirm the kit-pro start entry points and dependency config in the repo, to see whether it runs or starts directly. Smallest probe first.",
+    "markdown": "First I'll quickly confirm the kit-pro start entry points and dependency config in the repo, to see whether it runs or starts directly. Smallest probe first.",
     "range": {
       "end": 26,
       "start": 26
@@ -91,8 +91,8 @@
     "type": "text"
   },
   {
-    "fallback_text": "• 我看到了 kit-pro 目录。接下来我会检查它的启动配置（package.json / 可执行脚本）并尝试执行快速运行校验。",
-    "markdown": "我看到了 kit-pro 目录。接下来我会检查它的启动配置（package.json / 可执行脚本）并尝试执行快速运行校验。",
+    "fallback_text": "• I see the kit-pro directory. Next I'll check its start config (package.json / executable scripts) and try a quick run check.",
+    "markdown": "I see the kit-pro directory. Next I'll check its start config (package.json / executable scripts) and try a quick run check.",
     "range": {
       "end": 37,
       "start": 37
@@ -125,8 +125,8 @@
     "type": "text"
   },
   {
-    "fallback_text": "• 我先确认了仓库结构和脚本，接下来执行一次“最小可验证”检查（非完整构建）看看是否能至少通过类型与可执行链路。",
-    "markdown": "我先确认了仓库结构和脚本，接下来执行一次“最小可验证”检查（非完整构建）看看是否能至少通过类型与可执行链路。",
+    "fallback_text": "• I've confirmed the repo layout and scripts; next I'll run one \"minimal verifiable\" check (not a full build) to see whether at least the types and the executable chain pass.",
+    "markdown": "I've confirmed the repo layout and scripts; next I'll run one \"minimal verifiable\" check (not a full build) to see whether at least the types and the executable chain pass.",
     "range": {
       "end": 45,
       "start": 45
@@ -194,8 +194,8 @@
     "type": "text"
   },
   {
-    "fallback_text": "• check-types 和 build 都已通过，我再确认 dev:shopify 的具体脚本，看看是否需要额外环境变量后才能启动。",
-    "markdown": "check-types 和 build 都已通过，我再确认 dev:shopify 的具体脚本，看看是否需要额外环境变量后才能启动。",
+    "fallback_text": "• check-types and build both pass. Now I'll confirm the exact dev:shopify script, to see whether it needs extra environment variables before it can start.",
+    "markdown": "check-types and build both pass. Now I'll confirm the exact dev:shopify script, to see whether it needs extra environment variables before it can start.",
     "range": {
       "end": 66,
       "start": 66
@@ -246,8 +246,8 @@
     "type": "text"
   },
   {
-    "fallback_text": "• 已检查，kit-pro 这边基础可运行链路是通的。\n\n  检查结果如下（在 /Users/okk/.osuki/kit-pro）：\n\n  1. bun run check-types ✅\n      - turbo check-types 在 @osuki-dev/shopify-api 和 shopify-app-kit 两个包都通过了。\n\n  2. bun run build ✅\n      - turbo build 正常执行，至少 @osuki-dev/shopify-api 的 build 可执行（tsc --noEmit）。\n\n  3. bun run -F shopify-app-kit dev -- --help ✅\n      - shopify-app-kit 的 dev 命令（expo start ...）可正常调用到 CLI 并返回帮助信息，说明启动脚本本身是可用的。\n\n  结论：kit-pro 的开发入口和编译链路没有明显损坏，可被“运行”；如果你要判断完整本地启动体验，还需实际跑 bun run\n  dev:shopify，那会进入常驻的 Metro 服务（通常还会受到本地设备、模拟器、环境变量等影响）。\n\n  如果你要，我可以下一步直接帮你检查 bun run dev:shopify 的实际启动日志（以及可能缺失的环境变量）。",
-    "markdown": "已检查，kit-pro 这边基础可运行链路是通的。\n\n检查结果如下（在 /Users/okk/.osuki/kit-pro）：\n\n1. bun run check-types ✅\n    - turbo check-types 在 @osuki-dev/shopify-api 和 shopify-app-kit 两个包都通过了。\n\n2. bun run build ✅\n    - turbo build 正常执行，至少 @osuki-dev/shopify-api 的 build 可执行（tsc --noEmit）。\n\n3. bun run -F shopify-app-kit dev -- --help ✅\n    - shopify-app-kit 的 dev 命令（expo start ...）可正常调用到 CLI 并返回帮助信息，说明启动脚本本身是可用的。\n\n结论：kit-pro 的开发入口和编译链路没有明显损坏，可被“运行”；如果你要判断完整本地启动体验，还需实际跑 bun run\ndev:shopify，那会进入常驻的 Metro 服务（通常还会受到本地设备、模拟器、环境变量等影响）。\n\n如果你要，我可以下一步直接帮你检查 bun run dev:shopify 的实际启动日志（以及可能缺失的环境变量）。",
+    "fallback_text": "• Checked: the basic run chain on the kit-pro side works.\n\n  Results (in /Users/okk/.osuki/kit-pro):\n\n  1. bun run check-types ✅\n      - turbo check-types passed in both packages, @osuki-dev/shopify-api and shopify-app-kit.\n\n  2. bun run build ✅\n      - turbo build ran normally; at least the @osuki-dev/shopify-api build runs (tsc --noEmit).\n\n  3. bun run -F shopify-app-kit dev -- --help ✅\n      - the shopify-app-kit dev command (expo start ...) reaches the CLI and returns its help, so the start script itself works.\n\n  Conclusion: kit-pro's dev entry and build chain show no obvious damage and it can \"run\"; to judge the full local start-up you still need to actually run bun run\n  dev:shopify, which enters the long-running Metro service (usually also affected by local devices, simulators, environment variables and so on).\n\n  If you like, next I can check the actual start-up log of bun run dev:shopify for you (and any missing environment variables).",
+    "markdown": "Checked: the basic run chain on the kit-pro side works.\n\nResults (in /Users/okk/.osuki/kit-pro):\n\n1. bun run check-types ✅\n    - turbo check-types passed in both packages, @osuki-dev/shopify-api and shopify-app-kit.\n\n2. bun run build ✅\n    - turbo build ran normally; at least the @osuki-dev/shopify-api build runs (tsc --noEmit).\n\n3. bun run -F shopify-app-kit dev -- --help ✅\n    - the shopify-app-kit dev command (expo start ...) reaches the CLI and returns its help, so the start script itself works.\n\nConclusion: kit-pro's dev entry and build chain show no obvious damage and it can \"run\"; to judge the full local start-up you still need to actually run bun run\ndev:shopify, which enters the long-running Metro service (usually also affected by local devices, simulators, environment variables and so on).\n\nIf you like, next I can check the actual start-up log of bun run dev:shopify for you (and any missing environment variables).",
     "range": {
       "end": 96,
       "start": 80
@@ -291,17 +291,17 @@
     "type": "text"
   },
   {
-    "fallback_text": "› 看看 kit-pro 是否能够运行",
+    "fallback_text": "› check whether kit-pro runs",
     "range": {
       "end": 124,
       "start": 124
     },
-    "text": "看看 kit-pro 是否能够运行",
+    "text": "check whether kit-pro runs",
     "type": "prompt"
   },
   {
-    "fallback_text": "• 我再补一次实际启动链路验证（不做完整开发环境部署，只启动几秒看是否能拉起 Expo 进程，确认命令可执行且不会卡在脚本层错\n  误）。",
-    "markdown": "我再补一次实际启动链路验证（不做完整开发环境部署，只启动几秒看是否能拉起 Expo 进程，确认命令可执行且不会卡在脚本层错\n误）。",
+    "fallback_text": "• I'll add one real start-chain check (no full dev environment deploy; start for a few seconds to see whether the Expo process comes up, confirming the command runs and does not stall on script-level err\n  ors).",
+    "markdown": "I'll add one real start-chain check (no full dev environment deploy; start for a few seconds to see whether the Expo process comes up, confirming the command runs and does not stall on script-level err\nors).",
     "range": {
       "end": 128,
       "start": 127
@@ -352,8 +352,8 @@
     "type": "text"
   },
   {
-    "fallback_text": "• 我找到了阻断点：dev 启动被占用端口和交互提示挡住了。我再用固定端口复测一次，确认是否还能继续往下启动。",
-    "markdown": "我找到了阻断点：dev 启动被占用端口和交互提示挡住了。我再用固定端口复测一次，确认是否还能继续往下启动。",
+    "fallback_text": "• I found the blocker: dev start-up is held up by a port in use and an interactive prompt. I'll retest once with a fixed port to confirm whether it gets further.",
+    "markdown": "I found the blocker: dev start-up is held up by a port in use and an interactive prompt. I'll retest once with a fixed port to confirm whether it gets further.",
     "range": {
       "end": 145,
       "start": 145
@@ -404,8 +404,8 @@
     "type": "text"
   },
   {
-    "fallback_text": "• 我也检查了 shopify-api 的 dev 命令，它目前会直接启动服务端口，当前会话我还没结束。再过一会儿我会停掉它并给你完整判\n  断。",
-    "markdown": "我也检查了 shopify-api 的 dev 命令，它目前会直接启动服务端口，当前会话我还没结束。再过一会儿我会停掉它并给你完整判\n断。",
+    "fallback_text": "• I also checked the shopify-api dev command; it currently starts the service port directly, and this session is not over yet. In a moment I'll stop it and give you the full verd\n  ict.",
+    "markdown": "I also checked the shopify-api dev command; it currently starts the service port directly, and this session is not over yet. In a moment I'll stop it and give you the full verd\nict.",
     "range": {
       "end": 163,
       "start": 162
@@ -446,8 +446,8 @@
     "type": "text"
   },
   {
-    "fallback_text": "• 可以，kit-pro 可以运行，但你当前环境里有一个启动前置问题。\n\n  - 我已做了链路验证：\n      1. bun run check-types ✅（通过）\n      2. bun run build ✅（通过）\n      3. bun run dev:shopify 在当前环境会报：\n         Port 8081 is running ... 且 Input is required（因为非交互模式下不能选择 8082）\n\n      4. 改用固定端口后（bun run -F shopify-app-kit dev -- --host localhost --port 8082）启动日志显示已进入 Starting\n         Metro Bundler、Waiting on http://localhost:8082，说明启动链路正常\n\n      5. bun run -F @osuki-dev/shopify-api dev 可启动（表示后端服务端脚本也可用）\n\n  结论：kit-pro 本身可运行；你现在的阻塞点是端口占用/非交互端口确认，不是代码坏了。\n\n  要正常启动：\n\n  1. 先停止占用 8081 的进程，或直接用 --port 8082\n  2. 在两个终端分别跑\n      - bun run dev:shopify（或 --port 8082）\n      - bun run -F @osuki-dev/shopify-api dev",
-    "markdown": "可以，kit-pro 可以运行，但你当前环境里有一个启动前置问题。\n\n- 我已做了链路验证：\n    1. bun run check-types ✅（通过）\n    2. bun run build ✅（通过）\n    3. bun run dev:shopify 在当前环境会报：\n       Port 8081 is running ... 且 Input is required（因为非交互模式下不能选择 8082）\n\n    4. 改用固定端口后（bun run -F shopify-app-kit dev -- --host localhost --port 8082）启动日志显示已进入 Starting\n       Metro Bundler、Waiting on http://localhost:8082，说明启动链路正常\n\n    5. bun run -F @osuki-dev/shopify-api dev 可启动（表示后端服务端脚本也可用）\n\n结论：kit-pro 本身可运行；你现在的阻塞点是端口占用/非交互端口确认，不是代码坏了。\n\n要正常启动：\n\n1. 先停止占用 8081 的进程，或直接用 --port 8082\n2. 在两个终端分别跑\n    - bun run dev:shopify（或 --port 8082）\n    - bun run -F @osuki-dev/shopify-api dev",
+    "fallback_text": "• Yes, kit-pro can run, but your current environment has one start-up precondition problem.\n\n  - I have verified the chain:\n      1. bun run check-types ✅ (passed)\n      2. bun run build ✅ (passed)\n      3. bun run dev:shopify in the current environment reports:\n         Port 8081 is running ... and Input is required (because 8082 cannot be chosen in non-interactive mode)\n\n      4. After switching to a fixed port (bun run -F shopify-app-kit dev -- --host localhost --port 8082) the start log shows it reached Starting\n         Metro Bundler, Waiting on http://localhost:8082, so the start chain is fine\n\n      5. bun run -F @osuki-dev/shopify-api dev starts (so the backend server script works too)\n\n  Conclusion: kit-pro itself runs; your current blocker is the port in use / non-interactive port confirmation, not broken code.\n\n  To start normally:\n\n  1. First stop the process holding 8081, or use --port 8082 directly\n  2. In two terminals, run\n      - bun run dev:shopify (or --port 8082)\n      - bun run -F @osuki-dev/shopify-api dev",
+    "markdown": "Yes, kit-pro can run, but your current environment has one start-up precondition problem.\n\n- I have verified the chain:\n    1. bun run check-types ✅ (passed)\n    2. bun run build ✅ (passed)\n    3. bun run dev:shopify in the current environment reports:\n       Port 8081 is running ... and Input is required (because 8082 cannot be chosen in non-interactive mode)\n\n    4. After switching to a fixed port (bun run -F shopify-app-kit dev -- --host localhost --port 8082) the start log shows it reached Starting\n       Metro Bundler, Waiting on http://localhost:8082, so the start chain is fine\n\n    5. bun run -F @osuki-dev/shopify-api dev starts (so the backend server script works too)\n\nConclusion: kit-pro itself runs; your current blocker is the port in use / non-interactive port confirmation, not broken code.\n\nTo start normally:\n\n1. First stop the process holding 8081, or use --port 8082 directly\n2. In two terminals, run\n    - bun run dev:shopify (or --port 8082)\n    - bun run -F @osuki-dev/shopify-api dev",
     "range": {
       "end": 193,
       "start": 173

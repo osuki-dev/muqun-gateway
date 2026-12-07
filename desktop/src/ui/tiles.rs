@@ -3722,7 +3722,7 @@ mod tests {
         // Populate left tile (currently focused) with a queued message, staged file, and image pill.
         s.queue.push(InboxItem {
             id: "q-left-1".into(),
-            text: "[Image #1] 样式统一一下那个 auto-approve".into(),
+            text: "[Image #1] make that auto-approve style consistent".into(),
             steer: true,
             files: vec![QueuedFile {
                 name: "shot.jpg".into(),

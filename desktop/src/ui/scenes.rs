@@ -1276,7 +1276,7 @@ fn base_scenes() -> &'static [Scene] {
                     "u1",
                     TimelineRole::User,
                     AgentPart::Text {
-                        text: "检查一下 Antigravity read_file、Codex image_view 和文件卡片的统一渲染效果。".into(),
+                        text: "Check how Antigravity read_file, Codex image_view and the file cards render now that they are unified.".into(),
                     },
                 ),
                 item(
@@ -1395,7 +1395,7 @@ fn base_scenes() -> &'static [Scene] {
                     "a1",
                     TimelineRole::Assistant,
                     AgentPart::Text {
-                        text: "所有 Agent 读取图片与文件现在统一走卡片渲染，不再展示原始 JSON 字段。".into(),
+                        text: "Every agent's image and file reads now render as cards, with no raw JSON fields shown.".into(),
                     },
                 ),
             ];

@@ -1788,14 +1788,9 @@ mod tests {
 
     #[test]
     fn a_codex_prompt_is_the_users_line_and_the_working_line_is_status() {
-        let parts = codex(
-            "\u{203a} \u{770b}\u{770b} kit-pro \u{662f}\u{5426}\u{80fd}\u{591f}\u{8fd0}\u{884c}\n",
-        );
+        let parts = codex("\u{203a} check whether kit-pro runs\n");
         assert_eq!(kinds(&parts), ["prompt"]);
-        assert_eq!(
-            parts[0].to_json()["text"],
-            "\u{770b}\u{770b} kit-pro \u{662f}\u{5426}\u{80fd}\u{591f}\u{8fd0}\u{884c}"
-        );
+        assert_eq!(parts[0].to_json()["text"], "check whether kit-pro runs");
         // Herdr's codex manifest matches the live line as `[•◦] Working (…)`.
         // `◦` is the status glyph here; `•` is already the block opener, so that
         // spelling degrades to text rather than being read as a tool.
@@ -1837,14 +1832,14 @@ mod tests {
     fn an_opencode_gutter_is_one_prompt_and_not_a_prompt_per_row() {
         let parts = opencode(concat!(
             "  \u{2503}\n",
-            "  \u{2503}  kit \u{7ec4}\u{4ef6}\u{5462}\u{6709}\u{54ea}\u{4e9b}？\n",
-            "  \u{2503}  \u{662f}\u{5426}\u{5b8c}\u{6574}\u{4e86}\n",
+            "  \u{2503}  what kit components are there?\n",
+            "  \u{2503}  are they complete\n",
             "  \u{2503}\n",
         ));
         assert_eq!(kinds(&parts), ["prompt"]);
         assert_eq!(
             parts[0].to_json()["text"],
-            "kit \u{7ec4}\u{4ef6}\u{5462}\u{6709}\u{54ea}\u{4e9b}？\n\u{662f}\u{5426}\u{5b8c}\u{6574}\u{4e86}"
+            "what kit components are there?\nare they complete"
         );
         // The gutter rows the widget drew are still somebody's fallback.
         assert_eq!(parts[0].fallback_text().lines().count(), 4);
@@ -2158,7 +2153,7 @@ mod tests {
             "",
             "✻ Waiting for 2 background agents to finish",
             "",
-            "❯ 做好了没",
+            "❯ done yet",
             "",
             "✻ Channeling… (7m 6s · ↓ 3.5k tokens)",
             "",
@@ -2209,7 +2204,7 @@ mod tests {
         // The live area, the sent prompt and both banners are kept.
         for kept in [
             "✻ Inferring… (32s)",
-            "❯ 做好了没",
+            "❯ done yet",
             "✻ Waiting for 2 background agents to finish",
             "✻ Waiting for 3 background agents to finish",
             "● Agent \"App\" finished · 11m 13s",

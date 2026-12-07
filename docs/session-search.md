@@ -21,7 +21,7 @@ Authorization: Bearer <device token>
 | `directory` | absolute; sessions in this directory or below it                      |
 
 `q` is split on whitespace; every term must match, each as a
-case-insensitive substring. There is no word segmentation, so `数据库`,
+case-insensitive substring. There is no word segmentation, so a Chinese word,
 `テスト` and `ser mod` all match inside longer text. Terms of three or more
 characters use the trigram index; shorter ones (a two-character Chinese word)
 are matched by scanning the rows the other terms selected, or all rows newest

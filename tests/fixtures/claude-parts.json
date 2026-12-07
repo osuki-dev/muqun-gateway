@@ -1,11 +1,11 @@
 [
   {
-    "fallback_text": "❯ 把 parts 规范器接上，跑一遍测试\n  然后把结果发我",
+    "fallback_text": "❯ hook up the parts normalizer and run the tests\n  then send me the results",
     "range": {
       "end": 1,
       "start": 0
     },
-    "text": "把 parts 规范器接上，跑一遍测试\n然后把结果发我",
+    "text": "hook up the parts normalizer and run the tests\nthen send me the results",
     "type": "prompt"
   },
   {
@@ -19,8 +19,8 @@
     "type": "status"
   },
   {
-    "fallback_text": "⏺ 先看现在的读取路径，再补字典。",
-    "markdown": "先看现在的读取路径，再补字典。",
+    "fallback_text": "⏺ First the current read path, then the dictionary.",
+    "markdown": "First the current read path, then the dictionary.",
     "range": {
       "end": 5,
       "start": 5
@@ -145,8 +145,8 @@
     "type": "tool-block"
   },
   {
-    "fallback_text": "⏺ 修好了，测试全绿：\n\n  - 字典单测覆盖每类 part 的正反例;\n  - fixture 快照钉住两家 agent 的输出形状。\n\n  要我把端点也接上吗？",
-    "markdown": "修好了，测试全绿：\n\n- 字典单测覆盖每类 part 的正反例;\n- fixture 快照钉住两家 agent 的输出形状。\n\n要我把端点也接上吗？",
+    "fallback_text": "⏺ Fixed, the tests are all green:\n\n  - dictionary unit tests cover a positive and a negative case for every part;\n  - fixture snapshots pin the output shape of both agents.\n\n  Shall I wire up the endpoint too?",
+    "markdown": "Fixed, the tests are all green:\n\n- dictionary unit tests cover a positive and a negative case for every part;\n- fixture snapshots pin the output shape of both agents.\n\nShall I wire up the endpoint too?",
     "range": {
       "end": 38,
       "start": 33

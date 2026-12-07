@@ -1192,7 +1192,7 @@ on:
         use super::{message_style, Kit, Markdown};
         use rune::{Env, Runtime};
 
-        let body = "发布前必须完成：\n\n- [ ] **确定代码范围**：后台 132 个待发布\n- [x] **整理工作区**：区分 9 个项目";
+        let body = "Must be done before release:\n\n- [ ] **Settle the code scope**: 132 pending in the backend\n- [x] **Tidy the workspace**: separate the 9 projects";
         let mut rt = Runtime::new(
             body,
             |src: &&str, _: &mut rune::Cx<&str>| {

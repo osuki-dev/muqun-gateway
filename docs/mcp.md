@@ -608,7 +608,7 @@ signals:
    lines the ledger shows of its own (an idle task's hint, a question,
    `progress`) never carry marker text. Recorded with the follower's source.
 3. **The device**, `POST /api/tasks/{id}/complete`, for a task it opened that
-   is `idle_unconfirmed` or `waiting` ("确认完成" on the phone). Recorded with
+   is `idle_unconfirmed` or `waiting` ("Mark done" on the phone). Recorded with
    source `device_confirm`.
 
 Every delegation is given its goal alone. How to say it ended is

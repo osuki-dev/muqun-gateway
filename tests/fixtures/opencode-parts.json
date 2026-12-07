@@ -132,8 +132,8 @@
     "type": "text"
   },
   {
-    "fallback_text": "     packages/ui/src/components/ 下目前有 59 个组件：",
-    "markdown": "packages/ui/src/components/ 下目前有 59 个组件：",
+    "fallback_text": "     packages/ui/src/components/ currently has 59 components:",
+    "markdown": "packages/ui/src/components/ currently has 59 components:",
     "range": {
       "end": 22,
       "start": 22
@@ -141,8 +141,8 @@
     "type": "text"
   },
   {
-    "fallback_text": "     基础/布局： stack, surface, divider, responsive-container, responsive-grid, text, icon, image",
-    "markdown": "基础/布局： stack, surface, divider, responsive-container, responsive-grid, text, icon, image",
+    "fallback_text": "     Base/layout: stack, surface, divider, responsive-container, responsive-grid, text, icon, image",
+    "markdown": "Base/layout: stack, surface, divider, responsive-container, responsive-grid, text, icon, image",
     "range": {
       "end": 24,
       "start": 24
@@ -150,8 +150,8 @@
     "type": "text"
   },
   {
-    "fallback_text": "     按钮/交互： button, pressable-card, spinner, haptics",
-    "markdown": "按钮/交互： button, pressable-card, spinner, haptics",
+    "fallback_text": "     Buttons/interaction: button, pressable-card, spinner, haptics",
+    "markdown": "Buttons/interaction: button, pressable-card, spinner, haptics",
     "range": {
       "end": 26,
       "start": 26
@@ -159,8 +159,8 @@
     "type": "text"
   },
   {
-    "fallback_text": "     输入： input, textarea, select, checkbox, radio-group, toggle, otp-input, date-input, search-input, stepper,\n     field-group",
-    "markdown": "输入： input, textarea, select, checkbox, radio-group, toggle, otp-input, date-input, search-input, stepper,\nfield-group",
+    "fallback_text": "     Input: input, textarea, select, checkbox, radio-group, toggle, otp-input, date-input, search-input, stepper,\n     field-group",
+    "markdown": "Input: input, textarea, select, checkbox, radio-group, toggle, otp-input, date-input, search-input, stepper,\nfield-group",
     "range": {
       "end": 29,
       "start": 28
@@ -168,8 +168,8 @@
     "type": "text"
   },
   {
-    "fallback_text": "     反馈/展示： alert, badge, tag, toast, tooltip, skeleton, loading-view, empty-state, error-view, progress-bar,\n     segmented-progress-bar, stat-row, metric-card, timeline, data-row, data-table",
-    "markdown": "反馈/展示： alert, badge, tag, toast, tooltip, skeleton, loading-view, empty-state, error-view, progress-bar,\nsegmented-progress-bar, stat-row, metric-card, timeline, data-row, data-table",
+    "fallback_text": "     Feedback/display: alert, badge, tag, toast, tooltip, skeleton, loading-view, empty-state, error-view, progress-bar,\n     segmented-progress-bar, stat-row, metric-card, timeline, data-row, data-table",
+    "markdown": "Feedback/display: alert, badge, tag, toast, tooltip, skeleton, loading-view, empty-state, error-view, progress-bar,\nsegmented-progress-bar, stat-row, metric-card, timeline, data-row, data-table",
     "range": {
       "end": 32,
       "start": 31
@@ -177,8 +177,8 @@
     "type": "text"
   },
   {
-    "fallback_text": "     导航： tabs, segmented-control, top-bar, toolbar, pagination, menu",
-    "markdown": "导航： tabs, segmented-control, top-bar, toolbar, pagination, menu",
+    "fallback_text": "     Navigation: tabs, segmented-control, top-bar, toolbar, pagination, menu",
+    "markdown": "Navigation: tabs, segmented-control, top-bar, toolbar, pagination, menu",
     "range": {
       "end": 34,
       "start": 34
@@ -186,8 +186,8 @@
     "type": "text"
   },
   {
-    "fallback_text": "     模态/浮层： dialog, modal, bottom-sheet, action-sheet, sheet-list-item",
-    "markdown": "模态/浮层： dialog, modal, bottom-sheet, action-sheet, sheet-list-item",
+    "fallback_text": "     Modal/overlay: dialog, modal, bottom-sheet, action-sheet, sheet-list-item",
+    "markdown": "Modal/overlay: dialog, modal, bottom-sheet, action-sheet, sheet-list-item",
     "range": {
       "end": 36,
       "start": 36
@@ -195,8 +195,8 @@
     "type": "text"
   },
   {
-    "fallback_text": "     列表： list-item, section, avatar, avatar-group, card",
-    "markdown": "列表： list-item, section, avatar, avatar-group, card",
+    "fallback_text": "     Lists: list-item, section, avatar, avatar-group, card",
+    "markdown": "Lists: list-item, section, avatar, avatar-group, card",
     "range": {
       "end": 38,
       "start": 38
@@ -204,8 +204,8 @@
     "type": "text"
   },
   {
-    "fallback_text": "     键盘： keyboard-avoiding-view, keyboard-aware-scroll-view, keyboard-sticky-view, keyboard-toolbar",
-    "markdown": "键盘： keyboard-avoiding-view, keyboard-aware-scroll-view, keyboard-sticky-view, keyboard-toolbar",
+    "fallback_text": "     Keyboard: keyboard-avoiding-view, keyboard-aware-scroll-view, keyboard-sticky-view, keyboard-toolbar",
+    "markdown": "Keyboard: keyboard-avoiding-view, keyboard-aware-scroll-view, keyboard-sticky-view, keyboard-toolbar",
     "range": {
       "end": 40,
       "start": 40
@@ -213,8 +213,8 @@
     "type": "text"
   },
   {
-    "fallback_text": "     需要看某个组件的具体实现吗？",
-    "markdown": "需要看某个组件的具体实现吗？",
+    "fallback_text": "     Want to see the implementation of a particular component?",
+    "markdown": "Want to see the implementation of a particular component?",
     "range": {
       "end": 42,
       "start": 42
@@ -231,12 +231,12 @@
     "type": "text"
   },
   {
-    "fallback_text": "  ┃\n  ┃  kit 组件呢有哪些？ 是否完整了\n  ┃",
+    "fallback_text": "  ┃\n  ┃  what kit components are there? are they complete\n  ┃",
     "range": {
       "end": 48,
       "start": 46
     },
-    "text": "kit 组件呢有哪些？ 是否完整了",
+    "text": "what kit components are there? are they complete",
     "type": "prompt"
   },
   {
