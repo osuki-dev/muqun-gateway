@@ -328,6 +328,10 @@ async fn inputs_to_one_run_are_applied_in_order() {
                 text: text.clone(),
                 at_ms: now,
                 delivered: false,
+                tries: 0,
+                sending: None,
+                carrier: 0,
+                into_turn: false,
             });
         }
         Decision {
@@ -375,6 +379,10 @@ async fn a_decision_and_its_actions_commit_together() {
             text: "never stored".into(),
             at_ms: now,
             delivered: false,
+            tries: 0,
+            sending: None,
+            carrier: 0,
+            into_turn: false,
         });
         plan(&next, vec![planned("send/t-1", send("t-1"), now)])
     }
