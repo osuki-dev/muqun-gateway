@@ -117,9 +117,8 @@ async fn apply(
     if let Some(rev) = committed {
         next.rev = rev;
         crate::orchestration::changed(state, &next).await;
-        if !decision.actions.is_empty() {
-            state.orchestration_kernel.inner.wake.notify_one();
-        }
+        // Every revision: it may have planned actions or stopped the run.
+        state.orchestration_kernel.inner.wake.notify_one();
     }
     Ok(Submitted {
         run: next,

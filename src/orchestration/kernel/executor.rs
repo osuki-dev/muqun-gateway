@@ -21,7 +21,10 @@
 //!   slot of the cap; they still hold up later actions of their lane.
 //! - When a run is stopped (cancelled), its actions other than urgent ones are
 //!   finished as stopped: a waiting one never starts, a running one is dropped
-//!   and its outcome discarded.
+//!   and its outcome discarded. The run's `CancelTasks` starts only once the
+//!   dropped tries are really gone (at most `STOP_WAIT`).
+//! - A deadline or a panic ends an action as failed, except that an urgent
+//!   action whose try ran out of time is tried again.
 //!
 //! The cap: at most `ACTION_CAP` non-urgent actions run at once over all runs;
 //! a free slot goes to the action that has been due longest.
@@ -60,11 +63,19 @@ const KEEP_CLOSED_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const REPORT_TRIES: u32 = 8;
 /// Runs whose unreported outcomes are re-sent at once after a start.
 const REPORT_RUNS: usize = 16;
+/// How long a stopped run's cancel waits for its dropped tries to be gone.
+const STOP_WAIT: Duration = Duration::from_secs(2);
 
 const MINUTE: Duration = Duration::from_secs(60);
 
-/// How long one try of `action` may take. Expiry ends the action as failed.
-fn deadline(action: &Action) -> Duration {
+/// How long one try of `action` may take. Expiry ends the action as failed,
+/// except for urgent actions, whose expiry is a failed try (they are retried).
+fn deadline(wiring: &Wiring, action: &Action) -> Duration {
+    if urgent(action) {
+        if let Some(deadline) = wiring.urgent_deadline {
+            return deadline;
+        }
+    }
     match action {
         Action::PickCandidate { .. } | Action::Interrupt { .. } => 2 * MINUTE,
         Action::Send { .. } | Action::PrepareWorktree { .. } | Action::RemoveWorktree { .. } => {
@@ -144,6 +155,14 @@ fn lane(action: &Action) -> Lane {
     }
 }
 
+/// The task an action targets, for a reason a person reads.
+fn lane_name(action: &Action) -> String {
+    match lane(action) {
+        Lane::Task(task_id) => task_id,
+        Lane::Barrier => "the run's tasks".into(),
+    }
+}
+
 fn conflict(a: &Lane, b: &Lane) -> bool {
     match (a, b) {
         (Lane::Task(a), Lane::Task(b)) => a == b,
@@ -158,9 +177,34 @@ pub(super) async fn run(state: AppState, wiring: Wiring) {
     if let Err(error) = kernel_store::prune(&state.db, KEEP_CLOSED_MS).await {
         tracing::warn!(%error, "old run actions could not be pruned");
     }
-    let reports = tokio::spawn(report_unreported(state.clone(), wiring.clone()));
     let inner = state.orchestration_kernel.inner.clone();
+    let rows = persist("unreported action outcomes", || {
+        kernel_store::unreported(&state.db)
+    })
+    .await;
+    let mut by_run: BTreeMap<String, Vec<(String, ActionOutcome)>> = BTreeMap::new();
+    for (run_id, key, outcome) in rows {
+        by_run.entry(run_id).or_default().push((key, outcome));
+    }
+    inner.resending_set().extend(by_run.keys().cloned());
+    let reports = tokio::spawn(report_unreported(state.clone(), wiring.clone(), by_run));
     inner.track(reports.abort_handle());
+    // Any committed revision, also one written outside the kernel (the
+    // legacy cancel), may stop a run: look again at once.
+    let mut revisions = state.orchestration_events.subscribe();
+    let woken_by_revisions = inner.clone();
+    let listener = tokio::spawn(async move {
+        use tokio::sync::broadcast::error::RecvError;
+        loop {
+            match revisions.recv().await {
+                Ok(super::super::events::OrchestrationEvent::Updated(_))
+                | Err(RecvError::Lagged(_)) => woken_by_revisions.wake.notify_one(),
+                Ok(_) => {}
+                Err(RecvError::Closed) => return,
+            }
+        }
+    });
+    inner.track(listener.abort_handle());
     loop {
         // Registered before reading the table, so a commit in between wakes us.
         let woken = inner.wake.notified();
@@ -214,13 +258,32 @@ fn start_due(
             .push(seen);
     }
     let mut ready: Vec<Seen> = Vec::new();
-    for (_, actions) in runs {
+    for (run_id, actions) in runs {
         // `pending` is in commit order within each run.
         let running: Vec<Lane> = actions
             .iter()
             .filter(|seen| seen.running)
             .map(|seen| seen.lane.clone())
             .collect();
+        // A stopped run's cancel starts once its dropped tries are gone.
+        let cleared = match actions.first() {
+            Some(first) if first.pending.stopped => {
+                let dropping: Vec<&str> = actions
+                    .iter()
+                    .filter(|seen| seen.running && !seen.urgent)
+                    .map(|seen| seen.pending.key.as_str())
+                    .collect();
+                let (cleared, wait) = inner.stop_cleared(&run_id, &dropping);
+                if let Some(wait) = wait {
+                    sleep = sleep.min(wait);
+                }
+                cleared
+            }
+            _ => {
+                inner.stop_done(&run_id);
+                true
+            }
+        };
         let mut holding: Vec<Lane> = Vec::new();
         for seen in actions {
             let p = &seen.pending;
@@ -228,6 +291,7 @@ fn start_due(
                 stop(state, wiring, inner, &seen);
                 continue;
             }
+            let held_by_stop = !cleared && matches!(seen.action, Some(Action::CancelTasks { .. }));
             let started = seen.running || p.tries > 0;
             let due = p.not_before_ms <= now;
             if !due {
@@ -242,7 +306,7 @@ fn start_due(
             if hold {
                 holding.push(seen.lane.clone());
             }
-            if due && !seen.running && free {
+            if due && !seen.running && free && !held_by_stop {
                 ready.push(seen);
             }
         }
@@ -262,18 +326,16 @@ fn start_due(
         let id = mark.id.clone();
         let (state, wiring) = (state.clone(), wiring.clone());
         let task = tokio::spawn(async move {
-            let finished = execute(&state, &wiring, &seen.pending, seen.action).await;
-            drop(permit);
-            drop(mark);
+            let try_once = execute(&state, &wiring, &seen.pending, seen.action.clone());
+            let finished = Tracked {
+                future: Box::pin(try_once),
+                _mark: mark,
+                _permit: permit,
+            }
+            .await;
             if let Some(outcome) = finished {
-                report(
-                    &state,
-                    &wiring,
-                    &seen.pending.run_id,
-                    &seen.pending.key,
-                    outcome,
-                )
-                .await;
+                let (run_id, key) = (&seen.pending.run_id, &seen.pending.key);
+                report(&state, &wiring, run_id, key, outcome).await;
             }
         });
         if let Some(slot) = inner.running_map().get_mut(&id) {
@@ -332,6 +394,26 @@ impl Drop for Running {
     }
 }
 
+/// A try with its mark: the try's future is dropped before the mark (fields
+/// drop in order), so a freed mark means the try is really gone, also when
+/// it is aborted.
+struct Tracked<F> {
+    future: std::pin::Pin<Box<F>>,
+    _mark: Running,
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl<F: std::future::Future> std::future::Future for Tracked<F> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<F::Output> {
+        self.future.as_mut().poll(cx)
+    }
+}
+
 type RunningMap = std::collections::HashMap<(String, String), Option<tokio::task::AbortHandle>>;
 
 impl Inner {
@@ -342,6 +424,45 @@ impl Inner {
     fn is_running(&self, run_id: &str, key: &str) -> bool {
         self.running_map()
             .contains_key(&(run_id.to_owned(), key.to_owned()))
+    }
+
+    fn resending_set(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
+        self.resending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether a stopped run's cancel may start: none of its tries being
+    /// dropped (`dropping`) is still alive, or `STOP_WAIT` has passed since the
+    /// stop was seen (then one warning names them). Otherwise also how long to
+    /// wait at most.
+    fn stop_cleared(&self, run_id: &str, dropping: &[&str]) -> (bool, Option<Duration>) {
+        let mut stopping = self.stopping.lock().unwrap_or_else(|e| e.into_inner());
+        if dropping.is_empty() {
+            stopping.remove(run_id);
+            return (true, None);
+        }
+        let (since, warned) = stopping
+            .entry(run_id.to_owned())
+            .or_insert_with(|| (std::time::Instant::now(), false));
+        let waited = since.elapsed();
+        if waited < STOP_WAIT {
+            return (false, Some(STOP_WAIT - waited));
+        }
+        if !*warned {
+            *warned = true;
+            tracing::warn!(
+                %run_id,
+                keys = ?dropping,
+                "a stopped run's tries were not gone in time; cancelling anyway"
+            );
+        }
+        (true, None)
+    }
+
+    fn stop_done(&self, run_id: &str) {
+        self.stopping
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(run_id);
     }
 
     /// Drop the try of `key` running here, if any.
@@ -400,9 +521,11 @@ pub(super) async fn execute(
             return None;
         }
     };
-    match kernel_store::begin_try(&state.db, pending, crate::tasks::domain::now_ms()).await {
+    let now = crate::tasks::domain::now_ms();
+    match kernel_store::begin_try(&state.db, pending, now, urgent(&action)).await {
         Ok(true) => {}
-        // Finished, tried or put back since it was read: not this try's turn.
+        // Finished, tried or put back since it was read, or its run was
+        // stopped: not this try's turn.
         Ok(false) => return None,
         Err(error) => {
             tracing::warn!(%error, "an action's try could not be claimed");
@@ -416,15 +539,31 @@ pub(super) async fn execute(
         _ => {
             guarded(
                 wiring.effects.run(state, &run, key, &action),
-                deadline(&action),
+                deadline(wiring, &action),
             )
             .await
         }
     };
     let outcome = match ended {
         Try::Returned(outcome) => outcome,
-        Try::Panicked => ActionOutcome::Failed {
-            reason: "the action panicked".into(),
+        // Final: work the dropped try spawned may still run, and a retry
+        // under the same reference could collide with it.
+        Try::Panicked => {
+            let kind = kernel_store::kind_of(&action);
+            tracing::error!(%run_id, %key, %kind, "an action panicked");
+            let outcome = ActionOutcome::Failed {
+                reason: "the action panicked".into(),
+            };
+            return finish(state, run_id, key, outcome).await;
+        }
+        // Stopping must be reliable: a stop that ran out of time is tried
+        // again (stopping is idempotent).
+        Try::Expired(deadline) if urgent(&action) => ActionOutcome::Failed {
+            reason: format!(
+                "could not stop {}: it took longer than {} s",
+                lane_name(&action),
+                deadline.as_secs_f32()
+            ),
         },
         Try::Expired(deadline) => {
             let outcome = ActionOutcome::Failed {
@@ -467,27 +606,33 @@ async fn cancel_all(
     key: &str,
     task_ids: &[String],
 ) -> Try {
+    let timeout = wiring.urgent_deadline.unwrap_or(CANCEL_TIMEOUT);
     let ends: Vec<(String, Try)> = stream::iter(task_ids.iter().cloned())
         .map(|task_id| async move {
             let action = Action::CancelTasks {
                 task_ids: vec![task_id.clone()],
             };
-            let ended = guarded(wiring.effects.run(state, run, key, &action), CANCEL_TIMEOUT).await;
+            let ended = guarded(wiring.effects.run(state, run, key, &action), timeout).await;
             (task_id, ended)
         })
         .buffer_unordered(CANCEL_CONCURRENCY)
         .collect()
         .await;
-    if ends
-        .iter()
-        .any(|(_, ended)| matches!(ended, Try::Expired(_)))
-    {
-        return Try::Expired(CANCEL_TIMEOUT);
+    if ends.iter().any(|(_, ended)| matches!(ended, Try::Panicked)) {
+        return Try::Panicked;
     }
+    // A task whose cancel ran out of time could not be cancelled; the whole
+    // action is tried again.
     let failed: Vec<String> = ends
         .into_iter()
-        .filter(|(_, ended)| !matches!(ended, Try::Returned(ActionOutcome::Done { .. })))
-        .map(|(task_id, _)| task_id)
+        .filter_map(|(task_id, ended)| match ended {
+            Try::Returned(ActionOutcome::Done { .. }) => None,
+            Try::Expired(_) => Some(format!(
+                "{task_id} (took longer than {} s)",
+                timeout.as_secs_f32()
+            )),
+            _ => Some(task_id),
+        })
         .collect();
     Try::Returned(if failed.is_empty() {
         ActionOutcome::Done {
@@ -535,16 +680,47 @@ where
     }
 }
 
-/// Report an action's outcome to its run: up to `REPORT_TRIES` tries, 1 s
-/// doubling to 60 s apart. An outcome not taken stays stored; the next start
-/// and the integration's reconcile pass find it. Returns whether it was taken.
+/// How one report of an outcome ended.
+enum Sent {
+    Taken,
+    /// The run refused this outcome; later ones may still be taken.
+    Refused,
+    /// The run is gone, or did not take it after `REPORT_TRIES` tries.
+    Stuck,
+}
+
+/// Report an action's outcome as it finishes. A run whose outcomes from
+/// before a restart are still being re-sent gets this one after them.
 pub(super) async fn report(
     state: &AppState,
     wiring: &Wiring,
     run_id: &str,
     key: &str,
     outcome: ActionOutcome,
-) -> bool {
+) {
+    let inner = &state.orchestration_kernel.inner;
+    loop {
+        let resent = inner.resent.notified();
+        tokio::pin!(resent);
+        resent.as_mut().enable();
+        if !inner.resending_set().contains(run_id) {
+            break;
+        }
+        resent.await;
+    }
+    send(state, wiring, run_id, key, outcome).await;
+}
+
+/// Send an outcome to its run: up to `REPORT_TRIES` tries, 1 s doubling to
+/// 60 s apart. An outcome not taken stays stored; the next start and the
+/// integration's reconcile pass find it.
+async fn send(
+    state: &AppState,
+    wiring: &Wiring,
+    run_id: &str,
+    key: &str,
+    outcome: ActionOutcome,
+) -> Sent {
     let mut wait = Duration::from_secs(1);
     for attempt in 1..=REPORT_TRIES {
         let input = Input::ActionDone {
@@ -553,10 +729,14 @@ pub(super) async fn report(
         };
         let done_ref = Some(kernel_store::done_ref(key));
         match super::submit_with(state, wiring, run_id, input, done_ref).await {
-            Ok(_) => return true,
-            Err(error @ (KernelError::NotFound | KernelError::Refused(_))) => {
-                tracing::warn!(%run_id, %key, ?error, "an action's outcome was not taken");
-                return false;
+            Ok(_) => return Sent::Taken,
+            Err(error @ KernelError::Refused(_)) => {
+                tracing::warn!(%run_id, %key, ?error, "an action's outcome was refused");
+                return Sent::Refused;
+            }
+            Err(error @ KernelError::NotFound) => {
+                tracing::warn!(%run_id, %key, ?error, "an action's outcome has no run");
+                return Sent::Stuck;
             }
             Err(error) if attempt == REPORT_TRIES => {
                 tracing::warn!(%run_id, %key, ?error, "an action's outcome could not be reported; it stays stored");
@@ -567,31 +747,31 @@ pub(super) async fn report(
             }
         }
     }
-    false
+    Sent::Stuck
 }
 
-/// Re-send the outcomes a restart cut off between recording and reporting:
-/// runs at once, each run's outcomes in order, so one run that cannot take
-/// its outcome holds up no other.
-async fn report_unreported(state: AppState, wiring: Wiring) {
-    let rows = persist("unreported action outcomes", || {
-        kernel_store::unreported(&state.db)
-    })
-    .await;
-    let mut by_run: BTreeMap<String, Vec<(String, ActionOutcome)>> = BTreeMap::new();
-    for (run_id, key, outcome) in rows {
-        by_run.entry(run_id).or_default().push((key, outcome));
-    }
+/// Re-send the outcomes a restart cut off between recording and reporting
+/// (`by_run`, each run's in the order they finished): runs at once, so one
+/// run that cannot take its outcome holds up no other. Each run's live
+/// outcomes wait until its re-sending ends.
+async fn report_unreported(
+    state: AppState,
+    wiring: Wiring,
+    by_run: BTreeMap<String, Vec<(String, ActionOutcome)>>,
+) {
     stream::iter(by_run)
         .for_each_concurrent(REPORT_RUNS, |(run_id, outcomes)| {
             let (state, wiring) = (&state, &wiring);
             async move {
                 for (key, outcome) in outcomes {
-                    if !report(state, wiring, &run_id, &key, outcome).await {
+                    if let Sent::Stuck = send(state, wiring, &run_id, &key, outcome).await {
                         // Later outcomes of this run wait for the same cause.
-                        return;
+                        break;
                     }
                 }
+                let inner = &state.orchestration_kernel.inner;
+                inner.resending_set().remove(&run_id);
+                inner.resent.notify_waiters();
             }
         })
         .await;

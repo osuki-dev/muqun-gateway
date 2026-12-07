@@ -66,6 +66,13 @@ struct Inner {
     permits: Arc<Semaphore>,
     /// Every task the kernel started, so a test can stop it like a restart.
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    /// Stopped runs whose dropped tries are awaited: since when, and whether
+    /// the wait ran out and was logged.
+    stopping: Mutex<HashMap<String, (std::time::Instant, bool)>>,
+    /// Runs whose outcomes from before a restart are still being re-sent.
+    resending: Mutex<std::collections::HashSet<String>>,
+    /// Told whenever a run's re-sending ends.
+    resent: Notify,
 }
 
 impl Default for Inner {
@@ -77,6 +84,9 @@ impl Default for Inner {
             running: Mutex::default(),
             permits: Arc::new(Semaphore::new(executor::ACTION_CAP)),
             tasks: Mutex::default(),
+            stopping: Mutex::default(),
+            resending: Mutex::default(),
+            resent: Notify::new(),
         }
     }
 }
@@ -94,6 +104,8 @@ impl Inner {
 pub(crate) struct Wiring {
     decide: DecideFn,
     effects: Arc<dyn Effects>,
+    /// A shorter deadline for urgent actions; only tests set it.
+    urgent_deadline: Option<Duration>,
 }
 
 pub(crate) type DecideFn = fn(&RunState, &Input, u64) -> Decision;
@@ -107,8 +119,20 @@ pub(crate) struct Kernel {
 impl Kernel {
     pub(crate) fn with(decide: DecideFn, effects: Arc<dyn Effects>) -> Self {
         Self {
-            wiring: Wiring { decide, effects },
+            wiring: Wiring {
+                decide,
+                effects,
+                urgent_deadline: None,
+            },
         }
+    }
+
+    /// The same kernel with urgent actions (`CancelTasks` per task,
+    /// `Interrupt`) given `deadline` instead of their production deadline.
+    #[cfg(test)]
+    pub(crate) fn with_urgent_deadline(mut self, deadline: Duration) -> Self {
+        self.wiring.urgent_deadline = Some(deadline);
+        self
     }
 
     /// Start this kernel on `state`: its executor first resumes the actions
@@ -235,10 +259,19 @@ pub(crate) fn spawn(state: AppState) {
 ///
 /// An effect must stop its work when its future is dropped (it owns and
 /// aborts what it spawns, child processes are killed on drop): the kernel
-/// drops it at the action's deadline and when the run is stopped. A try that
-/// reaches its deadline is final; to be tried again, an effect returns
-/// `ActionOutcome::Failed` instead of hanging. A panic counts as a failed
-/// try.
+/// drops it at the action's deadline, when the run is stopped, and on a
+/// panic. A try that reaches its deadline is final, and so is a panic; to be
+/// tried again, an effect returns `ActionOutcome::Failed` instead of hanging.
+///
+/// `CancelTasks` and `Interrupt` must be idempotent: for them, running out
+/// of time is a failed try, retried with backoff, so a stop is tried until
+/// its tries are used up (the outcome then says what could not be stopped).
+///
+/// Stopping a run drops its running tries before its `CancelTasks` starts,
+/// so what a dropped try already created must still be found: every task an
+/// effect creates is bound to the run in the same write that creates it, and
+/// the `CancelTasks` effect re-reads the run's tasks when it runs. A dropped
+/// try's own outcome is discarded, including a successful creation.
 pub(crate) trait Effects: Send + Sync {
     fn run<'a>(
         &'a self,

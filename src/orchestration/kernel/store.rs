@@ -238,21 +238,29 @@ pub(crate) async fn pending(db: &SqliteStore) -> anyhow::Result<Vec<Pending>> {
 /// unfinished, its try count is still `tries`, and it is due at `now_ms`.
 /// Returns whether this call claimed it; only then may the try run. The try
 /// is counted before it runs, so a try cut off by a restart counts.
+///
+/// A try that is not `urgent` is not claimed once its run is stopped
+/// (cancelled), in the same statement, so it can never start after the stop
+/// was committed.
 pub(crate) async fn begin_try(
     db: &SqliteStore,
     pending: &Pending,
     now_ms: u64,
+    urgent: bool,
 ) -> anyhow::Result<bool> {
     let (run_id, key, tries) = (pending.run_id.clone(), pending.key.clone(), pending.tries);
     db.call(move |db| {
         Ok(db.execute(
             "UPDATE run_actions SET tries=tries+1
-             WHERE run_id=?1 AND key=?2 AND done_ms IS NULL AND tries=?3 AND not_before_ms<=?4",
+             WHERE run_id=?1 AND key=?2 AND done_ms IS NULL AND tries=?3 AND not_before_ms<=?4
+               AND (?5 OR NOT EXISTS (SELECT 1 FROM orchestration_runs r WHERE r.id=?1
+                    AND json_extract(r.state_json, '$.mao_phase') = 'cancelled'))",
             params![
                 run_id,
                 key,
                 tries as i64,
-                now_ms.min(i64::MAX as u64) as i64
+                now_ms.min(i64::MAX as u64) as i64,
+                urgent
             ],
         )? == 1)
     })
@@ -309,7 +317,7 @@ pub(crate) async fn unreported(
              WHERE a.done_ms IS NOT NULL AND a.outcome IS NOT NULL
                AND NOT EXISTS (SELECT 1 FROM run_inputs i
                                WHERE i.run_id=a.run_id AND i.client_ref='{RESERVED_REF}done:'||a.key)
-             ORDER BY a.done_ms"
+             ORDER BY a.done_ms, a.rowid"
         ))?;
         let rows = query
             .query_map([], |row| {

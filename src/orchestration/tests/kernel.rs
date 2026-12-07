@@ -23,13 +23,17 @@ use crate::orchestration::{store, ReviewerSpec, Run, RunState};
 use crate::tasks::domain::now_ms;
 use crate::AppState;
 
-/// Effects that log when each try of each action starts and ends, wait
-/// `delay` (or the key's own wait in `slow`), and answer `Done`. A key listed
-/// in `fail_once` fails its first try, one in `fail_always` every try; with
+/// Effects that log when each try of each action starts, ends and is
+/// dropped, wait `delay` (or the key's own wait in `slow`), and answer
+/// `Done`. A key listed in `fail_once` fails its first try, one in
+/// `fail_always` every try, one in `hang_once` hangs on its first call; with
 /// `panic_once` the very first try panics.
 #[derive(Default)]
 struct Recorder {
     delay: Duration,
+    hang_once: Vec<&'static str>,
+    /// How long dropping a try takes (it is logged at the end).
+    slow_drop: Duration,
     slow: Vec<(&'static str, Duration)>,
     fail_once: Vec<&'static str>,
     fail_always: Vec<&'static str>,
@@ -82,6 +86,14 @@ impl Effects for Recorder {
                 (calls.len(), tries)
             };
             self.events.lock().unwrap().push(format!("start {key}"));
+            let _dropped = DropLog {
+                events: &self.events,
+                key,
+                takes: self.slow_drop,
+            };
+            if self.hang_once.contains(&key) && tries_of_key == 1 {
+                std::future::pending::<()>().await;
+            }
             if self.panic_once && n == 1 {
                 panic!("the first try panics");
             }
@@ -108,6 +120,21 @@ impl Effects for Recorder {
             }
         }
         .boxed()
+    }
+}
+
+/// Logs `drop {key}` when a try's future is dropped, finished or not.
+struct DropLog<'a> {
+    events: &'a Mutex<Vec<String>>,
+    key: &'a str,
+    takes: Duration,
+}
+
+impl Drop for DropLog<'_> {
+    fn drop(&mut self) {
+        std::thread::sleep(self.takes);
+        let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        events.push(format!("drop {}", self.key));
     }
 }
 
@@ -306,7 +333,7 @@ async fn an_action_left_pending_by_a_restart_runs_once() {
     fn decide(state: &RunState, input: &Input, now: u64) -> Decision {
         heard(&HEARD, input);
         match input {
-            Input::Tick => plan(state, vec![planned("send/t-1/1", send("t-1"), now + 400)]),
+            Input::Tick => plan(state, vec![planned("send/t-1/1", send("t-1"), now + 2_000)]),
             _ => unchanged(state),
         }
     }
@@ -587,7 +614,7 @@ async fn an_action_is_not_run_before_its_time() {
 }
 
 #[tokio::test]
-async fn a_panicking_try_is_tried_again_after_the_backoff() {
+async fn a_panicking_try_is_final() {
     static HEARD: Heard = Mutex::new(Vec::new());
     fn decide(state: &RunState, input: &Input, now: u64) -> Decision {
         heard(&HEARD, input);
@@ -602,21 +629,20 @@ async fn a_panicking_try_is_tried_again_after_the_backoff() {
         ..Recorder::default()
     });
     Kernel::with(decide, effects.clone()).start(&state);
-    let run = new_run(&state, "retry").await;
+    let run = new_run(&state, "panic").await;
     kernel::submit(&state, &run.id, Input::Tick, None)
         .await
         .unwrap();
 
-    wait_until("the second try to finish", Duration::from_secs(8), || {
+    wait_until("the outcome", Duration::from_secs(5), || {
         !HEARD.lock().unwrap().is_empty()
     })
     .await;
-    let calls = effects.calls();
-    assert_eq!(calls.len(), 2);
-    assert!(calls[1].1 - calls[0].1 >= 2_000);
+    // A retry would have come 2 s later and ended `Done`.
+    assert_eq!(effects.calls().len(), 1);
     assert!(matches!(
         HEARD.lock().unwrap()[..],
-        [(_, ActionOutcome::Done { .. })]
+        [(_, ActionOutcome::Failed { .. })]
     ));
 }
 
@@ -868,7 +894,7 @@ async fn a_delayed_action_waits_for_a_later_one_running_on_its_task() {
             Input::Tick => plan(
                 state,
                 vec![
-                    planned("pick/t-1", send("t-1"), now + 300),
+                    planned("pick/t-1", send("t-1"), now + 2_000),
                     planned("start/t-1", start("t-1"), now),
                 ],
             ),
@@ -878,7 +904,7 @@ async fn a_delayed_action_waits_for_a_later_one_running_on_its_task() {
     let state = state();
     let effects = Arc::new(Recorder {
         delay: Duration::from_millis(20),
-        slow: vec![("start/t-1", Duration::from_millis(1_000))],
+        slow: vec![("start/t-1", Duration::from_millis(3_000))],
         ..Recorder::default()
     });
     Kernel::with(decide, effects.clone()).start(&state);
@@ -933,7 +959,7 @@ async fn a_cancel_behind_a_long_action_starts_at_once() {
     state.orchestration_kernel.stop();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stopped_runs_actions_never_start_and_running_ones_are_dropped() {
     fn decide(state: &RunState, input: &Input, now: u64) -> Decision {
         match input {
@@ -941,7 +967,7 @@ async fn a_stopped_runs_actions_never_start_and_running_ones_are_dropped() {
                 state,
                 vec![
                     planned("start/t-1", start("t-1"), now),
-                    planned("send/t-2", send("t-2"), now + 400),
+                    planned("send/t-2", send("t-2"), now + 2_000),
                 ],
             ),
             Input::Cancel => {
@@ -957,6 +983,8 @@ async fn a_stopped_runs_actions_never_start_and_running_ones_are_dropped() {
     let state = state();
     let effects = Arc::new(Recorder {
         slow: vec![("start/t-1", Duration::from_secs(30))],
+        // Dropping the start takes a while: the cancel must wait for it.
+        slow_drop: Duration::from_millis(300),
         ..Recorder::default()
     });
     Kernel::with(decide, effects.clone()).start(&state);
@@ -992,14 +1020,14 @@ async fn a_stopped_runs_actions_never_start_and_running_ones_are_dropped() {
         assert!(start.elapsed() < Duration::from_secs(5), "actions left");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    tokio::time::sleep(Duration::from_millis(600)).await;
     let events = effects.events();
     assert!(events.contains(&"end cancel".to_string()), "{events:?}");
-    assert!(!events.contains(&"end start/t-1".to_string()), "{events:?}");
     assert!(
         !events.contains(&"start send/t-2".to_string()),
         "{events:?}"
     );
+    // The cancel started only once the dropped start was really gone.
+    assert!(effects.first("drop start/t-1") < effects.first("start cancel"));
 }
 
 #[tokio::test]
@@ -1056,12 +1084,14 @@ async fn a_run_that_cannot_take_its_outcome_holds_up_no_other_at_start() {
         }
     }
     let state = state();
-    let mut stuck = new_run(&state, "stuck").await;
+    // The stuck run comes first in every order the re-sending could use: the
+    // smaller id, and the earlier outcome.
+    let (a, b) = (new_run(&state, "a").await, new_run(&state, "b").await);
+    let (mut stuck, healthy) = if a.id < b.id { (a, b) } else { (b, a) };
     stuck.state.coder_asid = Some("stuck".into());
     store::commit(&state.db, stuck.id.clone(), stuck.state.clone(), "test")
         .await
         .unwrap();
-    let healthy = new_run(&state, "healthy").await;
     let done = ActionOutcome::Done {
         detail: Value::Null,
     };
@@ -1142,4 +1172,154 @@ async fn pruning_forgets_only_old_closed_runs() {
         let forgotten = matches!(name, "old-cancelled" | "old-approved");
         assert_eq!(kept, if forgotten { 0 } else { 2 }, "{name}");
     }
+}
+
+#[tokio::test]
+async fn a_stop_that_runs_out_of_time_is_tried_again() {
+    static HEARD: Heard = Mutex::new(Vec::new());
+    fn decide(state: &RunState, input: &Input, now: u64) -> Decision {
+        heard(&HEARD, input);
+        match input {
+            Input::Cancel => {
+                let task_ids = vec!["t-1".into(), "t-2".into()];
+                let cancel = Action::CancelTasks { task_ids };
+                let interrupt = Action::Interrupt {
+                    task_id: "t-3".into(),
+                    end: None,
+                };
+                plan(
+                    state,
+                    vec![
+                        planned("cancel", cancel, now),
+                        planned("interrupt/t-3", interrupt, now),
+                    ],
+                )
+            }
+            _ => unchanged(state),
+        }
+    }
+    let state = state();
+    // The first per-task cancel and the first interrupt hang past their
+    // deadline.
+    let effects = Arc::new(Recorder {
+        hang_once: vec!["cancel", "interrupt/t-3"],
+        ..Recorder::default()
+    });
+    Kernel::with(decide, effects.clone())
+        .with_urgent_deadline(Duration::from_millis(300))
+        .start(&state);
+    let run = new_run(&state, "slow-stop").await;
+    kernel::submit(&state, &run.id, Input::Cancel, None)
+        .await
+        .unwrap();
+
+    wait_until("both outcomes", Duration::from_secs(8), || {
+        HEARD.lock().unwrap().len() == 2
+    })
+    .await;
+    // Two cancels and an interrupt in the first try, the same in the retry.
+    assert_eq!(effects.calls().len(), 6);
+    assert!(HEARD
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(_, outcome)| matches!(outcome, ActionOutcome::Done { .. })));
+}
+
+#[tokio::test]
+async fn a_stop_without_actions_or_outside_the_kernel_drops_running_tries_at_once() {
+    fn decide(state: &RunState, input: &Input, now: u64) -> Decision {
+        match input {
+            Input::Tick => plan(state, vec![planned("start/t-1", start("t-1"), now)]),
+            // A stop that plans nothing.
+            Input::Cancel => {
+                let mut next = state.clone();
+                next.mao_phase = "cancelled".into();
+                unchanged(&next)
+            }
+            _ => unchanged(state),
+        }
+    }
+    let state = state();
+    let effects = Arc::new(Recorder {
+        slow: vec![("start/t-1", Duration::from_secs(60))],
+        ..Recorder::default()
+    });
+    Kernel::with(decide, effects.clone()).start(&state);
+    for legacy in [false, true] {
+        let run = new_run(&state, &format!("wake-{legacy}")).await;
+        let before = effects.events().len();
+        kernel::submit(&state, &run.id, Input::Tick, None)
+            .await
+            .unwrap();
+        wait_until("the start to run", Duration::from_secs(5), || {
+            effects.events()[before..].contains(&"start start/t-1".to_string())
+        })
+        .await;
+        if legacy {
+            let path = format!("/api/orchestrations/{}/cancel", run.id);
+            let (status, body) = call(&state, "token", "POST", &path, Value::Null).await;
+            assert!(status.is_success(), "{body}");
+        } else {
+            kernel::submit(&state, &run.id, Input::Cancel, None)
+                .await
+                .unwrap();
+        }
+        // Well before the executor's idle look (30 s).
+        wait_until("the start to be dropped", Duration::from_secs(5), || {
+            effects.events()[before..].contains(&"drop start/t-1".to_string())
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn outcomes_after_a_restart_reach_decide_in_order() {
+    static HEARD: Heard = Mutex::new(Vec::new());
+    static REFUSED_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    fn decide(state: &RunState, input: &Input, now: u64) -> Decision {
+        if let Input::ActionDone { key, .. } = input {
+            // The first re-send of the earlier outcome cannot be taken.
+            assert!(
+                key != "send/t-1" || REFUSED_ONCE.swap(true, Ordering::SeqCst),
+                "not now"
+            );
+        }
+        heard(&HEARD, input);
+        match input {
+            Input::Tick => plan(
+                state,
+                vec![
+                    planned("send/t-1", send("t-1"), u64::MAX),
+                    planned("send/t-2", send("t-2"), now),
+                ],
+            ),
+            _ => unchanged(state),
+        }
+    }
+    let path = crate::test_state_dir().join(format!("kernel-{}.sqlite3", uuid::Uuid::new_v4()));
+    // Before the restart: both planned, the first finished, not reported.
+    let first = state_on(&path);
+    let run = new_run(&first, "in-order").await;
+    let decision = decide(&run.state, &Input::Tick, now_ms());
+    kernel_store::commit_decision(&first.db, &run.id, &decision, None, &Value::Null)
+        .await
+        .unwrap();
+    let done = ActionOutcome::Done {
+        detail: Value::Null,
+    };
+    kernel_store::finish(&first.db, &run.id, "send/t-1", &done)
+        .await
+        .unwrap();
+    drop(first);
+
+    // After it: the second runs at once, while the first is re-sent.
+    let second = state_on(&path);
+    Kernel::with(decide, Arc::new(Recorder::default())).start(&second);
+    wait_until("both outcomes", Duration::from_secs(10), || {
+        HEARD.lock().unwrap().len() == 2
+    })
+    .await;
+    assert_eq!(keys(&HEARD), vec!["send/t-1", "send/t-2"]);
+    second.orchestration_kernel.stop();
 }
