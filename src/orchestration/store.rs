@@ -157,11 +157,17 @@ pub(super) async fn commit_lead(
     .await
 }
 
-/// File the run's root task under the run (`tasks.run_id`), unless it
-/// already belongs to one. Tasks started from it inherit the run.
+/// File the root task and every task already under it (delegated before the
+/// bind) under the run. A task filed under another run keeps it, and the
+/// tasks under it are not entered, the root included. Tasks inserted later inherit the run from
+/// their parent.
 fn bind_root(tx: &rusqlite::Transaction<'_>, run_id: &str, task_id: &str) -> rusqlite::Result<()> {
     tx.execute(
-        "UPDATE tasks SET run_id=?1 WHERE id=?2 AND run_id IS NULL",
+        "WITH RECURSIVE tree(id) AS \
+           (SELECT id FROM tasks WHERE id = ?2 AND (run_id IS NULL OR run_id = ?1) \
+           UNION SELECT t.id FROM tasks t JOIN tree ON t.parent_task_id = tree.id \
+           WHERE t.run_id IS NULL OR t.run_id = ?1) \
+         UPDATE tasks SET run_id=?1 WHERE id IN (SELECT id FROM tree) AND run_id IS NULL",
         params![run_id, task_id],
     )?;
     Ok(())
@@ -368,4 +374,101 @@ pub(crate) async fn all_session_parents(
         Ok(map)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tasks::domain::{
+        PrincipalKind, Task, TaskBinding, TaskId, TaskKind, TaskOrigin, TaskPrincipal, TaskState,
+    };
+    use crate::{test_device, test_state, AppState};
+
+    async fn insert(state: &AppState, parent: Option<TaskId>) -> TaskId {
+        state
+            .tasks
+            .insert_for_test(&Task {
+                id: TaskId::new(),
+                kind: TaskKind::Delegation,
+                goal: "bounded work".into(),
+                cwd: None,
+                binding: TaskBinding::None,
+                state: TaskState::Working,
+                summary: None,
+                exit_code: None,
+                created_by: TaskPrincipal {
+                    kind: PrincipalKind::Device,
+                    id: "owner".into(),
+                },
+                created_ms: 1,
+                updated_ms: 1,
+                seq: 0,
+                parent,
+                origin: TaskOrigin::Device,
+                label: None,
+                requester_name: None,
+                session_title: None,
+                mentions: vec![],
+                client_ref: None,
+                requester_server_id: None,
+                reopened_ms: None,
+                reopen_count: 0,
+            })
+            .await
+    }
+
+    /// Children delegated before the run bound its root (a recovered
+    /// binding) join the run with it; one already filed elsewhere stays.
+    #[tokio::test]
+    async fn binding_a_root_files_the_tasks_already_under_it() {
+        let state = test_state("admin", vec![test_device("owner", "token")]);
+        let start = serde_json::from_value(serde_json::json!({
+            "client_ref": "request-1",
+            "goal": "bounded work",
+            "cwd": "/work",
+            "coordinator": "opencode",
+        }))
+        .unwrap();
+        let (run, _) = super::reserve(&state.db, "owner".into(), start)
+            .await
+            .unwrap();
+        let root = insert(&state, None).await;
+        let child = insert(&state, Some(root.clone())).await;
+        let grandchild = insert(&state, Some(child.clone())).await;
+        let filed = insert(&state, Some(root.clone())).await;
+        let under_filed = insert(&state, Some(filed.clone())).await;
+        state.tasks.assign_run(&filed, "run-other").await.unwrap();
+
+        super::set_task_id(&state.db, run.id.clone(), root.0.clone())
+            .await
+            .unwrap();
+
+        for task in [&root, &child, &grandchild] {
+            assert_eq!(
+                state.tasks.run_of(task).await.unwrap().as_deref(),
+                Some(run.id.as_str())
+            );
+        }
+        assert_eq!(
+            state.tasks.run_of(&filed).await.unwrap().as_deref(),
+            Some("run-other")
+        );
+        // Another run's subtree is not entered.
+        assert_eq!(state.tasks.run_of(&under_filed).await.unwrap(), None);
+
+        // Nor through a root that is another run's.
+        let start = serde_json::from_value(serde_json::json!({
+            "client_ref": "request-2",
+            "goal": "bounded work",
+            "cwd": "/work",
+            "coordinator": "opencode",
+        }))
+        .unwrap();
+        let (second, _) = super::reserve(&state.db, "owner".into(), start)
+            .await
+            .unwrap();
+        super::set_task_id(&state.db, second.id.clone(), filed.0.clone())
+            .await
+            .unwrap();
+        assert_eq!(state.tasks.run_of(&under_filed).await.unwrap(), None);
+    }
 }

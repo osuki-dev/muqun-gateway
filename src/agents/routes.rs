@@ -3439,7 +3439,8 @@ fn agent_error(err: super::ports::agent::AgentError) -> (StatusCode, Json<Value>
             "feature_unsupported",
             &format!("This agent does not support: {feature}"),
         ),
-        super::ports::agent::AgentError::InvalidRequest(message) => {
+        super::ports::agent::AgentError::InvalidRequest(message)
+        | super::ports::agent::AgentError::NothingToInterrupt(message) => {
             api_error(StatusCode::BAD_REQUEST, "invalid_request", message)
         }
         super::ports::agent::AgentError::InboxItemNotFound(message) => {

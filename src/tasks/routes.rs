@@ -671,6 +671,9 @@ fn create_failed(error: TaskError) -> (StatusCode, Json<Value>) {
             "no_terminal",
             "No terminal session is reachable on this computer",
         ),
+        error @ TaskError::BetweenAttempts => {
+            api_error(StatusCode::CONFLICT, "between_attempts", &error.to_string())
+        }
         TaskError::AgentUnavailable(_) => api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "agent_unavailable",

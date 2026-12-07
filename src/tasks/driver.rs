@@ -208,6 +208,13 @@ pub(crate) fn spawn_follower(state: AppState) {
 
 /// One pass over the open tasks. Returns how many moved.
 pub(crate) async fn reconcile(state: &AppState) -> usize {
+    let moved = pass(state).await;
+    // After the pass: the sweep's agent calls never hold it up.
+    state.tasks.sweep_attempts(state).await;
+    moved
+}
+
+async fn pass(state: &AppState) -> usize {
     let filter = TaskFilter {
         created_by: None,
         states: Some(OPEN_STATES.to_vec()),

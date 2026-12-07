@@ -253,6 +253,7 @@ fn task_error(error: TaskError) -> CallToolResult {
         TaskError::InvalidSummary => invalid("summary must be non-empty and at most 32 KiB"),
         TaskError::InvalidRequest(why) => invalid(&why),
         TaskError::ChildrenOpen(which) => fail("children_open", &which),
+        error @ TaskError::BetweenAttempts => fail("between_attempts", &error.to_string()),
         TaskError::NoTerminal => fail(
             "no_terminal",
             "No terminal session is reachable on this computer.",
@@ -3729,6 +3730,85 @@ mod tests {
                 "invalid strict host tool name: {prefixed}"
             );
         }
+    }
+
+    /// A send to a run's task that waits for its next attempt is refused
+    /// with a code a model can act on.
+    #[tokio::test]
+    async fn a_send_between_attempts_answers_between_attempts() {
+        use crate::tasks::domain::{Task, TaskBinding, TaskKind, TaskOrigin, TaskState};
+        let state = test_state("admin", Vec::new());
+        let now = crate::tasks::domain::now_ms();
+        let task = Task {
+            id: TaskId::new(),
+            kind: TaskKind::Delegation,
+            goal: "g".into(),
+            cwd: None,
+            binding: TaskBinding::AgentSession {
+                agent_id: "opencode".into(),
+                asid: "ses_old".into(),
+            },
+            state: TaskState::Working,
+            summary: None,
+            exit_code: None,
+            created_by: crate::tasks::domain::TaskPrincipal {
+                kind: crate::tasks::domain::PrincipalKind::Assistant,
+                id: TokenBinding::Agent {
+                    agent_id: "opencode".into(),
+                }
+                .owner_key(),
+            },
+            created_ms: now,
+            updated_ms: now,
+            seq: 0,
+            parent: None,
+            origin: TaskOrigin::Agent,
+            label: None,
+            requester_name: None,
+            session_title: None,
+            mentions: Vec::new(),
+            client_ref: None,
+            requester_server_id: None,
+            reopened_ms: None,
+            reopen_count: 0,
+        };
+        let id = state.tasks.insert_for_test(&task).await;
+        state.tasks.assign_run(&id, "run-1").await.unwrap();
+        let task_id = id.0.clone();
+        state
+            .db
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO task_attempts(task_id, n, agent, asid, started_ms, ended_ms, \
+                     end_reason) VALUES(?1, 1, 'opencode', 'ses_old', 1, 2, 'quota')",
+                    [task_id],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let session = AssistantSession {
+            token_id: "tok".into(),
+            binding: TokenBinding::Agent {
+                agent_id: "opencode".into(),
+            },
+            label: "opencode".into(),
+            expires_ms: None,
+        };
+        let mcp = MuqunMcp::new(state.clone(), session);
+
+        let (error, _, body) = answer(
+            mcp.tasks_send(Parameters(SendArgs {
+                task_id: id.0.clone(),
+                message: "carry on".into(),
+                delivery: None,
+                barrier_group: None,
+            }))
+            .await,
+        );
+
+        assert!(error);
+        assert_eq!(body["error"], "between_attempts");
     }
 
     /// Another session under the same agent token cancelling a child is not

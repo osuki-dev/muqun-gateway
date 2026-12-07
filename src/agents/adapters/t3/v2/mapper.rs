@@ -545,5 +545,5 @@ pub fn timeline(thread_id: &str, projection: &Value, seq: u64) -> Vec<TimelineIt
 pub fn interrupt_run(projection: &Value) -> Result<&str, AgentError> {
     active_root_run(projection)
         .and_then(|run| string(run, "id"))
-        .ok_or_else(|| AgentError::RequestFailed("no active root run to interrupt".into()))
+        .ok_or_else(|| AgentError::NothingToInterrupt("no active root run to interrupt".into()))
 }

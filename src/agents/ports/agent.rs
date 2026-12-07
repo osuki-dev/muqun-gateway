@@ -75,6 +75,9 @@ pub enum AgentError {
     /// not sent until the App opens the conversation again (`/prepare`). A
     /// `409` the App answers by opening it, not an agent fault.
     OpenRequired(String),
+    /// An interrupt found no turn running in the session: nothing to stop.
+    /// Not a refusal -- the session is idle.
+    NothingToInterrupt(String),
 }
 
 impl fmt::Display for AgentError {
@@ -95,6 +98,7 @@ impl fmt::Display for AgentError {
             ),
             Self::InboxItemNotFound(msg) => write!(f, "Inbox item not found: {msg}"),
             Self::OpenRequired(msg) => f.write_str(msg),
+            Self::NothingToInterrupt(msg) => write!(f, "Nothing to interrupt: {msg}"),
             Self::TerminalInteraction(_) => write!(
                 f,
                 "Native interaction is unavailable; use the current terminal binding when provided"

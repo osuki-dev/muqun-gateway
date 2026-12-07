@@ -1247,6 +1247,12 @@ pub(crate) struct FakeAgent {
     pub session_gate: Option<Arc<tokio::sync::Notify>>,
     /// Hold one named call until the test releases it.
     pub call_gate: Option<CallGate>,
+    /// Hold the first `interrupt` until the test releases it (an agent
+    /// that does not answer a stop).
+    pub interrupt_gate: Option<CallGate>,
+    /// What every `interrupt` answers instead of success (after it is
+    /// recorded).
+    pub interrupt_error: Option<agents::ports::agent::AgentError>,
     pub timeline: Vec<agents::domain::TimelineItem>,
     /// A session's own timeline, in place of `timeline`, by asid.
     pub session_timelines: HashMap<String, Vec<agents::domain::TimelineItem>>,
@@ -1368,6 +1374,8 @@ impl FakeAgent {
             catalog_gate: None,
             session_gate: None,
             call_gate: None,
+            interrupt_gate: None,
+            interrupt_error: None,
             timeline: Vec::new(),
             session_timelines: HashMap::new(),
             permissions: Arc::default(),
@@ -1716,9 +1724,22 @@ impl agents::ports::agent::AgentPort for FakeAgent {
     ) -> agents::ports::agent::AgentFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
-    fn interrupt<'a>(&'a self, _session_id: &'a str) -> agents::ports::agent::AgentFuture<'a, ()> {
+    fn interrupt<'a>(&'a self, session_id: &'a str) -> agents::ports::agent::AgentFuture<'a, ()> {
         self.record("interrupt");
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            if let Some(gate) = &self.interrupt_gate {
+                gate.pass("interrupt").await;
+            }
+            if self.http_404.iter().any(|asid| asid == session_id) {
+                return Err(agents::ports::agent::AgentError::RequestFailed(
+                    "HTTP 404 Not Found: no such session".into(),
+                ));
+            }
+            match &self.interrupt_error {
+                Some(error) => Err(error.clone()),
+                None => Ok(()),
+            }
+        })
     }
     fn switch_model<'a>(
         &'a self,

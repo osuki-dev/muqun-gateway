@@ -3137,7 +3137,7 @@ impl AgentPort for CodexDriver {
             self.prepare_shared_interaction(id).await?;
             self.require_native_interaction(id).await?;
             let turn = self.client.active_turn(id).ok_or_else(|| {
-                AgentError::InvalidRequest("Codex thread has no observed active turn".into())
+                AgentError::NothingToInterrupt("Codex thread has no observed active turn".into())
             })?;
             self.client
                 .call("turn/interrupt", json!({"threadId":id,"turnId":turn}))

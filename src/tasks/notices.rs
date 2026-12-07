@@ -276,6 +276,15 @@ fn recent(child: &Task) -> bool {
 }
 
 async fn ready(state: &AppState, target: &NoticeTarget) -> Ready {
+    // A paused run's Lead is woken by nothing until it resumes, and a run
+    // task waiting for its next attempt is told in that attempt's session.
+    if let NoticeTarget::Session { asid, .. } = target {
+        if crate::orchestration::kernel::holds_wakes(state, asid).await
+            || state.tasks.holds_notices(asid).await
+        {
+            return Ready::NotYet;
+        }
+    }
     match target {
         NoticeTarget::Session { agent_id, asid } => {
             if state.tasks.is_busy(asid) {

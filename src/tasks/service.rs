@@ -164,9 +164,25 @@ struct Live {
     /// The agent sessions running a turn now (their last status was busy):
     /// their last line may still be being written ([`super::transcript`]).
     busy: HashSet<String>,
+    /// Whether the attempts ledger's sweep runs now ([`TaskService::sweep_turn`]).
+    sweeping: bool,
     /// The child each open parent last delegated and has not been told the
     /// end of yet: its `progress` while it waits ([`TaskService::progress_of`]).
     waiting_on: HashMap<TaskId, WaitingOn>,
+}
+
+/// A running sweep of the attempts ledger ([`TaskService::sweep_turn`]).
+pub(super) struct SweepTurn<'a>(&'a TaskService);
+
+impl Drop for SweepTurn<'_> {
+    fn drop(&mut self) {
+        let mut live = self
+            .0
+            .live
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        live.sweeping = false;
+    }
 }
 
 /// A parent's untold delegation: which, to whom, and since when.
@@ -411,6 +427,10 @@ pub(crate) enum TaskError {
     InvalidSummary,
     /// Invalid arguments for `tasks.send` or HTTP task operations.
     InvalidRequest(String),
+    /// `tasks.send` to a run's task whose last attempt ended or is ending:
+    /// no session takes work for it until its next attempt starts (code
+    /// `between_attempts`).
+    BetweenAttempts,
     Store(anyhow::Error),
     Agent(AgentError),
     Backend(String),
@@ -468,6 +488,12 @@ impl std::fmt::Display for TaskError {
                 "only a paused or waiting task the device opened can be confirmed"
             ),
             Self::NotEnded => write!(f, "only an ended task can be deleted"),
+            Self::BetweenAttempts => write!(
+                f,
+                "this piece of work is waiting for its next attempt: no session works on it now, \
+                 so the message was not sent. The run starts the next attempt; send it then, \
+                 or include it in what the next attempt is told"
+            ),
             Self::Store(error) => write!(f, "task store: {error:#}"),
             Self::Agent(error) => write!(f, "agent: {error}"),
             Self::Backend(message) => write!(f, "{message}"),
@@ -600,6 +626,7 @@ impl TaskStore for Publishing<'_> {
                 "task moved"
             );
             if task.state.is_terminal() {
+                self.0.on_task_settled(&task).await;
                 if let Ok(mut live) = self.0.live.lock() {
                     live.titles.remove(id);
                     live.idled.remove(id);
@@ -670,6 +697,9 @@ enum Step {
     Failed(Option<AgentErrorInfo>),
     /// A question form is pending, with its title ([`form_waiting`]).
     Form(String),
+    /// The session was interrupted: the task is cancelled, unless the
+    /// gateway asked for it ([`TaskService::on_session_end`]).
+    Interrupted,
     Move(Box<TaskChange>),
 }
 
@@ -690,7 +720,7 @@ fn step(event: &AgentDomainEvent, asid: &str) -> Step {
             AgentSessionStatus::Busy | AgentSessionStatus::Retry => Step::Busy,
             AgentSessionStatus::Idle => Step::Idle,
             AgentSessionStatus::Failed => Step::Failed(error.clone()),
-            AgentSessionStatus::Interrupted => Step::Move(Box::new(change(TaskState::Cancelled))),
+            AgentSessionStatus::Interrupted => Step::Interrupted,
             AgentSessionStatus::Unknown => Step::Stay,
         },
         // A permission request's line is its own prompt; a form's, the
@@ -1010,7 +1040,7 @@ impl TaskService {
     }
 
     /// Agent session `asid` now works for task `id` (it was just bound).
-    fn bind_session(&self, asid: &str, id: &TaskId) {
+    pub(super) fn bind_session(&self, asid: &str, id: &TaskId) {
         if let Ok(mut live) = self.live.lock() {
             live.sessions
                 .insert(asid.to_owned(), (Some(id.clone()), Instant::now()));
@@ -1018,7 +1048,7 @@ impl TaskService {
         }
     }
 
-    fn mark_task_session(&self, asid: &str) {
+    pub(super) fn mark_task_session(&self, asid: &str) {
         if let Ok(mut live) = self.live.lock() {
             live.task_sessions.insert(asid.to_owned(), true);
         }
@@ -1128,6 +1158,20 @@ impl TaskService {
             .lock()
             .map(|live| live.busy.iter().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// The turn of the one sweep of the attempts ledger that runs at a time,
+    /// over when dropped; `None` while another runs.
+    pub(super) fn sweep_turn(&self) -> Option<SweepTurn<'_>> {
+        let mut live = self
+            .live
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if live.sweeping {
+            return None;
+        }
+        live.sweeping = true;
+        Some(SweepTurn(self))
     }
 
     /// Whether agent session `asid` is running a turn, as the follower last
@@ -1539,208 +1583,41 @@ impl TaskService {
                 tracing::debug!("Codex computer tools unavailable; continuing ordinary task");
             }
         }
-        let existing_model = existing_session.as_ref().and_then(|s| s.model.clone());
-        let effective_mode = request.mode.as_deref().filter(|_| {
-            !matches!(
-                agent_id,
-                "codex" | "pi" | "deepseek" | "antigravity" | "cursor" | "fx" | "qoder"
-            )
-        });
-        let created = if let Some(session) = existing_session {
-            Ok(session)
-        } else if scoped {
-            match crate::mcp::session_tokens::mint(state, &task.id, agent_id).await {
-                Ok((_, servers)) => {
-                    manager
-                        .sessions()
-                        .create_scoped_session(
-                            request.cwd.as_deref(),
-                            model.as_ref(),
-                            effective_mode,
-                            auto_approve,
-                            &servers,
-                        )
-                        .await
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "could not mint a task session's MCP token");
-                    Err(AgentError::Protocol(
-                        "Could not prepare the task's tool credential".into(),
-                    ))
-                }
-            }
+        let credential = if scoped {
+            super::attempts::SessionCredential::Task
         } else {
-            manager
-                .sessions()
-                .create_session_with_auto_approve(
-                    request.cwd.as_deref(),
-                    model.as_ref(),
-                    effective_mode,
-                    auto_approve,
-                )
-                .await
+            super::attempts::SessionCredential::Shared
         };
-        let (asid, initial_title) = match created {
-            Ok(session) => (session.asid, session.title),
+        let opening = super::attempts::Opening {
+            existing: existing_session,
+            cwd: request.cwd.as_deref(),
+            model: model.as_ref(),
+            mode: request.mode.as_deref(),
+            auto_approve,
+            credential,
+            extra_instruction,
+        };
+        let super::attempts::Opened {
+            asid,
+            binding,
+            session_title: initial_session_title,
+            unannounced,
+            prompt_sentence,
+        } = match self.open_session(state, &task, &manager, opening).await {
+            Ok(opened) => opened,
             Err(error) => {
-                let error = TaskError::from(error);
-                self.record_failure(&task, noted(TaskState::Failed, error.to_string()))
-                    .await;
-                if scoped {
-                    crate::mcp::session_tokens::revoke_for_task(
-                        state.mcp_tokens.as_ref(),
-                        &task.id.0,
-                    )
-                    .await;
-                }
-                return Err(error);
-            }
-        };
-        // Recorded before the goal is sent: after a restart the session is
-        // known to be isolated even if its task is gone.
-        if scoped {
-            if let Err(error) =
-                crate::mcp::session_tokens::record(state, agent_id, &asid.0, &task.id).await
-            {
-                tracing::warn!(%error, "could not record a task session");
-                let _ = manager.agent().delete_session(&asid.0).await;
-                crate::mcp::session_tokens::revoke_for_task(state.mcp_tokens.as_ref(), &task.id.0)
-                    .await;
-                let error = TaskError::from(AgentError::Protocol(
-                    "Could not record the task's session".into(),
-                ));
                 self.record_failure(&task, noted(TaskState::Failed, error.to_string()))
                     .await;
                 return Err(error);
             }
-        }
-        let initial_session_title = {
-            let trimmed = initial_title.trim();
-            (!trimmed.is_empty() && !untitled_placeholder(&asid.0, trimmed))
-                .then(|| trimmed.to_owned())
         };
-        state
-            .agent_runtime
-            .record_session_route(&asid.0, agent_id)
-            .await;
-        if existing.is_none() {
-            crate::agents::session_defaults::after_create(
-                &state.db,
-                &manager,
-                &asid.0,
-                request.cwd.as_deref(),
-                model.as_ref(),
-                effective_mode,
-            )
-            .await;
-        }
-        if auto_approve && existing.is_some() {
-            if let Err(error) = manager.agent().set_auto_approve(&asid.0, true).await {
-                tracing::debug!(
-                    %error,
-                    agent_id,
-                    asid = %asid.0,
-                    "auto-approve not applied for orchestration session"
-                );
-            }
-        }
-        if existing.is_some() {
-            if let Some(ref target_model) = model {
-                if existing_model.as_ref() != Some(target_model) {
-                    if let Err(error) = manager.sessions().switch_model(&asid, target_model).await {
-                        tracing::debug!(
-                            %error,
-                            agent_id,
-                            asid = %asid.0,
-                            "model switch not applied for existing task session"
-                        );
-                    } else {
-                        crate::agents::session_defaults::record(
-                            &state.db,
-                            agent_id,
-                            request.cwd.as_deref(),
-                            Some(target_model),
-                            effective_mode,
-                        )
-                        .await;
-                    }
-                }
-            }
-        }
-        let binding = TaskBinding::AgentSession {
-            agent_id: agent_id.to_owned(),
-            asid: asid.0.clone(),
+        let first_attempt = super::attempts::AttemptSpec {
+            agent: agent_id.to_owned(),
+            model: request.model.clone(),
+            variant: variant.map(str::to_owned),
+            cwd: request.cwd.clone(),
+            ..Default::default()
         };
-        let extra_clean = extra_instruction.map(str::trim).filter(|s| !s.is_empty());
-        // The task's sentence for this session only, outside its
-        // conversation, where the agent takes one; removed when the task
-        // ends (`driver::spawn_instruction_cleanup`).
-        let mut unannounced = None;
-        // An agent without that channel reads it at the end of the goal.
-        let mut prompt_sentence = None;
-        let reuse_briefed_session = existing.is_some() && self.is_task_session(&asid.0).await;
-        if crate::mcp::inject::enabled(&state.config) && manager.agent().task_sentence_in_prompt() {
-            self.mark_task_session(&asid.0);
-            if reuse_briefed_session {
-                // Warm session already carries the Muqun task & fleet briefing
-                // from turn 1; avoid repeating the boilerplate on follow-up replies.
-                if let Some(extra) = extra_clean {
-                    prompt_sentence = Some(extra.to_string());
-                }
-            } else {
-                let fleet = fleet_line(state, &task).await;
-                let mut sentence = crate::mcp::inject::task_sentence(fleet.as_deref());
-                if let Some(extra) = extra_clean {
-                    sentence.push_str("\n\n");
-                    sentence.push_str(extra);
-                }
-                prompt_sentence = Some(sentence);
-            }
-        } else if crate::mcp::inject::enabled(&state.config)
-            && manager.agent().takes_session_instructions()
-        {
-            // Served as a task's session from here, so the notice the
-            // instruction may leave at once is stripped like the rest.
-            self.mark_task_session(&asid.0);
-            let fleet = fleet_line(state, &task).await;
-            let mut instruction = crate::mcp::inject::task_sentence(fleet.as_deref());
-            if let Some(extra) = extra_clean {
-                instruction.push_str("\n\n");
-                instruction.push_str(extra);
-            }
-            match manager
-                .agent()
-                .set_session_instruction(
-                    &asid.0,
-                    crate::mcp::inject::SESSION_INSTRUCTION_KEY,
-                    &instruction,
-                )
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => {
-                    if let Some(extra) = extra_clean {
-                        prompt_sentence = Some(extra.to_string());
-                    }
-                    unannounced = Some(
-                        "the agent took no per-session instruction for this session; it is \
-                         not told to report the task's end"
-                            .to_owned(),
-                    )
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "the task's session instruction was not set");
-                    if let Some(extra) = extra_clean {
-                        prompt_sentence = Some(extra.to_string());
-                    }
-                    unannounced = Some(
-                        "the task's session instruction was not set; it may end paused".to_owned(),
-                    )
-                }
-            }
-        } else if let Some(extra) = extra_clean {
-            prompt_sentence = Some(extra.to_string());
-        }
         let dispatched = async {
             let dispatching = TaskChange {
                 binding: Some(binding.clone()),
@@ -1749,6 +1626,8 @@ impl TaskService {
                 ..change(TaskState::Dispatching)
             };
             self.store().transition(&task.id, dispatching).await?;
+            self.record_first_attempt(&task.id, &binding, &first_attempt)
+                .await;
             if existing.is_some() {
                 self.supersede_older_session_tasks(&asid.0, &task.id).await;
             }
@@ -2037,9 +1916,34 @@ impl TaskService {
                     continue;
                 }
                 Step::Idle if !seen_busy => continue,
-                Step::Idle => turn_end(&turn_timeline(&manager, asid, &task).await),
-                Step::Failed(error) => failed_change(&manager, &task, error.as_ref()).await,
+                Step::Idle => {
+                    if self.on_session_idle(state, &task, asid).await {
+                        continue;
+                    }
+                    turn_end(&turn_timeline(&manager, asid, &task).await)
+                }
+                Step::Failed(error) => match self
+                    .on_session_end(
+                        state,
+                        &task,
+                        asid,
+                        super::attempts::SessionEnd::Failed(error.as_ref()),
+                    )
+                    .await
+                {
+                    Some(to) => to,
+                    None => failed_change(&manager, &task, error.as_ref()).await,
+                },
                 Step::Form(title) => form_waiting(&manager, &task, &title).await,
+                Step::Interrupted => self
+                    .on_session_end(
+                        state,
+                        &task,
+                        asid,
+                        super::attempts::SessionEnd::Interrupted { by_follower: false },
+                    )
+                    .await
+                    .unwrap_or_else(|| change(TaskState::Cancelled)),
                 Step::Move(to) => *to,
             };
             if to.to == task.state {
@@ -2218,7 +2122,10 @@ impl TaskService {
             .transition(&task.id, change(TaskState::Cancelled))
             .await
         {
-            Ok(task) => task,
+            Ok(task) => {
+                self.pay_revocations(state).await;
+                task
+            }
             // It ended meanwhile (the interrupt finished it): that is the answer.
             Err(error) => match self.store.get(&task.id).await? {
                 Some(ended) if ended.state.is_terminal() => ended,
@@ -2291,7 +2198,7 @@ impl TaskService {
     }
 
     /// Deliver an instruction update or review rework message directly into a
-    /// running (`steer` / `queue`) or settled warm Worker session (`tasks.send`).
+    /// running (`steer` / `queue`) or settled warm Bot session (`tasks.send`).
     pub(crate) async fn send_to_task(
         &self,
         state: &AppState,
@@ -2327,6 +2234,12 @@ impl TaskService {
             return Err(TaskError::InvalidRequest(
                 "cannot send a message to a cancelled task".into(),
             ));
+        }
+        // The attempt first: an end after this read is caught by the refusal
+        // below, or after the send.
+        let attempt = self.sending_attempt(&task).await;
+        if self.refuses_sends(&task, attempt.as_ref()).await {
+            return Err(TaskError::BetweenAttempts);
         }
         match &task.binding {
             TaskBinding::Peer { .. } => {
@@ -2379,6 +2292,8 @@ impl TaskService {
                         )
                         .await
                         .map_err(TaskError::from)?;
+                    self.refuse_if_ended(state, attempt.as_ref()).await?;
+                    self.on_turn_sent(&task.id).await;
                     let updated = if task.state == TaskState::Waiting {
                         self.store()
                             .transition(&task.id, change(TaskState::Working))
@@ -2416,6 +2331,8 @@ impl TaskService {
                         .send_prompt_with_display(&session_id, clean, clean, &[], None)
                         .await
                         .map_err(TaskError::from)?;
+                    self.refuse_if_ended(state, attempt.as_ref()).await?;
+                    self.on_turn_sent(&task.id).await;
                     Ok(self
                         .present(&self.settle_if_finished(state, reopened).await)
                         .await)
@@ -2526,7 +2443,9 @@ impl TaskService {
     /// their events. How many went.
     pub(crate) async fn purge_ended(&self) -> anyhow::Result<usize> {
         let before = now_ms().saturating_sub(TASK_RETENTION.as_millis() as u64);
-        self.store.purge_ended(before).await
+        let purged = self.store.purge_ended(before).await;
+        self.forget_purged_attempts().await;
+        purged
     }
 
     /// Read a command task's pane once: it completes if it has exited.
@@ -2758,6 +2677,7 @@ impl TaskService {
                     live.busy.remove(&asid.0);
                 }
             }
+            self.on_session_status(state, &asid.0, *status).await;
         }
         match event {
             AgentDomainEvent::TimelineUpsert { asid, items, .. } => {
@@ -2805,6 +2725,9 @@ impl TaskService {
         };
         let to = match step(event, &asid.0) {
             Step::Idle => {
+                if self.on_session_idle(state, &task, &asid.0).await {
+                    return false;
+                }
                 self.idle_seen(&task);
                 match self.finished_change(state, &task).await {
                     Some(done) => done,
@@ -2826,12 +2749,37 @@ impl TaskService {
                     None => asking(&title),
                 }
             }
-            Step::Failed(error) => match state.agent_runtime.manager_for_session(&asid.0).await {
-                Some(manager) => failed_change(&manager, &task, error.as_ref()).await,
-                None => failed(
-                    session_failure(None, error.as_ref(), &asid.0, 0).await,
-                    error,
-                ),
+            Step::Failed(error) => match self
+                .on_session_end(
+                    state,
+                    &task,
+                    &asid.0,
+                    super::attempts::SessionEnd::Failed(error.as_ref()),
+                )
+                .await
+            {
+                Some(to) if to.to != task.state => to,
+                Some(_) => return false,
+                None => match state.agent_runtime.manager_for_session(&asid.0).await {
+                    Some(manager) => failed_change(&manager, &task, error.as_ref()).await,
+                    None => failed(
+                        session_failure(None, error.as_ref(), &asid.0, 0).await,
+                        error,
+                    ),
+                },
+            },
+            Step::Interrupted => match self
+                .on_session_end(
+                    state,
+                    &task,
+                    &asid.0,
+                    super::attempts::SessionEnd::Interrupted { by_follower: true },
+                )
+                .await
+            {
+                Some(to) if to.to != task.state => to,
+                Some(_) => return false,
+                None => change(TaskState::Cancelled),
             },
             Step::Move(to) if to.to != task.state => *to,
             _ => return false,
@@ -3934,7 +3882,7 @@ fn provider_preference_rank(provider_id: &str) -> u8 {
 /// `variant` is kept as is when the model lists no variants (the catalog says
 /// nothing against it) and must be one of them otherwise. The outer `None` is
 /// an unknown model, the inner `Err` an unknown variant.
-fn resolve_model(
+pub(super) fn resolve_model(
     models: &[ModelInfo],
     id: &str,
     variant: Option<&str>,
