@@ -476,7 +476,7 @@ fn the_banner_words_the_gateways_situation_in_the_desktops_language() {
         activity_line: line.into(),
         waiting_attention: false,
     };
-    let (coder_live, rev_live) = (live("编辑 main.rs"), live("读取 diff"));
+    let (coder_live, rev_live) = (live("editing main.rs"), live("reading diff"));
     let lead = s.agent_name("claude");
     let reviewer = s.agent_name("codex");
     let t = |en: &str| tr(language, en);
@@ -539,7 +539,7 @@ fn the_banner_words_the_gateways_situation_in_the_desktops_language() {
     let cases = [
             (
                 with(coding.clone(), "working", "Working (round 1)", round.clone()),
-                format!("{lead} · 编辑 main.rs"),
+                format!("{lead} · editing main.rs"),
                 format!("{lead} {}", t("is working on your goal.")),
             ),
             (
@@ -549,7 +549,7 @@ fn the_banner_words_the_gateways_situation_in_the_desktops_language() {
                     "Reviewing (round 1 of 2)",
                     round.clone(),
                 ),
-                format!("{reviewer} · 读取 diff"),
+                format!("{reviewer} · reading diff"),
                 format!("{reviewer} {} (1/2)", t("is reviewing workspace changes")),
             ),
             (
@@ -2293,8 +2293,11 @@ fn orchestration_preserves_original_session_title_while_allowing_manual_rename()
     s.hub_label = "gateway".into();
     // An older gateway, connected.
     report(&mut s, "local", &[]);
-    s.sessions
-        .push(test_session("orig-1", "claude", "我的原始会话标题"));
+    s.sessions.push(test_session(
+        "orig-1",
+        "claude",
+        "My original session title",
+    ));
     s.selected = Some("orig-1".into());
     toggle_enabled(&mut s, Slot::Session);
 
@@ -2302,7 +2305,7 @@ fn orchestration_preserves_original_session_title_while_allowing_manual_rename()
         &mut s,
         "orig-1",
         12,
-        "帮我修一下样式",
+        "Fix the styling for me",
         "/tmp",
         "claude",
         None,
@@ -2315,19 +2318,23 @@ fn orchestration_preserves_original_session_title_while_allowing_manual_rename()
     s.merge_sessions(vec![test_session(
         "orig-1",
         "claude",
-        "[MAO Automated Rework · Round 2/2] 帮我修一下样式",
+        "[MAO Automated Rework · Round 2/2] Fix the styling for me",
     )]);
     assert_eq!(
         s.session_by_id("orig-1").map(|i| i.title.as_str()),
-        Some("我的原始会话标题")
+        Some("My original session title")
     );
 
     // Explicit manual user rename still updates the preserved title cleanly.
-    on_user_renamed_session(&mut s, "orig-1", "手动改的新标题");
-    s.merge_sessions(vec![test_session("orig-1", "claude", "任何自动生成标题")]);
+    on_user_renamed_session(&mut s, "orig-1", "New title set by hand");
+    s.merge_sessions(vec![test_session(
+        "orig-1",
+        "claude",
+        "Any auto-generated title",
+    )]);
     assert_eq!(
         s.session_by_id("orig-1").map(|i| i.title.as_str()),
-        Some("手动改的新标题")
+        Some("New title set by hand")
     );
 }
 
@@ -2911,7 +2918,7 @@ fn model_led_run_suppresses_unused_reviewer_and_recommended_setup_skips_low_quot
             "seq": 1u64,
         }))
         .unwrap();
-    let full_reply_text = "#968 建议先改卡片再开工。对照 Osuki 主分支和 `venue-mini`，**有两处可以直接纠正现状描述**。\n\n| 卡片条目 | 建议怎么改 |\n|---|---|\n| **§3 取消原因** | 补齐小程序入口 [订单 API](/tmp/api.ts:450) |";
+    let full_reply_text = "#968 suggests fixing the card before starting work. Compared with the main branch and `venue-mini`, **two points can correct the current description directly**.\n\n| Card item | Suggested change |\n|---|---|\n| **§3 Cancellation reason** | Add the mini-program entry [Order API](/tmp/api.ts:450) |";
     let full_reply: muqun_gateway::agents::TimelineItem =
         serde_json::from_value(serde_json::json!({
             "id": "m-full",

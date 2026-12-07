@@ -1,4 +1,4 @@
-//! MAO (Multi-Agent Orchestration · 智能编排) UI: settings, controls, and a
+//! MAO (Multi-Agent Orchestration) UI: settings, controls, and a
 //! view of the Coder ⇄ Reviewer runs the gateway executes.
 
 use std::collections::{HashMap, HashSet};
