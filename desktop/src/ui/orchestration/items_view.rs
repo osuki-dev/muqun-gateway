@@ -52,7 +52,7 @@ pub(super) fn panel(s: &UiState, k: &Kit, run: &MaoRun) -> El {
                 .color(k.c.text_base),
         )
         .children((!v2.items.is_empty()).then(|| {
-            let n = v2.items.len() as u64 + v2.items_truncated;
+            let n = item_count(v2);
             let unit = if n == 1 { "item" } else { "items" };
             Badge::new(format!("{n} {}", tr(language, unit)))
                 .variant(BadgeVariant::Subtle)
@@ -98,6 +98,20 @@ pub(super) fn panel(s: &UiState, k: &Kit, run: &MaoRun) -> El {
         panel = panel.child(body);
     }
     panel
+}
+
+/// Items in the run, counting those the parse left out.
+pub(super) fn item_count(v2: &MaoV2) -> u64 {
+    (v2.items.len() as u64).saturating_add(v2.items_truncated)
+}
+
+/// The most attempt or file rows drawn for one item.
+const ROWS_PER_ITEM: usize = 20;
+
+/// How many of a list are not drawn: those past `drawn` plus those the parse
+/// already left out.
+fn hidden(len: usize, drawn: usize, truncated: u64) -> u64 {
+    (len.saturating_sub(drawn) as u64).saturating_add(truncated)
 }
 
 fn more_not_shown(k: &Kit, n: u64, language: Language) -> El {
@@ -150,10 +164,12 @@ fn invisible(c: char) -> bool {
             | '\u{0890}'..='\u{0891}'
             | '\u{08E2}'
             | '\u{115F}'..='\u{1160}'
-            | '\u{180E}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
             | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{206F}'
+            | '\u{2800}'
             | '\u{3164}'
             | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
@@ -169,10 +185,15 @@ fn invisible(c: char) -> bool {
     )
 }
 
-/// The session behind an item's `asid`, when it may be opened: the id has a
-/// session id's shape and that session is already known on the run's
-/// computer. The view's id alone is never trusted.
-pub(super) fn openable_session(s: &UiState, run: &MaoRun, asid: Option<&str>) -> Option<String> {
+/// The session behind an item's `asid`, as `(computer, asid)`, when it may be
+/// opened: the id has a session id's shape and that session is already known
+/// on the run's computer, which is where it opens. The view's id alone is
+/// never trusted.
+pub(super) fn openable_session(
+    s: &UiState,
+    run: &MaoRun,
+    asid: Option<&str>,
+) -> Option<(String, String)> {
     let id = asid?;
     let shaped = (1..=128).contains(&id.len())
         && !id.starts_with("new-")
@@ -182,19 +203,16 @@ pub(super) fn openable_session(s: &UiState, run: &MaoRun, asid: Option<&str>) ->
     if !shaped {
         return None;
     }
-    let computer = match run.computer.as_str() {
-        "" | "self" | "local" => "local",
-        other => other,
-    };
+    let computer = crate::config::normalize_active_computer(&run.computer);
     let sessions = if computer == s.current_computer() {
         Some(&s.sessions)
     } else {
-        s.computer_data.get(computer).map(|d| &d.sessions)
+        s.computer_data.get(&computer).map(|d| &d.sessions)
     };
     sessions?
         .iter()
         .any(|info| info.asid.0 == id && !info.deleted)
-        .then(|| id.to_string())
+        .then(|| (computer, id.to_string()))
 }
 
 /// The cap for a name, a branch or a file path.
@@ -406,7 +424,7 @@ fn item_row(
     // Takeover history: when there was more than one attempt, every attempt
     // with its agent and how it ended (the live one reads "Current").
     if item.attempts.len() > 1 {
-        for a in &item.attempts {
+        for a in item.attempts.iter().take(ROWS_PER_ITEM) {
             let who = a
                 .agent
                 .as_deref()
@@ -435,6 +453,10 @@ fn item_row(
                     .truncate(),
             );
         }
+        let more = hidden(item.attempts.len(), ROWS_PER_ITEM, item.attempts_truncated);
+        if more > 0 {
+            lines = lines.child(more_not_shown(k, more, language));
+        }
     }
     if let Some(wt) = item.worktree.as_ref().filter(|w| !w.branch.is_empty()) {
         let merge = item
@@ -458,7 +480,7 @@ fn item_row(
         } else {
             k.c.text_muted
         };
-        for f in &m.files {
+        for f in m.files.iter().take(ROWS_PER_ITEM) {
             lines = lines.child(
                 text(label(f, SHORT))
                     .font(k.ty.mono)
@@ -467,6 +489,10 @@ fn item_row(
                     .truncate(),
             );
         }
+        let more = hidden(m.files.len(), ROWS_PER_ITEM, m.files_truncated);
+        if more > 0 {
+            lines = lines.child(more_not_shown(k, more, language));
+        }
     }
 
     let mark = item
@@ -474,7 +500,7 @@ fn item_row(
         .as_ref()
         .filter(|a| !a.agent.is_empty())
         .map(|a| agents::mark(&a.agent, 12.0, s.dark));
-    let open = openable_session(s, run, item.asid.as_deref()).map(|target| {
+    let open = openable_session(s, run, item.asid.as_deref()).map(|(computer, target)| {
         let parent = (!run.coder_asid.is_empty()
             && !run.coder_asid.starts_with("new-")
             && run.coder_asid != target)
@@ -484,6 +510,12 @@ fn item_row(
             .variant(ButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
             .on_press(move |s: &mut UiState| {
+                // The detail sheet shows the current computer's sessions only;
+                // a run elsewhere opens on its own computer.
+                if s.current_computer() != computer {
+                    s.open_session_on(&computer, &target);
+                    return;
+                }
                 s.remember_subagent_context_with_agent(
                     &target,
                     parent.as_deref(),
@@ -491,7 +523,7 @@ fn item_row(
                 );
                 match &parent {
                     Some(p) => s.open_detail(p, &target),
-                    None => s.open_session(&target),
+                    None => s.open_session_on(&computer, &target),
                 }
             })
             .build(k)
@@ -586,6 +618,9 @@ fn gates_block(s: &UiState, k: &Kit, gates: &MaoGates, language: Language) -> El
                 .wrap()
                 .w_full(),
             );
+        }
+        if v.issues_truncated > 0 {
+            review = review.child(more_not_shown(k, v.issues_truncated, language));
         }
     }
 

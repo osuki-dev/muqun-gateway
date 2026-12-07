@@ -167,6 +167,12 @@ fn a_pathological_view_parses_to_a_bounded_result() {
     assert_eq!(wide.attempts.len(), LIST_CAP);
     assert_eq!(v2.requirements.len(), LIST_CAP);
     assert_eq!(v2.requirements_truncated, 3000 - LIST_CAP as u64);
+    // A count near the limit never overflows.
+    let huge = MaoV2 {
+        items_truncated: u64::MAX,
+        ..v2
+    };
+    assert_eq!(super::super::items_view::item_count(&huge), u64::MAX);
 }
 
 #[test]
@@ -210,6 +216,10 @@ fn labels_drop_hidden_characters_and_keep_ordinary_text() {
         label("cargo test -- src/**/x.rs `git status -s`", 100),
         "cargo test -- src/**/x.rs `git status -s`"
     );
+    assert_eq!(
+        label("a\u{2028}b\u{FEFF}c\u{2060}d\u{180E}e\u{3164}f", 100),
+        "a bcdef"
+    );
     assert_eq!(label("abcdefgh", 5), "abcd…");
 }
 
@@ -221,11 +231,22 @@ fn only_a_known_session_id_offers_open() {
         super::test_session("ses_1", "codex", "Bot"),
         super::test_session("ses 2", "codex", "Odd"),
     ];
-    let run = MaoRun::default();
-    let open = |asid: &str| super::super::items_view::openable_session(&s, &run, Some(asid));
+    s.computer_data.entry("pc-b".into()).or_default().sessions =
+        vec![super::test_session("ses_b", "codex", "Bot")];
+    let here = MaoRun::default();
+    let there = MaoRun {
+        computer: "pc-b".into(),
+        ..MaoRun::default()
+    };
+    let open =
+        |run: &MaoRun, asid: &str| super::super::items_view::openable_session(&s, run, Some(asid));
+    let at = |computer: &str, asid: &str| Some((computer.to_string(), asid.to_string()));
 
-    assert_eq!(open("ses_1"), Some("ses_1".to_string()));
-    assert_eq!(open("ses_9"), None);
-    assert_eq!(open("ses 2"), None);
-    assert_eq!(open("../ses_1"), None);
+    assert_eq!(open(&here, "ses_1"), at("local", "ses_1"));
+    assert_eq!(open(&here, "ses_9"), None);
+    assert_eq!(open(&here, "ses 2"), None);
+    assert_eq!(open(&here, "../ses_1"), None);
+    // A run on another computer opens there, and never an id known only here.
+    assert_eq!(open(&there, "ses_b"), at("pc-b", "ses_b"));
+    assert_eq!(open(&there, "ses_1"), None);
 }

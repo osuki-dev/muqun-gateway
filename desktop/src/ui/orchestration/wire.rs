@@ -65,6 +65,8 @@ pub struct MaoVerifyClaim {
 #[serde(default)]
 pub struct MaoWorkResult {
     pub files: Vec<String>,
+    /// How many files past [`LIST_CAP`] were left out.
+    pub files_truncated: u64,
     pub verification: Vec<MaoVerifyClaim>,
     pub open_issues: Vec<String>,
     pub review: Option<MaoVerdict>,
@@ -87,6 +89,8 @@ pub struct MaoVerdict {
     pub outcome: String,
     pub summary: String,
     pub issues: Vec<MaoReviewIssue>,
+    /// How many issues past [`LIST_CAP`] were left out.
+    pub issues_truncated: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -104,6 +108,8 @@ pub struct MaoMerge {
     pub kind: String,
     /// The conflicting files (`conflict`).
     pub files: Vec<String>,
+    /// How many files past [`LIST_CAP`] were left out.
+    pub files_truncated: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -146,6 +152,8 @@ pub struct MaoItem {
     pub agent: Option<MaoAgentSpec>,
     pub attempt: u32,
     pub attempts: Vec<MaoAttempt>,
+    /// How many attempts past [`LIST_CAP`] were left out.
+    pub attempts_truncated: u64,
     pub spec: MaoWorkSpec,
     pub result: Option<MaoWorkResult>,
     pub worktree: Option<MaoWorktree>,
@@ -256,8 +264,8 @@ pub fn parse_v2(view: &Value) -> MaoV2 {
                 delivered: flag(r, "delivered"),
             })
             .collect(),
-        items_truncated: items_cut + num(view, "items_truncated").unwrap_or(0),
-        requirements_truncated: req_cut + num(view, "requirements_truncated").unwrap_or(0),
+        items_truncated: items_cut,
+        requirements_truncated: req_cut,
     }
 }
 
@@ -302,11 +310,12 @@ fn gates(v: &Value) -> MaoGates {
             .unwrap_or_else(|| "pending".into()),
         reviewer: v.get("reviewer").and_then(agent_spec),
         verdict: v.get("verdict").and_then(verdict),
-        runs_truncated: runs_cut + num(v, "runs_truncated").unwrap_or(0),
+        runs_truncated: runs_cut,
     }
 }
 
 fn item(v: &Value) -> MaoItem {
+    let (attempts, attempts_truncated) = objects(v, "attempts", Keep::First);
     MaoItem {
         task_id: text(v, "task_id"),
         asid: opt_text(v, "asid"),
@@ -329,8 +338,8 @@ fn item(v: &Value) -> MaoItem {
         attempt: num(v, "attempt")
             .and_then(|n| u32::try_from(n).ok())
             .unwrap_or(0),
-        attempts: objects(v, "attempts", Keep::First)
-            .0
+        attempts_truncated,
+        attempts: attempts
             .map(|a| MaoAttempt {
                 n: num(a, "n").and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
                 asid: opt_text(a, "asid"),
@@ -361,6 +370,7 @@ fn item(v: &Value) -> MaoItem {
             .filter(|r| r.is_object())
             .map(|r| MaoWorkResult {
                 files: strings(r, "files"),
+                files_truncated: cut_count(r, "files", Value::is_string),
                 verification: objects(r, "verification", Keep::First)
                     .0
                     .map(|c| MaoVerifyClaim {
@@ -383,6 +393,7 @@ fn item(v: &Value) -> MaoItem {
         merge: v.get("merge").filter(|m| m.is_object()).map(|m| MaoMerge {
             kind: text(m, "kind"),
             files: strings(m, "files"),
+            files_truncated: cut_count(m, "files", Value::is_string),
         }),
         changes: v
             .get("changes")
@@ -408,6 +419,7 @@ fn verdict(v: &Value) -> Option<MaoVerdict> {
     v.is_object().then(|| MaoVerdict {
         outcome: text(v, "outcome"),
         summary: text(v, "summary"),
+        issues_truncated: objects(v, "issues", Keep::First).1,
         issues: objects(v, "issues", Keep::First)
             .0
             .map(|i| MaoReviewIssue {
@@ -448,6 +460,16 @@ fn objects<'a>(v: &'a Value, key: &str, keep: Keep) -> (impl Iterator<Item = &'a
         .skip(skip)
         .take(LIST_CAP);
     (kept, cut as u64)
+}
+
+/// How many elements of the list at `key` that pass `keep` are past
+/// [`LIST_CAP`].
+fn cut_count(v: &Value, key: &str, keep: fn(&Value) -> bool) -> u64 {
+    let total = v
+        .get(key)
+        .and_then(Value::as_array)
+        .map_or(0, |xs| xs.iter().filter(|x| keep(x)).count());
+    total.saturating_sub(LIST_CAP) as u64
 }
 
 /// The string elements of the list at `key`, at most [`LIST_CAP`] of them.
