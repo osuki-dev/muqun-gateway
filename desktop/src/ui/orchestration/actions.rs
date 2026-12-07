@@ -40,6 +40,11 @@ pub(super) enum Act {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlPress {
     pub run: String,
+    /// The computer the command went to.
+    pub computer: String,
+    /// When it was sent: a press older than [`PRESS_HOLD_MS`] no longer
+    /// holds the run's buttons.
+    pub sent_ms: u64,
     /// Sent with the command, so a resend of the same press is one command
     /// to the gateway.
     pub client_ref: String,
@@ -124,12 +129,24 @@ fn todays(s: &UiState, run: &MaoRun, place: Place) -> Vec<Act> {
     }
 }
 
+/// How long a press holds its run's buttons at most: the request's timeout
+/// (120 s) and a margin. An answer that never comes cannot hold them longer.
+pub(super) const PRESS_HOLD_MS: u64 = 130_000;
+
+/// Whether `press` still waits for its answer: it is recent, and its
+/// computer was not forgotten.
+fn live(s: &UiState, press: &ControlPress, now: u64) -> bool {
+    now.saturating_sub(press.sent_ms) < PRESS_HOLD_MS
+        && !s.forgotten_computers.contains(&press.computer)
+}
+
 /// Whether a command for run `run_id` is waiting for its answer.
 pub(super) fn pending(s: &UiState, run_id: &str) -> bool {
+    let now = now_ms();
     s.orchestration
         .control_tickets
         .values()
-        .any(|press| press.run == run_id)
+        .any(|press| press.run == run_id && live(s, press, now))
 }
 
 /// One button per offered action; disabled while a command for the run is
@@ -387,12 +404,26 @@ fn call(
         .map(|r| crate::config::normalize_active_computer(&r.computer))?;
     let client_ref = format!("desk-{}", uuid::Uuid::new_v4().simple());
     body["client_ref"] = serde_json::json!(client_ref);
+    // Presses that can no longer be answered here go.
+    let now = now_ms();
+    let stale: Vec<u64> = s
+        .orchestration
+        .control_tickets
+        .iter()
+        .filter(|(_, press)| !live(s, press, now))
+        .map(|(ticket, _)| *ticket)
+        .collect();
+    for ticket in stale {
+        s.orchestration.control_tickets.remove(&ticket);
+    }
     let ticket = s.next_token;
     s.next_token += 1;
     s.orchestration.control_tickets.insert(
         ticket,
         ControlPress {
             run: run_id.to_string(),
+            computer: computer.clone(),
+            sent_ms: now,
             client_ref,
             note,
             rework: false,

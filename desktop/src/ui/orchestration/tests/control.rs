@@ -330,3 +330,108 @@ fn a_run_with_attention_gets_exactly_its_actions() {
         [Act::Rework, Act::Approve]
     );
 }
+
+#[tokio::test]
+async fn an_answer_after_a_computer_switch_still_frees_the_run() {
+    use crate::model::inbox::{Inbox, Update};
+    let (mut s, mut rx) = state();
+    s.orchestration.runs = vec![run_with(
+        "o_s",
+        "working",
+        &["pause", "cancel"],
+        MaoAttentionParams::default(),
+    )];
+    actions::press(&mut s, "o_s", Act::Pause);
+    let ticket = sent(&mut rx)[0].ticket;
+    assert!(actions::pending(&s, "o_s"));
+
+    let inbox = Inbox::new();
+    let hub = crate::hub::RemoteHub::start(crate::hub::LocalGateway {
+        url: "http://127.0.0.1:1".into(),
+        token: "test-only".into(),
+        device_id: None,
+        transport_key: None,
+    })
+    .unwrap();
+    // Switched away and back: the run's computer has a newer connection
+    // before the answer to the press arrives on the old one.
+    crate::hub::ConnectionContext::new("peer-b".into(), 5, hub.clone())
+        .scope(async {
+            inbox.push(Update::AgentSessions {
+                agent: "codex".into(),
+                sessions: vec![],
+            })
+        })
+        .await;
+    s.apply_updates(inbox.take());
+    let answer = view("o_s", 4, "coding", "paused", &["resume", "cancel"]);
+    crate::hub::ConnectionContext::new("peer-b".into(), 1, hub)
+        .scope(async {
+            inbox.push(Update::Orchestration {
+                computer: "peer-b".into(),
+                ticket,
+                result: Ok(answer),
+            })
+        })
+        .await;
+    s.apply_updates(inbox.take());
+
+    assert!(!actions::pending(&s, "o_s"));
+    let run = &s.orchestration.runs[0];
+    assert_eq!((run.rev, run.computer.as_str()), (4, "peer-b"));
+    assert_eq!(
+        run.attention.as_ref().map(|a| a.code.as_str()),
+        Some("paused")
+    );
+}
+
+#[test]
+fn a_press_never_holds_a_run_for_good() {
+    let (mut s, mut rx) = state();
+    s.orchestration.runs = vec![run_with(
+        "o_h",
+        "working",
+        &["pause", "cancel"],
+        MaoAttentionParams::default(),
+    )];
+    // The run's computer is forgotten while a press waits.
+    actions::press(&mut s, "o_h", Act::Pause);
+    s.forgotten_computers.insert("peer-b".into());
+    assert!(!actions::pending(&s, "o_h"));
+    s.forgotten_computers.clear();
+
+    // An answer that never comes holds the buttons no longer than the
+    // request could take.
+    for press in s.orchestration.control_tickets.values_mut() {
+        press.sent_ms = now_ms() - actions::PRESS_HOLD_MS - 1;
+    }
+    assert!(!actions::pending(&s, "o_h"));
+    actions::press(&mut s, "o_h", Act::Cancel);
+    assert_eq!(sent(&mut rx).len(), 2);
+    assert_eq!(
+        s.orchestration.control_tickets.len(),
+        1,
+        "the stale press is gone"
+    );
+}
+
+#[test]
+fn gateway_text_is_one_safe_line() {
+    // A bidi override, a zero-width space, a bell, a newline, a tag
+    // character and a Hangul filler, then far too much text.
+    let hostile = format!(
+        "cargo\u{202E}test\u{200B} --all\u{7}\nrm x\u{E0041}\u{3164}{}",
+        "\u{E9}".repeat(400)
+    );
+    let line = super::super::gateway_text(&hostile);
+    assert!(line.starts_with("cargotest --all rm x\u{E9}"), "{line}");
+    assert!(
+        !line
+            .chars()
+            .any(|c| c.is_control()
+                || matches!(c, '\u{202E}' | '\u{200B}' | '\u{E0041}' | '\u{3164}'))
+    );
+    // Cut on a character boundary, and marked as cut.
+    assert_eq!(line.chars().count(), 160);
+    assert!(line.ends_with('\u{2026}'));
+}

@@ -2547,7 +2547,10 @@ fn signal_cascade_session_grouping_hidden_children_advisor_and_selective_rework(
             message: "Nit 2".into(),
         },
     ];
+    run2.review_summary = "Two issues found".into();
     toggle_finding_selected(&mut s, "o_turn_2", 1);
+    s.orchestration.rework_note = TextEdit::new("Also add a regression unit test.");
+    s.orchestration.rework_note_run = Some("o_turn_2".into());
     actions::press(&mut s, "o_turn_2", actions::Act::Rework);
     let mut saw_rework = false;
     while let Ok(cmd) = rx.try_recv() {
@@ -2563,6 +2566,11 @@ fn signal_cascade_session_grouping_hidden_children_advisor_and_selective_rework(
         {
             assert_eq!(path, "o_turn_2/rework");
             assert_eq!(body["selected_findings"], serde_json::json!([0]));
+            // The review's summary goes with the note typed for the round.
+            assert_eq!(
+                body["feedback"],
+                "Two issues found\n\nAdditional user guidance:\nAlso add a regression unit test."
+            );
             saw_rework = true;
         }
     }
