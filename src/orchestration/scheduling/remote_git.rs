@@ -3,17 +3,23 @@
 //! the same script there.
 //!
 //! Every script is fixed POSIX `sh` text. The work directory is only ever the
-//! script's working directory, and the one variable value (a base commit id) is
-//! validated as hex and single-quoted before it is put in front of the fixed text.
-//! A script prints `__begin__` as its first line and `__end__` as its last, and
-//! reaches `__end__` only when every step succeeded; output missing either line
-//! (cut off at the front by a peer's output tail, or at the end) answers `None` or
-//! `Err`, and the caller fails closed.
+//! script's working directory; the variable values put in front of the fixed text
+//! (a per-call nonce, a base commit id) are validated hex and single-quoted. Scripts
+//! run from the top of the work tree, whatever subdirectory `cwd` names.
+//!
+//! A script prints `__begin__ <nonce>` as its first line and `__end__ <nonce>` as its
+//! last, and reaches the end line only when every step succeeded; output missing
+//! either line (cut off at the front by a peer's output tail, or at the end) answers
+//! `None` or `Err`, and the caller fails closed. The nonce is random per call, so no
+//! file name can forge a marker.
 //!
 //! The person's repository is not changed: the checks build their tree in a
-//! temporary index (removed on exit by a trap), never write the real index
-//! (`GIT_OPTIONAL_LOCKS=0`), and move no branch, HEAD or stash. They may add blob,
-//! tree and (for a snapshot) commit objects to the object store, unreferenced.
+//! temporary index (in a `muqun-git.*` temporary directory removed on exit by a
+//! trap), never write the real index (`GIT_OPTIONAL_LOCKS=0`), and move no branch,
+//! HEAD or stash. Every git call runs with hooks and fsmonitor off. The person's
+//! clean filters (for example large-file filters) still run during `git add`, as for
+//! any `git add`. The checks may add blob, tree and (for a snapshot) commit objects
+//! to the object store, unreferenced.
 #![allow(dead_code)]
 
 use std::process::Stdio;
@@ -44,92 +50,134 @@ const LOCAL_TIMEOUT: Duration = Duration::from_secs(120);
 
 impl ShellHost for LocalShell {
     fn sh<'a>(&'a self, cwd: &'a str, script: &'a str) -> BoxFuture<'a, anyhow::Result<ShellOut>> {
-        Box::pin(async move {
-            let mut child = tokio::process::Command::new("sh")
-                .arg("-c")
-                .arg(script)
-                .current_dir(cwd)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .process_group(0)
-                .spawn()?;
-            let group = child.id().and_then(|pid| i32::try_from(pid).ok());
-            let mut stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| anyhow::anyhow!("no stdout"))?;
-            let run = async {
-                let mut kept: Vec<u8> = Vec::new();
-                let mut chunk = vec![0u8; 64 * 1024];
-                loop {
-                    let n = stdout.read(&mut chunk).await?;
-                    if n == 0 {
-                        break;
-                    }
-                    kept.extend_from_slice(&chunk[..n]);
-                    if kept.len() > 2 * LOCAL_TAIL_BYTES {
-                        kept.drain(..kept.len() - LOCAL_TAIL_BYTES);
-                    }
-                }
-                if kept.len() > LOCAL_TAIL_BYTES {
-                    kept.drain(..kept.len() - LOCAL_TAIL_BYTES);
-                }
-                let status = child.wait().await?;
-                anyhow::Ok(ShellOut {
-                    exit_code: status.code(),
-                    stdout_tail: String::from_utf8_lossy(&kept).into_owned(),
-                })
-            };
-            if let Ok(out) = tokio::time::timeout(LOCAL_TIMEOUT, run).await {
-                return out;
-            }
-            // Stop the whole group gently so `git` ends and the script's trap removes
-            // its temporary directory; `kill_on_drop` then ends anything left.
-            if let Some(group) = group {
-                // SAFETY: `process_group(0)` made the child the leader of this group,
-                // and the child has not been reaped yet, so the id is still ours.
-                unsafe { libc::killpg(group, libc::SIGTERM) };
-                let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
-            }
-            Err(anyhow::anyhow!("shell script timed out"))
-        })
+        Box::pin(run_local(cwd, script, &[]))
     }
 }
 
+/// `sh -c <script>` in `cwd` with `env` added to the inherited environment.
+async fn run_local(cwd: &str, script: &str, env: &[(String, String)]) -> anyhow::Result<ShellOut> {
+    let mut child = tokio::process::Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .current_dir(cwd)
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .process_group(0)
+        .spawn()?;
+    let group = child.id().and_then(|pid| i32::try_from(pid).ok());
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("no stdout"))?;
+    let run = async {
+        let mut kept: Vec<u8> = Vec::new();
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            let n = stdout.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            kept.extend_from_slice(&chunk[..n]);
+            if kept.len() > 2 * LOCAL_TAIL_BYTES {
+                kept.drain(..kept.len() - LOCAL_TAIL_BYTES);
+            }
+        }
+        if kept.len() > LOCAL_TAIL_BYTES {
+            kept.drain(..kept.len() - LOCAL_TAIL_BYTES);
+        }
+        let status = child.wait().await?;
+        anyhow::Ok(ShellOut {
+            exit_code: status.code(),
+            stdout_tail: String::from_utf8_lossy(&kept).into_owned(),
+        })
+    };
+    if let Ok(out) = tokio::time::timeout(LOCAL_TIMEOUT, run).await {
+        return out;
+    }
+    // Stop the whole group gently so `git` ends and the script's trap removes its
+    // temporary directory; `kill_on_drop` then ends anything left.
+    if let Some(group) = group {
+        // SAFETY: `process_group(0)` made the child the leader of this group, and the
+        // child has not been reaped yet, so the id is still ours.
+        unsafe { libc::killpg(group, libc::SIGTERM) };
+        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    }
+    Err(anyhow::anyhow!("shell script timed out"))
+}
+
 /// Fixed start of every script: no inherited repository override, C locale, no
-/// optional index writes, run from the top of the work tree, then the first line.
+/// optional index writes, `g` = git with hooks and fsmonitor off, run from the top
+/// of the work tree, then the first line.
 const PRELUDE: &str = r#"set -u
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR GIT_NAMESPACE
 LC_ALL=C; export LC_ALL
 GIT_OPTIONAL_LOCKS=0; export GIT_OPTIONAL_LOCKS
 GIT_TERMINAL_PROMPT=0; export GIT_TERMINAL_PROMPT
-top=$(git rev-parse --show-toplevel) || exit 3
+g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+top=$(g rev-parse --show-toplevel) || exit 3
 cd "$top" || exit 3
-printf '__begin__\n'
+printf '__begin__ %s\n' "$nonce"
 "#;
 
+const END: &str = "printf '__end__ %s\\n' \"$nonce\"\n";
+
 /// The working tree (tracked and untracked, ignored files excluded) as a tree in a
-/// temporary index that HEAD is read into. Sets `head` (or `none`) and `tree`.
-const TEMP_TREE: &str = r#"tmpd=$(mktemp -d) || exit 3
+/// temporary index that HEAD is read into. Sets `head` (`none` when HEAD is unborn;
+/// a HEAD that exists but cannot be read stops the script) and `tree`.
+const TEMP_TREE: &str = r#"tmpd=$(mktemp -d "${TMPDIR:-/tmp}/muqun-git.XXXXXX") || exit 3
 trap 'rm -rf "$tmpd"' EXIT
 trap 'exit 4' HUP INT TERM
 GIT_INDEX_FILE="$tmpd/index"; export GIT_INDEX_FILE
-if head=$(git rev-parse -q --verify 'HEAD^{commit}'); then
-  git read-tree "$head" || exit 5
-else
+if head=$(g rev-parse -q --verify --end-of-options 'HEAD^{commit}'); then
+  g read-tree --end-of-options "$head" || exit 5
+elif ref=$(g symbolic-ref -q HEAD) && ! g rev-parse -q --verify --end-of-options "$ref" >/dev/null; then
   head=none
+else
+  exit 5
 fi
-git add -A || exit 5
-tree=$(git write-tree) || exit 5
+g add -A -- . || exit 5
+tree=$(g write-tree) || exit 5
 "#;
 
-const VERIFY_BASE: &str = r#"git rev-parse -q --verify "${base}^{commit}" >/dev/null || exit 6
+/// Resolves `base` to the full id of a commit whose id starts with it (so a branch
+/// or tag named like the hex cannot stand in for it).
+const VERIFY_BASE: &str = r#"full=$(g rev-parse -q --verify --end-of-options "${base}^{commit}") || exit 6
+case "$full" in "$base"*) ;; *) exit 6 ;; esac
+base=$full
 "#;
 
-const FINGERPRINT: &str = r#"printf 'fp:%s:%s\n' "$head" "$tree"
-printf '__end__\n'
+/// For every gitlink in the temporary tree (a submodule or an embedded repository):
+/// its HEAD and a hash of its `git status --porcelain=v1 -z`, hashed together. A
+/// gitlink whose directory has no `.git` (not checked out) counts as absent. More
+/// than 32, a name git has to quote, or one that cannot be read stops the script.
+const FINGERPRINT: &str = r#"g -c core.quotePath=false ls-files -s > "$tmpd/ls" || exit 5
+awk 'substr($0, 1, 7) == "160000 "' "$tmpd/ls" > "$tmpd/links" || exit 5
+tab=$(printf '\t')
+: > "$tmpd/nested" || exit 5
+n=0
+while IFS= read -r line; do
+  p=${line#*"$tab"}
+  case "$p" in \"*) exit 9 ;; esac
+  n=$((n + 1))
+  if [ "$n" -gt 32 ]; then exit 9; fi
+  if [ ! -e "$p/.git" ]; then
+    printf 'absent %s\n' "$p" >> "$tmpd/nested" || exit 9
+    continue
+  fi
+  nhead=$(unset GIT_INDEX_FILE; g -C "$p" rev-parse -q --verify --end-of-options 'HEAD^{commit}') || exit 9
+  (unset GIT_INDEX_FILE; g -C "$p" status --porcelain=v1 -z) > "$tmpd/st" || exit 9
+  nst=$(g hash-object --no-filters --stdin < "$tmpd/st") || exit 9
+  printf '%s %s %s\n' "$nhead" "$nst" "$p" >> "$tmpd/nested" || exit 9
+done < "$tmpd/links"
+if [ "$n" -eq 0 ]; then
+  nested=none
+else
+  nested=$(g hash-object --no-filters --stdin < "$tmpd/nested") || exit 9
+fi
+printf 'fp:%s:%s:%s\n' "$head" "$tree" "$nested"
 "#;
 
 /// Numstat (NUL-terminated entries) and one more NUL, then the schema scan of the
@@ -138,46 +186,58 @@ printf '__end__\n'
 /// `<ordinal>` was being read, and `n <count>` with the number of files read. A type
 /// change (file to symlink, say) is one numstat entry but two patch blocks with the
 /// same `diff --git` line, so a repeated header keeps the ordinal.
-const CHANGED_PATHS: &str = r#"git diff-tree -r -M --numstat -z "$base" "$tree" || exit 7
+///
+/// The statement rule follows `strength::has_schema_statement`: a verb, up to two
+/// modifier words, then `table` or `index` as a whole word, case-insensitive, with
+/// a statement allowed to span the last three added lines of a file; a trailing
+/// backslash and literal `\n` / `\t` escapes count as space. Whitespace is built
+/// from character codes so every awk reads the bracket the same way.
+const CHANGED_PATHS: &str = r#"g diff-tree -r -M --numstat -z --end-of-options "$base" "$tree" -- || exit 7
 printf '\000__scan__\n'
-{ git diff-tree -r -M -p -U0 --no-color "$base" "$tree" || printf '\n__gitfail__\n'; } | awk -v max="$scan_max" '
-BEGIN { idx = -1; inhead = 0; seen = 0; hit = 0; last = "" }
+{ g diff-tree -r -M -p -U0 --no-color --end-of-options "$base" "$tree" -- || printf '\n__gitfail__\n'; } | awk -v max="$scan_max" '
+BEGIN {
+  idx = -1; inhead = 0; seen = 0; hit = 0; last = ""; p1 = ""; p2 = ""
+  ws = "[ " sprintf("%c%c%c%c", 9, 11, 12, 13) "]+"
+  m = "(unique|temp|temporary|virtual|global|local|clustered|nonclustered|fulltext|spatial|unlogged)"
+  re = "(create|alter|drop)" ws "(" m ws ")?(" m ws ")?(table|index)([^a-z0-9_]|$)"
+}
 {
   seen += length($0) + 1
   if (seen > max) { print "t " idx; done = 1; exit }
   if ($0 == "__gitfail__") { print "t " idx; done = 1; exit }
   if (substr($0, 1, 11) == "diff --git ") {
-    if ($0 != last) { idx++; hit = 0 }
+    if ($0 != last) { idx++; hit = 0; p1 = ""; p2 = "" }
     last = $0; inhead = 1; next
   }
   if (inhead) { if (substr($0, 1, 2) == "@@") inhead = 0; next }
   if (!hit && substr($0, 1, 1) == "+") {
-    l = tolower($0)
-    if (l ~ /^\+.*(create|alter|drop)[ \t\r\f\v]+(table|index)/) { print "s " idx; hit = 1 }
+    l = tolower(substr($0, 2))
+    sub(/\\$/, "", l)
+    gsub(/\\[nt]/, " ", l)
+    if ((p2 " " p1 " " l) ~ re) { print "s " idx; hit = 1 }
+    p2 = p1
+    p1 = length(l) > 200 ? substr(l, length(l) - 199) : l
   }
 }
 END { if (!done) print "n " (idx + 1) }' || exit 8
-printf '__end__\n'
 "#;
 
-const STATUS_AND_STAT: &str = r#"st=$(git status --porcelain) || exit 7
-ds=$(git -c diff.autoRefreshIndex=false diff --no-color --no-ext-diff --stat "$base") || exit 7
+const STATUS_AND_STAT: &str = r#"st=$(g status --porcelain) || exit 7
+ds=$(g -c diff.autoRefreshIndex=false diff --no-color --no-ext-diff --stat --end-of-options "$base" --) || exit 7
 if [ -n "$st" ]; then printf '%s\n' "$st"; fi
 printf '__stat__\n'
 if [ -n "$ds" ]; then printf '%s\n' "$ds"; fi
-printf '__end__\n'
 "#;
 
 const SNAPSHOT: &str = r#"GIT_AUTHOR_NAME='Muqun Shepherd'; GIT_AUTHOR_EMAIL='shepherd@muqun.invalid'
 GIT_COMMITTER_NAME='Muqun Shepherd'; GIT_COMMITTER_EMAIL='shepherd@muqun.invalid'
 export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 if [ "$head" = none ]; then
-  c=$(git commit-tree --no-gpg-sign -m 'workspace snapshot' "$tree") || exit 7
+  c=$(g commit-tree --no-gpg-sign -m 'workspace snapshot' --end-of-options "$tree") || exit 7
 else
-  c=$(git commit-tree --no-gpg-sign -p "$head" -m 'workspace snapshot' "$tree") || exit 7
+  c=$(g commit-tree --no-gpg-sign -p "$head" -m 'workspace snapshot' --end-of-options "$tree") || exit 7
 fi
 printf 'snap:%s\n' "$c"
-printf '__end__\n'
 "#;
 
 /// A commit id as a caller may pass it: 7 to 64 hex characters, nothing else.
@@ -190,42 +250,64 @@ fn object_id(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn with_base(base: &str, body: &str) -> String {
-    // `base` is hex only (checked by the caller), quoted all the same.
-    format!("base='{base}'\n{PRELUDE}{body}")
+/// The script text: the validated variable lines, the prelude, the body, the end
+/// line. `vars` hold only hex or decimal values (checked by the callers).
+fn script(nonce: &str, vars: &[(&str, &str)], body: &str) -> String {
+    let mut text = format!("nonce='{nonce}'\n");
+    for (name, value) in vars {
+        text.push_str(&format!("{name}='{value}'\n"));
+    }
+    format!("{text}{PRELUDE}{body}{END}")
 }
 
-/// Runs a script and answers the text between `__begin__` and `__end__`, or `None`
-/// when the run failed or either marker is missing. An unknown exit code is
-/// accepted only together with both markers, which the scripts print only after
-/// every step succeeded.
-async fn run(h: &dyn ShellHost, cwd: &str, script: &str) -> Option<String> {
+fn new_nonce() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// Runs a script and answers the text between the begin and end lines carrying
+/// `nonce`, or `None` when the run failed or either line is missing. An unknown
+/// exit code is accepted only together with both lines, which the scripts print
+/// only after every step succeeded.
+async fn run(h: &dyn ShellHost, cwd: &str, nonce: &str, script: &str) -> Option<String> {
     let out = h.sh(cwd, script).await.ok()?;
     if !matches!(out.exit_code, Some(0) | None) {
         return None;
     }
     let text = out.stdout_tail;
-    let rest = text.strip_prefix("__begin__\n")?;
+    let rest = text.strip_prefix(&format!("__begin__ {nonce}\n"))?;
+    let end = format!("__end__ {nonce}");
     let body = rest
-        .strip_suffix("__end__\n")
-        .or_else(|| rest.strip_suffix("__end__"))?;
-    if !(body.is_empty() || body.ends_with('\n') || body.ends_with('\0')) {
+        .strip_suffix(&format!("{end}\n"))
+        .or_else(|| rest.strip_suffix(&end))?;
+    if !(body.is_empty() || body.ends_with('\n')) {
         return None;
     }
     Some(body.to_owned())
 }
 
-/// `"r:<head or none>:<tree>"` of the working tree including untracked files.
-/// Compare it only with fingerprints from this function.
+/// `"r:<head or none>:<tree>"` of the working tree including untracked files, with
+/// `":<hash>"` added when the tree holds nested repositories or submodules (their
+/// HEADs and uncommitted state). Compare it only with fingerprints from this
+/// function.
 pub(crate) async fn fingerprint(h: &dyn ShellHost, cwd: &str) -> Option<String> {
-    let script = format!("{PRELUDE}{TEMP_TREE}{FINGERPRINT}");
-    let body = run(h, cwd, &script).await?;
-    let line = body.strip_suffix('\n')?;
-    let (head, tree) = line.strip_prefix("fp:")?.split_once(':')?;
-    if !(head == "none" || object_id(head)) || !object_id(tree) {
+    let nonce = new_nonce();
+    let script = script(&nonce, &[], &format!("{TEMP_TREE}{FINGERPRINT}"));
+    let body = run(h, cwd, &nonce, &script).await?;
+    let line = body.strip_suffix('\n')?.strip_prefix("fp:")?;
+    let mut parts = line.split(':');
+    let (head, tree, nested) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some()
+        || !(head == "none" || object_id(head))
+        || !object_id(tree)
+        || !(nested == "none" || object_id(nested))
+    {
         return None;
     }
-    Some(format!("r:{head}:{tree}"))
+    if nested == "none" {
+        Some(format!("r:{head}:{tree}"))
+    } else {
+        Some(format!("r:{head}:{tree}:{nested}"))
+    }
 }
 
 /// The paths changed from `base` to the working tree (untracked files as added),
@@ -239,24 +321,32 @@ pub(crate) async fn changed_paths(
     if !valid_base(base) {
         return None;
     }
-    let body = format!("scan_max={CHANGE_SCAN_MAX_BYTES}\n{TEMP_TREE}{VERIFY_BASE}{CHANGED_PATHS}");
-    let out = run(h, cwd, &with_base(base, &body)).await?;
+    let base = base.to_ascii_lowercase();
+    let nonce = new_nonce();
+    let scan_max = CHANGE_SCAN_MAX_BYTES.to_string();
+    let script = script(
+        &nonce,
+        &[("base", &base), ("scan_max", &scan_max)],
+        &format!("{TEMP_TREE}{VERIFY_BASE}{CHANGED_PATHS}"),
+    );
+    let out = run(h, cwd, &nonce, &script).await?;
     let cut = out.rfind('\0')?;
-    let numstat = out[..cut].strip_suffix('\0').unwrap_or(&out[..cut]);
+    let numstat = &out[..cut];
     let scan = out[cut + 1..].strip_prefix("__scan__\n")?;
     let mut paths = parse_numstat(numstat)?;
     apply_scan(&mut paths, scan)?;
     Some(paths)
 }
 
-/// Parses `git diff --numstat -z` output without its final NUL. A rename is
-/// `<a>\t<d>\t\0<old>\0<new>`; a binary file has `-` counts.
+/// Parses `git diff --numstat -z` output followed by one extra NUL (so every entry,
+/// the last one too, ends in a NUL). A rename is `<a>\t<d>\t\0<old>\0<new>\0`; a
+/// binary file has `-` counts.
 // For the integration task: replace with `strength::parse_numstat_z` (one parser).
 fn parse_numstat(numstat: &str) -> Option<Vec<ChangedPath>> {
     let mut paths = Vec::new();
-    if numstat.is_empty() {
-        return Some(paths);
-    }
+    let Some(numstat) = numstat.strip_suffix('\0') else {
+        return numstat.is_empty().then_some(paths);
+    };
     let mut fields = numstat.split('\0');
     while let Some(entry) = fields.next() {
         let mut parts = entry.splitn(3, '\t');
@@ -331,8 +421,14 @@ pub(crate) async fn status_and_stat(
     if !valid_base(base) {
         return None;
     }
-    let body = format!("{VERIFY_BASE}{STATUS_AND_STAT}");
-    let out = run(h, cwd, &with_base(base, &body)).await?;
+    let base = base.to_ascii_lowercase();
+    let nonce = new_nonce();
+    let script = script(
+        &nonce,
+        &[("base", &base)],
+        &format!("{VERIFY_BASE}{STATUS_AND_STAT}"),
+    );
+    let out = run(h, cwd, &nonce, &script).await?;
     let (status, stat) = if let Some(stat) = out.strip_prefix("__stat__\n") {
         ("", stat)
     } else {
@@ -345,8 +441,9 @@ pub(crate) async fn status_and_stat(
 /// HEAD (none when HEAD is unborn). No branch, HEAD or index moves; the commit is
 /// referenced by nothing, so keep its id where it is needed.
 pub(crate) async fn snapshot(h: &dyn ShellHost, cwd: &str) -> anyhow::Result<String> {
-    let script = format!("{PRELUDE}{TEMP_TREE}{SNAPSHOT}");
-    let body = run(h, cwd, &script)
+    let nonce = new_nonce();
+    let script = script(&nonce, &[], &format!("{TEMP_TREE}{SNAPSHOT}"));
+    let body = run(h, cwd, &nonce, &script)
         .await
         .ok_or_else(|| anyhow::anyhow!("the snapshot script did not finish"))?;
     let id = body
@@ -365,10 +462,39 @@ mod tests {
 
     use super::*;
 
+    /// The environment that keeps a git run away from this machine's configuration.
+    fn isolated_env(home: &Path) -> Vec<(String, String)> {
+        let home = home.to_str().unwrap().to_owned();
+        vec![
+            ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+            ("GIT_CONFIG_SYSTEM".into(), "/dev/null".into()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+            ("HOME".into(), home.clone()),
+            ("XDG_CONFIG_HOME".into(), home),
+        ]
+    }
+
+    /// [`LocalShell`] with the isolated environment.
+    struct TestShell {
+        env: Vec<(String, String)>,
+    }
+
+    impl ShellHost for TestShell {
+        fn sh<'a>(
+            &'a self,
+            cwd: &'a str,
+            script: &'a str,
+        ) -> BoxFuture<'a, anyhow::Result<ShellOut>> {
+            Box::pin(run_local(cwd, script, &self.env))
+        }
+    }
+
     /// A temporary repository with one commit; removed on drop.
     struct Repo {
         _dir: tempfile::TempDir,
+        home: tempfile::TempDir,
         root: PathBuf,
+        shell: TestShell,
     }
 
     impl Repo {
@@ -384,9 +510,18 @@ mod tests {
 
         fn empty() -> Self {
             let dir = tempfile::tempdir().unwrap();
+            let home = tempfile::tempdir().unwrap();
             let root = dir.path().canonicalize().unwrap();
-            assert!(!root.starts_with("/home/ryu/Work/muqun"));
-            let repo = Self { _dir: dir, root };
+            assert!(!root.starts_with(env!("CARGO_MANIFEST_DIR")));
+            let shell = TestShell {
+                env: isolated_env(home.path()),
+            };
+            let repo = Self {
+                _dir: dir,
+                home,
+                root,
+                shell,
+            };
             repo.git(&["init", "-q", "-b", "main"]);
             repo
         }
@@ -402,7 +537,40 @@ mod tests {
         }
 
         fn git(&self, args: &[&str]) -> String {
-            git_in(&self.root, args)
+            self.git_at(&self.root, args)
+        }
+
+        fn git_at(&self, dir: &Path, args: &[&str]) -> String {
+            let out = Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(dir)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .envs(self.shell.env.iter().map(|(k, v)| (k, v)))
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        }
+
+        /// A repository with one commit at `rel`, untracked in this one.
+        fn nested(&self, rel: &str) -> PathBuf {
+            let dir = self.root.join(rel);
+            std::fs::create_dir_all(&dir).unwrap();
+            self.git_at(&dir, &["init", "-q", "-b", "main"]);
+            std::fs::write(dir.join("f"), "f\n").unwrap();
+            self.git_at(&dir, &["add", "-A"]);
+            self.git_at(&dir, &["commit", "-q", "-m", "nested"]);
+            dir
         }
 
         fn head(&self) -> String {
@@ -432,41 +600,19 @@ mod tests {
         }
     }
 
-    fn git_in(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .args([
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@example.invalid",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .current_dir(dir)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .output()
-            .unwrap();
-        String::from_utf8(out.stdout).unwrap()
-    }
+    /// Runs the real script in the isolated shell, then hands back a damaged copy of
+    /// the output.
+    struct Damaged<'r, F: Fn(String) -> String + Send + Sync>(&'r TestShell, F);
 
-    /// Runs the real script locally, then hands back a damaged copy of the output.
-    struct Damaged<F: Fn(String) -> String + Send + Sync>(F);
-
-    impl<F: Fn(String) -> String + Send + Sync> ShellHost for Damaged<F> {
+    impl<F: Fn(String) -> String + Send + Sync> ShellHost for Damaged<'_, F> {
         fn sh<'a>(
             &'a self,
             cwd: &'a str,
             script: &'a str,
         ) -> BoxFuture<'a, anyhow::Result<ShellOut>> {
             Box::pin(async move {
-                let mut out = LocalShell.sh(cwd, script).await?;
-                out.stdout_tail = (self.0)(out.stdout_tail);
+                let mut out = self.0.sh(cwd, script).await?;
+                out.stdout_tail = (self.1)(out.stdout_tail);
                 Ok(out)
             })
         }
@@ -486,19 +632,42 @@ mod tests {
     #[tokio::test]
     async fn the_fingerprint_changes_with_an_untracked_file_and_not_with_nothing() {
         let repo = Repo::new();
+        let sh = &repo.shell;
         repo.make_index_stale();
         let before = repo.state();
-        let f0 = fingerprint(&LocalShell, repo.cwd()).await.unwrap();
-        let f1 = fingerprint(&LocalShell, repo.cwd()).await.unwrap();
+        let f0 = fingerprint(sh, repo.cwd()).await.unwrap();
+        let f1 = fingerprint(sh, repo.cwd()).await.unwrap();
         assert_eq!(f0, f1);
-        assert!(f0.starts_with(&format!("r:{}:", repo.head())));
+        assert_eq!(f0.split(':').nth(1), Some(repo.head().as_str()));
         assert_eq!(repo.state(), before);
 
         repo.write("notes.txt", "new\n");
         let before = repo.state();
-        let f2 = fingerprint(&LocalShell, repo.cwd()).await.unwrap();
+        let f2 = fingerprint(sh, repo.cwd()).await.unwrap();
         assert_ne!(f1, f2);
         assert_eq!(repo.state(), before);
+    }
+
+    #[tokio::test]
+    async fn uncommitted_work_in_a_nested_repository_changes_the_fingerprint() {
+        let repo = Repo::new();
+        let sh = &repo.shell;
+        let nested = repo.nested("vendor/lib");
+        let before = repo.state();
+        let f1 = fingerprint(sh, repo.cwd()).await.unwrap();
+        assert_eq!(fingerprint(sh, repo.cwd()).await.unwrap(), f1);
+        std::fs::write(nested.join("f"), "edited\n").unwrap();
+        let f2 = fingerprint(sh, repo.cwd()).await.unwrap();
+        assert_ne!(f1, f2);
+        assert_eq!(repo.state(), before);
+
+        // Up to 32 nested repositories are read; one more makes the fingerprint unknown.
+        for n in 1..32 {
+            repo.nested(&format!("many/r{n:02}"));
+        }
+        assert!(fingerprint(sh, repo.cwd()).await.is_some());
+        repo.nested("many/r32");
+        assert_eq!(fingerprint(sh, repo.cwd()).await, None);
     }
 
     #[tokio::test]
@@ -513,7 +682,7 @@ mod tests {
         );
         let before = repo.state();
 
-        let mut paths = changed_paths(&LocalShell, repo.cwd(), &base).await.unwrap();
+        let mut paths = changed_paths(&repo.shell, repo.cwd(), &base).await.unwrap();
         assert_eq!(repo.state(), before);
         paths.sort_by(|a, b| a.path.cmp(&b.path));
         assert_eq!(paths.len(), 3, "{paths:?}");
@@ -528,11 +697,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn schema_statements_with_modifiers_or_split_lines_are_flagged_like_the_strength_rule() {
+        let repo = Repo::new();
+        let base = repo.head();
+        repo.write("a.sql", "CREATE UNIQUE INDEX i ON t(x);\n");
+        repo.write("b.sql", "create global\ttemporary table t (x int);\n");
+        repo.write("c.sql", "-- split\nCREATE\n  TABLE t (x int);\n");
+        repo.write("d.txt", "we create tables daily; drop indexes too\n");
+        repo.write("e.txt", "CREATE UNIQUE UNLOGGED TEMP TABLE t;\n");
+
+        let paths = changed_paths(&repo.shell, repo.cwd(), &base).await.unwrap();
+        let flagged: Vec<&str> = paths
+            .iter()
+            .filter(|c| c.schema_sql)
+            .map(|c| c.path.as_str())
+            .collect();
+        assert_eq!(flagged, ["a.sql", "b.sql", "c.sql"], "{paths:?}");
+    }
+
+    #[tokio::test]
     async fn output_without_the_end_line_is_unknown() {
         let repo = Repo::new();
         let base = repo.head();
         repo.write("src/new.rs", "fn new() {}\n");
-        let no_end = Damaged(|s: String| {
+        let no_end = Damaged(&repo.shell, |s: String| {
             let body = s.strip_suffix('\n').unwrap_or(&s);
             body.rsplit_once('\n')
                 .map(|(b, _)| format!("{b}\n"))
@@ -548,7 +736,7 @@ mod tests {
         let repo = Repo::new();
         let base = repo.head();
         repo.write("src/new.rs", "fn new() {}\n");
-        let no_front = Damaged(|s: String| s[1..].to_owned());
+        let no_front = Damaged(&repo.shell, |s: String| s[1..].to_owned());
         assert_eq!(fingerprint(&no_front, repo.cwd()).await, None);
         assert_eq!(changed_paths(&no_front, repo.cwd(), &base).await, None);
         assert_eq!(status_and_stat(&no_front, repo.cwd(), &base).await, None);
@@ -563,7 +751,7 @@ mod tests {
         repo.make_index_stale();
         let before = repo.state();
 
-        let id = snapshot(&LocalShell, repo.cwd()).await.unwrap();
+        let id = snapshot(&repo.shell, repo.cwd()).await.unwrap();
         assert_eq!(repo.state(), before);
         assert_eq!(repo.git(&["rev-parse", &format!("{id}^")]).trim(), head);
         assert_eq!(repo.git(&["show", &format!("{id}:README.md")]), "changed\n");
@@ -583,7 +771,7 @@ mod tests {
         repo.make_index_stale();
         let before = repo.state();
 
-        let (status, stat) = status_and_stat(&LocalShell, repo.cwd(), &base)
+        let (status, stat) = status_and_stat(&repo.shell, repo.cwd(), &base)
             .await
             .unwrap();
         assert_eq!(repo.state(), before);
@@ -591,6 +779,48 @@ mod tests {
         assert!(status.lines().any(|l| l == "?? extra.txt"), "{status}");
         assert!(stat.contains("docs/a.md"), "{stat}");
         assert!(stat.contains("1 file changed"), "{stat}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_hook_of_the_repository_runs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = Repo::new();
+        let base = repo.head();
+        let marker = repo.home.path().join("hook-ran");
+        let hook = repo.root.join(".git/hooks/post-index-change");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        repo.write("new.txt", "n\n");
+        // The hook is live: a plain index write in this repository runs it.
+        repo.git(&["update-index", "--refresh"]);
+        repo.git(&["add", "-A"]);
+        assert!(marker.exists());
+        std::fs::remove_file(&marker).unwrap();
+        repo.write("newer.txt", "n\n");
+
+        let sh = &repo.shell;
+        fingerprint(sh, repo.cwd()).await.unwrap();
+        changed_paths(sh, repo.cwd(), &base).await.unwrap();
+        status_and_stat(sh, repo.cwd(), &base).await.unwrap();
+        snapshot(sh, repo.cwd()).await.unwrap();
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn a_file_named_like_the_base_does_not_change_the_answer() {
+        let repo = Repo::new();
+        let base = repo.head();
+        repo.write(&base, "x\n");
+        repo.write(&base[..12], "y\n");
+        for b in [base.as_str(), &base[..12]] {
+            let paths = changed_paths(&repo.shell, repo.cwd(), b).await.unwrap();
+            assert_eq!(paths.len(), 2, "{paths:?}");
+            let (status, _) = status_and_stat(&repo.shell, repo.cwd(), b).await.unwrap();
+            assert!(status.contains(&format!("?? {base}")), "{status}");
+        }
     }
 
     #[tokio::test]
@@ -608,45 +838,52 @@ mod tests {
             assert_eq!(changed_paths(&host, repo.cwd(), base).await, None);
             assert_eq!(status_and_stat(&host, repo.cwd(), base).await, None);
             assert_eq!(host.0.load(Ordering::SeqCst), 0, "{base}");
-            assert_eq!(changed_paths(&LocalShell, repo.cwd(), base).await, None);
-            assert_eq!(status_and_stat(&LocalShell, repo.cwd(), base).await, None);
         }
         assert!(!repo.root.join("pwned").exists());
         // Valid hex that names no commit is unknown too.
         assert_eq!(
-            changed_paths(&LocalShell, repo.cwd(), "deadbeef00").await,
+            changed_paths(&repo.shell, repo.cwd(), "deadbeef00").await,
             None
         );
     }
 
     #[tokio::test]
-    async fn an_unborn_and_a_detached_head_have_defined_answers() {
+    async fn an_unborn_a_detached_and_a_broken_head_have_defined_answers() {
         let repo = Repo::empty();
+        let sh = &repo.shell;
         repo.write("a.txt", "a\n");
         let before = repo.state();
-        let fp = fingerprint(&LocalShell, repo.cwd()).await.unwrap();
+        let fp = fingerprint(sh, repo.cwd()).await.unwrap();
         assert!(fp.starts_with("r:none:"), "{fp}");
-        let id = snapshot(&LocalShell, repo.cwd()).await.unwrap();
+        let id = snapshot(sh, repo.cwd()).await.unwrap();
         assert_eq!(repo.git(&["show", &format!("{id}:a.txt")]), "a\n");
         assert_eq!(repo.git(&["rev-list", "--parents", "-n1", &id]).trim(), id);
         assert_eq!(repo.state(), before);
 
         let repo = Repo::new();
+        let sh = &repo.shell;
         let head = repo.head();
         repo.git(&["checkout", "-q", "--detach"]);
         repo.write("b.txt", "b\n");
         let before = repo.state();
-        assert!(fingerprint(&LocalShell, repo.cwd())
-            .await
-            .unwrap()
-            .starts_with(&format!("r:{head}:")));
-        let id = snapshot(&LocalShell, repo.cwd()).await.unwrap();
+        let fp = fingerprint(sh, repo.cwd()).await.unwrap();
+        assert_eq!(fp.split(':').nth(1), Some(head.as_str()));
+        let id = snapshot(sh, repo.cwd()).await.unwrap();
         assert_eq!(repo.git(&["rev-parse", &format!("{id}^")]).trim(), head);
-        let paths = changed_paths(&LocalShell, repo.cwd(), &head[..12])
-            .await
-            .unwrap();
+        let paths = changed_paths(sh, repo.cwd(), &head[..12]).await.unwrap();
         assert_eq!(paths.len(), 1);
         assert_eq!(repo.state(), before);
+
+        // A branch pointing at a commit that does not exist is unreadable, not unborn.
+        let repo = Repo::new();
+        let sh = &repo.shell;
+        std::fs::write(
+            repo.root.join(".git/refs/heads/main"),
+            "0123456789012345678901234567890123456789\n",
+        )
+        .unwrap();
+        assert_eq!(fingerprint(sh, repo.cwd()).await, None);
+        assert!(snapshot(sh, repo.cwd()).await.is_err());
     }
 
     #[tokio::test]
@@ -656,15 +893,10 @@ mod tests {
         repo.write("with space.sql", "CREATE TABLE t(x int);\n");
         repo.write("line\nbreak.txt", "plain\n");
         repo.write("+++ b.txt", "plain\n");
-        let sub = repo.root.join("sub");
-        std::fs::create_dir(&sub).unwrap();
-        git_in(&sub, &["init", "-q", "-b", "main"]);
-        std::fs::write(sub.join("f"), "f\n").unwrap();
-        git_in(&sub, &["add", "-A"]);
-        git_in(&sub, &["commit", "-q", "-m", "sub"]);
+        repo.nested("sub");
         let before = repo.state();
 
-        let paths = changed_paths(&LocalShell, repo.cwd(), &base).await.unwrap();
+        let paths = changed_paths(&repo.shell, repo.cwd(), &base).await.unwrap();
         assert_eq!(repo.state(), before);
         let find = |p: &str| {
             paths
@@ -690,7 +922,7 @@ mod tests {
         std::os::unix::fs::symlink("docs/a.md", repo.root.join("README.md")).unwrap();
         repo.write("z.sql", "-- empty\nDROP INDEX i;\n");
 
-        let paths = changed_paths(&LocalShell, repo.cwd(), &base).await.unwrap();
+        let paths = changed_paths(&repo.shell, repo.cwd(), &base).await.unwrap();
         let flagged: Vec<&str> = paths
             .iter()
             .filter(|c| c.schema_sql)
@@ -711,7 +943,7 @@ mod tests {
         );
         repo.write("c_after.txt", "plain\n");
 
-        let paths = changed_paths(&LocalShell, repo.cwd(), &base).await.unwrap();
+        let paths = changed_paths(&repo.shell, repo.cwd(), &base).await.unwrap();
         let schema = |p: &str| paths.iter().find(|c| c.path == p).unwrap().schema_sql;
         assert!(!schema("a_small.txt"));
         assert!(schema("b_big.txt"));
