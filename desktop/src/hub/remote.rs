@@ -1043,6 +1043,24 @@ impl SessionHub for RemoteHub {
                         Err(map_error(status, &json, "", &text))
                     }
                 }
+                super::OrchestrationRequest::Call { method, path, body } => {
+                    let method = match method {
+                        super::CallMethod::Get => Method::GET,
+                        super::CallMethod::Post => Method::POST,
+                        super::CallMethod::Put => Method::PUT,
+                    };
+                    let mut segments = vec!["api", "orchestrations"];
+                    segments.extend(path.split('/').filter(|part| !part.is_empty()));
+                    let (status, json, text) =
+                        self.call_raw_json(method, &segments, &[], body).await?;
+                    if (200..300).contains(&status) {
+                        Ok(json)
+                    } else if status == 409 {
+                        Ok(json!({ "conflict": json }))
+                    } else {
+                        Err(map_error(status, &json, "", &text))
+                    }
+                }
             }
         })
     }
@@ -5075,6 +5093,41 @@ mod tests {
         assert!(seen[1]
             .0
             .starts_with("POST /api/orchestrations/o_1/cancel "));
+    }
+
+    #[tokio::test]
+    async fn a_call_request_maps_to_the_orchestration_path() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctx = settings_client(&listener);
+        let paused = json!({"run": {"id": "o_1", "rev": 3}, "rev": 3});
+        let stored = json!({"run": {"id": "o_1", "rev": 4}, "rev": 4});
+        let server = tokio::spawn(answer_http(
+            listener,
+            vec![
+                (
+                    200,
+                    json!({"capabilities": ["agent_orchestration_preview_v1"]}),
+                ),
+                (200, paused.clone()),
+                (409, stored.clone()),
+            ],
+        ));
+        let body = json!({"mode": "freeze"});
+        let pause = || {
+            ctx.clone().scope(
+                ctx.hub
+                    .orchestration(crate::hub::OrchestrationRequest::Call {
+                        method: crate::hub::CallMethod::Post,
+                        path: "o_1/pause".into(),
+                        body: Some(body.clone()),
+                    }),
+            )
+        };
+        assert_eq!(pause().await.unwrap(), paused);
+        assert_eq!(pause().await.unwrap(), json!({ "conflict": stored }));
+        let seen = server.await.unwrap();
+        assert!(seen[1].0.starts_with("POST /api/orchestrations/o_1/pause "));
+        assert_eq!(serde_json::from_str::<Value>(&seen[1].1).unwrap(), body);
     }
 
     #[tokio::test]

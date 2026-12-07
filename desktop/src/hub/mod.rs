@@ -366,6 +366,22 @@ pub enum OrchestrationRequest {
     /// settings, or `{"conflict": <stored settings>}` when another client
     /// wrote since `base_rev`.
     SettingsWrite(serde_json::Value),
+    /// Any other orchestration route: `path` is relative to
+    /// `/api/orchestrations` (`"o_1/pause"`). The answer is the gateway's
+    /// body, or `{"conflict": <body>}` when it answered `409`.
+    Call {
+        method: CallMethod,
+        path: String,
+        body: Option<serde_json::Value>,
+    },
+}
+
+/// The HTTP method of an [`OrchestrationRequest::Call`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallMethod {
+    Get,
+    Post,
+    Put,
 }
 
 #[derive(Debug, Clone)]
