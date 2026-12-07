@@ -1621,6 +1621,13 @@ async fn an_idle_fold_does_not_wake_the_writer() {
 async fn a_history_pass_leaves_full_durability_and_an_idle_prune_folds_the_wal_back() {
     let fixture = Fixture::new();
     let checkpoints = fixture.checkpoints(captures(Some("A"), true)).await;
+    // Start from a folded WAL: a new store's migrations alone come near
+    // `WAL_CHECKPOINT_BYTES`, and a pass past it folds the WAL at once.
+    checkpoints
+        .db
+        .call(|c| Ok(c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?))
+        .await
+        .unwrap();
     passes(&checkpoints, now_seconds()).await;
     assert_eq!(record_count(&checkpoints).await, 1);
     let wal = || checkpoints.db.call(|c| Ok(wal_bytes(c)));

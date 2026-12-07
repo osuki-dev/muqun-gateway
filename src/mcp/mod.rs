@@ -17,6 +17,7 @@ pub(crate) mod inject;
 pub(crate) mod issue;
 pub(crate) mod lineage;
 pub(crate) mod reducer;
+pub(crate) mod run_tokens;
 pub(crate) mod session_tokens;
 pub(crate) mod skills;
 pub(crate) mod token_routes;
@@ -396,7 +397,9 @@ async fn serve(
             Err(refusal) => return refusal.into_response(),
         };
     let mut task_session = false;
-    if let tokens::TokenBinding::Task { task_id } = &session.binding {
+    if let tokens::TokenBinding::Task { task_id } | tokens::TokenBinding::Run { task_id, .. } =
+        &session.binding
+    {
         let authority = issue::task_authority(&state, task_id).await;
         task_session = match &authority {
             Ok(Some(task)) => issue::is_task_session(task),

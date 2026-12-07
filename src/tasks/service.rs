@@ -126,7 +126,7 @@ pub(crate) const PROGRESS_CHARS: usize = 120;
 const PROGRESS_EVERY: Duration = Duration::from_secs(2);
 
 pub(crate) struct TaskService {
-    store: Arc<dyn TaskStore>,
+    pub(super) store: Arc<dyn TaskStore>,
     events: broadcast::Sender<TaskDomainEvent>,
     machine_id: String,
     /// When each linked computer last answered: a mirror's view says
@@ -536,6 +536,10 @@ fn binding_for_log(binding: &TaskBinding) -> String {
 }
 
 impl TaskStore for Publishing<'_> {
+    fn sqlite(&self) -> Option<Arc<crate::platform::store::sqlite::SqliteStore>> {
+        self.0.store.sqlite()
+    }
+
     fn insert<'a>(&'a self, task: &'a Task) -> TaskFuture<'a, Task> {
         Box::pin(async move {
             let task = self.0.store.insert(task).await?;
@@ -2602,7 +2606,7 @@ impl TaskService {
     }
 
     /// [`Self::present`] for a page of tasks, counted in one query.
-    async fn present_all(&self, tasks: &[Task]) -> anyhow::Result<Vec<TaskView>> {
+    pub(super) async fn present_all(&self, tasks: &[Task]) -> anyhow::Result<Vec<TaskView>> {
         let ids = tasks.iter().map(|task| task.id.clone()).collect();
         let counts = self.store.child_counts(ids).await?;
         Ok(tasks

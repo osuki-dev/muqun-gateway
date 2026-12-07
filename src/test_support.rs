@@ -219,6 +219,7 @@ pub(crate) fn test_state(admin_token: &str, devices: Vec<DeviceRecord>) -> AppSt
             crate::orchestration::events::CAPACITY,
         )
         .0,
+        orchestration_kernel: Default::default(),
         home_overview: Default::default(),
         search: Arc::new(crate::search::SearchService::disabled()),
         #[cfg(test)]

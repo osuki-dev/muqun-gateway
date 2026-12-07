@@ -132,6 +132,9 @@ pub(crate) struct AppState {
     /// Every revision an orchestration run commits, for the event socket.
     pub(crate) orchestration_events:
         tokio::sync::broadcast::Sender<orchestration::events::OrchestrationEvent>,
+    /// The run kernel's live part. See `orchestration::kernel`.
+    #[allow(dead_code)]
+    pub(crate) orchestration_kernel: orchestration::kernel::Handle,
     pub(crate) home_overview: Arc<fleet::home_overview::OverviewCache>,
     /// Full-text search over agent session content. See `search`.
     pub(crate) search: Arc<search::SearchService>,

@@ -83,7 +83,10 @@ pub(crate) async fn requested(
     }
     let origin = match (&session.binding, &parent) {
         (
-            TokenBinding::Agent { .. } | TokenBinding::Runtime { .. } | TokenBinding::Task { .. },
+            TokenBinding::Agent { .. }
+            | TokenBinding::Runtime { .. }
+            | TokenBinding::Task { .. }
+            | TokenBinding::Run { .. },
             _,
         )
         | (_, Some(_)) => TaskOrigin::Agent,
@@ -133,11 +136,13 @@ async fn bound_parent(
 ) -> Result<Option<TaskId>, crate::tasks::service::TaskError> {
     use crate::tasks::service::TaskError;
     match binding {
-        TokenBinding::Task { task_id } => super::issue::task_authority(state, task_id)
-            .await
-            .map_err(|_| TaskError::LineageUnresolved)?
-            .map(|task| Some(task.id))
-            .ok_or(TaskError::LineageUnresolved),
+        TokenBinding::Task { task_id } | TokenBinding::Run { task_id, .. } => {
+            super::issue::task_authority(state, task_id)
+                .await
+                .map_err(|_| TaskError::LineageUnresolved)?
+                .map(|task| Some(task.id))
+                .ok_or(TaskError::LineageUnresolved)
+        }
         TokenBinding::Pane {
             session_id,
             pane_id,
@@ -190,7 +195,7 @@ pub(crate) async fn caller_session(
         // Shared runtime calls always return a task handle. Do not guess an
         // unsolicited notification destination by reading unrelated sessions.
         TokenBinding::Runtime { .. } => return None,
-        TokenBinding::Task { task_id } => {
+        TokenBinding::Task { task_id } | TokenBinding::Run { task_id, .. } => {
             let task = super::issue::task_authority(state, task_id).await.ok()??;
             let TaskBinding::Pane {
                 session_id,
@@ -237,7 +242,7 @@ pub(crate) async fn caller_asid(
     call: &Call<'_>,
 ) -> Option<String> {
     let agent_id = match &session.binding {
-        TokenBinding::Task { task_id } => {
+        TokenBinding::Task { task_id } | TokenBinding::Run { task_id, .. } => {
             let task = super::issue::task_authority(state, task_id).await.ok()??;
             return match task.binding {
                 TaskBinding::AgentSession { asid, .. } => Some(asid),
@@ -305,7 +310,7 @@ fn runs(item: &TimelineItem, call: &Call<'_>) -> bool {
 }
 
 async fn parent_of(state: &AppState, binding: &TokenBinding, call: &Call<'_>) -> Option<TaskId> {
-    if let TokenBinding::Task { task_id } = binding {
+    if let TokenBinding::Task { task_id } | TokenBinding::Run { task_id, .. } = binding {
         return super::issue::task_authority(state, task_id)
             .await
             .ok()?
@@ -384,7 +389,7 @@ pub(crate) async fn own_task(
 
 /// The open tasks `binding` could be calling from (see the module docs).
 async fn fitting(state: &AppState, binding: &TokenBinding, call: &Call<'_>) -> Vec<Task> {
-    if let TokenBinding::Task { task_id } = binding {
+    if let TokenBinding::Task { task_id } | TokenBinding::Run { task_id, .. } = binding {
         return super::issue::task_authority(state, task_id)
             .await
             .ok()
@@ -405,7 +410,9 @@ async fn fitting(state: &AppState, binding: &TokenBinding, call: &Call<'_>) -> V
             agent_id: Some(agent_id.clone()),
             ..open(MAX_CANDIDATES)
         },
-        TokenBinding::Task { .. } => unreachable!("task authority resolved above"),
+        TokenBinding::Task { .. } | TokenBinding::Run { .. } => {
+            unreachable!("task authority resolved above")
+        }
     };
     let candidates = match state.tasks.open_tasks(filter).await {
         Ok(tasks) => tasks,
@@ -415,7 +422,9 @@ async fn fitting(state: &AppState, binding: &TokenBinding, call: &Call<'_>) -> V
         }
     };
     match binding {
-        TokenBinding::Pane { .. } | TokenBinding::Task { .. } => candidates,
+        TokenBinding::Pane { .. } | TokenBinding::Task { .. } | TokenBinding::Run { .. } => {
+            candidates
+        }
         TokenBinding::Agent { agent_id } | TokenBinding::Runtime { agent_id } => {
             calling(state, agent_id, candidates, call).await
         }

@@ -1,3 +1,7 @@
+mod decide;
+mod intake;
+mod kernel;
+
 use std::sync::{Arc, Mutex};
 
 use axum::{
@@ -2416,12 +2420,14 @@ async fn worker_pool_defaults_apply_model_and_effort_to_tasks_delegate() {
             health: "healthy".into(),
             reason: None,
             remaining_pct: Some(50),
+            resets_at_ms: None,
         },
         super::router::CandidateStatus {
             spec: run.request.agent_pool[1].clone(),
             health: "healthy".into(),
             reason: None,
             remaining_pct: Some(80),
+            resets_at_ms: None,
         },
     ];
     super::store::commit(&state.db, run.id.clone(), run.state.clone(), "test")

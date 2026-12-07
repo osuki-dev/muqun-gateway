@@ -521,6 +521,7 @@ mod tests {
             health: "healthy".into(),
             reason: None,
             remaining_pct: Some(80),
+            resets_at_ms: None,
         };
         let lead_block = crate::orchestration::router::format_shepherd_lead_instruction(
             &[worker],
