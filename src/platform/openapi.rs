@@ -1251,14 +1251,14 @@ fn tasks_fleet_mcp_paths() -> Vec<(&'static str, Value)> {
             json!({"get": {
                 "summary":"Read whether orchestration is switched on for one agent session; requires agent_orchestration_session_switch_v1",
                 "parameters":[{"name":"asid","in":"path","required":true,"schema":{"type":"string"}}],
-                "responses":{"200":{"description":"{asid, enabled}: enabled is true, false, or null when no device has set it for this session"},"400":{"description":"invalid_request: invalid session id"},"401":{"description":"Authentication required"},"403":{"description":"App device required"}}
+                "responses":{"200":{"description":"{asid, enabled}: enabled is true, false, or null when no device has set it for this session or no connected agent owns it. A switch belongs to the agent that owns the session."},"400":{"description":"invalid_request: invalid session id"},"401":{"description":"Authentication required"},"403":{"description":"App device required"}}
             },"put": {
                 "summary":"Switch orchestration on or off for one agent session; a start in a session switched off is refused with shepherd_off",
                 "parameters":[{"name":"asid","in":"path","required":true,"schema":{"type":"string"}}],
                 "requestBody": json_body(json!({"type":"object","additionalProperties":false,
                     "required":["enabled"],
                     "properties":{"enabled":{"type":"boolean"}}})),
-                "responses":{"200":{"description":"{asid, enabled} as stored. A write that changes the stored value sends subscribe_orchestrations sockets one orchestration.settings frame with seq 0 and data {asid, enabled}; one that changes nothing sends none. The switch is forgotten when the session is deleted."},"400":{"description":"invalid_request: invalid session id or body"},"401":{"description":"Authentication required"},"403":{"description":"App device required"}}
+                "responses":{"200":{"description":"{asid, enabled} as stored. A write that changes the stored value sends subscribe_orchestrations sockets one orchestration.settings frame with seq 0 and data {asid, enabled}; one that changes nothing sends none. The switch is forgotten when the session is deleted."},"400":{"description":"invalid_request: invalid session id or body"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"session_not_found: no connected agent owns this session; nothing is stored"}}
             }}),
         ),
         (

@@ -234,6 +234,8 @@ async fn a_session_switched_off_starts_no_run() {
 #[tokio::test]
 async fn session_switch_round_trip() {
     let state = state();
+    let owner = FakeAgent::new("opencode").with_sessions(&[("s1", 1)]);
+    state.agent_runtime.attach_for_test(owner.manager()).await;
     let path = "/api/orchestrations/sessions/s1";
     let (status, read) = call(&state, "token", "GET", path, json!(null)).await;
     assert_eq!(status, StatusCode::OK);
@@ -254,6 +256,16 @@ async fn session_switch_round_trip() {
     )
     .await;
     assert_eq!(other["enabled"], json!(null));
+    // No connected agent owns `s2`: its switch cannot be set.
+    let (status, _) = call(
+        &state,
+        "token",
+        "PUT",
+        "/api/orchestrations/sessions/s2",
+        json!({"enabled": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     let (status, _) = call(&state, "token", "PUT", path, json!({"enabled": "yes"})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -268,6 +280,8 @@ async fn session_switch_round_trip() {
 async fn a_session_switch_write_sends_one_frame_and_an_unchanged_one_none() {
     use crate::orchestration::events::OrchestrationEvent;
     let state = state();
+    let owner = FakeAgent::new("opencode").with_sessions(&[("s1", 1)]);
+    state.agent_runtime.attach_for_test(owner.manager()).await;
     let mut events = state.orchestration_events.subscribe();
     let path = "/api/orchestrations/sessions/s1";
     for enabled in [true, true] {

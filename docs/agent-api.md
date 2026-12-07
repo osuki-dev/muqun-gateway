@@ -2633,8 +2633,12 @@ where `<entry>` is a start request's pool entry
 - With `agent_orchestration_session_switch_v1`, orchestration can also be
   switched per agent session. `GET /api/orchestrations/sessions/{asid}`
   answers `{"asid", "enabled"}`, with `enabled` `null` when no device has set
-  it for that session. `PUT /api/orchestrations/sessions/{asid}` takes
-  `{"enabled": <bool>}` and answers the same object. A write that changes the
+  it for that session. The switch belongs to the agent that owns the session
+  (a session id is only unique within its agent); the gateway finds that
+  agent as it finds a session's Lead, and `enabled` is `null` when no
+  connected agent owns the session. `PUT /api/orchestrations/sessions/{asid}`
+  takes `{"enabled": <bool>}` and answers the same object, or
+  `404 session_not_found` when no connected agent owns the session. A write that changes the
   stored value sends every `subscribe_orchestrations` socket one
   `orchestration.settings` frame with `seq` 0 and data `{"asid", "enabled"}`;
   a write that changes nothing sends none. A start in a session switched off

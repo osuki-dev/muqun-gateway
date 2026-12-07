@@ -124,6 +124,14 @@ pub(super) struct SwitchBody {
     enabled: bool,
 }
 
+/// The agent that owns session `asid`, as the start route finds the Lead of
+/// a session (`manager_for_session`): a session id is only unique within its
+/// agent, and the route does not name one.
+async fn session_owner(state: &AppState, asid: &str) -> Option<String> {
+    let manager = state.agent_runtime.manager_for_session(asid).await?;
+    Some(manager.agent().kind().to_owned())
+}
+
 fn invalid_session() -> (StatusCode, Json<Value>) {
     api_error(
         StatusCode::BAD_REQUEST,
@@ -143,9 +151,13 @@ pub(super) async fn read_session_switch(
     if !valid_name(&asid) {
         return Err(invalid_session());
     }
-    let enabled = settings::session_switch(&state.db, &asid)
-        .await
-        .map_err(internal)?;
+    // No agent owns the session now: no stored value can be told apart.
+    let enabled = match session_owner(&state, &asid).await {
+        Some(agent) => settings::session_switch(&state.db, &agent, &asid)
+            .await
+            .map_err(internal)?,
+        None => None,
+    };
     Ok(Json(json!({"asid": asid, "enabled": enabled})))
 }
 
@@ -163,7 +175,14 @@ pub(super) async fn write_session_switch(
     if !valid_name(&asid) {
         return Err(invalid_session());
     }
-    let changed = settings::set_session_switch(&state.db, &asid, enabled, &caller)
+    let Some(agent) = session_owner(&state, &asid).await else {
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            "session_not_found",
+            "No connected agent owns this session",
+        ));
+    };
+    let changed = settings::set_session_switch(&state.db, &agent, &asid, enabled, &caller)
         .await
         .map_err(internal)?;
     if changed {

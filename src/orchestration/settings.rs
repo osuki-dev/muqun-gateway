@@ -15,8 +15,9 @@ pub(crate) const SESSIONS_MIGRATION: Migration = Migration {
     namespace: "orchestration_sessions",
     steps: &[
         "
-CREATE TABLE orchestration_session_switches(asid TEXT PRIMARY KEY, enabled INTEGER NOT NULL,
-  updated_ms INTEGER NOT NULL, updated_by TEXT NOT NULL);
+CREATE TABLE orchestration_session_switches(agent TEXT NOT NULL, asid TEXT NOT NULL,
+  enabled INTEGER NOT NULL, updated_ms INTEGER NOT NULL, updated_by TEXT NOT NULL,
+  PRIMARY KEY(agent, asid));
 ",
         "
 CREATE TABLE orchestration_intake_refs(owner TEXT NOT NULL, client_ref TEXT NOT NULL,
@@ -163,15 +164,20 @@ pub(crate) async fn write(db: &SqliteStore, patch: Patch, by: &str) -> anyhow::R
     .await
 }
 
-/// The orchestration switch stored for session `asid`; `None` when no device
-/// has set one, so the gateway-wide `enabled` stands for it.
-pub(crate) async fn session_switch(db: &SqliteStore, asid: &str) -> anyhow::Result<Option<bool>> {
-    let asid = asid.to_owned();
+/// The orchestration switch stored for session `asid` of agent `agent` (a
+/// session id is only unique within its agent); `None` when no device has
+/// set one, so the gateway-wide `enabled` stands for it.
+pub(crate) async fn session_switch(
+    db: &SqliteStore,
+    agent: &str,
+    asid: &str,
+) -> anyhow::Result<Option<bool>> {
+    let (agent, asid) = (agent.to_owned(), asid.to_owned());
     db.call(move |db| {
         Ok(db
             .query_row(
-                "SELECT enabled FROM orchestration_session_switches WHERE asid=?1",
-                params![asid],
+                "SELECT enabled FROM orchestration_session_switches WHERE agent=?1 AND asid=?2",
+                params![agent, asid],
                 |row| row.get::<_, bool>(0),
             )
             .optional()?)
@@ -179,34 +185,40 @@ pub(crate) async fn session_switch(db: &SqliteStore, asid: &str) -> anyhow::Resu
     .await
 }
 
-/// Forget the switch of session `asid`, which was deleted.
-pub(crate) async fn forget_session_switch(db: &SqliteStore, asid: &str) -> anyhow::Result<()> {
-    let asid = asid.to_owned();
+/// Forget the switch of session `asid` of agent `agent`, which was deleted.
+pub(crate) async fn forget_session_switch(
+    db: &SqliteStore,
+    agent: &str,
+    asid: &str,
+) -> anyhow::Result<()> {
+    let (agent, asid) = (agent.to_owned(), asid.to_owned());
     db.call(move |db| {
         db.execute(
-            "DELETE FROM orchestration_session_switches WHERE asid=?1",
-            params![asid],
+            "DELETE FROM orchestration_session_switches WHERE agent=?1 AND asid=?2",
+            params![agent, asid],
         )?;
         Ok(())
     })
     .await
 }
 
-/// Store the switch of session `asid`. `true` when that changed what was
-/// stored, including a first value for a session that had none.
+/// Store the switch of session `asid` of agent `agent`. `true` when that
+/// changed what was stored, including a first value for a session that had
+/// none.
 pub(crate) async fn set_session_switch(
     db: &SqliteStore,
+    agent: &str,
     asid: &str,
     enabled: bool,
     by: &str,
 ) -> anyhow::Result<bool> {
-    let (asid, by) = (asid.to_owned(), by.to_owned());
+    let (agent, asid, by) = (agent.to_owned(), asid.to_owned(), by.to_owned());
     db.call(move |db| {
         let tx = db.transaction()?;
         let stored: Option<bool> = tx
             .query_row(
-                "SELECT enabled FROM orchestration_session_switches WHERE asid=?1",
-                params![asid],
+                "SELECT enabled FROM orchestration_session_switches WHERE agent=?1 AND asid=?2",
+                params![agent, asid],
                 |row| row.get(0),
             )
             .optional()?;
@@ -214,11 +226,17 @@ pub(crate) async fn set_session_switch(
             return Ok(false);
         }
         tx.execute(
-            "INSERT INTO orchestration_session_switches(asid,enabled,updated_ms,updated_by)
-             VALUES(?1,?2,?3,?4)
-             ON CONFLICT(asid) DO UPDATE SET enabled=excluded.enabled,
+            "INSERT INTO orchestration_session_switches(agent,asid,enabled,updated_ms,updated_by)
+             VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(agent,asid) DO UPDATE SET enabled=excluded.enabled,
                updated_ms=excluded.updated_ms, updated_by=excluded.updated_by",
-            params![asid, enabled, crate::tasks::domain::now_ms() as i64, by],
+            params![
+                agent,
+                asid,
+                enabled,
+                crate::tasks::domain::now_ms() as i64,
+                by
+            ],
         )?;
         tx.commit()?;
         Ok(true)

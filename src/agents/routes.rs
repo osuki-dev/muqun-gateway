@@ -3753,7 +3753,12 @@ async fn do_delete_agent_session(
         .await;
     state.preview_cache.delete(&state.db, asid).await;
     super::child_usage::forget(&state.db, manager.agent().kind(), asid).await;
-    if let Err(error) = crate::orchestration::settings::forget_session_switch(&state.db, asid).await
+    if let Err(error) = crate::orchestration::settings::forget_session_switch(
+        &state.db,
+        manager.agent().kind(),
+        asid,
+    )
+    .await
     {
         tracing::warn!(%error, "could not forget a deleted session's orchestration switch");
     }
@@ -6399,32 +6404,46 @@ mod tests {
             .unwrap()
     }
 
-    /// A deleted session's orchestration switch goes with it: a new session
-    /// that later gets the same id starts with none.
+    /// A session's orchestration switch belongs to its agent: the same
+    /// session id under another agent has its own, untouched by a write or
+    /// by deleting the first one's session.
     #[tokio::test]
-    async fn a_deleted_session_forgets_its_orchestration_switch() {
+    async fn a_session_switch_belongs_to_its_agent_and_goes_with_its_session() {
         use crate::orchestration::settings::{session_switch, set_session_switch};
         let opencode = FakeAgent::new("opencode")
-            .with_sessions(&[("gone", 1), ("kept", 1)])
+            .with_sessions(&[("shared", 1)])
             .with_session_deletion();
-        let state = state_with(vec![opencode]).await;
-        for asid in ["gone", "kept"] {
-            set_session_switch(&state.db, asid, false, "owner")
-                .await
-                .unwrap();
-        }
+        let t3 = FakeAgent::new("t3")
+            .with_sessions(&[("shared", 1)])
+            .with_session_deletion();
+        let state = state_with(vec![opencode, t3]).await;
+        set_session_switch(&state.db, "opencode", "shared", false, "owner")
+            .await
+            .unwrap();
+        assert_eq!(
+            session_switch(&state.db, "t3", "shared").await.unwrap(),
+            None
+        );
+        set_session_switch(&state.db, "t3", "shared", true, "owner")
+            .await
+            .unwrap();
 
         let response = delete_response(
             state.clone(),
-            "/api/agents/opencode/sessions/gone",
+            "/api/agents/opencode/sessions/shared",
             Some("device-token"),
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(session_switch(&state.db, "gone").await.unwrap(), None);
         assert_eq!(
-            session_switch(&state.db, "kept").await.unwrap(),
-            Some(false)
+            session_switch(&state.db, "opencode", "shared")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            session_switch(&state.db, "t3", "shared").await.unwrap(),
+            Some(true)
         );
     }
 
