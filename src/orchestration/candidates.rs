@@ -71,7 +71,7 @@ impl CandidateStatus {
 
 /// The status that speaks for `spec`: its own, else one probed for the
 /// whole agent on the same computer (no model, no variant).
-fn status_of<'h>(
+pub(crate) fn status_of<'h>(
     spec: &ReviewerSpec,
     health: &'h [CandidateStatus],
 ) -> Option<&'h CandidateStatus> {
@@ -136,6 +136,21 @@ pub(crate) fn usable_in_order<'p>(
     ranked.into_iter().map(|(_, spec)| spec).collect()
 }
 
+/// Ends the refusal reason of an agent with a remembered sign-in failure.
+pub(crate) const NOT_SIGNED_IN: &str = "is not signed in on this computer";
+
+impl CandidateStatus {
+    /// Refused because the agent is not signed in here: the person has to sign
+    /// in and re-check; waiting does not help.
+    pub(crate) fn needs_signin(&self) -> bool {
+        self.standing() == Health::Unavailable
+            && self
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains(NOT_SIGNED_IN))
+    }
+}
+
 /// The earliest known quota reset among the exhausted entries of `pool`.
 pub(crate) fn earliest_reset(pool: &[ReviewerSpec], health: &[CandidateStatus]) -> Option<u64> {
     pool.iter()
@@ -143,39 +158,6 @@ pub(crate) fn earliest_reset(pool: &[ReviewerSpec], health: &[CandidateStatus]) 
         .filter(|c| c.standing() == Health::Exhausted)
         .filter_map(|c| c.resets_at_ms)
         .min()
-}
-
-/// How often a remembered sign-in failure of one agent is forgotten.
-const SIGNIN_RECHECK_MS: u64 = 60_000;
-
-/// The owner's sign-in re-check (`POST /api/agents/{kind}/signin-check`),
-/// run on its own for an agent that automatic choice skips: forget the
-/// remembered failure, at most once a minute per agent, so the next probe
-/// reads the agent as usable and the next open asks the agent again (and
-/// remembers the failure anew if it is still signed out). Forgetting only
-/// clears a field; nothing is opened and nothing waits.
-fn recheck_signin_later(
-    agent_id: &str,
-    agent: &dyn crate::agents::ports::agent::AgentPort,
-    now: u64,
-) {
-    static LAST: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> =
-        std::sync::OnceLock::new();
-    let key = agent_id.trim().to_ascii_lowercase();
-    {
-        let mut last = LAST
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if last
-            .get(&key)
-            .is_some_and(|at| now.saturating_sub(*at) < SIGNIN_RECHECK_MS)
-        {
-            return;
-        }
-        last.insert(key, now);
-    }
-    agent.forget_signin_failure();
 }
 
 fn candidate_agent_key(spec: &ReviewerSpec) -> String {
@@ -345,11 +327,9 @@ pub(super) async fn check_candidate_quota(
         return Err((format!("agent `{}` is not connected", spec.agent), true));
     };
     if manager.agent().signin_failure().is_some() {
-        recheck_signin_later(&spec.agent, manager.agent().as_ref(), now_ms());
-        return Err((
-            format!("{} is not signed in on this computer", spec.agent),
-            true,
-        ));
+        // Skipped, and stays skipped: only a successful open or the person's
+        // re-check (`POST /api/agents/{kind}/signin-check`) clears it.
+        return Err((format!("{} {NOT_SIGNED_IN}", spec.agent), true));
     }
     if require_mcp
         && (!crate::mcp::inject::enabled(&state.config) || !manager.agent().adds_mcp_servers())
@@ -482,7 +462,7 @@ async fn probe_specs(
             Err((reason, _)) => {
                 let health = if reason.contains("not connected")
                     || reason.contains("no Muqun MCP")
-                    || reason.contains("not signed in")
+                    || reason.contains(NOT_SIGNED_IN)
                 {
                     "unavailable"
                 } else {
@@ -762,32 +742,39 @@ mod tests {
         let agent = SignedOut(FakeAgent::new("claude"), signin.clone());
         let manager = crate::agents::manager::AgentManager::for_test(Arc::new(agent));
         state.agent_runtime.attach_for_test(Arc::new(manager)).await;
-        let spec = ReviewerSpec {
+        let pool = vec![ReviewerSpec {
             agent: "claude".into(),
             model: None,
             variant: None,
             machine: None,
+        }];
+        let pools = crate::orchestration::handoff::Pools {
+            strong: pool.clone(),
+            fast: vec![],
         };
-        let probe = || probe_specs(&state, vec![spec.clone()], false);
-        let forgets = || signin.forgets.load(std::sync::atomic::Ordering::SeqCst);
-
-        let signed_out = probe().await.remove(0);
-        assert_eq!(signed_out.health, "unavailable");
-        assert_eq!(signed_out.standing(), Health::Unavailable);
-        assert!(signed_out
-            .reason
-            .as_deref()
-            .is_some_and(|r| r.contains("not signed in")));
-        // Skipping it asked for the re-check, so the next choice sees the
-        // agent as it is now: signed in again, usable.
-        assert_eq!(forgets(), 1);
-        assert!(probe().await.remove(0).is_usable());
-
-        // Still signed out at the next open: remembered again, and not
-        // forgotten again within the minute.
-        *signin.failure.lock().unwrap() = Some(2);
-        assert!(!probe().await.remove(0).is_usable());
-        assert!(!probe().await.remove(0).is_usable());
-        assert_eq!(forgets(), 1);
+        for _ in 0..2 {
+            let health = probe_specs(&state, pool.clone(), false).await;
+            assert_eq!(health[0].health, "unavailable");
+            assert_eq!(
+                crate::orchestration::handoff::next_candidate(
+                    &pools,
+                    &health,
+                    crate::orchestration::kernel::types::Tier::Strong,
+                    &[]
+                ),
+                crate::orchestration::kernel::types::Choice::NeedsPerson
+            );
+            assert_eq!(
+                crate::orchestration::handoff::skipped_for_signin(
+                    &pools,
+                    &health,
+                    crate::orchestration::kernel::types::Tier::Strong
+                ),
+                vec![&pool[0]]
+            );
+        }
+        // Probing and choosing never clear the remembered failure.
+        assert_eq!(signin.forgets.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(*signin.failure.lock().unwrap(), Some(1));
     }
 }

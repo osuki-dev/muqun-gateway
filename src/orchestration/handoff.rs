@@ -7,7 +7,7 @@
 //! is ever logged.
 #![allow(dead_code)]
 
-use super::candidates::{earliest_reset, usable_in_order, CandidateStatus};
+use super::candidates::{earliest_reset, status_of, usable_in_order, CandidateStatus};
 use super::kernel::types::{Choice, Item, ItemStatus, Requirement, Role, Tier, VerifyRun};
 use super::{ReviewerSpec, Run};
 use crate::agents::domain::{AgentPart, AgentSessionId, TimelineRole};
@@ -65,11 +65,10 @@ const ENV_LISTING_LINES: usize = 4;
 /// attempt.
 pub(crate) async fn gather(state: &AppState, run: &Run, task_id: &str) -> Facts {
     let cwd = run.request.cwd.clone();
-    let goal = run.request.goal.clone();
     let bases = run.state.base_commits.clone();
     let legacy_base = run.state.base_commit.clone();
     let (status, diff_stat) = tokio::task::spawn_blocking(move || {
-        workspace_changes(&cwd, &goal, &bases, legacy_base.as_deref())
+        workspace_changes(&cwd, &bases, legacy_base.as_deref())
     })
     .await
     .unwrap_or_else(|_| {
@@ -99,12 +98,112 @@ fn is_commit_id(base: &str) -> bool {
     (7..=64).contains(&base.len()) && base.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// How long one git call in `gather` may take.
+const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Bytes kept of one git output.
+const MAX_GIT_BYTES: usize = 256 * 1024;
+
+/// Why a git call gave nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GitFailure {
+    /// git could not be started at all.
+    NotRun,
+    /// git ran and failed.
+    Failed,
+    /// git did not finish within [`GIT_TIMEOUT`]; it was killed.
+    TimedOut,
+}
+
+impl GitFailure {
+    fn words(self) -> &'static str {
+        match self {
+            GitFailure::NotRun => "git could not be run",
+            GitFailure::Failed => "git failed",
+            GitFailure::TimedOut => "git did not answer in time",
+        }
+    }
+}
+
+/// Runs git in `dir` with prompts off, no stdin, and a deadline. The output is
+/// read on its own thread (so a full pipe cannot stall git) and capped.
+fn git(dir: &std::path::Path, args: &[&str]) -> Result<String, GitFailure> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| GitFailure::NotRun)?;
+    let mut stdout = child.stdout.take().ok_or(GitFailure::Failed)?;
+    let reader = std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = stdout.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            let room = MAX_GIT_BYTES.saturating_sub(kept.len());
+            kept.extend_from_slice(&chunk[..n.min(room)]);
+        }
+        kept
+    });
+    let deadline = std::time::Instant::now() + GIT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(GitFailure::TimedOut);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(GitFailure::Failed);
+            }
+        }
+    };
+    let out = reader.join().unwrap_or_default();
+    if status.success() {
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    } else {
+        Err(GitFailure::Failed)
+    }
+}
+
+/// The root of the repository `dir` is in.
+fn repo_root(dir: &std::path::Path) -> Result<std::path::PathBuf, &'static str> {
+    if !dir.is_dir() {
+        return Err("gone");
+    }
+    if dir.join(".git").exists() {
+        return Ok(dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()));
+    }
+    match git(dir, &["rev-parse", "--show-toplevel"]) {
+        Ok(root) => {
+            let root = std::path::PathBuf::from(root.trim());
+            Ok(root.canonicalize().unwrap_or(root))
+        }
+        Err(GitFailure::Failed) => Err("not a repository"),
+        Err(other) => Err(other.words()),
+    }
+}
+
 /// `git status --porcelain` and `git diff --stat` against the base commit of
-/// each repository the run works in. A place whose changes cannot be read
-/// adds an [`UNREADABLE`] line to the diff stat instead.
+/// each repository the run recorded a base for, and of the work directory's
+/// repository. A place whose changes cannot be read adds an [`UNREADABLE`]
+/// line to the diff stat instead.
 fn workspace_changes(
     cwd: &str,
-    goal: &str,
     bases: &std::collections::BTreeMap<String, String>,
     legacy_base: Option<&str>,
 ) -> (String, String) {
@@ -116,63 +215,74 @@ fn workspace_changes(
         }
     };
     for (path, base) in bases {
-        match super::resolve_repo_root(std::path::Path::new(path)) {
-            Some(root) => add(root, Some(base.clone())),
-            None => unreadable.push(format!("{path}: not a repository, or gone")),
+        match repo_root(std::path::Path::new(path)) {
+            Ok(root) => add(root, Some(base.clone())),
+            Err(why) => unreadable.push(format!("{path}: {why}")),
         }
     }
-    for (idx, repo) in super::discover_git_repos(cwd, goal).into_iter().enumerate() {
-        let base = (idx == 0 && bases.is_empty())
-            .then(|| legacy_base.map(str::to_owned))
-            .flatten();
-        add(repo, base);
+    let cwd = cwd.trim();
+    if !cwd.is_empty() {
+        match repo_root(std::path::Path::new(cwd)) {
+            Ok(root) => {
+                let base = bases
+                    .is_empty()
+                    .then(|| legacy_base.map(str::to_owned))
+                    .flatten();
+                add(root, base);
+            }
+            // The recorded repositories are what the run works in.
+            Err(_) if !bases.is_empty() => {}
+            Err(why) => unreadable.push(format!("{cwd}: {why}")),
+        }
     }
     if repos.is_empty() && unreadable.is_empty() {
-        unreadable.push(format!("{}: not a repository", cwd.trim()));
+        unreadable.push("no work directory".to_owned());
     }
     let named = repos.len() + unreadable.len() > 1;
     let mut status = String::new();
     let mut stat = String::new();
     for (repo, base) in &repos {
         let place = repo.display();
-        let porcelain = super::run_git_cmd(repo, &["status", "--porcelain"]);
+        let porcelain = git(repo, &["status", "--porcelain"]);
         let diff = match base.as_deref() {
             Some(base) if !is_commit_id(base) => {
                 unreadable.push(format!("{place}: the stored base is not a commit id"));
                 None
             }
-            Some(base) => {
-                let diff = super::run_git_cmd(repo, &["diff", "--stat", "--end-of-options", base]);
-                if diff.is_none() {
-                    let exists = super::run_git_cmd(
-                        repo,
-                        &[
-                            "cat-file",
-                            "-e",
-                            "--end-of-options",
-                            &format!("{base}^{{commit}}"),
-                        ],
-                    )
-                    .is_some();
-                    unreadable.push(if exists {
-                        format!("{place}: git diff failed")
-                    } else {
-                        format!("{place}: base commit {} not found", first_chars(base, 12))
-                    });
+            Some(base) => match git(repo, &["diff", "--stat", "--end-of-options", base]) {
+                Ok(diff) => Some(diff),
+                Err(GitFailure::Failed) => {
+                    let commit = format!("{base}^{{commit}}");
+                    let why = match git(repo, &["cat-file", "-e", "--end-of-options", &commit]) {
+                        Ok(_) => "git diff failed".to_owned(),
+                        Err(GitFailure::Failed) => {
+                            format!("base commit {} not found", first_chars(base, 12))
+                        }
+                        Err(other) => other.words().to_owned(),
+                    };
+                    unreadable.push(format!("{place}: {why}"));
+                    None
                 }
-                diff
-            }
-            None => {
-                let diff = super::run_git_cmd(repo, &["diff", "--stat"]);
-                if diff.is_none() {
-                    unreadable.push(format!("{place}: git diff failed"));
+                Err(other) => {
+                    unreadable.push(format!("{place}: {}", other.words()));
+                    None
                 }
-                diff
+            },
+            None => match git(repo, &["diff", "--stat"]) {
+                Ok(diff) => Some(diff),
+                Err(failure) => {
+                    unreadable.push(format!("{place}: git diff: {}", failure.words()));
+                    None
+                }
+            },
+        };
+        let porcelain = match porcelain {
+            Ok(text) => Some(text),
+            Err(failure) => {
+                unreadable.push(format!("{place}: git status: {}", failure.words()));
+                None
             }
         };
-        if porcelain.is_none() {
-            unreadable.push(format!("{place}: git status failed"));
-        }
         for (out, text) in [(&mut status, porcelain), (&mut stat, diff)] {
             let text = first_lines(&text.unwrap_or_default(), MAX_GIT_LINES);
             if text.trim().is_empty() {
@@ -615,6 +725,25 @@ pub(crate) fn next_candidate(
     }
 }
 
+/// The entries of the pools `tier` may use that choice skipped because their
+/// agent is not signed in on this computer. When [`next_candidate`] asks for a
+/// person, this says what the person can do: sign in, then re-check. Pure.
+pub(crate) fn skipped_for_signin<'p>(
+    pools: &'p Pools,
+    health: &[CandidateStatus],
+    tier: Tier,
+) -> Vec<&'p ReviewerSpec> {
+    let pools: &[&'p [ReviewerSpec]] = match tier {
+        Tier::Fast => &[&pools.fast, &pools.strong],
+        Tier::Strong => &[&pools.strong],
+    };
+    pools
+        .iter()
+        .flat_map(|pool| pool.iter())
+        .filter(|spec| status_of(spec, health).is_some_and(CandidateStatus::needs_signin))
+        .collect()
+}
+
 /// How many characters of handoff text fit an agent's context: 15% of the
 /// window at four characters a token, within 8 000..=60 000; 24 000 when the
 /// window is unknown.
@@ -883,8 +1012,8 @@ mod tests {
         std::fs::write(repo.join("kept.txt"), "one\n").unwrap();
         git(repo, &["add", "."]);
         git(repo, &["commit", "-qm", "base"]);
-        let base = super::super::run_git_cmd(repo, &["rev-parse", "HEAD"]).unwrap();
-        let root = super::super::resolve_repo_root(repo).unwrap();
+        let base = super::git(repo, &["rev-parse", "HEAD"]).unwrap();
+        let root = super::repo_root(repo).unwrap();
         (root.display().to_string(), base.trim().to_owned())
     }
 
@@ -960,14 +1089,16 @@ mod tests {
         let (_, text) = changes_text(&run_in(plain.path(), &[])).await;
         assert!(text.contains(UNREADABLE), "{text}");
 
-        // A recorded repository that is gone.
+        // A recorded repository that is gone, next to one that reads fine.
         let missing = plain.path().join("deleted");
         let (_, text) = changes_text(&run_in(
-            plain.path(),
-            &[(&missing.to_string_lossy(), &base)],
+            dir.path(),
+            &[(&root, &base), (&missing.to_string_lossy(), &base)],
         ))
         .await;
-        assert!(text.contains(UNREADABLE), "{text}");
+        let unread: Vec<&str> = text.lines().filter(|l| l.starts_with(UNREADABLE)).collect();
+        assert_eq!(unread.len(), 1, "{text}");
+        assert!(unread[0].contains("deleted"), "{text}");
     }
 
     #[tokio::test]
