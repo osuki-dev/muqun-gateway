@@ -236,10 +236,6 @@ pub enum OpenMenu {
     ViewerImageActions,
     /// The tasks page's computer filter picker.
     TasksComputerPicker,
-    /// MAO reviewer agent / model / effort / rounds menu, keyed by surface anchor.
-    MaoReviewer(orchestration::MaoMenuAnchor),
-    /// Unified searchable model picker for Reviewer role, keyed by surface anchor.
-    MaoReviewerModel(orchestration::MaoMenuAnchor),
     /// Settings → Agents Shepherd strong-pool / worker-pool add-entry searchable model pickers.
     MaoShepherdPoolAdd,
     MaoPoolAdd,

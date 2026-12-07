@@ -1148,7 +1148,7 @@ fn adopted_shepherd_start_reads_its_timeline_and_keeps_the_first_message_on_top(
             "u1",
             "user",
             &format!(
-                "{goal}\n\nShepherd Lead mode — You are the Architect, Dispatcher & Reviewer."
+                "{goal}\n\nShepherd Lead mode — You are the Lead: plan the work, hand bounded pieces to Bots, and check each piece."
             ),
             1,
         )
@@ -2231,103 +2231,6 @@ fn session_mao_toggle_off_persists_across_gateway_sync_and_reopen() {
     assert!(!is_slot_enabled(&s, Slot::Session));
     s.selected = Some("sess-keep-off".into());
     assert!(!is_slot_enabled(&s, Slot::Session));
-}
-
-#[test]
-fn session_custom_mao_config_overrides_global_without_affecting_other_sessions() {
-    let (tx, mut rx) = crate::model::commands::channel();
-    let mut s = UiState::new(tx);
-    s.hub_label = "gateway".into();
-    // An older gateway, connected.
-    report(&mut s, "local", &[]);
-    s.agents = vec![
-        test_agent("claude", "Claude"),
-        test_agent("codex", "Codex"),
-        test_agent("antigravity", "Antigravity"),
-    ];
-    // Global defaults: reviewer = codex, max_rounds = 2, auto_failover = true.
-    s.cfg.ui.mao.reviewer = Some(MaoRoleConfig {
-        agent: "codex".into(),
-        model: None,
-        machine: None,
-    });
-    s.cfg.ui.mao.max_rounds = 2;
-    s.cfg.ui.mao.auto_failover = true;
-
-    // Both Session A and Session B inherit global defaults initially.
-    assert_eq!(
-        effective_reviewer_for(&s, "claude", Some("sess-a")).agent,
-        "codex"
-    );
-    assert_eq!(effective_max_rounds(&s, Some("sess-a")), 2);
-    assert!(effective_auto_failover(&s, Some("sess-a")));
-
-    // Customize ONLY Session A via Slot::Session.
-    s.selected = Some("sess-a".into());
-    set_reviewer_agent(&mut s, MaoMenuAnchor::SessionComposer, "antigravity".into());
-    set_max_rounds(&mut s, MaoMenuAnchor::SessionComposer, 4);
-    toggle_auto_failover(&mut s, MaoMenuAnchor::SessionComposer);
-
-    // Session A uses its own overrides; global & Session B are untouched!
-    assert!(has_session_config_override(&s, Some("sess-a")));
-    assert!(!has_session_config_override(&s, Some("sess-b")));
-    assert_eq!(
-        effective_reviewer_for(&s, "claude", Some("sess-a")).agent,
-        "antigravity"
-    );
-    assert_eq!(effective_max_rounds(&s, Some("sess-a")), 4);
-    assert!(!effective_auto_failover(&s, Some("sess-a")));
-
-    assert_eq!(
-        s.cfg.ui.mao.reviewer.as_ref().map(|r| r.agent.as_str()),
-        Some("codex")
-    );
-    assert_eq!(s.cfg.ui.mao.max_rounds, 2);
-    assert!(s.cfg.ui.mao.auto_failover);
-    assert_eq!(
-        effective_reviewer_for(&s, "claude", Some("sess-b")).agent,
-        "codex"
-    );
-    assert_eq!(effective_max_rounds(&s, Some("sess-b")), 2);
-    assert!(effective_auto_failover(&s, Some("sess-b")));
-
-    // Gateway dispatch for Session A carries Session A's custom config.
-    assert!(dispatch_gateway_start(
-        &mut s,
-        "sess-a",
-        101,
-        "Task on A",
-        "/tmp",
-        "claude",
-        None,
-        None,
-        Some("sess-a"),
-        &[],
-    ));
-    let mut body_a = None;
-    while let Ok(cmd) = rx.try_recv() {
-        if let Command::Orchestration {
-            request: crate::hub::OrchestrationRequest::Start(payload),
-            ..
-        } = cmd
-        {
-            body_a = Some(payload);
-        }
-    }
-    let body_a = body_a.expect("dispatch payload for A");
-    assert_eq!(body_a["reviewer"]["agent"], "antigravity");
-    assert_eq!(body_a["max_review_rounds"], 4);
-    assert_eq!(body_a["auto_failover"], false);
-
-    // Resetting Session A restores global inheritance.
-    reset_session_mao_config(&mut s, MaoMenuAnchor::SessionComposer);
-    assert!(!has_session_config_override(&s, Some("sess-a")));
-    assert_eq!(
-        effective_reviewer_for(&s, "claude", Some("sess-a")).agent,
-        "codex"
-    );
-    assert_eq!(effective_max_rounds(&s, Some("sess-a")), 2);
-    assert!(effective_auto_failover(&s, Some("sess-a")));
 }
 
 #[test]

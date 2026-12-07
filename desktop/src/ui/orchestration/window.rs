@@ -11,7 +11,7 @@ pub fn window_view(
 ) -> El {
     match surface {
         crate::plugin::PluginSlot::Page => page_view(s, k, layer),
-        _ => window_compact_view(s, k, layer),
+        _ => window_compact_view(s, k),
     }
 }
 
@@ -43,16 +43,7 @@ pub fn window_header_actions(s: &UiState, k: &Kit) -> El {
         .key("mao-window-toggle")
 }
 
-fn window_compact_view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
-    let toggle_slot = if s.selected.is_some() {
-        Slot::Session
-    } else {
-        Slot::Start
-    };
-    let coder_id = active_coder_agent(s, toggle_slot);
-    let toggle_asid = slot_asid(s, toggle_slot);
-    let reviewer = effective_reviewer_for(s, &coder_id, toggle_asid);
-    let max_rounds = effective_max_rounds(s, toggle_asid);
+fn window_compact_view(s: &UiState, k: &Kit) -> El {
     let active_session_run = s
         .selected
         .as_deref()
@@ -74,19 +65,6 @@ fn window_compact_view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     };
 
     let mut content = col().key("mao-window-body").w_full().gap(4.0);
-    if effective_auto_review(s, toggle_asid) {
-        content = content.child(row().w_full().px(12.0).pt(12.0).child(reviewer_config_menu(
-            s,
-            k,
-            layer,
-            MaoMenuAnchor::Dock(toggle_slot),
-            &coder_id,
-            &reviewer,
-            max_rounds,
-            Placement::BottomStart,
-        )));
-    }
-
     if let Some(run) = run {
         content = content.child(run_inspector(s, k, run, true));
     } else {

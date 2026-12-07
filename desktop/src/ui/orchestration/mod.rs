@@ -12,11 +12,10 @@ use muqun_gateway::agents::{
 use muqun_gateway::platform::discovery::AgentDiscoveryInfo;
 use rune::{col, el, icon, row, text, Color, El, TextEdit, TextStyle, Tx};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Menu, MenuEntry, MenuItem,
-    Placement, ScrollBar, TextInput,
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, ScrollBar, TextInput,
 };
 
-use crate::config::{ConfigEdit, Language, MaoPrefs, MaoRoleConfig, MaoSessionOverride};
+use crate::config::{ConfigEdit, Language, MaoPrefs, MaoRoleConfig};
 use crate::hub::CatalogView;
 use crate::model::commands::Command;
 use crate::model::compose::{ComposeCommand, Deliver, Target};
@@ -28,7 +27,7 @@ use super::parts::glyphs;
 use super::{ago, composer, now_ms, Mode, OpenMenu, Slot, ToastLevel, UiState};
 
 // The submodules name these as `super::art::…` and so on.
-use super::{art, icons, model_picker, parts, timeline, AdoptionRead, SettingsTab};
+use super::{art, icons, model_picker, parts, timeline, AdoptionRead};
 
 mod actions;
 mod banner;
@@ -431,53 +430,6 @@ fn self_phase(phase: &MaoPhase) -> PhaseBucket {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MenuSection {
-    Machine,
-    Rounds,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MaoMenuAnchor {
-    StartComposer,
-    SessionComposer,
-    Page,
-    Settings,
-    Dock(Slot),
-}
-
-impl MaoMenuAnchor {
-    pub fn slot(self) -> Slot {
-        match self {
-            Self::StartComposer | Self::Page | Self::Settings => Slot::Start,
-            Self::SessionComposer => Slot::Session,
-            Self::Dock(slot) => slot,
-        }
-    }
-
-    fn pill_key(self) -> &'static str {
-        match self {
-            Self::StartComposer => "mao-reviewer-pill-start",
-            Self::SessionComposer => "mao-reviewer-pill-session",
-            Self::Page => "mao-reviewer-pill-page",
-            Self::Settings => "mao-reviewer-pill-settings",
-            Self::Dock(Slot::Start) => "mao-reviewer-pill-dock-start",
-            Self::Dock(Slot::Session) => "mao-reviewer-pill-dock-session",
-        }
-    }
-
-    fn menu_key(self) -> &'static str {
-        match self {
-            Self::StartComposer => "mao-reviewer-start",
-            Self::SessionComposer => "mao-reviewer-session",
-            Self::Page => "mao-reviewer-page",
-            Self::Settings => "mao-reviewer-settings",
-            Self::Dock(Slot::Start) => "mao-reviewer-dock-start",
-            Self::Dock(Slot::Session) => "mao-reviewer-dock-session",
-        }
-    }
-}
-
 /// A Shepherd settings request in flight.
 #[derive(Debug, Clone, Copy)]
 pub enum SettingsTicket {
@@ -540,7 +492,6 @@ pub struct View {
     pub runs: Vec<MaoRun>,
     pub selected_run: Option<String>,
     pub filter: Filter,
-    pub menu_section: Option<MenuSection>,
     pub pool_add_agent: Option<String>,
     pub reviewer_catalogs: HashMap<String, Arc<CatalogView>>,
     pub catalog_requests: HashMap<u64, String>,
@@ -666,7 +617,6 @@ impl Default for View {
             runs,
             selected_run,
             filter: Filter::default(),
-            menu_section: None,
             pool_add_agent: None,
             reviewer_catalogs: HashMap::new(),
             catalog_requests: HashMap::new(),
@@ -917,21 +867,6 @@ fn active_coder_agent(s: &UiState, slot: Slot) -> String {
             .unwrap_or_else(|| s.start_agent.clone()),
         Slot::Start => s.start_agent.clone(),
     }
-}
-
-fn slot_asid(s: &UiState, slot: Slot) -> Option<&str> {
-    match slot {
-        Slot::Start => None,
-        Slot::Session => s
-            .selected
-            .as_deref()
-            .filter(|id| !id.is_empty() && !id.starts_with("new-")),
-    }
-}
-
-fn has_session_config_override(s: &UiState, asid: Option<&str>) -> bool {
-    asid.and_then(|id| s.cfg.ui.mao.session_configs.get(id))
-        .is_some_and(|ov| !ov.is_empty())
 }
 
 pub fn effective_max_rounds(s: &UiState, asid: Option<&str>) -> u8 {
