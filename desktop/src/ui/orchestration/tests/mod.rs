@@ -2918,7 +2918,7 @@ fn model_led_run_suppresses_unused_reviewer_and_recommended_setup_skips_low_quot
             "seq": 1u64,
         }))
         .unwrap();
-    let full_reply_text = "#968 suggests fixing the card before starting work. Compared with the main branch and `venue-mini`, **two points can correct the current description directly**.\n\n| Card item | Suggested change |\n|---|---|\n| **§3 Cancellation reason** | Add the mini-program entry [Order API](/tmp/api.ts:450) |";
+    let full_reply_text = "#968 suggests fixing the card before starting work. Compared with the main branch and `my-app`, **two points can correct the current description directly**.\n\n| Card item | Suggested change |\n|---|---|\n| **§3 Cancellation reason** | Add the mini-program entry [Order API](/tmp/api.ts:450) |";
     let full_reply: muqun_gateway::agents::TimelineItem =
         serde_json::from_value(serde_json::json!({
             "id": "m-full",
