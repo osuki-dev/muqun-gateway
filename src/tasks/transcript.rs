@@ -527,7 +527,6 @@ mod tests {
         };
         let lead_block = crate::orchestration::router::format_shepherd_lead_instruction(
             &[worker],
-            None,
             &["studio".to_owned()],
         );
         let shepherd_start = with_task_sentence(

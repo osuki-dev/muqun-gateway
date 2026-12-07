@@ -25,11 +25,7 @@ use crate::AppState;
 
 fn pool_instruction_for(run: &Run) -> Option<String> {
     if !run.state.worker_statuses.is_empty() {
-        let text = super::router::format_shepherd_lead_instruction(
-            &run.state.worker_statuses,
-            run.effective_reviewer().as_ref(),
-            &[],
-        );
+        let text = super::router::format_shepherd_lead_instruction(&run.state.worker_statuses, &[]);
         if !text.is_empty() {
             return Some(text);
         }

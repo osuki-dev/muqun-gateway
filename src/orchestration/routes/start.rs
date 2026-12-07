@@ -595,7 +595,6 @@ async fn start_run(
         {
             let inst = super::router::format_shepherd_lead_instruction(
                 &worker_statuses,
-                run.effective_reviewer().as_ref(),
                 &online_peer_names,
             );
             (!inst.is_empty()).then_some(inst)

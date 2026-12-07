@@ -1759,24 +1759,6 @@ impl Run {
     }
 
     fn prompt(&self) -> String {
-        let reviewer_section = if let Some(ref rev) = self.request.reviewer {
-            let mut details = format!("agent `{}`", rev.agent);
-            if let Some(ref model) = rev.model {
-                details.push_str(&format!(", model `{model}`"));
-            }
-            if let Some(ref variant) = rev.variant {
-                details.push_str(&format!(", reasoning effort `{variant}`"));
-            }
-            let rounds = self.request.max_review_rounds.unwrap_or(2);
-            format!(
-                "\nDesignated Reviewer: {details}.\n\
-                 Once implementation and verification finish, delegate a code review of the changed files and diff to the designated reviewer via tasks.delegate (passing the exact agent_id, model, and variant above).\n\
-                 If the reviewer requests changes, fix the issues and re-request review for up to {rounds} review round(s)."
-            )
-        } else {
-            String::new()
-        };
-
         let pool_section = if !self.request.agent_pool.is_empty() {
             format!(
                 "\n\n{}",
@@ -1802,7 +1784,7 @@ impl Run {
              or repeat a submission whose delivery is uncertain. Honor repository instructions.\n\
              Stop repetitive failed approaches and explain the blocker instead of looping.\n\
              Finish with the changed files/revisions, verification task IDs, results, and remaining\n\
-             gaps. The host presents your result for review, not as automatically accepted.{reviewer_section}{pool_section}\n\n\
+             gaps. The host presents your result for review, not as automatically accepted.{pool_section}\n\n\
              User goal:\n{}",
             self.request.goal
         )

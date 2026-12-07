@@ -496,7 +496,6 @@ pub const SHEPHERD_LEAD_PREFIX: &str = "Shepherd Lead mode — ";
 /// and how to talk to Bots with `tasks.send`.
 pub fn format_shepherd_lead_instruction(
     workers: &[CandidateStatus],
-    _reviewer: Option<&ReviewerSpec>,
     peer_labels: &[String],
 ) -> String {
     let healthy: Vec<String> = workers
@@ -615,7 +614,7 @@ mod tests {
         assert!(text.contains("claude (sonnet)"));
         assert!(text.contains("Avoid rate-limited: codex"));
 
-        let shepherd_text = format_shepherd_lead_instruction(&candidates, None, &[]);
+        let shepherd_text = format_shepherd_lead_instruction(&candidates, &[]);
         assert!(shepherd_text.contains("cursor [85%]"));
         assert!(shepherd_text.contains("claude (sonnet) [4% LOW]"));
         assert!(shepherd_text.contains("tasks.send"));

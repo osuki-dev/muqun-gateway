@@ -285,34 +285,6 @@ async fn existing_composer_session_is_reused_and_busy_session_is_not_dispatched(
     assert_eq!(store::list(&state.db).await.unwrap().len(), 1);
 }
 
-#[test]
-fn reviewer_spec_included_in_prompt_and_round_bounds_validated() {
-    let mut req = request();
-    req.reviewer = Some(ReviewerSpec {
-        agent: "claude".into(),
-        model: Some("anthropic/opus-4.6".into()),
-        variant: Some("high".into()),
-        machine: Some("mac-studio".into()),
-    });
-    req.max_review_rounds = Some(3);
-    let run = Run {
-        id: "o_test".into(),
-        owner: "owner".into(),
-        request: req.clone(),
-        created_ms: 1,
-        task_id: None,
-        state: super::RunState::for_request(&req),
-        rev: 0,
-    };
-    let prompt = run.prompt();
-    assert!(prompt.contains("claude"));
-    assert!(prompt.contains("anthropic/opus-4.6"));
-    assert!(prompt.contains("high"));
-    assert!(prompt.contains("3 review round(s)"));
-    let parsed: Start = serde_json::from_value(json!(req)).unwrap();
-    assert_eq!(parsed, run.request);
-}
-
 #[tokio::test]
 async fn mao_pipeline_exposes_universal_deliverables_gates_and_control_actions() {
     let state = state();
