@@ -7,8 +7,89 @@ use std::collections::{HashMap, HashSet};
 
 use muqun_gateway::agents::{AgentPart, AgentSessionInfo, TimelineItem};
 
+use super::orchestration::{MaoPhase, MaoRun};
 use super::UiState;
 use crate::config::{ConfigEdit, SubagentContext};
+
+/// One session a Shepherd run gave work to: a Bot, the review or a
+/// verification, the live attempt of an item or an earlier one it replaced.
+pub(super) struct RunMember<'a> {
+    pub(super) child: &'a str,
+    /// The run's Lead session, the main session the child sits under.
+    pub(super) lead: &'a str,
+    /// The run's computer as the run names it (may be empty on old runs).
+    pub(super) computer: &'a str,
+    pub(super) role: Option<&'static str>,
+    /// The item failed while the run still goes on: the person is needed.
+    pub(super) needs_you: bool,
+}
+
+/// A run's Lead session: the session it was started from, or else the
+/// session of its `lead` item.
+fn run_lead(run: &MaoRun) -> Option<&str> {
+    let real = |id: &&str| !id.is_empty() && !id.starts_with("new-");
+    Some(run.coder_asid.as_str()).filter(real).or_else(|| {
+        run.v2
+            .items
+            .iter()
+            .find(|item| item.role == "lead")
+            .and_then(|item| item.asid.as_deref())
+            .filter(real)
+    })
+}
+
+/// Every session of every run's items and of their earlier attempts, other
+/// than the Lead's own, with the Lead it belongs to. Callers drop the
+/// members that lead a run themselves ([`leads_a_run`]): a Lead is never
+/// anyone's child.
+fn run_members(runs: &[MaoRun]) -> impl Iterator<Item = RunMember<'_>> {
+    runs.iter()
+        .filter_map(|run| run_lead(run).map(|lead| (run, lead)))
+        .flat_map(|(run, lead)| {
+            let open = !matches!(run.phase, MaoPhase::Approved { .. } | MaoPhase::Cancelled);
+            run.v2.items.iter().flat_map(move |item| {
+                let role = match item.role.as_str() {
+                    "bot" => Some("Bot"),
+                    "review" => Some("Review"),
+                    "verify" => Some("Verification"),
+                    _ => None,
+                };
+                let failed = open && item.status.kind == "failed";
+                item.asid
+                    .as_deref()
+                    .map(|id| (id, failed))
+                    .into_iter()
+                    .chain(
+                        item.attempts
+                            .iter()
+                            .filter_map(|a| a.asid.as_deref())
+                            .map(|id| (id, false)),
+                    )
+                    .filter(move |(id, _)| !id.is_empty() && *id != lead)
+                    .map(move |(child, needs_you)| RunMember {
+                        child,
+                        lead,
+                        computer: run.computer.as_str(),
+                        role,
+                        needs_you,
+                    })
+            })
+        })
+}
+
+/// Whether `asid` is the Lead of some run.
+fn leads_a_run(runs: &[MaoRun], asid: &str) -> bool {
+    runs.iter().any(|run| run_lead(run) == Some(asid))
+}
+
+/// A run's computer in the sidebar's terms; `None` when the run names none.
+fn run_computer(raw: &str) -> Option<&str> {
+    match raw.trim() {
+        "" | "all" => None,
+        "self" | "local" => Some("local"),
+        _ => Some(raw),
+    }
+}
 
 /// Single-pass $O(N)$ session and lineage lookup built once per sidebar frame.
 pub(super) struct LineageIndex<'a> {
@@ -24,6 +105,14 @@ pub(super) struct LineageIndex<'a> {
     mao_internal: HashSet<&'a str>,
     mao_parent: HashMap<&'a str, &'a str>,
     mao_role: HashMap<&'a str, &'static str>,
+    /// Run members: child session -> its Lead.
+    run_child: HashMap<&'a str, &'a str>,
+    /// Run Leads: Lead session -> the run's computer as the run names it.
+    run_lead_comp: HashMap<&'a str, &'a str>,
+    /// Run members whose item failed while the run goes on.
+    needs_you: HashSet<&'a str>,
+    /// The first computer not forgotten that lists a session.
+    live_cid: HashMap<&'a str, &'a str>,
 }
 
 impl<'a> LineageIndex<'a> {
@@ -37,6 +126,7 @@ impl<'a> LineageIndex<'a> {
         let mut comp_sessions = HashMap::with_capacity(s.computer_data.len());
         let mut first_any_comp = HashMap::new();
         let mut first_live_comp = HashMap::new();
+        let mut live_cid = HashMap::new();
         for (cid, data) in &s.computer_data {
             if cid == "all" {
                 continue;
@@ -49,6 +139,7 @@ impl<'a> LineageIndex<'a> {
                 first_any_comp.entry(asid).or_insert(cid.as_str());
                 if !forgotten {
                     first_live_comp.entry(asid).or_insert(info);
+                    live_cid.entry(asid).or_insert(cid.as_str());
                 }
             }
             comp_sessions.insert(cid.as_str(), map);
@@ -104,7 +195,7 @@ impl<'a> LineageIndex<'a> {
             for sub in &r.subtasks {
                 if let Some(sub_id) = sub.asid.as_deref() {
                     mark_child(sub_id);
-                    mao_role.entry(sub_id).or_insert("Worker");
+                    mao_role.entry(sub_id).or_insert("Bot");
                 }
             }
             for st in &r.steps {
@@ -117,6 +208,24 @@ impl<'a> LineageIndex<'a> {
                         mark_child(step_id);
                     }
                 }
+            }
+        }
+        // Run membership from the run view: every item session and every
+        // earlier attempt's session sits under the run's Lead.
+        let mut run_child = HashMap::new();
+        let mut run_lead_comp = HashMap::new();
+        let mut needs_you = HashSet::new();
+        let leads: HashSet<&str> = s.orchestration.runs.iter().filter_map(run_lead).collect();
+        for m in run_members(&s.orchestration.runs).filter(|m| !leads.contains(m.child)) {
+            mao_internal.insert(m.child);
+            mao_parent.insert(m.child, m.lead);
+            run_child.insert(m.child, m.lead);
+            run_lead_comp.insert(m.lead, m.computer);
+            if let Some(role) = m.role {
+                mao_role.insert(m.child, role);
+            }
+            if m.needs_you {
+                needs_you.insert(m.child);
             }
         }
 
@@ -133,7 +242,136 @@ impl<'a> LineageIndex<'a> {
             mao_internal,
             mao_parent,
             mao_role,
+            run_child,
+            run_lead_comp,
+            needs_you,
+            live_cid,
         }
+    }
+
+    /// A run member whose item failed while its run goes on.
+    #[inline]
+    pub(super) fn child_needs_you(&self, asid: &str) -> bool {
+        self.needs_you.contains(asid)
+    }
+
+    /// The computer of a run's Lead, when `lead` leads a run.
+    fn lead_computer(&self, lead: &str) -> Option<&'a str> {
+        let raw = self.run_lead_comp.get(lead).copied()?;
+        Some(
+            run_computer(raw)
+                .or_else(|| self.computer_of_session(lead))
+                .unwrap_or(self.curr),
+        )
+    }
+
+    /// The computer a group rooted at `root` is drawn on: a run's Lead groups
+    /// its members on the run's computer, wherever they run.
+    #[inline]
+    fn group_computer(&self, root: &str, found_on: &'a str) -> &'a str {
+        self.lead_computer(root).unwrap_or(found_on)
+    }
+
+    /// A session and the computer listing it, `prefer` first.
+    fn locate(&self, prefer: &'a str, asid: &str) -> Option<(&'a str, &'a AgentSessionInfo)> {
+        if let Some(info) = self.session_on_computer(prefer, asid) {
+            return Some((prefer, info));
+        }
+        if let Some(info) = self.curr_sessions.get(asid).copied() {
+            return Some((self.curr, info));
+        }
+        let cid = self.live_cid.get(asid).copied()?;
+        Some((cid, self.comp_sessions.get(cid)?.get(asid).copied()?))
+    }
+
+    /// Hidden (grouped) sessions in the sidebar's computer scope.
+    fn hidden_sessions(&self) -> Vec<(&'a str, &'a AgentSessionInfo)> {
+        let scope = self.s.sidebar_computer();
+        let mut out = Vec::new();
+        let mut add = |cid: &'a str, sessions: &'a [AgentSessionInfo]| {
+            for info in sessions {
+                if !info.deleted && self.is_hidden_sidebar_session_on(cid, info) {
+                    out.push((cid, info));
+                }
+            }
+        };
+        if scope == "all" || scope == self.curr {
+            add(self.curr, &self.s.sessions);
+        }
+        for (cid, data) in &self.s.computer_data {
+            if cid == self.curr || cid == "all" || self.s.forgotten_computers.contains(cid) {
+                continue;
+            }
+            if scope == "all" || scope == cid {
+                add(cid.as_str(), &data.sessions);
+            }
+        }
+        out
+    }
+
+    /// Grouped sessions whose main session is not in the list: the run's
+    /// Lead is gone or on a computer outside the scope, or older lineage
+    /// names a root that is gone (or none at all). `top` holds the
+    /// `(computer, asid)` of every main session in the scope.
+    pub(super) fn delegated(
+        &self,
+        top: &HashSet<(String, String)>,
+    ) -> Vec<(String, AgentSessionInfo)> {
+        let scope = self.s.sidebar_computer();
+        let in_scope = |c: &str| scope == "all" || scope == c;
+        let listed = |c: &str, r: &str| top.contains(&(c.to_owned(), r.to_owned()));
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for (comp, info) in self.hidden_sessions() {
+            let asid = info.asid.0.as_str();
+            let root = match self.run_child.get(asid).copied() {
+                Some(lead) => self.lead_computer(lead).map(|c| (c, lead)),
+                None => self
+                    .sidebar_root(asid)
+                    .filter(|&r| r != asid)
+                    .map(|r| (self.group_computer(r, comp), r)),
+            };
+            if root.is_some_and(|(c, r)| listed(c, r)) {
+                continue;
+            }
+            if seen.insert((comp, asid)) {
+                out.push((comp.to_owned(), info.clone()));
+            }
+        }
+        // Members running on a computer outside the scope, whose Lead's
+        // computer is in it but whose Lead is gone.
+        for (&child, &lead) in &self.run_child {
+            let Some(lc) = self.lead_computer(lead) else {
+                continue;
+            };
+            if !in_scope(lc) || listed(lc, lead) {
+                continue;
+            }
+            if let Some((cc, info)) = self.locate(lc, child) {
+                if !in_scope(cc) && !info.deleted && seen.insert((cc, child)) {
+                    out.push((cc.to_owned(), info.clone()));
+                }
+            }
+        }
+        self.sort_children(&mut out);
+        out
+    }
+
+    /// Working and waiting children first, then the newest.
+    fn sort_children(&self, list: &mut [(String, AgentSessionInfo)]) {
+        let busy = |comp: &str, info: &AgentSessionInfo| {
+            matches!(
+                self.s.activity_on(comp, info),
+                super::Activity::Working | super::Activity::NeedsYou
+            )
+        };
+        list.sort_by(|(ca, a), (cb, b)| {
+            busy(cb, b)
+                .cmp(&busy(ca, a))
+                .then_with(|| b.updated_ms.cmp(&a.updated_ms))
+                .then_with(|| a.asid.0.cmp(&b.asid.0))
+                .then_with(|| ca.cmp(cb))
+        });
     }
 
     #[inline]
@@ -316,19 +554,27 @@ impl<'a> LineageIndex<'a> {
     }
 
     /// Build children lists for all visible roots in `scope` in a single $O(N)$ pass.
-    pub(super) fn children_by_root(&self) -> HashMap<(String, String), Vec<AgentSessionInfo>> {
+    /// Keyed by the root's `(computer, asid)`; each child carries the
+    /// computer it runs on, which differs from the root's for a remote Bot.
+    pub(super) fn children_by_root(
+        &self,
+    ) -> HashMap<(String, String), Vec<(String, AgentSessionInfo)>> {
         let scope = self.s.sidebar_computer();
-        let mut buckets: HashMap<(String, String), HashMap<String, AgentSessionInfo>> =
+        let mut buckets: HashMap<(String, String), HashMap<String, (String, AgentSessionInfo)>> =
             HashMap::new();
+        let mut put = |root_comp: &str, root: &str, comp: &str, info: &AgentSessionInfo| {
+            buckets
+                .entry((root_comp.to_string(), root.to_string()))
+                .or_default()
+                .entry(info.asid.0.clone())
+                .or_insert_with(|| (comp.to_string(), info.clone()));
+        };
 
         if scope == "all" || scope == self.curr {
             for (root_asid, descs) in &self.s.descendants_by_root {
                 for d in descs {
                     if !d.deleted && d.asid.0 != *root_asid {
-                        buckets
-                            .entry((self.curr.to_string(), root_asid.clone()))
-                            .or_default()
-                            .insert(d.asid.0.clone(), d.clone());
+                        put(self.curr, root_asid, self.curr, d);
                     }
                 }
             }
@@ -338,23 +584,20 @@ impl<'a> LineageIndex<'a> {
                 }
                 let cid = cand.asid.0.as_str();
                 if let Some(root) = self.sidebar_root(cid).filter(|&r| r != cid) {
-                    buckets
-                        .entry((self.curr.to_string(), root.to_string()))
-                        .or_default()
-                        .entry(cand.asid.0.clone())
-                        .or_insert_with(|| cand.clone());
+                    put(self.group_computer(root, self.curr), root, self.curr, cand);
                 }
                 if let Some(mao_root) = self.mao_parent.get(cid).copied().filter(|&r| r != cid) {
-                    buckets
-                        .entry((self.curr.to_string(), mao_root.to_string()))
-                        .or_default()
-                        .entry(cand.asid.0.clone())
-                        .or_insert_with(|| cand.clone());
+                    put(
+                        self.group_computer(mao_root, self.curr),
+                        mao_root,
+                        self.curr,
+                        cand,
+                    );
                 }
             }
         }
 
-        let mut add_remote_computer = |cid: &str, sessions: &'a [AgentSessionInfo]| {
+        let mut add_remote_computer = |cid: &'a str, sessions: &'a [AgentSessionInfo]| {
             for cand in sessions {
                 if cand.deleted {
                     continue;
@@ -362,10 +605,7 @@ impl<'a> LineageIndex<'a> {
                 let start = cand.asid.0.as_str();
                 let mut add_to = |anc: &str| {
                     if anc != start {
-                        buckets
-                            .entry((cid.to_string(), anc.to_string()))
-                            .or_default()
-                            .insert(cand.asid.0.clone(), cand.clone());
+                        put(self.group_computer(anc, cid), anc, cid, cand);
                     }
                 };
                 if let Some(p) = parent(cand) {
@@ -407,32 +647,33 @@ impl<'a> LineageIndex<'a> {
                 add_remote_computer(cid, &data.sessions);
             }
         } else if scope != self.curr {
-            if let Some(data) = self.s.computer_data.get(scope) {
+            if let Some((cid, data)) = self.s.computer_data.get_key_value(scope) {
                 if !self.s.forgotten_computers.contains(scope) {
-                    add_remote_computer(scope, &data.sessions);
+                    add_remote_computer(cid, &data.sessions);
                 }
+            }
+        }
+
+        // Run members join their Lead's group from whichever computer lists
+        // them, so a Bot on another computer still sits under its Lead.
+        for (&child, &lead) in &self.run_child {
+            let Some(lc) = self.lead_computer(lead) else {
+                continue;
+            };
+            if (scope != "all" && scope != lc) || self.s.forgotten_computers.contains(lc) {
+                continue;
+            }
+            if let Some((cc, info)) = self.locate(lc, child).filter(|(_, i)| !i.deleted) {
+                put(lc, lead, cc, info);
             }
         }
 
         buckets
             .into_iter()
-            .map(|((comp, root), by_id)| {
-                let mut list: Vec<AgentSessionInfo> = by_id.into_values().collect();
-                list.sort_by(|a, b| {
-                    let a_busy = matches!(
-                        self.s.activity_on(&comp, a),
-                        super::Activity::Working | super::Activity::NeedsYou
-                    );
-                    let b_busy = matches!(
-                        self.s.activity_on(&comp, b),
-                        super::Activity::Working | super::Activity::NeedsYou
-                    );
-                    b_busy
-                        .cmp(&a_busy)
-                        .then_with(|| b.updated_ms.cmp(&a.updated_ms))
-                        .then_with(|| a.asid.0.cmp(&b.asid.0))
-                });
-                ((comp, root), list)
+            .map(|(key, by_id)| {
+                let mut list: Vec<(String, AgentSessionInfo)> = by_id.into_values().collect();
+                self.sort_children(&mut list);
+                (key, list)
             })
             .collect()
     }
@@ -481,6 +722,27 @@ impl UiState {
             .find(|context| context.computer == computer && context.asid == asid)
     }
 
+    /// The Lead a Shepherd run gave this session to, from the run view
+    /// first and older run evidence next.
+    fn run_parent_of(&self, asid: &str) -> Option<&str> {
+        let runs = &self.orchestration.runs;
+        run_members(runs)
+            .filter(|m| m.child == asid)
+            .last()
+            .filter(|m| !leads_a_run(runs, m.child))
+            .map(|m| m.lead)
+            .or_else(|| self.orchestration.parent_session_of(asid))
+    }
+
+    /// Whether a Shepherd run gave this session work: it is grouped under the
+    /// run's Lead, never a main session of its own.
+    pub(super) fn is_run_child_session(&self, asid: &str) -> bool {
+        !asid.is_empty()
+            && ((run_members(&self.orchestration.runs).any(|m| m.child == asid)
+                && !leads_a_run(&self.orchestration.runs, asid))
+                || self.orchestration.is_internal_child_session(asid))
+    }
+
     pub(super) fn is_subagent_session(&self, info: &AgentSessionInfo) -> bool {
         child_metadata(info)
             || self
@@ -506,7 +768,7 @@ impl UiState {
         while visited.insert(current) {
             let info = self.session_by_id(current);
             let context = self.subagent_context(current);
-            let mao_parent = self.orchestration.parent_session_of(current);
+            let mao_parent = self.run_parent_of(current);
             let ancestor = info
                 .and_then(parent)
                 .or_else(|| context.and_then(|c| c.ancestor.as_deref()))
@@ -515,7 +777,7 @@ impl UiState {
                 current = ancestor;
             } else if context.is_some()
                 || info.is_some_and(child_metadata)
-                || self.orchestration.is_internal_child_session(current)
+                || self.is_run_child_session(current)
                 || (info.is_none()
                     && self
                         .lineage_computer(current, None)
@@ -549,7 +811,7 @@ impl UiState {
                 .rev()
                 .find(|c| c.computer == computer && c.asid == current)
                 .and_then(|c| c.ancestor.as_deref());
-            let from_mao = self.orchestration.parent_session_of(current);
+            let from_mao = self.run_parent_of(current);
             if let Some(next) = from_info.or(from_ctx).or(from_mao) {
                 current = next;
             } else {
@@ -557,102 +819,6 @@ impl UiState {
             }
         }
         false
-    }
-
-    /// Collect all non-deleted child/subagent/worker/reviewer sessions grouped under `root_asid`
-    /// on `computer`, ordered with active/working children first and newest `updated_ms` next.
-    #[cfg(test)]
-    pub(super) fn children_of_root_session(
-        &self,
-        computer: &str,
-        root_asid: &str,
-    ) -> Vec<AgentSessionInfo> {
-        let mut by_id: std::collections::HashMap<String, AgentSessionInfo> =
-            std::collections::HashMap::new();
-        let is_curr = computer == self.current_computer();
-        if is_curr {
-            if let Some(descs) = self.descendants_by_root.get(root_asid) {
-                for d in descs {
-                    if !d.deleted && d.asid.0 != root_asid {
-                        by_id.insert(d.asid.0.clone(), d.clone());
-                    }
-                }
-            }
-            for cand in &self.sessions {
-                if cand.deleted || cand.asid.0 == root_asid {
-                    continue;
-                }
-                let belongs = self.sidebar_root(&cand.asid.0) == Some(root_asid)
-                    || self.orchestration.parent_session_of(&cand.asid.0) == Some(root_asid);
-                if belongs {
-                    by_id
-                        .entry(cand.asid.0.clone())
-                        .or_insert_with(|| cand.clone());
-                }
-            }
-        } else if let Some(data) = self.computer_data.get(computer) {
-            for cand in &data.sessions {
-                if cand.deleted || cand.asid.0 == root_asid {
-                    continue;
-                }
-                let direct_parent = parent(cand) == Some(root_asid);
-                let ctx_parent = self
-                    .cfg
-                    .ui
-                    .subagent_contexts
-                    .iter()
-                    .rev()
-                    .find(|c| c.computer == computer && c.asid == cand.asid.0)
-                    .and_then(|c| c.ancestor.as_deref())
-                    == Some(root_asid);
-                if direct_parent
-                    || ctx_parent
-                    || self.has_ancestor_path(computer, &cand.asid.0, root_asid)
-                {
-                    by_id.insert(cand.asid.0.clone(), cand.clone());
-                }
-            }
-        }
-        let mut list: Vec<AgentSessionInfo> = by_id.into_values().collect();
-        list.sort_by(|a, b| {
-            let a_busy = matches!(
-                self.activity_on(computer, a),
-                super::Activity::Working | super::Activity::NeedsYou
-            );
-            let b_busy = matches!(
-                self.activity_on(computer, b),
-                super::Activity::Working | super::Activity::NeedsYou
-            );
-            b_busy
-                .cmp(&a_busy)
-                .then_with(|| b.updated_ms.cmp(&a.updated_ms))
-                .then_with(|| a.asid.0.cmp(&b.asid.0))
-        });
-        list
-    }
-
-    #[cfg(test)]
-    pub(super) fn is_session_group_expanded(
-        &self,
-        computer: &str,
-        root_asid: &str,
-        has_working_child: bool,
-    ) -> bool {
-        let key = format!("{computer}:{root_asid}");
-        if self.sidebar_expanded_groups.contains(&key) {
-            return true;
-        }
-        if self.sidebar_collapsed_groups.contains(&key) {
-            return false;
-        }
-        let viewing_child = computer == self.active_session_computer()
-            && self
-                .selected
-                .as_deref()
-                .is_some_and(|sel| sel != root_asid && self.sidebar_root(sel) == Some(root_asid));
-        let live_on_computer =
-            computer == self.current_computer() || self.has_any_open_session_on(computer);
-        viewing_child || (live_on_computer && has_working_child)
     }
 
     pub(super) fn toggle_session_group(
@@ -1098,5 +1264,247 @@ mod tests {
         assert!(!state.is_subagent_session(&info("root")));
         assert!(state.is_subagent_session(&info("child-a")));
         assert_eq!(state.sidebar_root("child-a"), Some("root"));
+    }
+
+    // --- Shepherd runs in the sidebar -----------------------------------
+
+    fn at(id: &str, updated_ms: u64) -> AgentSessionInfo {
+        let mut info = info(id);
+        info.updated_ms = updated_ms;
+        info
+    }
+
+    /// A UI with these sessions on this computer and nothing else.
+    fn fresh(sessions: Vec<AgentSessionInfo>) -> UiState {
+        let (tx, _) = crate::model::commands::channel();
+        let mut state = UiState::new(tx);
+        state.cfg.current_computer = "local".into();
+        state.sessions = sessions;
+        state
+    }
+
+    /// A run on `computer` led by `lead`, with these view items.
+    fn run(
+        computer: &str,
+        lead: &str,
+        items: serde_json::Value,
+    ) -> super::super::orchestration::MaoRun {
+        super::super::orchestration::MaoRun {
+            id: format!("o_{lead}"),
+            computer: computer.into(),
+            coder_asid: lead.into(),
+            v2: super::super::orchestration::parse_v2(&json!({ "items": items })),
+            ..Default::default()
+        }
+    }
+
+    fn bot(task: &str, asid: &str) -> serde_json::Value {
+        json!({"task_id": task, "role": "bot", "asid": asid, "status": {"kind": "running"}})
+    }
+
+    #[test]
+    fn a_runs_bot_sessions_sit_under_the_lead_not_beside_it() {
+        let now = super::super::now_ms();
+        let mut state = fresh(
+            ["lead", "bot-a", "bot-b-first", "bot-b", "review", "other"]
+                .into_iter()
+                .map(|id| at(id, now))
+                .collect(),
+        );
+        state.orchestration.runs.push(run(
+            "local",
+            "lead",
+            json!([
+                {"task_id": "t0", "role": "lead", "asid": "lead"},
+                bot("t1", "bot-a"),
+                {"task_id": "t2", "role": "bot", "asid": "bot-b", "attempt": 2,
+                 "attempts": [
+                    {"n": 1, "asid": "bot-b-first", "end_reason": "taken_over"},
+                    {"n": 2, "asid": "bot-b"}
+                 ]},
+                {"task_id": "t3", "role": "review", "asid": "review"}
+            ]),
+        ));
+
+        let mut top = sessions::listed(&state);
+        top.sort();
+        assert_eq!(top, vec!["lead", "other"]);
+        state.sidebar_all_sessions = true;
+        let mut top = sessions::listed(&state);
+        top.sort();
+        assert_eq!(top, vec!["lead", "other"]);
+
+        let (children, expanded) = sessions::group_of(&state, "local", "lead");
+        let mut children: Vec<_> = children
+            .into_iter()
+            .map(|(_, id, role)| (id, role))
+            .collect();
+        children.sort();
+        assert_eq!(
+            children,
+            vec![
+                ("bot-a".to_string(), "Bot".to_string()),
+                ("bot-b".to_string(), "Bot".to_string()),
+                ("bot-b-first".to_string(), "Bot".to_string()),
+                ("review".to_string(), "Review".to_string()),
+            ]
+        );
+        assert!(!expanded, "a run's group starts collapsed");
+        // The session a takeover replaced keeps its Lead for selection and
+        // stays out of the palette and the running list.
+        assert_eq!(state.sidebar_root("bot-b-first"), Some("lead"));
+        assert!(sessions::is_hidden_sidebar_session(
+            &state,
+            &info("bot-b-first")
+        ));
+        assert!(!sessions::is_hidden_sidebar_session(&state, &info("lead")));
+    }
+
+    #[test]
+    fn recent_count_and_order_ignore_children_but_follow_their_activity() {
+        let now = super::super::now_ms();
+        // The Lead itself is older than the recent window; its Bot is the
+        // newest activity of all.
+        let old = now - 3 * 24 * 60 * 60 * 1000 - 1;
+        let mut state = fresh(vec![
+            at("lead", old),
+            at("other", now - 500),
+            at("bot", now - 10),
+        ]);
+        state
+            .orchestration
+            .runs
+            .push(run("local", "lead", json!([bot("t1", "bot")])));
+
+        assert_eq!(sessions::listed(&state), vec!["lead", "other"]);
+        assert_eq!(sessions::delegated_and_count(&state).1, 2);
+        state.sidebar_all_sessions = true;
+        assert_eq!(sessions::delegated_and_count(&state).1, 2);
+
+        // Once the other session is newer than the Bot, it leads again.
+        state.sidebar_all_sessions = false;
+        state.sessions[1].updated_ms = now;
+        assert_eq!(sessions::listed(&state), vec!["other", "lead"]);
+    }
+
+    #[test]
+    fn a_child_waiting_for_the_person_opens_its_group() {
+        let now = super::super::now_ms();
+        let mut state = fresh(vec![
+            at("lead", now),
+            at("bot", now),
+            at("lead-2", now),
+            at("bot-2", now),
+        ]);
+        state
+            .orchestration
+            .runs
+            .push(run("local", "lead", json!([bot("t1", "bot")])));
+        assert!(!sessions::group_of(&state, "local", "lead").1);
+
+        state.waiting_forms.insert(
+            "bot".into(),
+            vec![serde_json::from_value(
+                json!({"id":"q","asid":"bot","title":"Question","fields":[],"nonblocking":false}),
+            )
+            .unwrap()],
+        );
+        assert!(sessions::group_of(&state, "local", "lead").1);
+        // The person closes it while the Bot still waits: it stays closed.
+        state.toggle_session_group("local", "lead", true);
+        assert!(!sessions::group_of(&state, "local", "lead").1);
+
+        // A failed item of a run still going opens its group, and only
+        // while it is failed.
+        let failed = json!([{"task_id": "t2", "role": "bot", "asid": "bot-2",
+                             "status": {"kind": "failed", "reason": "exit 1"}}]);
+        state
+            .orchestration
+            .runs
+            .push(run("local", "lead-2", failed));
+        assert!(sessions::group_of(&state, "local", "lead-2").1);
+        state.orchestration.runs[1] = run("local", "lead-2", json!([bot("t2", "bot-2")]));
+        assert!(!sessions::group_of(&state, "local", "lead-2").1);
+    }
+
+    #[test]
+    fn delegated_sessions_without_a_main_session_share_one_group() {
+        let now = super::super::now_ms();
+        let mut state = fresh(vec![
+            at("lead", now),
+            at("bot", now),
+            at("orphan-bot", now),
+            at("old-child", now),
+        ]);
+        state
+            .orchestration
+            .runs
+            .push(run("local", "lead", json!([bot("t1", "bot")])));
+        // A run whose Lead session was deleted.
+        state.orchestration.runs.push(run(
+            "local",
+            "deleted-lead",
+            json!([bot("t2", "orphan-bot")]),
+        ));
+        // Older lineage naming a root that is gone.
+        state.remember_subagent_context("old-child", Some("deleted-root"));
+
+        assert_eq!(sessions::listed(&state), vec!["lead"]);
+        let (mut members, count) = sessions::delegated_and_count(&state);
+        members.sort();
+        assert_eq!(
+            members,
+            vec![
+                ("local".to_string(), "old-child".to_string()),
+                ("local".to_string(), "orphan-bot".to_string()),
+            ]
+        );
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn a_remote_bot_groups_under_its_lead_in_both_scopes() {
+        let now = super::super::now_ms();
+        let mut state = fresh(vec![at("lead", now)]);
+        state
+            .computer_data
+            .entry("mini".into())
+            .or_default()
+            .sessions = vec![at("remote-bot", now), at("mini-own", now - 5)];
+        state
+            .orchestration
+            .runs
+            .push(run("local", "lead", json!([bot("t1", "remote-bot")])));
+
+        for scope in ["local", "all"] {
+            state.cfg.sidebar_computer = scope.into();
+            let listed = sessions::listed(&state);
+            assert!(listed.contains(&"lead".to_string()), "{scope}: {listed:?}");
+            assert!(
+                !listed.contains(&"remote-bot".to_string()),
+                "{scope}: {listed:?}"
+            );
+            let (children, _) = sessions::group_of(&state, "local", "lead");
+            assert_eq!(
+                children,
+                vec![(
+                    "mini".to_string(),
+                    "remote-bot".to_string(),
+                    "Bot".to_string()
+                )],
+                "{scope}"
+            );
+            assert!(
+                sessions::delegated_and_count(&state).0.is_empty(),
+                "{scope}"
+            );
+        }
+        // Seen from the Bot's computer alone, its Lead is not in the list.
+        state.cfg.sidebar_computer = "mini".into();
+        assert_eq!(sessions::listed(&state), vec!["mini-own"]);
+        assert_eq!(
+            sessions::delegated_and_count(&state).0,
+            vec![("mini".to_string(), "remote-bot".to_string())]
+        );
     }
 }
