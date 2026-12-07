@@ -606,7 +606,7 @@ fn parse_persisted_runs(raw: &str) -> Vec<MaoRun> {
 }
 
 fn persist_runs(s: &UiState) {
-    if cfg!(test) || s.demo {
+    if cfg!(test) {
         return;
     }
     let Some(path) = runs_state_path() else {

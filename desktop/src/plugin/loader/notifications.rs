@@ -58,7 +58,7 @@ impl ExternalPlugin {
             drop(poll);
             return self.on_view_action(s, "page", &action);
         }
-        if !poll.armed || s.demo {
+        if !poll.armed {
             return false;
         }
         if !s.cfg.notifications.enabled {

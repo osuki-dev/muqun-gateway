@@ -299,7 +299,7 @@ impl Compositor<UiState> for Fx {
         let mut at: Vec<u32> = Vec::new();
         let mut layers: Vec<FxLayer> = Vec::new();
         let mut slots: Vec<FxSlot> = Vec::new();
-        let rim_active = f.rt.state.demo || crate::platform::notify::window_focused();
+        let rim_active = crate::platform::notify::window_focused();
         let dark = f.rt.state.look().dark;
         for (n, i) in f.rt.instances.iter().enumerate() {
             if i.params[1] != KIND_EFFECT {

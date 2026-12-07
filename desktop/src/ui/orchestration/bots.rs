@@ -633,9 +633,7 @@ mod tests {
 
     fn state() -> (UiState, CommandReceiver) {
         let (tx, rx) = crate::model::commands::channel();
-        let mut s = UiState::new(tx);
-        s.demo = false;
-        (s, rx)
+        (UiState::new(tx), rx)
     }
 
     fn show_computer(s: &mut UiState, computer: &str) {

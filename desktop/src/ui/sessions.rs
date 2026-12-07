@@ -2624,7 +2624,6 @@ mod tests {
     fn sidebar_computer_scope_filters_non_destructively_and_keeps_all_computers_on_open() {
         let (tx, mut rx) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
-        s.demo = false;
         s.cfg.appearance.theme_id = "system-omarchy".into();
         s.cfg.computers.insert(
             "mini".into(),

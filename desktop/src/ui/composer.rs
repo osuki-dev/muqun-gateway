@@ -3309,16 +3309,16 @@ mod tests {
     #[test]
     fn composer_grows_and_shrinks_with_content_in_both_contexts() {
         use rune::{Env, Runtime};
-        for scene_name in ["home", "session"] {
+        for context in ["home", "session"] {
             let (tx, _rx) = crate::ui::commands::channel();
             let mut s = UiState::new(tx);
             s.splash = None;
-            if scene_name == "home" {
+            if context == "home" {
                 crate::ui::test_state::home(&mut s);
             } else {
                 crate::ui::test_state::session(&mut s);
             }
-            let slot = if scene_name == "home" {
+            let slot = if context == "home" {
                 Slot::Start
             } else {
                 Slot::Session
@@ -3347,7 +3347,7 @@ mod tests {
             for _ in 0..60 {
                 rt.frame(1.0 / 60.0);
             }
-            assert!(height(&rt) > initial + 40.0, "{scene_name} did not grow");
+            assert!(height(&rt) > initial + 40.0, "{context} did not grow");
             *draft_of_mut(&mut rt.state, slot) = fresh("");
             rt.invalidate();
             for _ in 0..60 {
@@ -3355,7 +3355,7 @@ mod tests {
             }
             assert!(
                 (height(&rt) - initial).abs() < 1.0,
-                "{scene_name} did not shrink"
+                "{context} did not shrink"
             );
         }
     }
@@ -3494,17 +3494,17 @@ mod tests {
     #[test]
     fn remapped_send_replaces_default_in_both_composers() {
         use rune::{Env, Key, KeyEvent, Mods, Runtime};
-        for scene_name in ["home", "session"] {
+        for context in ["home", "session"] {
             let (tx, mut rx) = crate::ui::commands::channel();
             let mut s = UiState::new(tx);
             s.splash = None;
-            if scene_name == "home" {
+            if context == "home" {
                 crate::ui::test_state::home(&mut s);
             } else {
                 crate::ui::test_state::session(&mut s);
             }
             s.cfg.keymap.bindings.insert("send".into(), "alt+s".into());
-            let slot = if scene_name == "home" {
+            let slot = if context == "home" {
                 Slot::Start
             } else {
                 Slot::Session
@@ -3524,7 +3524,7 @@ mod tests {
             assert_eq!(
                 draft_of(&rt.state, slot).text.matches('\n').count(),
                 before.matches('\n').count() + 1,
-                "Enter must insert a newline on {scene_name}"
+                "Enter must insert a newline on {context}"
             );
             while let Ok(command) = rx.try_recv() {
                 assert!(!matches!(
@@ -3544,7 +3544,7 @@ mod tests {
             while let Ok(command) = rx.try_recv() {
                 assert!(
                     !matches!(command, Command::Compose(ComposeCommand::Submit { .. })),
-                    "old send chord still submits on {scene_name}"
+                    "old send chord still submits on {context}"
                 );
             }
             rt.key(KeyEvent {
@@ -3563,7 +3563,7 @@ mod tests {
             }
             assert_eq!(
                 submits, 1,
-                "custom send must submit exactly once on {scene_name}"
+                "custom send must submit exactly once on {context}"
             );
         }
     }

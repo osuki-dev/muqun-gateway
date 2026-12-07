@@ -228,7 +228,6 @@ fn a_view_with_a_lower_revision_does_not_replace_a_newer_one() {
 fn a_run_feed_resync_reads_the_list_and_a_live_feed_stops_polling() {
     let (tx, mut rx) = crate::model::commands::channel();
     let mut s = UiState::new(tx);
-    s.demo = false;
     s.hub_label = "This computer".into();
     s.orchestration.runs.push(MaoRun {
         id: "o_live".into(),
@@ -278,7 +277,6 @@ fn a_run_feed_resync_reads_the_list_and_a_live_feed_stops_polling() {
 fn the_run_poller_asks_the_shown_computer_only_about_its_own_runs() {
     let (tx, mut rx) = crate::model::commands::channel();
     let mut s = UiState::new(tx);
-    s.demo = false;
     s.hub_label = "mini".into();
     s.cfg.current_computer = "mini".into();
     for (id, computer) in [
@@ -373,7 +371,6 @@ fn run_requests(
 fn a_list_sync_reads_each_run_it_advanced() {
     let (tx, mut rx) = crate::model::commands::channel();
     let mut s = UiState::new(tx);
-    s.demo = false;
     s.hub_label = "This computer".into();
     let subtask = |id: &str, state: &str| serde_json::json!({"task_id": id, "title": id, "kind": "worker", "state": state});
     let view = |run: serde_json::Value, subtasks: serde_json::Value| {
@@ -1257,7 +1254,6 @@ fn shepherd_entry(agent: &str, model: &str, effort: Option<&str>) -> MaoRoleConf
 fn gateway_ui() -> (UiState, crate::model::commands::CommandReceiver) {
     let (tx, rx) = crate::model::commands::channel();
     let mut s = UiState::new(tx);
-    s.demo = false;
     s.hub_label = "This computer".into();
     // An older gateway, connected.
     report(&mut s, "local", &[]);

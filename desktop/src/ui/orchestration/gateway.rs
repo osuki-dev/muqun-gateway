@@ -3,7 +3,7 @@
 use super::*;
 
 pub fn gateway_dispatch_available(s: &UiState) -> bool {
-    !s.demo && !s.hub_label.is_empty() && !s.hub_label.eq_ignore_ascii_case("demo")
+    !s.hub_label.is_empty()
 }
 
 fn format_gateway_model_id(model: &ModelRef) -> String {

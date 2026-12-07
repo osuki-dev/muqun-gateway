@@ -798,7 +798,9 @@ pub struct UiState {
     pub timeline_search: TimelineSearch,
     /// First agents discovery finished (empty list still counts).
     pub agents_seen: bool,
-    /// A screenshot scene is showing: live core updates are ignored.
+    /// Unused and always false. Kept only because a test in
+    /// `model/projection.rs` still sets it; remove both together.
+    #[allow(dead_code)]
     pub demo: bool,
     /// What the desktop keeps on disk (Settings → Storage), once scanned.
     pub storage: Option<crate::model::storage::StorageReport>,
@@ -3319,13 +3321,11 @@ impl UiState {
         }));
         if !cwd.is_empty() {
             self.send(Command::Compose(C::Branch { cwd: cwd.clone() }));
-            if !self.demo {
-                self.send(Command::WarmAgent {
-                    agent: self.start_agent.clone(),
-                    directory: Some(cwd),
-                    auto_approve: orchestration::is_start_enabled(self),
-                });
-            }
+            self.send(Command::WarmAgent {
+                agent: self.start_agent.clone(),
+                directory: Some(cwd),
+                auto_approve: orchestration::is_start_enabled(self),
+            });
         }
     }
 
@@ -4570,7 +4570,7 @@ impl UiState {
     }
 
     /// How the tiles sit: the kept tree, or (when it no longer matches the
-    /// tiles, as a hand-set demo's) the dwindle spiral of as many.
+    /// tiles) the dwindle spiral of as many.
     pub fn tile_layout(&self) -> crate::config::TileNode {
         let n = self.tiles.len().max(1);
         if self.tile_tree.fits(n) {
@@ -4804,7 +4804,7 @@ impl UiState {
 
     /// Put the saved split back once the listed sessions include it.
     fn restore_tiles(&mut self) {
-        if self.tiles_restored || self.demo {
+        if self.tiles_restored {
             return;
         }
         if self.cfg.ui.tiles.len() < 2 {
@@ -4925,9 +4925,6 @@ impl UiState {
     // ---- core → UI ---------------------------------------------------------------
 
     pub fn apply_updates(&mut self, updates: Vec<Update>) {
-        if self.demo {
-            return;
-        }
         for update in updates {
             match update {
                 Update::Computer {
@@ -7527,7 +7524,6 @@ mod tests {
     fn aggregate_click_routes_before_open_and_restores_local_draft() {
         let (tx, mut rx) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
-        s.demo = false;
         s.cfg.current_computer = "self".into();
         s.sessions = vec![session_fixture("local-session")];
         s.open_session("local-session");
@@ -7572,7 +7568,6 @@ mod tests {
     fn background_computer_updates_do_not_cross_workspaces_and_delivery_settles_its_draft() {
         let (tx, _) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
-        s.demo = false;
         s.cfg.current_computer = "local".into();
         s.sessions = vec![session_fixture("same-id")];
         s.open_session("same-id");
@@ -7609,7 +7604,6 @@ mod tests {
     fn created_session_receipt_survives_leaving_its_computer() {
         let (tx, mut rx) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
-        s.demo = false;
         s.cfg.current_computer = "local".into();
         s.sessions = vec![session_fixture("new-42")];
         s.tiles = vec![Tile::session("new-42")];
@@ -7662,7 +7656,6 @@ mod tests {
     fn aggregate_lists_keep_origin_and_retry_reopens_an_existing_tile() {
         let (tx, mut rx) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
-        s.demo = false;
         s.cfg.current_computer = "local".into();
         s.sessions = vec![session_fixture("local-session")];
         s.switch_computer("all".into());
@@ -7707,7 +7700,6 @@ mod tests {
     fn restored_split_loads_every_session_without_focus_clicks() {
         let (tx, mut rx) = crate::model::commands::channel();
         let mut s = super::UiState::new(tx);
-        s.demo = false;
         s.tiles_restored = false;
         s.cfg.ui.tiles = vec!["session:left".into(), "session:right".into()];
         s.sessions = ["left", "right"]
@@ -7850,7 +7842,6 @@ mod tests {
         use muqun_gateway::agents::ports::AgentSessionSnapshot;
         let (tx, mut rx) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
-        s.demo = false;
         s.cfg.current_computer = "local".into();
         s.open_session("previous");
         s.go(Mode::Home);
@@ -8284,7 +8275,6 @@ mod tests {
         // 1. Forward direction: viewing local ("osk-1"), sidebar = "all", Ctrl+Click "mini-1" on "mini".
         let (tx, mut rx) = commands::channel();
         let mut s = UiState::new(tx);
-        s.demo = false;
         s.splash = None;
         s.cfg.current_computer = "local".into();
         s.cfg.sidebar_computer = "all".into();

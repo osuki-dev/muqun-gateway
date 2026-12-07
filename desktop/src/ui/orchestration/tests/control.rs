@@ -8,7 +8,6 @@ use crate::hub::{CallMethod, OrchestrationError, OrchestrationRequest};
 fn state() -> (UiState, crate::model::commands::CommandReceiver) {
     let (tx, rx) = crate::model::commands::channel();
     let mut s = UiState::new(tx);
-    s.demo = false;
     s.hub_label = "This computer".into();
     (s, rx)
 }
