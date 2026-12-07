@@ -3,6 +3,21 @@ use crate::model::commands::Command;
 use muqun_gateway::agents::AgentSessionInfo;
 use muqun_gateway::platform::discovery::{AgentAvailability, AgentFeatures};
 
+/// `computer`'s gateway connects anew and reports `capabilities`; the
+/// connect's id comes back.
+fn report(s: &mut UiState, computer: &str, capabilities: &[&str]) -> u64 {
+    static CONNECTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let connection = CONNECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    report_on(s, computer, connection, capabilities);
+    connection
+}
+
+/// The report of `computer`'s connect `connection`.
+fn report_on(s: &mut UiState, computer: &str, connection: u64, capabilities: &[&str]) {
+    let list: Vec<String> = capabilities.iter().map(|c| c.to_string()).collect();
+    note_gateway_capabilities(s, computer, connection, &list);
+}
+
 fn test_agent(id: &str, name: &str) -> AgentDiscoveryInfo {
     AgentDiscoveryInfo {
         id: id.into(),
@@ -104,7 +119,7 @@ fn cheap_model_prefers_luna() {
     assert_eq!(picked_strong.model_id, "gpt-6.2-astra");
     assert_eq!(picked_strong.variant.as_deref(), Some("high"));
 
-    let eff = effective_reviewer(&s, "claude");
+    let eff = effective_reviewer_for(&s, "claude", None);
     assert_eq!(eff.model.as_ref().unwrap().model_id, "gpt-6.2-astra");
     assert_eq!(eff.model.as_ref().unwrap().variant.as_deref(), Some("high"));
 
@@ -118,7 +133,7 @@ fn cheap_model_prefers_luna() {
         }),
         machine: Some("mini".into()),
     });
-    let user_eff = effective_reviewer(&s, "claude");
+    let user_eff = effective_reviewer_for(&s, "claude", None);
     assert_eq!(user_eff.model.as_ref().unwrap().model_id, "gpt-6.1-terra");
     assert_eq!(
         user_eff.model.as_ref().unwrap().variant.as_deref(),
@@ -698,6 +713,8 @@ fn gateway_dispatch_start_and_cross_machine_reviewer_control_actions() {
     let (tx, mut rx) = crate::model::commands::channel();
     let mut s = UiState::new(tx);
     s.hub_label = "Local Gateway".into();
+    // An older gateway, connected.
+    report(&mut s, "local", &[]);
     s.agents = vec![test_agent("claude", "Claude"), test_agent("codex", "Codex")];
     s.cfg.ui.mao = MaoPrefs {
         enabled: true,
@@ -847,6 +864,8 @@ fn gateway_start_without_coder_asid_marks_echo_sent_and_adopts_on_followup_sync(
     let (tx, mut rx) = crate::model::commands::channel();
     let mut s = UiState::new(tx);
     s.hub_label = "Local Gateway".into();
+    // An older gateway, connected.
+    report(&mut s, "local", &[]);
     s.agents = vec![test_agent("claude", "Claude"), test_agent("codex", "Codex")];
     s.cfg.ui.mao.enabled = true;
     s.pending_start = Some(("new-11".into(), 11));
@@ -996,6 +1015,8 @@ fn adopt_shepherd_start(goal: &str) -> UiState {
     let (tx, mut rx) = crate::model::commands::channel();
     let mut s = UiState::new(tx);
     s.hub_label = "Local Gateway".into();
+    // An older gateway, connected.
+    report(&mut s, "local", &[]);
     s.agents = vec![test_agent("claude", "Claude"), test_agent("codex", "Codex")];
     s.cfg.ui.mao.enabled = true;
     s.pending_start = Some(("new-21".into(), 21));
@@ -1221,34 +1242,6 @@ fn a_failed_adoption_read_leaves_later_reads_ordinary() {
     assert_eq!(ids(&s), ["u1"]);
 }
 
-#[test]
-fn conversational_followups_bypass_mao_orchestration_creation() {
-    for q in [
-        "你改了什么？ 为什么现在发消息明明发出去了还显示发送中",
-        "还差哪些没有好的？ 你改了什么今天",
-        "权限管理做哪里了",
-        "那具体来说要怎样做？ 会不会把项目搞烂了",
-        "每个消息都走一遍流程么？？",
-        "what changed in this commit?",
-    ] {
-        assert!(
-            is_conversational_query(q),
-            "expected conversational query to bypass MAO: {q}"
-        );
-    }
-    for cmd in [
-        "修复 warm_agent 目录校验并补单测",
-        "帮我把这个按钮改一下，改成双行布局",
-        "把好了的card 移到 review里面",
-        "Implement rate limiting for /api/search",
-    ] {
-        assert!(
-            !is_conversational_query(cmd),
-            "expected actionable task to remain eligible for MAO: {cmd}"
-        );
-    }
-}
-
 fn shepherd_entry(agent: &str, model: &str, effort: Option<&str>) -> MaoRoleConfig {
     MaoRoleConfig {
         agent: agent.into(),
@@ -1266,6 +1259,8 @@ fn gateway_ui() -> (UiState, crate::model::commands::CommandReceiver) {
     let mut s = UiState::new(tx);
     s.demo = false;
     s.hub_label = "This computer".into();
+    // An older gateway, connected.
+    report(&mut s, "local", &[]);
     (s, rx)
 }
 
@@ -1656,6 +1651,7 @@ fn another_computers_gateway_leaves_the_settings_local() {
         ),
     );
     s.cfg.current_computer = "mini".into();
+    report(&mut s, "mini", &[]);
 
     on_gateway_feed(&mut s, "mini", true);
     assert!(settings_requests(&mut rx).is_empty());
@@ -2048,6 +2044,7 @@ fn start_body_leaves_pools_to_the_gateway() {
     // both are empty, so its own stored pools do not apply.
     let (mut s, mut rx) = gateway_ui();
     s.cfg.current_computer = "mini".into();
+    report(&mut s, "mini", &[]);
     let body = start_body(&mut s, &mut rx);
     assert_eq!(body["shepherd_pool"], serde_json::json!([]), "{body}");
     assert_eq!(body["agent_pool"], serde_json::json!([]), "{body}");
@@ -2087,6 +2084,8 @@ fn dispatch_gateway_start_includes_user_agent_pool_and_auto_failover() {
     let (tx, mut rx) = crate::model::commands::channel();
     let mut s = UiState::new(tx);
     s.hub_label = "gateway".into();
+    // An older gateway, connected.
+    report(&mut s, "local", &[]);
     s.cfg.ui.mao.auto_failover = true;
     s.cfg.ui.mao.agent_pool = vec![
         MaoRoleConfig {
@@ -2243,6 +2242,8 @@ fn session_custom_mao_config_overrides_global_without_affecting_other_sessions()
     let (tx, mut rx) = crate::model::commands::channel();
     let mut s = UiState::new(tx);
     s.hub_label = "gateway".into();
+    // An older gateway, connected.
+    report(&mut s, "local", &[]);
     s.agents = vec![
         test_agent("claude", "Claude"),
         test_agent("codex", "Codex"),
@@ -2391,6 +2392,8 @@ fn orchestration_preserves_original_session_title_while_allowing_manual_rename()
     let (tx, _rx) = crate::model::commands::channel();
     let mut s = UiState::new(tx);
     s.hub_label = "gateway".into();
+    // An older gateway, connected.
+    report(&mut s, "local", &[]);
     s.sessions
         .push(test_session("orig-1", "claude", "我的原始会话标题"));
     s.selected = Some("orig-1".into());

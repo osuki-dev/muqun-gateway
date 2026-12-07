@@ -498,36 +498,22 @@ fn send_session(s: &mut UiState, queue: bool) {
         s.mention_file_tokens.clear();
         s.persist_draft(Slot::Session);
     }
-    let run_mao_for_turn =
-        !busy && is_mao_session && !super::orchestration::is_conversational_query(&text);
-    let gateway_mao = if run_mao_for_turn && matches!(&deliver, Deliver::Prompt(_)) {
-        let info = s.session_by_id(&asid).cloned();
-        let coder_agent = info
-            .as_ref()
-            .map(|i| i.agent_id.clone())
-            .unwrap_or_else(|| s.start_agent.clone());
-        let coder_model = info.as_ref().and_then(|i| i.model.clone());
-        let coder_mode = info.as_ref().and_then(|i| i.mode.clone());
-        let cwd = info
-            .as_ref()
-            .and_then(|i| i.directory.clone())
-            .unwrap_or_default();
-        super::orchestration::dispatch_gateway_start_with_computers(
+    // A Shepherd session leaves routing to the gateway: a requirement of an
+    // unfinished run, new work, or an ordinary prompt.
+    let gateway_mao = is_mao_session
+        && matches!(&deliver, Deliver::Prompt(_))
+        && super::orchestration::submit_shepherd_message(
             s,
             &asid,
-            token,
-            &text,
-            &cwd,
-            &coder_agent,
-            coder_model.as_ref(),
-            coder_mode.as_deref(),
-            Some(&asid),
-            &attachments,
-            &computer_ids,
-        )
-    } else {
-        false
-    };
+            super::orchestration::ShepherdMessage::new(
+                token,
+                text.clone(),
+                attachments.clone(),
+                computer_ids.clone(),
+                wire_delivery.clone(),
+            ),
+            busy,
+        );
     if !gateway_mao {
         s.send(Command::Compose(ComposeCommand::Submit {
             token,

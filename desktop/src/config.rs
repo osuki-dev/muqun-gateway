@@ -718,6 +718,11 @@ pub struct MaoPrefs {
     /// other sessions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub session_configs: BTreeMap<String, MaoSessionOverride>,
+    /// Per-session switch changes made here that the session's gateway has
+    /// not taken yet, as computer -> session ids. They stand over what that
+    /// gateway reads back until it answers a write of them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_switches_unsent: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl MaoPrefs {
@@ -742,6 +747,7 @@ impl Default for MaoPrefs {
             agent_pool: Vec::new(),
             session_overrides: BTreeMap::new(),
             session_configs: BTreeMap::new(),
+            session_switches_unsent: BTreeMap::new(),
         }
     }
 }

@@ -2,71 +2,6 @@
 
 use super::*;
 
-pub fn is_conversational_query(prompt: &str) -> bool {
-    let trimmed = prompt.trim();
-    if trimmed.is_empty() || trimmed.len() > 260 {
-        return false;
-    }
-    let lower = trimmed.to_lowercase();
-    // Explicit imperative requests to edit/implement/fix should still use MAO.
-    const IMPERATIVE_EDIT_HINTS: &[&str] = &[
-        "帮我改",
-        "帮我修",
-        "去改",
-        "去修",
-        "修复",
-        "重构",
-        "实现",
-        "补齐",
-        "补全",
-        "加上",
-        "新增",
-        "删除",
-        "替换",
-        "优化一下",
-        "改造",
-        "please fix",
-        "can you fix",
-        "please implement",
-        "please add",
-        "please update",
-        "please refactor",
-    ];
-    if IMPERATIVE_EDIT_HINTS.iter().any(|k| lower.contains(k)) {
-        return false;
-    }
-    if trimmed.ends_with('?') || trimmed.ends_with('？') {
-        return true;
-    }
-    const QUERY_PREFIXES: &[&str] = &[
-        "你改了什么",
-        "改了什么",
-        "还差哪些",
-        "还有哪些",
-        "为什么",
-        "怎么",
-        "在哪里",
-        "在哪",
-        "哪里",
-        "什么问题",
-        "看看",
-        "查一下",
-        "是不是",
-        "会不会",
-        "有没有",
-        "权限管理做哪里",
-        "what ",
-        "why ",
-        "how ",
-        "where ",
-        "explain ",
-        "which ",
-    ];
-    QUERY_PREFIXES
-        .iter()
-        .any(|p| lower.starts_with(p) || lower.contains(p))
-}
-
 pub fn gateway_dispatch_available(s: &UiState) -> bool {
     !s.demo && !s.hub_label.is_empty() && !s.hub_label.eq_ignore_ascii_case("demo")
 }
@@ -77,24 +12,6 @@ fn format_gateway_model_id(model: &ModelRef) -> String {
     } else {
         format!("{}/{}", model.provider_id, model.model_id)
     }
-}
-
-fn build_reviewer_spec_json(s: &UiState, reviewer: &MaoRole) -> serde_json::Value {
-    let (resolved_rev_model, _) = resolved_reviewer_model(s, reviewer);
-    let dispatch_rev_model = reviewer.model.as_ref().or(resolved_rev_model.as_ref());
-    let mut rev_obj = serde_json::json!({
-        "agent": reviewer.agent,
-    });
-    if let Some(m) = dispatch_rev_model {
-        rev_obj["model"] = serde_json::json!(format_gateway_model_id(m));
-        if let Some(v) = m.variant.as_deref() {
-            rev_obj["variant"] = serde_json::json!(v);
-        }
-    }
-    if let Some(machine) = reviewer.machine.as_deref() {
-        rev_obj["machine"] = serde_json::json!(machine);
-    }
-    rev_obj
 }
 
 pub(super) fn build_role_slice_json(entries: &[MaoRoleConfig]) -> Vec<serde_json::Value> {
@@ -146,6 +63,10 @@ pub(super) const SETTINGS_GATEWAY: &str = "local";
 /// An `orchestration.settings` frame: taken when it is newer than what is
 /// held, from a gateway whose settings were read.
 pub fn on_gateway_settings(s: &mut UiState, computer: &str, settings: serde_json::Value) {
+    if settings.get("asid").is_some() {
+        on_session_switch_frame(s, computer, &settings);
+        return;
+    }
     let key = crate::config::normalize_active_computer(computer);
     let Some(gateway) = s.orchestration.settings.get_mut(&key) else {
         return;
@@ -427,96 +348,1409 @@ pub fn dispatch_gateway_start_with_computers(
     attachments: &[String],
     computer_ids: &[String],
 ) -> bool {
+    let message = ShepherdMessage::new(
+        token,
+        prompt.to_string(),
+        attachments.to_vec(),
+        computer_ids.to_vec(),
+        None,
+    );
+    send_start(
+        s,
+        StartTarget {
+            pending: pending_or_asid.to_string(),
+            cwd: cwd.to_string(),
+            agent: coder_agent.to_string(),
+            model: coder_model.cloned(),
+            mode: coder_mode.map(str::to_string),
+            asid: existing_asid.map(str::to_string),
+            computer: None,
+        },
+        message,
+    )
+}
+
+/// How long a message waits for its gateway's answer (or, before that, for
+/// its computer to report what its gateway offers) before it shows as
+/// failed, with Retry.
+const MESSAGE_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A message typed in a Shepherd composer, on its way to the gateway.
+#[derive(Debug, Clone)]
+pub struct ShepherdMessage {
+    pub token: u64,
+    pub text: String,
+    pub attachments: Vec<String>,
+    pub computer_ids: Vec<String>,
+    /// The `delivery` the ordinary prompt would carry (`queue` when asked).
+    pub delivery: Option<String>,
+    /// One per message, kept across retries and resends, so that the
+    /// gateway takes the message once.
+    pub client_ref: String,
+}
+
+impl ShepherdMessage {
+    pub fn new(
+        token: u64,
+        text: String,
+        attachments: Vec<String>,
+        computer_ids: Vec<String>,
+        delivery: Option<String>,
+    ) -> Self {
+        Self {
+            token,
+            text,
+            attachments,
+            computer_ids,
+            delivery,
+            client_ref: format!("desktop-{token}-{}", now_ms()),
+        }
+    }
+
+    /// Whether the requirement route carries all of it (it takes the text
+    /// only).
+    fn fits_a_requirement(&self) -> bool {
+        self.attachments.is_empty() && self.computer_ids.is_empty() && self.delivery.is_none()
+    }
+}
+
+/// Where a start goes and what it starts from.
+#[derive(Debug, Clone)]
+struct StartTarget {
+    /// The session the answer is matched back to (`new-…` for a new one).
+    pending: String,
+    cwd: String,
+    agent: String,
+    model: Option<ModelRef>,
+    mode: Option<String>,
+    /// The session the message was typed in, if it exists already.
+    asid: Option<String>,
+    /// The computer a held start was typed for; else that of `asid`, or
+    /// the one shown.
+    computer: Option<String>,
+}
+
+/// How a message request was routed, so that it can go again exactly as it
+/// went: the gateway takes a `client_ref` once per route.
+#[derive(Debug, Clone)]
+enum Route {
+    /// A requirement of `run`, typed in `asid`.
+    Requirement { asid: String, run: String },
+    /// A start, answered back to `pending` (`new-…` from Home).
+    Start { pending: String, target: Target },
+}
+
+impl Route {
+    /// The session the message was typed in; `None` for a start from Home.
+    fn session(&self) -> Option<&str> {
+        match self {
+            Route::Requirement { asid, .. } => Some(asid),
+            Route::Start {
+                target: Target::Session(asid),
+                ..
+            } => Some(&asid.0),
+            Route::Start { .. } => None,
+        }
+    }
+}
+
+/// A message request sent and not answered yet.
+#[derive(Debug)]
+struct Outgoing {
+    computer: String,
+    request: crate::hub::OrchestrationRequest,
+    route: Route,
+    message: ShepherdMessage,
+    sent: std::time::Instant,
+    /// No answer came in time and it shows as failed; a late answer is
+    /// still taken.
+    expired: bool,
+}
+
+/// A message held until its computer reports what its gateway offers: the
+/// route is the gateway's, and is not guessed meanwhile.
+#[derive(Debug)]
+struct Held {
+    computer: String,
+    since: std::time::Instant,
+    what: HeldMessage,
+}
+
+#[derive(Debug)]
+enum HeldMessage {
+    /// Typed in session `asid`.
+    Session {
+        asid: String,
+        message: ShepherdMessage,
+    },
+    Start {
+        start: StartTarget,
+        message: ShepherdMessage,
+    },
+}
+
+/// A failed message of a session, kept for Retry.
+#[derive(Debug)]
+enum Failed {
+    /// Unanswered in time; its request waits, by ticket, for a late answer.
+    Expired { ticket: u64 },
+    /// It may have been taken: Retry sends the same request again.
+    Sent(Box<Outgoing>),
+    /// Never sent, or refused outright: Retry routes it anew.
+    Unsent { message: ShepherdMessage },
+}
+
+/// A start from Home that may have been taken. Its text went back into the
+/// Home composer; starting it again there, unchanged, repeats this request.
+#[derive(Debug)]
+struct HomeFailed {
+    computer: String,
+    request: crate::hub::OrchestrationRequest,
+    /// What it was started from: folder, agent, model and mode.
+    target: Target,
+    message: ShepherdMessage,
+    /// The request's ticket while a late answer may still come.
+    ticket: Option<u64>,
+}
+
+impl HomeFailed {
+    fn of(out: &Outgoing, ticket: Option<u64>) -> Option<Self> {
+        let Route::Start { target, .. } = &out.route else {
+            return None;
+        };
+        Some(Self {
+            computer: out.computer.clone(),
+            request: out.request.clone(),
+            target: target.clone(),
+            message: out.message.clone(),
+            ticket,
+        })
+    }
+
+    /// Whether starting `message` from `target` on `computer` is this
+    /// start again.
+    fn is_again(&self, computer: &str, target: &Target, message: &ShepherdMessage) -> bool {
+        let (
+            Target::New {
+                agent,
+                cwd,
+                model,
+                mode,
+                ..
+            },
+            Target::New {
+                agent: a,
+                cwd: c,
+                model: m,
+                mode: o,
+                ..
+            },
+        ) = (&self.target, target)
+        else {
+            return false;
+        };
+        self.computer == computer
+            && self.message.text == message.text
+            && self.message.attachments == message.attachments
+            && self.message.computer_ids == message.computer_ids
+            && (agent, cwd, model, mode) == (a, c, m, o)
+    }
+}
+
+/// A switch request the intake is waiting on.
+#[derive(Debug)]
+enum IntakeTicket {
+    SwitchRead {
+        computer: String,
+        asid: String,
+    },
+    SwitchWrite {
+        computer: String,
+        asid: String,
+        enabled: bool,
+        /// Changed here just now: a failure is shown. A change sent again
+        /// at a connect fails quietly and waits for the next one.
+        announce: bool,
+    },
+}
+
+/// What this Desktop knows of each gateway's intake and per-session
+/// switch, and the intake requests in flight. A gateway's capability report
+/// (at each connect) replaces what is known of it; until a computer has
+/// reported, its messages wait.
+#[derive(Debug, Default)]
+pub struct Intake {
+    /// Computers whose gateway reported its capabilities.
+    reported: HashSet<String>,
+    /// The connect each computer's latest report came from.
+    connections: HashMap<String, u64>,
+    /// Computers whose gateway routes messages itself
+    /// (`agent_orchestration_intake_v1`): it picks the Lead and the mode.
+    routing: HashSet<String>,
+    /// Computers whose gateway keeps the per-session switch
+    /// (`agent_orchestration_session_switch_v1`).
+    switches: HashSet<String>,
+    /// Computers whose gateway does not start runs at all: messages there
+    /// go as typed until it reports again.
+    no_orchestration: HashSet<String>,
+    /// Runs (computer, id) whose gateway had no requirement route for
+    /// them: messages there start work, until it reports again.
+    no_requirement: HashSet<(String, String)>,
+    /// Switch reads sent since each computer last connected.
+    switch_reads: HashSet<(String, String)>,
+    /// The session whose switch read the poll already made sure of.
+    selected_read: Option<String>,
+    tickets: HashMap<u64, IntakeTicket>,
+    /// Message requests in flight, by ticket.
+    outgoing: HashMap<u64, Outgoing>,
+    /// Messages waiting for their computer's report, by echo token.
+    held: HashMap<u64, Held>,
+    /// Failed messages of sessions, by echo token, with their session.
+    failed: HashMap<u64, (String, Failed)>,
+    home_failed: Option<HomeFailed>,
+}
+
+const CAPABILITY_INTAKE: &str = "agent_orchestration_intake_v1";
+const CAPABILITY_SWITCH: &str = "agent_orchestration_session_switch_v1";
+
+/// `computer`'s gateway reported what it offers at its connect
+/// `connection`. A report from a new connect replaces what was known of
+/// it: messages it never answered go again, the session switches are read
+/// again, and messages held for it go. The same report heard again (a new
+/// subscription to that computer) changes nothing.
+pub fn note_gateway_capabilities(
+    s: &mut UiState,
+    computer: &str,
+    connection: u64,
+    capabilities: &[String],
+) {
+    let key = crate::config::normalize_active_computer(computer);
+    let has = |name: &str| capabilities.iter().any(|c| c == name);
+    let intake = &mut s.orchestration.intake;
+    if intake.connections.insert(key.clone(), connection) == Some(connection) {
+        return;
+    }
+    intake.reported.insert(key.clone());
+    intake.no_orchestration.remove(&key);
+    intake.no_requirement.retain(|(c, _)| *c != key);
+    for (known, name) in [
+        (&mut intake.routing, CAPABILITY_INTAKE),
+        (&mut intake.switches, CAPABILITY_SWITCH),
+    ] {
+        if has(name) {
+            known.insert(key.clone());
+        } else {
+            known.remove(&key);
+        }
+    }
+    if !has(CAPABILITY_SWITCH) {
+        drop_unsent_switches(s, &key);
+    }
+    read_session_switches(s, &key, true);
+    resend_unanswered(s, &key);
+    release_held(s, &key);
+}
+
+/// Whether `computer`'s gateway is known to route messages itself.
+fn gateway_routes(s: &UiState, computer: &str) -> bool {
+    s.orchestration
+        .intake
+        .routing
+        .contains(&crate::config::normalize_active_computer(computer))
+}
+
+fn reported(s: &UiState, computer: &str) -> bool {
+    s.orchestration.intake.reported.contains(computer)
+}
+
+/// Whether `computer`'s gateway said it keeps the switch.
+fn may_keep_switches(s: &UiState, computer: &str) -> bool {
+    s.orchestration.intake.switches.contains(computer)
+}
+
+/// The computer `asid` lives on, when it is known.
+fn session_computer(s: &UiState, asid: &str) -> Option<String> {
+    s.computer_of_session(asid)
+        .map(|c| crate::config::normalize_active_computer(&c))
+        .filter(|c| !c.is_empty() && c != "all")
+}
+
+fn next_ticket(s: &mut UiState) -> u64 {
+    let ticket = s.next_token;
+    s.next_token += 1;
+    ticket
+}
+
+/// Send a message typed in a Shepherd session. When this session's run
+/// offers a requirement and the route carries the whole message, the
+/// message becomes a requirement of that run, and the gateway decides
+/// whether it steers the Lead, waits for its next turn or queues. Otherwise
+/// it starts work, and the start's answer says how the gateway routed it.
+/// Until the session's computer reports what its gateway offers, the
+/// message waits. `false` when no gateway takes it: the caller sends it as
+/// an ordinary prompt.
+pub fn submit_shepherd_message(
+    s: &mut UiState,
+    asid: &str,
+    message: ShepherdMessage,
+    busy: bool,
+) -> bool {
+    submit(s, asid, message, busy, false)
+}
+
+fn submit(s: &mut UiState, asid: &str, message: ShepherdMessage, busy: bool, retry: bool) -> bool {
     if !plugin_enabled(s) || !gateway_dispatch_available(s) {
         return false;
     }
-    let computer = s.current_computer().to_string();
+    let computer = session_computer(s, asid)
+        .unwrap_or_else(|| crate::config::normalize_active_computer(s.current_computer()));
     if computer.is_empty() || computer == "all" {
         return false;
     }
-    let trimmed_cwd = cwd.trim();
+    if !reported(s, &computer) {
+        hold(
+            s,
+            computer,
+            HeldMessage::Session {
+                asid: asid.to_string(),
+                message,
+            },
+        );
+        return true;
+    }
+    if s.orchestration.intake.no_orchestration.contains(&computer) {
+        return false;
+    }
+    if message.fits_a_requirement() {
+        // A run offers `requirement` while it has not finished, on a gateway
+        // that has the route; a run read before that is judged by its phase.
+        let intake = &s.orchestration.intake;
+        let run = s
+            .orchestration
+            .runs
+            .iter()
+            .rev()
+            .find(|r| {
+                r.coder_asid == asid
+                    && r.id.starts_with("o_")
+                    && !intake.no_requirement.contains(&(
+                        crate::config::normalize_active_computer(&r.computer),
+                        r.id.clone(),
+                    ))
+                    && match &r.attention {
+                        Some(attention) => attention.actions.iter().any(|a| a == "requirement"),
+                        None => {
+                            gateway_routes(s, &r.computer)
+                                && !matches!(
+                                    r.phase,
+                                    MaoPhase::Approved { .. }
+                                        | MaoPhase::Failed { .. }
+                                        | MaoPhase::Cancelled
+                                )
+                        }
+                    }
+            })
+            .map(|r| (r.id.clone(), r.computer.clone()));
+        if let Some((run, run_computer)) = run {
+            let run_computer = crate::config::normalize_active_computer(&run_computer);
+            send_requirement(s, run_computer, run, asid, message);
+            return true;
+        }
+    }
+    // An older gateway starts a run whatever the message; while the session
+    // is busy the message goes to the agent as typed, as before. A retry
+    // always goes to the gateway.
+    if busy && !retry && !gateway_routes(s, &computer) {
+        return false;
+    }
+    start_in_session(s, asid, message)
+}
+
+fn hold(s: &mut UiState, computer: String, what: HeldMessage) {
+    let token = match &what {
+        HeldMessage::Session { message, .. } | HeldMessage::Start { message, .. } => message.token,
+    };
+    s.orchestration.intake.held.insert(
+        token,
+        Held {
+            computer,
+            since: std::time::Instant::now(),
+            what,
+        },
+    );
+}
+
+/// `computer` reported: the messages held for it go now, routed as its
+/// gateway allows.
+fn release_held(s: &mut UiState, computer: &str) {
+    let mut tokens: Vec<u64> = s
+        .orchestration
+        .intake
+        .held
+        .iter()
+        .filter(|(_, h)| h.computer == computer)
+        .map(|(token, _)| *token)
+        .collect();
+    tokens.sort_unstable();
+    for token in tokens {
+        let Some(held) = s.orchestration.intake.held.remove(&token) else {
+            continue;
+        };
+        match held.what {
+            HeldMessage::Session { asid, message } => {
+                let busy = s.session_busy(&asid);
+                let as_typed = message.clone();
+                // An older gateway (or none) takes it as typed, as before.
+                if !submit(s, &asid, message, busy, false) {
+                    send_plain(s, Target::Session(AgentSessionId(asid)), as_typed);
+                }
+            }
+            HeldMessage::Start { start, message } => {
+                let pending = start.pending.clone();
+                let asid = start.asid.clone();
+                let unsent = message.clone();
+                if !send_start(s, start, message) {
+                    match asid {
+                        Some(asid) => fail_unsent(s, &asid, unsent, None),
+                        None => fail_home_start(s, &pending, token, None, None),
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn send_requirement(
+    s: &mut UiState,
+    computer: String,
+    run: String,
+    asid: &str,
+    message: ShepherdMessage,
+) {
+    let body = serde_json::json!({"text": message.text, "client_ref": message.client_ref});
+    let request = crate::hub::OrchestrationRequest::Call {
+        method: crate::hub::CallMethod::Post,
+        path: format!("{run}/requirement"),
+        body: Some(body),
+    };
+    let route = Route::Requirement {
+        asid: asid.to_string(),
+        run,
+    };
+    dispatch(s, computer, request, route, message);
+}
+
+/// Send a request that carries a typed message, kept until it is answered.
+fn dispatch(
+    s: &mut UiState,
+    computer: String,
+    request: crate::hub::OrchestrationRequest,
+    route: Route,
+    message: ShepherdMessage,
+) {
+    let ticket = next_ticket(s);
+    if let Route::Start { pending, .. } = &route {
+        s.orchestration
+            .gateway_start_tokens
+            .insert(ticket, (pending.clone(), message.token));
+        s.orchestration.enabled_sessions.insert(pending.clone());
+    }
+    s.orchestration.intake.outgoing.insert(
+        ticket,
+        Outgoing {
+            computer: computer.clone(),
+            request: request.clone(),
+            route,
+            message,
+            sent: std::time::Instant::now(),
+            expired: false,
+        },
+    );
+    s.send(Command::Orchestration {
+        computer,
+        ticket,
+        request,
+    });
+}
+
+/// Send again, once, under a new ticket, the messages `computer` had not
+/// answered when it connected anew. A late answer to the old ticket is only
+/// merged as a run view.
+fn resend_unanswered(s: &mut UiState, computer: &str) {
+    let mut stale: Vec<u64> = s
+        .orchestration
+        .intake
+        .outgoing
+        .iter()
+        .filter(|(_, o)| o.computer == computer && !o.expired)
+        .map(|(ticket, _)| *ticket)
+        .collect();
+    stale.sort_unstable();
+    for old in stale {
+        let Some(gone) = s.orchestration.intake.outgoing.remove(&old) else {
+            continue;
+        };
+        s.orchestration.gateway_start_tokens.remove(&old);
+        dispatch(s, gone.computer, gone.request, gone.route, gone.message);
+    }
+}
+
+/// Before each frame: a message whose gateway has not answered within
+/// [`MESSAGE_ANSWER_WAIT`] shows as failed, with Retry.
+pub fn poll_unanswered(s: &mut UiState, tx: &mut Tx) {
+    if let Some(wait) = expire_unanswered(s, std::time::Instant::now()) {
+        tx.wake_after(wait);
+    }
+}
+
+/// Fail the messages unanswered (or held) for [`MESSAGE_ANSWER_WAIT`] at
+/// `now`; how long until the next one is due.
+pub(super) fn expire_unanswered(
+    s: &mut UiState,
+    now: std::time::Instant,
+) -> Option<std::time::Duration> {
+    let mut next: Option<std::time::Duration> = None;
+    let mut due = |since: std::time::Instant| {
+        let age = now.saturating_duration_since(since);
+        if age >= MESSAGE_ANSWER_WAIT {
+            return true;
+        }
+        let left = MESSAGE_ANSWER_WAIT - age;
+        next = Some(next.map_or(left, |n| n.min(left)));
+        false
+    };
+    let intake = &s.orchestration.intake;
+    let mut sent: Vec<u64> = intake
+        .outgoing
+        .iter()
+        .filter(|(_, o)| !o.expired && due(o.sent))
+        .map(|(ticket, _)| *ticket)
+        .collect();
+    let mut held: Vec<u64> = intake
+        .held
+        .iter()
+        .filter(|(_, h)| due(h.since))
+        .map(|(token, _)| *token)
+        .collect();
+    sent.sort_unstable();
+    held.sort_unstable();
+    let no_answer = || Some("No answer from the computer".to_string());
+    for ticket in sent {
+        let Some(out) = s.orchestration.intake.outgoing.get_mut(&ticket) else {
+            continue;
+        };
+        out.expired = true;
+        let token = out.message.token;
+        let failed = match (&out.route, out.route.session()) {
+            (_, Some(asid)) => Err(asid.to_string()),
+            (Route::Start { pending, .. }, None) => {
+                Ok((pending.clone(), HomeFailed::of(out, Some(ticket))))
+            }
+            (Route::Requirement { .. }, None) => continue,
+        };
+        match failed {
+            Err(asid) => {
+                s.echo_submitted(token, false);
+                keep_failed(s, token, &asid, Failed::Expired { ticket });
+                notify_unsent(s, no_answer());
+            }
+            Ok((pending, stash)) => fail_home_start(s, &pending, token, stash, no_answer()),
+        }
+    }
+    for token in held {
+        let Some(held) = s.orchestration.intake.held.remove(&token) else {
+            continue;
+        };
+        let detail = Some("The computer is not connected".to_string());
+        match held.what {
+            HeldMessage::Session { asid, message }
+            | HeldMessage::Start {
+                start: StartTarget {
+                    asid: Some(asid), ..
+                },
+                message,
+            } => fail_unsent(s, &asid, message, detail),
+            HeldMessage::Start { start, .. } => {
+                fail_home_start(s, &start.pending, token, None, detail)
+            }
+        }
+    }
+    next
+}
+
+/// Keep a failed message of `asid` for Retry, under its echo's token.
+fn keep_failed(s: &mut UiState, token: u64, asid: &str, failed: Failed) {
+    let kept = &mut s.orchestration.intake.failed;
+    if kept.len() >= 256 {
+        if let Some(&oldest) = kept.keys().min() {
+            kept.remove(&oldest);
+        }
+    }
+    kept.insert(token, (asid.to_string(), failed));
+}
+
+fn notify_unsent(s: &mut UiState, detail: Option<String>) {
+    s.notify(
+        ToastLevel::Error,
+        tr(s.cfg.general.language, "Could not send the message"),
+        detail,
+    );
+}
+
+/// A message of `asid` that never reached a gateway (or was refused
+/// outright) shows as failed; Retry routes it anew.
+fn fail_unsent(s: &mut UiState, asid: &str, message: ShepherdMessage, detail: Option<String>) {
+    let token = message.token;
+    s.echo_submitted(token, false);
+    keep_failed(s, token, asid, Failed::Unsent { message });
+    notify_unsent(s, detail);
+}
+
+/// A start from Home failed: its text goes back into the Home composer of
+/// its computer, and the placeholder session goes. `stash` is the request
+/// as sent, repeated when the same text is started again.
+fn fail_home_start(
+    s: &mut UiState,
+    pending: &str,
+    token: u64,
+    stash: Option<HomeFailed>,
+    detail: Option<String>,
+) {
+    s.echo_submitted(token, false);
+    let ours = |p: &Option<(String, u64)>| p.as_ref().is_some_and(|(_, t)| *t == token);
+    if ours(&s.pending_start) {
+        s.cleanup_pending_start();
+    } else {
+        // Another computer is shown: the text goes back where it was typed.
+        let current = s.current_computer().to_string();
+        match s
+            .computer_data
+            .iter_mut()
+            .find(|(computer, data)| **computer != current && ours(&data.pending_start))
+        {
+            Some((_, data)) => {
+                let text = drop_placeholder(data, pending)
+                    .and_then(|echoes| echoes.into_iter().next())
+                    .map(|echo| echo.text);
+                if let Some(text) = text {
+                    if data
+                        .start_draft
+                        .as_ref()
+                        .is_none_or(|d| d.text.trim().is_empty())
+                    {
+                        data.start_draft = Some(rune::TextEdit::new(text));
+                    }
+                }
+            }
+            None => s.sessions.retain(|item| item.asid.0 != pending),
+        }
+    }
+    if stash.is_some() {
+        s.orchestration.intake.home_failed = stash;
+    }
+    s.notify(
+        ToastLevel::Error,
+        tr(s.cfg.general.language, "Failed to start orchestration"),
+        detail,
+    );
+}
+
+/// Take the placeholder `pending` of a Home start out of a computer that
+/// is not shown; its echoes come back.
+fn drop_placeholder(
+    data: &mut crate::ui::ComputerData,
+    pending: &str,
+) -> Option<Vec<crate::ui::echo::Echo>> {
+    if data
+        .pending_start
+        .as_ref()
+        .is_some_and(|(p, _)| p == pending)
+    {
+        data.pending_start = None;
+    }
+    data.sessions.retain(|item| item.asid.0 != pending);
+    data.timelines.remove(pending);
+    for tile in data
+        .tiles
+        .iter_mut()
+        .filter(|t| t.asid.as_deref() == Some(pending))
+    {
+        tile.asid = None;
+        tile.content = crate::ui::TileContent::Empty;
+    }
+    if data.selected.as_deref() == Some(pending) {
+        data.selected = None;
+        data.mode = Mode::Home;
+    }
+    data.echoes.remove(pending)
+}
+
+/// The stored data of `computer` when it is not the one shown.
+fn stored_computer<'a>(
+    s: &'a mut UiState,
+    computer: &str,
+) -> Option<&'a mut crate::ui::ComputerData> {
+    let key = crate::config::normalize_active_computer(computer);
+    if key == crate::config::normalize_active_computer(s.current_computer()) {
+        return None;
+    }
+    s.computer_data
+        .iter_mut()
+        .find(|(k, _)| crate::config::normalize_active_computer(k) == key)
+        .map(|(_, data)| data)
+}
+
+/// Retry of the failed echo `token` in `asid`, now sent as `next`. A
+/// message that may have been taken goes again as the same request (same
+/// route, same `client_ref`); one that was never sent or was refused
+/// outright is routed anew. `false` when it is no Shepherd message, or no
+/// gateway takes it now.
+pub(in crate::ui) fn retry_shepherd_message(
+    s: &mut UiState,
+    asid: &str,
+    token: u64,
+    next: u64,
+) -> bool {
+    let intake = &mut s.orchestration.intake;
+    if intake
+        .failed
+        .get(&token)
+        .is_none_or(|(owner, _)| owner != asid)
+    {
+        return false;
+    }
+    let Some((_, failed)) = intake.failed.remove(&token) else {
+        return false;
+    };
+    let out = match failed {
+        Failed::Expired { ticket } => {
+            s.orchestration.gateway_start_tokens.remove(&ticket);
+            let Some(out) = s.orchestration.intake.outgoing.remove(&ticket) else {
+                return false;
+            };
+            out
+        }
+        Failed::Sent(out) => *out,
+        Failed::Unsent { mut message } => {
+            message.token = next;
+            let busy = s.session_busy(asid);
+            return submit(s, asid, message, busy, true);
+        }
+    };
+    let message = ShepherdMessage {
+        token: next,
+        ..out.message
+    };
+    dispatch(s, out.computer, out.request, out.route, message);
+    true
+}
+
+/// Start work from a message typed in the existing session `asid`.
+fn start_in_session(s: &mut UiState, asid: &str, message: ShepherdMessage) -> bool {
+    let info = s.session_by_id(asid).cloned();
+    let start = StartTarget {
+        pending: asid.to_string(),
+        cwd: info
+            .as_ref()
+            .and_then(|i| i.directory.clone())
+            .unwrap_or_default(),
+        agent: info
+            .as_ref()
+            .map(|i| i.agent_id.clone())
+            .unwrap_or_else(|| s.start_agent.clone()),
+        model: info.as_ref().and_then(|i| i.model.clone()),
+        mode: info.as_ref().and_then(|i| i.mode.clone()),
+        asid: Some(asid.to_string()),
+        computer: None,
+    };
+    send_start(s, start, message)
+}
+
+/// The Reviewer an older gateway is told to use.
+fn build_reviewer_spec_json(s: &UiState, reviewer: &MaoRole) -> serde_json::Value {
+    let (resolved_rev_model, _) = resolved_reviewer_model(s, reviewer);
+    let dispatch_rev_model = reviewer.model.as_ref().or(resolved_rev_model.as_ref());
+    let mut rev_obj = serde_json::json!({
+        "agent": reviewer.agent,
+    });
+    if let Some(m) = dispatch_rev_model {
+        rev_obj["model"] = serde_json::json!(format_gateway_model_id(m));
+        if let Some(v) = m.variant.as_deref() {
+            rev_obj["variant"] = serde_json::json!(v);
+        }
+    }
+    if let Some(machine) = reviewer.machine.as_deref() {
+        rev_obj["machine"] = serde_json::json!(machine);
+    }
+    rev_obj
+}
+
+fn send_start(s: &mut UiState, start: StartTarget, mut message: ShepherdMessage) -> bool {
+    if !plugin_enabled(s) || !gateway_dispatch_available(s) {
+        return false;
+    }
+    // A start goes to the computer of the session it was typed in.
+    let computer = start
+        .computer
+        .clone()
+        .or_else(|| {
+            start
+                .asid
+                .as_deref()
+                .and_then(|asid| session_computer(s, asid))
+        })
+        .unwrap_or_else(|| s.current_computer().to_string());
+    if computer.is_empty() || computer == "all" {
+        return false;
+    }
+    let computer = crate::config::normalize_active_computer(&computer);
+    let trimmed_cwd = start.cwd.trim().to_string();
     if trimmed_cwd.is_empty() {
         return false;
     }
-    let promoted_lead = existing_asid
-        .is_none()
-        .then(|| resolve_shepherd_lead_for_new_start(s, coder_agent, coder_model))
-        .flatten();
-    let effective_lead_agent = promoted_lead
-        .as_ref()
-        .map(|p| p.agent.as_str())
-        .unwrap_or(coder_agent);
-    let effective_lead_model = match promoted_lead.as_ref() {
-        Some(p) => p.model.as_ref(),
-        None => coder_model,
+    if !reported(s, &computer) {
+        let start = StartTarget {
+            computer: Some(computer.clone()),
+            ..start
+        };
+        hold(s, computer, HeldMessage::Start { start, message });
+        return true;
+    }
+    let target = match start.asid.as_deref() {
+        Some(asid) => Target::Session(AgentSessionId(asid.to_string())),
+        None => Target::New {
+            agent: start.agent.clone(),
+            cwd: PathBuf::from(&trimmed_cwd),
+            model: start.model.clone(),
+            mode: start.mode.clone(),
+            worktree: false,
+        },
     };
-    let reviewer = effective_reviewer_for(s, effective_lead_agent, existing_asid);
-    ensure_reviewer_catalog(s, &reviewer.agent);
-    let max_rounds = effective_max_rounds(s, existing_asid);
-    let auto_failover = effective_auto_failover(s, existing_asid);
-    let auto_review = effective_auto_review(s, existing_asid);
-    let now = now_ms();
-    let client_ref = format!("desktop-{token}-{now}");
-    let rev_obj = build_reviewer_spec_json(s, &reviewer);
+    // The same start made again from Home after a failure is the same
+    // message: it goes as the same request.
+    let again = match start.asid {
+        None => s
+            .orchestration
+            .intake
+            .home_failed
+            .take_if(|f| f.is_again(&computer, &target, &message)),
+        Some(_) => None,
+    };
+    let route = Route::Start {
+        pending: start.pending.clone(),
+        target,
+    };
+    if let Some(again) = again {
+        if let Some(old) = again.ticket {
+            s.orchestration.intake.outgoing.remove(&old);
+            s.orchestration.gateway_start_tokens.remove(&old);
+        }
+        message.client_ref = again.message.client_ref;
+        dispatch(s, computer, again.request, route, message);
+        return true;
+    }
     let shepherd_pool_json = build_shepherd_pool_json(s);
     let pool_json = build_pool_json(s);
 
     let mut body = serde_json::json!({
-        "client_ref": client_ref,
-        "goal": prompt,
+        "client_ref": message.client_ref,
+        "goal": message.text,
         "cwd": trimmed_cwd,
-        "coordinator": effective_lead_agent,
-        "model": effective_lead_model.map(format_gateway_model_id),
-        "variant": effective_lead_model.and_then(|m| m.variant.clone()),
-        "attachments": attachments,
+        "attachments": message.attachments,
         "auto_approve": true,
-        "reviewer": rev_obj,
-        "max_review_rounds": max_rounds,
-        "auto_failover": auto_failover,
-        "auto_review": auto_review,
     });
-    if !computer_ids.is_empty() {
-        body["computer_ids"] = serde_json::json!(computer_ids);
+    // A gateway that routes messages picks the Lead and the review itself;
+    // an older one needs both named, as before.
+    if !gateway_routes(s, &computer) {
+        let promoted_lead = start
+            .asid
+            .is_none()
+            .then(|| resolve_shepherd_lead_for_new_start(s, &start.agent, start.model.as_ref()))
+            .flatten();
+        let lead_agent = promoted_lead
+            .as_ref()
+            .map(|p| p.agent.clone())
+            .unwrap_or_else(|| start.agent.clone());
+        let lead_model = match promoted_lead.as_ref() {
+            Some(p) => p.model.clone(),
+            None => start.model.clone(),
+        };
+        let asid = start.asid.as_deref();
+        let reviewer = effective_reviewer_for(s, &lead_agent, asid);
+        ensure_reviewer_catalog(s, &reviewer.agent);
+        body["coordinator"] = serde_json::json!(lead_agent);
+        body["model"] = serde_json::json!(lead_model.as_ref().map(format_gateway_model_id));
+        body["variant"] = serde_json::json!(lead_model.and_then(|m| m.variant));
+        body["reviewer"] = build_reviewer_spec_json(s, &reviewer);
+        body["max_review_rounds"] = serde_json::json!(effective_max_rounds(s, asid));
+        body["auto_failover"] = serde_json::json!(effective_auto_failover(s, asid));
+        body["auto_review"] = serde_json::json!(effective_auto_review(s, asid));
+    }
+    if !message.computer_ids.is_empty() {
+        body["computer_ids"] = serde_json::json!(message.computer_ids);
     }
     // A gateway holding written Shepherd settings uses its own pools; one at
     // `rev` 0 (not yet seeded, or the seed failed) would use empty ones.
     let gateway_pools = s
         .orchestration
         .settings
-        .get(&crate::config::normalize_active_computer(&computer))
+        .get(&computer)
         .is_some_and(|gateway| gateway.rev >= 1);
     // Another computer's gateway gets this computer's pools, empty ones too,
     // so its own stored pools never apply; the hub leaves empty pools out
     // for a gateway that keeps none.
-    let own_gateway = crate::config::normalize_active_computer(&computer) == SETTINGS_GATEWAY;
+    let own_gateway = computer == SETTINGS_GATEWAY;
     if !gateway_pools && (!own_gateway || !shepherd_pool_json.is_empty()) {
         body["shepherd_pool"] = serde_json::Value::Array(shepherd_pool_json);
     }
     if !gateway_pools && (!own_gateway || !pool_json.is_empty()) {
         body["agent_pool"] = serde_json::Value::Array(pool_json);
     }
-    if let Some(mode) = coder_mode {
+    if let Some(mode) = start.mode.as_deref() {
         body["mode"] = serde_json::json!(mode);
     }
-    if let Some(asid) = existing_asid {
+    if let Some(asid) = start.asid.as_deref() {
         preserve_session_title(s, asid);
         body["asid"] = serde_json::json!(asid);
     }
+    dispatch(
+        s,
+        computer,
+        crate::hub::OrchestrationRequest::Start(body),
+        route,
+        message,
+    );
+    true
+}
 
-    let ticket = s.next_token;
-    s.next_token += 1;
-    s.orchestration
-        .gateway_start_tokens
-        .insert(ticket, (pending_or_asid.to_string(), token));
-    s.orchestration
-        .enabled_sessions
-        .insert(pending_or_asid.to_string());
+/// Send `message` as the ordinary prompt it was typed as.
+fn send_plain(s: &mut UiState, target: Target, message: ShepherdMessage) {
+    s.send(Command::Compose(ComposeCommand::Submit {
+        token: message.token,
+        target,
+        deliver: Deliver::Prompt(message.text),
+        attachments: message.attachments,
+        computer_ids: message.computer_ids,
+        delivery: message.delivery,
+        auto_approve: false,
+    }));
+}
+
+/// Take a run view (`{"run": …, …}`) a command answered with.
+fn take_run_view(s: &mut UiState, computer: &str, view: &serde_json::Value) {
+    let Some(run) = view.get("run").filter(|run| run.is_object()) else {
+        return;
+    };
+    if merge_gateway_run(s, computer, run, Some(view)).is_some() {
+        s.orchestration.runs.sort_by_key(|r| r.created_ms);
+        s.sync_watch();
+        persist_runs(s);
+    }
+}
+
+/// Start `message` in `asid` instead of sending it as a requirement; when
+/// no start is possible, the session gets it as typed.
+fn start_instead(s: &mut UiState, asid: &str, message: ShepherdMessage) {
+    let target = Target::Session(AgentSessionId(asid.to_string()));
+    let fallback = message.clone();
+    if !start_in_session(s, asid, message) {
+        send_plain(s, target, fallback);
+    }
+}
+
+/// A late answer to a message request that already shows as failed. Taken,
+/// it clears the failure and is handled as any answer (`Some`); refused or
+/// failed, the message stays failed and its Retry repeats the request.
+fn late_answer(
+    s: &mut UiState,
+    ticket: u64,
+    out: Outgoing,
+    result: &Result<serde_json::Value, crate::hub::OrchestrationError>,
+) -> Option<Outgoing> {
+    let token = out.message.token;
+    let intake = &mut s.orchestration.intake;
+    let failed_here = matches!(
+        intake.failed.get(&token),
+        Some((_, Failed::Expired { ticket: t })) if *t == ticket
+    );
+    let home_here = intake
+        .home_failed
+        .as_ref()
+        .is_some_and(|f| f.ticket == Some(ticket));
+    let taken = matches!(result, Ok(answer) if answer.get("conflict").is_none());
+    if !taken {
+        s.orchestration.gateway_start_tokens.remove(&ticket);
+        if home_here {
+            if let Some(f) = intake.home_failed.as_mut() {
+                f.ticket = None;
+            }
+        }
+        if failed_here {
+            if let Some(asid) = out.route.session().map(str::to_string) {
+                intake
+                    .failed
+                    .insert(token, (asid, Failed::Sent(Box::new(out))));
+            }
+        }
+        return None;
+    }
+    if failed_here {
+        // Its echo waits on this answer again.
+        intake.failed.remove(&token);
+        s.echo_tokens.insert(token);
+    }
+    if home_here {
+        // The text put back is the message taken: it leaves the Home
+        // composer it went back to, so it is not started twice.
+        intake.home_failed = None;
+        let text = out.message.text.trim();
+        match stored_computer(s, &out.computer) {
+            Some(data) => {
+                if data
+                    .start_draft
+                    .as_ref()
+                    .is_some_and(|d| d.text.trim() == text)
+                {
+                    data.start_draft = Some(crate::ui::composer::fresh(""));
+                }
+            }
+            None => {
+                if s.start_draft.text.trim() == text {
+                    s.start_draft = crate::ui::composer::fresh("");
+                    s.persist_draft(crate::ui::Slot::Start);
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The answer to a message sent as a requirement of `run`.
+fn on_requirement_answer(
+    s: &mut UiState,
+    out: Outgoing,
+    result: Result<serde_json::Value, crate::hub::OrchestrationError>,
+) {
+    let Route::Requirement { asid, run } = out.route.clone() else {
+        return;
+    };
+    let computer = out.computer.clone();
+    match result {
+        Ok(answer) => {
+            if let Some(refused) = answer.get("conflict") {
+                // The run finished meanwhile: the message starts work.
+                if let Some(view) = refused.get("run") {
+                    take_run_view(s, &computer, view);
+                }
+                start_instead(s, &asid, out.message);
+                return;
+            }
+            take_run_view(s, &computer, &answer);
+            s.echo_submitted(out.message.token, true);
+            s.echo_rows(&asid);
+            s.sync_watch();
+        }
+        // The gateway has no requirement route for this run: the message
+        // starts work instead, once, and the next ones there do too.
+        Err(err) if err.unsupported => {
+            s.orchestration
+                .intake
+                .no_requirement
+                .insert((computer, run));
+            start_instead(s, &asid, out.message);
+        }
+        Err(err) => {
+            let token = out.message.token;
+            s.echo_submitted(token, false);
+            keep_failed(s, token, &asid, Failed::Sent(Box::new(out)));
+            notify_unsent(s, Some(err.message));
+        }
+    }
+}
+
+/// The answer to a switch request.
+fn on_switch_answer(
+    s: &mut UiState,
+    request: IntakeTicket,
+    result: Result<serde_json::Value, crate::hub::OrchestrationError>,
+) {
+    match request {
+        IntakeTicket::SwitchRead { computer, asid } => {
+            let answer = match result {
+                Ok(answer) if answer.get("conflict").is_none() => answer,
+                Err(err) if err.unsupported => {
+                    s.orchestration.intake.switches.remove(&computer);
+                    drop_unsent_switches(s, &computer);
+                    return;
+                }
+                // Read again at its next connect; the switch stays local.
+                _ => return,
+            };
+            s.orchestration.intake.switches.insert(computer.clone());
+            let local = s.cfg.ui.mao.session_overrides.get(&asid).copied();
+            // A change made here that the gateway has not taken stands.
+            if is_unsent(s, &computer, &asid) {
+                let writing = s.orchestration.intake.tickets.values().any(|t| {
+                    matches!(t, IntakeTicket::SwitchWrite { computer: c, asid: a, .. }
+                        if *c == computer && *a == asid)
+                });
+                match (local, writing) {
+                    (Some(on), false) => send_switch_write(s, computer, &asid, on, false),
+                    // The local value is gone: nothing is left to send.
+                    (None, _) => mark_unsent(s, &computer, &asid, false),
+                    _ => {}
+                }
+                return;
+            }
+            match answer.get("enabled").and_then(|v| v.as_bool()) {
+                Some(on) => store_session_switch(s, &asid, on),
+                // A gateway that has no switch for this session takes the
+                // local one, once.
+                None => {
+                    if let Some(on) = local {
+                        mark_unsent(s, &computer, &asid, true);
+                        send_switch_write(s, computer, &asid, on, false);
+                    }
+                }
+            }
+        }
+        IntakeTicket::SwitchWrite {
+            computer,
+            asid,
+            enabled,
+            announce,
+        } => match result {
+            Ok(answer) if answer.get("conflict").is_none() => {
+                s.orchestration.intake.switches.insert(computer.clone());
+                if s.cfg.ui.mao.session_overrides.get(&asid) == Some(&enabled) {
+                    mark_unsent(s, &computer, &asid, false);
+                }
+            }
+            Ok(_) => {}
+            Err(err) if err.unsupported => {
+                s.orchestration.intake.switches.remove(&computer);
+                drop_unsent_switches(s, &computer);
+            }
+            // The change stays unsent and goes again at the next read.
+            Err(err) => {
+                if announce {
+                    s.notify(
+                        ToastLevel::Error,
+                        tr(s.cfg.general.language, "Could not save"),
+                        Some(err.message),
+                    );
+                }
+            }
+        },
+    }
+}
+
+/// Whether the switch of `asid` was changed here and `computer`'s gateway
+/// has not taken the change yet.
+fn is_unsent(s: &UiState, computer: &str, asid: &str) -> bool {
+    s.cfg
+        .ui
+        .mao
+        .session_switches_unsent
+        .get(computer)
+        .is_some_and(|asids| asids.contains(asid))
+}
+
+/// Record (or clear) a switch change `computer`'s gateway has not taken;
+/// kept with the local switches, so it survives a restart.
+fn mark_unsent(s: &mut UiState, computer: &str, asid: &str, unsent: bool) {
+    if is_unsent(s, computer, asid) == unsent {
+        return;
+    }
+    let mut next = s.cfg.ui.mao.clone();
+    let unsent_here = next
+        .session_switches_unsent
+        .entry(computer.to_string())
+        .or_default();
+    if unsent {
+        if unsent_here.len() >= 256 {
+            let oldest = unsent_here.iter().next().cloned();
+            if let Some(oldest) = oldest {
+                unsent_here.remove(&oldest);
+            }
+        }
+        unsent_here.insert(asid.to_string());
+    } else {
+        unsent_here.remove(asid);
+        if unsent_here.is_empty() {
+            next.session_switches_unsent.remove(computer);
+        }
+    }
+    store_mao_prefs(s, next);
+}
+
+/// `computer`'s gateway keeps no switches: changes made here are only
+/// local, and nothing waits to be sent there.
+fn drop_unsent_switches(s: &mut UiState, computer: &str) {
+    if s.cfg.ui.mao.session_switches_unsent.contains_key(computer) {
+        let mut next = s.cfg.ui.mao.clone();
+        next.session_switches_unsent.remove(computer);
+        store_mao_prefs(s, next);
+    }
+}
+
+/// Ask `computer`'s gateway for the switch of `asid`; the answer is taken
+/// when it arrives.
+fn send_switch_read(s: &mut UiState, computer: String, asid: &str) {
+    if !s
+        .orchestration
+        .intake
+        .switch_reads
+        .insert((computer.clone(), asid.to_string()))
+    {
+        return;
+    }
+    let ticket = next_ticket(s);
+    s.orchestration.intake.tickets.insert(
+        ticket,
+        IntakeTicket::SwitchRead {
+            computer: computer.clone(),
+            asid: asid.to_string(),
+        },
+    );
     s.send(Command::Orchestration {
         computer,
         ticket,
-        request: crate::hub::OrchestrationRequest::Start(body),
+        request: crate::hub::OrchestrationRequest::Call {
+            method: crate::hub::CallMethod::Get,
+            path: format!("sessions/{asid}"),
+            body: None,
+        },
     });
-    true
+}
+
+fn send_switch_write(s: &mut UiState, computer: String, asid: &str, enabled: bool, announce: bool) {
+    let ticket = next_ticket(s);
+    s.orchestration.intake.tickets.insert(
+        ticket,
+        IntakeTicket::SwitchWrite {
+            computer: computer.clone(),
+            asid: asid.to_string(),
+            enabled,
+            announce,
+        },
+    );
+    s.send(Command::Orchestration {
+        computer,
+        ticket,
+        request: crate::hub::OrchestrationRequest::Call {
+            method: crate::hub::CallMethod::Put,
+            path: format!("sessions/{asid}"),
+            body: Some(serde_json::json!({"enabled": enabled})),
+        },
+    });
+}
+
+/// The switch of `asid` was changed here (the local value is kept): it
+/// waits to be taken by the gateway of its computer, which is told now when
+/// it keeps switches, or at its report when it has not reported yet.
+pub(super) fn write_session_switch(s: &mut UiState, asid: &str, enabled: bool) {
+    let Some(computer) = session_computer(s, asid) else {
+        return;
+    };
+    if reported(s, &computer) && !may_keep_switches(s, &computer) {
+        return;
+    }
+    mark_unsent(s, &computer, asid, true);
+    if may_keep_switches(s, &computer) {
+        send_switch_write(s, computer, asid, enabled, true);
+    }
+}
+
+/// Read the switches this Desktop holds for sessions on `computer`. At a
+/// connect (`restart`) every session is read again; otherwise only those
+/// not read since.
+fn read_session_switches(s: &mut UiState, computer: &str, restart: bool) {
+    let key = crate::config::normalize_active_computer(computer);
+    if restart {
+        let intake = &mut s.orchestration.intake;
+        intake.switch_reads.retain(|(c, _)| *c != key);
+        intake.selected_read = None;
+        // Reads sent to it before are answered by now or never.
+        intake.tickets.retain(
+            |_, t| !matches!(t, IntakeTicket::SwitchRead { computer, .. } if *computer == key),
+        );
+    }
+    if !plugin_enabled(s) || !gateway_dispatch_available(s) || !may_keep_switches(s, &key) {
+        return;
+    }
+    let unsent: Vec<String> = s
+        .cfg
+        .ui
+        .mao
+        .session_switches_unsent
+        .get(&key)
+        .map(|asids| asids.iter().cloned().collect())
+        .unwrap_or_default();
+    // An edit whose local value is gone, or whose session is known to live
+    // on another computer, has nothing left to send there.
+    let (unsent, stale): (Vec<String>, Vec<String>) = unsent.into_iter().partition(|asid| {
+        s.cfg.ui.mao.session_overrides.contains_key(asid)
+            && session_computer(s, asid).is_none_or(|c| c == key)
+    });
+    for asid in stale {
+        mark_unsent(s, &key, &asid, false);
+    }
+    let mut asids: Vec<String> = s
+        .selected
+        .iter()
+        .chain(s.cfg.ui.mao.session_overrides.keys())
+        .filter(|asid| !asid.starts_with("new-"))
+        .filter(|asid| session_computer(s, asid).as_deref() == Some(key.as_str()))
+        .cloned()
+        .collect();
+    asids.extend(unsent);
+    let mut seen = HashSet::new();
+    asids.retain(|asid| seen.insert(asid.clone()));
+    for asid in asids.into_iter().take(32) {
+        send_switch_read(s, key.clone(), &asid);
+    }
+}
+
+/// Read the switch of the session shown, once per connect of its computer
+/// (nothing waits on the answer).
+fn read_selected_session_switch(s: &mut UiState) {
+    if s.orchestration.intake.selected_read == s.selected {
+        return;
+    }
+    if !plugin_enabled(s) || !gateway_dispatch_available(s) {
+        return;
+    }
+    let Some(asid) = s.selected.clone().filter(|a| !a.starts_with("new-")) else {
+        return;
+    };
+    let Some(computer) = session_computer(s, &asid) else {
+        return;
+    };
+    s.orchestration.intake.selected_read = Some(asid.clone());
+    if may_keep_switches(s, &computer) {
+        send_switch_read(s, computer, &asid);
+    }
+}
+
+/// An `orchestration.settings` frame about one session's switch, from
+/// this or another device, sent by `computer`'s gateway.
+fn on_session_switch_frame(s: &mut UiState, computer: &str, frame: &serde_json::Value) {
+    let key = crate::config::normalize_active_computer(computer);
+    let Some(asid) = frame.get("asid").and_then(|v| v.as_str()) else {
+        return;
+    };
+    // The same id on another computer is another session.
+    if session_computer(s, asid).is_some_and(|c| c != key) {
+        return;
+    }
+    s.orchestration.intake.switches.insert(key.clone());
+    if let Some(on) = frame.get("enabled").and_then(|v| v.as_bool()) {
+        // The gateway's latest value, newer than any change of ours it has
+        // not taken.
+        mark_unsent(s, &key, asid, false);
+        store_session_switch(s, asid, on);
+    }
 }
 
 pub fn request_gateway_read(s: &mut UiState, run_id: &str) {
@@ -540,6 +1774,7 @@ fn send_gateway_read(s: &mut UiState, computer: String, run_id: &str) {
 /// Automatically refresh active Gateway-managed orchestrations (including
 /// cross-machine Reviewers whose sessions do not emit local Idle events).
 pub fn poll_active_gateway_runs(s: &mut UiState, force: bool) {
+    read_selected_session_switch(s);
     if !gateway_dispatch_available(s) || runs_arrive_live(s) {
         return;
     }
@@ -631,8 +1866,34 @@ pub fn request_gateway_sync(s: &mut UiState) {
     });
 }
 
+/// The session a start's answer names, until the list brings it.
+fn session_stub(
+    real_asid: &str,
+    agent_id: &str,
+    dir: Option<String>,
+    goal: Option<&str>,
+) -> Option<muqun_gateway::agents::AgentSessionInfo> {
+    let title = goal
+        .map(|g| concise_excerpt(g, 40))
+        .unwrap_or_else(|| agent_id.to_string());
+    serde_json::from_value(serde_json::json!({
+        "asid": real_asid,
+        "agent_id": agent_id,
+        "title": title,
+        "directory": dir,
+        "status": "busy",
+        "updated_ms": now_ms(),
+    }))
+    .ok()
+}
+
+/// Take the session a start on `computer` answered with. It is filed under
+/// that computer whenever the answer comes, and opened only when that
+/// computer is the one shown.
+#[allow(clippy::too_many_arguments)]
 fn adopt_gateway_coder_session(
     s: &mut UiState,
+    computer: &str,
     pending_asid: &str,
     token: u64,
     real_asid: &str,
@@ -640,20 +1901,23 @@ fn adopt_gateway_coder_session(
     dir: Option<String>,
     goal: Option<&str>,
 ) {
+    if stored_computer(s, computer).is_some() {
+        adopt_elsewhere(
+            s,
+            computer,
+            pending_asid,
+            token,
+            real_asid,
+            agent_id,
+            dir,
+            goal,
+        );
+        return;
+    }
     let switched_to_new_session = pending_asid.starts_with("new-") || real_asid != pending_asid;
     if switched_to_new_session {
-        let title = goal
-            .map(|g| concise_excerpt(g, 40))
-            .unwrap_or_else(|| agent_id.to_string());
         if s.session_by_id(real_asid).is_none() {
-            if let Ok(stub) = serde_json::from_value(serde_json::json!({
-                "asid": real_asid,
-                "agent_id": agent_id,
-                "title": title,
-                "directory": dir,
-                "status": "busy",
-                "updated_ms": now_ms(),
-            })) {
+            if let Some(stub) = session_stub(real_asid, agent_id, dir, goal) {
                 s.sessions.insert(0, stub);
             }
         }
@@ -701,6 +1965,66 @@ fn adopt_gateway_coder_session(
     s.sync_watch();
 }
 
+/// The gateway took start `token` of `computer`, which is not shown: its
+/// echo there shows as sent.
+fn mark_sent_elsewhere(s: &mut UiState, computer: &str, pending_asid: &str, token: u64) {
+    s.echo_tokens.remove(&token);
+    if let Some(echo) = stored_computer(s, computer)
+        .and_then(|data| data.echoes.get_mut(pending_asid))
+        .and_then(|echoes| echoes.iter_mut().find(|e| e.token == token))
+    {
+        echo.state = crate::ui::echo::EchoState::Sent;
+        echo.at = std::time::Instant::now();
+    }
+}
+
+/// [`adopt_gateway_coder_session`] for a computer that is not shown: the
+/// session joins that computer's list in place of its placeholder, and
+/// nothing is opened or focused.
+#[allow(clippy::too_many_arguments)]
+fn adopt_elsewhere(
+    s: &mut UiState,
+    computer: &str,
+    pending_asid: &str,
+    token: u64,
+    real_asid: &str,
+    agent_id: &str,
+    dir: Option<String>,
+    goal: Option<&str>,
+) {
+    let new = pending_asid.starts_with("new-") || real_asid != pending_asid;
+    mark_sent_elsewhere(s, computer, pending_asid, token);
+    if let Some(data) = stored_computer(s, computer) {
+        // A Home start's placeholder gives way to the session, with its
+        // message; a session the start was typed in stays.
+        if pending_asid.starts_with("new-") {
+            if let Some(echoes) = drop_placeholder(data, pending_asid) {
+                data.echoes
+                    .entry(real_asid.to_string())
+                    .or_default()
+                    .extend(echoes);
+            }
+        }
+        if new && !data.sessions.iter().any(|i| i.asid.0 == real_asid) {
+            if let Some(stub) = session_stub(real_asid, agent_id, dir, goal) {
+                data.sessions.insert(0, stub);
+            }
+        }
+    }
+    if pending_asid.starts_with("new-") {
+        s.orchestration.enabled_sessions.remove(pending_asid);
+    }
+    if s.cfg.ui.mao.session_overrides.get(real_asid) != Some(&false) {
+        s.orchestration
+            .enabled_sessions
+            .insert(real_asid.to_string());
+        if new {
+            set_session_mao_override(s, real_asid, true);
+        }
+    }
+    s.auto_approve.insert(real_asid.to_string(), true);
+}
+
 pub fn on_gateway_orchestration(
     s: &mut UiState,
     computer: &str,
@@ -720,23 +2044,94 @@ pub fn on_gateway_orchestration(
         actions::on_control_answer(s, computer, press, result);
         return;
     }
+    if let Some(request) = s.orchestration.intake.tickets.remove(&ticket) {
+        on_switch_answer(s, request, result);
+        return;
+    }
+    let out = match s.orchestration.intake.outgoing.remove(&ticket) {
+        Some(out) if out.expired => match late_answer(s, ticket, out, &result) {
+            Some(out) => Some(out),
+            None => return,
+        },
+        other => other,
+    };
+    let out = match out {
+        Some(out) if matches!(out.route, Route::Requirement { .. }) => {
+            on_requirement_answer(s, out, result);
+            return;
+        }
+        other => other,
+    };
     let pending_start = s.orchestration.gateway_start_tokens.remove(&ticket);
+    // A start the gateway refused (409) failed, outright.
+    let refused =
+        pending_start.is_some() && matches!(&result, Ok(a) if a.get("conflict").is_some());
+    let result = match result {
+        Ok(answer) if refused => Err(crate::hub::OrchestrationError {
+            message: answer
+                .pointer("/conflict/code")
+                .and_then(|v| v.as_str())
+                .unwrap_or("conflict")
+                .to_string(),
+            uncertain: false,
+            unsupported: false,
+        }),
+        other => other,
+    };
     let payload = match result {
         Ok(payload) => payload,
         Err(err) => {
-            if let Some((pending_asid, token)) = pending_start {
-                s.echo_submitted(token, false);
-                if s.pending_start.as_ref().is_some_and(|(_, t)| *t == token) {
-                    s.pending_start = None;
+            // A gateway that does not start runs: the message goes as typed,
+            // and so do the next ones there until it reports again.
+            if err.unsupported && pending_start.is_some() {
+                let key = crate::config::normalize_active_computer(computer);
+                let intake = &mut s.orchestration.intake;
+                intake.routing.remove(&key);
+                intake.no_orchestration.insert(key);
+                if let Some(Outgoing {
+                    route: Route::Start { target, .. },
+                    message,
+                    ..
+                }) = out
+                {
+                    send_plain(s, target, message);
                 }
-                if pending_asid.starts_with("new-") {
-                    s.sessions.retain(|item| item.asid.0 != pending_asid);
+                return;
+            }
+            let Some((pending_asid, token)) = pending_start else {
+                return;
+            };
+            match out {
+                // A message typed in a session shows as failed. Its Retry
+                // repeats the request, which may have been taken; after a
+                // refusal it is routed anew.
+                Some(out) if out.route.session().is_some() => {
+                    let asid = pending_asid;
+                    s.echo_submitted(token, false);
+                    let failed = if refused {
+                        Failed::Unsent {
+                            message: out.message,
+                        }
+                    } else {
+                        Failed::Sent(Box::new(out))
+                    };
+                    keep_failed(s, token, &asid, failed);
+                    s.notify(
+                        ToastLevel::Error,
+                        tr(s.cfg.general.language, "Failed to start orchestration"),
+                        Some(err.message),
+                    );
                 }
-                s.notify(
-                    ToastLevel::Error,
-                    tr(s.cfg.general.language, "Failed to start orchestration"),
-                    Some(err.message),
-                );
+                // A start from Home: its text goes back into the Home
+                // composer.
+                out => {
+                    // Refused outright, it is sent anew when started again.
+                    let stash = out
+                        .as_ref()
+                        .filter(|_| !refused)
+                        .and_then(|o| HomeFailed::of(o, None));
+                    fail_home_start(s, &pending_asid, token, stash, Some(err.message));
+                }
             }
             return;
         }
@@ -746,6 +2141,34 @@ pub fn on_gateway_orchestration(
     } else {
         computer
     };
+    // A start's answer belongs to the computer it was sent to.
+    let start_computer = out
+        .as_ref()
+        .map_or_else(|| computer.to_string(), |o| o.computer.clone());
+    if let Some((pending_asid, token)) = pending_start.as_ref() {
+        // How a gateway that routes messages took this one.
+        match payload.get("routed").and_then(|v| v.as_str()) {
+            Some("plain") => {
+                if let Some(Outgoing {
+                    route: Route::Start { target, .. },
+                    message,
+                    ..
+                }) = out
+                {
+                    send_plain(s, target, message);
+                }
+                return;
+            }
+            Some("requirement") => {
+                take_run_view(s, computer, &payload);
+                s.echo_submitted(*token, true);
+                s.echo_rows(pending_asid);
+                s.sync_watch();
+                return;
+            }
+            _ => {}
+        }
+    }
     let mut changed = false;
     let mut newly_reviewing: Vec<(String, String)> = Vec::new();
     if let Some(runs) = payload.get("runs").and_then(|v| v.as_array()) {
@@ -805,7 +2228,8 @@ pub fn on_gateway_orchestration(
             .and_then(|v| v.as_str())
             .filter(|id| !id.is_empty())
             .map(str::to_string);
-        if let Some(ref id) = run_id {
+        let shown = stored_computer(s, &start_computer).is_none();
+        if let (Some(id), true) = (&run_id, shown) {
             s.orchestration.selected_run = Some(id.clone());
         }
         if let Some(real_asid) = coder_asid {
@@ -822,19 +2246,38 @@ pub fn on_gateway_orchestration(
             let goal = payload
                 .pointer("/run/request/goal")
                 .and_then(|v| v.as_str());
-            adopt_gateway_coder_session(s, &pending_asid, token, &real_asid, &agent_id, dir, goal);
+            adopt_gateway_coder_session(
+                s,
+                &start_computer,
+                &pending_asid,
+                token,
+                &real_asid,
+                &agent_id,
+                dir,
+                goal,
+            );
         } else {
             // Gateway accepted the orchestration request, even if the coder session
             // binding is not yet in this response (e.g. LocalHub or async binding).
-            s.echo_submitted(token, true);
-            s.echo_rows(&pending_asid);
-            s.status = "Running…".into();
+            // It is marked on its own computer, shown or not, and its run is
+            // read there.
+            if shown {
+                s.echo_submitted(token, true);
+                s.echo_rows(&pending_asid);
+                s.status = "Running…".into();
+            } else {
+                mark_sent_elsewhere(s, &start_computer, &pending_asid, token);
+            }
             if let Some(id) = run_id {
                 s.orchestration
                     .pending_start_runs
                     .insert(id.clone(), (pending_asid, token));
-                if !runs_arrive_live(s) {
-                    request_gateway_read(s, &id);
+                let live = s
+                    .orchestration
+                    .live_computers
+                    .contains(&crate::config::normalize_active_computer(&start_computer));
+                if !live {
+                    send_gateway_read(s, start_computer.clone(), &id);
                 }
             }
             s.sync_watch();
@@ -845,6 +2288,7 @@ pub fn on_gateway_orchestration(
     // delivers the canonical coder_asid.
     struct DeferredCoderAdoption {
         run_id: String,
+        computer: String,
         pending_asid: String,
         token: u64,
         real_asid: String,
@@ -863,6 +2307,7 @@ pub fn on_gateway_orchestration(
             }
             Some(DeferredCoderAdoption {
                 run_id: run_id.clone(),
+                computer: run.computer.clone(),
                 pending_asid: pending_asid.clone(),
                 token: *token,
                 real_asid: run.coder_asid.clone(),
@@ -876,6 +2321,7 @@ pub fn on_gateway_orchestration(
         s.orchestration.pending_start_runs.remove(&item.run_id);
         adopt_gateway_coder_session(
             s,
+            &item.computer,
             &item.pending_asid,
             item.token,
             &item.real_asid,
@@ -898,7 +2344,10 @@ pub fn on_gateway_orchestration(
 
     if changed {
         s.orchestration.runs.sort_by_key(|r| r.created_ms);
-        if s.orchestration.selected_run.is_none() {
+        // Another computer's answer selects nothing on this one.
+        let shown = crate::config::normalize_active_computer(computer)
+            == crate::config::normalize_active_computer(s.current_computer());
+        if shown && s.orchestration.selected_run.is_none() {
             s.orchestration.selected_run = s.orchestration.runs.last().map(|r| r.id.clone());
         }
         s.sync_watch();

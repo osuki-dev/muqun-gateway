@@ -1077,7 +1077,19 @@ impl Core {
             let core = self.clone();
             let ev_ctx = ctx.clone();
             let task = tokio::spawn(ev_ctx.scope(async move {
-                core.events().await;
+                // Every computer this Desktop connects to reports what its
+                // gateway offers, not only the one shown. The task lasts as
+                // long as its events do.
+                let reports = async {
+                    if let Some(feed) = core.hub.orchestration_feed() {
+                        core.clone().capability_reports(feed.capabilities).await;
+                    }
+                    std::future::pending::<()>().await;
+                };
+                tokio::select! {
+                    () = core.clone().events() => {}
+                    () = reports => {}
+                }
             }));
             if let Some(entry) = self.secondary_states.lock().unwrap().get_mut(&target) {
                 if entry.generation == ctx.generation {
@@ -1184,7 +1196,8 @@ impl Core {
             };
             let orchestration_events = async {
                 if let Some(feed) = core.hub.orchestration_feed() {
-                    core.clone().orchestration_events(feed).await;
+                    let reports = core.clone().capability_reports(feed.capabilities.clone());
+                    tokio::join!(core.clone().orchestration_events(feed), reports);
                 }
             };
             let link_events = async {
@@ -4421,6 +4434,29 @@ impl Core {
         }
     }
 
+    /// Tell the UI what the gateway of this connection offers, at each
+    /// connect of its event socket and whenever this subscription starts.
+    async fn capability_reports(
+        self: Arc<Self>,
+        mut reports: tokio::sync::watch::Receiver<Option<crate::hub::CapabilityReport>>,
+    ) {
+        let computer = crate::hub::connection_origin()
+            .map(|(computer, _)| computer)
+            .unwrap_or_default();
+        loop {
+            if let Some(report) = reports.borrow_and_update().clone() {
+                self.inbox.push(Update::GatewayCapabilities {
+                    computer: computer.clone(),
+                    connection: report.connection,
+                    capabilities: report.capabilities,
+                });
+            }
+            if reports.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     /// Follow the hub's run changes: each changed run goes where a
     /// `GET /api/orchestrations/{id}` answer goes; subscribing, a resync or a
     /// lag asks for the list again.
@@ -6183,6 +6219,8 @@ mod tests {
         link: watch::Sender<Option<String>>,
         /// The orchestration requests this gateway was sent.
         orchestrated: Mutex<Vec<crate::hub::OrchestrationRequest>>,
+        /// When set, the fake has a gateway that reports these capabilities.
+        capabilities: Mutex<Option<watch::Sender<Option<crate::hub::CapabilityReport>>>>,
     }
 
     /// How the fake gateway misbehaves.
@@ -6212,6 +6250,7 @@ mod tests {
                 faults: Mutex::default(),
                 link: watch::channel(None).0,
                 orchestrated: Mutex::default(),
+                capabilities: Mutex::new(None),
             })
         }
 
@@ -6784,6 +6823,14 @@ mod tests {
         }
         fn link(&self) -> Option<tokio::sync::watch::Receiver<Option<String>>> {
             Some(self.link.subscribe())
+        }
+        fn orchestration_feed(&self) -> Option<crate::hub::OrchestrationFeed> {
+            let capabilities = self.capabilities.lock().unwrap().as_ref()?.subscribe();
+            Some(crate::hub::OrchestrationFeed {
+                live: watch::channel(false).1,
+                events: broadcast::channel(4).1,
+                capabilities,
+            })
         }
     }
 
@@ -7607,6 +7654,112 @@ mod tests {
             .expect("ok")
             .expect("non-empty diff");
         assert!(gen_only.contains("generated-noise-hunk"));
+    }
+
+    #[tokio::test]
+    async fn a_secondary_computers_report_releases_the_message_held_for_it() {
+        let local_dyn: Arc<dyn crate::hub::SessionHub> = quiet_fake_hub();
+        let mini = quiet_fake_hub();
+        let report = watch::channel(Some(crate::hub::CapabilityReport {
+            connection: 9001,
+            capabilities: vec!["agent_orchestration_intake_v1".into()],
+        }))
+        .0;
+        *mini.capabilities.lock().unwrap() = Some(report.clone());
+        let mini_dyn: Arc<dyn crate::hub::SessionHub> = mini;
+        let inbox = Arc::new(Inbox::new());
+        let cfg = DesktopConfig {
+            current_computer: "local".into(),
+            ..Default::default()
+        };
+        let config_store = ConfigStore::new(PathBuf::new(), cfg.clone());
+        let ephemeral_sessions = Arc::new(Mutex::new(EphemeralSessions::default()));
+        let fleet = Arc::new(super::super::fleet_attention::Fleet::with_ephemeral(
+            ephemeral_sessions.clone(),
+        ));
+        fleet.insert("mini".into(), mini_dyn, inbox.clone(), &config_store);
+        let hub = DynamicHub::new(local_dyn.clone());
+        let core = Arc::new(Core {
+            connection: Mutex::new(hub.connection("local".into(), 1)),
+            local_hub: Some(local_dyn),
+            fleet,
+            ephemeral_sessions,
+            connection_generation: AtomicU64::new(1),
+            connected: std::sync::atomic::AtomicBool::new(true),
+            subscriptions: Mutex::new(Vec::new()),
+            hub,
+            inbox: inbox.clone(),
+            config: config_store,
+            state: Mutex::new((1, Arc::new(ConnectionState::default()))),
+            secondary_states: Mutex::new(HashMap::new()),
+            session_computers: Mutex::new(HashMap::new()),
+            completions: watch::channel(None).0,
+            edits: watch::channel(0).0,
+            remote_poll_epochs: Mutex::new(HashMap::new()),
+        });
+
+        // This computer is shown; a Shepherd message is typed in a session
+        // of "mini", whose gateway has not reported yet: it is held.
+        let (tx, mut rx) = crate::model::commands::channel();
+        let mut ui = crate::ui::UiState::new(tx);
+        ui.demo = false;
+        ui.hub_label = "This computer".into();
+        ui.cfg = cfg;
+        let mut session = fake_session_info("mini-1", "claude", AgentSessionStatus::Idle);
+        session.directory = Some("/tmp/repo".into());
+        ui.apply_updates(vec![Update::FleetSessions {
+            computer: "mini".into(),
+            sessions: vec![session],
+        }]);
+        while rx.try_recv().is_ok() {}
+        let message = crate::ui::orchestration::ShepherdMessage::new(
+            77,
+            "add a retry to the upload".into(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        assert!(crate::ui::orchestration::submit_shepherd_message(
+            &mut ui, "mini-1", message, false
+        ));
+        let orchestration_sent = |rx: &mut crate::model::commands::CommandReceiver| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|c| match c {
+                    Command::Orchestration {
+                        computer,
+                        request: crate::hub::OrchestrationRequest::Start(body),
+                        ..
+                    } => Some((computer, body)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(orchestration_sent(&mut rx).is_empty());
+
+        // "mini" is connected as a secondary computer: its report reaches
+        // the UI under its own name and the message goes to its gateway.
+        core.ensure_secondary_context("mini")
+            .await
+            .expect("mini connects");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut heard = false;
+        while !heard && tokio::time::Instant::now() < deadline {
+            let batch = inbox.take();
+            heard = batch.iter().any(|u| {
+                matches!(u, Update::GatewayCapabilities { computer, connection: 9001, .. }
+                    if computer == "mini")
+            });
+            ui.apply_updates(batch);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(heard, "mini's report was not heard as mini's");
+        let starts = orchestration_sent(&mut rx);
+        let [(computer, body)] = starts.as_slice() else {
+            panic!("expected one start, got {starts:?}");
+        };
+        assert_eq!(computer, "mini");
+        assert_eq!(body["goal"], "add a retry to the upload");
+        drop(report);
     }
 
     #[tokio::test]

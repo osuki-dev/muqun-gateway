@@ -159,6 +159,14 @@ pub enum Update {
         computer: String,
         live: bool,
     },
+    /// What `computer`'s gateway offers, read at a connect of its event
+    /// socket (`connection` tells that connect from a later one); heard
+    /// again whenever a subscription to that computer starts.
+    GatewayCapabilities {
+        computer: String,
+        connection: u64,
+        capabilities: Vec<String>,
+    },
     /// The answer to a Shepherd settings request. It reaches the UI whatever
     /// computer is shown and from any connection, so a request in flight
     /// always settles.
@@ -554,6 +562,7 @@ impl Inbox {
                     | Update::RemoteComputerInspected { .. }
                     | Update::RemoteComputerAction { .. }
                     | Update::OrchestrationSettingsAnswer { .. }
+                    | Update::GatewayCapabilities { .. }
                     | Update::FileProbed { .. }
                     | Update::ComputerPicture { .. }
                     | Update::ComputerFileLoaded { .. }

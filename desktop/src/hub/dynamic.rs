@@ -82,6 +82,7 @@ pub struct DynamicHub {
     task_forward_abort: Mutex<Option<tokio::task::AbortHandle>>,
     orchestration_events: broadcast::Sender<OrchestrationHubEvent>,
     orchestration_live: watch::Sender<bool>,
+    orchestration_capabilities: watch::Sender<Option<crate::hub::CapabilityReport>>,
     orchestration_forward_abort: Mutex<Option<tokio::task::AbortHandle>>,
     link: watch::Sender<Option<String>>,
     link_forward_abort: Mutex<Option<tokio::task::AbortHandle>>,
@@ -106,6 +107,7 @@ impl DynamicHub {
             task_forward_abort: Mutex::new(None),
             orchestration_events: broadcast::channel(EVENT_CAPACITY).0,
             orchestration_live: watch::channel(false).0,
+            orchestration_capabilities: watch::channel(None).0,
             orchestration_forward_abort: Mutex::new(None),
             link: watch::channel(None).0,
             link_forward_abort: Mutex::new(None),
@@ -145,14 +147,20 @@ impl DynamicHub {
             *self.task_forward_abort.lock().unwrap() = Some(task2.abort_handle());
         }
         if let Some(feed) = hub.orchestration_feed() {
+            // The new hub's report replaces the old one's now, so it is never
+            // heard as this hub's.
+            self.orchestration_capabilities
+                .send_replace(feed.capabilities.borrow().clone());
             let task = tokio::spawn(forward_orchestrations(
                 feed,
                 self.orchestration_events.clone(),
                 self.orchestration_live.clone(),
+                self.orchestration_capabilities.clone(),
             ));
             *self.orchestration_forward_abort.lock().unwrap() = Some(task.abort_handle());
         } else {
             self.orchestration_live.send_replace(false);
+            self.orchestration_capabilities.send_replace(None);
         }
         if let Some(mut link) = hub.link() {
             self.link.send_replace(link.borrow_and_update().clone());
@@ -225,10 +233,18 @@ async fn forward_orchestrations(
     mut feed: OrchestrationFeed,
     tx: broadcast::Sender<OrchestrationHubEvent>,
     live: watch::Sender<bool>,
+    capabilities: watch::Sender<Option<crate::hub::CapabilityReport>>,
 ) {
     live.send_replace(*feed.live.borrow_and_update());
+    capabilities.send_replace(feed.capabilities.borrow_and_update().clone());
     loop {
         tokio::select! {
+            changed = feed.capabilities.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                capabilities.send_replace(feed.capabilities.borrow_and_update().clone());
+            }
             changed = feed.live.changed() => {
                 if changed.is_err() {
                     return;
@@ -962,6 +978,7 @@ impl SessionHub for DynamicHub {
         Some(OrchestrationFeed {
             live: self.orchestration_live.subscribe(),
             events: self.orchestration_events.subscribe(),
+            capabilities: self.orchestration_capabilities.subscribe(),
         })
     }
 }

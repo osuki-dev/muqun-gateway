@@ -385,10 +385,34 @@ pub fn is_session_mao_enabled(s: &UiState, asid: &str) -> bool {
     }
 }
 
+/// Change the switch of `asid` here: kept locally, and sent to the gateway
+/// of its computer when that gateway keeps switches.
 pub(super) fn set_session_mao_override(s: &mut UiState, asid: &str, enabled: bool) {
     if asid.is_empty() || asid.starts_with("new-") {
         return;
     }
+    keep_session_switch(s, asid, enabled);
+    write_session_switch(s, asid, enabled);
+}
+
+/// A switch value heard from a gateway: kept locally, never sent back.
+pub(super) fn store_session_switch(s: &mut UiState, asid: &str, enabled: bool) {
+    if asid.is_empty() || asid.starts_with("new-") {
+        return;
+    }
+    if enabled {
+        s.orchestration.enabled_sessions.insert(asid.to_string());
+    } else {
+        s.orchestration.enabled_sessions.remove(asid);
+    }
+    if s.cfg.ui.mao.session_overrides.get(asid) != Some(&enabled) {
+        keep_session_switch(s, asid, enabled);
+    }
+}
+
+/// The local copy of the per-session switches: the value for a gateway that
+/// keeps none, and for when the gateway cannot be reached.
+fn keep_session_switch(s: &mut UiState, asid: &str, enabled: bool) {
     let mut next = s.cfg.ui.mao.clone();
     next.session_overrides.insert(asid.to_string(), enabled);
     while next.session_overrides.len() > 256 {
@@ -415,31 +439,12 @@ pub fn is_slot_enabled(s: &UiState, slot: Slot) -> bool {
     }
 }
 
-fn ensure_default_reviewer_prefs(s: &mut UiState, slot: Slot) {
-    let coder = active_coder_agent(s, slot);
-    let role = effective_reviewer(s, &coder);
-    ensure_reviewer_catalog(s, &role.agent);
-    if s.cfg.ui.mao.reviewer.is_none() {
-        let mut next = s.cfg.ui.mao.clone();
-        next.reviewer = Some(MaoRoleConfig {
-            agent: role.agent,
-            model: role.model,
-            machine: role.machine,
-        });
-        save_mao_prefs(s, next);
-    }
-}
-
 pub(super) fn toggle_enabled(s: &mut UiState, slot: Slot) {
     match slot {
         Slot::Start => {
             let mut next = s.cfg.ui.mao.clone();
             next.enabled = !next.enabled;
-            let enabling = next.enabled;
             save_mao_prefs(s, next);
-            if enabling {
-                ensure_default_reviewer_prefs(s, Slot::Start);
-            }
         }
         Slot::Session => {
             let Some(asid) = s.selected.clone() else {
@@ -449,7 +454,6 @@ pub(super) fn toggle_enabled(s: &mut UiState, slot: Slot) {
             if next_on {
                 s.orchestration.enabled_sessions.insert(asid.clone());
                 set_session_mao_override(s, &asid, true);
-                ensure_default_reviewer_prefs(s, Slot::Session);
                 if !asid.starts_with("new-") {
                     s.auto_approve.insert(asid.clone(), true);
                     s.send(Command::Compose(

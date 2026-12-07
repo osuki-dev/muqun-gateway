@@ -577,6 +577,7 @@ pub struct View {
     pub bots: bots::Bots,
     /// Commands sent for run buttons, by ticket, until their answer.
     pub control_tickets: HashMap<u64, actions::ControlPress>,
+    pub intake: Intake,
 }
 
 fn runs_state_path() -> Option<PathBuf> {
@@ -692,6 +693,7 @@ impl Default for View {
             dismissed_quota_banners: HashSet::new(),
             bots: Default::default(),
             control_tickets: HashMap::new(),
+            intake: Intake::default(),
         }
     }
 }
@@ -1013,10 +1015,6 @@ pub fn effective_reviewer_for(s: &UiState, coder_agent: &str, asid: Option<&str>
         model: default_model,
         machine: None,
     }
-}
-
-pub fn effective_reviewer(s: &UiState, coder_agent: &str) -> MaoRole {
-    effective_reviewer_for(s, coder_agent, None)
 }
 
 fn catalog_for_agent<'a>(s: &'a UiState, agent_id: &str) -> Option<&'a Arc<CatalogView>> {

@@ -646,6 +646,18 @@ pub enum OrchestrationHubEvent {
 pub struct OrchestrationFeed {
     pub live: tokio::sync::watch::Receiver<bool>,
     pub events: broadcast::Receiver<OrchestrationHubEvent>,
+    /// The gateway's capabilities (`GET /api/meta`), read anew at every
+    /// connect of its event socket; `None` until read.
+    pub capabilities: tokio::sync::watch::Receiver<Option<CapabilityReport>>,
+}
+
+/// A gateway's capabilities as read at one connect of its event socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityReport {
+    /// Unique to that connect among all hubs of this process, so a report
+    /// heard again (a new subscription) is told from a new connect.
+    pub connection: u64,
+    pub capabilities: Vec<String>,
 }
 
 /// One `GET /api/search` request (`docs/session-search.md`).

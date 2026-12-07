@@ -370,7 +370,7 @@ impl UiState {
     }
 
     /// Send a failed echo again, as it was.
-    fn retry_echo(&mut self, asid: &str, token: u64) {
+    pub(super) fn retry_echo(&mut self, asid: &str, token: u64) {
         let busy = self.session_busy(asid);
         let default_mode = default_busy_delivery(
             self.session_by_id(asid)
@@ -400,6 +400,11 @@ impl UiState {
         echo.at = Instant::now();
         let (text, files) = (echo.text.clone(), echo.files.clone());
         self.echo_rev += 1;
+        // A Shepherd message goes back through its gateway, which may have
+        // taken it already.
+        if super::orchestration::retry_shepherd_message(self, asid, token, next) {
+            return;
+        }
         self.send(Command::Compose(ComposeCommand::Submit {
             token: next,
             target: Target::Session(AgentSessionId(asid.to_string())),

@@ -1228,6 +1228,7 @@ impl UiState {
         let term = self.poll_terminal(t, tx);
         let search = self.poll_search(tx);
         let echoes = self.poll_echoes(tx);
+        orchestration::poll_unanswered(self, tx);
         self.poll_local_invite(tx)
             | self.poll_splash(t, tx)
             | voice
@@ -5571,6 +5572,16 @@ impl UiState {
                 Update::OrchestrationFeed { computer, live } => {
                     orchestration::on_gateway_feed(self, &computer, live)
                 }
+                Update::GatewayCapabilities {
+                    computer,
+                    connection,
+                    capabilities,
+                } => orchestration::note_gateway_capabilities(
+                    self,
+                    &computer,
+                    connection,
+                    &capabilities,
+                ),
                 Update::OrchestrationSettings { computer, settings } => {
                     orchestration::on_gateway_settings(self, &computer, settings)
                 }

@@ -250,6 +250,8 @@ pub struct RemoteHub {
     /// Whether the socket asked for `orchestration` frames
     /// (`agent_orchestration_events_v1`); until then runs are polled.
     orchestration_live: tokio::sync::watch::Sender<bool>,
+    /// The capabilities read at the latest event socket connect.
+    orchestration_capabilities: tokio::sync::watch::Sender<Option<super::CapabilityReport>>,
     /// Per session, the cursor of the next older history page.
     cursors: Mutex<HashMap<String, String>>,
     /// `capabilities` of `GET /api/meta`, and when they were read.
@@ -368,6 +370,7 @@ impl RemoteHub {
             task_events: broadcast::channel(EVENT_CAPACITY).0,
             orchestration_events: broadcast::channel(EVENT_CAPACITY).0,
             orchestration_live: tokio::sync::watch::channel(false).0,
+            orchestration_capabilities: tokio::sync::watch::channel(None).0,
             cursors: Mutex::new(HashMap::new()),
             capabilities: Mutex::new(None),
             link: tokio::sync::watch::channel(None).0,
@@ -3117,6 +3120,7 @@ impl SessionHub for RemoteHub {
         Some(OrchestrationFeed {
             live: self.orchestration_live.subscribe(),
             events: self.orchestration_events.subscribe(),
+            capabilities: self.orchestration_capabilities.subscribe(),
         })
     }
 }
@@ -4030,6 +4034,40 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
+/// The waits before each read of the capabilities at a connect: at once,
+/// then after a failure 2 s, 5 s and every 15 s.
+const CAPABILITY_READ_WAITS: &[Duration] = &[
+    Duration::ZERO,
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+];
+
+/// Read the gateway's capabilities until a read succeeds, waiting
+/// `waits` before each try (the last wait repeats), and report them for
+/// this connect, so the UI hears an upgrade or a downgrade with the
+/// connect itself. Runs while the connection does: it is dropped with it.
+async fn report_capabilities(hub: &RemoteHub, waits: &[Duration]) -> Vec<String> {
+    static CONNECTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let last = waits.last().copied().unwrap_or(Duration::from_secs(15));
+    let mut waits = waits.iter().copied().chain(std::iter::repeat(last));
+    loop {
+        tokio::time::sleep(waits.next().unwrap_or(last)).await;
+        let read = tokio::time::timeout(CONNECT_CAPABILITIES_TIMEOUT, hub.read_capabilities())
+            .await
+            .ok()
+            .and_then(Result::ok);
+        if let Some(list) = read {
+            hub.orchestration_capabilities
+                .send_replace(Some(super::CapabilityReport {
+                    connection: CONNECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                    capabilities: list.clone(),
+                }));
+            return list;
+        }
+    }
+}
+
 async fn run_socket(
     hub: Arc<RemoteHub>,
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
@@ -4056,11 +4094,8 @@ async fn run_socket(
     let mut capabilities = Some(AbortOnDrop(tokio::spawn({
         let hub = hub.clone();
         async move {
-            tokio::time::timeout(CONNECT_CAPABILITIES_TIMEOUT, hub.read_capabilities())
-                .await
-                .is_ok_and(|read| {
-                    read.is_ok_and(|list| list.iter().any(|c| c == ORCHESTRATION_EVENTS_CAPABILITY))
-                })
+            let list = report_capabilities(&hub, CAPABILITY_READ_WAITS).await;
+            list.iter().any(|c| c == ORCHESTRATION_EVENTS_CAPABILITY)
         }
     })));
 
@@ -5031,6 +5066,44 @@ mod tests {
             generation: 1,
             hub,
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_capability_read_is_read_again_and_then_reported() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub = RemoteHub::client(
+            LocalGateway {
+                url: format!("http://{}", listener.local_addr().unwrap()),
+                token: "test-token".into(),
+                device_id: None,
+                transport_key: None,
+            },
+            reqwest::redirect::Policy::default(),
+        )
+        .unwrap();
+        let server = tokio::spawn(answer_http(
+            listener,
+            vec![
+                (500, json!({"error": "starting"})),
+                (
+                    200,
+                    json!({"capabilities": ["agent_orchestration_intake_v1"]}),
+                ),
+            ],
+        ));
+        let mut reports = hub.orchestration_feed().unwrap().capabilities;
+
+        let waits = [Duration::ZERO, Duration::from_millis(10)];
+        let list = report_capabilities(&hub, &waits).await;
+
+        assert_eq!(list, ["agent_orchestration_intake_v1"]);
+        assert_eq!(
+            server.await.unwrap().len(),
+            2,
+            "read once more after the failure"
+        );
+        let report = reports.borrow_and_update().clone().expect("a report");
+        assert_eq!(report.capabilities, list);
     }
 
     #[tokio::test]
