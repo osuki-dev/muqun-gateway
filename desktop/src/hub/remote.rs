@@ -1049,14 +1049,27 @@ impl SessionHub for RemoteHub {
                         super::CallMethod::Post => Method::POST,
                         super::CallMethod::Put => Method::PUT,
                     };
+                    let parts: Vec<&str> = path.split('/').collect();
+                    if path.contains(['?', '#'])
+                        || parts.iter().any(|part| matches!(*part, "" | "." | ".."))
+                    {
+                        return Err(HubError::Agent(AgentError::InvalidRequest(format!(
+                            "Not an orchestration path: {path}"
+                        ))));
+                    }
                     let mut segments = vec!["api", "orchestrations"];
-                    segments.extend(path.split('/').filter(|part| !part.is_empty()));
+                    segments.extend(parts);
                     let (status, json, text) =
                         self.call_raw_json(method, &segments, &[], body).await?;
                     if (200..300).contains(&status) {
                         Ok(json)
                     } else if status == 409 {
                         Ok(json!({ "conflict": json }))
+                    } else if matches!(status, 404 | 405) && !json.is_object() {
+                        // A gateway without this route answers it bare.
+                        Err(HubError::Agent(AgentError::Unsupported(
+                            "This Gateway needs the orchestration control update".into(),
+                        )))
                     } else {
                         Err(map_error(status, &json, "", &text))
                     }
@@ -5110,24 +5123,87 @@ mod tests {
                 ),
                 (200, paused.clone()),
                 (409, stored.clone()),
+                (200, json!({"asid": "a1", "enabled": null})),
+                (200, json!({"asid": "a1", "enabled": true})),
             ],
         ));
         let body = json!({"mode": "freeze"});
-        let pause = || {
+        let call = |method, path: &str, body: Option<Value>| {
             ctx.clone().scope(
                 ctx.hub
                     .orchestration(crate::hub::OrchestrationRequest::Call {
-                        method: crate::hub::CallMethod::Post,
-                        path: "o_1/pause".into(),
-                        body: Some(body.clone()),
+                        method,
+                        path: path.into(),
+                        body,
                     }),
+            )
+        };
+        let pause = || {
+            call(
+                crate::hub::CallMethod::Post,
+                "o_1/pause",
+                Some(body.clone()),
             )
         };
         assert_eq!(pause().await.unwrap(), paused);
         assert_eq!(pause().await.unwrap(), json!({ "conflict": stored }));
+        call(crate::hub::CallMethod::Get, "sessions/a1", None)
+            .await
+            .unwrap();
+        let enable = json!({"enabled": true});
+        call(
+            crate::hub::CallMethod::Put,
+            "sessions/a1",
+            Some(enable.clone()),
+        )
+        .await
+        .unwrap();
         let seen = server.await.unwrap();
         assert!(seen[1].0.starts_with("POST /api/orchestrations/o_1/pause "));
         assert_eq!(serde_json::from_str::<Value>(&seen[1].1).unwrap(), body);
+        assert!(seen[3]
+            .0
+            .starts_with("GET /api/orchestrations/sessions/a1 "));
+        assert!(seen[3].1.is_empty());
+        assert!(seen[4]
+            .0
+            .starts_with("PUT /api/orchestrations/sessions/a1 "));
+        assert_eq!(serde_json::from_str::<Value>(&seen[4].1).unwrap(), enable);
+    }
+
+    #[tokio::test]
+    async fn a_call_to_a_gateway_without_the_route_is_unsupported_and_a_bad_path_is_refused() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctx = settings_client(&listener);
+        let server = tokio::spawn(answer_http(
+            listener,
+            vec![
+                (
+                    200,
+                    json!({"capabilities": ["agent_orchestration_preview_v1"]}),
+                ),
+                (404, Value::Null),
+            ],
+        ));
+        let call = |path: &str| {
+            ctx.clone().scope(
+                ctx.hub
+                    .orchestration(crate::hub::OrchestrationRequest::Call {
+                        method: crate::hub::CallMethod::Post,
+                        path: path.into(),
+                        body: None,
+                    }),
+            )
+        };
+        assert!(matches!(
+            call("o_1/pause").await,
+            Err(HubError::Agent(AgentError::Unsupported(_)))
+        ));
+        assert!(matches!(
+            call("o_1/../settings").await,
+            Err(HubError::Agent(AgentError::InvalidRequest(_)))
+        ));
+        assert_eq!(server.await.unwrap().len(), 2);
     }
 
     #[tokio::test]
