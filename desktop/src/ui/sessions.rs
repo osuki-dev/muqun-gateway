@@ -1128,21 +1128,28 @@ enum ComputerLink {
     Paired,
 }
 
-/// How a computer's link is doing, from state already in memory (no read).
-/// The shown computer's own hub link wins: the peer list copies a remote's
-/// `self` entry as reachable whether or not it answers. Any other computer is
-/// known only through the peer list; a paired one missing there is `Paired`.
+/// How a computer's link is doing, from state already in memory (no read):
+/// the Desktop's own connection to it first (a computer still connecting is
+/// `Paired`, not `Online`), then the gateway's peer list for a computer the
+/// Desktop has no connection to.
 fn computer_link(s: &UiState, id: &str) -> ComputerLink {
-    let shown = s.current_computer() == id
-        || (matches!(id, "local" | "self")
-            && !UiState::is_remote_computer_id(s.current_computer()));
+    use crate::model::fleet_attention::LinkState;
+    let local = matches!(id, "local" | "self");
+    let key = if local { "local" } else { id };
+    let shown = s.current_computer() == key;
     if shown && s.hub_down.is_some() {
         return ComputerLink::Offline;
+    }
+    match s.computer_links.get(key) {
+        Some(LinkState::Up) => return ComputerLink::Online,
+        Some(LinkState::Down) => return ComputerLink::Offline,
+        Some(LinkState::Connecting) => return ComputerLink::Paired,
+        None => {}
     }
     match s.peer_by_id(id).map(|p| p.reachable) {
         Some(true) => ComputerLink::Online,
         Some(false) => ComputerLink::Offline,
-        None if shown => ComputerLink::Online,
+        None if local => ComputerLink::Online,
         None => ComputerLink::Paired,
     }
 }
@@ -1257,14 +1264,14 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         if !observed && !is_paired {
             continue;
         }
-        let desc = if link == ComputerLink::Paired {
-            super::copy::tr(language, "Paired")
-        } else if link == ComputerLink::Offline {
+        let desc = if link == ComputerLink::Offline {
             super::copy::tr(language, "Offline")
+        } else if local {
+            super::copy::tr(language, "This computer")
+        } else if link == ComputerLink::Paired {
+            super::copy::tr(language, "Paired")
         } else if !is_paired {
             super::copy::tr(language, "Unpaired · Click to link")
-        } else if cid == "local" || cid == "self" {
-            super::copy::tr(language, "This computer")
         } else {
             super::copy::tr(language, "Online")
         };
@@ -1874,6 +1881,7 @@ mod tests {
 
     #[test]
     fn the_chooser_tells_a_connected_from_an_unreachable_computer() {
+        use crate::model::fleet_attention::LinkState;
         use crate::model::inbox::Update;
         let (tx, _rx) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
@@ -1888,14 +1896,27 @@ mod tests {
                 },
             );
         }
+        let link = |computer: &str, state| Update::FleetLink {
+            computer: computer.into(),
+            state,
+        };
         s.switch_computer("srv-mini".into());
-
+        s.apply_updates(vec![
+            link("srv-mini", LinkState::Up),
+            link("srv-lab", LinkState::Down),
+        ]);
+        assert_eq!(computer_link(&s, "srv-mini"), ComputerLink::Online);
+        // A computer that is not the shown one has its own connection.
+        assert_eq!(computer_link(&s, "srv-lab"), ComputerLink::Offline);
         s.apply_updates(vec![Update::HubLink(Some("connection refused".into()))]);
         assert_eq!(computer_link(&s, "srv-mini"), ComputerLink::Offline);
-        s.apply_updates(vec![Update::HubLink(None)]);
-        assert_eq!(computer_link(&s, "srv-mini"), ComputerLink::Online);
-        // Nothing in memory says how a paired computer that is not shown is doing.
+
+        // Just switched: still connecting is not Online, until it is up.
+        s.apply_updates(vec![link("srv-lab", LinkState::Connecting)]);
+        s.switch_computer("srv-lab".into());
         assert_eq!(computer_link(&s, "srv-lab"), ComputerLink::Paired);
+        s.apply_updates(vec![link("srv-lab", LinkState::Up)]);
+        assert_eq!(computer_link(&s, "srv-lab"), ComputerLink::Online);
     }
 
     #[test]

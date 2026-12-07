@@ -26,6 +26,32 @@ impl Pending {
     }
 }
 
+/// How the Desktop's own connection to one computer is doing, as its hub
+/// already knows it: `Connecting` until the event socket is first up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkState {
+    Connecting,
+    Up,
+    Down,
+}
+
+/// The next change of a hub's link watch; pending forever without one.
+async fn link_changed(
+    link: &mut Option<tokio::sync::watch::Receiver<Option<String>>>,
+) -> Option<LinkState> {
+    let Some(rx) = link.as_mut() else {
+        return std::future::pending().await;
+    };
+    if rx.changed().await.is_err() {
+        *link = None;
+        return None;
+    }
+    Some(match *rx.borrow_and_update() {
+        Some(_) => LinkState::Down,
+        None => LinkState::Up,
+    })
+}
+
 pub fn notice_key(computer: &str, asid: &str) -> String {
     serde_json::to_string(&(computer, asid)).unwrap()
 }
@@ -459,6 +485,27 @@ async fn watch(
     ephemeral: Arc<Mutex<super::projection::EphemeralSessions>>,
 ) {
     let mut events = hub.events();
+    // The link is pushed only when it changes; nothing here reads the network.
+    let mut link = hub.link();
+    let mut link_state = link.as_mut().map(|rx| match *rx.borrow_and_update() {
+        Some(_) => LinkState::Down,
+        None => LinkState::Connecting,
+    });
+    let set_link = |state: &mut Option<LinkState>, next: LinkState| {
+        if *state != Some(next) {
+            *state = Some(next);
+            inbox.push(Update::FleetLink {
+                computer: computer.clone(),
+                state: next,
+            });
+        }
+    };
+    if let Some(state) = link_state {
+        inbox.push(Update::FleetLink {
+            computer: computer.clone(),
+            state,
+        });
+    }
     let mut ledger = Ledger::default();
     let (tx, mut snapshots) = tokio::sync::mpsc::channel(8);
     let mut epoch = 0;
@@ -492,6 +539,9 @@ async fn watch(
                         resync = true;
                         sessions_dirty = true;
                         if reason == "connected" {
+                            if link_state.is_some() {
+                                set_link(&mut link_state, LinkState::Up);
+                            }
                             read.abort();
                             epoch += 1;
                             ledger.seq.clear();
@@ -518,7 +568,12 @@ async fn watch(
                     return;
                 }
             },
+            Some(next) = link_changed(&mut link) => set_link(&mut link_state, next),
             Some(result) = snapshots.recv() => {
+                // It answered a read: a link still connecting is up.
+                if link_state == Some(LinkState::Connecting) {
+                    set_link(&mut link_state, LinkState::Up);
+                }
                 if result.epoch != epoch { continue; }
                 if let Some(mut batch) = result.snapshots {
                     {

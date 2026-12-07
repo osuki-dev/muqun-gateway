@@ -705,6 +705,8 @@ pub struct UiState {
     pub jump: Option<search::PendingJump>,
     /// Why the link to the gateway is down, while it is.
     pub hub_down: Option<String>,
+    /// The Desktop's own connection to each computer of the fleet.
+    pub computer_links: HashMap<String, crate::model::fleet_attention::LinkState>,
     /// When gaining window focus last asked the core to check the connection.
     connection_checked_at: Option<std::time::Instant>,
     /// Inline rename of a session row (its asid and computer) and the text being typed.
@@ -1034,6 +1036,7 @@ impl UiState {
             content: Default::default(),
             jump: None,
             hub_down: None,
+            computer_links: HashMap::new(),
             connection_checked_at: None,
             rename_asid: None,
             rename_computer: None,
@@ -5441,6 +5444,10 @@ impl UiState {
                         continue;
                     }
                     self.toast(format!("{} · {}", self.computer_name(&computer), copy::tr(self.cfg.general.language, "Gateway update required")), Some(copy::tr(self.cfg.general.language, "Update this computer’s Gateway to recover approvals and questions after reconnecting. Live requests still appear.")));
+                }
+                Update::FleetLink { computer, state } => {
+                    let computer = crate::config::normalize_active_computer(&computer);
+                    self.computer_links.insert(computer, state);
                 }
                 Update::FleetSessions { computer, sessions } => {
                     let computer = crate::config::normalize_active_computer(&computer);
