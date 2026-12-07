@@ -152,12 +152,20 @@ pub(crate) struct HistoryRequest {
     pub request_id: String,
     pub asid: String,
     pub operation: String,
-    #[serde(default)]
+    pub limit: Option<usize>,
+    pub if_seq: Option<u64>,
+    #[serde(default, deserialize_with = "super::routes::deserialize_bool_param")]
+    pub retained: bool,
+    #[serde(default, deserialize_with = "super::routes::deserialize_bool_param")]
     pub refresh: bool,
+    #[serde(default, deserialize_with = "super::routes::deserialize_bool_param")]
+    pub grouped: bool,
     #[serde(default)]
     pub after: u64,
     #[serde(default)]
     pub cursor: Option<String>,
+    #[serde(default)]
+    pub group_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -210,12 +218,16 @@ impl ClientFrame {
                 validate_asid(&request.asid)?;
                 validate_asid(&request.request_id)?;
                 if request.request_id.len() > 128
-                    || !["snapshot", "earlier", "delta", "window", "page"]
+                    || !["snapshot", "earlier", "delta", "window", "page", "group"]
                         .contains(&request.operation.as_str())
                     || request
                         .cursor
                         .as_ref()
                         .is_some_and(|c| c.is_empty() || c.len() > 4096)
+                    || request.group_id.as_ref().is_some_and(|g| {
+                        g.is_empty() || g.len() > 4096 || g.chars().any(char::is_control)
+                    })
+                    || (request.operation == "group" && request.group_id.is_none())
                     || request.after > 9_007_199_254_740_991
                 {
                     return Err(FrameError::InvalidFrame);
@@ -661,6 +673,9 @@ async fn open_event_socket(
     headers: HeaderMap,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
+    if let Err(refusal) = crate::platform::http::validate_ws_origin(&headers) {
+        return refusal.into_response();
+    }
     let caller = match require_device_or_peer(&state, &headers) {
         Ok(caller) => caller,
         Err(error) => return error.into_response(),
@@ -946,13 +961,26 @@ impl Connection {
                         let request = request.clone();
                         let state = state.clone();
                         history_workers.spawn(async move {
-                            let result = tokio::time::timeout(Duration::from_secs(30), super::routes::socket_history(&state, &request.asid, &request.operation, request.refresh, request.after, request.cursor.as_deref())).await;
+                            let result = tokio::time::timeout(Duration::from_secs(30), super::routes::socket_history(&state, &request)).await;
                             let (mut status, mut body) = match result {
                                 Ok(Ok(axum::Json(body))) => (200, body),
                                 Ok(Err((status, axum::Json(body)))) => (status.as_u16(), body),
                                 Err(_) => (504, serde_json::json!({"error":{"code":"history_timeout","message":"History request timed out; refresh before retrying"}})),
                             };
-                            if body.to_string().len() > 16 * 1024 * 1024 {
+                            // Uncompressed WS frames expand ~1.33x after AES-GCM + Base64.
+                            // Route large idempotent `snapshot`/`window` replies to gzipped
+                            // sealed HTTP (4x-6x smaller on mobile/cellular) via the existing
+                            // 413 fallback, while keeping the full 16 MiB budget for paged
+                            // `earlier`/`page`/`delta` replies that do not repeat over HTTP.
+                            let budget = if matches!(
+                                request.operation.as_str(),
+                                "snapshot" | "window"
+                            ) {
+                                128 * 1024
+                            } else {
+                                16 * 1024 * 1024
+                            };
+                            if body.to_string().len() > budget {
                                 status = 413;
                                 body = serde_json::json!({"error":{"code":"history_response_too_large","message":"History response exceeds the socket budget"}});
                             }

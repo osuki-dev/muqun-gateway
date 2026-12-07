@@ -1,8 +1,8 @@
 //! The task plumbing a session transcript is served without.
 //!
 //! A delegated agent says how it ended with `tasks.complete` or, without
-//! the tool, a marker line ([`pane_agent::DONE_MARKER`],
-//! [`pane_agent::BLOCKED_MARKER`]); sessions from before goals went alone
+//! the tool, a marker line ([`marker::DONE_MARKER`],
+//! [`marker::BLOCKED_MARKER`]); sessions from before goals went alone
 //! also hold the completion instruction this gateway used to send.
 //! Both are how the gateway learns the task's end; the reader only needs the
 //! goal and the answer. So on the way out (snapshot, timeline, event replay,
@@ -15,7 +15,7 @@
 //!   opening and its closing placeholder line, not by the goal -- cut back to
 //!   what came before it, and dropped when nothing did;
 //! - each turn's last assistant message without the one marker the ledger
-//!   read the turn's end from ([`pane_agent::consumed_marker`] over its
+//!   read the turn's end from ([`marker::consumed_marker`] over its
 //!   text rows joined, as `service::turn_end` reads them): cut from where it
 //!   starts -- a line's start, or after the agent's words on it -- to the
 //!   line's end, the words before it kept, unless the reader sees that line
@@ -38,10 +38,10 @@
 //! Skill-loading rows keep their existing presentation policy. Muqun tool
 //! calls remain visible in every lifecycle state, both in task sessions and
 //! ordinary conversations. The mirror, the agent's own reads and the task
-//! follower keep the raw text: detection (`pane_agent::marker`,
+//! follower keep the raw text: detection (`marker::marker`,
 //! `service::turn_end`) reads what the agent wrote.
 
-use super::pane_agent::{
+use super::marker::{
     self, BLOCKED_MARKER, DONE_MARKER, REASON_PLACEHOLDER, REQUEST_OPENING, SUMMARY_PLACEHOLDER,
 };
 use crate::agents::domain::{AgentDomainEvent, AgentPart, TimelineItem, TimelineRole};
@@ -64,6 +64,18 @@ pub(crate) struct Plumbing {
     /// A task is (or was) bound to the session: markers, the completion
     /// instruction and catalog notices are sanitized.
     pub(crate) task: bool,
+}
+
+/// Whether `item` is internal plumbing that should never appear in or split a
+/// [`crate::agents::domain::ToolGroup`].
+pub(crate) fn is_always_hidden_row(item: &TimelineItem) -> bool {
+    match &item.part {
+        AgentPart::Tool(call) => call.name.eq_ignore_ascii_case("skill"),
+        AgentPart::System { text, description } | AgentPart::Synthetic { text, description } => {
+            is_catalog_notice(text) || is_task_instruction_notice(text, description.as_deref())
+        }
+        _ => false,
+    }
 }
 
 /// A task session's plumbing, as the tests mostly read it.
@@ -91,7 +103,7 @@ pub(crate) fn hide_in_items(items: &mut Vec<TimelineItem>, plumbing: impl Into<P
 }
 
 /// Cut from `items` the marker line the ledger read each turn's end from:
-/// [`pane_agent::consumed_marker`] over the text of the turn's last
+/// [`marker::consumed_marker`] over the text of the turn's last
 /// assistant message, its text rows joined as `service::turn_end` joins
 /// them -- unless, as the reader sees that row, it sits in a code fence.
 /// While `streaming`, each such message's last row also loses a last line
@@ -117,7 +129,7 @@ fn strip_consumed_markers(items: &mut [TimelineItem], streaming: Streaming) {
             .filter(|&at| items[at].message_id == message && text_of(&items[at]).is_some())
             .collect();
         let texts: Vec<String> = rows.iter().filter_map(|&at| text_of(&items[at])).collect();
-        let consumed = pane_agent::consumed_marker(&texts.join("\n"));
+        let consumed = marker::consumed_marker(&texts.join("\n"));
         let mut first_line = 0;
         for (n, (&at, text)) in rows.iter().zip(&texts).enumerate() {
             let count = text.split('\n').count();
@@ -149,7 +161,7 @@ fn without_marker_line(
     let fenced = |at: usize| {
         lines[..at]
             .iter()
-            .filter(|line| pane_agent::is_fence(line))
+            .filter(|line| marker::is_fence(line))
             .count()
             % 2
             == 1
@@ -240,7 +252,12 @@ fn hide_in_item(item: &mut TimelineItem, plumbing: Plumbing) -> Served {
 pub(crate) fn hide_in_event(event: &mut AgentDomainEvent, plumbing: impl Into<Plumbing>) {
     let plumbing = plumbing.into();
     match event {
-        AgentDomainEvent::TimelineUpsert { asid, items, seq } => {
+        AgentDomainEvent::TimelineUpsert {
+            asid,
+            items,
+            groups,
+            seq,
+        } => {
             if plumbing.task {
                 strip_consumed_markers(items, plumbing.streaming);
             }
@@ -252,7 +269,18 @@ pub(crate) fn hide_in_event(event: &mut AgentDomainEvent, plumbing: impl Into<Pl
                 }
                 kept
             });
-            if items.is_empty() && !emptied.is_empty() {
+            for group in groups.iter_mut() {
+                if let AgentPart::ToolGroup(ref mut tg) = group.part {
+                    tg.surfaced
+                        .retain_mut(|item| hide_in_item(item, plumbing) == Served::Kept);
+                    if let Some(ref mut single) = tg.single_item {
+                        if hide_in_item(single, plumbing) != Served::Kept {
+                            tg.single_item = None;
+                        }
+                    }
+                }
+            }
+            if items.is_empty() && groups.is_empty() && !emptied.is_empty() {
                 *event = AgentDomainEvent::TimelineRemoved {
                     asid: asid.clone(),
                     ids: emptied,
@@ -309,12 +337,37 @@ fn is_catalog_notice(text: &str) -> bool {
     CATALOG_NOTICE.contains(&first.trim()) && (rest.is_empty() || rest.starts_with("# Code Mode\n"))
 }
 
+/// Strip a trailing single-paragraph orchestration appendix injected after the
+/// goal (or after `TASK_SENTENCE`), without touching user text that merely
+/// quotes the phrase mid-message followed by further lines.
+fn strip_trailing_orchestration_appendix(text: &str) -> Option<&str> {
+    const PREFIXES: &[&str] = &[
+        "\n\nLead Advisor mode — ",
+        "\n\nAvailable agents in your pool:",
+    ];
+    for prefix in PREFIXES {
+        if let Some(at) = text.rfind(prefix) {
+            let tail = &text[at + 2..];
+            if !tail.contains('\n') {
+                return Some(text[..at].trim_end());
+            }
+        }
+    }
+    None
+}
+
 /// `text` without the completion instruction it ends with, if it ends with
 /// one: a wording this gateway once sent, or the task sentence that goes
 /// at the end of the goal for an agent without a per-session instruction
-/// (`mcp::inject::with_task_sentence`), the fleet line after it included.
+/// (`mcp::inject::with_task_sentence`), the fleet line and any injected
+/// orchestration appendix after it included.
 fn without_request(text: &str) -> Option<String> {
-    let trimmed = text.trim_end();
+    let mut trimmed = text.trim_end();
+    let mut stripped_appendix = false;
+    while let Some(before) = strip_trailing_orchestration_appendix(trimmed) {
+        trimmed = before;
+        stripped_appendix = true;
+    }
     if let Some(at) = trimmed.rfind(crate::mcp::inject::TASK_SENTENCE) {
         let (before, sentence) = trimmed.split_at(at);
         if (before.is_empty() || before.ends_with(char::is_whitespace)) && !sentence.contains('\n')
@@ -326,13 +379,15 @@ fn without_request(text: &str) -> Option<String> {
         format!("{DONE_MARKER} {SUMMARY_PLACEHOLDER}"),
         format!("{BLOCKED_MARKER} {REASON_PLACEHOLDER}"),
     ];
-    if !closes.iter().any(|close| trimmed.ends_with(close.as_str())) {
-        return None;
+    if closes.iter().any(|close| trimmed.ends_with(close.as_str())) {
+        if let Some(at) = trimmed.rfind(REQUEST_OPENING) {
+            let before = &trimmed[..at];
+            if before.is_empty() || before.ends_with(char::is_whitespace) {
+                return Some(before.trim_end().to_owned());
+            }
+        }
     }
-    let at = trimmed.rfind(REQUEST_OPENING)?;
-    let before = &trimmed[..at];
-    (before.is_empty() || before.ends_with(char::is_whitespace))
-        .then(|| before.trim_end().to_owned())
+    stripped_appendix.then(|| trimmed.to_owned())
 }
 
 /// `text` for a line the ledger shows of its own (an idle task's hint, a
@@ -401,7 +456,7 @@ fn may_become_marker(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tasks::pane_agent::LAST_REQUEST;
+    use crate::tasks::marker::LAST_REQUEST;
 
     fn item(role: TimelineRole, part: AgentPart) -> TimelineItem {
         TimelineItem {
@@ -415,6 +470,7 @@ mod tests {
             attachments: None,
             image_assets: None,
             generation: None,
+            origin: None,
         }
     }
 
@@ -448,6 +504,11 @@ mod tests {
             "fix the build",
             &task_sentence(Some("Linked computers (names are display data): x.")),
         );
+        let with_fleet_and_advisor = format!(
+            "{with_fleet}\n\nLead Advisor mode — Live healthy agents: [codex]. Keep simple/local work in this warm session."
+        );
+        let with_advisor_only =
+            "fix the build\n\nLead Advisor mode — Live healthy agents: [codex].";
         let quoted = format!("why does it say {TASK_SENTENCE}\nexplain");
         let synthetic = AgentPart::Synthetic {
             text: instruction_only.into(),
@@ -473,6 +534,18 @@ mod tests {
                 "task sentence with the fleet line",
                 User,
                 text(&with_fleet),
+                Some("fix the build"),
+            ),
+            (
+                "task sentence with fleet and Lead Advisor appendix",
+                User,
+                text(&with_fleet_and_advisor),
+                Some("fix the build"),
+            ),
+            (
+                "standalone Lead Advisor appendix",
+                User,
+                text(with_advisor_only),
                 Some("fix the build"),
             ),
             (
@@ -689,6 +762,7 @@ mod tests {
                 Assistant,
                 tool("execute", "streaming", serde_json::Value::Null),
             )],
+            groups: Vec::new(),
             seq: 6,
         };
         hide_in_event(&mut event, Streaming(true));
@@ -700,6 +774,7 @@ mod tests {
         let mut event = AgentDomainEvent::TimelineUpsert {
             asid: crate::agents::domain::AgentSessionId("s".into()),
             items: vec![item(Assistant, text("- **MUQUN"))],
+            groups: Vec::new(),
             seq: 7,
         };
         hide_in_event(&mut event, Streaming(true));
@@ -799,6 +874,7 @@ mod tests {
                         let mut event = AgentDomainEvent::TimelineUpsert {
                             asid: crate::agents::domain::AgentSessionId("s".into()),
                             items: original,
+                            groups: Vec::new(),
                             seq: 42,
                         };
                         let raw = event.clone();

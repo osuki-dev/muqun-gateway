@@ -5,6 +5,7 @@ pub mod model;
 pub mod permission;
 pub mod session;
 pub mod timeline;
+pub mod tool_group;
 
 pub use events::{AgentDomainEvent, FormResolutionReason};
 pub use form::{FormField, FormOption, FormRequest, FormWhen};
@@ -21,9 +22,16 @@ pub use session::{
     WorktreeState,
 };
 pub use timeline::{
-    part_item_id, push_input_partial, reasoning_item_id, text_item_id, tool_item_id, AgentPart,
-    CompactionStatus, MessageGeneration, MessageImageAsset, TimelineItem, TimelineRole, TodoItem,
-    ToolCall, ToolCallStatus, ToolTime,
+    count_visible_blocks, display_class, item_wire_bytes, kind_rank, part_item_id,
+    push_input_partial, reasoning_item_id, slice_wire_bytes, take_newest_blocks, text_item_id,
+    tool_item_id, trim_to_newest_blocks, AgentPart, CompactionStatus, MessageGeneration,
+    MessageImageAsset, MessageOrigin, TimelineDisplayClass, TimelineItem, TimelineRole, TodoItem,
+    ToolCall, ToolCallStatus, ToolTime, HARD_MAX_SLICE_BYTES, SOFT_MAX_SLICE_BYTES,
+};
+pub use tool_group::{
+    activity_diff_counts, build_tool_group, build_tool_group_from_refs, compact_header_item,
+    group_timeline_items, is_activity_failed, is_activity_running, raw_anchor_id,
+    strip_tool_group_prefix, tool_group_id, ToolGroup, MAX_SINGLE_ITEM_WIRE_BYTES,
 };
 
 #[cfg(test)]

@@ -54,12 +54,7 @@ impl T3EventContext {
         if items.is_empty() {
             return;
         }
-        let seq = self.mirror.upsert_timeline_items(asid, items.clone()).await;
-        self.emit(AgentDomainEvent::TimelineUpsert {
-            asid: asid.clone(),
-            items,
-            seq,
-        });
+        self.emit(self.mirror.record_timeline_upsert(asid, items).await);
     }
 
     async fn remove_items(&self, asid: &AgentSessionId, ids: &[String]) {
