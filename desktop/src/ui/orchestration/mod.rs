@@ -859,16 +859,6 @@ pub fn default_reviewer_agent(s: &UiState, coder_agent: &str) -> String {
         .unwrap_or_else(|| coder_agent.to_string())
 }
 
-fn active_coder_agent(s: &UiState, slot: Slot) -> String {
-    match slot {
-        Slot::Session => s
-            .current()
-            .map(|info| info.agent_id.clone())
-            .unwrap_or_else(|| s.start_agent.clone()),
-        Slot::Start => s.start_agent.clone(),
-    }
-}
-
 pub fn effective_max_rounds(s: &UiState, asid: Option<&str>) -> u8 {
     asid.and_then(|id| s.cfg.ui.mao.session_configs.get(id))
         .and_then(|ov| ov.max_rounds)

@@ -794,10 +794,6 @@ pub struct UiState {
     pub timeline_search: TimelineSearch,
     /// First agents discovery finished (empty list still counts).
     pub agents_seen: bool,
-    /// Unused and always false. Kept only because a test in
-    /// `model/projection.rs` still sets it; remove both together.
-    #[allow(dead_code)]
-    pub demo: bool,
     /// What the desktop keeps on disk (Settings → Storage), once scanned.
     pub storage: Option<crate::model::storage::StorageReport>,
     /// The terminal panel on the right (`ui/terminal_panel.rs`).
@@ -1103,7 +1099,6 @@ impl UiState {
             composer_queue_page: None,
             timeline_search: TimelineSearch::default(),
             agents_seen: false,
-            demo: false,
             storage: None,
             viewer: None,
             file_lookup: None,

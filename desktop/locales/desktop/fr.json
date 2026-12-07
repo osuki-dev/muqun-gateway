@@ -1612,5 +1612,6 @@
   "A Bot with this name already exists": "Un Bot portant ce nom existe déjà",
   "Changed on another device; showing the latest": "Modifié sur un autre appareil ; affichage de la dernière version",
   "Could not delete": "Impossible de supprimer",
-  "This Bot was deleted on another device; saving creates it again": "Ce Bot a été supprimé sur un autre appareil ; l’enregistrer le recrée"
+  "This Bot was deleted on another device; saving creates it again": "Ce Bot a été supprimé sur un autre appareil ; l’enregistrer le recrée",
+  "Could not send the message": "Impossible d’envoyer le message"
 }

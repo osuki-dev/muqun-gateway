@@ -1612,5 +1612,6 @@
   "A Bot with this name already exists": "已有同名 Bot",
   "Changed on another device; showing the latest": "已在其他裝置上更改，正在顯示最新版本",
   "Could not delete": "無法刪除",
-  "This Bot was deleted on another device; saving creates it again": "此 Bot 已在其他裝置上刪除，儲存將重新建立它"
+  "This Bot was deleted on another device; saving creates it again": "此 Bot 已在其他裝置上刪除，儲存將重新建立它",
+  "Could not send the message": "無法傳送訊息"
 }

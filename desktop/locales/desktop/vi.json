@@ -1612,5 +1612,6 @@
   "A Bot with this name already exists": "Đã có Bot với tên này",
   "Changed on another device; showing the latest": "Đã thay đổi trên thiết bị khác; đang hiển thị bản mới nhất",
   "Could not delete": "Không thể xóa",
-  "This Bot was deleted on another device; saving creates it again": "Bot này đã bị xóa trên thiết bị khác; lưu sẽ tạo lại nó"
+  "This Bot was deleted on another device; saving creates it again": "Bot này đã bị xóa trên thiết bị khác; lưu sẽ tạo lại nó",
+  "Could not send the message": "Không thể gửi tin nhắn"
 }

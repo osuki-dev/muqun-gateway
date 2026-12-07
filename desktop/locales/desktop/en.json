@@ -1612,5 +1612,6 @@
   "A Bot with this name already exists": "A Bot with this name already exists",
   "Changed on another device; showing the latest": "Changed on another device; showing the latest",
   "Could not delete": "Could not delete",
-  "This Bot was deleted on another device; saving creates it again": "This Bot was deleted on another device; saving creates it again"
+  "This Bot was deleted on another device; saving creates it again": "This Bot was deleted on another device; saving creates it again",
+  "Could not send the message": "Could not send the message"
 }

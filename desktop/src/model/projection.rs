@@ -7702,7 +7702,6 @@ mod tests {
         // of "mini", whose gateway has not reported yet: it is held.
         let (tx, mut rx) = crate::model::commands::channel();
         let mut ui = crate::ui::UiState::new(tx);
-        ui.demo = false;
         ui.hub_label = "This computer".into();
         ui.cfg = cfg;
         let mut session = fake_session_info("mini-1", "claude", AgentSessionStatus::Idle);
@@ -7886,7 +7885,6 @@ mod tests {
         let core_loop = tokio::spawn(core.clone().commands(rx));
 
         let mut ui = crate::ui::UiState::new(tx.clone());
-        ui.demo = false;
         ui.cfg = cfg;
         ui.sessions = vec![fake_session_info(
             "osk-1",

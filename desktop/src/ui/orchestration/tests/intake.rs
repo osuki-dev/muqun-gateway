@@ -24,7 +24,6 @@ fn session(asid: &str, status: &str) -> AgentSessionInfo {
 fn shepherd_session(status: &str) -> (UiState, crate::model::commands::CommandReceiver) {
     let (tx, rx) = crate::model::commands::channel();
     let mut s = UiState::new(tx);
-    s.demo = false;
     s.hub_label = "This computer".into();
     s.sessions = vec![session("s1", status)];
     s.selected = Some("s1".into());
@@ -498,7 +497,6 @@ fn home_start(
 ) {
     let (tx, mut rx) = crate::model::commands::channel();
     let mut s = UiState::new(tx);
-    s.demo = false;
     s.hub_label = "This computer".into();
     s.cfg.ui.mao.enabled = true;
     s.start_agent = "claude".into();

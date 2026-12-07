@@ -1612,5 +1612,6 @@
   "A Bot with this name already exists": "มี Bot ชื่อนี้อยู่แล้ว",
   "Changed on another device; showing the latest": "มีการเปลี่ยนแปลงบนอุปกรณ์อื่น กำลังแสดงเวอร์ชันล่าสุด",
   "Could not delete": "ไม่สามารถลบได้",
-  "This Bot was deleted on another device; saving creates it again": "Bot นี้ถูกลบบนอุปกรณ์อื่นแล้ว การบันทึกจะสร้างขึ้นใหม่"
+  "This Bot was deleted on another device; saving creates it again": "Bot นี้ถูกลบบนอุปกรณ์อื่นแล้ว การบันทึกจะสร้างขึ้นใหม่",
+  "Could not send the message": "ส่งข้อความไม่สำเร็จ"
 }

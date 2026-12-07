@@ -1612,5 +1612,6 @@
   "A Bot with this name already exists": "同じ名前の Bot がすでにあります",
   "Changed on another device; showing the latest": "別のデバイスで変更されました。最新の内容を表示しています",
   "Could not delete": "削除できませんでした",
-  "This Bot was deleted on another device; saving creates it again": "この Bot は別のデバイスで削除されました。保存すると再作成されます"
+  "This Bot was deleted on another device; saving creates it again": "この Bot は別のデバイスで削除されました。保存すると再作成されます",
+  "Could not send the message": "メッセージを送信できませんでした"
 }
