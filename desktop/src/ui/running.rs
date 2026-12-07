@@ -66,13 +66,11 @@ fn task_live(t: &TaskRow) -> bool {
 
 /// Everything executing: waiting ones first, then the newest started.
 pub fn entries(s: &UiState) -> Vec<Entry<'_>> {
+    let hidden = super::sessions::hidden_sidebar_filter(s);
     let mut out: Vec<Entry<'_>> = s
         .sessions
         .iter()
-        .filter(|i| {
-            !super::sessions::is_hidden_sidebar_session(s, i)
-                && matches!(s.activity(i), Activity::Working | Activity::NeedsYou)
-        })
+        .filter(|i| !hidden(i) && matches!(s.activity(i), Activity::Working | Activity::NeedsYou))
         .map(|info| Entry::Session {
             info,
             task: s

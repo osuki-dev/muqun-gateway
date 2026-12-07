@@ -213,8 +213,9 @@ pub fn entries(s: &UiState) -> Vec<Entry> {
         agent: None,
     };
     // Sessions, most recent first (the list is kept in that order).
+    let hidden = super::sessions::hidden_sidebar_filter(s);
     for info in &s.sessions {
-        if super::sessions::is_hidden_sidebar_session(s, info) {
+        if hidden(info) {
             continue;
         }
         let folder = info

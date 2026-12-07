@@ -21,7 +21,9 @@ pub(super) struct RunMember<'a> {
     pub(super) computer: &'a str,
     pub(super) role: Option<&'static str>,
     /// The item failed while the run still goes on: the person is needed.
-    pub(super) needs_you: bool,
+    /// Its task and attempt name this need, so a retry that fails again is
+    /// a new need.
+    pub(super) failed: Option<(&'a str, u32)>,
 }
 
 /// A run's Lead session: the session it was started from, or else the
@@ -39,14 +41,16 @@ fn run_lead(run: &MaoRun) -> Option<&str> {
 }
 
 /// Every session of every run's items and of their earlier attempts, other
-/// than the Lead's own, with the Lead it belongs to. Callers drop the
-/// members that lead a run themselves ([`leads_a_run`]): a Lead is never
-/// anyone's child.
+/// than the Lead's own, with the Lead it belongs to. [`RunLineage`] drops the
+/// members that lead a run themselves: a Lead is never anyone's child.
 fn run_members(runs: &[MaoRun]) -> impl Iterator<Item = RunMember<'_>> {
     runs.iter()
         .filter_map(|run| run_lead(run).map(|lead| (run, lead)))
         .flat_map(|(run, lead)| {
-            let open = !matches!(run.phase, MaoPhase::Approved { .. } | MaoPhase::Cancelled);
+            let open = !matches!(
+                run.phase,
+                MaoPhase::Approved { .. } | MaoPhase::Cancelled | MaoPhase::Failed { .. }
+            );
             run.v2.items.iter().flat_map(move |item| {
                 let role = match item.role.as_str() {
                     "bot" => Some("Bot"),
@@ -54,7 +58,8 @@ fn run_members(runs: &[MaoRun]) -> impl Iterator<Item = RunMember<'_>> {
                     "verify" => Some("Verification"),
                     _ => None,
                 };
-                let failed = open && item.status.kind == "failed";
+                let failed = (open && item.status.kind == "failed")
+                    .then_some((item.task_id.as_str(), item.attempt));
                 item.asid
                     .as_deref()
                     .map(|id| (id, failed))
@@ -63,23 +68,18 @@ fn run_members(runs: &[MaoRun]) -> impl Iterator<Item = RunMember<'_>> {
                         item.attempts
                             .iter()
                             .filter_map(|a| a.asid.as_deref())
-                            .map(|id| (id, false)),
+                            .map(|id| (id, None)),
                     )
                     .filter(move |(id, _)| !id.is_empty() && *id != lead)
-                    .map(move |(child, needs_you)| RunMember {
+                    .map(move |(child, failed)| RunMember {
                         child,
                         lead,
                         computer: run.computer.as_str(),
                         role,
-                        needs_you,
+                        failed,
                     })
             })
         })
-}
-
-/// Whether `asid` is the Lead of some run.
-fn leads_a_run(runs: &[MaoRun], asid: &str) -> bool {
-    runs.iter().any(|run| run_lead(run) == Some(asid))
 }
 
 /// A run's computer in the sidebar's terms; `None` when the run names none.
@@ -88,6 +88,100 @@ fn run_computer(raw: &str) -> Option<&str> {
         "" | "all" => None,
         "self" | "local" => Some("local"),
         _ => Some(raw),
+    }
+}
+
+/// What Shepherd runs say about sessions, built in one pass over the runs:
+/// the step-1 fields (reviewer, advisor, subtasks, steps) and the run view
+/// (items and their attempts).
+pub(super) struct RunLineage<'a> {
+    /// Sessions a run gave work to; never main sessions.
+    pub(super) internal: HashSet<&'a str>,
+    /// Child session -> the Lead it sits under.
+    parent: HashMap<&'a str, &'a str>,
+    role: HashMap<&'a str, &'static str>,
+    /// Run-view members: child session -> its Lead.
+    run_child: HashMap<&'a str, &'a str>,
+    /// Run Leads: Lead session -> the run's computer as the run names it.
+    run_lead_comp: HashMap<&'a str, &'a str>,
+    /// Members whose item failed while the run goes on.
+    failed: HashMap<&'a str, (&'a str, u32)>,
+}
+
+impl<'a> RunLineage<'a> {
+    pub(super) fn new(runs: &'a [MaoRun]) -> Self {
+        let coders: HashSet<&str> = runs
+            .iter()
+            .filter(|r| !r.coder_asid.is_empty())
+            .map(|r| r.coder_asid.as_str())
+            .collect();
+        let mut internal = HashSet::new();
+        let mut parent = HashMap::new();
+        let mut role: HashMap<&str, &'static str> = HashMap::new();
+        for r in runs {
+            let valid_coder = !r.coder_asid.is_empty() && !r.coder_asid.starts_with("new-");
+            let mut mark_child = |cid: &'a str| {
+                if !cid.is_empty() && !coders.contains(cid) {
+                    internal.insert(cid);
+                    if valid_coder && r.coder_asid != cid {
+                        parent.insert(cid, r.coder_asid.as_str());
+                    }
+                }
+            };
+            if let Some(rev) = r.reviewer_asid.as_deref() {
+                mark_child(rev);
+                role.insert(rev, "Reviewer");
+            }
+            if let Some(adv) = r.advisor_asid.as_deref() {
+                mark_child(adv);
+                if role.get(adv) != Some(&"Reviewer") {
+                    role.insert(adv, "Advisor");
+                }
+            }
+            for sub in &r.subtasks {
+                if let Some(sub_id) = sub.asid.as_deref() {
+                    mark_child(sub_id);
+                    role.entry(sub_id).or_insert("Bot");
+                }
+            }
+            for st in &r.steps {
+                if matches!(
+                    st.kind,
+                    super::orchestration::MaoStepKind::Review
+                        | super::orchestration::MaoStepKind::Advisor
+                ) {
+                    if let Some(step_id) = st.asid.as_deref() {
+                        mark_child(step_id);
+                    }
+                }
+            }
+        }
+        // Run membership from the run view: every item session and every
+        // earlier attempt's session sits under the run's Lead.
+        let mut run_child = HashMap::new();
+        let mut run_lead_comp = HashMap::new();
+        let mut failed = HashMap::new();
+        let leads: HashSet<&str> = runs.iter().filter_map(run_lead).collect();
+        for m in run_members(runs).filter(|m| !leads.contains(m.child)) {
+            internal.insert(m.child);
+            parent.insert(m.child, m.lead);
+            run_child.insert(m.child, m.lead);
+            run_lead_comp.insert(m.lead, m.computer);
+            if let Some(r) = m.role {
+                role.insert(m.child, r);
+            }
+            if let Some(at) = m.failed {
+                failed.insert(m.child, at);
+            }
+        }
+        Self {
+            internal,
+            parent,
+            role,
+            run_child,
+            run_lead_comp,
+            failed,
+        }
     }
 }
 
@@ -109,8 +203,9 @@ pub(super) struct LineageIndex<'a> {
     run_child: HashMap<&'a str, &'a str>,
     /// Run Leads: Lead session -> the run's computer as the run names it.
     run_lead_comp: HashMap<&'a str, &'a str>,
-    /// Run members whose item failed while the run goes on.
-    needs_you: HashSet<&'a str>,
+    /// Run members whose item failed while the run goes on, with the
+    /// failed task and attempt.
+    failed: HashMap<&'a str, (&'a str, u32)>,
     /// The first computer not forgotten that lists a session.
     live_cid: HashMap<&'a str, &'a str>,
 }
@@ -162,72 +257,14 @@ impl<'a> LineageIndex<'a> {
             ctx_any.insert((ctx.computer.as_str(), ctx.asid.as_str()), ctx);
         }
 
-        let coders: HashSet<&str> = s
-            .orchestration
-            .runs
-            .iter()
-            .filter(|r| !r.coder_asid.is_empty())
-            .map(|r| r.coder_asid.as_str())
-            .collect();
-        let mut mao_internal = HashSet::new();
-        let mut mao_parent = HashMap::new();
-        let mut mao_role: HashMap<&str, &'static str> = HashMap::new();
-        for r in &s.orchestration.runs {
-            let valid_coder = !r.coder_asid.is_empty() && !r.coder_asid.starts_with("new-");
-            let mut mark_child = |cid: &'a str| {
-                if !cid.is_empty() && !coders.contains(cid) {
-                    mao_internal.insert(cid);
-                    if valid_coder && r.coder_asid != cid {
-                        mao_parent.insert(cid, r.coder_asid.as_str());
-                    }
-                }
-            };
-            if let Some(rev) = r.reviewer_asid.as_deref() {
-                mark_child(rev);
-                mao_role.insert(rev, "Reviewer");
-            }
-            if let Some(adv) = r.advisor_asid.as_deref() {
-                mark_child(adv);
-                if mao_role.get(adv) != Some(&"Reviewer") {
-                    mao_role.insert(adv, "Advisor");
-                }
-            }
-            for sub in &r.subtasks {
-                if let Some(sub_id) = sub.asid.as_deref() {
-                    mark_child(sub_id);
-                    mao_role.entry(sub_id).or_insert("Bot");
-                }
-            }
-            for st in &r.steps {
-                if matches!(
-                    st.kind,
-                    super::orchestration::MaoStepKind::Review
-                        | super::orchestration::MaoStepKind::Advisor
-                ) {
-                    if let Some(step_id) = st.asid.as_deref() {
-                        mark_child(step_id);
-                    }
-                }
-            }
-        }
-        // Run membership from the run view: every item session and every
-        // earlier attempt's session sits under the run's Lead.
-        let mut run_child = HashMap::new();
-        let mut run_lead_comp = HashMap::new();
-        let mut needs_you = HashSet::new();
-        let leads: HashSet<&str> = s.orchestration.runs.iter().filter_map(run_lead).collect();
-        for m in run_members(&s.orchestration.runs).filter(|m| !leads.contains(m.child)) {
-            mao_internal.insert(m.child);
-            mao_parent.insert(m.child, m.lead);
-            run_child.insert(m.child, m.lead);
-            run_lead_comp.insert(m.lead, m.computer);
-            if let Some(role) = m.role {
-                mao_role.insert(m.child, role);
-            }
-            if m.needs_you {
-                needs_you.insert(m.child);
-            }
-        }
+        let RunLineage {
+            internal: mao_internal,
+            parent: mao_parent,
+            role: mao_role,
+            run_child,
+            run_lead_comp,
+            failed,
+        } = RunLineage::new(&s.orchestration.runs);
 
         Self {
             s,
@@ -244,15 +281,16 @@ impl<'a> LineageIndex<'a> {
             mao_role,
             run_child,
             run_lead_comp,
-            needs_you,
+            failed,
             live_cid,
         }
     }
 
-    /// A run member whose item failed while its run goes on.
+    /// A run member whose item failed while its run goes on: the failed
+    /// task and attempt.
     #[inline]
-    pub(super) fn child_needs_you(&self, asid: &str) -> bool {
-        self.needs_you.contains(asid)
+    pub(super) fn failed_item(&self, asid: &str) -> Option<(&'a str, u32)> {
+        self.failed.get(asid).copied()
     }
 
     /// The computer of a run's Lead, when `lead` leads a run.
@@ -270,6 +308,24 @@ impl<'a> LineageIndex<'a> {
     #[inline]
     fn group_computer(&self, root: &str, found_on: &'a str) -> &'a str {
         self.lead_computer(root).unwrap_or(found_on)
+    }
+
+    /// Where a grouped session is drawn: the `(computer, asid)` of its main
+    /// session. A run member goes where its Lead's group is: under the Lead,
+    /// or, when the Lead is itself a child, under the Lead's own main
+    /// session. `None` when no main session is known.
+    fn home(&self, found_on: &'a str, asid: &'a str) -> Option<(&'a str, &'a str)> {
+        match self.run_child.get(asid).copied() {
+            Some(lead) => {
+                let lc = self.lead_computer(lead)?;
+                let root = self.sidebar_root(lead)?;
+                Some((self.group_computer(root, lc), root))
+            }
+            None => self
+                .sidebar_root(asid)
+                .filter(|&r| r != asid)
+                .map(|r| (self.group_computer(r, found_on), r)),
+        }
     }
 
     /// A session and the computer listing it, `prefer` first.
@@ -324,14 +380,7 @@ impl<'a> LineageIndex<'a> {
         let mut out = Vec::new();
         for (comp, info) in self.hidden_sessions() {
             let asid = info.asid.0.as_str();
-            let root = match self.run_child.get(asid).copied() {
-                Some(lead) => self.lead_computer(lead).map(|c| (c, lead)),
-                None => self
-                    .sidebar_root(asid)
-                    .filter(|&r| r != asid)
-                    .map(|r| (self.group_computer(r, comp), r)),
-            };
-            if root.is_some_and(|(c, r)| listed(c, r)) {
+            if self.home(comp, asid).is_some_and(|(c, r)| listed(c, r)) {
                 continue;
             }
             if seen.insert((comp, asid)) {
@@ -339,38 +388,52 @@ impl<'a> LineageIndex<'a> {
             }
         }
         // Members running on a computer outside the scope, whose Lead's
-        // computer is in it but whose Lead is gone.
+        // computer is in it but whose group is not in the list.
         for (&child, &lead) in &self.run_child {
             let Some(lc) = self.lead_computer(lead) else {
                 continue;
             };
-            if !in_scope(lc) || listed(lc, lead) {
+            let Some((cc, info)) = self.locate(lc, child) else {
+                continue;
+            };
+            if !in_scope(lc) || in_scope(cc) || info.deleted {
                 continue;
             }
-            if let Some((cc, info)) = self.locate(lc, child) {
-                if !in_scope(cc) && !info.deleted && seen.insert((cc, child)) {
-                    out.push((cc.to_owned(), info.clone()));
-                }
+            if !self.home(cc, child).is_some_and(|(c, r)| listed(c, r)) && seen.insert((cc, child))
+            {
+                out.push((cc.to_owned(), info.clone()));
             }
         }
         self.sort_children(&mut out);
         out
     }
 
-    /// Working and waiting children first, then the newest.
+    /// Whether a grouped session needs the person: it waits on them
+    /// (a permission, a question), or its item failed while its run goes on.
+    pub(super) fn child_needs_you(&self, comp: &str, info: &AgentSessionInfo) -> bool {
+        self.failed.contains_key(info.asid.0.as_str())
+            || self.s.activity_on(comp, info) == super::Activity::NeedsYou
+    }
+
+    /// Children that need the person first, then working ones, then the
+    /// newest.
     fn sort_children(&self, list: &mut [(String, AgentSessionInfo)]) {
-        let busy = |comp: &str, info: &AgentSessionInfo| {
-            matches!(
-                self.s.activity_on(comp, info),
-                super::Activity::Working | super::Activity::NeedsYou
-            )
+        let rank = |comp: &str, info: &AgentSessionInfo| {
+            if self.child_needs_you(comp, info) {
+                0
+            } else if self.s.activity_on(comp, info) == super::Activity::Working {
+                1
+            } else {
+                2
+            }
         };
-        list.sort_by(|(ca, a), (cb, b)| {
-            busy(cb, b)
-                .cmp(&busy(ca, a))
-                .then_with(|| b.updated_ms.cmp(&a.updated_ms))
-                .then_with(|| a.asid.0.cmp(&b.asid.0))
-                .then_with(|| ca.cmp(cb))
+        list.sort_by_cached_key(|(comp, info)| {
+            (
+                rank(comp, info),
+                std::cmp::Reverse(info.updated_ms),
+                info.asid.0.clone(),
+                comp.clone(),
+            )
         });
     }
 
@@ -530,11 +593,13 @@ impl<'a> LineageIndex<'a> {
         while visited.insert(current) {
             let info = self.session_by_id(current);
             let context = self.subagent_context(current);
-            let mao_parent = self.mao_parent.get(current).copied();
-            let ancestor = info
-                .and_then(parent)
-                .or_else(|| context.and_then(|c| c.ancestor.as_deref()))
-                .or(mao_parent);
+            // A run's Lead wins over a plain parent: one home per session.
+            let ancestor = self
+                .mao_parent
+                .get(current)
+                .copied()
+                .or_else(|| info.and_then(parent))
+                .or_else(|| context.and_then(|c| c.ancestor.as_deref()));
             if let Some(ancestor) = ancestor {
                 current = ancestor;
             } else if context.is_some()
@@ -583,16 +648,11 @@ impl<'a> LineageIndex<'a> {
                     continue;
                 }
                 let cid = cand.asid.0.as_str();
+                if self.run_child.contains_key(cid) {
+                    continue;
+                }
                 if let Some(root) = self.sidebar_root(cid).filter(|&r| r != cid) {
                     put(self.group_computer(root, self.curr), root, self.curr, cand);
-                }
-                if let Some(mao_root) = self.mao_parent.get(cid).copied().filter(|&r| r != cid) {
-                    put(
-                        self.group_computer(mao_root, self.curr),
-                        mao_root,
-                        self.curr,
-                        cand,
-                    );
                 }
             }
         }
@@ -603,38 +663,26 @@ impl<'a> LineageIndex<'a> {
                     continue;
                 }
                 let start = cand.asid.0.as_str();
-                let mut add_to = |anc: &str| {
-                    if anc != start {
-                        put(self.group_computer(anc, cid), anc, cid, cand);
-                    }
-                };
-                if let Some(p) = parent(cand) {
-                    add_to(p);
+                if self.run_child.contains_key(start) {
+                    continue;
                 }
-                if let Some(p) = self
-                    .ctx_any
-                    .get(&(cid, start))
-                    .and_then(|c| c.ancestor.as_deref())
-                {
-                    add_to(p);
-                }
+                // Walk to the top; only the top is a main session.
                 let mut current = start;
                 let mut visited = HashSet::new();
                 while visited.insert(current) {
-                    if current != start {
-                        add_to(current);
-                    }
+                    let from_mao = self.mao_parent.get(current).copied();
                     let from_info = self.session_by_id(current).and_then(parent);
                     let from_ctx = self
                         .ctx_any
                         .get(&(cid, current))
                         .and_then(|c| c.ancestor.as_deref());
-                    let from_mao = self.mao_parent.get(current).copied();
-                    if let Some(next) = from_info.or(from_ctx).or(from_mao) {
-                        current = next;
-                    } else {
-                        break;
+                    match from_mao.or(from_info).or(from_ctx) {
+                        Some(next) => current = next,
+                        None => break,
                     }
+                }
+                if current != start {
+                    put(self.group_computer(current, cid), current, cid, cand);
                 }
             }
         };
@@ -660,11 +708,14 @@ impl<'a> LineageIndex<'a> {
             let Some(lc) = self.lead_computer(lead) else {
                 continue;
             };
-            if (scope != "all" && scope != lc) || self.s.forgotten_computers.contains(lc) {
+            let Some((cc, info)) = self.locate(lc, child).filter(|(_, i)| !i.deleted) else {
                 continue;
-            }
-            if let Some((cc, info)) = self.locate(lc, child).filter(|(_, i)| !i.deleted) {
-                put(lc, lead, cc, info);
+            };
+            let Some((hc, root)) = self.home(cc, child) else {
+                continue;
+            };
+            if (scope == "all" || scope == hc) && !self.s.forgotten_computers.contains(hc) {
+                put(hc, root, cc, info);
             }
         }
 
@@ -722,27 +773,6 @@ impl UiState {
             .find(|context| context.computer == computer && context.asid == asid)
     }
 
-    /// The Lead a Shepherd run gave this session to, from the run view
-    /// first and older run evidence next.
-    fn run_parent_of(&self, asid: &str) -> Option<&str> {
-        let runs = &self.orchestration.runs;
-        run_members(runs)
-            .filter(|m| m.child == asid)
-            .last()
-            .filter(|m| !leads_a_run(runs, m.child))
-            .map(|m| m.lead)
-            .or_else(|| self.orchestration.parent_session_of(asid))
-    }
-
-    /// Whether a Shepherd run gave this session work: it is grouped under the
-    /// run's Lead, never a main session of its own.
-    pub(super) fn is_run_child_session(&self, asid: &str) -> bool {
-        !asid.is_empty()
-            && ((run_members(&self.orchestration.runs).any(|m| m.child == asid)
-                && !leads_a_run(&self.orchestration.runs, asid))
-                || self.orchestration.is_internal_child_session(asid))
-    }
-
     pub(super) fn is_subagent_session(&self, info: &AgentSessionInfo) -> bool {
         child_metadata(info)
             || self
@@ -763,21 +793,24 @@ impl UiState {
     /// The actual pane selection remains the child. Only its sidebar context
     /// walks observed ancestry; unknown ancestry produces no invented selection.
     pub(super) fn sidebar_root<'a>(&'a self, asid: &'a str) -> Option<&'a str> {
+        let runs = RunLineage::new(&self.orchestration.runs);
         let mut current = asid;
         let mut visited = std::collections::HashSet::new();
         while visited.insert(current) {
             let info = self.session_by_id(current);
             let context = self.subagent_context(current);
-            let mao_parent = self.run_parent_of(current);
-            let ancestor = info
-                .and_then(parent)
-                .or_else(|| context.and_then(|c| c.ancestor.as_deref()))
-                .or(mao_parent);
+            // A run's Lead wins over a plain parent, as in the sidebar's index.
+            let ancestor = runs
+                .parent
+                .get(current)
+                .copied()
+                .or_else(|| info.and_then(parent))
+                .or_else(|| context.and_then(|c| c.ancestor.as_deref()));
             if let Some(ancestor) = ancestor {
                 current = ancestor;
             } else if context.is_some()
                 || info.is_some_and(child_metadata)
-                || self.is_run_child_session(current)
+                || runs.internal.contains(current)
                 || (info.is_none()
                     && self
                         .lineage_computer(current, None)
@@ -796,6 +829,7 @@ impl UiState {
     }
 
     fn has_ancestor_path(&self, computer: &str, start: &str, target: &str) -> bool {
+        let runs = RunLineage::new(&self.orchestration.runs);
         let mut current = start;
         let mut visited = std::collections::HashSet::new();
         while visited.insert(current) {
@@ -811,8 +845,8 @@ impl UiState {
                 .rev()
                 .find(|c| c.computer == computer && c.asid == current)
                 .and_then(|c| c.ancestor.as_deref());
-            let from_mao = self.run_parent_of(current);
-            if let Some(next) = from_info.or(from_ctx).or(from_mao) {
+            let from_mao = runs.parent.get(current).copied();
+            if let Some(next) = from_mao.or(from_info).or(from_ctx) {
                 current = next;
             } else {
                 return false;
@@ -821,18 +855,30 @@ impl UiState {
         false
     }
 
+    /// The person opens or closes a group. Closing it also remembers the
+    /// needs it was closed on (`needs`, named as the sidebar names them), so
+    /// those keep it closed while a new need reopens it; opening forgets
+    /// them, and closing lifts the "More" row's full view again.
     pub(super) fn toggle_session_group(
         &mut self,
         computer: &str,
         root_asid: &str,
         currently_expanded: bool,
+        needs: &[String],
     ) {
         let key = format!("{computer}:{root_asid}");
+        let prefix = super::sessions::need_key(&key, "");
         if currently_expanded {
-            self.sidebar_expanded_groups.remove(&key);
+            self.sidebar_expanded_groups
+                .retain(|k| *k != key && !k.starts_with(&prefix));
+            for need in needs {
+                self.sidebar_collapsed_groups
+                    .insert(super::sessions::need_key(&key, need));
+            }
             self.sidebar_collapsed_groups.insert(key);
         } else {
-            self.sidebar_collapsed_groups.remove(&key);
+            self.sidebar_collapsed_groups
+                .retain(|k| *k != key && !k.starts_with(&prefix));
             self.sidebar_expanded_groups.insert(key);
         }
     }
@@ -1353,11 +1399,9 @@ mod tests {
         // The session a takeover replaced keeps its Lead for selection and
         // stays out of the palette and the running list.
         assert_eq!(state.sidebar_root("bot-b-first"), Some("lead"));
-        assert!(sessions::is_hidden_sidebar_session(
-            &state,
-            &info("bot-b-first")
-        ));
-        assert!(!sessions::is_hidden_sidebar_session(&state, &info("lead")));
+        let hidden = sessions::hidden_sidebar_filter(&state);
+        assert!(hidden(&info("bot-b-first")));
+        assert!(!hidden(&info("lead")));
     }
 
     #[test]
@@ -1387,44 +1431,161 @@ mod tests {
         assert_eq!(sessions::listed(&state), vec!["other", "lead"]);
     }
 
+    fn question(asid: &str, id: &str) -> Vec<muqun_gateway::agents::FormRequest> {
+        vec![serde_json::from_value(
+            json!({"id": id, "asid": asid, "title": "Question", "fields": [], "nonblocking": false}),
+        )
+        .unwrap()]
+    }
+
     #[test]
-    fn a_child_waiting_for_the_person_opens_its_group() {
+    fn a_child_needing_the_person_reopens_a_closed_group_until_closed_on_that_need() {
         let now = super::super::now_ms();
+        let mut state = fresh(vec![at("lead", now), at("bot", now)]);
+        state
+            .orchestration
+            .runs
+            .push(run("local", "lead", json!([bot("t1", "bot")])));
+        assert!(!sessions::group_of(&state, "local", "lead").1);
+        // The person had opened and closed the group before anything was needed.
+        state.toggle_session_group("local", "lead", false, &[]);
+        state.toggle_session_group("local", "lead", true, &[]);
+        assert!(!sessions::group_of(&state, "local", "lead").1);
+
+        // The Bot asks a question: the group opens despite that collapse.
+        state
+            .waiting_forms
+            .insert("bot".into(), question("bot", "q1"));
+        assert!(sessions::group_of(&state, "local", "lead").1);
+        // The person closes it on this question: it stays closed while the
+        // question waits, and the Lead's row still has the need to show.
+        let needs = sessions::needs_of(&state, "local", "lead");
+        state.toggle_session_group("local", "lead", true, &needs);
+        assert!(!sessions::group_of(&state, "local", "lead").1);
+        assert!(!sessions::needs_of(&state, "local", "lead").is_empty());
+
+        // The same Bot asks again after answering: a new need reopens it.
+        state.waiting_forms.remove("bot");
+        assert!(!sessions::group_of(&state, "local", "lead").1);
+        state
+            .waiting_forms
+            .insert("bot".into(), question("bot", "q2"));
+        assert!(sessions::group_of(&state, "local", "lead").1);
+    }
+
+    #[test]
+    fn a_failed_item_of_a_running_run_opens_its_group_and_keeps_its_lead_in_recent() {
+        let now = super::super::now_ms();
+        let old = now - 3 * 24 * 60 * 60 * 1000 - 1;
+        let mut state = fresh(vec![at("lead", old), at("bot", old), at("other", now)]);
+        let failed = json!([{"task_id": "t1", "role": "bot", "asid": "bot", "attempt": 1,
+                             "status": {"kind": "failed", "reason": "exit 1"}}]);
+        state.orchestration.runs.push(run("local", "lead", failed));
+        assert_eq!(sessions::listed(&state), vec!["other", "lead"]);
+        assert!(sessions::group_of(&state, "local", "lead").1);
+
+        // Once the item no longer failed, the old Lead leaves Recent again.
+        state.orchestration.runs[0] = run("local", "lead", json!([bot("t1", "bot")]));
+        assert_eq!(sessions::listed(&state), vec!["other"]);
+    }
+
+    #[test]
+    fn an_open_bot_on_another_computer_keeps_its_group_open_and_its_lead_listed() {
+        let now = super::super::now_ms();
+        let old = now - 3 * 24 * 60 * 60 * 1000 - 1;
+        let mut state = fresh(vec![at("lead", old), at("other", now)]);
+        state
+            .computer_data
+            .entry("mini".into())
+            .or_default()
+            .sessions = vec![at("remote-bot", old)];
+        state
+            .orchestration
+            .runs
+            .push(run("local", "lead", json!([bot("t1", "remote-bot")])));
+        assert_eq!(sessions::listed(&state), vec!["other"]);
+
+        state.selected = Some("remote-bot".into());
+        state.mode = Mode::Session;
+        assert_eq!(state.active_session_computer(), "mini");
+        assert_eq!(sessions::listed(&state), vec!["other", "lead"]);
+        assert!(sessions::group_of(&state, "local", "lead").1);
+    }
+
+    #[test]
+    fn the_row_cap_never_hides_the_child_that_needs_the_person_or_is_open() {
+        let now = super::super::now_ms();
+        let mut sessions = vec![at("lead", now)];
+        let mut items = Vec::new();
+        for n in 0..20 {
+            let id = format!("bot-{n:02}");
+            let mut info = at(&id, now - 100 - n);
+            if n < 17 {
+                info.status = muqun_gateway::agents::AgentSessionStatus::Busy;
+            }
+            sessions.push(info);
+            items.push(bot(&format!("t{n}"), &id));
+        }
+        let mut state = fresh(sessions);
+        state
+            .orchestration
+            .runs
+            .push(run("local", "lead", serde_json::Value::Array(items)));
+        // bot-19 is the oldest and idle; it is the one that asks.
+        state
+            .waiting_forms
+            .insert("bot-19".into(), question("bot-19", "q"));
+        let (drawn, hidden) = sessions::drawn_of(&state, "local", "lead");
+        assert!(drawn.contains(&"bot-19".to_string()));
+        assert_eq!((drawn.len(), hidden), (16, 4));
+
+        // The open child is drawn too, past the cap.
+        state.selected = Some("bot-18".into());
+        let (drawn, hidden) = sessions::drawn_of(&state, "local", "lead");
+        assert!(drawn.contains(&"bot-18".to_string()) && drawn.contains(&"bot-19".to_string()));
+        assert_eq!(hidden, 3);
+    }
+
+    #[test]
+    fn a_session_both_in_a_run_and_a_plain_child_is_drawn_once() {
+        let now = super::super::now_ms();
+        let mut bot_with_parent = at("bot", now);
+        bot_with_parent.parent_id = Some("other-root".into());
+        let mut nested_lead = at("lead-2", now);
+        nested_lead.parent_id = Some("parent".into());
         let mut state = fresh(vec![
             at("lead", now),
-            at("bot", now),
-            at("lead-2", now),
+            bot_with_parent,
+            at("other-root", now),
+            at("parent", now),
+            nested_lead,
             at("bot-2", now),
         ]);
         state
             .orchestration
             .runs
             .push(run("local", "lead", json!([bot("t1", "bot")])));
-        assert!(!sessions::group_of(&state, "local", "lead").1);
-
-        state.waiting_forms.insert(
-            "bot".into(),
-            vec![serde_json::from_value(
-                json!({"id":"q","asid":"bot","title":"Question","fields":[],"nonblocking":false}),
-            )
-            .unwrap()],
-        );
-        assert!(sessions::group_of(&state, "local", "lead").1);
-        // The person closes it while the Bot still waits: it stays closed.
-        state.toggle_session_group("local", "lead", true);
-        assert!(!sessions::group_of(&state, "local", "lead").1);
-
-        // A failed item of a run still going opens its group, and only
-        // while it is failed.
-        let failed = json!([{"task_id": "t2", "role": "bot", "asid": "bot-2",
-                             "status": {"kind": "failed", "reason": "exit 1"}}]);
         state
             .orchestration
             .runs
-            .push(run("local", "lead-2", failed));
-        assert!(sessions::group_of(&state, "local", "lead-2").1);
-        state.orchestration.runs[1] = run("local", "lead-2", json!([bot("t2", "bot-2")]));
-        assert!(!sessions::group_of(&state, "local", "lead-2").1);
+            .push(run("local", "lead-2", json!([bot("t2", "bot-2")])));
+
+        let ids = |root: &str| -> Vec<String> {
+            let mut ids: Vec<_> = sessions::group_of(&state, "local", root)
+                .0
+                .into_iter()
+                .map(|(_, id, _)| id)
+                .collect();
+            ids.sort();
+            ids
+        };
+        // The run's Lead wins over the plain parent.
+        assert_eq!(ids("lead"), vec!["bot"]);
+        assert!(ids("other-root").is_empty());
+        // A Lead that is itself a child is drawn under its own parent, its
+        // Bot with it, and nothing goes to "Delegated".
+        assert_eq!(ids("parent"), vec!["bot-2", "lead-2"]);
+        assert!(sessions::delegated_and_count(&state).0.is_empty());
     }
 
     #[test]

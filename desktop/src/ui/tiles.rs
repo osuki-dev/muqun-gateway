@@ -1033,10 +1033,11 @@ fn picker_candidates<'a>(
     let mut source = s.sidebar_sessions();
     if source.is_empty() && !s.sessions.is_empty() {
         let curr = s.current_computer().to_string();
+        let hidden = super::sessions::hidden_sidebar_filter(s);
         source = s
             .sessions
             .iter()
-            .filter(|x| !s.is_hidden_sidebar_session_on(&curr, x))
+            .filter(|x| !hidden(x))
             .map(|x| (curr.clone(), x))
             .collect();
     }

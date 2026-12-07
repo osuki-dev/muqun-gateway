@@ -1656,11 +1656,6 @@ impl UiState {
         self.computer_name(id)
     }
 
-    pub fn is_hidden_sidebar_session_on(&self, computer: &str, info: &AgentSessionInfo) -> bool {
-        self.is_subagent_session_on(computer, info)
-            || self.orchestration.is_internal_child_session(&info.asid.0)
-    }
-
     /// Look up session metadata on a specific computer (active hub or cached peer).
     pub fn session_on_computer(&self, computer: &str, asid: &str) -> Option<&AgentSessionInfo> {
         let computer = if matches!(computer, "" | "self") {
@@ -1679,41 +1674,7 @@ impl UiState {
 
     /// Sessions visible in the sidebar for the currently selected `sidebar_computer()` scope.
     pub fn sidebar_sessions(&self) -> Vec<(String, &AgentSessionInfo)> {
-        let scope = self.sidebar_computer();
-        let curr = self.current_computer();
-        let mut out = Vec::new();
-        if scope == "all" {
-            for info in &self.sessions {
-                if !self.is_hidden_sidebar_session_on(curr, info) {
-                    out.push((curr.to_string(), info));
-                }
-            }
-            for (cid, data) in &self.computer_data {
-                if cid == curr || cid == "all" || self.forgotten_computers.contains(cid) {
-                    continue;
-                }
-                for info in &data.sessions {
-                    if !self.is_hidden_sidebar_session_on(cid, info) {
-                        out.push((cid.clone(), info));
-                    }
-                }
-            }
-        } else if scope == curr {
-            for info in &self.sessions {
-                if !self.is_hidden_sidebar_session_on(curr, info) {
-                    out.push((curr.to_string(), info));
-                }
-            }
-        } else if let Some(data) = self.computer_data.get(scope) {
-            if !self.forgotten_computers.contains(scope) {
-                for info in &data.sessions {
-                    if !self.is_hidden_sidebar_session_on(scope, info) {
-                        out.push((scope.to_string(), info));
-                    }
-                }
-            }
-        }
-        out
+        session_lineage::LineageIndex::new(self).sidebar_sessions()
     }
 
     /// Activity state for a session on `computer` (supports non-active peers in sidebar).
