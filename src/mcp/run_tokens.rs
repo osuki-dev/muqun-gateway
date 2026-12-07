@@ -30,9 +30,8 @@ pub(crate) struct RunCaller {
 }
 
 /// Which tools a caller may list and call.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ToolScope {
-    #[default]
     All,
     /// A task-session token: only its own task.
     TaskSession,
