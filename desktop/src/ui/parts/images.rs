@@ -13,7 +13,6 @@ use super::{glyphs, Tcx};
 use crate::ui::UiState;
 
 const MAX_W: f32 = 480.0;
-const THUMB_H: f32 = 240.0;
 const MAX_IMAGES: usize = 8;
 
 pub fn image_ext(path: &Path) -> bool {
@@ -209,9 +208,14 @@ fn dimensions(path: &Path) -> Option<[u32; 2]> {
     })
 }
 
-/// Keep one cache entry for a file across staged, timeline and full-size views.
+/// Keep one downscaled cache entry for a file across staged and timeline thumbnails.
 pub(crate) fn picture_file(images: &rune::ImageCache, path: &Path) -> rune::Image {
-    images.file(path, THUMB_H, 2.0)
+    images.file_scaled(path, MAX_W, 2.0)
+}
+
+/// Full-resolution image handle for full-screen attachment zoom overlays.
+pub(crate) fn picture_full(images: &rune::ImageCache, path: &Path) -> rune::Image {
+    images.file(path, 1024.0, 2.0)
 }
 
 /// One picture at `height`, as wide as its shape asks (within reason): a

@@ -247,7 +247,7 @@ impl UiState {
 
     pub fn open_attachment_image(&mut self, path: &Path) {
         let Some(cache) = &self.images else { return };
-        let image = super::parts::images::picture_file(cache, path);
+        let image = super::parts::images::picture_full(cache, path);
         let name = path
             .file_name()
             .unwrap_or_default()
@@ -1061,43 +1061,74 @@ fn body(v: &Viewer, k: &Kit, language: Language, image_view: impl FnOnce() -> El
     }
 }
 
+fn color_bits(c: rune::Color) -> [u32; 4] {
+    [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()]
+}
+
+fn kit_memo_key(k: &Kit) -> impl std::hash::Hash {
+    (
+        k.dark,
+        color_bits(k.c.text_base),
+        color_bits(k.c.text_muted),
+        color_bits(k.c.text_faint),
+        color_bits(k.c.bg_accent),
+        color_bits(k.c.layer_01),
+        color_bits(k.c.border_base),
+        k.ty.mono.size.to_bits(),
+        k.ty.mono.family,
+        k.ty.ui.size.to_bits(),
+        k.ty.ui.family,
+    )
+}
+
 fn code(k: &Kit, source: &Arc<str>, gutter: &Arc<str>, lines: usize, lang: Option<&str>) -> El {
     let lang = lang.filter(|l| syntax::known(l));
-    let spans = match lang {
-        Some(lang) => SyntaxTheme::from_kit(k)
-            .spans(&syntax::highlight(Some(lang), source), 0)
-            .into_iter()
-            .map(|span| span.mono())
-            .collect(),
-        None => Vec::new(),
-    };
-    row()
-        .key("viewer-code")
-        .items_start()
-        .child(
-            text(gutter.to_string())
-                .key("viewer-gutter")
-                .font(k.ty.mono)
-                .color(k.c.text_faint)
-                .wrap()
-                .align(rune::Align::End)
-                // Room for the widest number; aligned right, as editors do.
-                .w(digits(lines) as f32 * k.ty.mono.size * 0.62 + 8.0)
-                .ml(10.0)
-                .mr(16.0)
-                .py(14.0),
-        )
-        .child(
-            rich(source.to_string(), spans)
-                .key("viewer-text")
-                .font(k.ty.mono)
-                .color(k.c.text_base)
-                .selectable(true)
-                .selection_color(k.selection())
-                .pr(24.0)
-                .py(14.0),
-        )
-        .wrap_in_scroll()
+    let version = (
+        source.as_ptr() as usize,
+        source.len(),
+        gutter.as_ptr() as usize,
+        gutter.len(),
+        lines,
+        lang,
+        kit_memo_key(k),
+    );
+    rune::memo("viewer-code-memo", version, || {
+        let spans = match lang {
+            Some(lang) => SyntaxTheme::from_kit(k)
+                .spans(&syntax::highlight(Some(lang), source), 0)
+                .into_iter()
+                .map(|span| span.mono())
+                .collect(),
+            None => Vec::new(),
+        };
+        row()
+            .key("viewer-code")
+            .items_start()
+            .child(
+                text(gutter.to_string())
+                    .key("viewer-gutter")
+                    .font(k.ty.mono)
+                    .color(k.c.text_faint)
+                    .wrap()
+                    .align(rune::Align::End)
+                    // Room for the widest number; aligned right, as editors do.
+                    .w(digits(lines) as f32 * k.ty.mono.size * 0.62 + 8.0)
+                    .ml(10.0)
+                    .mr(16.0)
+                    .py(14.0),
+            )
+            .child(
+                rich(source.to_string(), spans)
+                    .key("viewer-text")
+                    .font(k.ty.mono)
+                    .color(k.c.text_base)
+                    .selectable(true)
+                    .selection_color(k.selection())
+                    .pr(24.0)
+                    .py(14.0),
+            )
+    })
+    .wrap_in_scroll()
 }
 
 fn digits(n: usize) -> usize {
@@ -1122,12 +1153,13 @@ impl ScrollBoth for El {
 }
 
 fn markdown(k: &Kit, source: &Arc<str>) -> El {
+    let version = (source.as_ptr() as usize, source.len(), kit_memo_key(k));
     col()
         .key("viewer-md")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(
+        .child(rune::memo("viewer-md-memo", version, || {
             col().key("viewer-md-col").w_full().items_center().child(
                 col()
                     .key("viewer-md-page")
@@ -1143,8 +1175,8 @@ fn markdown(k: &Kit, source: &Arc<str>) -> El {
                             })
                             .build(k),
                     ),
-            ),
-        )
+            )
+        }))
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
         })
@@ -1220,7 +1252,7 @@ fn image(
                 v.image_viewport = [w, h];
             }
         })
-        .on_wheel(move |s: &mut UiState, e: rune::WheelEvent, _| {
+        .on_wheel(move |s: &mut UiState, e: rune::WheelEvent, tx| {
             if e.dy == 0.0 || e.dx.abs() > e.dy.abs() || dimensions.is_none() {
                 return false;
             }
@@ -1228,9 +1260,14 @@ fn image(
                 if let Some(v) = image_viewer_mut(s, overlay_image) {
                     let current = v.zoom.unwrap_or(fit_zoom);
                     let factor = (e.dy.clamp(-120.0, 120.0) / 240.0).exp();
-                    v.zoom = Some((current * factor).clamp(fit_zoom.min(0.25), fit_zoom.max(8.0)));
+                    let next = (current * factor).clamp(fit_zoom.min(0.25), fit_zoom.max(8.0));
+                    if v.zoom != Some(next) {
+                        v.zoom = Some(next);
+                        return true;
+                    }
                 }
             }
+            tx.live_only();
             true
         });
     match (v.zoom, dimensions) {
@@ -1248,6 +1285,7 @@ fn image(
                     .on_scroll_offset(move |pos| reported.set(pos.offset))
                     .on_drag(move |s: &mut UiState, d, tx| {
                         let Some(v) = image_viewer_mut(s, overlay_image) else {
+                            tx.live_only();
                             return;
                         };
                         if d.phase == rune::Phase::Down {
@@ -1261,7 +1299,11 @@ fn image(
                             tx.scroll_to_instant(stage_key, x - dx, y - dy);
                             if d.phase == rune::Phase::Up {
                                 v.image_pan_start = None;
+                            } else {
+                                tx.live_only();
                             }
+                        } else {
+                            tx.live_only();
                         }
                     })
             } else {
@@ -1445,7 +1487,7 @@ mod tests {
             let cache = rune::ImageCache::new(Arc::new(|| {}));
             let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/icons/app-icon.png");
             let img = if origin == "attachment" {
-                super::super::parts::images::picture_file(&cache, &path)
+                super::super::parts::images::picture_full(&cache, &path)
             } else {
                 cache.file(&path, 1024.0, 1.0)
             };

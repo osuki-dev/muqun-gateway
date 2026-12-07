@@ -55,7 +55,8 @@ impl ActivityMark {
                 stops: &[(0.0, 0.36), (0.5, 1.0), (1.0, 0.36)],
                 still: 0.68,
                 fps: 15.0,
-            });
+            })
+            .a11y_hidden();
         let mut mark = el()
             .size(size, size)
             .role("progressbar")
@@ -72,12 +73,12 @@ impl ActivityMark {
                 period: 1.6,
                 phase,
                 stops: &[
-                    (0.0, 0.0),
-                    (0.18, 0.0),
+                    (0.0, 0.003),
+                    (0.18, 0.003),
                     (0.46, 1.0),
                     (0.66, 0.92),
-                    (0.95, 0.0),
-                    (1.0, 0.0),
+                    (0.95, 0.003),
+                    (1.0, 0.003),
                 ],
                 still: 2.0 * phase,
                 fps: 15.0,

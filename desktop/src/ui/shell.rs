@@ -3,8 +3,6 @@
 //! on the leading side, its actions trailing, so nothing overlaps however
 //! long the title gets.
 
-use std::sync::Arc;
-
 use rune::{col, el, row, text, Color, Cx, El, SurfaceFit};
 use rune_kit::shell::{SidebarToggle, SplitView, Toolbar, INSPECTOR};
 use rune_kit::{
@@ -18,7 +16,7 @@ use super::{
     OpenMenu,
 };
 use super::{Mode, UiState};
-use crate::branding::{APP_MARK_PNG, APP_NAME};
+use crate::branding::{app_mark_png, APP_NAME};
 use crate::model::commands::Command;
 use crate::theme::look::Look;
 
@@ -720,7 +718,7 @@ fn home_brand(s: &UiState, k: &Kit, look: &Look, lights: f32) -> El {
     const MARK: f32 = 20.0;
     const MARK_RADIUS: f32 = 4.5;
     let mark = match s.images.as_ref() {
-        Some(images) => art::picture(images, Arc::<[u8]>::from(APP_MARK_PNG), SurfaceFit::Fill)
+        Some(images) => art::picture(images, app_mark_png(), SurfaceFit::Fill)
             .key("home-mark")
             .w(MARK)
             .h(MARK)

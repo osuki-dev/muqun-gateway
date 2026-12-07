@@ -119,6 +119,7 @@ pub struct ExternalPlugin {
     commands: Vec<PluginCommand>,
     image_icon: Option<Arc<[u8]>>,
     dynamic_markdown: Mutex<Option<String>>,
+    static_markdown: OnceLock<Option<String>>,
     panels: Mutex<HashMap<String, panel::Panel>>,
     native_views: Mutex<HashMap<String, native_selection::Document>>,
     view_errors: Mutex<HashMap<String, String>>,
@@ -178,6 +179,7 @@ impl ExternalPlugin {
             commands,
             image_icon,
             dynamic_markdown: Mutex::new(None),
+            static_markdown: OnceLock::new(),
             native_views: Mutex::default(),
             view_errors: Mutex::default(),
             tui_launched: Mutex::default(),
@@ -536,7 +538,12 @@ impl ExternalPlugin {
         if let Some(dynamic) = self.dynamic_markdown() {
             return Some(dynamic);
         }
+        self.static_markdown
+            .get_or_init(|| self.read_static_markdown())
+            .clone()
+    }
 
+    fn read_static_markdown(&self) -> Option<String> {
         if let Some(tile) = &self.manifest.tile {
             if tile.kind == "markdown"
                 || tile

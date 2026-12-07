@@ -3,10 +3,440 @@
 //! Child snapshots belong in the metadata inventory for tools and inspectors,
 //! but a detail/open/split must not promote them into top-level conversations.
 
+use std::collections::{HashMap, HashSet};
+
 use muqun_gateway::agents::{AgentPart, AgentSessionInfo, TimelineItem};
 
 use super::UiState;
 use crate::config::{ConfigEdit, SubagentContext};
+
+/// Single-pass $O(N)$ session and lineage lookup built once per sidebar frame.
+pub(super) struct LineageIndex<'a> {
+    s: &'a UiState,
+    curr: &'a str,
+    curr_sessions: HashMap<&'a str, &'a AgentSessionInfo>,
+    comp_sessions: HashMap<&'a str, HashMap<&'a str, &'a AgentSessionInfo>>,
+    first_any_comp: HashMap<&'a str, &'a str>,
+    first_live_comp: HashMap<&'a str, &'a AgentSessionInfo>,
+    tile_comp: HashMap<&'a str, &'a str>,
+    ctx_exact: HashMap<(&'a str, &'a str, &'a str), &'a SubagentContext>,
+    ctx_any: HashMap<(&'a str, &'a str), &'a SubagentContext>,
+    mao_internal: HashSet<&'a str>,
+    mao_parent: HashMap<&'a str, &'a str>,
+    mao_role: HashMap<&'a str, &'static str>,
+}
+
+impl<'a> LineageIndex<'a> {
+    pub(super) fn new(s: &'a UiState) -> Self {
+        let curr = s.current_computer();
+        let mut curr_sessions = HashMap::with_capacity(s.sessions.len());
+        for info in &s.sessions {
+            curr_sessions.entry(info.asid.0.as_str()).or_insert(info);
+        }
+
+        let mut comp_sessions = HashMap::with_capacity(s.computer_data.len());
+        let mut first_any_comp = HashMap::new();
+        let mut first_live_comp = HashMap::new();
+        for (cid, data) in &s.computer_data {
+            if cid == "all" {
+                continue;
+            }
+            let forgotten = s.forgotten_computers.contains(cid);
+            let mut map = HashMap::with_capacity(data.sessions.len());
+            for info in &data.sessions {
+                let asid = info.asid.0.as_str();
+                map.entry(asid).or_insert(info);
+                first_any_comp.entry(asid).or_insert(cid.as_str());
+                if !forgotten {
+                    first_live_comp.entry(asid).or_insert(info);
+                }
+            }
+            comp_sessions.insert(cid.as_str(), map);
+        }
+
+        let mut tile_comp = HashMap::with_capacity(s.tiles.len());
+        for tile in &s.tiles {
+            if let (Some(asid), Some(comp)) = (tile.asid.as_deref(), tile.computer.as_deref()) {
+                tile_comp.entry(asid).or_insert(comp);
+            }
+        }
+
+        let mut ctx_exact = HashMap::with_capacity(s.cfg.ui.subagent_contexts.len());
+        let mut ctx_any = HashMap::with_capacity(s.cfg.ui.subagent_contexts.len());
+        for ctx in &s.cfg.ui.subagent_contexts {
+            ctx_exact.insert(
+                (ctx.computer.as_str(), ctx.asid.as_str(), ctx.agent.as_str()),
+                ctx,
+            );
+            ctx_any.insert((ctx.computer.as_str(), ctx.asid.as_str()), ctx);
+        }
+
+        let coders: HashSet<&str> = s
+            .orchestration
+            .runs
+            .iter()
+            .filter(|r| !r.coder_asid.is_empty())
+            .map(|r| r.coder_asid.as_str())
+            .collect();
+        let mut mao_internal = HashSet::new();
+        let mut mao_parent = HashMap::new();
+        let mut mao_role: HashMap<&str, &'static str> = HashMap::new();
+        for r in &s.orchestration.runs {
+            let valid_coder = !r.coder_asid.is_empty() && !r.coder_asid.starts_with("new-");
+            let mut mark_child = |cid: &'a str| {
+                if !cid.is_empty() && !coders.contains(cid) {
+                    mao_internal.insert(cid);
+                    if valid_coder && r.coder_asid != cid {
+                        mao_parent.insert(cid, r.coder_asid.as_str());
+                    }
+                }
+            };
+            if let Some(rev) = r.reviewer_asid.as_deref() {
+                mark_child(rev);
+                mao_role.insert(rev, "Reviewer");
+            }
+            if let Some(adv) = r.advisor_asid.as_deref() {
+                mark_child(adv);
+                if mao_role.get(adv) != Some(&"Reviewer") {
+                    mao_role.insert(adv, "Advisor");
+                }
+            }
+            for sub in &r.subtasks {
+                if let Some(sub_id) = sub.asid.as_deref() {
+                    mark_child(sub_id);
+                    mao_role.entry(sub_id).or_insert("Worker");
+                }
+            }
+            for st in &r.steps {
+                if matches!(
+                    st.kind,
+                    super::orchestration::MaoStepKind::Review
+                        | super::orchestration::MaoStepKind::Advisor
+                ) {
+                    if let Some(step_id) = st.asid.as_deref() {
+                        mark_child(step_id);
+                    }
+                }
+            }
+        }
+
+        Self {
+            s,
+            curr,
+            curr_sessions,
+            comp_sessions,
+            first_any_comp,
+            first_live_comp,
+            tile_comp,
+            ctx_exact,
+            ctx_any,
+            mao_internal,
+            mao_parent,
+            mao_role,
+        }
+    }
+
+    #[inline]
+    pub(super) fn mao_role_of(&self, asid: &str) -> Option<&'static str> {
+        self.mao_role.get(asid).copied()
+    }
+
+    #[inline]
+    fn session_on_computer(&self, computer: &str, asid: &str) -> Option<&'a AgentSessionInfo> {
+        let computer = if matches!(computer, "" | "self") {
+            "local"
+        } else {
+            computer
+        };
+        if computer == self.curr {
+            self.curr_sessions.get(asid).copied()
+        } else {
+            self.comp_sessions
+                .get(computer)
+                .and_then(|m| m.get(asid).copied())
+        }
+    }
+
+    fn computer_of_session(&self, asid: &str) -> Option<&'a str> {
+        if self.s.selected.as_deref() == Some(asid) {
+            if let Some(comp) = self
+                .s
+                .tiles
+                .get(self.s.focus)
+                .filter(|t| t.asid.as_deref() == Some(asid))
+                .and_then(|t| t.computer.as_deref())
+            {
+                return Some(comp);
+            }
+        }
+        if let Some(comp) = self.tile_comp.get(asid).copied() {
+            return Some(comp);
+        }
+        if self.curr != "all" && self.curr_sessions.contains_key(asid) {
+            return Some(self.curr);
+        }
+        if let Some(comp) = self.first_any_comp.get(asid).copied() {
+            return Some(comp);
+        }
+        if let Some(comp) = self.s.session_computers.get(asid).map(String::as_str) {
+            return Some(comp);
+        }
+        if self.curr_sessions.contains_key(asid) {
+            return Some("local");
+        }
+        None
+    }
+
+    fn session_by_id(&self, asid: &str) -> Option<&'a AgentSessionInfo> {
+        if self.s.selected.as_deref() == Some(asid) {
+            if let Some(comp) = self
+                .s
+                .tiles
+                .get(self.s.focus)
+                .filter(|t| t.asid.as_deref() == Some(asid))
+                .and_then(|t| t.computer.as_deref())
+            {
+                if let Some(info) = self.session_on_computer(comp, asid) {
+                    return Some(info);
+                }
+            }
+        }
+        if let Some(comp) = self.tile_comp.get(asid).copied() {
+            if let Some(info) = self.session_on_computer(comp, asid) {
+                return Some(info);
+            }
+        }
+        if let Some(info) = self.curr_sessions.get(asid).copied() {
+            return Some(info);
+        }
+        if let Some(comp) = self.s.session_computers.get(asid).map(String::as_str) {
+            if let Some(info) = self.session_on_computer(comp, asid) {
+                return Some(info);
+            }
+        }
+        self.first_live_comp.get(asid).copied()
+    }
+
+    #[inline]
+    fn lineage_computer(&self, asid: &str, ancestor: Option<&str>) -> &'a str {
+        self.computer_of_session(asid)
+            .or_else(|| ancestor.and_then(|id| self.computer_of_session(id)))
+            .unwrap_or(self.curr)
+    }
+
+    #[inline]
+    fn subagent_context(&self, asid: &str) -> Option<&'a SubagentContext> {
+        let computer = self.lineage_computer(asid, self.s.selected.as_deref());
+        if let Some(info) = self.session_on_computer(computer, asid) {
+            if let Some(exact) = self
+                .ctx_exact
+                .get(&(computer, asid, info.agent_id.as_str()))
+            {
+                return Some(exact);
+            }
+        }
+        self.ctx_any.get(&(computer, asid)).copied()
+    }
+
+    #[inline]
+    pub(super) fn is_hidden_sidebar_session_on(
+        &self,
+        computer: &str,
+        info: &AgentSessionInfo,
+    ) -> bool {
+        child_metadata(info)
+            || self.ctx_any.contains_key(&(computer, info.asid.0.as_str()))
+            || self.mao_internal.contains(info.asid.0.as_str())
+    }
+
+    pub(super) fn sidebar_sessions(&self) -> Vec<(String, &'a AgentSessionInfo)> {
+        let scope = self.s.sidebar_computer();
+        let mut out = Vec::new();
+        if scope == "all" {
+            for info in &self.s.sessions {
+                if !self.is_hidden_sidebar_session_on(self.curr, info) {
+                    out.push((self.curr.to_string(), info));
+                }
+            }
+            for (cid, data) in &self.s.computer_data {
+                if cid == self.curr || cid == "all" || self.s.forgotten_computers.contains(cid) {
+                    continue;
+                }
+                for info in &data.sessions {
+                    if !self.is_hidden_sidebar_session_on(cid, info) {
+                        out.push((cid.clone(), info));
+                    }
+                }
+            }
+        } else if scope == self.curr {
+            for info in &self.s.sessions {
+                if !self.is_hidden_sidebar_session_on(self.curr, info) {
+                    out.push((self.curr.to_string(), info));
+                }
+            }
+        } else if let Some(data) = self.s.computer_data.get(scope) {
+            if !self.s.forgotten_computers.contains(scope) {
+                for info in &data.sessions {
+                    if !self.is_hidden_sidebar_session_on(scope, info) {
+                        out.push((scope.to_string(), info));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) fn sidebar_root(&self, asid: &'a str) -> Option<&'a str> {
+        let mut current = asid;
+        let mut visited = HashSet::new();
+        while visited.insert(current) {
+            let info = self.session_by_id(current);
+            let context = self.subagent_context(current);
+            let mao_parent = self.mao_parent.get(current).copied();
+            let ancestor = info
+                .and_then(parent)
+                .or_else(|| context.and_then(|c| c.ancestor.as_deref()))
+                .or(mao_parent);
+            if let Some(ancestor) = ancestor {
+                current = ancestor;
+            } else if context.is_some()
+                || info.is_some_and(child_metadata)
+                || self.mao_internal.contains(current)
+                || (info.is_none()
+                    && self
+                        .ctx_any
+                        .contains_key(&(self.lineage_computer(current, None), current)))
+            {
+                return None;
+            } else {
+                return Some(current);
+            }
+        }
+        None
+    }
+
+    /// Build children lists for all visible roots in `scope` in a single $O(N)$ pass.
+    pub(super) fn children_by_root(&self) -> HashMap<(String, String), Vec<AgentSessionInfo>> {
+        let scope = self.s.sidebar_computer();
+        let mut buckets: HashMap<(String, String), HashMap<String, AgentSessionInfo>> =
+            HashMap::new();
+
+        if scope == "all" || scope == self.curr {
+            for (root_asid, descs) in &self.s.descendants_by_root {
+                for d in descs {
+                    if !d.deleted && d.asid.0 != *root_asid {
+                        buckets
+                            .entry((self.curr.to_string(), root_asid.clone()))
+                            .or_default()
+                            .insert(d.asid.0.clone(), d.clone());
+                    }
+                }
+            }
+            for cand in &self.s.sessions {
+                if cand.deleted {
+                    continue;
+                }
+                let cid = cand.asid.0.as_str();
+                if let Some(root) = self.sidebar_root(cid).filter(|&r| r != cid) {
+                    buckets
+                        .entry((self.curr.to_string(), root.to_string()))
+                        .or_default()
+                        .entry(cand.asid.0.clone())
+                        .or_insert_with(|| cand.clone());
+                }
+                if let Some(mao_root) = self.mao_parent.get(cid).copied().filter(|&r| r != cid) {
+                    buckets
+                        .entry((self.curr.to_string(), mao_root.to_string()))
+                        .or_default()
+                        .entry(cand.asid.0.clone())
+                        .or_insert_with(|| cand.clone());
+                }
+            }
+        }
+
+        let mut add_remote_computer = |cid: &str, sessions: &'a [AgentSessionInfo]| {
+            for cand in sessions {
+                if cand.deleted {
+                    continue;
+                }
+                let start = cand.asid.0.as_str();
+                let mut add_to = |anc: &str| {
+                    if anc != start {
+                        buckets
+                            .entry((cid.to_string(), anc.to_string()))
+                            .or_default()
+                            .insert(cand.asid.0.clone(), cand.clone());
+                    }
+                };
+                if let Some(p) = parent(cand) {
+                    add_to(p);
+                }
+                if let Some(p) = self
+                    .ctx_any
+                    .get(&(cid, start))
+                    .and_then(|c| c.ancestor.as_deref())
+                {
+                    add_to(p);
+                }
+                let mut current = start;
+                let mut visited = HashSet::new();
+                while visited.insert(current) {
+                    if current != start {
+                        add_to(current);
+                    }
+                    let from_info = self.session_by_id(current).and_then(parent);
+                    let from_ctx = self
+                        .ctx_any
+                        .get(&(cid, current))
+                        .and_then(|c| c.ancestor.as_deref());
+                    let from_mao = self.mao_parent.get(current).copied();
+                    if let Some(next) = from_info.or(from_ctx).or(from_mao) {
+                        current = next;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        };
+
+        if scope == "all" {
+            for (cid, data) in &self.s.computer_data {
+                if cid == self.curr || cid == "all" || self.s.forgotten_computers.contains(cid) {
+                    continue;
+                }
+                add_remote_computer(cid, &data.sessions);
+            }
+        } else if scope != self.curr {
+            if let Some(data) = self.s.computer_data.get(scope) {
+                if !self.s.forgotten_computers.contains(scope) {
+                    add_remote_computer(scope, &data.sessions);
+                }
+            }
+        }
+
+        buckets
+            .into_iter()
+            .map(|((comp, root), by_id)| {
+                let mut list: Vec<AgentSessionInfo> = by_id.into_values().collect();
+                list.sort_by(|a, b| {
+                    let a_busy = matches!(
+                        self.s.activity_on(&comp, a),
+                        super::Activity::Working | super::Activity::NeedsYou
+                    );
+                    let b_busy = matches!(
+                        self.s.activity_on(&comp, b),
+                        super::Activity::Working | super::Activity::NeedsYou
+                    );
+                    b_busy
+                        .cmp(&a_busy)
+                        .then_with(|| b.updated_ms.cmp(&a.updated_ms))
+                        .then_with(|| a.asid.0.cmp(&b.asid.0))
+                });
+                ((comp, root), list)
+            })
+            .collect()
+    }
+}
 
 fn parent(info: &AgentSessionInfo) -> Option<&str> {
     info.parent_id
@@ -131,6 +561,7 @@ impl UiState {
 
     /// Collect all non-deleted child/subagent/worker/reviewer sessions grouped under `root_asid`
     /// on `computer`, ordered with active/working children first and newest `updated_ms` next.
+    #[cfg(test)]
     pub(super) fn children_of_root_session(
         &self,
         computer: &str,
@@ -200,6 +631,7 @@ impl UiState {
         list
     }
 
+    #[cfg(test)]
     pub(super) fn is_session_group_expanded(
         &self,
         computer: &str,

@@ -1,13 +1,12 @@
 //! Settings → About: what this is, how it is connected, where to go next.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use rune::{col, el, row as hrow, text, El, SurfaceFit};
 use rune_kit::Kit;
 
 use super::{button, group, link_button, row};
-use crate::branding::{APP_MARK_PNG, APP_NAME};
+use crate::branding::{app_mark_png, APP_NAME};
 use crate::config::Language;
 use crate::platform::update::{self, GatewayStatus, Status};
 use crate::ui::copy::{tr, tr_ref};
@@ -81,13 +80,11 @@ fn hero(s: &UiState, k: &Kit) -> El {
     const MARK: f32 = 56.0;
     const MARK_RADIUS: f32 = 12.0;
     let mark = match s.images.as_ref() {
-        Some(images) => {
-            crate::ui::art::picture(images, Arc::<[u8]>::from(APP_MARK_PNG), SurfaceFit::Fill)
-                .key("about-mark")
-                .size(MARK, MARK)
-                .radius(MARK_RADIUS)
-                .clip_rounded(MARK_RADIUS)
-        }
+        Some(images) => crate::ui::art::picture(images, app_mark_png(), SurfaceFit::Fill)
+            .key("about-mark")
+            .size(MARK, MARK)
+            .radius(MARK_RADIUS)
+            .clip_rounded(MARK_RADIUS),
         None => el()
             .key("about-mark")
             .size(MARK, MARK)

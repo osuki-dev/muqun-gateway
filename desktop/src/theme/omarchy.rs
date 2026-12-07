@@ -173,7 +173,7 @@ pub fn watch(inbox: Arc<Inbox>, config: Arc<ConfigStore>) {
         let mut previous = Vec::new();
         loop {
             std::thread::sleep(Duration::from_secs(2));
-            if config.get().appearance.theme_id != ID {
+            if config.theme_id() != ID {
                 previous.clear();
                 continue;
             }
@@ -188,7 +188,7 @@ pub fn watch(inbox: Arc<Inbox>, config: Arc<ConfigStore>) {
             };
             previous = bytes;
             // A user choosing another theme while we read wins over the refresh.
-            if config.get().appearance.theme_id == ID {
+            if config.theme_id() == ID {
                 inbox.push(Update::Theme(Box::new(
                     super::service::ThemeUpdate::SystemRefreshed(applied),
                 )));

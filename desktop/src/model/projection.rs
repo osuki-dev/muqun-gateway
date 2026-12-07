@@ -226,6 +226,17 @@ impl ConfigStore {
         self.state.lock().unwrap().config.clone()
     }
 
+    /// Read the active theme id without cloning drafts or full configuration.
+    pub fn theme_id(&self) -> String {
+        self.state
+            .lock()
+            .unwrap()
+            .config
+            .appearance
+            .theme_id
+            .clone()
+    }
+
     /// Background connection maintenance does not need to clone drafts or UI state.
     pub(super) fn computer_profiles(&self) -> HashMap<String, crate::config::ComputerProfile> {
         self.state.lock().unwrap().config.computers.clone()

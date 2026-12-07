@@ -9,7 +9,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use super::agents::{by_standing, Standing};
 use super::copy::{tr, tr_ref};
 use super::{Mode, UiState};
-use crate::branding::{APP_MARK_PNG, APP_NAME};
+use crate::branding::{app_mark_png, APP_NAME};
 use crate::config::ConfigEdit;
 
 impl UiState {
@@ -64,14 +64,10 @@ pub fn mount(s: &UiState, k: &Kit, layer: &mut Vec<El>) {
     }
     if let Some(images) = s.images.as_ref() {
         badge = badge.child(
-            super::art::picture(
-                images,
-                std::sync::Arc::<[u8]>::from(APP_MARK_PNG),
-                SurfaceFit::Fill,
-            )
-            .size(38.0, 38.0)
-            .radius(8.5)
-            .clip_rounded(8.5),
+            super::art::picture(images, app_mark_png(), SurfaceFit::Fill)
+                .size(38.0, 38.0)
+                .radius(8.5)
+                .clip_rounded(8.5),
         );
     }
     let badge = look.glow(badge, k.c.bg_accent, 0.7);

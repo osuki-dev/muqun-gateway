@@ -17,5 +17,12 @@ pub const RUNE_REV: &str = "4be7043";
 /// Compact mark for the sidebar title bar (and similar chrome).
 pub const APP_MARK_PNG: &[u8] = include_bytes!("../assets/icons/app-mark-64.png");
 
+/// Shared `Arc<[u8]>` handle for [`APP_MARK_PNG`] so per-frame chrome never copies icon bytes.
+pub fn app_mark_png() -> std::sync::Arc<[u8]> {
+    static MARK: std::sync::OnceLock<std::sync::Arc<[u8]>> = std::sync::OnceLock::new();
+    MARK.get_or_init(|| std::sync::Arc::<[u8]>::from(APP_MARK_PNG))
+        .clone()
+}
+
 /// The full-size icon, 1024×1024, for packaging and the launch mark.
 pub const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icons/app-icon.png");

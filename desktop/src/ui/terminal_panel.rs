@@ -177,6 +177,7 @@ pub struct TermPanel {
     pub search: TermSearchState,
     /// Hovered link under pointer when Ctrl/Cmd is held.
     pub hover_link: Option<TermHoverLink>,
+    hover_probe: Option<(Option<usize>, usize, u16)>,
     /// When the Herdr `Ctrl+Space` prefix was armed.
     pub prefix_armed: Option<std::time::Instant>,
     /// Screenshot scenes: what a program would print at a size, replayed
@@ -239,6 +240,7 @@ impl TermPanel {
             waker: None,
             search: TermSearchState::default(),
             hover_link: None,
+            hover_probe: None,
             prefix_armed: None,
             fixture: None,
             fixture_ended: None,
@@ -802,6 +804,7 @@ impl UiState {
         self.term.sink.focused = false;
         self.term.search.open = false;
         self.term.hover_link = None;
+        self.term.hover_probe = None;
         if self.term.tabs.is_empty() {
             self.term.session = None;
             self.term.frame = None;
@@ -2124,33 +2127,53 @@ impl UiState {
             self.term.restore_tried = true;
             self.term.unrestored = kept_tabs::load(&file);
         }
-        let mut now: Vec<KeptTab> = self
+        let mut now: Vec<(KeptTab, Option<String>)> = self
             .term
             .tabs
             .iter()
             .filter_map(|tab| {
                 let session = tab.session.as_ref().filter(|s| s.ended().is_none())?;
                 let editor = self.term.editor_tabs.get(&tab.id);
-                Some(KeptTab {
-                    terminal_id: session.terminal_id()?,
-                    computer: session.remote_computer.clone(),
-                    cwd: tab.cwd.clone(),
-                    title: tab.title.clone().or_else(|| {
-                        tab.frame
-                            .as_ref()
-                            .map(|f| f.title.clone())
-                            .filter(|t| !t.is_empty())
-                    }),
-                    editor_workspace: editor.map(|m| m.workspace.clone()),
-                    editor_kind: editor.map(|m| m.editor_kind.clone()),
-                    editor_ipc: editor.and_then(|m| m.ipc.clone()),
-                })
+                let user_title = tab.title.clone();
+                Some((
+                    KeptTab {
+                        terminal_id: session.terminal_id()?,
+                        computer: session.remote_computer.clone(),
+                        cwd: tab.cwd.clone(),
+                        title: user_title.clone().or_else(|| {
+                            tab.frame
+                                .as_ref()
+                                .map(|f| f.title.clone())
+                                .filter(|t| !t.is_empty())
+                        }),
+                        editor_workspace: editor.map(|m| m.workspace.clone()),
+                        editor_kind: editor.map(|m| m.editor_kind.clone()),
+                        editor_ipc: editor.and_then(|m| m.ipc.clone()),
+                    },
+                    user_title,
+                ))
             })
             .collect();
-        now.extend(self.term.unrestored.iter().cloned());
-        if now != self.term.saved_tabs {
-            kept_tabs::save(file, now.clone());
-            self.term.saved_tabs = now;
+        for unrestored in &self.term.unrestored {
+            now.push((unrestored.clone(), unrestored.title.clone()));
+        }
+        let structural_changed = now.len() != self.term.saved_tabs.len()
+            || now
+                .iter()
+                .zip(&self.term.saved_tabs)
+                .any(|((cur, user_title), saved)| {
+                    cur.terminal_id != saved.terminal_id
+                        || cur.computer != saved.computer
+                        || cur.cwd != saved.cwd
+                        || cur.editor_workspace != saved.editor_workspace
+                        || cur.editor_kind != saved.editor_kind
+                        || cur.editor_ipc != saved.editor_ipc
+                        || (user_title.is_some() && user_title != &saved.title)
+                });
+        if structural_changed {
+            let tabs: Vec<KeptTab> = now.into_iter().map(|(tab, _)| tab).collect();
+            kept_tabs::save(file, tabs.clone());
+            self.term.saved_tabs = tabs;
         }
     }
 
@@ -2495,6 +2518,7 @@ impl UiState {
                     let bytes = fixture(size.cols, size.rows);
                     let f = crate::term::engine::render_fixture(&bytes, size, want);
                     self.term.frame = f.clone();
+                    self.term.hover_probe = None;
                     if let Some(t) = self.term.tabs.get_mut(self.term.active_tab) {
                         t.frame = f;
                     }
@@ -2531,6 +2555,7 @@ impl UiState {
             let dispatch_pending = !gate_pending
                 || active_target.is_some_and(|sz| frame.cols == sz.cols && frame.rows == sz.rows);
             self.term.frame = Some(frame.clone());
+            self.term.hover_probe = None;
             if let Some(active) = self.term.tabs.get_mut(self.term.active_tab) {
                 active.accept_frame(frame, dispatch_pending);
             }
@@ -2558,6 +2583,7 @@ impl UiState {
                     let dispatch_pending = !gate_pending
                         || target.is_some_and(|sz| frame.cols == sz.cols && frame.rows == sz.rows);
                     tab.accept_frame(frame, dispatch_pending);
+                    self.term.hover_probe = None;
                     // Another tile shows this tab: redraw it.
                     changed |= shown.contains(&i);
                 }
@@ -4067,8 +4093,9 @@ fn grid(
                 crate::platform::keys::Style::current() == crate::platform::keys::Style::Symbols;
             let ctrl = tx.mods().ctrl || (mac && tx.mods().logo);
             if !ctrl {
-                if s.term.hover_link.is_some() {
-                    s.term.hover_link = None;
+                s.term.hover_probe = None;
+                if s.term.hover_link.take().is_none() {
+                    tx.live_only();
                 }
                 return;
             }
@@ -4076,6 +4103,12 @@ fn grid(
             let cw = metrics().cw;
             let col = (ev.x / cw).floor() as u16;
             let row = (ev.y / ch).floor() as usize;
+            let probe = (tile_idx, row, col);
+            if s.term.hover_probe == Some(probe) {
+                tx.live_only();
+                return;
+            }
+            s.term.hover_probe = Some(probe);
             let frame = if live {
                 s.term.frame.as_ref()
             } else {
@@ -4084,20 +4117,23 @@ fn grid(
                     .and_then(|t| s.term.tabs.get(t))
                     .and_then(|t| t.frame.as_ref())
             };
-            if let Some(row_data) = frame.and_then(|f| f.grid.get(row)) {
+            let next = frame.and_then(|f| f.grid.get(row)).and_then(|row_data| {
                 let text = row_data.plain_text();
                 let cwd = s.terminal_cwd();
-                if let Some(detected) = crate::term::link::find_link_at(&text, col as usize, &cwd) {
-                    s.term.hover_link = Some(TermHoverLink {
+                crate::term::link::find_link_at(&text, col as usize, &cwd).map(|detected| {
+                    TermHoverLink {
                         link: detected.link,
                         row,
                         col_start: detected.col_start,
                         col_end: detected.col_end,
-                    });
-                    return;
-                }
+                    }
+                })
+            });
+            if s.term.hover_link != next {
+                s.term.hover_link = next;
+            } else {
+                tx.live_only();
             }
-            s.term.hover_link = None;
         })
         .on_drag(move |s: &mut UiState, d: &mut rune::Drag, tx: &mut Tx| {
             let mac =
@@ -4132,12 +4168,18 @@ fn grid(
                     s.focus_terminal_tile_tx(tile_idx, tx);
                     MousePhase::Down
                 }
-                rune::Phase::Move => MousePhase::Move,
-                rune::Phase::Up => MousePhase::Up,
+                rune::Phase::Move => {
+                    tx.live_only();
+                    MousePhase::Move
+                }
+                rune::Phase::Up => {
+                    tx.live_only();
+                    MousePhase::Up
+                }
             };
             s.terminal_mouse(phase, d.x, d.y, tx.mods());
         })
-        .on_wheel(move |s: &mut UiState, e: rune::WheelEvent, _: &mut Tx| {
+        .on_wheel(move |s: &mut UiState, e: rune::WheelEvent, tx: &mut Tx| {
             let ch = metrics().ch;
             s.term.wheel += e.dy;
             let lines = -(s.term.wheel / ch).trunc() as i32;
@@ -4175,6 +4217,7 @@ fn grid(
                     None => {}
                 }
             }
+            tx.live_only();
             true
         });
     let Some(frame) = frame else {

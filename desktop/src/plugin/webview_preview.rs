@@ -448,7 +448,10 @@ impl Surface {
             .cursor(*self.0.state.cursor.lock().unwrap())
             .native_surface(&self.0.state.surface, SurfaceFit::Fill)
             .surface_anchor(Align::Start, Align::Start)
-            .on_layout(move |_: &mut UiState, [_, _, w, h]| layout.resize(w, h, scale))
+            .on_layout_tx(move |_: &mut UiState, [_, _, w, h], tx| {
+                layout.resize(w, h, scale);
+                tx.live_only();
+            })
             .pointer_buttons([PointerButton::Middle])
             .on_drag(move |_: &mut UiState, event, tx: &mut Tx| {
                 let phase = match event.phase {
@@ -457,8 +460,14 @@ impl Surface {
                         tx.focus(key.clone(), false);
                         "down"
                     }
-                    Phase::Up => "up",
-                    Phase::Move => "move",
+                    Phase::Up => {
+                        tx.live_only();
+                        "up"
+                    }
+                    Phase::Move => {
+                        tx.live_only();
+                        "move"
+                    }
                 };
                 drag.pointer(
                     phase,
@@ -475,9 +484,10 @@ impl Surface {
                 hover.pointer("move", event.x, event.y, 0);
                 tx.live_only();
             })
-            .on_secondary_press_local(move |_: &mut UiState, event, _| {
+            .on_secondary_press_local(move |_: &mut UiState, event, tx| {
                 context.pointer("down", event.x, event.y, 3);
                 context.pointer("up", event.x, event.y, 3);
+                tx.live_only();
             })
             .on_wheel(move |_: &mut UiState, event, tx| {
                 let (x, y) = scroll.point(event.x, event.y);

@@ -33,11 +33,78 @@ pub(super) fn is_hidden_sidebar_session(
     s.is_subagent_session(info) || s.orchestration.is_internal_child_session(&info.asid.0)
 }
 
+struct SidebarPass<'a> {
+    index: super::session_lineage::LineageIndex<'a>,
+    all_sessions: Vec<(String, &'a muqun_gateway::agents::AgentSessionInfo)>,
+    recent_sessions: Option<Vec<(String, &'a muqun_gateway::agents::AgentSessionInfo)>>,
+    by_id: HashMap<&'a str, (String, &'a muqun_gateway::agents::AgentSessionInfo)>,
+    selected_root: Option<&'a str>,
+    children_by_root: HashMap<(String, String), Vec<muqun_gateway::agents::AgentSessionInfo>>,
+    now: u64,
+}
+
+impl<'a> SidebarPass<'a> {
+    fn new(s: &'a UiState, with_children: bool) -> Self {
+        let now = now_ms();
+        let index = super::session_lineage::LineageIndex::new(s);
+        let all_sessions = index.sidebar_sessions();
+        let mut by_id = HashMap::with_capacity(all_sessions.len());
+        for (computer, info) in &all_sessions {
+            by_id
+                .entry(info.asid.0.as_str())
+                .or_insert_with(|| (computer.clone(), *info));
+        }
+        let selected_root = s.selected.as_deref().and_then(|id| index.sidebar_root(id));
+        let recent_sessions = (!s.sidebar_all_sessions)
+            .then(|| recent_sessions_from(s, &index, all_sessions.clone(), selected_root, now));
+        let children_by_root = if with_children {
+            index.children_by_root()
+        } else {
+            HashMap::new()
+        };
+        Self {
+            index,
+            all_sessions,
+            recent_sessions,
+            by_id,
+            selected_root,
+            children_by_root,
+            now,
+        }
+    }
+
+    fn recent(&self, s: &'a UiState) -> Vec<(String, &'a muqun_gateway::agents::AgentSessionInfo)> {
+        if let Some(ref cached) = self.recent_sessions {
+            cached.clone()
+        } else {
+            recent_sessions_from(
+                s,
+                &self.index,
+                self.all_sessions.clone(),
+                self.selected_root,
+                self.now,
+            )
+        }
+    }
+}
+
 fn recent_sessions(
     s: &UiState,
     now: u64,
 ) -> Vec<(String, &muqun_gateway::agents::AgentSessionInfo)> {
-    let mut sessions = s.sidebar_sessions();
+    let index = super::session_lineage::LineageIndex::new(s);
+    let sessions = index.sidebar_sessions();
+    let selected_root = s.selected.as_deref().and_then(|id| index.sidebar_root(id));
+    recent_sessions_from(s, &index, sessions, selected_root, now)
+}
+
+fn recent_sessions_from<'a>(
+    s: &'a UiState,
+    index: &super::session_lineage::LineageIndex<'a>,
+    mut sessions: Vec<(String, &'a muqun_gateway::agents::AgentSessionInfo)>,
+    selected_root: Option<&'a str>,
+    now: u64,
+) -> Vec<(String, &'a muqun_gateway::agents::AgentSessionInfo)> {
     let last_seen = |(computer, info): &(String, &muqun_gateway::agents::AgentSessionInfo)| {
         info.updated_ms.max(info.time_viewed.unwrap_or(0)).max(
             s.sidebar_opened
@@ -56,14 +123,13 @@ fn recent_sessions(
             .then_with(|| ca.cmp(cb))
     });
     let active_comp = s.active_session_computer();
-    let selected_root = s.selected.as_deref().and_then(|id| s.sidebar_root(id));
     let open_tile_roots: std::collections::HashSet<(String, String)> = s
         .tiles
         .iter()
         .enumerate()
         .filter_map(|(i, tile)| {
             let open = tile.asid.as_deref()?;
-            let root = s.sidebar_root(open).unwrap_or(open).to_string();
+            let root = index.sidebar_root(open).unwrap_or(open).to_string();
             Some((s.tile_computer(i), root))
         })
         .collect();
@@ -76,7 +142,7 @@ fn recent_sessions(
             )
         })
         .map(|(computer, info)| {
-            let root = s
+            let root = index
                 .sidebar_root(&info.asid.0)
                 .unwrap_or(&info.asid.0)
                 .to_string();
@@ -140,14 +206,14 @@ fn nav(s: &UiState, k: &Kit, label: &str, icon: &'static rune::Icon, mode: Mode)
     row.build(k).key(format!("nav-{label}"))
 }
 
-fn projects(s: &UiState) -> Vec<Project> {
+fn projects_with<'a>(s: &'a UiState, pass: &SidebarPass<'a>) -> Vec<Project> {
     // Search always receives the complete inventory for the selected computer
     // scope. Nothing is deleted, archived or hidden in the backend.
     let recent_only = !s.sidebar_all_sessions && s.search.text.trim().is_empty();
     let sessions = if recent_only {
-        recent_sessions(s, now_ms())
+        pass.recent(s)
     } else {
-        s.sidebar_sessions()
+        pass.all_sessions.clone()
     };
     let listed: Vec<ListedSession> = sessions
         .into_iter()
@@ -182,7 +248,7 @@ fn projects(s: &UiState) -> Vec<Project> {
     projects
 }
 
-fn scope(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
+fn scope<'a>(s: &'a UiState, pass: &SidebarPass<'a>, k: &Kit, layer: &mut Vec<El>) -> El {
     let open = s.menu == Some(OpenMenu::SidebarScope);
     let t = |word| super::copy::tr(s.cfg.general.language, word);
     let title = t(if s.sidebar_all_sessions {
@@ -191,9 +257,9 @@ fn scope(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         "Recent sessions"
     });
     let count = if s.sidebar_all_sessions {
-        s.sidebar_sessions().len()
+        pass.all_sessions.len()
     } else {
-        recent_sessions(s, now_ms()).len()
+        pass.recent(s).len()
     };
     let trigger = k
         .interactive(
@@ -274,21 +340,13 @@ fn project_label(language: crate::config::Language, p: &Project) -> String {
     }
 }
 
-/// Index of visible sidebar sessions by `asid` (prefers the active computer if ids collide).
-fn sidebar_index(s: &UiState) -> HashMap<&str, (String, &muqun_gateway::agents::AgentSessionInfo)> {
-    let mut by_id = HashMap::new();
-    for (computer, info) in s.sidebar_sessions() {
-        by_id
-            .entry(info.asid.0.as_str())
-            .or_insert((computer, info));
-    }
-    by_id
-}
-
 /// The sidebar's rows, as drawn (folded projects and the search applied).
-fn tree_rows(s: &UiState, all: &[Project]) -> Vec<TreeRow> {
+fn tree_rows(
+    s: &UiState,
+    all: &[Project],
+    by_id: &HashMap<&str, (String, &muqun_gateway::agents::AgentSessionInfo)>,
+) -> Vec<TreeRow> {
     let query = s.search.text.trim().to_lowercase();
-    let by_id = sidebar_index(s);
     flatten(
         all,
         &TreeOptions {
@@ -318,7 +376,8 @@ pub fn listed(s: &UiState) -> Vec<String> {
             .map(|(_, i)| i.asid.0.clone())
             .collect();
     }
-    tree_rows(s, &projects(s))
+    let pass = SidebarPass::new(s, false);
+    tree_rows(s, &projects_with(s, &pass), &pass.by_id)
         .into_iter()
         .filter_map(|row| match row {
             TreeRow::Session { asid, .. } => Some(asid),
@@ -327,19 +386,25 @@ pub fn listed(s: &UiState) -> Vec<String> {
         .collect()
 }
 
-fn tree(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
+fn tree<'a>(
+    s: &'a UiState,
+    pass: &SidebarPass<'a>,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) -> (Vec<El>, bool) {
     if !s.sidebar_all_sessions && s.search.text.trim().is_empty() {
-        let recent = recent_sessions(s, now_ms());
+        let recent = pass.recent(s);
+        let has_listed = !recent.is_empty();
         let mut out = Vec::with_capacity(recent.len() * 2);
         for (computer, info) in recent {
-            push_session_group(s, k, layer, &mut out, &computer, info);
+            push_session_group(s, pass, k, layer, &mut out, &computer, info);
         }
-        return out;
+        return (out, has_listed);
     }
-    let all = projects(s);
+    let all = projects_with(s, pass);
     let by_id: HashMap<&str, &Project> = all.iter().map(|p| (p.id.as_str(), p)).collect();
-    let sessions_by_id = sidebar_index(s);
-    let rows = tree_rows(s, &all);
+    let rows = tree_rows(s, &all, &pass.by_id);
+    let has_listed = rows.iter().any(|r| matches!(r, TreeRow::Session { .. }));
     let mut out = Vec::with_capacity(rows.len());
     for (i, row) in rows.into_iter().enumerate() {
         match row {
@@ -384,8 +449,8 @@ fn tree(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
                 out.push(el);
             }
             TreeRow::Session { asid, .. } => {
-                if let Some((computer, info)) = sessions_by_id.get(asid.as_str()) {
-                    push_session_group(s, k, layer, &mut out, computer, info);
+                if let Some((computer, info)) = pass.by_id.get(asid.as_str()) {
+                    push_session_group(s, pass, k, layer, &mut out, computer, info);
                 } else {
                     out.push(el().key(format!("session-{asid}")).h(0.0));
                 }
@@ -408,7 +473,7 @@ fn tree(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
             }
         }
     }
-    out
+    (out, has_listed)
 }
 
 /// The prefs the owner set for a project root (defaults when none).
@@ -662,18 +727,29 @@ fn avatar_with_state(
             .radius(3.5)
             .fill(c)
             .border(1.5, k.c.bg_deep)
-            .absolute(10.0, 10.0)
     };
     let badge = match activity {
         Activity::Working => {
             let c = super::agents::color(&info.agent_id, s.dark);
-            Some(look.pulse(look.spark(dot(c), c)))
+            Some(
+                look.pulse(
+                    el().size(7.0, 7.0)
+                        .absolute(10.0, 10.0)
+                        .child(look.spark(dot(c), c)),
+                ),
+            )
         }
         Activity::NeedsYou => {
             let c = k.c.warning.icon;
-            Some(look.pulse(look.spark(dot(c), c)))
+            Some(
+                look.pulse(
+                    el().size(7.0, 7.0)
+                        .absolute(10.0, 10.0)
+                        .child(look.spark(dot(c), c)),
+                ),
+            )
         }
-        Activity::Failed => Some(dot(k.c.danger.icon)),
+        Activity::Failed => Some(dot(k.c.danger.icon).absolute(10.0, 10.0)),
         Activity::Idle => None,
     };
     let mut avatar = el().size(16.0, 16.0).center().child(mark);
@@ -685,30 +761,13 @@ fn avatar_with_state(
 
 fn child_role_label(
     s: &UiState,
+    pass: &SidebarPass<'_>,
     child: &muqun_gateway::agents::AgentSessionInfo,
     language: crate::config::Language,
 ) -> String {
     let cid = child.asid.0.as_str();
-    if s.orchestration
-        .runs
-        .iter()
-        .any(|r| r.reviewer_asid.as_deref() == Some(cid))
-    {
-        return super::copy::tr(language, "Reviewer");
-    }
-    if s.orchestration
-        .runs
-        .iter()
-        .any(|r| r.advisor_asid.as_deref() == Some(cid))
-    {
-        return super::copy::tr(language, "Advisor");
-    }
-    if s.orchestration.runs.iter().any(|r| {
-        r.subtasks
-            .iter()
-            .any(|sub| sub.asid.as_deref() == Some(cid))
-    }) {
-        return super::copy::tr(language, "Worker");
+    if let Some(role) = pass.index.mao_role_of(cid) {
+        return super::copy::tr(language, role);
     }
     if let Some(role) = child
         .agent_role
@@ -722,8 +781,31 @@ fn child_role_label(
     s.agent_name(&child.agent_id)
 }
 
-fn push_session_group(
+fn is_group_expanded_with_root(
     s: &UiState,
+    computer: &str,
+    root_asid: &str,
+    has_working_child: bool,
+    selected_root: Option<&str>,
+) -> bool {
+    let key = format!("{computer}:{root_asid}");
+    if s.sidebar_expanded_groups.contains(&key) {
+        return true;
+    }
+    if s.sidebar_collapsed_groups.contains(&key) {
+        return false;
+    }
+    let viewing_child = computer == s.active_session_computer()
+        && s.selected
+            .as_deref()
+            .is_some_and(|sel| sel != root_asid && selected_root == Some(root_asid));
+    let live_on_computer = computer == s.current_computer() || s.has_any_open_session_on(computer);
+    viewing_child || (live_on_computer && has_working_child)
+}
+
+fn push_session_group<'a>(
+    s: &'a UiState,
+    pass: &SidebarPass<'a>,
     k: &Kit,
     layer: &mut Vec<El>,
     out: &mut Vec<El>,
@@ -731,7 +813,11 @@ fn push_session_group(
     info: &muqun_gateway::agents::AgentSessionInfo,
 ) {
     let asid = info.asid.0.as_str();
-    let children = s.children_of_root_session(computer, asid);
+    let empty = Vec::new();
+    let children = pass
+        .children_by_root
+        .get(&(computer.to_string(), asid.to_string()))
+        .unwrap_or(&empty);
     let working_children = children
         .iter()
         .filter(|c| {
@@ -741,10 +827,11 @@ fn push_session_group(
             )
         })
         .count();
-    let expanded =
-        !children.is_empty() && s.is_session_group_expanded(computer, asid, working_children > 0);
+    let expanded = !children.is_empty()
+        && is_group_expanded_with_root(s, computer, asid, working_children > 0, pass.selected_root);
     out.push(session_row(
         s,
+        pass,
         k,
         layer,
         computer,
@@ -754,12 +841,13 @@ fn push_session_group(
         expanded,
     ));
     if expanded {
-        out.push(session_children_block(s, k, computer, asid, &children));
+        out.push(session_children_block(s, pass, k, computer, asid, children));
     }
 }
 
 fn session_children_block(
     s: &UiState,
+    pass: &SidebarPass<'_>,
     k: &Kit,
     computer: &str,
     root_asid: &str,
@@ -770,7 +858,7 @@ fn session_children_block(
     let language = s.cfg.general.language;
     let look = s.look();
     let [accent, _, _] = look.highlight_colors(k);
-    let now = now_ms();
+    let now = pass.now;
     let mut list = rune::col()
         .key(format!("session-children-list-{computer}-{root_asid}"))
         .grow(1.0)
@@ -784,7 +872,7 @@ fn session_children_block(
         let selected = is_focused_computer
             && s.mode == Mode::Session
             && s.selected.as_deref() == Some(cid.as_str());
-        let role = child_role_label(s, child, language);
+        let role = child_role_label(s, pass, child, language);
         let right_meta = if matches!(activity, Activity::Working | Activity::NeedsYou) {
             role
         } else {
@@ -865,6 +953,7 @@ fn session_children_block(
 #[allow(clippy::too_many_arguments)]
 fn session_row(
     s: &UiState,
+    pass: &SidebarPass<'_>,
     k: &Kit,
     layer: &mut Vec<El>,
     computer: &str,
@@ -884,7 +973,7 @@ fn session_row(
         activity = super::Activity::Working;
     }
     let pinned = s.cfg.general.pinned.iter().any(|p| p == asid);
-    let when = ago(info.updated_ms, now_ms(), s.cfg.general.language);
+    let when = ago(info.updated_ms, pass.now, s.cfg.general.language);
     let flat = !s.sidebar_all_sessions && s.search.text.trim().is_empty();
     let directory = info
         .directory
@@ -908,7 +997,7 @@ fn session_row(
         && if expanded && s.search.text.trim().is_empty() {
             s.mode == super::Mode::Session && s.selected.as_deref() == Some(asid)
         } else {
-            super::search::row_selected(s, asid)
+            super::search::row_selected_with_root(s, asid, pass.selected_root)
         };
     let mut row = SidebarRow::new(format!(
         "{}{}",
@@ -1188,6 +1277,8 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
 
 pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     let language = s.cfg.general.language;
+    let titles = super::search::titles_shown(s);
+    let pass = SidebarPass::new(s, titles);
     let header_box = rune::col()
         .key("sidebar-header-box")
         .w_full()
@@ -1214,14 +1305,14 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                         .fill(k.c.bg_accent.alpha(0.12)),
                 ),
         )
-        .child(search_toolbar(s, k, layer));
+        .child(search_toolbar(s, &pass, k, layer));
 
     let mut sidebar = Sidebar::new()
         .inset(4.0)
         .label(super::copy::tr_ref(language, "Sessions"))
         .header(header_box);
 
-    let has_sessions = !s.sidebar_sessions().is_empty();
+    let has_sessions = !pass.all_sessions.is_empty();
     if !has_sessions {
         sidebar = sidebar.child(
             rune::text(super::copy::tr_ref(language, "No sessions yet"))
@@ -1233,11 +1324,7 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         );
     }
     let searching = !s.search.text.trim().is_empty();
-    if !searching
-        && !s.sidebar_all_sessions
-        && has_sessions
-        && recent_sessions(s, now_ms()).is_empty()
-    {
+    if !searching && !s.sidebar_all_sessions && has_sessions && pass.recent(s).is_empty() {
         sidebar = sidebar.child(super::search::note(
             k,
             "no-recent",
@@ -1247,9 +1334,9 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             ),
         ));
     }
-    if super::search::titles_shown(s) {
-        let rows = tree(s, k, layer);
-        if searching && has_sessions && listed(s).is_empty() {
+    if titles {
+        let (rows, has_listed) = tree(s, &pass, k, layer);
+        if searching && has_sessions && !has_listed {
             sidebar = sidebar.child(super::search::note(
                 k,
                 "no-titles",
@@ -1328,7 +1415,7 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
 }
 
 /// Keep the scope and search on one row; retain the input while a query exists.
-fn search_toolbar(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
+fn search_toolbar<'a>(s: &'a UiState, pass: &SidebarPass<'a>, k: &Kit, layer: &mut Vec<El>) -> El {
     let expanded = s.search.focused || !s.search.text.is_empty();
     let motion = if s.cfg.appearance.reduced_motion {
         rune::Spring::NONE
@@ -1348,7 +1435,7 @@ fn search_toolbar(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .clip_soft(0.0)
                 .opacity(if expanded { 0.0 } else { 1.0 })
                 .motion(motion)
-                .child(scope(s, k, layer)),
+                .child(scope(s, pass, k, layer)),
         )
         .child(
             search(s, k)
@@ -1486,7 +1573,10 @@ fn link_warning(s: &UiState, k: &Kit) -> Option<El> {
                     language,
                     &format!("Reconnecting on its own. Click to retry now.\n{why}"),
                 ))
-                .child(look.pulse(look.spark(dot, k.c.warning.icon)).a11y_hidden())
+                .child(
+                    look.pulse(el().size(6.0, 6.0).child(look.spark(dot, k.c.warning.icon)))
+                        .a11y_hidden(),
+                )
                 .child(
                     rune::text(word)
                         .font(k.ty.caption())

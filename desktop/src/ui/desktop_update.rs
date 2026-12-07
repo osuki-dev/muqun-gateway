@@ -1,14 +1,12 @@
 //! Compact bottom-right update toast/card: an installed Desktop checks on
 //! launch (and periodically), pops up cleanly in the bottom-right corner when
 //! a new release is ready, downloads in place, and restarts only on request.
-use std::sync::Arc;
-
 use rune::{col, el, icon, row, text, Color, El, LoopSpec, Spring, SurfaceFit, Transition};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
 use super::{copy::tr_ref, icons, parts::glyphs, Mode, SettingsTab, Slot, ToastLevel, UiState};
 use crate::{
-    branding::APP_MARK_PNG,
+    branding::app_mark_png,
     model::{commands::Command, viewer::human_size},
     platform::{
         installer::Phase,
@@ -203,7 +201,7 @@ fn mark_badge(s: &UiState, tone: Color, ready: bool, active: bool) -> El {
             .border(1.0, tone.alpha(0.35))
             .child(icon(&glyphs::DONE, 16.0).color(tone))
     } else if let Some(images) = s.images.as_ref() {
-        super::art::picture(images, Arc::<[u8]>::from(APP_MARK_PNG), SurfaceFit::Fill)
+        super::art::picture(images, app_mark_png(), SurfaceFit::Fill)
             .size(32.0, 32.0)
             .radius(R)
             .clip_rounded(R)

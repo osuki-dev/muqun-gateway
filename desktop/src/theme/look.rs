@@ -399,7 +399,7 @@ impl Look {
     pub fn energy_line(&self, k: &Kit, key: &str, busy: bool) -> El {
         let [c0, c1, _] = self.highlight_colors(k);
         let line = el()
-            .key(key.to_string())
+            .w_full()
             .h(2.0)
             .linear_gradient(
                 std::f32::consts::FRAC_PI_2,
@@ -412,7 +412,12 @@ impl Look {
                 ],
             )
             .a11y_hidden();
-        let line = self.spark(line, c0);
+        let line = el()
+            .key(key.to_string())
+            .w_full()
+            .h(2.0)
+            .a11y_hidden()
+            .child(self.spark(line, c0));
         if busy && self.motion {
             self.pulse(line)
         } else {
@@ -486,7 +491,7 @@ impl Look {
         if !self.motion {
             return e;
         }
-        e.cycle(rune::Cycle {
+        e.a11y_hidden().cycle(rune::Cycle {
             period: 1.8,
             phase: 0.0,
             stops: &[(0.0, 0.55), (0.5, 1.0), (1.0, 0.55)],
@@ -501,7 +506,7 @@ impl Look {
         if !self.motion {
             return e;
         }
-        e.cycle(rune::Cycle {
+        e.a11y_hidden().cycle(rune::Cycle {
             period: 2.8,
             phase: 0.0,
             stops: &[(0.0, 0.4), (0.5, 1.0), (1.0, 0.4)],

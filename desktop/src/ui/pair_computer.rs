@@ -1001,7 +1001,8 @@ fn render_otp_cell(index: usize, chars: &[char], style: OtpStyle, k: &Kit) -> El
             .w(2.0)
             .h(24.0)
             .radius(1.0)
-            .fill(slot_accent);
+            .fill(slot_accent)
+            .a11y_hidden();
         if style.motion {
             caret = caret.cycle(rune::Cycle {
                 period: 1.05,

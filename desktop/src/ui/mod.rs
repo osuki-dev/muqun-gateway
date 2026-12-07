@@ -1194,6 +1194,10 @@ impl UiState {
         }
         let voice = self.poll_voice();
         let fit = self.fit_panes();
+        if LAYOUT_DIRTY.swap(false, Ordering::AcqRel) {
+            self.persist_layout();
+        }
+        let toasts = self.poll_toasts(tx);
         let term = self.poll_terminal(t, tx);
         let search = self.poll_search(tx);
         let echoes = self.poll_echoes(tx);
@@ -1201,6 +1205,7 @@ impl UiState {
             | self.poll_splash(t, tx)
             | voice
             | fit
+            | toasts
             | term
             | search
             | echoes
@@ -1240,7 +1245,9 @@ impl UiState {
             }
         }
         keymap::sync_active_keymap(&self.cfg.keymap);
-        self.sync_tool_grouping();
+        if matches!(edit, ConfigEdit::FlatToolCalls(_)) {
+            self.sync_tool_grouping();
+        }
         self.send(Command::Edit(edit));
     }
 
@@ -2439,6 +2446,43 @@ impl UiState {
         let has_expiring_error = self.error.as_ref().is_some_and(|e| !e.unreachable);
         if self.toasts.is_empty() && !has_expiring_error {
             HAS_TOASTS.store(false, Ordering::Release);
+        }
+        changed
+    }
+
+    fn next_toast_wake(&self) -> Option<std::time::Duration> {
+        let now = std::time::Instant::now();
+        let mut earliest: Option<std::time::Duration> = None;
+        let mut consider = |rem: std::time::Duration| {
+            earliest = Some(earliest.map_or(rem, |prev| prev.min(rem)));
+        };
+        if self.error.as_ref().is_some_and(|e| !e.unreachable) {
+            if let Some(at) = self.error_at {
+                let ttl = std::time::Duration::from_millis(6000);
+                consider(ttl.saturating_sub(now.saturating_duration_since(at)));
+            }
+        }
+        for t in &self.toasts {
+            let ttl = std::time::Duration::from_millis(if t.level == ToastLevel::Error {
+                5000
+            } else {
+                3500
+            });
+            consider(ttl.saturating_sub(now.saturating_duration_since(t.created_at)));
+        }
+        earliest
+    }
+
+    pub fn poll_toasts(&mut self, tx: &mut Tx) -> bool {
+        if !HAS_TOASTS.load(Ordering::Acquire)
+            && self.toasts.is_empty()
+            && !self.error.as_ref().is_some_and(|e| !e.unreachable)
+        {
+            return false;
+        }
+        let changed = self.expire_toasts();
+        if let Some(rem) = self.next_toast_wake() {
+            tx.wake_after(rem + std::time::Duration::from_millis(2));
         }
         changed
     }
@@ -7093,57 +7137,58 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     rune_kit::root(body, layer)
 }
 
-/// Poll the inbox on a background thread and push batches into Rune state.
+/// Park on the inbox condition variable and push coalesced batches into Rune state.
 pub fn spawn_inbox_pump(inbox: Arc<Inbox>, handle: rune::AppHandle<UiState>) {
-    inbox.set_wake(Arc::new({
-        let handle = handle.clone();
-        move || handle.update(|_, _| {})
-    }));
+    let queued = Arc::new(AtomicBool::new(false));
     std::thread::Builder::new()
         .name("muqun-ui-inbox".into())
-        .spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_millis(16));
-            if HAS_TOASTS.load(Ordering::Acquire) {
-                handle.update(|s, _| {
-                    s.expire_toasts();
-                });
-            }
-            let batch = inbox.take();
-            if batch.is_empty() {
-                // A pane grip was touched: look at the widths once the
-                // quiet frame arrives (a drag in progress re-arms the flag).
-                if LAYOUT_DIRTY.swap(false, Ordering::AcqRel) {
-                    handle.update(|s, _| s.persist_layout());
+        .spawn(move || {
+            let mut seen = 0u64;
+            loop {
+                if !queued.swap(true, Ordering::SeqCst) {
+                    let inbox_ref = inbox.clone();
+                    let queued_ref = queued.clone();
+                    handle.update_if(move |s, tx| {
+                        queued_ref.store(false, Ordering::SeqCst);
+                        let batch = inbox_ref.take();
+                        let mut changed = false;
+                        if !batch.is_empty() {
+                            let questions = |s: &UiState| -> Vec<String> {
+                                s.selected
+                                    .as_deref()
+                                    .map(|asid| {
+                                        parts::question::pending_forms(s, asid)
+                                            .into_iter()
+                                            .map(|form| form.id.clone())
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
+                            };
+                            let before = questions(s);
+                            let previous = s.gateway_setup.clone();
+                            let prev_update_panel = s.desktop_update_panel;
+                            let prev_update_status = s.desktop_update.clone();
+                            s.apply_updates(batch);
+                            if !s.cfg.appearance.reduced_motion
+                                && !s.system_reduced_motion.get()
+                                && (before != questions(s)
+                                    || previous != s.gateway_setup
+                                    || prev_update_panel != s.desktop_update_panel
+                                    || prev_update_status != s.desktop_update)
+                            {
+                                tx.animated();
+                            }
+                            changed = true;
+                        }
+                        if LAYOUT_DIRTY.swap(false, Ordering::AcqRel) {
+                            s.persist_layout();
+                        }
+                        changed |= s.poll_toasts(tx);
+                        changed
+                    });
                 }
-                continue;
+                inbox.wait(&mut seen);
             }
-            handle.update(move |s, tx| {
-                let questions = |s: &UiState| -> Vec<String> {
-                    s.selected
-                        .as_deref()
-                        .map(|asid| {
-                            parts::question::pending_forms(s, asid)
-                                .into_iter()
-                                .map(|form| form.id.clone())
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                };
-                let before = questions(s);
-                let previous = s.gateway_setup.clone();
-                let prev_update_panel = s.desktop_update_panel;
-                let prev_update_status = s.desktop_update.clone();
-                s.apply_updates(batch);
-                if !s.cfg.appearance.reduced_motion
-                    && !s.system_reduced_motion.get()
-                    && (before != questions(s)
-                        || previous != s.gateway_setup
-                        || prev_update_panel != s.desktop_update_panel
-                        || prev_update_status != s.desktop_update)
-                {
-                    tx.animated();
-                }
-            });
         })
         .expect("inbox pump");
 }
@@ -8211,5 +8256,95 @@ mod tests {
             (Some("osk-1"), "local")
         );
         assert_eq!(s.active_session_computer(), "local");
+    }
+
+    #[test]
+    fn non_flat_config_edits_do_not_trigger_tool_group_loads() {
+        let (tx, mut rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.cfg.general.flat_tool_calls = true;
+        let mut tl = timeline::SessionTimeline::default();
+        tl.upsert(vec![muqun_gateway::agents::TimelineItem {
+            id: "grp_1".into(),
+            message_id: "m1".into(),
+            role: muqun_gateway::agents::TimelineRole::Assistant,
+            part: muqun_gateway::agents::AgentPart::ToolGroup(muqun_gateway::agents::ToolGroup {
+                group_id: "grp_1".into(),
+                first_item_id: "t1".into(),
+                last_item_id: "t2".into(),
+                sort_rank: 1,
+                calls: 2,
+                thoughts: 0,
+                item_count: 2,
+                failed: 0,
+                first_failed_id: None,
+                latest_failed: false,
+                running: false,
+                added: 0,
+                removed: 0,
+                duration_ms: None,
+                latest: None,
+                single_item: None,
+                surfaced: vec![],
+            }),
+            seq: 1,
+            updated_ms: 1,
+            ordinal: 0,
+            attachments: None,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        }]);
+        s.timelines.insert("s1".into(), tl);
+        while rx.try_recv().is_ok() {}
+
+        // Draft/sidebar/pin edits must not scan timelines or emit LoadToolGroup.
+        s.edit(ConfigEdit::Draft {
+            key: "s1".into(),
+            text: "typing...".into(),
+        });
+        let cmds: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, Command::LoadTimelineGroup { .. })),
+            "non-FlatToolCalls edit must not re-run sync_tool_grouping: {cmds:?}"
+        );
+
+        // FlatToolCalls edit still syncs and loads tool groups as expected.
+        s.edit(ConfigEdit::FlatToolCalls(true));
+        let cmds: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, Command::LoadTimelineGroup { .. })),
+            "FlatToolCalls edit must sync tool grouping"
+        );
+    }
+
+    #[test]
+    fn active_toasts_do_not_force_rebuilds_before_ttl() {
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.splash = None;
+        s.toast("Saved", None);
+        let mut rt = rune::Runtime::new(s, view, (900.0, 600.0), rune::Env::new(true, 1.0));
+        rt.poll = Some(UiState::poll_frame);
+        rt.set_system_reduced_motion(true);
+        for _ in 0..5 {
+            rt.frame(0.016);
+        }
+        let commits_after_settle = rt.stats.commits;
+        for _ in 0..10 {
+            rt.frame(0.016);
+        }
+        assert_eq!(
+            rt.stats.commits, commits_after_settle,
+            "waiting toast must not trigger per-frame commits"
+        );
+        rt.state.toasts[0].created_at =
+            std::time::Instant::now() - std::time::Duration::from_millis(3600);
+        rt.frame(0.016);
+        assert!(rt.state.toasts.is_empty());
+        assert!(rt.stats.commits > commits_after_settle);
     }
 }

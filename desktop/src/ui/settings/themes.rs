@@ -5,8 +5,8 @@
 //! with an In use badge, not outlined or lit; a theme without a picture shows
 //! its light and dark colours as two small windows.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::Arc;
 
 use rune::{col, el, row as hrow, text, El, ImageCache, SurfaceFit, TextEdit, Transition, Tx};
@@ -27,22 +27,6 @@ use crate::ui::UiState;
 /// The narrowest a tile gets before the grid drops a column.
 const TILE_MIN_W: f32 = 200.0;
 const GAP: f32 = 18.0;
-
-/// A thumbnail's bytes, read once per path: the view runs every frame and
-/// the picture cache hashes what it is given.
-fn thumb_bytes(path: &Path) -> Option<Arc<[u8]>> {
-    thread_local! {
-        static READ: std::cell::RefCell<HashMap<PathBuf, Arc<[u8]>>> = Default::default();
-    }
-    READ.with_borrow_mut(|read| {
-        if let Some(bytes) = read.get(path) {
-            return Some(bytes.clone());
-        }
-        let bytes: Arc<[u8]> = std::fs::read(path).ok()?.into();
-        read.insert(path.to_path_buf(), bytes.clone());
-        Some(bytes)
-    })
-}
 
 fn hex(k: &Kit, hex: &str) -> rune::Color {
     rune::color::hex(hex).unwrap_or(k.c.layer_02)
@@ -113,13 +97,15 @@ fn picture(
     w: f32,
 ) -> El {
     let h = (w / 1.6).round();
-    if let (Some(images), Some(bytes)) = (images, path.and_then(thumb_bytes)) {
-        let image = crate::ui::art::image(images, &bytes);
-        return el()
-            .key("thumb")
-            .w(w)
-            .h(h)
-            .pixels_fit(image.pixels(), SurfaceFit::Fill);
+    if let (Some(images), Some(path)) = (images, path) {
+        let image = images.file_scaled(path, w, 2.0);
+        if image.error().is_none() {
+            return el()
+                .key("thumb")
+                .w(w)
+                .h(h)
+                .pixels_fit(image.pixels(), SurfaceFit::Fill);
+        }
     }
     if let Some((light, dark)) = swatches {
         return hrow()

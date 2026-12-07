@@ -14,7 +14,9 @@
 //!   item first appeared.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+#[cfg(test)]
+use std::sync::Arc;
+use std::sync::{Condvar, Mutex};
 
 use muqun_gateway::agents::directories::DirectoryEntry;
 use muqun_gateway::agents::ports::AgentSessionSnapshot;
@@ -449,6 +451,7 @@ struct State {
     last_seq: HashMap<String, u64>,
 }
 
+#[cfg(test)]
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
@@ -478,7 +481,9 @@ impl ComputerUpdates {
 pub struct Inbox {
     state: Mutex<State>,
     computers: Mutex<ComputerUpdates>,
+    #[cfg(test)]
     wake: Mutex<Option<Wake>>,
+    signal: (Mutex<u64>, Condvar),
 }
 
 impl Default for Inbox {
@@ -492,12 +497,14 @@ impl Inbox {
         Self {
             state: Mutex::new(State::default()),
             computers: Mutex::new(ComputerUpdates::default()),
+            #[cfg(test)]
             wake: Mutex::new(None),
+            signal: (Mutex::new(0), Condvar::new()),
         }
     }
 
-    /// What to call after every push. Set once the main thread is ready to
-    /// drain; pushes before that simply wait in the queue.
+    /// What to call after every push in unit tests.
+    #[cfg(test)]
     pub fn set_wake(&self, wake: Wake) {
         *self.wake.lock().unwrap() = Some(wake);
     }
@@ -541,9 +548,29 @@ impl Inbox {
         }
     }
 
+    pub fn notify(&self) {
+        let (lock, cvar) = &self.signal;
+        let mut seq = lock.lock().unwrap();
+        *seq = seq.wrapping_add(1);
+        drop(seq);
+        cvar.notify_all();
+    }
+
+    /// Park the caller until `notify` (every kept `push`, or an explicit wake)
+    /// advances the signal past `seen`.
+    pub fn wait(&self, seen: &mut u64) {
+        let (lock, cvar) = &self.signal;
+        let mut seq = lock.lock().unwrap();
+        while *seq == *seen {
+            seq = cvar.wait(seq).unwrap();
+        }
+        *seen = *seq;
+    }
+
     fn wake(&self) {
-        let wake = self.wake.lock().unwrap().clone();
-        if let Some(wake) = wake {
+        self.notify();
+        #[cfg(test)]
+        if let Some(wake) = self.wake.lock().unwrap().clone() {
             wake();
         }
     }
@@ -1045,5 +1072,29 @@ mod tests {
             saw_mini_receipt,
             "old-generation receipt on mini must still settle"
         );
+    }
+
+    #[test]
+    fn wait_parks_until_kept_push_signals() {
+        let inbox = Arc::new(Inbox::new());
+        let worker_inbox = inbox.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let mut seen = 0;
+            worker_inbox.wait(&mut seen);
+            done_tx.send(seen).unwrap();
+        });
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_millis(20))
+                .is_err(),
+            "wait must park while inbox has no pushes"
+        );
+        inbox.push(upsert("s", 1, vec![item("a", "1")]));
+        let seen = done_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("kept push must wake parked waiter immediately");
+        assert_eq!(seen, 1);
+        handle.join().unwrap();
     }
 }

@@ -993,11 +993,12 @@ fn staged_chip(
         None if s.mode == super::Mode::Session => s.active_session_computer(),
         None => s.current_computer().to_owned(),
     };
-    let preview_path = crate::model::media::cached_upload(&comp, &file.path);
-    let preview_path = preview_path
-        .as_deref()
-        .unwrap_or_else(|| Path::new(&file.path));
-    let lead = if file.image && preview_path.is_file() {
+    let preview_path = if file.image {
+        resolve_staged_preview(&comp, &file.path)
+    } else {
+        None
+    };
+    let lead = if let Some(ref preview_path) = preview_path {
         chip_thumb(
             k,
             s.images.as_ref(),
@@ -1036,7 +1037,7 @@ fn staged_chip(
         .font(k.ty.small)
         .color(k.c.text_base);
     let preview = row().center_y().gap(6.0).child(lead).child(label);
-    let preview = if file.image && preview_path.is_file() {
+    let preview = if let Some(ref preview_path) = preview_path {
         openable_picture(
             k,
             preview,
@@ -1058,6 +1059,31 @@ fn staged_chip(
         .help(file.path.clone())
         .child(preview)
         .child(remove)
+}
+
+fn resolve_staged_preview(comp: &str, path: &str) -> Option<PathBuf> {
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<(String, String), Option<PathBuf>>> =
+            Default::default();
+    }
+    CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        let key = (comp.to_owned(), path.to_owned());
+        if let Some(found) = map.get(&key) {
+            return found.clone();
+        }
+        let resolved = crate::model::media::cached_upload(comp, path).or_else(|| {
+            let p = Path::new(path);
+            p.is_file().then(|| p.to_path_buf())
+        });
+        if map.len() >= 256 {
+            map.clear();
+        }
+        if resolved.is_some() || comp == "local" {
+            map.insert(key, resolved.clone());
+        }
+        resolved
+    })
 }
 
 fn queued_chip(
@@ -2951,9 +2977,15 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                 && s.tile_card_drag.is_none()
                 && s.draft.preedit().is_none()
             {
+                let changed = !s.draft.focused || s.term.sink.focused;
                 s.draft.focused = true;
                 s.term.sink.focused = false;
                 tx.focus("draft", false);
+                if !changed && tx.focused() == Some("draft") {
+                    tx.live_only();
+                }
+            } else {
+                tx.live_only();
             }
         })
         .on_drop_files(|s: &mut UiState, files, _| attach_dropped_files(s, files))

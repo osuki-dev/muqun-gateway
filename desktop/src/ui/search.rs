@@ -791,16 +791,20 @@ pub fn titles_shown(s: &UiState) -> bool {
 /// Whether the open session's row in the sidebar wears the selection: the
 /// keyboard's row wins while it is on one; otherwise only the currently
 /// focused session's root row is highlighted.
+#[cfg(test)]
 pub fn row_selected(s: &UiState, asid: &str) -> bool {
+    row_selected_with_root(
+        s,
+        asid,
+        s.selected.as_deref().and_then(|id| s.sidebar_root(id)),
+    )
+}
+
+pub fn row_selected_with_root(s: &UiState, asid: &str, selected_root: Option<&str>) -> bool {
     match &s.content.cursor {
         Some(Cursor::Session(at)) if !s.search.text.trim().is_empty() => at == asid,
         Some(Cursor::Hit(_)) if !s.search.text.trim().is_empty() => false,
-        _ => {
-            if s.mode != Mode::Session {
-                return false;
-            }
-            s.selected.as_deref().and_then(|id| s.sidebar_root(id)) == Some(asid)
-        }
+        _ => s.mode == Mode::Session && selected_root == Some(asid),
     }
 }
 

@@ -1220,7 +1220,7 @@ fn mark(s: &UiState, k: &Kit, look: &Look, w: f32, dock_top: f32) -> Option<El> 
                     .child(
                         super::art::picture(
                             images,
-                            std::sync::Arc::<[u8]>::from(crate::branding::APP_MARK_PNG),
+                            crate::branding::app_mark_png(),
                             rune::SurfaceFit::Fill,
                         )
                         .size(32.0, 32.0)

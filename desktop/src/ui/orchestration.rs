@@ -468,17 +468,45 @@ fn persist_runs(s: &UiState) {
     let Some(path) = runs_state_path() else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     let len = s.orchestration.runs.len();
-    let keep = &s.orchestration.runs[len.saturating_sub(40)..];
-    if let Ok(json) = serde_json::to_string_pretty(keep) {
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(tmp, path);
-        }
-    }
+    let keep: Vec<MaoRun> = s.orchestration.runs[len.saturating_sub(40)..].to_vec();
+    type Slot = (
+        std::sync::Mutex<Option<(PathBuf, Vec<MaoRun>)>>,
+        std::sync::Condvar,
+    );
+    static WRITER: std::sync::OnceLock<std::sync::Arc<Slot>> = std::sync::OnceLock::new();
+    let slot = WRITER.get_or_init(|| {
+        let pair: std::sync::Arc<Slot> =
+            std::sync::Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
+        let worker = pair.clone();
+        let _ = std::thread::Builder::new()
+            .name("muqun-mao-persist".into())
+            .spawn(move || {
+                let (lock, cvar) = &*worker;
+                loop {
+                    let (path, runs) = {
+                        let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while pending.is_none() {
+                            pending = cvar.wait(pending).unwrap_or_else(|e| e.into_inner());
+                        }
+                        pending.take().unwrap()
+                    };
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if let Ok(json) = serde_json::to_string_pretty(&runs) {
+                        let tmp = path.with_extension("json.tmp");
+                        if std::fs::write(&tmp, json).is_ok() {
+                            let _ = std::fs::rename(tmp, path);
+                        }
+                    }
+                }
+            });
+        pair
+    });
+    let (lock, cvar) = &**slot;
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some((path, keep));
+    cvar.notify_one();
 }
 
 impl Default for View {

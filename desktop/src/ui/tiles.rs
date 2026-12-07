@@ -1352,7 +1352,7 @@ struct Place {
 }
 
 /// Hover activation leaves modal interactions and composition with their owner.
-fn focus_hovered_tile(s: &mut UiState, i: usize, tx: &mut rune::Tx) {
+fn focus_hovered_tile(s: &mut UiState, i: usize, tx: &mut rune::Tx) -> bool {
     if i == s.focus
         || i >= s.tiles.len()
         || s.mode != Mode::Session
@@ -1367,10 +1367,11 @@ fn focus_hovered_tile(s: &mut UiState, i: usize, tx: &mut rune::Tx) {
         || s.tile_card_drag.is_some()
         || s.drop_hover
     {
-        return;
+        return false;
     }
     s.focus_tile(i);
     s.focus_pane_input(tx);
+    true
 }
 
 /// Pane `i` as its own card: a rounded floor like the sidebar's, a header
@@ -1424,8 +1425,8 @@ fn tile(
             rune::Transition::none()
         })
         .on_hover_change(move |s: &mut UiState, inside, tx| {
-            if inside {
-                focus_hovered_tile(s, i, tx);
+            if !inside || !focus_hovered_tile(s, i, tx) {
+                tx.live_only();
             }
         })
         .on_background_press(move |s: &mut UiState| {
@@ -1679,9 +1680,9 @@ fn header_tile_drag(s: &mut UiState, i: usize, d: &mut rune::Drag) {
     }
 }
 
-fn hit_test_tile_drag(s: &mut UiState, px: f32, py: f32) {
+fn hit_test_tile_drag(s: &mut UiState, px: f32, py: f32) -> bool {
     let Some(src) = s.tile_card_drag.as_ref().map(|d| d.src) else {
-        return;
+        return false;
     };
     let hits = placed_rects(s);
     let mut over = None;
@@ -1698,10 +1699,13 @@ fn hit_test_tile_drag(s: &mut UiState, px: f32, py: f32) {
         }
     }
     if let Some(drag) = s.tile_card_drag.as_mut() {
+        let changed = drag.over != over || drag.zone != zone;
         drag.over = over;
         drag.zone = zone;
         drag.pointer = [px, py];
+        return changed;
     }
+    false
 }
 
 fn drop_preview_overlay(s: &UiState, k: &Kit) -> Option<El> {
@@ -2179,25 +2183,34 @@ pub fn view(
 
     // No toolbar: the panes rise under the window's empty toolbar row, so
     // their headers sit at the top, a frame's width from the window's edge.
-    el().key("tiles-frame").w_full().grow(1.0).min_h(0.0).child(
-        col()
-            .key("tiles")
-            .pin(
-                Some(0.0),
-                Some(-rune_kit::shell::TOOLBAR_HEIGHT),
-                Some(0.0),
-                Some(0.0),
-            )
-            .on_layout(|s: &mut UiState, rect: [f32; 4]| s.tile_grid = [rect[2], rect[3]])
-            .on_pointer_move_local(|s: &mut UiState, ev, _| {
-                if s.tile_card_drag.is_some()
-                    && s.tile_layout_mode() != crate::config::TileLayoutMode::Floating
-                {
-                    hit_test_tile_drag(s, ev.x, ev.y);
+    let mut tiles_col = col()
+        .key("tiles")
+        .pin(
+            Some(0.0),
+            Some(-rune_kit::shell::TOOLBAR_HEIGHT),
+            Some(0.0),
+            Some(0.0),
+        )
+        .on_layout(|s: &mut UiState, rect: [f32; 4]| s.tile_grid = [rect[2], rect[3]]);
+    if s.tile_card_drag.is_some() && s.tile_layout_mode() != crate::config::TileLayoutMode::Floating
+    {
+        tiles_col = tiles_col.on_pointer_move_local(|s: &mut UiState, ev, tx| {
+            if s.tile_card_drag.is_some()
+                && s.tile_layout_mode() != crate::config::TileLayoutMode::Floating
+            {
+                if !hit_test_tile_drag(s, ev.x, ev.y) {
+                    tx.live_only();
                 }
-            })
-            .child(stage),
-    )
+            } else {
+                tx.live_only();
+            }
+        });
+    }
+    el().key("tiles-frame")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(tiles_col.child(stage))
 }
 
 #[cfg(test)]
