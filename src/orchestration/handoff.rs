@@ -1,10 +1,17 @@
-//! What one agent hands the next: the facts of a run as text, and the next
-//! candidate from the run's pools. Stubs until the `handoff` track.
+//! What one agent hands the next: the facts of a run, read from the ledger
+//! and the workspace (never from an agent's memory), rendered as bounded text,
+//! and the next candidate from the run's pools.
+//!
+//! The text is read by a model and carries what earlier agents wrote, so every
+//! section is scrubbed of credentials before it is cut to size, and none of it
+//! is ever logged.
 #![allow(dead_code)]
 
-use super::candidates::CandidateStatus;
-use super::kernel::types::{Choice, Item, Requirement, Tier, VerifyRun};
+use super::candidates::{earliest_reset, usable_in_order, CandidateStatus};
+use super::kernel::types::{Choice, Item, ItemStatus, Requirement, Role, Tier, VerifyRun};
 use super::{ReviewerSpec, Run};
+use crate::agents::domain::{AgentPart, AgentSessionId, TimelineRole};
+use crate::tasks::domain::{TaskBinding, TaskId};
 use crate::AppState;
 
 /// What a successor needs to know about a run.
@@ -28,28 +35,810 @@ pub(crate) struct Pools {
     pub fast: Vec<ReviewerSpec>,
 }
 
-pub(crate) async fn gather(_state: &AppState, _run: &Run, _task_id: &str) -> Facts {
-    Facts::default()
+/// The sections of a handoff, in order, with their share of the budget in
+/// percent. Unused budget of one section moves to the next.
+pub(crate) const SECTIONS: [(&str, usize); 5] = [
+    ("Goal and requirements", 15),
+    ("Items", 25),
+    ("Changes", 25),
+    ("Verification", 15),
+    ("Last state", 20),
+];
+
+/// Ends every section that was cut: where the rest can be read.
+pub(crate) const MORE: &str = "more: `tasks.read` what=\"run\"";
+
+/// The budget of a run summary read through `tasks.read`.
+const SUMMARY_BUDGET: usize = 60_000;
+/// Repositories read for the change summary.
+const MAX_REPOS: usize = 8;
+/// Lines kept of one git output before rendering cuts it to the budget.
+const MAX_GIT_LINES: usize = 400;
+/// Characters kept of the previous attempt's last text before rendering.
+const MAX_LAST_TEXT: usize = 200_000;
+/// This many environment-style lines in a row are an environment listing.
+const ENV_LISTING_LINES: usize = 4;
+
+/// Reads the facts of `run` for a successor on `task_id`: the goal and the
+/// requirements, the items, the workspace changes against the run's base
+/// commits, the verify runs, and the last assistant text of the task's latest
+/// attempt.
+pub(crate) async fn gather(state: &AppState, run: &Run, task_id: &str) -> Facts {
+    let cwd = run.request.cwd.clone();
+    let goal = run.request.goal.clone();
+    let bases = run.state.base_commits.clone();
+    let legacy_base = run.state.base_commit.clone();
+    let (status, diff_stat) = tokio::task::spawn_blocking(move || {
+        workspace_changes(&cwd, &goal, &bases, legacy_base.as_deref())
+    })
+    .await
+    .unwrap_or_default();
+    Facts {
+        goal: run.request.goal.clone(),
+        requirements: run.state.requirements.clone(),
+        items: run.state.items.clone(),
+        status,
+        diff_stat,
+        verify: run.state.gates.runs.clone(),
+        last_text: last_text_of(state, task_id).await,
+    }
 }
 
-pub(crate) fn render(_facts: &Facts, _budget_chars: usize) -> String {
-    String::new()
+/// `git status --porcelain` and `git diff --stat` against the base commit of
+/// each repository the run works in.
+fn workspace_changes(
+    cwd: &str,
+    goal: &str,
+    bases: &std::collections::BTreeMap<String, String>,
+    legacy_base: Option<&str>,
+) -> (String, String) {
+    let mut repos: Vec<(std::path::PathBuf, Option<String>)> = Vec::new();
+    let mut add = |repo: std::path::PathBuf, base: Option<String>| {
+        if repos.len() < MAX_REPOS && !repos.iter().any(|(r, _)| *r == repo) {
+            repos.push((repo, base));
+        }
+    };
+    for (path, base) in bases {
+        if let Some(root) = super::resolve_repo_root(std::path::Path::new(path)) {
+            add(root, Some(base.clone()));
+        }
+    }
+    for (idx, repo) in super::discover_git_repos(cwd, goal).into_iter().enumerate() {
+        let base = (idx == 0 && bases.is_empty())
+            .then(|| legacy_base.map(str::to_owned))
+            .flatten();
+        add(repo, base);
+    }
+    let named = repos.len() > 1;
+    let mut status = String::new();
+    let mut stat = String::new();
+    for (repo, base) in &repos {
+        let porcelain = super::run_git_cmd(repo, &["status", "--porcelain"]).unwrap_or_default();
+        let mut args = vec!["diff", "--stat"];
+        if let Some(base) = base {
+            args.push(base);
+        }
+        let diff = super::run_git_cmd(repo, &args).unwrap_or_default();
+        for (out, text) in [(&mut status, porcelain), (&mut stat, diff)] {
+            let text = first_lines(&text, MAX_GIT_LINES);
+            if text.trim().is_empty() {
+                continue;
+            }
+            if named {
+                out.push_str(&format!("{}:\n", repo.display()));
+            }
+            out.push_str(text.trim_end());
+            out.push('\n');
+        }
+    }
+    (status, stat)
 }
 
-pub(crate) async fn run_summary(_state: &AppState, _run_id: &str) -> anyhow::Result<String> {
-    Ok(String::new())
+fn first_lines(text: &str, n: usize) -> String {
+    text.lines().take(n).collect::<Vec<_>>().join("\n")
 }
 
+/// The last assistant text of the task's latest attempt that had a session,
+/// else of the session the task is bound to.
+async fn last_text_of(state: &AppState, task_id: &str) -> Option<String> {
+    if task_id.trim().is_empty() {
+        return None;
+    }
+    let id = TaskId(task_id.to_owned());
+    let from_attempt = state
+        .tasks
+        .attempts(&id)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .rev()
+        .find_map(|a| a.asid.map(|asid| (a.agent, asid)));
+    let (agent, asid) = match from_attempt {
+        Some(pair) => pair,
+        None => match state.tasks.task(&id).await.ok().flatten()?.binding {
+            TaskBinding::AgentSession { agent_id, asid } => (agent_id, asid),
+            _ => return None,
+        },
+    };
+    let text = assistant_text(state, &agent, &asid).await?;
+    Some(last_chars(&text, MAX_LAST_TEXT).to_owned())
+}
+
+/// The text of the latest assistant message of a local session.
+async fn assistant_text(state: &AppState, agent_id: &str, asid: &str) -> Option<String> {
+    let manager = state.agent_runtime.manager_for_agent(agent_id).await?;
+    let snapshot = manager
+        .sessions()
+        .get_snapshot(&AgentSessionId(asid.to_string()))
+        .await
+        .ok()?;
+    let last = snapshot
+        .timeline
+        .iter()
+        .rev()
+        .find(|item| {
+            item.role == TimelineRole::Assistant && matches!(item.part, AgentPart::Text { .. })
+        })?
+        .message_id
+        .clone();
+    let mut text = String::new();
+    for item in &snapshot.timeline {
+        if item.role == TimelineRole::Assistant && item.message_id == last {
+            if let AgentPart::Text { text: chunk } = &item.part {
+                if !text.is_empty() && !chunk.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(chunk);
+            }
+        }
+    }
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// The handoff text: every section of [`SECTIONS`] in order, each within its
+/// share of `budget_chars` plus what the sections before it left unused. A
+/// section that does not fit keeps its heading, drops detail, and ends with
+/// [`MORE`]. The whole is at most `budget_chars` characters.
+pub(crate) fn render(facts: &Facts, budget_chars: usize) -> String {
+    let bodies = [
+        (goal_body(facts), false),
+        (items_body(&facts.items), false),
+        (changes_body(facts), false),
+        (verify_body(&facts.verify), false),
+        // The end of a message says where the agent stopped.
+        (last_state_body(facts.last_text.as_deref()), true),
+    ];
+    let mut out = String::new();
+    let mut carry = 0usize;
+    for ((title, share), (body, keep_tail)) in SECTIONS.iter().zip(bodies) {
+        let allowed = budget_chars * share / 100 + carry;
+        let section = fit_section(title, &scrub(&body), allowed, keep_tail);
+        carry = allowed.saturating_sub(char_len(&section));
+        out.push_str(&section);
+    }
+    // Only a budget smaller than five bare headings gets here.
+    if char_len(&out) > budget_chars {
+        out = first_chars(&out, budget_chars).to_owned();
+    }
+    out
+}
+
+fn fit_section(title: &str, body: &str, allowed: usize, keep_tail: bool) -> String {
+    let heading = format!("## {title}\n");
+    let body = body.trim_end();
+    let body = if body.is_empty() { "(none)" } else { body };
+    let full = format!("{heading}{body}\n\n");
+    if char_len(&full) <= allowed {
+        return full;
+    }
+    let fixed = char_len(&heading) + char_len(MORE) + 3;
+    let room = allowed.saturating_sub(fixed);
+    let kept = if keep_tail {
+        tail_within(body, room)
+    } else {
+        head_within(body, room)
+    };
+    let mut out = heading;
+    if !kept.is_empty() {
+        out.push_str(kept);
+        out.push('\n');
+    }
+    out.push_str(MORE);
+    out.push_str("\n\n");
+    out
+}
+
+/// The longest start of `text` within `room` characters, ending at a line
+/// break when one fits.
+fn head_within(text: &str, room: usize) -> &str {
+    let cut = first_chars(text, room);
+    if cut.len() == text.len() {
+        return cut;
+    }
+    match cut.rfind('\n') {
+        Some(at) => &cut[..at],
+        None => cut,
+    }
+}
+
+/// The longest end of `text` within `room` characters, starting after a line
+/// break when one fits.
+fn tail_within(text: &str, room: usize) -> &str {
+    let cut = last_chars(text, room);
+    if cut.len() == text.len() {
+        return cut;
+    }
+    match cut.find('\n') {
+        Some(at) => &cut[at + 1..],
+        None => cut,
+    }
+}
+
+fn char_len(text: &str) -> usize {
+    text.chars().count()
+}
+
+fn first_chars(text: &str, n: usize) -> &str {
+    match text.char_indices().nth(n) {
+        Some((at, _)) => &text[..at],
+        None => text,
+    }
+}
+
+fn last_chars(text: &str, n: usize) -> &str {
+    let total = char_len(text);
+    if total <= n {
+        return text;
+    }
+    match text.char_indices().nth(total - n) {
+        Some((at, _)) => &text[at..],
+        None => "",
+    }
+}
+
+fn goal_body(facts: &Facts) -> String {
+    let mut out = format!("Goal:\n{}\n", facts.goal.trim());
+    if !facts.requirements.is_empty() {
+        out.push_str("\nRequirements added during the run:\n");
+        for r in &facts.requirements {
+            let state = if r.delivered {
+                "delivered"
+            } else {
+                "not delivered yet"
+            };
+            out.push_str(&format!("- ({state}) {}\n", r.text.trim()));
+        }
+    }
+    out
+}
+
+fn items_body(items: &[Item]) -> String {
+    let mut out = String::new();
+    for item in items {
+        let role = match item.role {
+            Role::Lead => "lead",
+            Role::Bot => "bot",
+            Role::Review => "review",
+            Role::Verify => "verify",
+        };
+        let status = match &item.status {
+            ItemStatus::Held => "held".to_owned(),
+            ItemStatus::Running => "running".to_owned(),
+            ItemStatus::Between => "between attempts".to_owned(),
+            ItemStatus::Settled { state } => state.clone(),
+            ItemStatus::Failed { reason } => format!("failed: {reason}"),
+            ItemStatus::Skipped => "skipped".to_owned(),
+        };
+        out.push_str(&format!(
+            "- {} [{status}] {role}, task {}",
+            item.title.trim(),
+            item.task_id
+        ));
+        if let Some(agent) = &item.agent {
+            out.push_str(&format!(", by {}", spec_label(agent)));
+        }
+        out.push_str(&format!(", attempt {}", item.attempt));
+        if item.takeovers > 0 {
+            out.push_str(&format!(", taken over {} times", item.takeovers));
+        }
+        out.push('\n');
+        if let Some(acceptance) = item.spec.acceptance.as_deref() {
+            out.push_str(&format!("  acceptance: {}\n", acceptance.trim()));
+        }
+        if let Some(scope) = item.spec.scope.as_ref().filter(|s| !s.is_empty()) {
+            out.push_str(&format!("  scope: {}\n", scope.join(", ")));
+        }
+    }
+    out
+}
+
+fn spec_label(spec: &ReviewerSpec) -> String {
+    let mut label = spec.agent.trim().to_owned();
+    if let Some(model) = spec.model.as_deref().filter(|m| !m.trim().is_empty()) {
+        label.push('/');
+        label.push_str(model.trim());
+    }
+    if let Some(machine) = spec.machine.as_deref().filter(|m| !m.trim().is_empty()) {
+        label.push_str(" on ");
+        label.push_str(machine.trim());
+    }
+    label
+}
+
+fn changes_body(facts: &Facts) -> String {
+    let (status, stat) = (facts.status.trim(), facts.diff_stat.trim());
+    if status.is_empty() && stat.is_empty() {
+        return "No changes against the run's base.".to_owned();
+    }
+    let mut out = String::new();
+    if !status.is_empty() {
+        out.push_str(&format!("git status --porcelain:\n{status}\n"));
+    }
+    if !stat.is_empty() {
+        out.push_str(&format!(
+            "\ngit diff --stat (against the run's base):\n{stat}\n"
+        ));
+    }
+    out
+}
+
+fn verify_body(runs: &[VerifyRun]) -> String {
+    let mut out = String::new();
+    for run in runs {
+        let outcome = match run.exit_code {
+            Some(0) => "passed".to_owned(),
+            Some(code) => format!("failed (exit {code})"),
+            None => "not finished".to_owned(),
+        };
+        let scope = match run.item.as_deref() {
+            Some(item) => format!("item {item}"),
+            None => "final gate".to_owned(),
+        };
+        out.push_str(&format!("- `{}` {outcome}, {scope}", run.command.trim()));
+        if let Some(fp) = run.fingerprint.as_deref() {
+            out.push_str(&format!(", workspace {}", first_chars(fp, 12)));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn last_state_body(text: Option<&str>) -> String {
+    match text.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(text) => {
+            let mut out = String::from("The previous attempt's last message:\n");
+            for line in text.lines() {
+                out.push_str("> ");
+                out.push_str(line);
+                out.push('\n');
+            }
+            out
+        }
+        None => "No message from the previous attempt.".to_owned(),
+    }
+}
+
+/// Removes what must never reach a model: environment listings, bearer
+/// tokens, provider keys, credential assignments, private keys, credentialed
+/// URLs, and long opaque tokens such as a gateway credential.
+fn scrub(text: &str) -> String {
+    let text = drop_env_listings(text);
+    let (text, _) = crate::mcp::reducer::redact_secrets(&text);
+    redact_opaque_tokens(&text)
+}
+
+fn is_env_line(line: &str) -> bool {
+    // Quoted lines (the last state) count too.
+    let line = line.trim_start();
+    let line = line.strip_prefix("> ").unwrap_or(line);
+    let line = line.strip_prefix("export ").unwrap_or(line);
+    let Some((name, _)) = line.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name.starts_with(|c: char| c.is_ascii_uppercase() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// Replaces every run of [`ENV_LISTING_LINES`] or more `NAME=value` lines
+/// with one marker.
+fn drop_env_listings(text: &str) -> String {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut out: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let run = lines[i..].iter().take_while(|l| is_env_line(l)).count();
+        if run >= ENV_LISTING_LINES {
+            out.push("[environment listing omitted]");
+            i += run;
+        } else {
+            out.push(lines[i]);
+            i += 1;
+        }
+    }
+    out.join("\n")
+}
+
+/// Redacts words of 32 or more URL-safe characters that mix upper case,
+/// lower case and digits: random tokens. Paths, hashes and prose stay.
+fn redact_opaque_tokens(text: &str) -> String {
+    let is_token_char = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(is_token_char) {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let end = tail.find(|c: char| !is_token_char(c)).unwrap_or(tail.len());
+        let word = &tail[..end];
+        let opaque = word.len() >= 32
+            && word.chars().any(|c| c.is_ascii_uppercase())
+            && word.chars().any(|c| c.is_ascii_lowercase())
+            && word.chars().any(|c| c.is_ascii_digit());
+        out.push_str(if opaque { "[REDACTED]" } else { word });
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The facts of a run for any agent in it (`tasks.read` what="run"), with the
+/// Lead's last message as the last state.
+pub(crate) async fn run_summary(state: &AppState, run_id: &str) -> anyhow::Result<String> {
+    let run = super::store::read(&state.db, run_id.to_owned())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no run {run_id}"))?;
+    let lead = run
+        .state
+        .lead_task_id
+        .clone()
+        .or_else(|| run.task_id.clone())
+        .unwrap_or_default();
+    let facts = gather(state, &run, &lead).await;
+    Ok(render(&facts, SUMMARY_BUDGET))
+}
+
+/// Who takes the work over next.
+///
+/// - The same tier first: its next usable entry that is not excluded, healthy
+///   before low on quota.
+/// - A fast tier with nobody left escalates to the first usable strong entry.
+///   A strong tier never falls back to a fast entry.
+/// - Nobody left: wait for the earliest known quota reset of the pools the
+///   tier may use, else a person has to decide.
 pub(crate) fn next_candidate(
-    _pools: &Pools,
-    _health: &[CandidateStatus],
-    _tier: Tier,
-    _exclude: &[String],
+    pools: &Pools,
+    health: &[CandidateStatus],
+    tier: Tier,
+    exclude: &[String],
 ) -> Choice {
-    Choice::NeedsPerson
+    let first = |pool: &[ReviewerSpec]| {
+        usable_in_order(pool, health, exclude)
+            .first()
+            .map(|s| (*s).clone())
+    };
+    let resets = match tier {
+        Tier::Fast => {
+            if let Some(spec) = first(&pools.fast) {
+                return Choice::Next(spec);
+            }
+            if let Some(spec) = first(&pools.strong) {
+                return Choice::Escalate(spec);
+            }
+            [
+                earliest_reset(&pools.fast, health),
+                earliest_reset(&pools.strong, health),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+        }
+        Tier::Strong => {
+            if let Some(spec) = first(&pools.strong) {
+                return Choice::Next(spec);
+            }
+            earliest_reset(&pools.strong, health)
+        }
+    };
+    match resets {
+        Some(at) => Choice::WaitQuota {
+            resets_at_ms: Some(at),
+        },
+        None => Choice::NeedsPerson,
+    }
 }
 
-/// How many characters of handoff text fit an agent's context.
-pub(crate) fn budget_for(_context_tokens: Option<u64>) -> usize {
-    0
+/// How many characters of handoff text fit an agent's context: 15% of the
+/// window at four characters a token, within 8 000..=60 000; 24 000 when the
+/// window is unknown.
+pub(crate) fn budget_for(context_tokens: Option<u64>) -> usize {
+    match context_tokens {
+        None => 24_000,
+        Some(tokens) => {
+            let chars = tokens.saturating_mul(4).saturating_mul(15) / 100;
+            chars.clamp(8_000, 60_000) as usize
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::orchestration::kernel::types::{VerifyRun, WorkSpec};
+    use crate::test_support::test_state;
+
+    fn spec(agent: &str) -> ReviewerSpec {
+        ReviewerSpec {
+            agent: agent.into(),
+            model: None,
+            variant: None,
+            machine: None,
+        }
+    }
+
+    fn status(agent: &str, health: &str) -> CandidateStatus {
+        CandidateStatus {
+            spec: spec(agent),
+            health: health.into(),
+            reason: None,
+            remaining_pct: None,
+            resets_at_ms: None,
+        }
+    }
+
+    fn item(task_id: &str, title: String) -> Item {
+        Item {
+            task_id: task_id.into(),
+            role: Role::Bot,
+            title,
+            spec: WorkSpec {
+                acceptance: Some("the tests pass".into()),
+                ..WorkSpec::default()
+            },
+            status: ItemStatus::Running,
+            attempt: 1,
+            takeovers: 0,
+            fix_rounds: 0,
+            agent: Some(spec("claude")),
+            worktree: None,
+            merge: None,
+        }
+    }
+
+    /// `n` characters of plain lines.
+    fn lines(word: &str, n: usize) -> String {
+        let line = format!("{word} line of text\n");
+        line.repeat(n / line.len() + 1)[..n].to_owned()
+    }
+
+    fn full_facts(n: usize) -> Facts {
+        Facts {
+            goal: lines("goal", n),
+            requirements: vec![Requirement {
+                text: lines("requirement", n),
+                at_ms: 1,
+                delivered: false,
+            }],
+            items: vec![item("t1", lines("item", n))],
+            status: lines("?? status", n),
+            diff_stat: lines("stat", n),
+            verify: vec![VerifyRun {
+                command: lines("verify", n),
+                task_id: None,
+                exit_code: Some(1),
+                fingerprint: None,
+                at_ms: 1,
+                item: None,
+            }],
+            last_text: Some(lines("last", n)),
+        }
+    }
+
+    fn heading_positions(text: &str) -> Vec<Option<usize>> {
+        SECTIONS
+            .iter()
+            .map(|(title, _)| text.find(&format!("## {title}\n")))
+            .collect()
+    }
+
+    #[test]
+    fn render_keeps_every_section_within_budget_and_points_to_the_rest() {
+        let text = render(&full_facts(50_000), 10_000);
+        assert!(char_len(&text) <= 10_000, "{}", char_len(&text));
+        let at = heading_positions(&text);
+        assert!(at.iter().all(Option::is_some), "{at:?}");
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "out of order: {at:?}");
+        assert_eq!(text.matches(MORE).count(), SECTIONS.len());
+        // Every section kept some of its detail, not just its heading.
+        for word in ["goal", "item", "status", "verify", "last"] {
+            assert!(text.contains(&format!("{word} line of text")), "{word}");
+        }
+
+        // What a short section leaves goes to the next: a last message of
+        // 6 000 characters (three times its share) fits whole when everything
+        // before it is short.
+        let facts = Facts {
+            goal: "Fix the delay".into(),
+            last_text: Some(lines("last", 6_000)),
+            ..Facts::default()
+        };
+        let text = render(&facts, 10_000);
+        assert!(char_len(&text) <= 10_000);
+        assert!(!text.contains(MORE), "nothing should be cut");
+        assert!(text.contains(lines("last", 6_000).trim_end().lines().last().unwrap()));
+    }
+
+    #[test]
+    fn a_small_budget_drops_detail_not_sections() {
+        let text = render(&full_facts(50_000), 600);
+        assert!(char_len(&text) <= 600, "{}", char_len(&text));
+        assert!(
+            heading_positions(&text).iter().all(Option::is_some),
+            "{text}"
+        );
+        assert_eq!(text.matches(MORE).count(), SECTIONS.len(), "{text}");
+    }
+
+    #[test]
+    fn render_never_carries_a_credential() {
+        let gateway_token = crate::generate_token();
+        let facts = Facts {
+            goal: "Deploy with OPENAI_API_KEY=sk-proj-fakefakefakefakefake1234".into(),
+            last_text: Some(format!(
+                "I ran env:\nHOME=/home/someone\nPATH=/usr/bin\nSHELL=/bin/sh\n\
+                 SERVICE_PASSPHRASE=plain-words-here\nLANG=C\n\
+                 then curl -H 'Authorization: Bearer fakebearer0123456789'\n\
+                 and the gateway answered with {gateway_token}\n\
+                 commit 9f2c4e1a7b3d5f6081a2b3c4d5e6f708192a3b4c is pushed"
+            )),
+            ..Facts::default()
+        };
+        let text = render(&facts, budget_for(None));
+        for secret in [
+            "sk-proj-fakefakefakefakefake1234",
+            "plain-words-here",
+            "/home/someone",
+            "fakebearer0123456789",
+            gateway_token.as_str(),
+        ] {
+            assert!(!text.contains(secret), "{secret} leaked:\n{text}");
+        }
+        // A commit hash is not a credential.
+        assert!(text.contains("9f2c4e1a7b3d5f6081a2b3c4d5e6f708192a3b4c"));
+    }
+
+    #[test]
+    fn next_candidate_stays_in_tier_then_escalates_and_never_downgrades() {
+        let pools = Pools {
+            fast: vec![spec("a"), spec("b")],
+            strong: vec![spec("c")],
+        };
+        let health = [status("a", "exhausted"), status("b", "healthy")];
+        let none: &[String] = &[];
+        assert_eq!(
+            next_candidate(&pools, &health, Tier::Fast, none),
+            Choice::Next(spec("b"))
+        );
+        assert_eq!(
+            next_candidate(&pools, &health, Tier::Fast, &["b".into()]),
+            Choice::Escalate(spec("c"))
+        );
+        let empty_fast = Pools {
+            fast: vec![],
+            ..pools.clone()
+        };
+        assert_eq!(
+            next_candidate(&empty_fast, &health, Tier::Fast, none),
+            Choice::Escalate(spec("c"))
+        );
+        assert_eq!(
+            next_candidate(&pools, &health, Tier::Strong, none),
+            Choice::Next(spec("c"))
+        );
+        assert_eq!(
+            next_candidate(&pools, &health, Tier::Strong, &["c".into()]),
+            Choice::NeedsPerson
+        );
+
+        // Low on quota is usable, but only after every healthy entry.
+        let pools = Pools {
+            fast: vec![spec("l"), spec("b")],
+            strong: vec![],
+        };
+        let mut low = status("l", "healthy");
+        low.remaining_pct = Some(2);
+        let health = [low, status("b", "healthy")];
+        assert_eq!(
+            next_candidate(&pools, &health, Tier::Fast, none),
+            Choice::Next(spec("b"))
+        );
+        assert_eq!(
+            next_candidate(&pools, &health, Tier::Fast, &["b".into()]),
+            Choice::Next(spec("l"))
+        );
+    }
+
+    #[test]
+    fn an_exhausted_strong_pool_waits_for_the_earliest_reset() {
+        let pools = Pools {
+            fast: vec![],
+            strong: vec![spec("c"), spec("d"), spec("e")],
+        };
+        let mut c = status("c", "exhausted");
+        c.resets_at_ms = Some(5_000);
+        let mut d = status("d", "exhausted");
+        d.resets_at_ms = Some(3_000);
+        let mut e = status("e", "unavailable");
+        e.resets_at_ms = Some(1_000);
+        let health = [c.clone(), d, e];
+        for tier in [Tier::Strong, Tier::Fast] {
+            assert_eq!(
+                next_candidate(&pools, &health, tier, &[]),
+                Choice::WaitQuota {
+                    resets_at_ms: Some(3_000)
+                },
+                "{tier:?}"
+            );
+        }
+        c.resets_at_ms = None;
+        let unknown = [c, status("d", "exhausted"), status("e", "unavailable")];
+        assert_eq!(
+            next_candidate(&pools, &unknown, Tier::Strong, &[]),
+            Choice::NeedsPerson
+        );
+    }
+
+    #[tokio::test]
+    async fn gather_reads_the_workspace_against_the_runs_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.email=t@example.invalid", "-c", "user.name=t"])
+                .arg("-C")
+                .arg(repo)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("kept.txt"), "one\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        let base = super::super::run_git_cmd(repo, &["rev-parse", "HEAD"]).unwrap();
+        // Committed after the base: only a diff against the base shows it.
+        std::fs::write(repo.join("committed.txt"), "two\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "work"]);
+        std::fs::write(repo.join("new.txt"), "three\n").unwrap();
+
+        let mut run: Run = serde_json::from_value(serde_json::json!({
+            "id": "run-1", "owner": "owner", "created_ms": 1, "task_id": null,
+            "request": {"client_ref": "r", "goal": "Add the files",
+                        "cwd": repo.to_string_lossy(), "coordinator": "claude",
+                        "model": null, "variant": null},
+        }))
+        .unwrap();
+        let root = super::super::resolve_repo_root(repo).unwrap();
+        run.state
+            .base_commits
+            .insert(root.display().to_string(), base.trim().to_owned());
+        run.state.items = vec![item("t1", "Add files".into())];
+
+        let facts = gather(&test_state("admin", vec![]), &run, "").await;
+        assert_eq!(facts.goal, "Add the files");
+        assert_eq!(facts.items, run.state.items);
+        assert!(facts.status.contains("new.txt"), "{}", facts.status);
+        assert!(
+            facts.diff_stat.contains("committed.txt"),
+            "{}",
+            facts.diff_stat
+        );
+        assert!(!facts.diff_stat.contains("kept.txt"), "{}", facts.diff_stat);
+        assert_eq!(facts.last_text, None);
+    }
 }

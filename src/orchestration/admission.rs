@@ -97,7 +97,7 @@ fn apply_worker_pool_defaults_from_run(
 
     let mut worker_specs: Vec<&ReviewerSpec> = Vec::new();
     for status in &run.state.worker_statuses {
-        if status.health == "healthy" && machine_matches(&status.spec) {
+        if status.is_usable() && machine_matches(&status.spec) {
             worker_specs.push(&status.spec);
         }
     }
