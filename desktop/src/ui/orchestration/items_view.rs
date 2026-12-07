@@ -1,8 +1,450 @@
-//! The run's work items, drawn inside the run inspector.
-#![allow(dead_code)]
+//! The run's work items and its two quality gates, drawn inside the run
+//! inspector from `run.v2` only. Collapsed by default.
 
 use super::*;
 
-pub(super) fn panel(_s: &UiState, _k: &Kit, _run: &MaoRun) -> El {
-    el()
+fn open_key(run_id: &str) -> String {
+    format!("items:{run_id}")
+}
+
+/// Whether the gateway sent anything this panel would draw.
+fn has_content(v2: &MaoV2) -> bool {
+    let g = &v2.gates;
+    !v2.items.is_empty()
+        || !g.runs.is_empty()
+        || g.reviewer.is_some()
+        || g.verdict.is_some()
+        || g.verification != "pending"
+        || g.review != "pending"
+}
+
+pub(super) fn panel(s: &UiState, k: &Kit, run: &MaoRun) -> El {
+    let v2 = &run.v2;
+    if !has_content(v2) {
+        // Out of flow, so the inspector's gap does not open around it.
+        return el().absolute(0.0, 0.0);
+    }
+    let language = s.cfg.general.language;
+    let key = open_key(&run.id);
+    let open = s.orchestration.expanded_turns.contains(&key);
+
+    let header = row()
+        .key("mao-items-toggle")
+        .w_full()
+        .px(14.0)
+        .py(10.0)
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .on_press(move |s: &mut UiState| {
+            if !s.orchestration.expanded_turns.remove(&key) {
+                s.orchestration.expanded_turns.insert(key.clone());
+            }
+        })
+        .child(
+            text(if open { "▾" } else { "▸" })
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        )
+        .child(
+            text(tr_ref(language, "Work and checks"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_base),
+        )
+        .children((!v2.items.is_empty()).then(|| {
+            Badge::new(format!("{} {}", v2.items.len(), tr_ref(language, "items")))
+                .variant(BadgeVariant::Subtle)
+                .build(k)
+        }))
+        .child(el().grow(1.0))
+        .child(gate_chip(
+            k,
+            tr_ref(language, "Verification"),
+            &v2.gates.verification,
+            language,
+        ))
+        .child(gate_chip(
+            k,
+            tr_ref(language, "Review"),
+            &v2.gates.review,
+            language,
+        ));
+
+    let mut panel = col()
+        .key(format!("mao-items-{}", run.id))
+        .w_full()
+        .radius(k.radius.lg)
+        .fill(k.c.layer_01.alpha(0.45))
+        .child(header);
+    if open {
+        let mut body = col().w_full().px(12.0).pb(12.0).pt(2.0).gap(10.0);
+        if !v2.items.is_empty() {
+            let mut rows = col().w_full().gap(4.0);
+            for (idx, item) in v2.items.iter().enumerate() {
+                rows = rows.child(item_row(s, k, v2, idx, item, language));
+            }
+            body = body.child(section(k, tr_ref(language, "Who is doing what"), rows));
+        }
+        body = body.child(section(
+            k,
+            tr_ref(language, "Quality gates"),
+            gates_block(s, k, &v2.gates, language),
+        ));
+        panel = panel.child(body);
+    }
+    panel
+}
+
+fn section(k: &Kit, title: &str, content: El) -> El {
+    col()
+        .w_full()
+        .gap(5.0)
+        .child(
+            text(title.to_string())
+                .font(k.ty.caption())
+                .color(k.c.text_faint),
+        )
+        .child(content)
+}
+
+/// Known words are translated; anything newer is shown as the gateway sent it.
+fn word(language: Language, raw: &str) -> String {
+    let english = match raw {
+        "lead" => "Lead",
+        "bot" => return "Bot".into(),
+        "review" => "Review",
+        "verify" => "Verification",
+        "held" => "Waiting to start",
+        "running" => "Running",
+        "between" => "Between attempts",
+        "settled" => "Finished",
+        "done" => "Done",
+        "cancelled" => "Cancelled",
+        "failed" => "Failed",
+        "skipped" => "Skipped",
+        "pending" => "Pending",
+        "passed" => "Passed",
+        "unverified" => "Not verified",
+        "not_independent" => "Not independently reviewed",
+        "changes_requested" => "Changes requested",
+        "pass" => "Passed",
+        "completed" => "Completed",
+        "quota" => "Out of quota",
+        "taken_over" => "Taken over",
+        "interrupted" => "Interrupted",
+        "merged" => "Merged",
+        "conflict" => "Merge conflict",
+        "kept" => "Kept apart",
+        other => return other.replace('_', " "),
+    };
+    tr(language, english)
+}
+
+fn status_color(k: &Kit, status: &str) -> Color {
+    match status {
+        "running" => k.c.text_accent,
+        "passed" | "pass" | "settled" | "done" | "merged" => k.c.success.icon,
+        "failed" | "conflict" => k.c.danger.icon,
+        "unverified" | "not_independent" | "changes_requested" | "between" => k.c.warning.icon,
+        _ => k.c.text_faint,
+    }
+}
+
+fn gate_chip(k: &Kit, label: &str, status: &str, language: Language) -> El {
+    row()
+        .gap(5.0)
+        .center_y()
+        .child(
+            el().size(6.0, 6.0)
+                .radius(3.0)
+                .fill(status_color(k, status)),
+        )
+        .child(
+            text(format!("{label} · {}", word(language, status)))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .single_line(),
+        )
+}
+
+/// `agent · model` for a spec the gateway sent.
+fn agent_label(s: &UiState, agent: &str, model: Option<&str>, variant: Option<&str>) -> String {
+    let name = s.agent_name(agent);
+    let model = model.map(str::trim).filter(|m| !m.is_empty()).map(|m| {
+        let (provider_id, model_id) = m.split_once('/').unwrap_or(("", m));
+        ModelRef {
+            provider_id: provider_id.into(),
+            model_id: model_id.into(),
+            variant: variant.filter(|v| !v.trim().is_empty()).map(str::to_string),
+        }
+    });
+    let role = MaoRole {
+        agent: agent.into(),
+        model,
+        machine: None,
+    };
+    match role_model_short(s, &role) {
+        Some(m) => format!("{name} · {m}"),
+        None => name,
+    }
+}
+
+fn caption(k: &Kit, line: String) -> El {
+    text(line)
+        .font(k.ty.caption())
+        .color(k.c.text_muted)
+        .wrap()
+        .w_full()
+}
+
+fn item_row(
+    s: &UiState,
+    k: &Kit,
+    v2: &MaoV2,
+    idx: usize,
+    item: &MaoItem,
+    language: Language,
+) -> El {
+    let mut title = word(language, &item.role);
+    if let Some(agent) = item.agent.as_ref().filter(|a| !a.agent.is_empty()) {
+        title = format!(
+            "{title} · {}",
+            agent_label(
+                s,
+                &agent.agent,
+                agent.model.as_deref(),
+                agent.variant.as_deref()
+            )
+        );
+    }
+    if !item.title.trim().is_empty() {
+        title = format!("{title} · {}", clean_one_line(&item.title));
+    }
+
+    // A settled item shows the task's end state, which may be a failure.
+    let status = match item.status.kind.as_str() {
+        "settled" => item
+            .status
+            .state
+            .as_deref()
+            .filter(|st| !st.is_empty())
+            .or(Some(item.state.as_str()).filter(|st| !st.is_empty()))
+            .unwrap_or("settled"),
+        "" => item.state.as_str(),
+        kind => kind,
+    };
+    let mut facts = vec![match (status, &item.status.reason) {
+        ("failed", Some(reason)) if !reason.is_empty() => {
+            format!("{}: {}", word(language, status), clean_one_line(reason))
+        }
+        _ => word(language, status),
+    }];
+    if item.attempt > 1 {
+        facts.push(format!("{} {}", tr_ref(language, "Attempt"), item.attempt));
+    }
+    if let Some(c) = item.changes.as_ref().filter(|c| c.files > 0) {
+        facts.push(format!(
+            "{} {} +{} −{}",
+            c.files,
+            tr_ref(language, "files"),
+            c.additions,
+            c.deletions
+        ));
+    }
+    // The gateway's own verify runs for this item; the last one counts.
+    if let Some(run) = v2
+        .gates
+        .runs
+        .iter()
+        .rev()
+        .find(|r| !item.task_id.is_empty() && r.item.as_deref() == Some(item.task_id.as_str()))
+    {
+        facts.push(match run.exit_code {
+            Some(0) => format!("{} {}", tr_ref(language, "Verified"), run.command),
+            Some(code) => format!(
+                "{} {} ({code})",
+                tr_ref(language, "Verify failed"),
+                run.command
+            ),
+            None => format!("{} {}", tr_ref(language, "Verification"), run.command),
+        });
+    }
+
+    let mut lines = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(
+            text(title)
+                .font(k.ty.small_medium)
+                .color(k.c.text_base)
+                .single_line()
+                .truncate(),
+        )
+        .child(
+            text(facts.join(" · "))
+                .font(k.ty.caption())
+                .color(k.c.text_muted)
+                .single_line()
+                .truncate(),
+        );
+
+    // Takeover history: every attempt before the current one.
+    if item.attempts.len() > 1 {
+        for a in &item.attempts {
+            let who = a
+                .agent
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .map(|id| agent_label(s, id, a.model.as_deref(), None))
+                .unwrap_or_default();
+            let end = a
+                .end_reason
+                .as_deref()
+                .map(|r| word(language, r))
+                .unwrap_or_else(|| {
+                    tr(
+                        language,
+                        if a.ended_ms.is_some() {
+                            "Ended"
+                        } else {
+                            "Current"
+                        },
+                    )
+                });
+            lines = lines.child(
+                text(format!("#{} {who} · {end}", a.n))
+                    .font(k.ty.caption())
+                    .color(k.c.text_faint)
+                    .single_line()
+                    .truncate(),
+            );
+        }
+    }
+    if let Some(wt) = item.worktree.as_ref().filter(|w| !w.branch.is_empty()) {
+        let merge = item
+            .merge
+            .as_ref()
+            .filter(|m| !m.kind.is_empty())
+            .map(|m| format!(" · {}", word(language, &m.kind)))
+            .unwrap_or_default();
+        lines = lines.child(caption(
+            k,
+            format!(
+                "{} {}{merge}",
+                tr_ref(language, "Work directory"),
+                wt.branch
+            ),
+        ));
+    }
+    if let Some(m) = item.merge.as_ref().filter(|m| !m.files.is_empty()) {
+        let color = if m.kind == "conflict" {
+            k.c.danger.fg
+        } else {
+            k.c.text_muted
+        };
+        for f in &m.files {
+            lines = lines.child(
+                text(f.clone())
+                    .font(k.ty.mono)
+                    .color(color)
+                    .single_line()
+                    .truncate(),
+            );
+        }
+    }
+
+    let mark = item
+        .agent
+        .as_ref()
+        .filter(|a| !a.agent.is_empty())
+        .map(|a| agents::mark(&a.agent, 12.0, s.dark));
+    row()
+        .key(format!("mao-item-{idx}"))
+        .w_full()
+        .px(10.0)
+        .py(7.0)
+        .gap(8.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_01.alpha(0.42))
+        .child(
+            el().size(6.0, 6.0)
+                .mt(5.0)
+                .radius(3.0)
+                .fill(status_color(k, status)),
+        )
+        .children(mark)
+        .child(lines)
+}
+
+fn gates_block(s: &UiState, k: &Kit, gates: &MaoGates, language: Language) -> El {
+    let mut verification = col().w_full().gap(2.0).child(gate_chip(
+        k,
+        tr_ref(language, "Verification"),
+        &gates.verification,
+        language,
+    ));
+    for run in gates.runs.iter().filter(|r| r.item.is_none()) {
+        let exit = run
+            .exit_code
+            .map(|code| format!(" · {} {code}", tr_ref(language, "exit")))
+            .unwrap_or_default();
+        verification = verification.child(
+            text(format!("{}{exit}", run.command))
+                .font(k.ty.mono)
+                .color(if run.exit_code.is_some_and(|c| c != 0) {
+                    k.c.danger.fg
+                } else {
+                    k.c.text_muted
+                })
+                .wrap()
+                .w_full(),
+        );
+    }
+
+    let mut review = col().w_full().gap(2.0).child(gate_chip(
+        k,
+        tr_ref(language, "Review"),
+        &gates.review,
+        language,
+    ));
+    if let Some(r) = gates.reviewer.as_ref().filter(|r| !r.agent.is_empty()) {
+        review = review.child(caption(
+            k,
+            format!(
+                "{} {}",
+                tr_ref(language, "Reviewer"),
+                agent_label(s, &r.agent, r.model.as_deref(), r.variant.as_deref())
+            ),
+        ));
+    }
+    if let Some(v) = &gates.verdict {
+        if !v.summary.trim().is_empty() {
+            review = review.child(caption(k, clean_one_line(&v.summary)));
+        }
+        for issue in &v.issues {
+            let place = match (&issue.file, issue.line) {
+                (Some(f), Some(l)) => format!(" · {f}:{l}"),
+                (Some(f), None) => format!(" · {f}"),
+                _ => String::new(),
+            };
+            review = review.child(
+                text(format!(
+                    "{}{place} · {}",
+                    issue.severity,
+                    clean_one_line(&issue.note)
+                ))
+                .font(k.ty.caption())
+                .color(if issue.severity == "high" {
+                    k.c.danger.fg
+                } else {
+                    k.c.text_muted
+                })
+                .wrap()
+                .w_full(),
+            );
+        }
+    }
+
+    col().w_full().gap(8.0).child(verification).child(review)
 }
