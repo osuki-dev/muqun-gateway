@@ -1557,5 +1557,17 @@
   "Waiting for macOS folder permission on {host}": "{host} で macOS フォルダアクセス許可を待機中",
   "Waiting for macOS folder permission": "macOS フォルダアクセス許可を待機中",
   "Shell startup has not produced output yet. Unlock {host} and click “Allow” if macOS is asking “{app}” for access to Documents, Desktop, Downloads, or an external disk (or check System Settings → Privacy & Security → Files and Folders).": "シェルからの出力がまだありません。{host} の macOS が「{app}」による書類・デスクトップ・ダウンロード・外部ディスクへのアクセス許可を求めている場合は、{host} のロックを解除して「許可」をクリックしてください（またはシステム設定 → プライバシーとセキュリティ → ファイルとフォルダを確認）。",
-  "Shell startup has not produced output yet. Click “Allow” if macOS is asking “{app}” for access to Documents, Desktop, Downloads, or an external disk, or check System Settings → Privacy & Security → Files and Folders.": "シェルからの出力がまだありません。macOS が「{app}」による書類・デスクトップ・ダウンロード・外部ディスクへのアクセス許可を求めている場合は「許可」をクリックするか、システム設定 → プライバシーとセキュリティ → ファイルとフォルダを確認してください。"
+  "Shell startup has not produced output yet. Click “Allow” if macOS is asking “{app}” for access to Documents, Desktop, Downloads, or an external disk, or check System Settings → Privacy & Security → Files and Folders.": "シェルからの出力がまだありません。macOS が「{app}」による書類・デスクトップ・ダウンロード・外部ディスクへのアクセス許可を求めている場合は「許可」をクリックするか、システム設定 → プライバシーとセキュリティ → ファイルとフォルダを確認してください。",
+  "{used} of {limit} tokens the model can hold": "{used} of {limit} tokens the model can hold",
+  "in {d}d {h}h": "in {d}d {h}h",
+  "in {h}h {m}m": "in {h}h {m}m",
+  "in {m}m": "in {m}m",
+  "in <1m": "in <1m",
+  "{prefix} {dt} ({rel})": "{prefix} {dt} ({rel})",
+  "{prefix} {dt}": "{prefix} {dt}",
+  "{amount} remaining": "{amount} remaining",
+  "{n}w": "{n}w",
+  "{n}d": "{n}d",
+  "{n}h": "{n}h",
+  "Mo": "Mo"
 }

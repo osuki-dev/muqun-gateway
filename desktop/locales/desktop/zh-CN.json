@@ -1557,5 +1557,17 @@
   "Waiting for macOS folder permission on {host}": "正在等待 {host} 上的 macOS 文件夹访问授权",
   "Waiting for macOS folder permission": "正在等待 macOS 文件夹访问授权",
   "Shell startup has not produced output yet. Unlock {host} and click “Allow” if macOS is asking “{app}” for access to Documents, Desktop, Downloads, or an external disk (or check System Settings → Privacy & Security → Files and Folders).": "Shell 尚未输出提示符。若 {host} 上的 macOS 正在弹出“{app}”访问“文稿”“桌面”“下载”或外置磁盘的提示，请解锁 {host} 点击“允许”（或检查“系统设置 → 隐私与安全性 → 文件与文件夹”）。",
-  "Shell startup has not produced output yet. Click “Allow” if macOS is asking “{app}” for access to Documents, Desktop, Downloads, or an external disk, or check System Settings → Privacy & Security → Files and Folders.": "Shell 尚未输出提示符。若 macOS 正在弹出“{app}”访问“文稿”“桌面”“下载”或外置磁盘的提示，请点击“允许”，或检查“系统设置 → 隐私与安全性 → 文件与文件夹”。"
+  "Shell startup has not produced output yet. Click “Allow” if macOS is asking “{app}” for access to Documents, Desktop, Downloads, or an external disk, or check System Settings → Privacy & Security → Files and Folders.": "Shell 尚未输出提示符。若 macOS 正在弹出“{app}”访问“文稿”“桌面”“下载”或外置磁盘的提示，请点击“允许”，或检查“系统设置 → 隐私与安全性 → 文件与文件夹”。",
+  "{used} of {limit} tokens the model can hold": "模型可容纳 {limit} 个 token，已用 {used}",
+  "in {d}d {h}h": "{d}天 {h}小时后",
+  "in {h}h {m}m": "{h}小时 {m}分钟后",
+  "in {m}m": "{m}分钟后",
+  "in <1m": "不到1分钟",
+  "{prefix} {dt} ({rel})": "{prefix}：{dt}（{rel}）",
+  "{prefix} {dt}": "{prefix}：{dt}",
+  "{amount} remaining": "剩余 {amount}",
+  "{n}w": "{n}周",
+  "{n}d": "{n}天",
+  "{n}h": "{n}小时",
+  "Mo": "月度"
 }

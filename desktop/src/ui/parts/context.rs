@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use crate::config::Language;
 use crate::model::commands::Command;
-use crate::ui::copy::tr_ref;
+use crate::ui::copy::{tr, tr_ref};
 use crate::ui::UiState;
 
 /// Matches the official CLI status snapshot threshold (15 minutes).
@@ -387,21 +387,11 @@ pub fn meter(s: &UiState, k: &Kit, asid: &str) -> Option<El> {
 
 fn context_occupancy_caption(language: Language, used: u64, limit: u64) -> String {
     match language {
-        Language::ZhCn => format!(
-            "模型可容纳 {} 个 token，已用 {}",
-            compact(limit),
-            grouped(used)
-        ),
-        Language::ZhTw => format!(
-            "模型可容納 {} 個 token，已用 {}",
-            compact(limit),
-            grouped(used)
-        ),
-        Language::En => format!(
-            "{} of {} tokens the model can hold",
-            grouped(used),
-            compact(limit)
-        ),
+        Language::En | Language::ZhCn | Language::ZhTw => {
+            tr(language, "{used} of {limit} tokens the model can hold")
+                .replace("{used}", &grouped(used))
+                .replace("{limit}", &compact(limit))
+        }
         _ => format!(
             "{} {} / {}",
             tr_ref(language, "Context:"),
@@ -523,40 +513,18 @@ fn format_local_datetime(language: Language, at_ms: u64) -> Option<String> {
 fn relative_countdown(language: Language, delta_ms: u64) -> String {
     let mins = delta_ms / 60_000;
     let (d, h, m) = (mins / 1440, (mins % 1440) / 60, mins % 60);
-    match language {
-        Language::ZhCn => {
-            if d > 0 {
-                format!("{d}天 {h}小时后")
-            } else if h > 0 {
-                format!("{h}小时 {m}分钟后")
-            } else if m > 0 {
-                format!("{m}分钟后")
-            } else {
-                "不到1分钟".to_string()
-            }
-        }
-        Language::ZhTw => {
-            if d > 0 {
-                format!("{d}天 {h}小時後")
-            } else if h > 0 {
-                format!("{h}小時 {m}分鐘後")
-            } else if m > 0 {
-                format!("{m}分鐘後")
-            } else {
-                "不到1分鐘".to_string()
-            }
-        }
-        _ => {
-            if d > 0 {
-                format!("in {d}d {h}h")
-            } else if h > 0 {
-                format!("in {h}h {m}m")
-            } else if m > 0 {
-                format!("in {m}m")
-            } else {
-                "in <1m".to_string()
-            }
-        }
+    if d > 0 {
+        tr(language, "in {d}d {h}h")
+            .replace("{d}", &d.to_string())
+            .replace("{h}", &h.to_string())
+    } else if h > 0 {
+        tr(language, "in {h}h {m}m")
+            .replace("{h}", &h.to_string())
+            .replace("{m}", &m.to_string())
+    } else if m > 0 {
+        tr(language, "in {m}m").replace("{m}", &m.to_string())
+    } else {
+        tr(language, "in <1m")
     }
 }
 
@@ -569,15 +537,14 @@ pub fn format_reset_time(language: Language, at_ms: u64, current_ms: u64) -> Str
     };
     if at_ms > current_ms {
         let rel = relative_countdown(language, at_ms - current_ms);
-        match language {
-            Language::ZhCn | Language::ZhTw => format!("{prefix}：{dt}（{rel}）"),
-            _ => format!("{prefix} {dt} ({rel})"),
-        }
+        tr(language, "{prefix} {dt} ({rel})")
+            .replace("{prefix}", prefix)
+            .replace("{dt}", &dt)
+            .replace("{rel}", &rel)
     } else {
-        match language {
-            Language::ZhCn | Language::ZhTw => format!("{prefix}：{dt}"),
-            _ => format!("{prefix} {dt}"),
-        }
+        tr(language, "{prefix} {dt}")
+            .replace("{prefix}", prefix)
+            .replace("{dt}", &dt)
     }
 }
 
@@ -585,8 +552,6 @@ fn format_window_duration(language: Language, minutes: u64) -> String {
     if minutes.is_multiple_of(10080) {
         let n = minutes / 10080;
         match language {
-            Language::ZhCn => format!("{n} 周"),
-            Language::ZhTw => format!("{n} 週"),
             Language::En if n == 1 => "1 week".to_string(),
             Language::En => format!("{n} weeks"),
             _ => format!("{n} {}", tr_ref(language, "weeks")),
@@ -594,7 +559,6 @@ fn format_window_duration(language: Language, minutes: u64) -> String {
     } else if minutes.is_multiple_of(1440) {
         let n = minutes / 1440;
         match language {
-            Language::ZhCn | Language::ZhTw => format!("{n} 天"),
             Language::En if n == 1 => "1 day".to_string(),
             Language::En => format!("{n} days"),
             _ => format!("{n} {}", tr_ref(language, "days")),
@@ -602,16 +566,12 @@ fn format_window_duration(language: Language, minutes: u64) -> String {
     } else if minutes.is_multiple_of(60) {
         let n = minutes / 60;
         match language {
-            Language::ZhCn => format!("{n} 小时"),
-            Language::ZhTw => format!("{n} 小時"),
             Language::En if n == 1 => "1 hour".to_string(),
             Language::En => format!("{n} hours"),
             _ => format!("{n} {}", tr_ref(language, "hours")),
         }
     } else {
         match language {
-            Language::ZhCn => format!("{minutes} 分钟"),
-            Language::ZhTw => format!("{minutes} 分鐘"),
             Language::En if minutes == 1 => "1 minute".to_string(),
             Language::En => format!("{minutes} minutes"),
             _ => format!("{minutes} {}", tr_ref(language, "minutes")),
@@ -636,9 +596,9 @@ fn format_remaining_value(language: Language, remaining: Option<f64>, unit: &str
         format!("{num} {unit}")
     };
     match language {
-        Language::ZhCn => format!("剩余 {amount}"),
-        Language::ZhTw => format!("剩餘 {amount}"),
-        Language::En => format!("{amount} remaining"),
+        Language::En | Language::ZhCn | Language::ZhTw => {
+            tr(language, "{amount} remaining").replace("{amount}", &amount)
+        }
         _ => format!("{amount} {}", tr_ref(language, "remaining")),
     }
 }
@@ -801,24 +761,13 @@ pub fn collapsed_quota_summary(s: &UiState, k: &Kit, agent: &str) -> Option<El> 
     let short_duration = |mins: u64| -> String {
         if mins.is_multiple_of(10080) {
             let n = mins / 10080;
-            match language {
-                Language::ZhCn => format!("{n}周"),
-                Language::ZhTw => format!("{n}週"),
-                _ => format!("{n}w"),
-            }
+            tr(language, "{n}w").replace("{n}", &n.to_string())
         } else if mins.is_multiple_of(1440) {
             let n = mins / 1440;
-            match language {
-                Language::ZhCn | Language::ZhTw => format!("{n}天"),
-                _ => format!("{n}d"),
-            }
+            tr(language, "{n}d").replace("{n}", &n.to_string())
         } else if mins.is_multiple_of(60) {
             let n = mins / 60;
-            match language {
-                Language::ZhCn => format!("{n}小时"),
-                Language::ZhTw => format!("{n}小時"),
-                _ => format!("{n}h"),
-            }
+            tr(language, "{n}h").replace("{n}", &n.to_string())
         } else {
             format!("{mins}m")
         }
@@ -917,10 +866,8 @@ pub fn collapsed_quota_summary(s: &UiState, k: &Kit, agent: &str) -> Option<El> 
                 .filter(|v| v.is_finite())
             {
                 meters.push(MeterItem {
-                    label: match language {
-                        Language::ZhCn | Language::ZhTw => "月度".into(),
-                        _ => "Mo".into(),
-                    },
+                    // "Mo" is the short label for a monthly limit.
+                    label: tr(language, "Mo"),
                     fraction: (pct / 100.0).clamp(0.0, 1.0) as f32,
                 });
             }
