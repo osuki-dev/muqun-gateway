@@ -1851,7 +1851,10 @@ impl MuqunMcp {
                     .ok()
                     .and_then(|info| info.model),
                 None => None,
-            };
+            }
+            .filter(|running| !running.model_id.trim().is_empty());
+            const UNREAD_MODEL: &str = "\u{0}unread";
+            let unread = request.model.is_none() && running.is_none();
             if request.agent_id.is_none() {
                 request.agent_id = Some(agent_id);
             }
@@ -1867,7 +1870,9 @@ impl MuqunMcp {
                     };
                     (Some(model), request.variant.clone().or(running.variant))
                 }
-                (None, None) => (None, request.variant.clone()),
+                // A model that cannot be read is never taken for an allowed
+                // one: the probe carries a model no pool entry matches.
+                (None, None) => (Some(UNREAD_MODEL.to_owned()), request.variant.clone()),
             };
             let mut probe = DelegateRequest {
                 goal: request.goal.clone(),
@@ -1889,6 +1894,13 @@ impl MuqunMcp {
             .await;
             let run_id = match admitted {
                 Ok(run_id) => run_id,
+                Err(refusal) if unread && refusal.contains(admission::MODELS_OFFERED) => {
+                    return Ok(invalid(&format!(
+                        "the model of the reused session could not be read, and {refusal}; \
+                         name one of them as model, or delegate without reuse_task_id. \
+                         Nothing was started."
+                    )));
+                }
                 Err(refusal) => return Ok(admission_refusal(&refusal)),
             };
             let agent = request.agent_id.clone();
@@ -4745,23 +4757,28 @@ for line in sys.stdin:
             .await;
             let mcp = MuqunMcp::new(state.clone(), session("%7"));
 
+            let label = state.config.label.clone();
+            let server_id = state.config.server_id.clone();
             let admitted = [
                 // Another spelling of an agent in the pool is that agent.
                 (Some("OpenCode"), None, None, "opencode"),
                 // An entry spelled `Codex` runs the agent `codex`.
                 (Some("codex"), Some("gpt-6.2-sol"), None, "codex"),
-                // An entry that names this computer is a local entry.
+                // An entry that names this computer admits a call for this
+                // computer: unnamed, by its label, by its server id.
                 (Some("cursor"), None, None, "cursor"),
+                (Some("cursor"), None, Some(label.as_str()), "cursor"),
+                (Some("cursor"), None, Some(server_id.as_str()), "cursor"),
             ];
-            for (agent, model, variant, runs) in admitted {
+            for (agent, model, machine, runs) in admitted {
                 let args = DelegateArgs {
                     agent_id: agent.map(str::to_owned),
                     model: model.map(str::to_owned),
-                    variant: variant.map(str::to_owned),
+                    machine: machine.map(str::to_owned),
                     ..goal("in the pool")
                 };
                 let (error, _, body) = answer(mcp.tasks_delegate(Parameters(args)).await);
-                assert!(!error, "{agent:?}: {body}");
+                assert!(!error, "{agent:?} {machine:?}: {body}");
                 assert_eq!(agent_of(&body), runs, "{body}");
             }
 
@@ -4790,13 +4807,19 @@ for line in sys.stdin:
                     machine: Some("studio".into()),
                     ..goal("elsewhere")
                 },
+                // An entry bound to this computer does not reach another one.
+                DelegateArgs {
+                    agent_id: Some("cursor".into()),
+                    machine: Some("mini".into()),
+                    ..goal("this computer's Bot, elsewhere")
+                },
             ];
             for args in refused {
                 let (error, _, body) = answer(mcp.tasks_delegate(Parameters(args)).await);
                 assert!(error, "{body}");
                 assert_eq!(body["error"], "invalid_arguments", "{body}");
             }
-            assert_eq!(run_task_ids(&state, &run).await.len(), 4);
+            assert_eq!(run_task_ids(&state, &run).await.len(), 6);
 
             // Only a shepherd pool is configured: it binds too.
             let lead = pane_task(&state, "%8").await;
@@ -4863,6 +4886,72 @@ for line in sys.stdin:
             let (error, _, body) = answer(mcp.tasks_delegate(Parameters(outside)).await);
             assert!(error, "{body}");
             assert_eq!(body["error"], "invalid_arguments", "{body}");
+        }
+
+        /// A warm session whose model cannot be read is not reused into a
+        /// pool that binds a model; one that runs a pool model is.
+        #[tokio::test]
+        async fn a_reused_session_whose_model_is_unknown_is_refused() {
+            let state = test_state("admin", Vec::new());
+            let unknown = FakeAgent::new("opencode").with_sessions(&[(ASID, 1)]);
+            let mut known = FakeAgent::new("codex").with_sessions(&[("codex_new", 1)]);
+            known.sessions[0].model = Some(crate::agents::domain::ModelRef {
+                provider_id: "openai".into(),
+                model_id: "gpt-6.2-sol".into(),
+                variant: None,
+            });
+            for agent in [unknown, known] {
+                state.agent_runtime.attach_for_test(agent.manager()).await;
+            }
+            let lead = pane_task(&state, "%7").await;
+            let opencode = ReviewerSpec {
+                model: Some("opencode-go/small-model".into()),
+                ..spec("opencode")
+            };
+            let codex = ReviewerSpec {
+                model: Some("openai/gpt-6.2-sol".into()),
+                ..spec("codex")
+            };
+            store_run(
+                &state,
+                Setup {
+                    lead_task: Some(&lead.0),
+                    lead_asid: None,
+                    agent_pool: vec![opencode, codex],
+                    shepherd_pool: Vec::new(),
+                    reviewer: None,
+                    phase: "coding",
+                    frozen: false,
+                },
+            )
+            .await;
+            let mcp = MuqunMcp::new(state.clone(), session("%7"));
+            for (agent, reused) in [("opencode", false), ("codex", true)] {
+                let first = DelegateArgs {
+                    agent_id: Some(agent.into()),
+                    ..goal("part one")
+                };
+                let (error, _, first) = answer(mcp.tasks_delegate(Parameters(first)).await);
+                assert!(!error, "{first}");
+                let first = TaskId(first["task_id"].as_str().unwrap().into());
+                state
+                    .tasks
+                    .complete(&first, "part one done", Outcome::Done)
+                    .await
+                    .unwrap();
+                let again = DelegateArgs {
+                    reuse_task_id: Some(first.0.clone()),
+                    ..goal("part two")
+                };
+                let (error, _, body) = answer(mcp.tasks_delegate(Parameters(again)).await);
+                assert_eq!(!error, reused, "{agent}: {body}");
+                if !reused {
+                    assert_eq!(body["error"], "invalid_arguments", "{body}");
+                    let message = body["message"].as_str().unwrap_or_default();
+                    assert!(message.contains("could not be read"), "{body}");
+                    assert!(!message.contains('\u{0}'), "{body}");
+                }
+            }
         }
 
         /// A warm session reused through `reuse_task_id` is judged by the

@@ -15,6 +15,10 @@ use crate::AppState;
 /// any other `Err` text is a sentence about the arguments (the pool rule).
 pub(crate) const RUN_CLOSED: &str = "run_closed";
 pub(crate) const RUN_PAUSED: &str = "run_paused";
+/// The words of the pool refusal that lists the models a named agent may
+/// run, so a caller can tell that refusal apart.
+pub(crate) const MODELS_OFFERED: &str = "takes only these models in this run's pools";
+
 pub(crate) const BOTS_CANNOT_DELEGATE: &str = "bots_cannot_delegate";
 
 /// Where a caller stands: the run it works in and whether it is its Lead.
@@ -159,9 +163,10 @@ pub(crate) async fn admit_delegation(
     if !standing.lead {
         return Err(BOTS_CANNOT_DELEGATE.into());
     }
-    let run = &local_entries(state, run);
-    apply_pool_defaults_for_tier(run, request, remote, spec.tier.unwrap_or_default());
-    pool_rule(run, request, remote)?;
+    let here = Here::of(state);
+    let tier = spec.tier.unwrap_or_default();
+    apply_pool_defaults_for_tier(run, &here, request, remote, tier);
+    pool_rule(run, &here, request, remote)?;
     Ok(Some(run.id.clone()))
 }
 
@@ -222,7 +227,7 @@ fn apply_worker_pool_defaults_from_run(
     request: &mut crate::tasks::service::DelegateRequest,
     remote: bool,
 ) {
-    apply_pool_defaults_for_tier(run, request, remote, Tier::Fast);
+    apply_pool_defaults_for_tier(run, &Here::default(), request, remote, Tier::Fast);
 }
 
 /// Fill a delegation's agent, model and variant from `run`'s pools: a
@@ -232,22 +237,18 @@ fn apply_worker_pool_defaults_from_run(
 /// agent's configured model and variant.
 fn apply_pool_defaults_for_tier(
     run: &Run,
+    here: &Here,
     request: &mut crate::tasks::service::DelegateRequest,
     remote: bool,
     tier: Tier,
 ) {
     let req_machine = normalized_machine(request.machine.as_deref());
+    let named = normalized_opt(request.agent_id.as_deref()).is_some();
+    // An unbound entry is picked on another computer only for a named agent.
     let machine_matches = |spec: &ReviewerSpec| -> bool {
-        match (
-            remote,
-            req_machine,
-            normalized_machine(spec.machine.as_deref()),
-        ) {
-            (false, _, None) => true,
-            (false, _, Some(_)) => false,
-            (true, Some(req_m), Some(spec_m)) => req_m.eq_ignore_ascii_case(spec_m),
-            (true, _, None) => normalized_opt(request.agent_id.as_deref()).is_some(),
-            (true, None, Some(_)) => false,
+        match here.bound(spec) {
+            Bound::Anywhere => !remote || named,
+            bound => bound.allows(remote, req_machine),
         }
     };
 
@@ -366,25 +367,90 @@ fn apply_pool_defaults_for_tier(
     }
 }
 
-/// `run` with every pool entry that names this computer (its label or
-/// server id, as candidate probing decides) turned into a local entry, one
-/// that names no machine.
-fn local_entries(state: &AppState, run: &Run) -> Run {
-    let mut run = run.clone();
-    let request = &mut run.request;
-    for spec in request
-        .agent_pool
-        .iter_mut()
-        .chain(request.shepherd_pool.iter_mut())
-        .chain(request.reviewer.iter_mut())
-    {
-        if spec.machine.is_some()
-            && super::candidates::is_self_machine(state, spec.machine.as_deref())
-        {
-            spec.machine = None;
+/// This computer, as candidate probing names it: `self`, its server id, or
+/// its label (unless a linked computer is called that). An empty server id
+/// or label names nothing.
+#[derive(Default)]
+struct Here {
+    server_id: String,
+    label: String,
+    peers: Vec<String>,
+}
+
+/// Where a pool entry lets its agent run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bound<'a> {
+    /// The entry names no machine.
+    Anywhere,
+    /// The entry names this computer.
+    Here,
+    /// The entry names another computer.
+    Peer(&'a str),
+}
+
+impl Here {
+    fn of(state: &AppState) -> Self {
+        Self {
+            server_id: state.config.server_id.clone(),
+            label: state.config.label.clone(),
+            peers: state.peers.selectors(),
         }
     }
-    run
+
+    fn is(&self, machine: &str) -> bool {
+        let machine = machine.trim();
+        if machine.is_empty() {
+            return false;
+        }
+        if crate::fleet::peers::reserved_name(machine) {
+            return true;
+        }
+        let id = (!self.server_id.trim().is_empty()).then_some(self.server_id.as_str());
+        let label = (!self.label.trim().is_empty()).then_some(self.label.as_str());
+        // A placeholder that `is_self` never takes for a name.
+        let (id, label) = (id.unwrap_or("\u{0}"), label.unwrap_or("\u{0}"));
+        crate::fleet::manifest::is_self(Some(machine), id, label, &self.peers)
+    }
+
+    fn bound<'a>(&self, spec: &'a ReviewerSpec) -> Bound<'a> {
+        match spec.machine.as_deref().map(str::trim) {
+            None | Some("") => Bound::Anywhere,
+            Some(machine) if self.is(machine) => Bound::Here,
+            Some(machine) => Bound::Peer(machine),
+        }
+    }
+}
+
+impl Bound<'_> {
+    /// Whether the entry lets its agent run where the delegation goes:
+    /// this computer (`remote` false), or the computer `machine`.
+    fn allows(self, remote: bool, machine: Option<&str>) -> bool {
+        match self {
+            Bound::Anywhere => true,
+            Bound::Here => !remote,
+            Bound::Peer(only) => remote && machine.is_some_and(|m| m.eq_ignore_ascii_case(only)),
+        }
+    }
+
+    /// The machine as a refusal names it.
+    fn name(self) -> Option<&'static str> {
+        match self {
+            Bound::Here => Some("self"),
+            _ => None,
+        }
+    }
+}
+
+/// At most 64 characters of `text`, for echoing a caller's value in a
+/// refusal.
+fn shown(text: &str) -> String {
+    const MAX: usize = 64;
+    if text.chars().count() <= MAX {
+        return text.to_owned();
+    }
+    let mut cut: String = text.chars().take(MAX - 1).collect();
+    cut.push('…');
+    cut
 }
 
 /// An agent id as the comparison sees it: the registry keys agents by their
@@ -394,30 +460,21 @@ fn canonical_agent(agent: &str) -> String {
     agent.trim().to_ascii_lowercase()
 }
 
-/// Whether pool entry `spec` lets its agent run where the delegation goes:
-/// an entry that names a machine allows its agent only there; one that
-/// names none (or `self`) allows it anywhere, as before.
-fn machine_allows(spec: &ReviewerSpec, remote: bool, machine: Option<&str>) -> bool {
-    match normalized_machine(spec.machine.as_deref()) {
-        None => true,
-        Some(only) => remote && machine.is_some_and(|m| m.eq_ignore_ascii_case(only)),
-    }
-}
-
 /// Why a delegation that names no agent found no Bot: the entries that
 /// would take it where it goes (and its model, when it names one), so that
 /// naming one of them is admitted.
 fn unplaced(
     entries: &[&ReviewerSpec],
+    here: &Here,
     remote: bool,
     machine: Option<&str>,
     model: Option<&str>,
 ) -> String {
-    let place = machine.unwrap_or("this computer");
+    let place = machine.map_or_else(|| "this computer".to_owned(), shown);
     let model = normalized_opt(model);
     let mut offers: Vec<String> = Vec::new();
     for spec in entries {
-        if !machine_allows(spec, remote, machine) {
+        if !here.bound(spec).allows(remote, machine) {
             continue;
         }
         let offer = match (normalized_opt(spec.model.as_deref()), model) {
@@ -430,7 +487,7 @@ fn unplaced(
         }
     }
     let what = match model {
-        Some(model) => format!("for model `{model}` on {place}"),
+        Some(model) => format!("for model `{}` on {place}", shown(model)),
         None => format!("on {place}"),
     };
     if offers.is_empty() {
@@ -454,6 +511,7 @@ fn unplaced(
 /// binds nothing.
 fn pool_rule(
     run: &Run,
+    here: &Here,
     request: &mut crate::tasks::service::DelegateRequest,
     remote: bool,
 ) -> Result<(), String> {
@@ -485,6 +543,7 @@ fn pool_rule(
         }
         return Err(unplaced(
             &entries,
+            here,
             remote,
             machine,
             request.model.as_deref(),
@@ -503,12 +562,15 @@ fn pool_rule(
     let placed: Vec<&ReviewerSpec> = of_agent
         .iter()
         .copied()
-        .filter(|spec| machine_allows(spec, remote, machine))
+        .filter(|spec| here.bound(spec).allows(remote, machine))
         .collect();
     if placed.is_empty() {
         let places: Vec<&str> = of_agent
             .iter()
-            .filter_map(|spec| normalized_machine(spec.machine.as_deref()))
+            .filter_map(|spec| match here.bound(spec) {
+                Bound::Peer(machine) => Some(machine),
+                bound => bound.name(),
+            })
             .collect();
         return Err(format!(
             "agent `{named}` runs for this run only on: {}",
@@ -540,7 +602,7 @@ fn pool_rule(
             })
             .collect();
         return Err(format!(
-            "agent `{named}` takes only these models in this run's pools: {}",
+            "agent `{named}` {MODELS_OFFERED}: {}",
             offered.join(", ")
         ));
     };
@@ -565,7 +627,7 @@ pub(crate) async fn apply_worker_pool_defaults(
 ) -> Result<(), String> {
     if let Ok(Some(run)) = store::latest_for_caller(db, caller_asid, parent_task_id).await {
         apply_worker_pool_defaults_from_run(&run, request, remote);
-        pool_rule(&run, request, remote)?;
+        pool_rule(&run, &Here::default(), request, remote)?;
     }
     Ok(())
 }
@@ -764,6 +826,34 @@ mod admission_tests {
             variant: None,
             machine: None,
         }
+    }
+
+    /// An empty server id or label never names this computer, and a label
+    /// a linked computer also carries names that computer.
+    #[test]
+    fn only_a_real_name_binds_an_entry_to_this_computer() {
+        let on = |machine: &str| ReviewerSpec {
+            machine: Some(machine.into()),
+            ..opencode()
+        };
+        let blank = Here::default();
+        assert_eq!(blank.bound(&on(" ")), Bound::Anywhere);
+        assert_eq!(blank.bound(&on("self")), Bound::Here);
+        assert_eq!(blank.bound(&on("mini")), Bound::Peer("mini"));
+        let here = Here {
+            server_id: "srv-1".into(),
+            label: "Studio".into(),
+            peers: vec!["mini".into()],
+        };
+        assert_eq!(here.bound(&on("srv-1")), Bound::Here);
+        assert_eq!(here.bound(&on(" studio ")), Bound::Here);
+        assert!(Bound::Here.allows(false, None));
+        assert!(!Bound::Here.allows(true, Some("mini")));
+        let shadowed = Here {
+            peers: vec!["studio".into()],
+            ..here
+        };
+        assert_eq!(shadowed.bound(&on("studio")), Bound::Peer("studio"));
     }
 
     fn caller(run_id: &str, role: Role) -> RunCaller {
