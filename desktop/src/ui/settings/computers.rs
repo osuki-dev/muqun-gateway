@@ -81,7 +81,7 @@ impl UiState {
         }
     }
 
-    fn forget_computer(&mut self, id: &str) {
+    pub(crate) fn forget_computer(&mut self, id: &str) {
         if matches!(id, "" | "local" | "self" | "all") || !self.is_computer_paired(id) {
             return;
         }
@@ -94,6 +94,7 @@ impl UiState {
             self.edit(ConfigEdit::SidebarComputer("local".into()));
         }
         self.forgotten_computers.insert(id.into());
+        self.computer_links.remove(id);
         self.computer_data.remove(id);
         self.remote_computers.remove(id);
         if self.managed_remote_computer.as_deref() == Some(id) {

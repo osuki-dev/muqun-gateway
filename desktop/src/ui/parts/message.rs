@@ -580,7 +580,9 @@ fn person(cx: &Tcx, id: &str, body: &str) -> El {
     for (i, seg) in segments.into_iter().enumerate() {
         match seg {
             Segment::Prose(text) => {
-                block = block.child(prose(cx, &format!("{id}-p{i}"), &literal_prose(&text)));
+                if !text.trim().is_empty() {
+                    block = block.child(prose(cx, &format!("{id}-p{i}"), &literal_prose(&text)));
+                }
             }
             Segment::Code { lang, code } => {
                 block = block.child(render_code_card(cx, id, i, &lang, &code));

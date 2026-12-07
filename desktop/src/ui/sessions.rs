@@ -1140,7 +1140,8 @@ fn computer_link(s: &UiState, id: &str) -> ComputerLink {
     if shown && s.hub_down.is_some() {
         return ComputerLink::Offline;
     }
-    match s.computer_links.get(key) {
+    let own = s.is_computer_paired(key) && !s.forgotten_computers.contains(key);
+    match s.computer_links.get(key).filter(|_| own) {
         Some(LinkState::Up) => return ComputerLink::Online,
         Some(LinkState::Down) => return ComputerLink::Offline,
         Some(LinkState::Connecting) => return ComputerLink::Paired,
@@ -1161,11 +1162,20 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
 
     let (glyph, status, status_color) = match scope {
         "all" => (&super::parts::glyphs::NETWORK, "Fleet", k.c.text_accent),
-        "local" | "self" => (
-            &super::parts::glyphs::COMPUTER,
-            "This computer",
-            k.c.success.fg,
-        ),
+        "local" | "self" => match computer_link(s, "local") {
+            ComputerLink::Offline => (&super::parts::glyphs::COMPUTER, "Offline", k.c.warning.fg),
+            // Still connecting to this computer's own gateway.
+            ComputerLink::Paired => (
+                &super::parts::glyphs::COMPUTER,
+                "This computer",
+                k.c.icon_muted,
+            ),
+            ComputerLink::Online => (
+                &super::parts::glyphs::COMPUTER,
+                "This computer",
+                k.c.success.fg,
+            ),
+        },
         _ => {
             let (label, color) = match computer_link(s, scope) {
                 ComputerLink::Online => ("Online", k.c.success.fg),
@@ -1917,6 +1927,22 @@ mod tests {
         assert_eq!(computer_link(&s, "srv-lab"), ComputerLink::Paired);
         s.apply_updates(vec![link("srv-lab", LinkState::Up)]);
         assert_eq!(computer_link(&s, "srv-lab"), ComputerLink::Online);
+
+        // Forgotten while the gateway still sees it as an unreachable peer:
+        // neither its old link nor a late one hides what the peer list says.
+        s.peers = vec![crate::hub::PeerMention {
+            server_id: "srv-lab".into(),
+            name: "lab".into(),
+            reachable: false,
+            revoked: false,
+            current: false,
+            url: None,
+            machine_id: Some("srv-lab".into()),
+        }];
+        s.forget_computer("srv-lab");
+        assert_eq!(computer_link(&s, "srv-lab"), ComputerLink::Offline);
+        s.apply_updates(vec![link("srv-lab", LinkState::Up)]);
+        assert_eq!(computer_link(&s, "srv-lab"), ComputerLink::Offline);
     }
 
     #[test]

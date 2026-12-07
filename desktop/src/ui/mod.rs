@@ -5447,6 +5447,13 @@ impl UiState {
                 }
                 Update::FleetLink { computer, state } => {
                     let computer = crate::config::normalize_active_computer(&computer);
+                    // A late update for a computer forgotten or no longer paired.
+                    if self.forgotten_computers.contains(&computer)
+                        || !self.is_computer_paired(&computer)
+                    {
+                        self.computer_links.remove(&computer);
+                        continue;
+                    }
                     self.computer_links.insert(computer, state);
                 }
                 Update::FleetSessions { computer, sessions } => {
