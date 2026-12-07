@@ -4,6 +4,7 @@
 //! (`start`); the audit, review and advisor routes (`legacy`); approve,
 //! rework and cancel (`control`); and the routes still to come (`commands`,
 //! `intake`).
+mod bots;
 mod commands;
 mod control;
 mod intake;
@@ -51,7 +52,7 @@ use tasks_view::{extract_subtasks_view, load_orchestration_tasks};
 use write::{reconcile, reconcile_active_runs, write_run};
 
 pub(crate) fn mount(router: Router<AppState>) -> Router<AppState> {
-    router
+    bots::mount(router)
         .route("/api/orchestrations", get(list).post(start))
         .route("/api/orchestrations/audit", post(start_audit))
         .route(

@@ -355,12 +355,13 @@ fn orchestration_event_frame(event: &OrchestrationEvent) -> String {
     match event {
         OrchestrationEvent::Updated(update) => orchestration_frame(update),
         OrchestrationEvent::Settings(settings) => orchestration_settings_frame(settings),
+        OrchestrationEvent::Bots(c) => crate::orchestration::bots::orchestration_bots_frame(c),
     }
 }
 
-/// Read the runs and the settings again (`GET /api/orchestrations`,
-/// `GET /api/orchestrations/settings`): sent when orchestration frames were
-/// dropped, and as the acknowledgement of `subscribe_orchestrations`, since
+/// Read the runs, the settings and the Bots again (`GET /api/orchestrations`,
+/// `GET /api/orchestrations/settings`, `GET /api/orchestrations/bots`): sent
+/// when orchestration frames were dropped, and as the acknowledgement of `subscribe_orchestrations`, since
 /// changes before it were never sent.
 pub(crate) fn orchestration_resync_frame() -> String {
     String::from(r#"{"t":"resync","asid":"","orchestrations":true}"#)

@@ -13,6 +13,8 @@ pub(crate) enum OrchestrationEvent {
     Updated(OrchestrationUpdated),
     /// The settings were stored as a new revision.
     Settings(super::settings::Settings),
+    /// A Bot was created, changed or deleted.
+    Bots(super::bots::BotsChange),
 }
 
 /// A run committed revision `rev`. `view` is the run as

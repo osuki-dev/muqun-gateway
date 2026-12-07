@@ -2,6 +2,7 @@
 //! chooses its own work; execution observations never imply accepted quality.
 pub(crate) mod admission;
 mod attention;
+pub(crate) mod bots;
 pub(crate) mod candidates;
 pub(crate) mod events;
 pub(crate) mod handoff;

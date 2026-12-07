@@ -345,6 +345,8 @@ fn strip_trailing_orchestration_appendix(text: &str) -> Option<&str> {
         "Lead Advisor mode — ",
         "Available agents in your pool:",
         crate::orchestration::router::SHEPHERD_LEAD_PREFIX,
+        crate::orchestration::bots::BOT_ROLE_PREFIX,
+        crate::orchestration::bots::BOT_LIST_PREFIX,
     ];
     for prefix in PREFIXES {
         if let Some(at) = text.rfind(&format!("\n\n{prefix}")) {
@@ -943,5 +945,39 @@ mod tests {
         );
         assert_eq!(items.len(), 1);
         assert!(matches!(&items[0].part, AgentPart::Text { text } if text.contains("kept here")));
+    }
+
+    #[test]
+    fn a_bots_role_block_is_cut_from_the_persons_message() {
+        use crate::orchestration::bots::{bot_for_test, briefing_lines, role_block};
+        let block = role_block("Ada", "Reviews Rust.\n\nAsks for tests.");
+        assert!(!block.contains('\n'));
+        let list = briefing_lines(
+            &[bot_for_test("Ada", "claude"), bot_for_test("Rex", "codex")],
+            &[],
+        );
+        let lead = format!(
+            "{}one line",
+            crate::orchestration::router::SHEPHERD_LEAD_PREFIX
+        );
+        let sentence = crate::mcp::inject::task_sentence(None);
+        // The composition W2 sends to an agent that reads it at the end of the goal: with and without a briefing.
+        for extra in [
+            format!("{block}\n\n{lead}\n\n{list}"),
+            format!("{block}\n\n{list}"),
+        ] {
+            let sent = crate::mcp::inject::with_task_sentence(
+                "fix the build",
+                &format!("{sentence}\n\n{extra}"),
+            );
+            assert_eq!(
+                without_request(&sent).as_deref(),
+                Some("fix the build"),
+                "{extra}"
+            );
+        }
+        // Only a trailing one-line paragraph is cut: what the person typed after one stays whole.
+        let typed = format!("{block}\n\nfix the build");
+        assert_eq!(without_request(&typed), None);
     }
 }
