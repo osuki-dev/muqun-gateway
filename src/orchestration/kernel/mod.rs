@@ -1,6 +1,13 @@
 //! The run kernel: every change to a run goes in as an `Input`, `decide`
 //! turns it into the next state and planned actions, and the executor runs
-//! them. Inert stubs until the `kernel` track.
+//! them.
+//!
+//! Inputs to one run are taken one at a time by that run's loop
+//! (`run_loop`). Each decision is committed in one transaction holding the
+//! state, its revision, its `run_events` row, its actions and the answer for
+//! its `client_ref` (`store::commit_decision`), and published after. The
+//! executor (`executor`) runs due actions from the table, so a restart loses
+//! none and runs none twice.
 #![allow(dead_code)]
 
 pub(crate) mod decide;
@@ -10,21 +17,126 @@ mod run_loop;
 pub(crate) mod store;
 pub(crate) mod types;
 
-use futures::future::BoxFuture;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use futures::future::{BoxFuture, FutureExt};
+use tokio::sync::{mpsc, Notify};
 
 /// `kernel::decide(state, input, now_ms)`, as the contract names it.
 #[allow(unused_imports)]
 pub(crate) use decide::decide;
 
-use types::{Action, ActionOutcome, Input};
+use types::{Action, ActionOutcome, Decision, Input};
 
-use super::Run;
+use super::{Run, RunState};
 use crate::AppState;
 
+/// How long `submit` waits for its input to be committed.
+const SUBMIT_WAIT: Duration = Duration::from_secs(10);
+
 /// The kernel's live part: per-run input senders and the executor wake-up.
-/// Empty until the `kernel` track.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Handle {}
+/// Empty until the kernel starts (`spawn`, or `Kernel::start`).
+#[derive(Clone, Default)]
+pub(crate) struct Handle {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for Handle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Handle")
+            .field("started", &self.inner.engine.get().is_some())
+            .finish()
+    }
+}
+
+#[derive(Default)]
+struct Inner {
+    /// What decides and what acts; set once, when the kernel starts.
+    engine: OnceLock<Engine>,
+    /// Each run's input queue, while its loop runs.
+    runs: Mutex<HashMap<String, mpsc::UnboundedSender<run_loop::Job>>>,
+    /// Wakes the executor after a commit that planned actions.
+    wake: Notify,
+    /// The decisions (run, revision) whose actions are being worked through.
+    working: Mutex<HashSet<(String, u64)>>,
+    /// Every task the kernel started, so a test can stop it like a restart.
+    tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+}
+
+impl Inner {
+    fn track(&self, task: tokio::task::AbortHandle) {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(task);
+    }
+
+    fn begin(&self, group: &(String, u64)) -> bool {
+        self.working
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(group.clone())
+    }
+
+    fn end(&self, group: &(String, u64)) {
+        self.working
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(group);
+    }
+}
+
+/// The pure step the kernel asks, and the effects it runs actions through.
+#[derive(Clone)]
+pub(crate) struct Engine {
+    decide: DecideFn,
+    effects: Arc<dyn Effects>,
+}
+
+pub(crate) type DecideFn = fn(&RunState, &Input, u64) -> Decision;
+
+/// A kernel to start on an `AppState`. Production uses `decide::decide` and,
+/// until the real effects exist, `NoEffects`; tests bring their own.
+pub(crate) struct Kernel {
+    engine: Engine,
+}
+
+impl Kernel {
+    pub(crate) fn with(decide: DecideFn, effects: Arc<dyn Effects>) -> Self {
+        Self {
+            engine: Engine { decide, effects },
+        }
+    }
+
+    /// Start this kernel on `state`: its executor first resumes the actions
+    /// left unfinished by an earlier process. Returns `false`, starting
+    /// nothing, when `state` already has a kernel.
+    pub(crate) fn start(self, state: &AppState) -> bool {
+        let inner = &state.orchestration_kernel.inner;
+        if inner.engine.set(self.engine.clone()).is_err() {
+            return false;
+        }
+        let task = tokio::spawn(executor::run(state.clone(), self.engine));
+        inner.track(task.abort_handle());
+        true
+    }
+}
+
+/// The engine of `state`'s kernel, starting the production kernel when none
+/// was started.
+fn engine(state: &AppState) -> Engine {
+    let inner = &state.orchestration_kernel.inner;
+    if let Some(engine) = inner.engine.get() {
+        return engine.clone();
+    }
+    Kernel::with(decide::decide, Arc::new(NoEffects)).start(state);
+    inner
+        .engine
+        .get()
+        .cloned()
+        .expect("the kernel was just started")
+}
 
 #[derive(Debug)]
 pub(crate) enum KernelError {
@@ -42,28 +154,78 @@ pub(crate) struct Submitted {
 }
 
 /// Submit `input` to run `run_id` and wait (at most 10 s) for its commit.
+///
+/// Never call it while holding the run's lock (`write_run` bodies): the run's
+/// loop takes that lock. `submit_later` is safe there.
 pub(crate) async fn submit(
-    _state: &AppState,
-    _run_id: &str,
-    _input: Input,
-    _client_ref: Option<String>,
+    state: &AppState,
+    run_id: &str,
+    input: Input,
+    client_ref: Option<String>,
 ) -> Result<Submitted, KernelError> {
-    Err(KernelError::Unavailable)
+    let engine = engine(state);
+    submit_with(state, &engine, run_id, input, client_ref).await
+}
+
+async fn submit_with(
+    state: &AppState,
+    engine: &Engine,
+    run_id: &str,
+    input: Input,
+    client_ref: Option<String>,
+) -> Result<Submitted, KernelError> {
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    run_loop::enqueue(
+        state,
+        engine,
+        run_id,
+        run_loop::Job {
+            input,
+            client_ref,
+            reply: Some(reply),
+        },
+    );
+    match tokio::time::timeout(SUBMIT_WAIT, answer).await {
+        Ok(Ok(answer)) => answer,
+        // Past the wait the input still lands; the caller reads the run.
+        Ok(Err(_)) | Err(_) => Err(KernelError::Unavailable),
+    }
 }
 
 /// Submit `input` from the task layer without waiting. Never blocks.
-pub(crate) fn submit_later(_state: &AppState, _run_id: &str, _input: Input) {}
+pub(crate) fn submit_later(state: &AppState, run_id: &str, input: Input) {
+    let engine = engine(state);
+    run_loop::enqueue(
+        state,
+        &engine,
+        run_id,
+        run_loop::Job {
+            input,
+            client_ref: None,
+            reply: None,
+        },
+    );
+}
 
 /// Whether `lead_asid` is the Lead session of a paused or frozen run, whose
 /// wake-ups are held.
-pub(crate) async fn holds_wakes(_state: &AppState, _lead_asid: &str) -> bool {
-    false
+pub(crate) async fn holds_wakes(state: &AppState, lead_asid: &str) -> bool {
+    store::lead_is_held(&state.db, lead_asid)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read whether a Lead's wake-ups are held");
+            false
+        })
 }
 
 /// Start the run loops and the executor.
-pub(crate) fn spawn(_state: AppState) {}
+pub(crate) fn spawn(state: AppState) {
+    engine(&state);
+}
 
-/// What running an action does to the world.
+/// What running an action does to the world. `run` is the run as stored when
+/// the action runs. An effect passes the action's key as the `client_ref` of
+/// anything it creates, so a try repeated after a restart finds it.
 pub(crate) trait Effects: Send + Sync {
     fn run<'a>(
         &'a self,
@@ -71,4 +233,39 @@ pub(crate) trait Effects: Send + Sync {
         run: &'a Run,
         action: &'a Action,
     ) -> BoxFuture<'a, ActionOutcome>;
+}
+
+/// The effects until the real ones exist: every action fails.
+pub(crate) struct NoEffects;
+
+impl Effects for NoEffects {
+    fn run<'a>(
+        &'a self,
+        _state: &'a AppState,
+        _run: &'a Run,
+        _action: &'a Action,
+    ) -> BoxFuture<'a, ActionOutcome> {
+        async {
+            ActionOutcome::Failed {
+                reason: "actions are not available in this build".into(),
+            }
+        }
+        .boxed()
+    }
+}
+
+#[cfg(test)]
+impl Handle {
+    /// Stop every loop and the executor, as a process exit would.
+    pub(crate) fn stop(&self) {
+        for task in self
+            .inner
+            .tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+        {
+            task.abort();
+        }
+    }
 }
