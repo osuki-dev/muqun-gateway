@@ -23,7 +23,12 @@ use serde_json::{json, Value};
 
 use super::lineage;
 use super::tokens::AssistantSession;
+use crate::agents::ports::agent::AgentError;
 use crate::fleet::manifest::{is_self, DescribeError};
+use crate::orchestration::admission;
+use crate::orchestration::kernel::types::{
+    Isolation, ReviewIssue, ReviewOutcome, ReviewVerdict, Tier, VerifyClaim, WorkResult, WorkSpec,
+};
 use crate::tasks::domain::{clip, TaskBinding, TaskId, TaskPrincipal, REPORTED_STATES};
 use crate::tasks::run_command::{RunHandle, RunRequest};
 use crate::tasks::service::{
@@ -255,10 +260,90 @@ fn task_error(error: TaskError) -> CallToolResult {
         TaskError::TerminalUnknown(id) => invalid(&format!(
             "No terminal session '{id}' on this computer; leave terminal out to use the first that answers."
         )),
+        TaskError::Agent(error) => agent_error(None, &error),
         error => {
             tracing::warn!("MCP task call failed: {error}");
             fail("internal", "The call failed.")
         }
+    }
+}
+
+/// An agent's own failure, as the caller is told it: a refusal in the
+/// agent's own words (not signed in, not installed) is `agent_unavailable`;
+/// anything else is `agent_failed` with the first line of why. `agent` names
+/// the agent that was asked to start, when the caller knows it.
+fn agent_error(agent: Option<&str>, error: &AgentError) -> CallToolResult {
+    match error {
+        AgentError::NotAvailable(sentence) => fail("agent_unavailable", &first_line(sentence)),
+        // A sign-in refusal relayed from the agent's protocol: the sentence
+        // after `<Provider> ACP request rejected (code N): `.
+        AgentError::RequestFailed(text) if refuses_sign_in(text) => {
+            let sentence = text.split_once("): ").map_or(text.as_str(), |(_, s)| s);
+            fail("agent_unavailable", &first_line(sentence))
+        }
+        error => {
+            let why = first_line(&error.to_string());
+            let message = match agent {
+                Some(agent) => format!("{agent} could not start: {why}"),
+                None => format!("The agent failed: {why}"),
+            };
+            fail("agent_failed", &message)
+        }
+    }
+}
+
+/// Whether an agent's error text says it is not signed in on this computer.
+fn refuses_sign_in(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    text.contains("not signed in") || text.contains("authentication required")
+}
+
+/// The first non-empty line of `text`, at most 200 characters.
+fn first_line(text: &str) -> String {
+    const MAX_CHARS: usize = 200;
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    if line.chars().count() <= MAX_CHARS {
+        return line.to_owned();
+    }
+    let mut cut: String = line.chars().take(MAX_CHARS - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// A delegation that failed to start: an agent's own failure names the
+/// agent that was asked (`agent`, when the request named one).
+fn delegate_error(agent: Option<&str>, error: TaskError) -> CallToolResult {
+    match error {
+        TaskError::Agent(error) => agent_error(Some(agent.unwrap_or("The agent")), &error),
+        error => task_error(error),
+    }
+}
+
+/// Why a delegation was not admitted into the caller's run
+/// ([`admission::admit_delegation`]); nothing was started.
+fn admission_refusal(refusal: &str) -> CallToolResult {
+    match refusal {
+        admission::RUN_CLOSED => fail(
+            refusal,
+            "Your orchestration run has ended (stopped or finished), so it takes no new work. \
+             Nothing was started.",
+        ),
+        admission::RUN_PAUSED => fail(
+            refusal,
+            "Your orchestration run is paused; it takes no new work until it is resumed. \
+             Nothing was started.",
+        ),
+        admission::BOTS_CANNOT_DELEGATE => fail(
+            refusal,
+            "You are a Bot of an orchestration run: only its Lead hands out work. Do this part \
+             yourself, or finish with tasks.complete (outcome blocked, with a question) and say \
+             what else is needed. Nothing was started.",
+        ),
+        sentence => invalid(sentence),
     }
 }
 
@@ -496,7 +581,7 @@ impl ExecRunArgs {
     }
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 pub(crate) struct DelegateArgs {
     /// What the agent should do, in plain language.
     pub goal: String,
@@ -527,6 +612,102 @@ pub(crate) struct DelegateArgs {
     /// Optional parallel barrier group key (<=128 chars): when delegating multiple async sub-tasks, Muqun holds individual notices until every task in the group settles and wakes you once with a combined summary.
     #[serde(default)]
     pub barrier_group: Option<String>,
+    /// Task ids of earlier delegations this work waits for (up to 32). Not available yet: a non-empty list is refused.
+    #[serde(default)]
+    pub depends_on: Option<Vec<String>>,
+    /// The paths this work will roughly change (up to 64, each at most 1 KiB).
+    #[serde(default)]
+    pub scope: Option<Vec<String>>,
+    /// Shell command(s) that verify this work when it is done: one string or a list (up to 8, each at most 4 KiB).
+    #[serde(default)]
+    pub verify: Option<OneOrMany>,
+    /// "fast" (default) or "strong": in an orchestration run with no agent_id given, a strong piece of work goes to a Bot from the strong pool.
+    #[serde(default)]
+    pub tier: Option<TierArg>,
+    /// What "done" means for this work, for handover and review (at most 8 KiB).
+    #[serde(default)]
+    pub acceptance: Option<String>,
+    /// "auto" (default), "shared" (work in the project directory) or "worktree" (not available yet; refused).
+    #[serde(default)]
+    pub isolation: Option<IsolationArg>,
+}
+
+/// One string or a list of strings.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub(crate) enum OneOrMany {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl OneOrMany {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::One(one) => vec![one],
+            Self::Many(many) => many,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TierArg {
+    Fast,
+    Strong,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum IsolationArg {
+    Auto,
+    Shared,
+    Worktree,
+}
+
+/// Limits on what a model may put in a work spec or a work result: they
+/// travel in run views and handover prompts, so they stay small.
+const MAX_DEPENDS_ON: usize = 32;
+const MAX_TASK_ID_BYTES: usize = 128;
+const MAX_SCOPE: usize = 64;
+const MAX_PATH_BYTES: usize = 1024;
+const MAX_VERIFY: usize = 8;
+const MAX_VERIFY_BYTES: usize = 4 * 1024;
+const MAX_TEXT_BYTES: usize = 8 * 1024;
+const MAX_FILES: usize = 100;
+const MAX_CLAIMS: usize = 16;
+const MAX_OPEN_ISSUES: usize = 20;
+const MAX_NOTE_BYTES: usize = 2 * 1024;
+const MAX_REVIEW_ISSUES: usize = 50;
+const MAX_SEVERITY_BYTES: usize = 32;
+
+/// `items` (named `field`) as trimmed, non-empty strings: at most `count` of
+/// them, each at most `bytes` long; or the tool error that says which limit
+/// was passed.
+fn bounded_list(
+    field: &str,
+    items: Vec<String>,
+    count: usize,
+    bytes: usize,
+) -> Result<Vec<String>, CallToolResult> {
+    if items.len() > count {
+        return Err(invalid(&format!("{field} takes at most {count} entries")));
+    }
+    items
+        .into_iter()
+        .map(|item| bounded_text(field, item, bytes))
+        .collect()
+}
+
+/// `text` (named `field`) trimmed: non-empty and at most `bytes` long, or the
+/// tool error that says so.
+fn bounded_text(field: &str, text: String, bytes: usize) -> Result<String, CallToolResult> {
+    let text = text.trim();
+    if text.is_empty() || text.len() > bytes {
+        return Err(invalid(&format!(
+            "each {field} must be non-empty and at most {bytes} bytes"
+        )));
+    }
+    Ok(text.to_owned())
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -537,6 +718,56 @@ pub(crate) struct SkillReadArgs {
 }
 
 impl DelegateArgs {
+    /// The work spec the caller gave (all of it optional), checked against
+    /// its limits; or the tool error.
+    fn spec(&mut self) -> Result<WorkSpec, CallToolResult> {
+        let depends_on = bounded_list(
+            "depends_on",
+            self.depends_on.take().unwrap_or_default(),
+            MAX_DEPENDS_ON,
+            MAX_TASK_ID_BYTES,
+        )?;
+        let scope = match self.scope.take() {
+            Some(scope) => Some(bounded_list("scope", scope, MAX_SCOPE, MAX_PATH_BYTES)?),
+            None => None,
+        };
+        let verify = bounded_list(
+            "verify",
+            self.verify
+                .take()
+                .map(OneOrMany::into_vec)
+                .unwrap_or_default(),
+            MAX_VERIFY,
+            MAX_VERIFY_BYTES,
+        )?;
+        let acceptance = match self.acceptance.take() {
+            Some(text) => Some(bounded_text("acceptance", text, MAX_TEXT_BYTES)?),
+            None => None,
+        };
+        let isolation = match self.isolation {
+            None | Some(IsolationArg::Auto) => Isolation::Auto,
+            Some(IsolationArg::Shared) => Isolation::Shared,
+            Some(IsolationArg::Worktree) => Isolation::Worktree,
+        };
+        // Step 3 (parallel work) removes this guard.
+        if !depends_on.is_empty() || isolation == Isolation::Worktree {
+            return Err(invalid(
+                "depends_on and isolation \"worktree\" are not available yet; delegate without them",
+            ));
+        }
+        Ok(WorkSpec {
+            depends_on,
+            scope,
+            verify,
+            tier: self.tier.map(|tier| match tier {
+                TierArg::Fast => Tier::Fast,
+                TierArg::Strong => Tier::Strong,
+            }),
+            acceptance,
+            isolation,
+        })
+    }
+
     /// `machine_id`/`label`: this computer's, so `cwd` is checked here only
     /// when the task runs here; another computer checks its own (`~` too).
     fn request(
@@ -620,6 +851,8 @@ pub(crate) enum What {
     Timeline,
     /// The named commands this caller started with exec.run.
     Commands,
+    /// The orchestration run this session works in, summed up.
+    Run,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -629,7 +862,7 @@ pub(crate) struct ReadArgs {
     /// the user named, `mentions`).
     #[serde(default)]
     pub task_id: Option<String>,
-    /// "summary": the task as it stands. "timeline": its recent agent items. "commands" (no task_id): the named long-running commands you started with exec.run, running ones first.
+    /// "summary": the task as it stands. "timeline": its recent agent items. "commands" (no task_id): the named long-running commands you started with exec.run, running ones first. "run" (no task_id): the orchestration run you work in, summed up: goal, requirements, who is doing what, verification.
     #[serde(default = "summary")]
     pub what: What,
     /// Timeline only: items after this cursor (from a previous read).
@@ -644,7 +877,7 @@ fn summary() -> What {
 impl ReadArgs {
     fn what(&self) -> ReadWhat {
         match self.what {
-            What::Summary | What::Commands => ReadWhat::Summary,
+            What::Summary | What::Commands | What::Run => ReadWhat::Summary,
             What::Timeline => ReadWhat::Timeline,
         }
     }
@@ -660,7 +893,7 @@ pub(crate) struct CancelArgs {
     pub name: Option<String>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 pub(crate) struct CompleteArgs {
     /// The task you are working on; default: the one this session was given.
     #[serde(default)]
@@ -674,13 +907,173 @@ pub(crate) struct CompleteArgs {
     /// session and you go on; call tasks.complete again when it is done.
     #[serde(default)]
     pub outcome: Outcome,
+    /// What the work left behind, for whoever reviews or takes it over:
+    /// changed files (up to 100), the verification you ran (up to 16), open
+    /// issues (up to 20), and, when you reviewed someone's work, your verdict.
+    #[serde(default)]
+    pub result: Option<ResultArgs>,
+    /// With outcome "blocked" only: the question you need answered (at most
+    /// 8 KiB). In an orchestration run it goes to the Lead first.
+    #[serde(default)]
+    pub question: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ResultArgs {
+    /// Paths you changed.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// Commands you ran to check the work, and whether each passed.
+    #[serde(default)]
+    pub verification: Vec<ClaimArgs>,
+    /// What is still wrong or left to do.
+    #[serde(default)]
+    pub open_issues: Vec<String>,
+    /// Your verdict, when this task was a review.
+    #[serde(default)]
+    pub review: Option<ReviewArgs>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ClaimArgs {
+    pub command: String,
+    #[serde(default)]
+    pub passed: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReviewArgs {
+    /// "pass" or "changes_requested".
+    pub outcome: ReviewOutcomeArg,
+    pub summary: String,
+    /// Up to 50 findings.
+    #[serde(default)]
+    pub issues: Vec<ReviewIssueArgs>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReviewOutcomeArg {
+    Pass,
+    ChangesRequested,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReviewIssueArgs {
+    /// e.g. "blocker", "major", "minor".
+    pub severity: String,
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub line: Option<u32>,
+    pub note: String,
+}
+
+impl CompleteArgs {
+    /// The structured result to store (with the question inside), if the
+    /// caller gave one, checked against its limits; or the tool error.
+    fn work_result(&mut self) -> Result<Option<WorkResult>, CallToolResult> {
+        let question = match self.question.take() {
+            Some(_) if self.outcome != Outcome::Blocked => {
+                return Err(invalid("question goes only with outcome \"blocked\""));
+            }
+            Some(text) => Some(bounded_text("question", text, MAX_TEXT_BYTES)?),
+            None => None,
+        };
+        let Some(result) = self.result.take() else {
+            return Ok(question.map(|question| WorkResult {
+                question: Some(question),
+                ..Default::default()
+            }));
+        };
+        if result.verification.len() > MAX_CLAIMS {
+            return Err(invalid(&format!(
+                "result.verification takes at most {MAX_CLAIMS} entries"
+            )));
+        }
+        let verification = result
+            .verification
+            .into_iter()
+            .map(|claim| {
+                Ok(VerifyClaim {
+                    command: bounded_text(
+                        "result.verification command",
+                        claim.command,
+                        MAX_VERIFY_BYTES,
+                    )?,
+                    passed: claim.passed,
+                })
+            })
+            .collect::<Result<Vec<_>, CallToolResult>>()?;
+        let review = match result.review {
+            Some(review) => {
+                if review.issues.len() > MAX_REVIEW_ISSUES {
+                    return Err(invalid(&format!(
+                        "result.review.issues takes at most {MAX_REVIEW_ISSUES} entries"
+                    )));
+                }
+                let issues = review
+                    .issues
+                    .into_iter()
+                    .map(|issue| {
+                        Ok(ReviewIssue {
+                            severity: bounded_text(
+                                "result.review issue severity",
+                                issue.severity,
+                                MAX_SEVERITY_BYTES,
+                            )?,
+                            file: match issue.file {
+                                Some(file) => Some(bounded_text(
+                                    "result.review issue file",
+                                    file,
+                                    MAX_PATH_BYTES,
+                                )?),
+                                None => None,
+                            },
+                            line: issue.line,
+                            note: bounded_text(
+                                "result.review issue note",
+                                issue.note,
+                                MAX_NOTE_BYTES,
+                            )?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, CallToolResult>>()?;
+                Some(ReviewVerdict {
+                    outcome: match review.outcome {
+                        ReviewOutcomeArg::Pass => ReviewOutcome::Pass,
+                        ReviewOutcomeArg::ChangesRequested => ReviewOutcome::ChangesRequested,
+                    },
+                    summary: bounded_text("result.review summary", review.summary, MAX_TEXT_BYTES)?,
+                    issues,
+                })
+            }
+            None => None,
+        };
+        Ok(Some(WorkResult {
+            files: bounded_list("result.files", result.files, MAX_FILES, MAX_PATH_BYTES)?,
+            verification,
+            open_issues: bounded_list(
+                "result.open_issues",
+                result.open_issues,
+                MAX_OPEN_ISSUES,
+                MAX_NOTE_BYTES,
+            )?,
+            review,
+            question,
+        }))
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct SendArgs {
-    /// Target worker task_id returned by tasks.delegate.
+    /// Target Bot task_id returned by tasks.delegate.
     pub task_id: String,
-    /// Message to deliver into that worker's session (mid-turn requirement update, steering correction, or code-review rework instructions).
+    /// Message to deliver into that Bot's session (mid-turn requirement update, steering correction, or code-review rework instructions).
     pub message: String,
     /// When the target session is currently working: "steer" (default, inject into the active turn at the next tool boundary) or "queue" (deliver right after the current turn). When idle/completed, resumes the same warm session immediately.
     #[serde(default)]
@@ -925,6 +1318,61 @@ impl MuqunMcp {
                     )
                 }),
             Err(error) => Err(task_error(TaskError::from(error))),
+        }
+    }
+
+    /// `tasks.read(what: "run")`: the summary of the run the caller works in.
+    async fn read_run(&self) -> CallToolResult {
+        let call = lineage::Call {
+            tool: "tasks.read",
+            args: vec![("what", "run")],
+        };
+        let state = &self.state;
+        let run_caller = super::run_tokens::run_caller(state, &self.session, &call).await;
+        let own = match run_caller {
+            Some(_) => None,
+            None => lineage::own_task(state, &self.session, &call, None).await,
+        };
+        let asid = match (&run_caller, &own) {
+            (None, None) => lineage::caller_asid(state, &self.session, &call).await,
+            _ => None,
+        };
+        let standing = admission::standing(
+            state,
+            run_caller.as_ref(),
+            asid.as_deref(),
+            own.as_ref().map(|t| t.0.as_str()),
+        )
+        .await;
+        let Some(standing) = standing else {
+            return fail(
+                "no_run",
+                "This session works in no orchestration run; what: \"run\" has nothing to show.",
+            );
+        };
+        match crate::orchestration::handoff::run_summary(state, standing.run_id()).await {
+            Ok(summary) => ok(json!({ "run_id": standing.run_id(), "summary": summary })),
+            Err(error) => {
+                tracing::warn!(run = standing.run_id(), "run summary failed: {error}");
+                fail("internal", "The run summary could not be read.")
+            }
+        }
+    }
+
+    /// File the new task `id` under run `run_id` with the work spec it was
+    /// given. The task has started by now, so a failure here is logged, not
+    /// answered.
+    async fn file_under_run(&self, id: &TaskId, run_id: Option<&str>, spec: &WorkSpec) {
+        let tasks = &self.state.tasks;
+        if let Some(run_id) = run_id {
+            if let Err(error) = tasks.assign_run(id, run_id).await {
+                tracing::warn!(task = %id.0, "could not file a delegation under its run: {error}");
+            }
+        }
+        if run_id.is_some() || *spec != WorkSpec::default() {
+            if let Err(error) = tasks.set_spec(id, spec).await {
+                tracing::warn!(task = %id.0, "could not record a delegation's work spec: {error}");
+            }
         }
     }
 
@@ -1208,7 +1656,21 @@ impl MuqunMcp {
             args: vec![("command", &command), ("cwd", &cwd)],
         };
         let by = lineage::requested(&self.state, &self.session, &call).await;
+        let run_caller = super::run_tokens::run_caller(&self.state, &self.session, &call).await;
+        let standing = admission::standing(
+            &self.state,
+            run_caller.as_ref(),
+            None,
+            by.parent.as_ref().map(|t| t.0.as_str()),
+        )
+        .await;
         let run = self.state.tasks.run(&self.state, by, request).await;
+        if let (Ok(handle), Some(standing)) = (&run, &standing) {
+            let id = handle.task.id.clone();
+            if let Err(error) = self.state.tasks.assign_run(&id, standing.run_id()).await {
+                tracing::warn!(task = %id.0, "could not file a command under its run: {error}");
+            }
+        }
         reply(run.map(|handle| {
             let mut result = command_result(handle);
             super::files::attach_output(&mut result, &config.server_id, &config.label, true);
@@ -1312,8 +1774,12 @@ impl MuqunMcp {
     )]
     async fn tasks_delegate(
         &self,
-        Parameters(args): Parameters<DelegateArgs>,
+        Parameters(mut args): Parameters<DelegateArgs>,
     ) -> Result<CallToolResult, ErrorData> {
+        let spec = match args.spec() {
+            Ok(spec) => spec,
+            Err(refused) => return Ok(refused),
+        };
         let goal = args.goal.clone();
         let machine = args.machine.clone();
         let reuse_task_id = args
@@ -1358,7 +1824,9 @@ impl MuqunMcp {
         };
         let caller = lineage::caller_session(&self.state, &self.session, &call).await;
         let caller_parent_asid = lineage::caller_asid(&self.state, &self.session, &call).await;
-        let view = if let Some(reuse_id) = reuse_task_id {
+        let run_caller = super::run_tokens::run_caller(&self.state, &self.session, &call).await;
+        let parent_task_id = by.parent.as_ref().map(|t| t.0.clone());
+        let (view, run_id) = if let Some(reuse_id) = reuse_task_id {
             if remote {
                 return Ok(invalid(
                     "reuse_task_id is only supported for sub-tasks on this computer",
@@ -1376,6 +1844,31 @@ impl MuqunMcp {
             if request.agent_id.is_none() {
                 request.agent_id = Some(agent_id);
             }
+            // The warm session keeps its agent and model: the run's pools
+            // only decide whether it may be reached, not what it runs.
+            let mut probe = DelegateRequest {
+                goal: request.goal.clone(),
+                agent_id: request.agent_id.clone(),
+                model: request.model.clone(),
+                variant: request.variant.clone(),
+                machine: request.machine.clone(),
+                ..Default::default()
+            };
+            let admitted = admission::admit_delegation(
+                &self.state,
+                run_caller.as_ref(),
+                caller_parent_asid.as_deref(),
+                parent_task_id.as_deref(),
+                &mut probe,
+                &spec,
+                remote,
+            )
+            .await;
+            let run_id = match admitted {
+                Ok(run_id) => run_id,
+                Err(refusal) => return Ok(admission_refusal(&refusal)),
+            };
+            let agent = request.agent_id.clone();
             let auto_approve = self.state.config.allow_remote_auto_approve;
             match self
                 .state
@@ -1391,21 +1884,25 @@ impl MuqunMcp {
                 )
                 .await
             {
-                Ok(view) => view,
-                Err(error) => return Ok(task_error(error)),
+                Ok(view) => (view, run_id),
+                Err(error) => return Ok(delegate_error(agent.as_deref(), error)),
             }
         } else {
-            if let Err(refusal) = crate::orchestration::apply_worker_pool_defaults(
-                &self.state.db,
+            let admitted = admission::admit_delegation(
+                &self.state,
+                run_caller.as_ref(),
                 caller_parent_asid.as_deref(),
-                by.parent.as_ref().map(|t| t.0.as_str()),
+                parent_task_id.as_deref(),
                 &mut request,
+                &spec,
                 remote,
             )
-            .await
-            {
-                return Ok(invalid(&refusal));
-            }
+            .await;
+            let run_id = match admitted {
+                Ok(run_id) => run_id,
+                Err(refusal) => return Ok(admission_refusal(&refusal)),
+            };
+            let agent = request.agent_id.clone();
             let auto_approve = self.state.config.allow_remote_auto_approve;
             match self
                 .state
@@ -1413,8 +1910,8 @@ impl MuqunMcp {
                 .delegate_in_session(&self.state, by, request, None, None, auto_approve, None)
                 .await
             {
-                Ok(view) => view,
-                Err(error) => return Ok(task_error(error)),
+                Ok(view) => (view, run_id),
+                Err(error) => return Ok(delegate_error(agent.as_deref(), error)),
             }
         };
         if let (
@@ -1454,6 +1951,7 @@ impl MuqunMcp {
             }
         }
         let id = TaskId(view.task_id.clone());
+        self.file_under_run(&id, run_id.as_deref(), &spec).await;
         if let Some(caller) = caller {
             self.state
                 .tasks
@@ -1494,7 +1992,7 @@ impl MuqunMcp {
 
     #[tool(
         name = "tasks.send",
-        description = "Send a message directly to a delegated worker session by task_id (mid-turn steering update while it is working, or review rework / follow-up instructions to resume its warm session without losing context). Works across local and linked computers."
+        description = "Send a message directly to a delegated Bot session by task_id (mid-turn steering update while it is working, or review rework / follow-up instructions to resume its warm session without losing context). Works across local and linked computers."
     )]
     async fn tasks_send(
         &self,
@@ -1758,6 +2256,9 @@ impl MuqunMcp {
                 Err(error) => task_error(TaskError::from(error)),
             });
         }
+        if matches!(args.what, What::Run) {
+            return Ok(self.read_run().await);
+        }
         let Some(task_id) = args.task_id.clone() else {
             let call = lineage::Call {
                 tool: "tasks.read",
@@ -1791,7 +2292,7 @@ impl MuqunMcp {
         }
         // Not one it created: the task this session works on, if it is that.
         let what_text = match args.what {
-            What::Summary | What::Commands => "summary",
+            What::Summary | What::Commands | What::Run => "summary",
             What::Timeline => "timeline",
         };
         let call = lineage::Call {
@@ -1812,15 +2313,19 @@ impl MuqunMcp {
 
     #[tool(
         name = "tasks.complete",
-        description = "Report your active Muqun task finished (outcome \"done\") or blocked on the user (\"blocked\") with a one-line summary. Ignore if it returns task_not_found."
+        description = "Report your active Muqun task finished (outcome \"done\") or blocked on the user (\"blocked\") with a one-line summary; add result (files changed, verification run, open issues, a review verdict) when you have one, and with \"blocked\" the question you need answered. Ignore if it returns task_not_found."
     )]
     async fn tasks_complete(
         &self,
-        Parameters(args): Parameters<CompleteArgs>,
+        Parameters(mut args): Parameters<CompleteArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         if !matches!(summary_line(&args.summary), Ok(Some(_))) {
             return Ok(task_error(TaskError::InvalidSummary));
         }
+        let result = match args.work_result() {
+            Ok(result) => result,
+            Err(refused) => return Ok(refused),
+        };
         let mut call = lineage::Call {
             tool: "tasks.complete",
             args: vec![("summary", &args.summary)],
@@ -1840,7 +2345,7 @@ impl MuqunMcp {
         reply(
             self.state
                 .tasks
-                .complete(&id, &args.summary, args.outcome)
+                .complete_with(&id, &args.summary, args.outcome, result.as_ref())
                 .await,
         )
     }
@@ -2494,6 +2999,7 @@ pub(crate) mod tests_support {
             terminal: None,
             reuse_task_id: None,
             barrier_group: None,
+            ..Default::default()
         };
         let result = MuqunMcp::new(state.clone(), session)
             .tasks_delegate(Parameters(args))
@@ -2574,6 +3080,7 @@ mod tests {
             terminal: None,
             reuse_task_id: None,
             barrier_group: None,
+            ..Default::default()
         };
         let (error, _, body) = answer(mcp.tasks_delegate(Parameters(args)).await);
         assert!(!error, "{body}");
@@ -2662,6 +3169,7 @@ mod tests {
             summary: "done".into(),
             outcome: Outcome::Done,
             task_id: None,
+            ..Default::default()
         };
         let (error, _, body) = answer(mcp.tasks_complete(Parameters(args)).await);
         assert!(error);
@@ -2717,6 +3225,7 @@ mod tests {
             terminal: None,
             reuse_task_id: None,
             barrier_group: None,
+            ..Default::default()
         }
         .request("srv-coding", "coding", &[])
         .unwrap();
@@ -2734,6 +3243,7 @@ mod tests {
             terminal: None,
             reuse_task_id: None,
             barrier_group: None,
+            ..Default::default()
         };
         let (error, _, body) = answer(mcp.tasks_delegate(Parameters(args)).await);
         assert!(error, "{body}");
@@ -3382,6 +3892,7 @@ for line in sys.stdin:
                 summary: summary.into(),
                 outcome: Outcome::Done,
                 task_id: None,
+                ..Default::default()
             };
             let (error, _, body) = answer(
                 MuqunMcp::new(state.clone(), token)
@@ -3638,6 +4149,7 @@ for line in sys.stdin:
                 terminal: None,
                 reuse_task_id: Some(first_id.clone()),
                 barrier_group: None,
+                ..Default::default()
             }))
             .await,
         );
@@ -3922,5 +4434,622 @@ for line in sys.stdin:
             tasks_before, tasks_after,
             "feature_unsupported must fail before recording a mirror task"
         );
+    }
+
+    /// Delegations of an orchestration run: who may hand out work, to whom,
+    /// and what is recorded with it.
+    mod runs {
+        use super::*;
+        use crate::agents::domain::AgentSessionStatus;
+        use crate::orchestration::admission::test_runs::{store_run, Setup};
+        use crate::orchestration::ReviewerSpec;
+        use crate::tasks::domain::{
+            now_ms, PrincipalKind, Task, TaskChange, TaskKind, TaskOrigin, TaskPrincipal, TaskState,
+        };
+
+        fn spec(agent: &str) -> ReviewerSpec {
+            ReviewerSpec {
+                agent: agent.into(),
+                model: None,
+                variant: None,
+                machine: None,
+            }
+        }
+
+        /// A working delegation bound to `binding`, as the owner's phone
+        /// started it.
+        async fn working_task(state: &AppState, binding: TaskBinding) -> TaskId {
+            let now = now_ms();
+            let task = Task {
+                id: TaskId::new(),
+                kind: TaskKind::Delegation,
+                goal: "Lead the work".into(),
+                cwd: None,
+                binding,
+                state: TaskState::Queued,
+                summary: None,
+                exit_code: None,
+                created_by: TaskPrincipal {
+                    kind: PrincipalKind::Device,
+                    id: "d1".into(),
+                },
+                created_ms: now,
+                updated_ms: now,
+                seq: 0,
+                parent: None,
+                origin: TaskOrigin::Device,
+                label: None,
+                requester_name: None,
+                session_title: None,
+                mentions: Vec::new(),
+                client_ref: None,
+                requester_server_id: None,
+                reopened_ms: None,
+                reopen_count: 0,
+            };
+            let id = state.tasks.insert_for_test(&task).await;
+            let working = TaskChange {
+                to: TaskState::Working,
+                source: "test".into(),
+                ..Default::default()
+            };
+            state.tasks.move_to(&id, working).await.unwrap();
+            id
+        }
+
+        /// A delegation working in pane `pane`, whose agent calls as `session(pane)`.
+        async fn pane_task(state: &AppState, pane: &str) -> TaskId {
+            let binding = TaskBinding::Pane {
+                session_id: "default".into(),
+                pane_id: pane.into(),
+                tab_id: None,
+                shell_pid: None,
+                agent_id: None,
+                agent_job: None,
+                model: None,
+                variant: None,
+                agent_session_id: None,
+            };
+            working_task(state, binding).await
+        }
+
+        fn goal(text: &str) -> DelegateArgs {
+            DelegateArgs {
+                goal: text.into(),
+                ..Default::default()
+            }
+        }
+
+        async fn attach(state: &AppState, kinds: &[&'static str]) {
+            for kind in kinds {
+                let agent = FakeAgent::new(kind);
+                state.agent_runtime.attach_for_test(agent.manager()).await;
+            }
+        }
+
+        async fn run_task_ids(state: &AppState, run: &str) -> Vec<String> {
+            state
+                .tasks
+                .tasks_of_run(run)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|task| task.task_id)
+                .collect()
+        }
+
+        fn agent_of(body: &Value) -> &str {
+            body["binding"]["agent_id"].as_str().unwrap_or_default()
+        }
+
+        /// The Lead of a run that was stopped (or a run frozen) gets no new
+        /// Bot: a delegation in flight at Stop does not escape the run.
+        #[tokio::test]
+        async fn a_delegation_to_a_stopped_run_is_refused_and_creates_nothing() {
+            let state = test_state("admin", Vec::new());
+            attach(&state, &["opencode"]).await;
+            let lead = pane_task(&state, "%7").await;
+            let run = store_run(
+                &state,
+                Setup {
+                    lead_task: Some(&lead.0),
+                    lead_asid: None,
+                    agent_pool: vec![spec("opencode")],
+                    shepherd_pool: Vec::new(),
+                    phase: "cancelled",
+                    frozen: false,
+                },
+            )
+            .await;
+            let before = state.tasks.list_for(None, None, 50).await.unwrap().len();
+            let mcp = MuqunMcp::new(state.clone(), session("%7"));
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(goal("more"))).await);
+            assert!(error, "{body}");
+            assert_eq!(body["error"], "run_closed", "{body}");
+            assert_eq!(run_task_ids(&state, &run).await, vec![lead.0.clone()]);
+            let after = state.tasks.list_for(None, None, 50).await.unwrap().len();
+            assert_eq!(before, after);
+        }
+
+        /// A Bot of a run that calls with its agent's shared credential is
+        /// told apart by its session, and may not hand work on.
+        #[tokio::test]
+        async fn a_bot_on_a_shared_credential_cannot_delegate() {
+            let state = test_state("admin", Vec::new());
+            let mut bot_agent = FakeAgent::new("opencode").with_sessions(&[("bot-asid", 1)]);
+            bot_agent.sessions[0].status = AgentSessionStatus::Busy;
+            state
+                .agent_runtime
+                .attach_for_test(bot_agent.manager())
+                .await;
+            let lead = pane_task(&state, "%7").await;
+            let run = store_run(
+                &state,
+                Setup {
+                    lead_task: Some(&lead.0),
+                    lead_asid: None,
+                    agent_pool: vec![spec("opencode")],
+                    shepherd_pool: Vec::new(),
+                    phase: "coding",
+                    frozen: false,
+                },
+            )
+            .await;
+            let bot = working_task(
+                &state,
+                TaskBinding::AgentSession {
+                    agent_id: "opencode".into(),
+                    asid: "bot-asid".into(),
+                },
+            )
+            .await;
+            state.tasks.assign_run(&bot, &run).await.unwrap();
+            let shared = AssistantSession {
+                token_id: "tok-opencode".into(),
+                binding: TokenBinding::Runtime {
+                    agent_id: "opencode".into(),
+                },
+                label: "opencode (native sessions)".into(),
+                expires_ms: None,
+            };
+            let call = lineage::Call {
+                tool: "tasks.delegate",
+                args: vec![("goal", "split it up")],
+            };
+            assert_eq!(
+                lineage::caller_asid(&state, &shared, &call)
+                    .await
+                    .as_deref(),
+                Some("bot-asid"),
+                "the fixture's Bot is the calling session"
+            );
+
+            let mcp = MuqunMcp::new(state.clone(), shared);
+            let args = DelegateArgs {
+                agent_id: Some("opencode".into()),
+                ..goal("split it up")
+            };
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(args)).await);
+            assert!(error, "{body}");
+            assert_eq!(body["error"], "bots_cannot_delegate", "{body}");
+            assert_eq!(run_task_ids(&state, &run).await, vec![lead.0, bot.0]);
+        }
+
+        /// The Lead reaches only the agents of the run's pools, even when it
+        /// names one; with no agent named, the tier picks the pool.
+        #[tokio::test]
+        async fn tier_strong_picks_from_the_shepherd_pool() {
+            let state = test_state("admin", Vec::new());
+            attach(&state, &["opencode", "codex", "claude"]).await;
+            let lead = pane_task(&state, "%7").await;
+            let run = store_run(
+                &state,
+                Setup {
+                    lead_task: Some(&lead.0),
+                    lead_asid: None,
+                    agent_pool: vec![spec("opencode")],
+                    shepherd_pool: vec![spec("codex")],
+                    phase: "coding",
+                    frozen: false,
+                },
+            )
+            .await;
+            let mcp = MuqunMcp::new(state.clone(), session("%7"));
+
+            let strong = DelegateArgs {
+                tier: Some(TierArg::Strong),
+                ..goal("the hard part")
+            };
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(strong)).await);
+            assert!(!error, "{body}");
+            assert_eq!(agent_of(&body), "codex", "{body}");
+
+            let (error, _, body) =
+                answer(mcp.tasks_delegate(Parameters(goal("the easy part"))).await);
+            assert!(!error, "{body}");
+            assert_eq!(agent_of(&body), "opencode", "{body}");
+
+            let outside = DelegateArgs {
+                agent_id: Some("claude".into()),
+                ..goal("anything")
+            };
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(outside)).await);
+            assert!(error, "{body}");
+            assert_eq!(body["error"], "invalid_arguments", "{body}");
+            assert!(
+                body["message"].as_str().unwrap().contains("`claude`"),
+                "{body}"
+            );
+            assert_eq!(run_task_ids(&state, &run).await.len(), 3);
+        }
+
+        /// A session reused through `reuse_task_id` joins the Lead's run, even
+        /// when the Lead's credential leaves its new task without a parent.
+        #[tokio::test]
+        async fn a_reused_session_task_joins_the_run() {
+            let state = test_state("admin", Vec::new());
+            let mut lead_agent = FakeAgent::new("claude").with_sessions(&[("lead-asid", 1)]);
+            lead_agent.sessions[0].status = AgentSessionStatus::Busy;
+            state
+                .agent_runtime
+                .attach_for_test(lead_agent.manager())
+                .await;
+            let bot_agent = FakeAgent::new("opencode").with_sessions(&[(ASID, 1)]);
+            state
+                .agent_runtime
+                .attach_for_test(bot_agent.manager())
+                .await;
+            let lead = working_task(
+                &state,
+                TaskBinding::AgentSession {
+                    agent_id: "claude".into(),
+                    asid: "lead-asid".into(),
+                },
+            )
+            .await;
+            let run = store_run(
+                &state,
+                Setup {
+                    lead_task: Some(&lead.0),
+                    lead_asid: Some("lead-asid"),
+                    agent_pool: vec![spec("opencode")],
+                    shepherd_pool: Vec::new(),
+                    phase: "coding",
+                    frozen: false,
+                },
+            )
+            .await;
+            let shared = AssistantSession {
+                token_id: "tok-claude".into(),
+                binding: TokenBinding::Runtime {
+                    agent_id: "claude".into(),
+                },
+                label: "claude (native sessions)".into(),
+                expires_ms: None,
+            };
+            let mcp = MuqunMcp::new(state.clone(), shared);
+            let (error, _, first) = answer(mcp.tasks_delegate(Parameters(goal("part one"))).await);
+            assert!(!error, "{first}");
+            assert!(first["parent_task_id"].is_null(), "{first}");
+            let first = TaskId(first["task_id"].as_str().unwrap().into());
+            state
+                .tasks
+                .complete(&first, "part one done", Outcome::Done)
+                .await
+                .unwrap();
+
+            let again = DelegateArgs {
+                reuse_task_id: Some(first.0.clone()),
+                ..goal("part two")
+            };
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(again)).await);
+            assert!(!error, "{body}");
+            let reused = TaskId(body["task_id"].as_str().unwrap().into());
+            assert_ne!(reused, first);
+            assert_eq!(
+                state.tasks.run_of(&reused).await.unwrap().as_deref(),
+                Some(run.as_str())
+            );
+        }
+
+        /// Once a run has ended and its Lead's task with it, the Lead's
+        /// session is an ordinary session again: it delegates as before.
+        #[tokio::test]
+        async fn a_session_whose_run_and_task_have_ended_delegates_as_before() {
+            let state = test_state("admin", Vec::new());
+            let mut lead_agent = FakeAgent::new("claude").with_sessions(&[("lead-asid", 1)]);
+            lead_agent.sessions[0].status = AgentSessionStatus::Busy;
+            state
+                .agent_runtime
+                .attach_for_test(lead_agent.manager())
+                .await;
+            attach(&state, &["opencode"]).await;
+            let lead = working_task(
+                &state,
+                TaskBinding::AgentSession {
+                    agent_id: "claude".into(),
+                    asid: "lead-asid".into(),
+                },
+            )
+            .await;
+            let run = store_run(
+                &state,
+                Setup {
+                    lead_task: Some(&lead.0),
+                    lead_asid: Some("lead-asid"),
+                    agent_pool: vec![spec("opencode")],
+                    shepherd_pool: Vec::new(),
+                    phase: "cancelled",
+                    frozen: false,
+                },
+            )
+            .await;
+            let shared = AssistantSession {
+                token_id: "tok-claude".into(),
+                binding: TokenBinding::Runtime {
+                    agent_id: "claude".into(),
+                },
+                label: "claude (native sessions)".into(),
+                expires_ms: None,
+            };
+            let mcp = MuqunMcp::new(state.clone(), shared);
+            let args = || DelegateArgs {
+                agent_id: Some("opencode".into()),
+                ..goal("a new idea")
+            };
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(args())).await);
+            assert_eq!(body["error"], "run_closed", "{body}");
+            assert!(error);
+
+            state
+                .tasks
+                .complete(&lead, "stopped", Outcome::Done)
+                .await
+                .unwrap();
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(args())).await);
+            assert!(!error, "{body}");
+            let id = TaskId(body["task_id"].as_str().unwrap().into());
+            assert_eq!(state.tasks.run_of(&id).await.unwrap(), None);
+            assert_eq!(run_task_ids(&state, &run).await, vec![lead.0]);
+        }
+
+        /// What a delegation was given to do is kept with its task.
+        #[tokio::test]
+        async fn delegate_records_the_work_spec() {
+            let state = test_state("admin", Vec::new());
+            attach(&state, &["opencode"]).await;
+            let mcp = MuqunMcp::new(state.clone(), session("%1"));
+            let args: DelegateArgs = serde_json::from_value(json!({
+                "goal": "fix the parser",
+                "scope": ["src/parser.rs", " tests/parser.rs "],
+                "verify": "cargo test parser",
+                "tier": "strong",
+                "acceptance": "every parser test passes",
+                "isolation": "shared",
+            }))
+            .unwrap();
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(args)).await);
+            assert!(!error, "{body}");
+            let id = TaskId(body["task_id"].as_str().unwrap().into());
+            let stored = state.tasks.spec_of(&id).await.unwrap();
+            assert_eq!(
+                stored,
+                Some(WorkSpec {
+                    depends_on: Vec::new(),
+                    scope: Some(vec!["src/parser.rs".into(), "tests/parser.rs".into()]),
+                    verify: vec!["cargo test parser".into()],
+                    tier: Some(Tier::Strong),
+                    acceptance: Some("every parser test passes".into()),
+                    isolation: Isolation::Shared,
+                })
+            );
+
+            // A plain delegation records no spec.
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(goal("plain"))).await);
+            assert!(!error, "{body}");
+            let plain = TaskId(body["task_id"].as_str().unwrap().into());
+            assert_eq!(state.tasks.spec_of(&plain).await.unwrap(), None);
+        }
+
+        #[tokio::test]
+        async fn dependent_or_worktree_delegations_are_refused_until_parallel_lands() {
+            let state = test_state("admin", Vec::new());
+            attach(&state, &["opencode"]).await;
+            let mcp = MuqunMcp::new(state.clone(), session("%1"));
+            for args in [
+                json!({ "goal": "after the parser", "depends_on": ["t_parser"] }),
+                json!({ "goal": "on its own", "isolation": "worktree" }),
+            ] {
+                let args: DelegateArgs = serde_json::from_value(args).unwrap();
+                let (error, _, body) = answer(mcp.tasks_delegate(Parameters(args)).await);
+                assert!(error, "{body}");
+                assert_eq!(body["error"], "invalid_arguments", "{body}");
+                assert!(body["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not available yet"));
+            }
+            assert!(state
+                .tasks
+                .list_for(None, None, 10)
+                .await
+                .unwrap()
+                .is_empty());
+        }
+
+        /// A Bot says what it changed and checked, and asks its question,
+        /// in `tasks.complete`; the question goes only with `blocked` and
+        /// does not outlive the block.
+        #[tokio::test]
+        async fn complete_stores_the_structured_result_and_question() {
+            let state = test_state("admin", Vec::new());
+            let id = pane_task(&state, "%5").await;
+            let mcp = MuqunMcp::new(state.clone(), session("%5"));
+            let blocked: CompleteArgs = serde_json::from_value(json!({
+                "summary": "Parser fixed; one choice left",
+                "outcome": "blocked",
+                "question": "Keep the old error codes?",
+                "result": {
+                    "files": ["src/parser.rs"],
+                    "verification": [{ "command": "cargo test parser", "passed": true }],
+                    "open_issues": ["error codes undecided"],
+                },
+            }))
+            .unwrap();
+            let (error, _, body) = answer(mcp.tasks_complete(Parameters(blocked)).await);
+            assert!(!error, "{body}");
+            assert_eq!(
+                state.tasks.result_of(&id).await.unwrap(),
+                Some(WorkResult {
+                    files: vec!["src/parser.rs".into()],
+                    verification: vec![VerifyClaim {
+                        command: "cargo test parser".into(),
+                        passed: Some(true),
+                    }],
+                    open_issues: vec!["error codes undecided".into()],
+                    review: None,
+                    question: Some("Keep the old error codes?".into()),
+                })
+            );
+
+            let asks_while_done: CompleteArgs = serde_json::from_value(json!({
+                "summary": "done", "question": "anything else?",
+            }))
+            .unwrap();
+            let (error, _, body) = answer(mcp.tasks_complete(Parameters(asks_while_done)).await);
+            assert!(error, "{body}");
+            assert_eq!(body["error"], "invalid_arguments", "{body}");
+
+            let done = CompleteArgs {
+                summary: "Kept the old codes".into(),
+                ..Default::default()
+            };
+            let (error, _, body) = answer(mcp.tasks_complete(Parameters(done)).await);
+            assert!(!error, "{body}");
+            let stored = state.tasks.result_of(&id).await.unwrap().unwrap();
+            assert_eq!(stored.question, None);
+            assert_eq!(stored.files, vec!["src/parser.rs".to_owned()]);
+            assert_eq!(
+                state.tasks.task(&id).await.unwrap().unwrap().state,
+                TaskState::Done
+            );
+        }
+
+        /// D6: an agent that cannot start says why, in its own words, instead
+        /// of a bare "The call failed."
+        #[tokio::test]
+        async fn a_refused_agent_tells_the_lead_why() {
+            let state = test_state("admin", Vec::new());
+            state
+                .agent_runtime
+                .attach_for_test(FakeAgent::new("opencode").failing().manager())
+                .await;
+            let mcp = MuqunMcp::new(state, session("%1"));
+            let args = DelegateArgs {
+                agent_id: Some("opencode".into()),
+                ..goal("fix the build")
+            };
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(args)).await);
+            assert!(error, "{body}");
+            assert_eq!(body["error"], "agent_failed", "{body}");
+            let message = body["message"].as_str().unwrap();
+            assert!(message.starts_with("opencode "), "{body}");
+            assert!(message.contains("fake agent is down"), "{body}");
+
+            // The sign-in refusal an agent gives is passed on as it is.
+            let sentence =
+                "Example is not signed in on this computer; run `example login` in a terminal";
+            for refusal in [
+                AgentError::NotAvailable(sentence.into()),
+                AgentError::RequestFailed(format!(
+                    "Example ACP request rejected (code -32000): {sentence}"
+                )),
+            ] {
+                let (error, _, body) = answer(Ok(delegate_error(Some("example"), refusal.into())));
+                assert!(error);
+                assert_eq!(body["error"], "agent_unavailable", "{body}");
+                assert_eq!(body["message"], sentence, "{body}");
+            }
+        }
+
+        /// Arguments come from a model: a wrong type, an unknown field in a
+        /// result, or an oversized list is a tool error the model can read,
+        /// over the real `/mcp` route.
+        #[tokio::test]
+        async fn malformed_work_arguments_are_tool_errors() {
+            use axum::body::Body;
+            use axum::extract::ConnectInfo;
+            use axum::http::Request;
+            use tower::ServiceExt as _;
+
+            let state = test_state("admin", Vec::new());
+            let token = state
+                .mcp_tokens
+                .issue(
+                    TokenBinding::Pane {
+                        session_id: "s1".into(),
+                        pane_id: "%1".into(),
+                    },
+                    "test".into(),
+                    60_000,
+                )
+                .await
+                .unwrap()
+                .token;
+            let app = axum::Router::new()
+                .merge(crate::mcp::mount(axum::Router::new()))
+                .with_state(state.clone());
+            let many: Vec<String> = (0..9).map(|n| format!("check {n}")).collect();
+            let calls = [
+                ("tasks.delegate", json!({ "goal": "g", "tier": 5 })),
+                ("tasks.delegate", json!({ "goal": "g", "verify": many })),
+                (
+                    "tasks.complete",
+                    json!({ "summary": "s", "result": { "files": [], "diff": "x" } }),
+                ),
+            ];
+            for (name, arguments) in calls {
+                let body = json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {
+                        "name": name, "arguments": arguments,
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                            "io.modelcontextprotocol/clientInfo": { "name": "test", "version": "0" },
+                            "io.modelcontextprotocol/clientCapabilities": {}
+                        }
+                    }
+                });
+                let mut request = Request::post(crate::mcp::MCP_PATH)
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
+                    .header("host", "127.0.0.1:23999")
+                    .header("mcp-protocol-version", "2026-07-28")
+                    .header("mcp-method", "tools/call")
+                    .header("mcp-name", name)
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                request.extensions_mut().insert(ConnectInfo(
+                    "127.0.0.1:5".parse::<std::net::SocketAddr>().unwrap(),
+                ));
+                let response = app.clone().oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let answer: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(status, axum::http::StatusCode::OK, "{name}: {answer}");
+                assert_eq!(answer["result"]["isError"], true, "{name}: {answer}");
+                let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+                assert!(!text.is_empty(), "{name}: {answer}");
+            }
+            assert!(state
+                .tasks
+                .list_for(None, None, 10)
+                .await
+                .unwrap()
+                .is_empty());
+        }
     }
 }

@@ -2962,11 +2962,26 @@ impl TaskService {
     /// caller has checked the agent owns the task): done, or blocked
     /// (`waiting`), with `summary`. A task that has already ended, or is
     /// already where it would move, is answered as it stands.
+    #[allow(dead_code)] // Tests call it; `tasks.complete` calls `complete_with`.
     pub(crate) async fn complete(
         &self,
         id: &TaskId,
         summary: &str,
         outcome: Outcome,
+    ) -> Result<TaskView, TaskError> {
+        self.complete_with(id, summary, outcome, None).await
+    }
+
+    /// [`Self::complete`], storing the structured `result` the agent gave
+    /// (`tasks.complete`) before the task moves, so whoever hears it move
+    /// reads it. A task that has already ended keeps the result it had. A
+    /// call without one clears a question left by an earlier `blocked`.
+    pub(crate) async fn complete_with(
+        &self,
+        id: &TaskId,
+        summary: &str,
+        outcome: Outcome,
+        result: Option<&crate::orchestration::kernel::types::WorkResult>,
     ) -> Result<TaskView, TaskError> {
         let (to, source) = match outcome {
             Outcome::Done => (TaskState::Done, "tasks_complete"),
@@ -2986,6 +3001,30 @@ impl TaskService {
             // Done means the whole of it: a child still out (working,
             // paused, waiting) is finished or cancelled first.
             return Err(TaskError::ChildrenOpen(open));
+        }
+        let open = self
+            .store
+            .get(id)
+            .await?
+            .is_some_and(|task| !task.state.is_terminal());
+        if open {
+            let stored = match result {
+                Some(result) => Some(result.clone()),
+                // A store that keeps no results has no question to clear.
+                None => self
+                    .result_of(id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .filter(|stored| stored.question.is_some())
+                    .map(|stored| crate::orchestration::kernel::types::WorkResult {
+                        question: None,
+                        ..stored
+                    }),
+            };
+            if let Some(stored) = stored {
+                self.set_result(id, &stored).await?;
+            }
         }
         self.finish(id, to).await
     }

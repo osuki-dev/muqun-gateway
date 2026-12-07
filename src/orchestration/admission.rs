@@ -1,26 +1,164 @@
-//! Admission of a new delegation into a run: the run's pools fill in the
-//! agent, and an agent outside them is refused.
+//! Admission of a new delegation into a run: who may delegate (the run's
+//! Lead, while the run is open and not frozen), which agents it may reach
+//! (the run's pools), and which agent and model fill a delegation that names
+//! none (the pool of the work's tier).
 #![allow(dead_code)]
 
-use super::kernel::types::WorkSpec;
+use super::kernel::types::{Hold, PauseMode, Role, Tier, WorkSpec};
 use super::{attention, candidate_key, store, ReviewerSpec, Run};
 use crate::mcp::run_tokens::RunCaller;
+use crate::tasks::domain::{TaskFilter, TaskId};
+use crate::tasks::service::OPEN_STATES;
 use crate::AppState;
 
+/// Refusal codes [`admit_delegation`] answers with as its whole `Err` text;
+/// any other `Err` text is a sentence about the arguments (the pool rule).
+pub(crate) const RUN_CLOSED: &str = "run_closed";
+pub(crate) const RUN_PAUSED: &str = "run_paused";
+pub(crate) const BOTS_CANNOT_DELEGATE: &str = "bots_cannot_delegate";
+
+/// Where a caller stands: the run it works in and whether it is its Lead.
+pub(crate) struct Standing {
+    pub(crate) run: Run,
+    pub(crate) lead: bool,
+}
+
+impl Standing {
+    pub(crate) fn run_id(&self) -> &str {
+        &self.run.id
+    }
+}
+
+/// The run the caller of a tool works in, if any:
+/// - a run credential (`caller`) names its run and role;
+/// - else the caller's own task (`parent_task_id`, else the task most
+///   recently bound to the calling session `caller_asid`) filed under a run.
+///   A finished run whose caller task has ended too no longer claims it: the
+///   session is someone's ordinary session again (or a newer run's Lead);
+/// - else a run not finished whose Lead session is `caller_asid` (or whose
+///   root task is `parent_task_id`).
+pub(crate) async fn standing(
+    state: &AppState,
+    caller: Option<&RunCaller>,
+    caller_asid: Option<&str>,
+    parent_task_id: Option<&str>,
+) -> Option<Standing> {
+    if let Some(caller) = caller {
+        let run = store::read(&state.db, caller.run_id.clone())
+            .await
+            .ok()
+            .flatten()?;
+        return Some(Standing {
+            run,
+            lead: caller.role == Role::Lead,
+        });
+    }
+    let caller_asid = caller_asid.map(str::trim).filter(|s| !s.is_empty());
+    let parent_task_id = parent_task_id.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(task) = caller_task(state, caller_asid, parent_task_id).await {
+        if let Ok(Some(run_id)) = state.tasks.run_of(&task.id).await {
+            if let Ok(Some(run)) = store::read(&state.db, run_id).await {
+                let open = OPEN_STATES.contains(&task.state);
+                if !attention::finished(&run) || open {
+                    let lead = is_lead(&run, &task.id.0, caller_asid);
+                    return Some(Standing { run, lead });
+                }
+            }
+        }
+    }
+    let run = store::latest_for_caller(&state.db, caller_asid, parent_task_id)
+        .await
+        .ok()
+        .flatten()
+        .filter(|run| !attention::finished(run))?;
+    Some(Standing { run, lead: true })
+}
+
+/// The task the caller works on: `parent_task_id`, else the task most
+/// recently bound to session `caller_asid`, in any state.
+async fn caller_task(
+    state: &AppState,
+    caller_asid: Option<&str>,
+    parent_task_id: Option<&str>,
+) -> Option<crate::tasks::domain::Task> {
+    if let Some(id) = parent_task_id {
+        if let Ok(Some(task)) = state.tasks.task(&TaskId(id.to_owned())).await {
+            return Some(task);
+        }
+    }
+    let asid = caller_asid?;
+    state
+        .tasks
+        .open_tasks(TaskFilter {
+            asid: Some(asid.to_owned()),
+            limit: 1,
+            ..Default::default()
+        })
+        .await
+        .ok()?
+        .into_iter()
+        .next()
+}
+
+/// Whether task `task_id` (in session `asid`) is the Lead's: the run's root
+/// task, its recorded Lead task, a task the Lead took over on (a coding or
+/// rework step), or a task in the Lead's session.
+fn is_lead(run: &Run, task_id: &str, asid: Option<&str>) -> bool {
+    let state = &run.state;
+    run.task_id.as_deref() == Some(task_id)
+        || state.lead_task_id.as_deref() == Some(task_id)
+        || state.steps.iter().any(|step| {
+            matches!(step.kind.as_str(), "coding" | "rework")
+                && step.task_id.as_deref() == Some(task_id)
+        })
+        || asid.is_some_and(|asid| {
+            state.coder_asid.as_deref() == Some(asid) || run.request.asid.as_deref() == Some(asid)
+        })
+}
+
+/// Whether `run` is paused with every attempt frozen.
+fn frozen(run: &Run) -> bool {
+    matches!(
+        run.state.hold,
+        Hold::Paused {
+            mode: PauseMode::Freeze,
+            ..
+        }
+    )
+}
+
 /// Admit a delegation: the run it belongs to (`None` when it belongs to
-/// none), or why it is refused. Until the `mcp-tools` track it does what
-/// [`apply_worker_pool_defaults`] does and attributes no run.
+/// none), or why it is refused -- one of [`RUN_CLOSED`], [`RUN_PAUSED`],
+/// [`BOTS_CANNOT_DELEGATE`], or a sentence naming the agents the run's pools
+/// allow. An admitted delegation that names no agent gets one from the pool
+/// of `spec.tier`. A caller in no run is admitted unchanged.
 pub(crate) async fn admit_delegation(
     state: &AppState,
-    _caller: Option<&RunCaller>,
+    caller: Option<&RunCaller>,
     caller_asid: Option<&str>,
     parent_task_id: Option<&str>,
     request: &mut crate::tasks::service::DelegateRequest,
-    _spec: &WorkSpec,
+    spec: &WorkSpec,
     remote: bool,
 ) -> Result<Option<String>, String> {
-    apply_worker_pool_defaults(&state.db, caller_asid, parent_task_id, request, remote).await?;
-    Ok(None)
+    let Some(standing) = standing(state, caller, caller_asid, parent_task_id).await else {
+        return Ok(None);
+    };
+    let run = &standing.run;
+    if attention::finished(run) {
+        return Err(RUN_CLOSED.into());
+    }
+    if frozen(run) {
+        return Err(RUN_PAUSED.into());
+    }
+    if !standing.lead {
+        return Err(BOTS_CANNOT_DELEGATE.into());
+    }
+    if let Some(refusal) = pool_refusal(run, request) {
+        return Err(refusal);
+    }
+    apply_pool_defaults_for_tier(run, request, remote, spec.tier.unwrap_or_default());
+    Ok(Some(run.id.clone()))
 }
 
 fn model_id_matches(configured: &str, requested: &str) -> bool {
@@ -80,6 +218,20 @@ fn apply_worker_pool_defaults_from_run(
     request: &mut crate::tasks::service::DelegateRequest,
     remote: bool,
 ) {
+    apply_pool_defaults_for_tier(run, request, remote, Tier::Fast);
+}
+
+/// Fill a delegation's agent, model and variant from `run`'s pools: a
+/// delegation that names no agent gets the first Bot of the `tier` pool
+/// (`Strong`: the shepherd pool, when it has one on that machine; `Fast`:
+/// the agent pool, healthy ones first); one that names an agent gets that
+/// agent's configured model and variant.
+fn apply_pool_defaults_for_tier(
+    run: &Run,
+    request: &mut crate::tasks::service::DelegateRequest,
+    remote: bool,
+    tier: Tier,
+) {
     let req_machine = normalized_machine(request.machine.as_deref());
     let machine_matches = |spec: &ReviewerSpec| -> bool {
         match (
@@ -138,6 +290,19 @@ fn apply_worker_pool_defaults_from_run(
         request.variant = None;
     }
 
+    let strong_specs: Vec<&ReviewerSpec> = match tier {
+        Tier::Strong => run
+            .request
+            .shepherd_pool
+            .iter()
+            .filter(|spec| machine_matches(spec))
+            .collect(),
+        Tier::Fast => Vec::new(),
+    };
+    if !strong_specs.is_empty() {
+        worker_specs = strong_specs;
+    }
+
     match normalized_opt(request.agent_id.as_deref()).map(str::to_owned) {
         None if !remote => {
             if let Some(req_model) = request.model.as_deref().map(str::trim).map(str::to_owned) {
@@ -189,7 +354,7 @@ fn apply_worker_pool_defaults_from_run(
 }
 
 /// Why the running `run` refuses a new delegation to `request.agent_id`: a
-/// run with a worker pool hands work only to agents in its `agent_pool`,
+/// run with a Bot pool hands work only to agents in its `agent_pool`,
 /// `shepherd_pool` or `reviewer` (agent id, any case, any machine). `None`
 /// when no agent is named, the pool is empty, or the run has finished.
 fn pool_refusal(run: &Run, request: &crate::tasks::service::DelegateRequest) -> Option<String> {
@@ -219,7 +384,7 @@ fn pool_refusal(run: &Run, request: &crate::tasks::service::DelegateRequest) -> 
     ))
 }
 
-/// The caller's run fills in a new delegation's worker from its pools, or
+/// The caller's run fills in a new delegation's Bot from its pools, or
 /// refuses it when it names an agent outside them (`pool_refusal`).
 pub(crate) async fn apply_worker_pool_defaults(
     db: &crate::platform::store::sqlite::SqliteStore,
@@ -235,6 +400,74 @@ pub(crate) async fn apply_worker_pool_defaults(
         apply_worker_pool_defaults_from_run(&run, request, remote);
     }
     Ok(())
+}
+
+/// Runs stored for other modules' tests.
+#[cfg(test)]
+pub(crate) mod test_runs {
+    use super::super::{RunState, Start};
+    use super::*;
+
+    /// How a test run stands.
+    pub(crate) struct Setup<'a> {
+        /// The run's root (Lead) task.
+        pub lead_task: Option<&'a str>,
+        /// The Lead's session.
+        pub lead_asid: Option<&'a str>,
+        pub agent_pool: Vec<ReviewerSpec>,
+        pub shepherd_pool: Vec<ReviewerSpec>,
+        /// `mao_phase`, e.g. "coding" or "cancelled".
+        pub phase: &'a str,
+        pub frozen: bool,
+    }
+
+    /// Store a run as `setup` says; its id.
+    pub(crate) async fn store_run(state: &AppState, setup: Setup<'_>) -> String {
+        let request = Start {
+            client_ref: format!("test-{}", uuid::Uuid::new_v4()),
+            goal: "Ship the feature".into(),
+            cwd: "/work".into(),
+            coordinator: "opencode".into(),
+            model: None,
+            variant: None,
+            asid: None,
+            attachments: Vec::new(),
+            mode: None,
+            reviewer: None,
+            max_review_rounds: None,
+            computer_ids: Vec::new(),
+            mentions: Vec::new(),
+            machine: None,
+            auto_approve: Some(true),
+            shepherd_pool: setup.shepherd_pool,
+            agent_pool: setup.agent_pool,
+            auto_failover: None,
+            auto_review: Some(false),
+        };
+        let (run, _) = store::reserve(&state.db, "owner".into(), request)
+            .await
+            .unwrap();
+        let mut run_state: RunState = run.state.clone();
+        run_state.mao_phase = setup.phase.into();
+        run_state.coder_asid = setup.lead_asid.map(str::to_owned);
+        if setup.frozen {
+            run_state.hold = Hold::Paused {
+                mode: PauseMode::Freeze,
+                at_ms: 1,
+                fingerprint: None,
+                settled: false,
+            };
+        }
+        store::commit(&state.db, run.id.clone(), run_state, "test")
+            .await
+            .unwrap();
+        if let Some(task) = setup.lead_task {
+            store::set_task_id(&state.db, run.id.clone(), task.into())
+                .await
+                .unwrap();
+        }
+        run.id
+    }
 }
 
 #[cfg(test)]
@@ -322,7 +555,7 @@ mod worker_pool_defaults_tests {
         );
         assert_eq!(vendor_prefixed.variant.as_deref(), Some("max"));
 
-        // Blank model string behaves like None and inherits Worker Pool model & variant.
+        // Blank model string behaves like None and inherits the Bot pool's model & variant.
         let mut blank_model = crate::tasks::service::DelegateRequest {
             goal: "Subtask".into(),
             agent_id: Some("opencode".into()),
@@ -346,5 +579,77 @@ mod worker_pool_defaults_tests {
         assert_eq!(local_default.agent_id.as_deref(), Some("codex"));
         assert_eq!(local_default.model.as_deref(), Some("openai/gpt-6.2-sol"));
         assert_eq!(local_default.variant.as_deref(), Some("xhigh"));
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::test_runs::{store_run, Setup};
+    use super::*;
+    use crate::tasks::service::DelegateRequest;
+
+    fn opencode() -> ReviewerSpec {
+        ReviewerSpec {
+            agent: "opencode".into(),
+            model: Some("opencode-go/deepseek-v4.1-flash".into()),
+            variant: None,
+            machine: None,
+        }
+    }
+
+    fn caller(run_id: &str, role: Role) -> RunCaller {
+        RunCaller {
+            run_id: run_id.into(),
+            task_id: "t_caller".into(),
+            role,
+            asid: "caller-asid".into(),
+        }
+    }
+
+    async fn admit(state: &AppState, caller: &RunCaller) -> Result<Option<String>, String> {
+        let mut request = DelegateRequest {
+            goal: "a piece".into(),
+            ..Default::default()
+        };
+        admit_delegation(
+            state,
+            Some(caller),
+            None,
+            None,
+            &mut request,
+            &WorkSpec::default(),
+            false,
+        )
+        .await
+    }
+
+    /// A run credential says who calls: its Bot may not delegate, its Lead
+    /// may while the run is not frozen, and gets a Bot from the pool.
+    #[tokio::test]
+    async fn a_run_credential_admits_its_lead_and_refuses_its_bots_and_a_frozen_run() {
+        let state = crate::test_state("admin", Vec::new());
+        let setup = |frozen| Setup {
+            lead_task: None,
+            lead_asid: None,
+            agent_pool: vec![opencode()],
+            shepherd_pool: Vec::new(),
+            phase: "coding",
+            frozen,
+        };
+        let open = store_run(&state, setup(false)).await;
+        let frozen = store_run(&state, setup(true)).await;
+
+        assert_eq!(
+            admit(&state, &caller(&open, Role::Bot)).await,
+            Err(BOTS_CANNOT_DELEGATE.into())
+        );
+        assert_eq!(
+            admit(&state, &caller(&open, Role::Lead)).await,
+            Ok(Some(open.clone()))
+        );
+        assert_eq!(
+            admit(&state, &caller(&frozen, Role::Lead)).await,
+            Err(RUN_PAUSED.into())
+        );
     }
 }
