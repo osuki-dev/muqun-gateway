@@ -8,13 +8,23 @@ use serde::{Deserialize, Serialize};
 use super::ReviewerSpec;
 use crate::platform::store::sqlite::{Migration, SqliteStore};
 
-/// The per-session orchestration switch (`/api/orchestrations/sessions/{asid}`).
+/// The per-session orchestration switch (`/api/orchestrations/sessions/{asid}`),
+/// and how the start route took each message (`intake::record`): a hash of
+/// the body, never its text, for 24 hours.
 pub(crate) const SESSIONS_MIGRATION: Migration = Migration {
     namespace: "orchestration_sessions",
-    steps: &["
+    steps: &[
+        "
 CREATE TABLE orchestration_session_switches(asid TEXT PRIMARY KEY, enabled INTEGER NOT NULL,
   updated_ms INTEGER NOT NULL, updated_by TEXT NOT NULL);
-"],
+",
+        "
+CREATE TABLE orchestration_intake_refs(owner TEXT NOT NULL, client_ref TEXT NOT NULL,
+  body_hash TEXT NOT NULL, routed TEXT NOT NULL, run_id TEXT, at_ms INTEGER NOT NULL,
+  PRIMARY KEY(owner, client_ref));
+CREATE INDEX orchestration_intake_refs_by_age ON orchestration_intake_refs(at_ms);
+",
+    ],
 };
 
 /// Most entries one pool may hold, as on a start request.

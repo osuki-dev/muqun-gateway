@@ -1,6 +1,11 @@
 //! What a message to the Lead is: work for a run, or conversation.
 #![allow(dead_code)]
 
+use rusqlite::{params, OptionalExtension};
+use sha2::{Digest as _, Sha256};
+
+use crate::platform::store::sqlite::SqliteStore;
+
 /// How a message is routed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Intake {
@@ -18,10 +23,11 @@ pub(crate) fn classify(text: &str) -> Intake {
         return Intake::Work;
     }
     let lower = trimmed.to_lowercase();
-    if EDIT_VERBS
-        .iter()
-        .chain(EDIT_PHRASES)
-        .any(|verb| lower.contains(verb))
+    if opens_with_request(&lower)
+        || EDIT_VERBS
+            .iter()
+            .chain(EDIT_PHRASES)
+            .any(|verb| lower.contains(verb))
     {
         return Intake::Work;
     }
@@ -41,6 +47,17 @@ pub(crate) fn classify(text: &str) -> Intake {
     } else {
         Intake::Work
     }
+}
+
+/// Whether lowercased, trimmed `lower` opens as a request ("can you ...",
+/// "please ..."): a request is work whatever it ends with.
+fn opens_with_request(lower: &str) -> bool {
+    const OPENERS: &[&str] = &["can you", "could you", "would you", "will you", "please"];
+    OPENERS.iter().any(|opener| {
+        lower
+            .strip_prefix(opener)
+            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric()))
+    })
 }
 
 /// Words that ask for a change. Matched anywhere in the lowercased text.
@@ -122,9 +139,10 @@ pub fn is_lightweight_query(goal: &str) -> bool {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if EDIT_VERBS
-        .iter()
-        .any(|v| lower.contains(v) || trimmed.contains(v))
+    if opens_with_request(&lower)
+        || EDIT_VERBS
+            .iter()
+            .any(|v| lower.contains(v) || trimmed.contains(v))
     {
         return false;
     }
@@ -134,4 +152,105 @@ pub fn is_lightweight_query(goal: &str) -> bool {
     QUERY_PREFIXES
         .iter()
         .any(|p| lower.starts_with(p) || trimmed.starts_with(p))
+}
+
+/// How the start route took a message (`POST /api/orchestrations`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Routed {
+    Plain,
+    /// A requirement for this run.
+    Requirement(String),
+    Run,
+}
+
+/// A message's routing as first recorded under its `client_ref`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Recorded {
+    pub body_hash: String,
+    pub routed: Routed,
+}
+
+/// How long a routing stays answerable by its `client_ref`.
+const KEEP_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// The hash a repeat is compared by. Object keys serialise in order, so the
+/// same body always hashes the same.
+pub(crate) fn body_hash(body: &serde_json::Value) -> String {
+    hex::encode(Sha256::digest(body.to_string().as_bytes()))
+}
+
+fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Recorded> {
+    let (body_hash, routed, run_id): (String, String, Option<String>) =
+        (row.get(0)?, row.get(1)?, row.get(2)?);
+    let routed = match (routed.as_str(), run_id) {
+        ("plain", _) => Routed::Plain,
+        ("requirement", Some(run_id)) => Routed::Requirement(run_id),
+        _ => Routed::Run,
+    };
+    Ok(Recorded { body_hash, routed })
+}
+
+/// The routing recorded for `client_ref` of `owner` in the last 24 hours.
+pub(crate) async fn recorded(
+    db: &SqliteStore,
+    owner: &str,
+    client_ref: &str,
+) -> anyhow::Result<Option<Recorded>> {
+    let (owner, client_ref) = (owner.to_owned(), client_ref.to_owned());
+    let since = crate::tasks::domain::now_ms().saturating_sub(KEEP_MS) as i64;
+    db.call(move |db| {
+        Ok(db
+            .query_row(
+                "SELECT body_hash,routed,run_id FROM orchestration_intake_refs
+                 WHERE owner=?1 AND client_ref=?2 AND at_ms>=?3",
+                params![owner, client_ref, since],
+                row,
+            )
+            .optional()?)
+    })
+    .await
+}
+
+/// Record `routed` for `client_ref` before acting on it, and answer what is
+/// recorded: the first routing wins, so of two racing requests both act on
+/// the same one. Rows older than 24 hours are dropped first.
+pub(crate) async fn record(
+    db: &SqliteStore,
+    owner: &str,
+    client_ref: &str,
+    body_hash: &str,
+    routed: &Routed,
+) -> anyhow::Result<Recorded> {
+    let (owner, client_ref, body_hash) = (
+        owner.to_owned(),
+        client_ref.to_owned(),
+        body_hash.to_owned(),
+    );
+    let (kind, run_id) = match routed {
+        Routed::Plain => ("plain", None),
+        Routed::Requirement(run_id) => ("requirement", Some(run_id.clone())),
+        Routed::Run => ("run", None),
+    };
+    let now = crate::tasks::domain::now_ms();
+    db.call(move |db| {
+        let tx = db.transaction()?;
+        tx.execute(
+            "DELETE FROM orchestration_intake_refs WHERE at_ms<?1",
+            params![now.saturating_sub(KEEP_MS) as i64],
+        )?;
+        tx.execute(
+            "INSERT INTO orchestration_intake_refs(owner,client_ref,body_hash,routed,run_id,at_ms)
+             VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(owner,client_ref) DO NOTHING",
+            params![owner, client_ref, body_hash, kind, run_id, now as i64],
+        )?;
+        let stored = tx.query_row(
+            "SELECT body_hash,routed,run_id FROM orchestration_intake_refs
+             WHERE owner=?1 AND client_ref=?2",
+            params![owner, client_ref],
+            row,
+        )?;
+        tx.commit()?;
+        Ok(stored)
+    })
+    .await
 }

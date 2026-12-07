@@ -12,7 +12,7 @@ use crate::orchestration::candidates::{
     check_candidate_quota, dispatch_cwd_for_machine, is_self_machine, mark_candidate_exhausted,
     select_fallback_candidate,
 };
-use crate::orchestration::intake::{classify, Intake};
+use crate::orchestration::intake::{self, classify, Intake, Routed};
 use crate::orchestration::{
     attention, candidate_display, candidate_key, concise_excerpt, is_quota_or_capacity_error,
     settings, store, PipelineStep, ReviewerSpec, Run, Start,
@@ -51,6 +51,7 @@ pub(super) async fn start(
         )
     };
     let Json(mut body) = body.map_err(|_| invalid())?;
+    let body_hash = intake::body_hash(&body);
     let picks_lead = body.get("coordinator").is_none_or(Value::is_null);
     if picks_lead {
         // Named once the Lead is picked, below.
@@ -102,11 +103,34 @@ pub(super) async fn start(
             "Supply a goal, client_ref and coordinator; goal maximum is 24 KiB",
         ));
     }
-    // Replay is a read, even when the original workspace or agent is gone.
-    if let Some(existing) = store::by_ref(&state.db, owner.clone(), request.client_ref.clone())
+    let conflict = || {
+        api_error(
+            StatusCode::CONFLICT,
+            "client_ref_conflict",
+            "client_ref already belongs to a different request",
+        )
+    };
+    // A repeat does what its first request was routed to, whatever the
+    // session or the classifier would say now.
+    let recorded = intake::recorded(&state.db, &owner, &request.client_ref)
         .await
-        .map_err(internal)?
+        .map_err(internal)?;
+    if recorded
+        .as_ref()
+        .is_some_and(|recorded| recorded.body_hash != body_hash)
     {
+        return Err(conflict());
+    }
+    // Replay is a read, even when the original workspace or agent is gone.
+    let replays_run = recorded
+        .as_ref()
+        .is_none_or(|recorded| recorded.routed == Routed::Run);
+    if let Some(existing) = match replays_run {
+        true => store::by_ref(&state.db, owner.clone(), request.client_ref.clone())
+            .await
+            .map_err(internal)?,
+        false => None,
+    } {
         // A retry is the request it repeats, whatever the settings say now.
         if !sends_pools {
             request.shepherd_pool = existing.request.shepherd_pool.clone();
@@ -117,39 +141,60 @@ pub(super) async fn start(
         }
         return routed(repeated(&state, existing, request).await, "run");
     }
-    if let Some(asid) = request.asid.as_deref() {
-        if settings::session_switch(&state.db, asid)
+    let routed_as = match recorded {
+        Some(recorded) => recorded.routed,
+        None => {
+            // A start is the person's intent, so it is refused only when
+            // `false` is stored for the session, never by falling back to the
+            // gateway-wide value: the Desktop switches a session on and sends
+            // the message as two requests, and a default-off fallback would
+            // refuse the first message after switching on.
+            if let Some(asid) = request.asid.as_deref() {
+                if settings::session_switch(&state.db, asid)
+                    .await
+                    .map_err(internal)?
+                    == Some(false)
+                {
+                    return Err(api_error(
+                        StatusCode::BAD_REQUEST,
+                        "shepherd_off",
+                        "Orchestration is switched off for this session",
+                    ));
+                }
+            }
+            let routed_now = route(&state, &request, picks_lead).await?;
+            let stored = intake::record(
+                &state.db,
+                &owner,
+                &request.client_ref,
+                &body_hash,
+                &routed_now,
+            )
             .await
-            .map_err(internal)?
-            == Some(false)
-        {
-            return Err(api_error(
-                StatusCode::BAD_REQUEST,
-                "shepherd_off",
-                "Orchestration is switched off for this session",
-            ));
+            .map_err(internal)?;
+            if stored.body_hash != body_hash {
+                return Err(conflict());
+            }
+            stored.routed
         }
-    }
-    if picks_lead {
-        if let Some(asid) = request.asid.as_deref() {
-            let active = store::latest_for_caller(&state.db, Some(asid), None)
+    };
+    match routed_as {
+        Routed::Plain => return Ok(Json(json!({"routed": "plain"}))),
+        Routed::Requirement(run_id) => {
+            let run = store::read(&state.db, run_id)
                 .await
                 .map_err(internal)?
-                .filter(|run| !attention::finished(run));
-            if let Some(run) = active {
-                let answer = super::intake::submit_requirement(
-                    &state,
-                    &run,
-                    request.goal,
-                    Some(request.client_ref),
-                )
-                .await;
-                return routed(answer, "requirement");
-            }
+                .ok_or_else(super::run_not_found)?;
+            let answer = super::intake::submit_requirement(
+                &state,
+                &run,
+                request.goal,
+                Some(request.client_ref),
+            )
+            .await;
+            return routed(answer, "requirement");
         }
-        if classify(&request.goal) == Intake::Conversational {
-            return Ok(Json(json!({"routed": "plain"})));
-        }
+        Routed::Run => {}
     }
     // Before anything is routed or reserved, so the stored request shows the
     // pools the run actually used.
@@ -158,14 +203,12 @@ pub(super) async fn start(
         request.shepherd_pool = stored.shepherd_pool;
         request.agent_pool = stored.agent_pool;
     }
+    // In a session that already has messages its own agent leads, and the
+    // run never moves to another one.
+    let mut keeps_session = false;
     if picks_lead {
-        let Some(lead) = pick_lead(&state, &request).await else {
-            return Err(api_error(
-                StatusCode::CONFLICT,
-                "coordinator_unavailable",
-                "No Lead in the Shepherd pool is available",
-            ));
-        };
+        let (lead, keeps) = pick_lead(&state, &request).await?;
+        keeps_session = keeps;
         request.coordinator = lead.agent;
         request.model = lead.model;
         request.variant = lead.variant;
@@ -191,9 +234,10 @@ pub(super) async fn start(
     } else {
         &request.agent_pool
     };
-    let auto_failover = request
-        .auto_failover
-        .unwrap_or(!request.shepherd_pool.is_empty() || !request.agent_pool.is_empty());
+    let auto_failover = !keeps_session
+        && request
+            .auto_failover
+            .unwrap_or(!request.shepherd_pool.is_empty() || !request.agent_pool.is_empty());
     let start_max_failovers = if lead_pool.is_empty() {
         4usize
     } else {
@@ -229,7 +273,7 @@ pub(super) async fn start(
     }
 
     // Run 2-layer Signal-Cascade Router (0ms hard signals + warm cache affinity + optional fail-open System 1).
-    let (chosen_coder, decision) = super::router::decide_route(
+    let (mut chosen_coder, mut decision) = super::router::decide_route(
         &state,
         &request,
         &primary_coder,
@@ -239,10 +283,24 @@ pub(super) async fn start(
         requires_mcp,
     )
     .await;
+    if keeps_session && candidate_key(&chosen_coder) != candidate_key(&primary_coder) {
+        chosen_coder = primary_coder.clone();
+        decision.action = "stay".into();
+        decision.chosen_agent = primary_coder.agent.clone();
+        decision.chosen_model = primary_coder.model.clone();
+        decision.reason = "The session's own agent leads".into();
+    }
 
     let mut effective_coder = chosen_coder.clone();
     let switched = candidate_key(&effective_coder) != candidate_key(&primary_coder);
     let effective_asid = if switched { None } else { request.asid.clone() };
+    if picks_lead && switched {
+        // The stored request names the Lead that actually leads.
+        request.coordinator = effective_coder.agent.clone();
+        request.model = effective_coder.model.clone();
+        request.variant = effective_coder.variant.clone();
+        request.machine = effective_coder.machine.clone().or(request.machine.take());
+    }
     let primary_candidate_status = decision
         .candidates
         .iter()
@@ -643,19 +701,55 @@ fn take_lead(request: &mut Start, stored: &Start) {
     request.machine = stored.machine.clone();
 }
 
-/// The Lead of a start that names none. In an existing session it is that
-/// session's agent and model, as the person chose them (a Lead out of quota
-/// is replaced from the pool further on, as for a named one). Otherwise it
-/// is the first entry of the Shepherd pool that is connected, has the Muqun
-/// tools and has quota left.
-async fn pick_lead(state: &AppState, request: &Start) -> Option<ReviewerSpec> {
+/// How the gateway took a message it was not told how to take: a requirement
+/// for the unfinished run of its session, a plain message for a question, or
+/// a run. A body that names its `coordinator` always starts a run.
+async fn route(state: &AppState, request: &Start, picks_lead: bool) -> ApiResult<Routed> {
+    if !picks_lead {
+        return Ok(Routed::Run);
+    }
+    if let Some(asid) = request.asid.as_deref() {
+        let active = store::latest_for_caller(&state.db, Some(asid), None)
+            .await
+            .map_err(internal)?
+            .filter(|run| !attention::finished(run));
+        if let Some(run) = active {
+            // A requirement carries text only; the client sends a message
+            // with attachments as an ordinary prompt instead.
+            if !request.attachments.is_empty() {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "requirement_attachments_unsupported",
+                    "A requirement for a running orchestration cannot carry attachments",
+                ));
+            }
+            return Ok(Routed::Requirement(run.id));
+        }
+    }
+    if classify(&request.goal) == Intake::Conversational {
+        return Ok(Routed::Plain);
+    }
+    Ok(Routed::Run)
+}
+
+/// The Lead of a start that names none, and whether it must stay in the
+/// request's session.
+///
+/// In a session that already has messages the Lead is that session's agent
+/// and model: the person chose them by chatting there. When that agent
+/// cannot lead now (not connected, no Muqun tools, out of quota) the start is
+/// refused with `lead_unavailable` rather than moved to another agent. In a
+/// session without messages its agent is the first choice and the router may
+/// still move it. Without a session the Lead is the first entry of the
+/// Shepherd pool that is connected, has the Muqun tools and has quota left.
+async fn pick_lead(state: &AppState, request: &Start) -> ApiResult<(ReviewerSpec, bool)> {
     if let Some(asid) = request.asid.as_deref() {
         if let Some(manager) = state.agent_runtime.manager_for_session(asid).await {
             let model = match manager.sessions().get_session(asid).await {
                 Ok(info) => info.model,
                 Err(_) => None,
             };
-            return Some(ReviewerSpec {
+            let lead = ReviewerSpec {
                 agent: manager.agent().kind().to_string(),
                 model: model.as_ref().map(|model| {
                     if model.provider_id.is_empty() {
@@ -666,13 +760,34 @@ async fn pick_lead(state: &AppState, request: &Start) -> Option<ReviewerSpec> {
                 }),
                 variant: model.and_then(|model| model.variant),
                 machine: None,
-            });
+            };
+            // Unknown counts as having messages: never move on a guess.
+            let has_messages = manager
+                .agent()
+                .get_timeline(asid, 1)
+                .await
+                .map_or(true, |items| !items.is_empty());
+            if !has_messages {
+                return Ok((lead, false));
+            }
+            if check_candidate_quota(state, &lead, true).await.is_err() {
+                return Err(api_error(
+                    StatusCode::CONFLICT,
+                    "lead_unavailable",
+                    "This session's agent cannot lead an orchestration now",
+                ));
+            }
+            return Ok((lead, true));
         }
     }
     for spec in &request.shepherd_pool {
         if check_candidate_quota(state, spec, true).await.is_ok() {
-            return Some(spec.clone());
+            return Ok((spec.clone(), false));
         }
     }
-    None
+    Err(api_error(
+        StatusCode::CONFLICT,
+        "coordinator_unavailable",
+        "No Lead in the Shepherd pool is available",
+    ))
 }

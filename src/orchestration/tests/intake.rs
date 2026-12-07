@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use axum::http::StatusCode;
 use serde_json::json;
 
-use super::{call, request, state};
+use super::{call, lead_call, request, state};
 use crate::orchestration::router::SHEPHERD_LEAD_PREFIX;
 use crate::orchestration::ReviewerSpec;
 use crate::test_support::{FakeAgent, FakeMcp};
@@ -62,6 +62,15 @@ async fn a_second_run_in_the_same_lead_session_is_briefed_again() {
     assert_eq!(sent.len(), 2, "{sent:?}");
     assert!(sent[0].contains(SHEPHERD_LEAD_PREFIX), "{}", sent[0]);
     assert!(sent[1].contains(SHEPHERD_LEAD_PREFIX), "{}", sent[1]);
+}
+
+/// An agent whose session `asid` already has a message.
+fn with_a_message(mut agent: FakeAgent, asid: &str) -> FakeAgent {
+    agent.session_timelines.insert(
+        asid.into(),
+        vec![lead_call(1, "read", json!({}), json!("done"))],
+    );
+    agent
 }
 
 fn routed_body(client_ref: &str, goal: &str) -> serde_json::Value {
@@ -167,11 +176,10 @@ async fn a_start_without_coordinator_takes_the_lead_from_the_stored_pool() {
 #[tokio::test]
 async fn a_start_in_an_existing_session_keeps_that_session_as_the_lead() {
     let state = state();
-    let now = crate::tasks::domain::now_ms();
     let mut first_in_pool = FakeAgent::new("codex");
     first_in_pool.mcp = Some(Arc::new(Mutex::new(FakeMcp::default())));
     let pool_prompts = first_in_pool.prompts.clone();
-    let mut owner = FakeAgent::new("opencode").with_sessions(&[("s1", now)]);
+    let mut owner = with_a_message(FakeAgent::new("opencode").with_sessions(&[("s1", 1)]), "s1");
     owner.mcp = Some(Arc::new(Mutex::new(FakeMcp::default())));
     let prompts = owner.prompts.clone();
     state
@@ -277,7 +285,138 @@ fn classify_tells_questions_from_work() {
         ("the login page is blank after a refresh", Work),
         (long_question.as_str(), Work),
         ("   ", Work),
+        // A question word inside a sentence in a language without spaces.
+        (
+            "\u{8fd9}\u{4e2a}\u{51fd}\u{6570}\u{4e3a}\u{4ec0}\u{4e48}\u{6162}",
+            Conversational,
+        ),
+        // ... and an edit word in it wins.
+        (
+            "\u{4e3a}\u{4ec0}\u{4e48}\u{4e0d}\u{4fee}\u{590d}\u{5b83}",
+            Work,
+        ),
     ] {
         assert_eq!(classify(text), expected, "{text:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_existing_session_whose_agent_cannot_lead_is_refused_not_moved() {
+    let state = state();
+    let mut pool_lead = FakeAgent::new("codex");
+    pool_lead.mcp = Some(Arc::new(Mutex::new(FakeMcp::default())));
+    let pool_prompts = pool_lead.prompts.clone();
+    // The session's agent has no Muqun tools, so it cannot lead.
+    let owner = with_a_message(FakeAgent::new("opencode").with_sessions(&[("s1", 1)]), "s1");
+    let prompts = owner.prompts.clone();
+    state
+        .agent_runtime
+        .attach_for_test(pool_lead.manager())
+        .await;
+    state.agent_runtime.attach_for_test(owner.manager()).await;
+    let pools = json!({"shepherd_pool": [{"agent": "codex"}], "agent_pool": [{"agent": "codex"}]});
+    let (status, _) = call(
+        &state,
+        "token",
+        "PUT",
+        "/api/orchestrations/settings",
+        pools,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let mut body = routed_body("moved-1", "Add a retry to the upload and verify it");
+    body["asid"] = json!("s1");
+    let (status, answer) = call(&state, "token", "POST", "/api/orchestrations", body).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"]["code"], "lead_unavailable");
+    assert_eq!(run_count(&state).await, 0);
+    assert!(prompts.lock().unwrap().is_empty());
+    assert!(pool_prompts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_repeated_requirement_start_never_becomes_a_run() {
+    let state = state();
+    let mut lead = with_a_message(FakeAgent::new("opencode").with_sessions(&[("s1", 1)]), "s1");
+    lead.mcp = Some(Arc::new(Mutex::new(FakeMcp::default())));
+    let prompts = lead.prompts.clone();
+    state.agent_runtime.attach_for_test(lead.manager()).await;
+
+    let mut first = routed_body("run-1", "Add a retry to the upload and verify it");
+    first["asid"] = json!("s1");
+    let (status, run) = call(&state, "token", "POST", "/api/orchestrations", first).await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+
+    let mut more = routed_body("more-1", "Log every retry as well");
+    more["asid"] = json!("s1");
+    let (first_status, _) =
+        call(&state, "token", "POST", "/api/orchestrations", more.clone()).await;
+    // Work text in a session with an unfinished run: a requirement, no run.
+    assert_eq!(run_count(&state).await, 1);
+    let cancel = format!(
+        "/api/orchestrations/{}/cancel",
+        run["run"]["id"].as_str().unwrap()
+    );
+    let (status, _) = call(&state, "token", "POST", &cancel, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The run has finished; the repeat still goes to that run (whose kernel
+    // answers it), and never starts a new one.
+    let (status, again) = call(&state, "token", "POST", "/api/orchestrations", more.clone()).await;
+    assert_eq!(status, first_status, "{again}");
+    assert_ne!(again["routed"], "run", "{again}");
+    assert_eq!(run_count(&state).await, 1);
+    assert_eq!(prompts.lock().unwrap().len(), 1);
+
+    let mut changed = more;
+    changed["goal"] = json!("Log only failed retries");
+    let (status, answer) = call(&state, "token", "POST", "/api/orchestrations", changed).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"]["code"], "client_ref_conflict");
+    assert_eq!(run_count(&state).await, 1);
+}
+
+#[tokio::test]
+async fn a_repeated_plain_message_is_answered_plain_again() {
+    let state = state();
+    let mut lead = with_a_message(FakeAgent::new("opencode").with_sessions(&[("s1", 1)]), "s1");
+    lead.mcp = Some(Arc::new(Mutex::new(FakeMcp::default())));
+    state.agent_runtime.attach_for_test(lead.manager()).await;
+
+    let mut question = routed_body("ask-1", "what does this function do?");
+    question["asid"] = json!("s1");
+    let (_, answer) = call(
+        &state,
+        "token",
+        "POST",
+        "/api/orchestrations",
+        question.clone(),
+    )
+    .await;
+    assert_eq!(answer, json!({"routed": "plain"}));
+
+    // A run starts in the session; the repeat is still the plain message it
+    // was, not a requirement for that run.
+    let mut work = routed_body("run-1", "Add a retry to the upload and verify it");
+    work["asid"] = json!("s1");
+    let (status, run) = call(&state, "token", "POST", "/api/orchestrations", work).await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    let (status, again) = call(&state, "token", "POST", "/api/orchestrations", question).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again, json!({"routed": "plain"}));
+}
+
+#[test]
+fn a_request_is_work_whatever_it_ends_with() {
+    use crate::orchestration::intake::{classify, is_lightweight_query, Intake::Work};
+    for text in [
+        "Can you make the header bigger?",
+        "  could you rename foo to bar?",
+        "Please explain the cache layer?",
+        "WOULD YOU look at the flaky test?",
+    ] {
+        assert_eq!(classify(text), Work, "{text:?}");
+        assert!(!is_lightweight_query(text), "{text:?}");
     }
 }
