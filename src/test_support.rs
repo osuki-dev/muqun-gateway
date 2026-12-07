@@ -1280,6 +1280,32 @@ pub(crate) struct FakeAgent {
     /// An agent that gives a session MCP servers of its own (as the ACP
     /// drivers do): the `mcpServers` each scoped session was created with.
     pub scoped: Option<Arc<Mutex<Vec<serde_json::Value>>>>,
+    /// Refuse every prompt the way a real agent does at dispatch.
+    pub dispatch_error: Option<DispatchError>,
+}
+
+/// How a [`FakeAgent`] refuses a prompt.
+#[derive(Clone)]
+pub(crate) enum DispatchError {
+    /// The provider is out of quota, in the words providers use for it.
+    Quota,
+    /// The request failed, with the agent's own text.
+    Failure(String),
+    /// The agent is not available, with its own sentence (a sign-in refusal).
+    Unavailable(String),
+}
+
+impl DispatchError {
+    fn error(&self) -> agents::ports::agent::AgentError {
+        use agents::ports::agent::AgentError;
+        match self {
+            Self::Quota => AgentError::RequestFailed(
+                "429 Too Many Requests: usage limit reached for this plan".into(),
+            ),
+            Self::Failure(text) => AgentError::RequestFailed(text.clone()),
+            Self::Unavailable(sentence) => AgentError::NotAvailable(sentence.clone()),
+        }
+    }
 }
 
 /// Holds the first call named `call` inside the fake agent until
@@ -1357,7 +1383,14 @@ impl FakeAgent {
             reply_form_gone: false,
             account_limits: None,
             unsupported_find_files: false,
+            dispatch_error: None,
         }
+    }
+
+    /// An agent that refuses every prompt with `error`.
+    pub fn refusing_dispatch(mut self, error: DispatchError) -> Self {
+        self.dispatch_error = Some(error);
+        self
     }
 
     pub fn with_timeline(mut self, timeline: Vec<agents::domain::TimelineItem>) -> Self {
@@ -1657,7 +1690,10 @@ impl agents::ports::agent::AgentPort for FakeAgent {
             if let Some(gate) = &self.call_gate {
                 gate.pass("send_prompt").await;
             }
-            Ok(())
+            match &self.dispatch_error {
+                Some(error) => Err(error.error()),
+                None => Ok(()),
+            }
         })
     }
     fn revert_session<'a>(

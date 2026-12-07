@@ -508,6 +508,68 @@ async fn a_lead_taken_over_at_dispatch_is_the_one_the_request_names() {
     assert_eq!(view["request"]["variant"], "high");
 }
 
+/// The Lead the gateway picked runs out of quota at its first prompt: the
+/// run the store holds names the agent that took over, through the start
+/// route.
+#[tokio::test]
+async fn a_start_whose_lead_fails_over_at_dispatch_stores_the_lead_that_took_over() {
+    let state = state();
+    let mut exhausted =
+        FakeAgent::new("opencode").refusing_dispatch(crate::test_support::DispatchError::Quota);
+    exhausted.mcp = Some(Arc::new(Mutex::new(FakeMcp::default())));
+    let mut fallback = FakeAgent::new("codex");
+    fallback.mcp = Some(Arc::new(Mutex::new(FakeMcp::default())));
+    let taken = fallback.prompts.clone();
+    state
+        .agent_runtime
+        .attach_for_test(exhausted.manager())
+        .await;
+    state
+        .agent_runtime
+        .attach_for_test(fallback.manager())
+        .await;
+    let pools = json!({
+        "shepherd_pool": [
+            {"agent": "opencode", "model": "deepseek/deepseek-pro", "variant": "high"},
+            {"agent": "codex", "model": "openai/gpt-6", "variant": "medium", "machine": "server-1"},
+        ],
+        "agent_pool": [{"agent": "codex"}],
+    });
+    let (status, _) = call(
+        &state,
+        "token",
+        "PUT",
+        "/api/orchestrations/settings",
+        pools,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let body = routed_body("failover-1", "Add a retry to the upload and verify it");
+    let (status, answer) = call(&state, "token", "POST", "/api/orchestrations", body).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(taken.lock().unwrap().len(), 1, "{answer}");
+
+    let id = answer["run"]["id"].as_str().unwrap().to_owned();
+    let stored = crate::orchestration::store::read(&state.db, id)
+        .await
+        .unwrap()
+        .unwrap();
+    let request = serde_json::to_value(&stored).unwrap()["request"].clone();
+    assert_eq!(request["coordinator"], "codex", "{request}");
+    assert_eq!(request["model"], "openai/gpt-6");
+    assert_eq!(request["variant"], "medium");
+    assert_eq!(request["machine"], "server-1");
+    assert_eq!(
+        stored
+            .state
+            .active_coder
+            .as_ref()
+            .map(|lead| lead.agent.as_str()),
+        Some("codex")
+    );
+}
+
 #[tokio::test]
 async fn a_start_that_loses_the_reserve_race_keeps_its_record() {
     let state = state();

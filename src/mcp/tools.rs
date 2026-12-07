@@ -3066,7 +3066,7 @@ mod tests {
     use super::*;
     use crate::agents::domain::{AgentPart, TimelineItem, TimelineRole};
     use crate::mcp::tokens::TokenBinding;
-    use crate::test_support::{output_state, test_state, FakeAgent, FakeHerdr};
+    use crate::test_support::{output_state, test_state, DispatchError, FakeAgent, FakeHerdr};
 
     const ASID: &str = "opencode_new";
 
@@ -5304,17 +5304,31 @@ for line in sys.stdin:
             assert!(message.starts_with("opencode "), "{body}");
             assert!(message.contains("fake agent is down"), "{body}");
 
-            // The sign-in refusal an agent gives is passed on as it is.
+            // The sign-in refusal an agent gives at dispatch is passed on as it is.
             let sentence =
                 "Example is not signed in on this computer; run `example login` in a terminal";
             for refusal in [
-                AgentError::NotAvailable(sentence.into()),
-                AgentError::RequestFailed(format!(
+                DispatchError::Unavailable(sentence.into()),
+                DispatchError::Failure(format!(
                     "Example ACP request rejected (code -32000): {sentence}"
                 )),
             ] {
-                let (error, _, body) = answer(Ok(delegate_error(Some("example"), refusal.into())));
-                assert!(error);
+                let state = test_state("admin", Vec::new());
+                state
+                    .agent_runtime
+                    .attach_for_test(
+                        FakeAgent::new("opencode")
+                            .refusing_dispatch(refusal)
+                            .manager(),
+                    )
+                    .await;
+                let mcp = MuqunMcp::new(state, session("%1"));
+                let args = DelegateArgs {
+                    agent_id: Some("opencode".into()),
+                    ..goal("fix the build")
+                };
+                let (error, _, body) = answer(mcp.tasks_delegate(Parameters(args)).await);
+                assert!(error, "{body}");
                 assert_eq!(body["error"], "agent_unavailable", "{body}");
                 assert_eq!(body["message"], sentence, "{body}");
             }
