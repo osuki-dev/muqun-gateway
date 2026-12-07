@@ -250,13 +250,17 @@ fn pipeline_rail(
                                     },
                                 ))
                                 .child(
-                                    text(format!("Bot · {sub_agent_name} · {}", sub.title))
-                                        .font(k.ty.small_medium)
-                                        .color(k.c.text_base)
-                                        .single_line()
-                                        .truncate()
-                                        .grow(1.0)
-                                        .min_w(0.0),
+                                    text(format!(
+                                        "{} · {sub_agent_name} · {}",
+                                        tr_ref(language, "Bot"),
+                                        sub.title
+                                    ))
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_base)
+                                    .single_line()
+                                    .truncate()
+                                    .grow(1.0)
+                                    .min_w(0.0),
                                 ),
                         )
                         .child(
