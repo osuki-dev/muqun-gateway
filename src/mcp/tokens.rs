@@ -48,6 +48,15 @@ pub(crate) enum TokenBinding {
     Task {
         task_id: String,
     },
+    /// One attempt at one task of an orchestration run (`mcp::run_tokens`).
+    /// `role` is a `kernel::types::Role` in its wire spelling.
+    Run {
+        run_id: String,
+        task_id: String,
+        attempt: u32,
+        role: String,
+        agent_id: String,
+    },
 }
 
 impl TokenBinding {
@@ -60,6 +69,21 @@ impl TokenBinding {
             Self::Agent { agent_id } => format!("agent:{agent_id}"),
             Self::Runtime { agent_id } => format!("runtime:{agent_id}"),
             Self::Task { task_id } => format!("task:{task_id}"),
+            // Every attempt of a run's Lead owns what the Lead created, so a
+            // Lead that takes over can read and steer its predecessor's
+            // tasks. Any other role owns what its own task created.
+            Self::Run {
+                run_id,
+                task_id,
+                role,
+                ..
+            } => {
+                if role == "lead" {
+                    format!("run:{run_id}")
+                } else {
+                    format!("task:{task_id}")
+                }
+            }
         }
     }
 }

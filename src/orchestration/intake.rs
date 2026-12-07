@@ -1,3 +1,18 @@
+//! What a message to the Lead is: work for a run, or conversation.
+#![allow(dead_code)]
+
+/// How a message is routed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Intake {
+    Work,
+    Conversational,
+}
+
+/// Stub until the `intake` track: everything is work.
+pub(crate) fn classify(_text: &str) -> Intake {
+    Intake::Work
+}
+
 /// Detect clearly lightweight conversational / read-only prompts so we avoid
 /// burning extra review tokens on pure questions.
 pub fn is_lightweight_query(goal: &str) -> bool {

@@ -579,6 +579,7 @@ mod tests {
                 health: "exhausted".into(),
                 reason: Some("rate limit".into()),
                 remaining_pct: Some(0),
+                resets_at_ms: None,
             },
             CandidateStatus {
                 spec: ReviewerSpec {
@@ -590,6 +591,7 @@ mod tests {
                 health: "healthy".into(),
                 reason: None,
                 remaining_pct: Some(85),
+                resets_at_ms: None,
             },
             CandidateStatus {
                 spec: ReviewerSpec {
@@ -601,6 +603,7 @@ mod tests {
                 health: "healthy".into(),
                 reason: None,
                 remaining_pct: Some(4),
+                resets_at_ms: None,
             },
         ];
         let text = format_advisor_coordinator_instruction(&candidates, None);

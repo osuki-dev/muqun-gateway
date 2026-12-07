@@ -131,6 +131,16 @@ pub(super) async fn commit(
     .await
 }
 
+/// File the run's root task under the run (`tasks.run_id`), unless it
+/// already belongs to one. Tasks started from it inherit the run.
+fn bind_root(tx: &rusqlite::Transaction<'_>, run_id: &str, task_id: &str) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE tasks SET run_id=?1 WHERE id=?2 AND run_id IS NULL",
+        params![run_id, task_id],
+    )?;
+    Ok(())
+}
+
 /// Bind the run to its root task. Returns the revision this assigned.
 pub(super) async fn set_task_id(
     db: &SqliteStore,
@@ -143,6 +153,7 @@ pub(super) async fn set_task_id(
             "UPDATE orchestration_runs SET task_id=?2 WHERE id=?1",
             params![id, task_id],
         )?;
+        bind_root(&tx, &id, &task_id)?;
         let rev = next_revision(&tx, &id, "task_bound")?;
         tx.commit()?;
         Ok(rev)
@@ -276,6 +287,7 @@ pub(super) async fn recover(db: &SqliteStore, run: Run) -> anyhow::Result<Run> {
                     params![run.id, task],
                 )? == 1
                 {
+                    bind_root(&tx, &run.id, task)?;
                     run.rev = next_revision(&tx, &run.id, "task_bound")?;
                 }
                 tx.commit()?;

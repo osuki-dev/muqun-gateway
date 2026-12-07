@@ -277,6 +277,7 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
             crate::orchestration::events::CAPACITY,
         )
         .0,
+        orchestration_kernel: Default::default(),
         home_overview: Default::default(),
         search,
         #[cfg(test)]
@@ -332,6 +333,7 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
     let app = crate::tasks::routes::mount(app);
     let app = crate::orchestration::mount(app);
     crate::orchestration::spawn_reconciler(state.clone());
+    crate::orchestration::kernel::spawn(state.clone());
     let app = crate::search::routes::mount(app);
     let app = if state.config.mcp.enabled {
         crate::mcp::mount(app)

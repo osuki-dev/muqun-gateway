@@ -793,6 +793,9 @@ fn session_uses_underscore_tool_names(session: &AssistantSession) -> bool {
         }
         crate::mcp::tokens::TokenBinding::Pane { .. }
         | crate::mcp::tokens::TokenBinding::Task { .. } => false,
+        crate::mcp::tokens::TokenBinding::Run { agent_id, .. } => {
+            agent_uses_underscore_tool_names(agent_id)
+        }
     }
 }
 
@@ -2382,7 +2385,8 @@ async fn task_of(
         } => state.tasks.open_task_of_pane(session_id, pane_id).await,
         crate::mcp::tokens::TokenBinding::Agent { .. }
         | crate::mcp::tokens::TokenBinding::Runtime { .. } => None,
-        crate::mcp::tokens::TokenBinding::Task { task_id } => {
+        crate::mcp::tokens::TokenBinding::Task { task_id }
+        | crate::mcp::tokens::TokenBinding::Run { task_id, .. } => {
             super::issue::task_authority(state, task_id)
                 .await
                 .ok()
@@ -2410,7 +2414,8 @@ pub(crate) async fn started_for_task(state: &AppState, session: &AssistantSessio
         } => state.tasks.open_task_in_pane(session_id, pane_id).await,
         crate::mcp::tokens::TokenBinding::Agent { .. }
         | crate::mcp::tokens::TokenBinding::Runtime { .. } => false,
-        crate::mcp::tokens::TokenBinding::Task { task_id } => {
+        crate::mcp::tokens::TokenBinding::Task { task_id }
+        | crate::mcp::tokens::TokenBinding::Run { task_id, .. } => {
             super::issue::task_authority(state, task_id)
                 .await
                 .ok()
