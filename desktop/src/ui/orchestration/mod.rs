@@ -33,6 +33,7 @@ use super::{art, icons, model_picker, parts, timeline, AdoptionRead, SettingsTab
 mod actions;
 mod banner;
 mod bots;
+mod bots_view;
 mod composer_bar;
 mod control;
 mod detail;

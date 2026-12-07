@@ -86,6 +86,8 @@ pub struct Bots {
     pub tickets: HashMap<u64, (String, BotTicket)>,
     /// Settings edits this computer's (`SETTINGS_GATEWAY`) Bots.
     pub draft: Option<Draft>,
+    /// Where a keystroke lands when the draft closed before it arrived.
+    pub spare: TextEdit,
 }
 
 fn send_call(
@@ -227,7 +229,7 @@ fn on_saved(
                         upsert(s, computer, bot);
                     }
                 }
-                if draft_for(s, id).is_some() {
+                if draft_for(s, id).is_some_and(|d| d.saving) {
                     s.orchestration.bots.draft = None;
                 }
                 return;
@@ -241,7 +243,8 @@ fn on_saved(
             upsert(s, computer, stored);
         }
     }
-    if let Some(draft) = draft_for(s, id) {
+    // A draft cancelled and opened again while the save was out is a new one.
+    if let Some(draft) = draft_for(s, id).filter(|d| d.saving) {
         draft.saving = false;
         draft.error = Some(error);
         if stored_rev.is_some() {
@@ -323,7 +326,6 @@ pub(super) fn on_answer(
 }
 
 /// Open the editor for a new Bot.
-#[allow(dead_code)] // called from bots_view (next commit)
 pub(super) fn begin_new(s: &mut UiState) {
     s.orchestration.bots.draft = Some(Draft {
         id: None,
@@ -338,7 +340,6 @@ pub(super) fn begin_new(s: &mut UiState) {
 }
 
 /// Open the editor on this computer's Bot `id`.
-#[allow(dead_code)] // called from bots_view (next commit)
 pub(super) fn begin_edit(s: &mut UiState, id: &str) {
     let Some(bot) = listed(s, SETTINGS_GATEWAY).iter().find(|b| b.id == id) else {
         return;
@@ -356,13 +357,11 @@ pub(super) fn begin_edit(s: &mut UiState, id: &str) {
 }
 
 /// Whether the draft can be sent: a name and a model, and nothing in flight.
-#[allow(dead_code)] // called from bots_view (next commit)
 pub(super) fn can_save(draft: &Draft) -> bool {
     !draft.saving && !draft.name.text.trim().is_empty() && draft.spec.is_some()
 }
 
 /// Send the draft: a new Bot, or the edit on the revision it was based on.
-#[allow(dead_code)] // called from bots_view (next commit)
 pub(super) fn save(s: &mut UiState) {
     let Some(draft) = s.orchestration.bots.draft.as_mut() else {
         return;
@@ -377,6 +376,7 @@ pub(super) fn save(s: &mut UiState) {
         "fallback": draft.fallback,
     });
     draft.saving = true;
+    draft.error = None;
     let (kind, method, path) = match (draft.id.clone(), draft.base_rev) {
         (Some(id), base_rev) => {
             body["base_rev"] = serde_json::json!(base_rev);
@@ -389,7 +389,6 @@ pub(super) fn save(s: &mut UiState) {
 }
 
 /// Delete this computer's Bot `id`, on the revision shown.
-#[allow(dead_code)] // called from bots_view (next commit)
 pub(super) fn delete(s: &mut UiState, id: &str) {
     let Some(rev) = listed(s, SETTINGS_GATEWAY)
         .iter()
@@ -418,9 +417,23 @@ pub(super) fn delete(s: &mut UiState, id: &str) {
 }
 
 /// Close the editor without saving.
-#[allow(dead_code)] // called from bots_view (next commit)
 pub(super) fn cancel(s: &mut UiState) {
     s.orchestration.bots.draft = None;
+    if matches!(&s.menu, Some(OpenMenu::Setting(key)) if key.starts_with("bot-")) {
+        s.menu = None;
+    }
+}
+
+/// A Bot's model as a pool entry, for the model picker and its labels.
+pub(super) fn spec_role(spec: &MaoBotSpec) -> Option<MaoRoleConfig> {
+    let value = serde_json::to_value(spec).ok()?;
+    parse_role_slice_json(std::slice::from_ref(&value)).pop()
+}
+
+/// A pool entry (what the model picker gives) as a Bot's model.
+pub(super) fn role_spec(role: &MaoRoleConfig) -> Option<MaoBotSpec> {
+    let value = build_role_slice_json(std::slice::from_ref(role)).pop()?;
+    serde_json::from_value(value).ok()
 }
 
 #[cfg(test)]
