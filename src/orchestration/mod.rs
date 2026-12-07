@@ -1,7 +1,10 @@
 //! Goal-driven coordination over the existing task runtime. The coordinator
 //! chooses its own work; execution observations never imply accepted quality.
 mod attention;
+mod candidates;
 pub(crate) mod events;
+mod intake;
+mod locks;
 pub mod router;
 mod routes;
 pub(crate) mod settings;
