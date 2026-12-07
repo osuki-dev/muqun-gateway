@@ -16,7 +16,9 @@
 //! The person's repository is not changed: the checks build their tree in a
 //! temporary index (in a `muqun-git.*` temporary directory removed on exit by a
 //! trap), never write the real index (`GIT_OPTIONAL_LOCKS=0`), and move no branch,
-//! HEAD or stash. Every git call runs with hooks and fsmonitor off. The person's
+//! HEAD or stash. Every git call (in nested repositories too) runs through one
+//! wrapper: inherited `GIT_*` cleared, no system or global config, no global
+//! attributes file, hooks and fsmonitor off, no optional locks, no pager. The person's
 //! clean filters (for example large-file filters) still run during `git add`, as for
 //! any `git add`. The checks may add blob, tree and (for a snapshot) commit objects
 //! to the object store, unreferenced.
@@ -112,13 +114,15 @@ async fn run_local(cwd: &str, script: &str, env: &[(String, String)]) -> anyhow:
 /// optional index writes, `g` = git with hooks and fsmonitor off, run from the top
 /// of the work tree, then the first line.
 const PRELUDE: &str = r#"set -u
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR GIT_NAMESPACE
+for v in $(env | sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 LC_ALL=C; export LC_ALL
-GIT_OPTIONAL_LOCKS=0; export GIT_OPTIONAL_LOCKS
-GIT_TERMINAL_PROMPT=0; export GIT_TERMINAL_PROMPT
-g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+GIT_CONFIG_NOSYSTEM=1; GIT_CONFIG_GLOBAL=/dev/null; GIT_OPTIONAL_LOCKS=0
+GIT_TERMINAL_PROMPT=0; GIT_PAGER=cat
+export GIT_CONFIG_NOSYSTEM GIT_CONFIG_GLOBAL GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT GIT_PAGER
+g() { git --no-pager --no-optional-locks -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null "$@"; }
 top=$(g rev-parse --show-toplevel) || exit 3
 cd "$top" || exit 3
+topr=$(pwd -P) || exit 3
 printf '__begin__ %s\n' "$nonce"
 "#;
 
@@ -152,7 +156,10 @@ base=$full
 /// For every gitlink in the temporary tree (a submodule or an embedded repository):
 /// its HEAD and a hash of its `git status --porcelain=v1 -z`, hashed together. A
 /// gitlink whose directory has no `.git` (not checked out) counts as absent. More
-/// than 32, a name git has to quote, or one that cannot be read stops the script.
+/// than 32, a name git has to quote, one whose git directory (a `.git` directory, or
+/// the target of a `gitdir:` file) lies outside the work tree, or one that cannot be
+/// read stops the script. Nested calls use the same `g` wrapper and environment as
+/// the top-level ones.
 const FINGERPRINT: &str = r#"g -c core.quotePath=false ls-files -s > "$tmpd/ls" || exit 5
 awk 'substr($0, 1, 7) == "160000 "' "$tmpd/ls" > "$tmpd/links" || exit 5
 tab=$(printf '\t')
@@ -167,6 +174,16 @@ while IFS= read -r line; do
     printf 'absent %s\n' "$p" >> "$tmpd/nested" || exit 9
     continue
   fi
+  if [ -d "$p/.git" ] && [ ! -L "$p/.git" ]; then
+    gd=$p/.git
+  else
+    first=
+    IFS= read -r first < "$p/.git" || [ -n "$first" ] || exit 9
+    case "$first" in 'gitdir: '?*) gd=${first#gitdir: } ;; *) exit 9 ;; esac
+    case "$gd" in /*) ;; *) gd=$p/$gd ;; esac
+  fi
+  gdr=$(cd "$gd" && pwd -P) || exit 9
+  case "$gdr" in "$topr"/*) ;; *) exit 9 ;; esac
   nhead=$(unset GIT_INDEX_FILE; g -C "$p" rev-parse -q --verify --end-of-options 'HEAD^{commit}') || exit 9
   (unset GIT_INDEX_FILE; g -C "$p" status --porcelain=v1 -z) > "$tmpd/st" || exit 9
   nst=$(g hash-object --no-filters --stdin < "$tmpd/st") || exit 9
@@ -668,6 +685,58 @@ mod tests {
         assert!(fingerprint(sh, repo.cwd()).await.is_some());
         repo.nested("many/r32");
         assert_eq!(fingerprint(sh, repo.cwd()).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_nested_repository_whose_git_directory_lies_outside_is_unreadable() {
+        // A `gitdir:` file pointing inside the work tree, as a submodule has, is read.
+        let repo = Repo::new();
+        let inner = repo.nested("inner");
+        let modules = repo.root.join(".git/modules");
+        std::fs::create_dir_all(&modules).unwrap();
+        std::fs::rename(inner.join(".git"), modules.join("inner")).unwrap();
+        std::fs::write(inner.join(".git"), "gitdir: ../.git/modules/inner\n").unwrap();
+        assert!(fingerprint(&repo.shell, repo.cwd()).await.is_some());
+
+        // One pointing outside it makes the whole fingerprint unknown.
+        let outside = tempfile::tempdir().unwrap();
+        let other = repo.nested("moved");
+        std::fs::rename(other.join(".git"), outside.path().join("git")).unwrap();
+        let target = outside.path().join("git");
+        std::fs::write(
+            other.join(".git"),
+            format!("gitdir: {}\n", target.display()),
+        )
+        .unwrap();
+        assert_eq!(fingerprint(&repo.shell, repo.cwd()).await, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_nested_repository_runs_no_command_from_its_own_config() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = Repo::new();
+        let nested = repo.nested("lib");
+        let marker = repo.home.path().join("fsmonitor-ran");
+        let command = repo.home.path().join("fsmonitor.sh");
+        std::fs::write(
+            &command,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o755)).unwrap();
+        repo.git_at(
+            &nested,
+            &["config", "core.fsmonitor", command.to_str().unwrap()],
+        );
+        // The command is live: a plain status in the nested repository runs it.
+        repo.git_at(&nested, &["status", "--porcelain"]);
+        assert!(marker.exists());
+        std::fs::remove_file(&marker).unwrap();
+
+        assert!(fingerprint(&repo.shell, repo.cwd()).await.is_some());
+        assert!(!marker.exists());
     }
 
     #[tokio::test]
