@@ -25,6 +25,7 @@ fn info(asid: &str, agent: &str, status: &str, dir: &str, age: u64) -> AgentSess
     serde_json::from_value(json!({
         "asid": asid, "agent_id": agent, "title": format!("Session {asid}"), "status": status,
         "directory": dir, "updated_ms": super::now_ms() - age,
+        "model": { "provider_id": "provider", "model_id": "model-large", "variant": "medium" },
     }))
     .expect("session")
 }
