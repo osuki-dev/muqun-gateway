@@ -234,6 +234,75 @@ fn rich(cx: &Tcx, id: &str, body: &str) -> El {
     block
 }
 
+/// A person's words as Markdown that draws them literally: every ASCII
+/// punctuation mark is escaped (so `__version__` stays as typed and no line
+/// becomes a heading, list or quote), each line break is a hard break, and
+/// leading indentation is kept as no-break spaces instead of turning into an
+/// indented code block. Inline code spans stay code, and bare URLs still
+/// autolink, since links are found in the parsed text.
+fn literal_prose(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = String::with_capacity(text.len() * 2);
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim().is_empty() {
+            out.push('\n');
+            continue;
+        }
+        let body = line.trim_start_matches([' ', '\t']);
+        for c in line[..line.len() - body.len()].chars() {
+            let width = if c == '\t' { 4 } else { 1 };
+            out.extend(std::iter::repeat_n('\u{a0}', width));
+        }
+        escape_line(body, &mut out);
+        // A trailing backslash is a hard break, except at a paragraph's end.
+        if lines.get(i + 1).is_some_and(|next| !next.trim().is_empty()) {
+            out.push('\\');
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Escapes one line's punctuation, copying closed inline code spans verbatim.
+fn escape_line(line: &str, out: &mut String) {
+    let mut rest = line;
+    while let Some(c) = rest.chars().next() {
+        if c == '`' {
+            let run = rest.len() - rest.trim_start_matches('`').len();
+            if let Some(end) = closing_ticks(&rest[run..], run) {
+                let span = run + end + run;
+                out.push_str(&rest[..span]);
+                rest = &rest[span..];
+            } else {
+                for _ in 0..run {
+                    out.push_str("\\`");
+                }
+                rest = &rest[run..];
+            }
+            continue;
+        }
+        if c.is_ascii_punctuation() {
+            out.push('\\');
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+}
+
+/// Where a run of exactly `run` backticks starts in `after`, if one does.
+fn closing_ticks(after: &str, run: usize) -> Option<usize> {
+    let mut at = 0;
+    while let Some(found) = after[at..].find('`') {
+        let start = at + found;
+        let len = after[start..].len() - after[start..].trim_start_matches('`').len();
+        if len == run {
+            return Some(start);
+        }
+        at = start + len;
+    }
+    None
+}
+
 /// Drop Codex-style `[Image #N]` tokens once the real pictures are shown.
 pub fn strip_image_placeholders(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -494,9 +563,33 @@ pub fn text_parts(cx: &Tcx, item: &TimelineItem) -> (String, Option<El>) {
     )
 }
 
-/// Rendered text with the rich-note check, for callers outside this module.
+/// A person's own words, as the bubble draws them (its only callers are the
+/// person's bubble and its echo): plain text with line breaks, links and
+/// inline code kept, and pasted code fences as code cards. Nothing else is
+/// read as Markdown, so `__version__` stays as typed.
 pub fn rich_text(cx: &Tcx, id: &str, body: &str) -> El {
-    rich(cx, id, body)
+    person(cx, id, body)
+}
+
+fn person(cx: &Tcx, id: &str, body: &str) -> El {
+    let segments = parse_code_segments(body);
+    if let [Segment::Prose(text)] = segments.as_slice() {
+        return prose(cx, id, &literal_prose(text));
+    }
+    let mut block = col().key(format!("rich-{id}")).w_full().gap(4.0);
+    for (i, seg) in segments.into_iter().enumerate() {
+        match seg {
+            Segment::Prose(text) => {
+                if !text.trim().is_empty() {
+                    block = block.child(prose(cx, &format!("{id}-p{i}"), &literal_prose(&text)));
+                }
+            }
+            Segment::Code { lang, code } => {
+                block = block.child(render_code_card(cx, id, i, &lang, &code));
+            }
+        }
+    }
+    block
 }
 
 pub fn part(cx: &Tcx, item: &TimelineItem) -> El {
@@ -508,7 +601,9 @@ pub fn part(cx: &Tcx, item: &TimelineItem) -> El {
             // (App MessageAttachments).
             let (body, gallery) = text_parts(cx, item);
             let mut block = col().key(format!("text-{id}")).gap(8.0).w_full();
-            if !body.is_empty() {
+            if item.role == muqun_gateway::agents::TimelineRole::User && !body.is_empty() {
+                block = block.child(person(cx, id, &body));
+            } else if !body.is_empty() {
                 block = block.child(rich(cx, id, &body));
             }
             if let Some(g) = gallery {
@@ -616,8 +711,8 @@ pub fn part(cx: &Tcx, item: &TimelineItem) -> El {
 #[cfg(test)]
 mod tests {
     use super::{
-        looks_like_note, parse_code_segments, strip_image_placeholders, strip_markdown_images,
-        Segment,
+        literal_prose, looks_like_note, parse_code_segments, strip_image_placeholders,
+        strip_markdown_images, Segment,
     };
 
     #[test]
@@ -734,6 +829,58 @@ mod tests {
         let text = "Use `cargo test` to run tests and ``let x = 1`` in code.";
         let segments = parse_code_segments(text);
         assert_eq!(segments, vec![Segment::Prose(text.to_string())]);
+    }
+
+    #[test]
+    fn a_persons_message_keeps_underscores_and_asterisks() {
+        use rune_kit::markdown::{parse, Block, Style};
+        let typed = "check __version__ and **this** or *that* ~~not~~\n\
+                     # not a heading\n\
+                     - not a list\n\
+                     1. not numbered\n\
+                     > not a quote\n\
+                     \x20   four spaces in\n\
+                     costs $5 and $6, <b>tag</b> &amp; a\\b\n\
+                     call f(x) and g(y), see [1] and [2], $x$ and \\(y\\) :smile:\n\
+                     see https://example.com/a_b_c and `x_y`";
+        // What the bubble draws: the same words, line for line, with the
+        // indentation kept as no-break spaces.
+        let want = typed
+            .replace("    four", "\u{a0}\u{a0}\u{a0}\u{a0}four")
+            .replace('`', "");
+        let blocks = parse(&literal_prose(typed));
+        let [Block::Para(inline)] = blocks.as_slice() else {
+            panic!("one plain paragraph, got {blocks:?}");
+        };
+        // Inline code is padded and isolated by the renderer; the words are the same.
+        let shown: String = inline
+            .text
+            .chars()
+            .filter(|c| !matches!(c, '\u{202f}' | '\u{2066}' | '\u{2069}'))
+            .collect();
+        assert_eq!(shown, want);
+        let styles: Vec<Style> = inline.spans.iter().map(|s| s.2).collect();
+        assert!(
+            styles
+                .iter()
+                .all(|s| matches!(s, Style::Link | Style::Code | Style::CodePad)),
+            "no emphasis, strike or math: {styles:?}"
+        );
+        let url = "https://example.com/a_b_c";
+        let at = inline.text.find(url).unwrap();
+        assert!(
+            inline
+                .links
+                .iter()
+                .any(|(a, b, dest)| (*a, *b) == (at, at + url.len()) && dest == url),
+            "the link stays clickable: {:?}",
+            inline.links
+        );
+        let code = inline.text.find("x_y").unwrap();
+        assert!(inline
+            .spans
+            .iter()
+            .any(|&(a, b, s)| s == Style::Code && (a, b) == (code, code + 3)));
     }
 
     #[test]

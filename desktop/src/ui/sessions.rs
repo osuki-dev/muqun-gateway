@@ -1120,6 +1120,41 @@ fn session_row(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComputerLink {
+    Online,
+    Offline,
+    /// Paired, but nothing in memory says whether it answers.
+    Paired,
+}
+
+/// How a computer's link is doing, from state already in memory (no read):
+/// the Desktop's own connection to it first (a computer still connecting is
+/// `Paired`, not `Online`), then the gateway's peer list for a computer the
+/// Desktop has no connection to.
+fn computer_link(s: &UiState, id: &str) -> ComputerLink {
+    use crate::model::fleet_attention::LinkState;
+    let local = matches!(id, "local" | "self");
+    let key = if local { "local" } else { id };
+    let shown = s.current_computer() == key;
+    if shown && s.hub_down.is_some() {
+        return ComputerLink::Offline;
+    }
+    let own = s.is_computer_paired(key) && !s.forgotten_computers.contains(key);
+    match s.computer_links.get(key).filter(|_| own) {
+        Some(LinkState::Up) => return ComputerLink::Online,
+        Some(LinkState::Down) => return ComputerLink::Offline,
+        Some(LinkState::Connecting) => return ComputerLink::Paired,
+        None => {}
+    }
+    match s.peer_by_id(id).map(|p| p.reachable) {
+        Some(true) => ComputerLink::Online,
+        Some(false) => ComputerLink::Offline,
+        None if local => ComputerLink::Online,
+        None => ComputerLink::Paired,
+    }
+}
+
 fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     let language = s.cfg.general.language;
     let scope = s.sidebar_computer();
@@ -1127,16 +1162,25 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
 
     let (glyph, status, status_color) = match scope {
         "all" => (&super::parts::glyphs::NETWORK, "Fleet", k.c.text_accent),
-        "local" | "self" => (
-            &super::parts::glyphs::COMPUTER,
-            "This computer",
-            k.c.success.fg,
-        ),
+        "local" | "self" => match computer_link(s, "local") {
+            ComputerLink::Offline => (&super::parts::glyphs::COMPUTER, "Offline", k.c.warning.fg),
+            // Still connecting to this computer's own gateway.
+            ComputerLink::Paired => (
+                &super::parts::glyphs::COMPUTER,
+                "This computer",
+                k.c.icon_muted,
+            ),
+            ComputerLink::Online => (
+                &super::parts::glyphs::COMPUTER,
+                "This computer",
+                k.c.success.fg,
+            ),
+        },
         _ => {
-            let (label, color) = match s.peer_by_id(scope).map(|p| p.reachable) {
-                Some(true) => ("Online", k.c.success.fg),
-                Some(false) => ("Offline", k.c.warning.fg),
-                None => ("Paired", k.c.icon_muted),
+            let (label, color) = match computer_link(s, scope) {
+                ComputerLink::Online => ("Online", k.c.success.fg),
+                ComputerLink::Offline => ("Offline", k.c.warning.fg),
+                ComputerLink::Paired => ("Paired", k.c.icon_muted),
             };
             (&super::parts::glyphs::COMPUTER, label, color)
         }
@@ -1222,7 +1266,7 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             continue;
         }
         let is_selected = scope == cid || (scope == "local" && cid == "self");
-        let reachable = comp.reachable;
+        let link = computer_link(s, &cid);
         let is_paired = s.is_computer_paired(&cid);
 
         let local = matches!(cid.as_str(), "local" | "self");
@@ -1230,25 +1274,23 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         if !observed && !is_paired {
             continue;
         }
-        let desc = if !observed {
-            super::copy::tr(language, "Paired")
-        } else if !reachable {
+        let desc = if link == ComputerLink::Offline {
             super::copy::tr(language, "Offline")
+        } else if local {
+            super::copy::tr(language, "This computer")
+        } else if link == ComputerLink::Paired {
+            super::copy::tr(language, "Paired")
         } else if !is_paired {
             super::copy::tr(language, "Unpaired · Click to link")
-        } else if cid == "local" || cid == "self" {
-            super::copy::tr(language, "This computer")
         } else {
             super::copy::tr(language, "Online")
         };
 
         let target_id = cid.clone();
-        let status_color = if !observed {
-            k.c.icon_muted
-        } else if reachable {
-            k.c.success.fg
-        } else {
-            k.c.warning.fg
+        let status_color = match link {
+            ComputerLink::Paired => k.c.icon_muted,
+            ComputerLink::Online => k.c.success.fg,
+            ComputerLink::Offline => k.c.warning.fg,
         };
 
         menu = menu.item(
@@ -1845,6 +1887,62 @@ mod tests {
             s.session_by_id("codex-busy").is_some(),
             "working Codex session must survive a partial AgentSessions refresh"
         );
+    }
+
+    #[test]
+    fn the_chooser_tells_a_connected_from_an_unreachable_computer() {
+        use crate::model::fleet_attention::LinkState;
+        use crate::model::inbox::Update;
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        for (id, name) in [("srv-mini", "mini"), ("srv-lab", "lab")] {
+            s.cfg.computers.insert(
+                id.into(),
+                crate::config::ComputerProfile {
+                    name: name.into(),
+                    url: Some(format!("https://{name}.example")),
+                    token: Some("t".into()),
+                    ..Default::default()
+                },
+            );
+        }
+        let link = |computer: &str, state| Update::FleetLink {
+            computer: computer.into(),
+            state,
+        };
+        s.switch_computer("srv-mini".into());
+        s.apply_updates(vec![
+            link("srv-mini", LinkState::Up),
+            link("srv-lab", LinkState::Down),
+        ]);
+        assert_eq!(computer_link(&s, "srv-mini"), ComputerLink::Online);
+        // A computer that is not the shown one has its own connection.
+        assert_eq!(computer_link(&s, "srv-lab"), ComputerLink::Offline);
+        s.apply_updates(vec![Update::HubLink(Some("connection refused".into()))]);
+        assert_eq!(computer_link(&s, "srv-mini"), ComputerLink::Offline);
+
+        // Just switched: still connecting is not Online, until it is up.
+        s.apply_updates(vec![link("srv-lab", LinkState::Connecting)]);
+        s.switch_computer("srv-lab".into());
+        assert_eq!(computer_link(&s, "srv-lab"), ComputerLink::Paired);
+        s.apply_updates(vec![link("srv-lab", LinkState::Up)]);
+        assert_eq!(computer_link(&s, "srv-lab"), ComputerLink::Online);
+
+        // Forgotten while the gateway still sees it as an unreachable peer:
+        // neither its old link nor a late one hides what the peer list says.
+        s.peers = vec![crate::hub::PeerMention {
+            server_id: "srv-lab".into(),
+            name: "lab".into(),
+            reachable: false,
+            revoked: false,
+            current: false,
+            url: None,
+            machine_id: Some("srv-lab".into()),
+        }];
+        s.forget_computer("srv-lab");
+        assert_eq!(computer_link(&s, "srv-lab"), ComputerLink::Offline);
+        s.apply_updates(vec![link("srv-lab", LinkState::Up)]);
+        assert_eq!(computer_link(&s, "srv-lab"), ComputerLink::Offline);
     }
 
     #[test]

@@ -361,6 +361,11 @@ pub enum Update {
         computer: String,
         sessions: Vec<AgentSessionInfo>,
     },
+    /// The Desktop's own connection to one computer of the fleet changed.
+    FleetLink {
+        computer: String,
+        state: super::fleet_attention::LinkState,
+    },
     /// Dictation's progress (`model/voice.rs`).
     Voice(super::voice::VoiceEvent),
     /// Probed status of the plugin runtime (`bun`).
@@ -528,6 +533,7 @@ impl Inbox {
                 | Update::FleetAttention(_)
                 | Update::FleetAttentionUnavailable(_)
                 | Update::FleetSessions { .. }
+                | Update::FleetLink { .. }
                 | Update::Theme(_)
                 | Update::Voice(_)
                 | Update::Storage(_)

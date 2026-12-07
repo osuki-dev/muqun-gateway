@@ -26,6 +26,76 @@ impl Pending {
     }
 }
 
+/// How the Desktop's own connection to one computer is doing, as its hub
+/// already knows it: `Connecting` until the event socket is first up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkState {
+    Connecting,
+    Up,
+    Down,
+}
+
+/// The next change of a hub's link watch; pending forever without one.
+async fn link_changed(
+    link: &mut Option<tokio::sync::watch::Receiver<Option<String>>>,
+) -> Option<LinkState> {
+    let Some(rx) = link.as_mut() else {
+        return std::future::pending().await;
+    };
+    if rx.changed().await.is_err() {
+        *link = None;
+        return None;
+    }
+    Some(match *rx.borrow_and_update() {
+        Some(_) => LinkState::Down,
+        None => LinkState::Up,
+    })
+}
+
+/// What a fleet watch pushes about one computer's link: the start state,
+/// then only changes. `None` from each step means nothing to push.
+#[derive(Default)]
+struct LinkTracker {
+    state: Option<LinkState>,
+}
+
+impl LinkTracker {
+    /// The start state, from the link's current value: `Connecting` until it
+    /// has been up, `Down` when it already reports why it is not.
+    fn start(
+        &mut self,
+        link: &mut Option<tokio::sync::watch::Receiver<Option<String>>>,
+    ) -> Option<LinkState> {
+        self.state = link.as_mut().map(|rx| match *rx.borrow_and_update() {
+            Some(_) => LinkState::Down,
+            None => LinkState::Connecting,
+        });
+        self.state
+    }
+
+    fn update(&mut self, next: LinkState) -> Option<LinkState> {
+        (self.state.is_some() && self.state != Some(next)).then(|| {
+            self.state = Some(next);
+            next
+        })
+    }
+
+    /// The event socket said it connected.
+    fn connected(&mut self) -> Option<LinkState> {
+        self.update(LinkState::Up)
+    }
+
+    /// The computer answered a read: a link still connecting is up; a link
+    /// reported down stays down until the link itself says otherwise.
+    fn answered(&mut self) -> Option<LinkState> {
+        if self.state == Some(LinkState::Connecting) {
+            self.update(LinkState::Up)
+        } else {
+            None
+        }
+    }
+}
+
 pub fn notice_key(computer: &str, asid: &str) -> String {
     serde_json::to_string(&(computer, asid)).unwrap()
 }
@@ -459,6 +529,18 @@ async fn watch(
     ephemeral: Arc<Mutex<super::projection::EphemeralSessions>>,
 ) {
     let mut events = hub.events();
+    // The link is pushed only when it changes; nothing here reads the network.
+    let mut link = hub.link();
+    let mut tracker = LinkTracker::default();
+    let push_link = |state: Option<LinkState>| {
+        if let Some(state) = state {
+            inbox.push(Update::FleetLink {
+                computer: computer.clone(),
+                state,
+            });
+        }
+    };
+    push_link(tracker.start(&mut link));
     let mut ledger = Ledger::default();
     let (tx, mut snapshots) = tokio::sync::mpsc::channel(8);
     let mut epoch = 0;
@@ -492,6 +574,7 @@ async fn watch(
                         resync = true;
                         sessions_dirty = true;
                         if reason == "connected" {
+                            push_link(tracker.connected());
                             read.abort();
                             epoch += 1;
                             ledger.seq.clear();
@@ -518,7 +601,10 @@ async fn watch(
                     return;
                 }
             },
+            Some(next) = link_changed(&mut link) => push_link(tracker.update(next)),
             Some(result) = snapshots.recv() => {
+                // It answered a read: a link still connecting is up.
+                push_link(tracker.answered());
                 if result.epoch != epoch { continue; }
                 if let Some(mut batch) = result.snapshots {
                     {
@@ -560,6 +646,45 @@ async fn watch(
 mod tests {
     use super::*;
     use muqun_gateway::agents::{AgentSessionId, FormRequest};
+
+    #[tokio::test]
+    async fn a_computers_link_is_forwarded_once_per_change() {
+        let (tx, rx) = tokio::sync::watch::channel(None::<String>);
+        let mut link = Some(rx);
+        let mut tracker = LinkTracker::default();
+        let next = async |tracker: &mut LinkTracker, link: &mut Option<_>| {
+            let changed = link_changed(link).await.expect("the link is open");
+            tracker.update(changed)
+        };
+
+        // Not up yet: connecting, which is not Online.
+        assert_eq!(tracker.start(&mut link), Some(LinkState::Connecting));
+        tx.send_replace(None);
+        assert_eq!(next(&mut tracker, &mut link).await, Some(LinkState::Up));
+        // The socket's own "connected" and an unchanged link push nothing more.
+        assert_eq!(tracker.connected(), None);
+        tx.send_replace(None);
+        assert_eq!(next(&mut tracker, &mut link).await, None);
+
+        tx.send_replace(Some("connection refused".into()));
+        assert_eq!(next(&mut tracker, &mut link).await, Some(LinkState::Down));
+        // An answered read does not lift a link reported down; the link does.
+        assert_eq!(tracker.answered(), None);
+        tx.send_replace(None);
+        assert_eq!(next(&mut tracker, &mut link).await, Some(LinkState::Up));
+
+        // A link already failing starts Down; one still connecting is up
+        // once the computer answers a read.
+        let (_tx, rx) = tokio::sync::watch::channel(Some("refused".to_string()));
+        assert_eq!(
+            LinkTracker::default().start(&mut Some(rx)),
+            Some(LinkState::Down)
+        );
+        let (_tx, rx) = tokio::sync::watch::channel(None::<String>);
+        let mut fresh = LinkTracker::default();
+        fresh.start(&mut Some(rx));
+        assert_eq!(fresh.answered(), Some(LinkState::Up));
+    }
 
     fn snapshot(seq: u64, requests: &[&str]) -> AgentPendingSnapshot {
         AgentPendingSnapshot {
