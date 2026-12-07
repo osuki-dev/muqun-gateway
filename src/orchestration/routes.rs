@@ -4,8 +4,10 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use futures::future::{BoxFuture, FutureExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::sync::OwnedMutexGuard;
 
 use super::{
     candidate_display, candidate_key, concise_excerpt, is_account_limits_exhausted,
@@ -26,6 +28,10 @@ pub(crate) fn mount(router: Router<AppState>) -> Router<AppState> {
     router
         .route("/api/orchestrations", get(list).post(start))
         .route("/api/orchestrations/audit", post(start_audit))
+        .route(
+            "/api/orchestrations/settings",
+            get(read_settings).put(write_settings),
+        )
         .route("/api/orchestrations/{id}", get(read))
         .route("/api/orchestrations/{id}/review", post(trigger_review))
         .route("/api/orchestrations/{id}/advisor", post(ask_advisor))
@@ -47,7 +53,78 @@ async fn list(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Js
     require_device(&state, &headers)?;
     let mut runs = store::list(&state.db).await.map_err(internal)?;
     reconcile_active_runs(&state, &mut runs).await;
-    Ok(Json(json!({"runs": runs})))
+    let mut items = Vec::with_capacity(runs.len());
+    for run in &runs {
+        let tasks = match run.task_id.as_deref() {
+            Some(root) if super::attention::reads_tasks(run) => {
+                load_orchestration_tasks(&state, run, root)
+                    .await
+                    .unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
+        let mut item = client_run(run);
+        item["attention"] = json!(super::attention::attention(run, &tasks));
+        items.push(item);
+    }
+    Ok(Json(json!({"runs": items})))
+}
+
+async fn read_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<super::settings::Settings>> {
+    require_device(&state, &headers)?;
+    Ok(Json(
+        super::settings::read(&state.db).await.map_err(internal)?,
+    ))
+}
+
+/// Validated before anything is stored: a refused body leaves the settings
+/// and their revision as they were. A change is announced on the
+/// orchestration subscription.
+async fn write_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<super::settings::Patch>, axum::extract::rejection::JsonRejection>,
+) -> ApiResult<(StatusCode, Json<super::settings::Settings>)> {
+    use super::settings::Written;
+    let caller = require_device(&state, &headers)?;
+    let patch = match body {
+        Ok(Json(patch)) if patch.valid() => patch,
+        _ => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Pools hold at most 12 entries, each with an agent and only agent, model, variant and machine",
+            ))
+        }
+    };
+    match super::settings::write(&state.db, patch, &caller)
+        .await
+        .map_err(internal)?
+    {
+        Written::Changed(settings) => {
+            let _ = state
+                .orchestration_events
+                .send(super::events::OrchestrationEvent::Settings(
+                    settings.clone(),
+                ));
+            Ok((StatusCode::OK, Json(settings)))
+        }
+        Written::Unchanged(settings) => Ok((StatusCode::OK, Json(settings))),
+        Written::Conflict(settings) => Ok((StatusCode::CONFLICT, Json(settings))),
+    }
+}
+
+/// A run as clients see it: without the copy of `attention` its state keeps
+/// to notice changes, which the live top-level `attention` replaces.
+fn client_run(run: &Run) -> Value {
+    let mut value = json!(run);
+    if let Some(state) = value.get_mut("state").and_then(Value::as_object_mut) {
+        state.remove("attention");
+    }
+    value
 }
 
 fn reconcile_lock(run_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
@@ -98,9 +175,30 @@ fn extract_task_ids_from_text(raw: &str, out: &mut Vec<String>) {
     }
 }
 
+/// The Lead session's timeline (`coder_asid`), if it can be read.
+async fn lead_timeline(
+    state: &AppState,
+    run: &Run,
+) -> Option<Vec<crate::agents::domain::TimelineItem>> {
+    let asid = run.state.coder_asid.as_ref()?;
+    let manager = state
+        .agent_runtime
+        .manager_for_agent(&run.effective_coder().agent)
+        .await?;
+    let snapshot = manager
+        .sessions()
+        .get_snapshot(&AgentSessionId(asid.clone()))
+        .await
+        .ok()?;
+    Some(snapshot.timeline)
+}
+
 /// Load the orchestration task tree plus any top-level subtasks spawned from
 /// `coder_asid` via shared-runtime Muqun MCP tools (`TokenBinding::Runtime`
-/// intentionally files `tasks.delegate` and `exec.run` with `parent = None`).
+/// intentionally files `tasks.delegate` and `exec.run` with `parent = None`):
+/// any task id the Lead's task tool calls mention counts, with its sub-tasks
+/// created no earlier than 5 s before the run. No cap: this list also decides
+/// whether the run still has active sub-tasks (`reconcile_pipeline`).
 async fn load_orchestration_tasks(
     state: &AppState,
     run: &Run,
@@ -110,22 +208,11 @@ async fn load_orchestration_tasks(
         .tasks
         .tree(&TaskId(root_id.to_string()), None, 1000)
         .await?;
-    let Some(ref asid) = run.state.coder_asid else {
-        return Ok(tasks);
-    };
-    let coder_agent = run.effective_coder().agent;
-    let Some(manager) = state.agent_runtime.manager_for_agent(&coder_agent).await else {
-        return Ok(tasks);
-    };
-    let Ok(snapshot) = manager
-        .sessions()
-        .get_snapshot(&AgentSessionId(asid.clone()))
-        .await
-    else {
+    let Some(timeline) = lead_timeline(state, run).await else {
         return Ok(tasks);
     };
     let mut candidate_tids: Vec<String> = Vec::new();
-    for item in &snapshot.timeline {
+    for item in &timeline {
         if let AgentPart::Tool(tc) = &item.part {
             let lname = tc.name.to_ascii_lowercase();
             if lname.contains("tasks_delegate")
@@ -147,9 +234,17 @@ async fn load_orchestration_tasks(
             }
         }
     }
+    candidate_tids.retain(|tid| tid != root_id);
+    add_sub_trees(state, run, &mut tasks, candidate_tids).await;
+    Ok(tasks)
+}
+
+/// Add the trees of `ids` not already in `tasks`, keeping only tasks created
+/// no earlier than 5 s before the run.
+async fn add_sub_trees(state: &AppState, run: &Run, tasks: &mut Vec<TaskView>, ids: Vec<String>) {
     let min_created = run.created_ms.saturating_sub(5_000);
-    for tid in candidate_tids.into_iter().take(24) {
-        if tid == root_id || tasks.iter().any(|t| t.task_id == tid) {
+    for tid in ids {
+        if tasks.iter().any(|t| t.task_id == tid) {
             continue;
         }
         if let Ok(sub_tree) = state.tasks.tree(&TaskId(tid), None, 32).await {
@@ -164,7 +259,102 @@ async fn load_orchestration_tasks(
             }
         }
     }
-    Ok(tasks)
+}
+
+/// The `task_id` a tool call returned, as the task view the tool answers.
+/// The view may arrive as:
+/// - a JSON object with `task_id` at its top level, or that object as a
+///   JSON string;
+/// - a list of parts, one of which holds that string: a text part
+///   `{"type":"text","text":…}` or a content part
+///   `{"type":"content","content":{"type":"text","text":…}}`;
+/// - the MCP result object holding the view: its `structuredContent`, else
+///   its `content` parts.
+///
+/// No text is scanned for ids.
+fn returned_task_id(result: &Value) -> Option<String> {
+    fn of_object(value: &Value) -> Option<String> {
+        value
+            .as_object()?
+            .get("task_id")?
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+    }
+    fn of_text(text: &str) -> Option<String> {
+        of_object(&serde_json::from_str::<Value>(text.trim()).ok()?)
+    }
+    fn of_parts(parts: &[Value]) -> Option<String> {
+        parts.iter().find_map(|part| {
+            let text = match part.get("type")?.as_str()? {
+                "text" => part.get("text")?,
+                "content" if part.pointer("/content/type")?.as_str()? == "text" => {
+                    part.pointer("/content/text")?
+                }
+                _ => return None,
+            };
+            of_text(text.as_str()?)
+        })
+    }
+    match result {
+        Value::Object(object) => of_object(result)
+            .or_else(|| object.get("structuredContent").and_then(of_object))
+            .or_else(|| {
+                object
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .and_then(|parts| of_parts(parts))
+            }),
+        Value::String(text) => of_text(text),
+        Value::Array(parts) => of_parts(parts),
+        _ => None,
+    }
+}
+
+/// Every unsettled task that belongs to the run, for Stop: the root's tree,
+/// and the tasks the Lead's own `tasks.delegate` and `exec.run` calls
+/// returned (with their sub-tasks), created no earlier than 5 s before the
+/// run. Ids the Lead only mentions (a goal, a command's output, a wait or a
+/// send) are not the run's to stop.
+async fn run_tasks_to_stop(
+    state: &AppState,
+    run: &Run,
+    root_id: &str,
+) -> anyhow::Result<Vec<String>> {
+    let mut tasks = state
+        .tasks
+        .tree(&TaskId(root_id.to_string()), None, 1000)
+        .await?;
+    let mut started: Vec<String> = Vec::new();
+    for item in lead_timeline(state, run).await.unwrap_or_default() {
+        let AgentPart::Tool(tc) = &item.part else {
+            continue;
+        };
+        let lname = tc.name.to_ascii_lowercase();
+        if !(lname.contains("tasks_delegate")
+            || lname.contains("tasks.delegate")
+            || lname.contains("exec_run")
+            || lname.contains("exec.run"))
+        {
+            continue;
+        }
+        let id = tc
+            .output
+            .as_ref()
+            .and_then(returned_task_id)
+            .or_else(|| tc.content.as_ref().and_then(returned_task_id));
+        if let Some(id) = id {
+            if !started.contains(&id) {
+                started.push(id);
+            }
+        }
+    }
+    add_sub_trees(state, run, &mut tasks, started).await;
+    Ok(tasks
+        .into_iter()
+        .filter(|task| !task.state.is_terminal())
+        .map(|task| task.task_id)
+        .collect())
 }
 
 async fn collect_session_user_goals(
@@ -209,25 +399,220 @@ async fn collect_session_user_goals(
         .join("\n")
 }
 
+fn run_not_found() -> (StatusCode, Json<Value>) {
+    api_error(
+        StatusCode::NOT_FOUND,
+        "orchestration_not_found",
+        "Orchestration not found",
+    )
+}
+
+/// A `write_run` body: runs once on the run as stored, under its lock. It owns
+/// what it captures, because it runs on a task of its own.
+type Body<T> = dyn for<'a> FnOnce(&'a mut Run) -> BoxFuture<'a, ApiResult<T>> + Send;
+
+type Written<T> = ApiResult<(Run, ApiResult<T>)>;
+
+/// The only way to change a run once it is reserved. Under the run's lock it
+/// re-reads the run, runs `body` on it once and commits what the body changed,
+/// also when the body fails: a pass may already have delegated work before an
+/// error exit. Returns the run as committed with the body's result.
+///
+/// The write runs on a spawned task, so it completes even when the request
+/// that asked for it goes away. The lock is not reentrant: a body must never
+/// call `write_run` or `view`; use `render` instead.
+async fn write_run<T: Send + 'static>(
+    state: &AppState,
+    id: &str,
+    cause: &'static str,
+    body: Box<Body<T>>,
+) -> Written<T> {
+    spawn_write(state, id, None, cause, body)
+        .await
+        .map_err(internal)?
+}
+
+/// Start a write on its own task. `held` is the run's lock when the caller
+/// already holds it; otherwise the task waits for it.
+fn spawn_write<T: Send + 'static>(
+    state: &AppState,
+    id: &str,
+    held: Option<OwnedMutexGuard<()>>,
+    cause: &'static str,
+    body: Box<Body<T>>,
+) -> tokio::task::JoinHandle<Written<T>> {
+    let (state, id) = (state.clone(), id.to_owned());
+    tokio::spawn(async move {
+        let guard = Held {
+            guard: Some(match held {
+                Some(guard) => guard,
+                None => reconcile_lock(&id).lock_owned().await,
+            }),
+            id: id.clone(),
+            state: state.clone(),
+        };
+        let read = store::read(&state.db, id.clone())
+            .await
+            .map_err(internal)?
+            .ok_or_else(run_not_found)?;
+        let mut run = read.clone();
+        let result = body(&mut run).await;
+        // A body that changed the run without recording its attention (any
+        // writer but a reconcile pass, which records from the tree it
+        // observed) records it here, so the stored value never lags a commit.
+        if run.state != read.state && run.state.attention == read.state.attention {
+            let tasks = match run.task_id.as_deref() {
+                Some(root) if super::attention::reads_tasks(&run) => {
+                    load_orchestration_tasks(&state, &run, root)
+                        .await
+                        .unwrap_or_default()
+                }
+                _ => Vec::new(),
+            };
+            super::attention::record(&mut run, &tasks);
+        }
+        // `set_task_id` and `recover` assign revisions of their own and leave
+        // them in `run.rev`.
+        let committed = if run.state != read.state {
+            store::commit(&state.db, run.id.clone(), run.state.clone(), cause).await
+        } else {
+            Ok(None)
+        };
+        let committed = match committed {
+            Ok(rev) => {
+                if let Some(rev) = rev {
+                    run.rev = rev;
+                }
+                Ok(run)
+            }
+            // A revision the body assigned is still announced, as stored.
+            Err(error) => Err((error, store::read(&state.db, id).await)),
+        };
+        drop(guard);
+        match committed {
+            Ok(run) => {
+                if run.rev != read.rev {
+                    super::changed(&state, &run).await;
+                }
+                Ok((run, result))
+            }
+            Err((error, stored)) => {
+                if let Ok(Some(stored)) = stored {
+                    if stored.rev != read.rev {
+                        super::changed(&state, &stored).await;
+                    }
+                }
+                Err(internal(error))
+            }
+        }
+    })
+}
+
+/// Runs the background loop skipped because their lock was held.
+fn skipped() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static SKIPPED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    SKIPPED.get_or_init(Default::default)
+}
+
+/// Record (`true`) or clear (`false`) that the background loop skipped `id`;
+/// returns whether it was recorded before.
+fn mark_skipped(id: &str, skipped_now: bool) -> bool {
+    let mut set = skipped().lock().unwrap_or_else(|e| e.into_inner());
+    if skipped_now {
+        !set.insert(id.to_owned())
+    } else {
+        set.remove(id)
+    }
+}
+
+#[cfg(test)]
+pub(super) fn is_marked_skipped(id: &str) -> bool {
+    skipped()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(id)
+}
+
+/// A run's lock held by a write. Releasing it runs one more pass if the
+/// background loop skipped the run meanwhile: the holder may have looked at a
+/// task before it finished, and nothing else would look again.
+struct Held {
+    guard: Option<OwnedMutexGuard<()>>,
+    id: String,
+    state: AppState,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        if mark_skipped(&self.id, false) {
+            let (state, id) = (self.state.clone(), self.id.clone());
+            tokio::spawn(async move {
+                let _ = write_run(&state, &id, "reconcile", reconcile_if_moving(&state)).await;
+            });
+        }
+    }
+}
+
+/// A pass for the background loop: only a run that is still moving.
+fn reconcile_if_moving(state: &AppState) -> Box<Body<()>> {
+    let state = state.clone();
+    Box::new(move |run: &mut Run| {
+        async move {
+            if run_needs_reconcile(run) {
+                reconcile(&state, run).await?;
+            }
+            Ok(())
+        }
+        .boxed()
+    })
+}
+
+/// One pass over a run held by `write_run`: bind a dispatch whose
+/// acknowledgement was lost, then advance the pipeline from the task tree.
+/// Returns the tree it observed.
+async fn reconcile(state: &AppState, run: &mut Run) -> ApiResult<Vec<TaskView>> {
+    *run = store::recover(&state.db, run.clone())
+        .await
+        .map_err(internal)?;
+    let Some(root) = run.task_id.clone() else {
+        super::attention::record(run, &[]);
+        return Ok(Vec::new());
+    };
+    let mut tasks = load_orchestration_tasks(state, run, &root)
+        .await
+        .map_err(internal)?;
+    reconcile_pipeline(state, run, &mut tasks, &root).await?;
+    // A task changing alone moves no other state; recording what it does
+    // to `attention` commits a revision, so subscribers hear of it.
+    super::attention::record(run, &tasks);
+    Ok(tasks)
+}
+
+/// Reconcile each run that is still moving. A run whose lock is held is
+/// skipped and marked; the write holding it runs one more pass on release.
 async fn reconcile_active_runs(state: &AppState, runs: &mut [Run]) {
     for run in runs {
-        if run_needs_reconcile(run) {
-            let lock = reconcile_lock(&run.id);
-            let _guard = lock.lock().await;
-            if let Ok(Some(fresh)) = store::read(&state.db, run.id.clone()).await {
-                *run = fresh;
-            }
-            if !run_needs_reconcile(run) {
-                continue;
-            }
-            if let Ok(recovered) = store::recover(&state.db, run.clone()).await {
-                *run = recovered;
-            }
-            if let Some(root) = run.task_id.clone() {
-                if let Ok(mut tasks) = load_orchestration_tasks(state, run, &root).await {
-                    let _ = reconcile_pipeline(state, run, &mut tasks, &root).await;
-                }
-            }
+        if !run_needs_reconcile(run) {
+            continue;
+        }
+        // Mark before trying, so a holder releasing in between still sees it.
+        mark_skipped(&run.id, true);
+        let Ok(guard) = reconcile_lock(&run.id).try_lock_owned() else {
+            continue;
+        };
+        mark_skipped(&run.id, false);
+        let pass = spawn_write(
+            state,
+            &run.id,
+            Some(guard),
+            "reconcile",
+            reconcile_if_moving(state),
+        )
+        .await;
+        if let Ok(Ok((fresh, _))) = pass {
+            *run = fresh;
         }
     }
 }
@@ -251,6 +636,8 @@ pub(crate) fn spawn_reconciler(state: AppState) {
                             | TaskState::IdleUnconfirmed
                             | TaskState::Failed
                             | TaskState::Cancelled
+                            // A session asking the user moves `attention`.
+                            | TaskState::Waiting
                     ),
                     Ok(_) => false,
                     Err(RecvError::Lagged(_)) => true,
@@ -279,17 +666,7 @@ async fn read(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     require_device(&state, &headers)?;
-    let run = store::read(&state.db, id)
-        .await
-        .map_err(internal)?
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::NOT_FOUND,
-                "orchestration_not_found",
-                "Orchestration not found",
-            )
-        })?;
-    view(&state, run).await
+    view(&state, &id).await
 }
 
 pub(super) fn agent_asid(binding: &TaskBinding) -> Option<(String, String)> {
@@ -689,7 +1066,19 @@ pub(super) async fn latest_assistant_text(
     (!text.trim().is_empty()).then_some(text)
 }
 
-fn is_internal_step_task(task: &TaskView, run_task_ref: &str) -> bool {
+/// A sub-task the run waits for: not its root, not one of its own step tasks,
+/// and still running. The pipeline holds the coder's settlement on these and
+/// `attention` counts them, so both read the same rule.
+pub(super) fn is_active_subtask(task: &TaskView, root: &str, run_task_ref: &str) -> bool {
+    task.task_id != root
+        && !is_internal_step_task(task, run_task_ref)
+        && matches!(
+            task.state,
+            TaskState::Queued | TaskState::Dispatching | TaskState::Working
+        )
+}
+
+pub(super) fn is_internal_step_task(task: &TaskView, run_task_ref: &str) -> bool {
     let review_prefix = format!("{run_task_ref}:review:");
     let rework_prefix = format!("{run_task_ref}:rework:");
     let failover_prefix = format!("{run_task_ref}:failover:");
@@ -968,13 +1357,14 @@ async fn collect_deliverables(
     (files, summary)
 }
 
+/// Advance `run` from its task tree. It only mutates `run`; the caller's
+/// `write_run` commits it, including on an error exit.
 async fn reconcile_pipeline(
     state: &AppState,
     run: &mut Run,
     tasks: &mut Vec<TaskView>,
     root: &str,
 ) -> Result<(), (StatusCode, Json<Value>)> {
-    let mut dirty = false;
     let now = now_ms();
 
     // Reconcile any active on-demand Advisor consultation (runs independently so the
@@ -985,7 +1375,6 @@ async fn reconcile_pipeline(
             if let Some((_, ref asid)) = agent_asid(&at.binding) {
                 if run.state.advisor_asid.as_deref() != Some(asid.as_str()) {
                     run.state.advisor_asid = Some(asid.clone());
-                    dirty = true;
                 }
             }
             match at.state {
@@ -1022,7 +1411,6 @@ async fn reconcile_pipeline(
                         step.asid = run.state.advisor_asid.clone();
                     }
                     run.state.advisor_task_id = None;
-                    dirty = true;
                 }
                 TaskState::Failed | TaskState::Cancelled => {
                     let reason = task_failure_reason(&at);
@@ -1044,7 +1432,6 @@ async fn reconcile_pipeline(
                         }
                     }
                     run.state.advisor_task_id = None;
-                    dirty = true;
                 }
                 _ => {}
             }
@@ -1088,7 +1475,6 @@ async fn reconcile_pipeline(
                         step.asid = Some(asid.clone());
                     }
                 }
-                dirty = true;
             }
         }
     }
@@ -1096,7 +1482,6 @@ async fn reconcile_pipeline(
         if let Some((_, ref asid)) = agent_asid(&rt.binding) {
             if run.state.coder_asid.is_none() {
                 run.state.coder_asid = Some(asid.clone());
-                dirty = true;
             }
             for step in &mut run.state.steps {
                 if step.asid.is_none()
@@ -1105,14 +1490,12 @@ async fn reconcile_pipeline(
                         || step.task_id.as_deref() == Some(rt.task_id.as_str()))
                 {
                     step.asid = Some(asid.clone());
-                    dirty = true;
                 }
             }
         }
         if let Some(first_step) = run.state.steps.first_mut() {
             if first_step.task_id.is_none() && first_step.kind == "coding" {
                 first_step.task_id = Some(rt.task_id.clone());
-                dirty = true;
             }
         }
     }
@@ -1304,9 +1687,6 @@ async fn reconcile_pipeline(
                                 .tree(&TaskId(root.to_string()), None, 1000)
                                 .await
                                 .map_err(internal)?;
-                            store::save_state(&state.db, run.id.clone(), run.state.clone())
-                                .await
-                                .map_err(internal)?;
                             return Ok(());
                         }
                         Err(error) => {
@@ -1328,9 +1708,6 @@ async fn reconcile_pipeline(
                                 task_id: None,
                                 time_ms: now,
                             });
-                            store::save_state(&state.db, run.id.clone(), run.state.clone())
-                                .await
-                                .map_err(internal)?;
                             return Ok(());
                         }
                     }
@@ -1346,7 +1723,6 @@ async fn reconcile_pipeline(
                     step.status = "failed".into();
                 }
             }
-            dirty = true;
         } else if ct.state == TaskState::Cancelled && run.state.mao_phase == "coding" {
             run.state.mao_phase = "cancelled".into();
             if let Some(step) = run.state.steps.last_mut() {
@@ -1354,19 +1730,12 @@ async fn reconcile_pipeline(
                     step.status = "cancelled".into();
                 }
             }
-            dirty = true;
         }
     }
     active_coder = run.effective_coder();
 
-    let has_active_subtasks = tasks.iter().any(|t| {
-        t.task_id != root
-            && !is_internal_step_task(t, &run.task_ref())
-            && matches!(
-                t.state,
-                TaskState::Queued | TaskState::Dispatching | TaskState::Working
-            )
-    });
+    let run_ref = run.task_ref();
+    let has_active_subtasks = tasks.iter().any(|t| is_active_subtask(t, root, &run_ref));
 
     if run.request.auto_review == Some(false) && run.state.mao_phase == "coding" {
         let coder_settled = !has_active_subtasks
@@ -1427,9 +1796,6 @@ async fn reconcile_pipeline(
                 task_id: root_task.as_ref().map(|t| t.task_id.clone()),
                 time_ms: now,
             });
-            store::save_state(&state.db, run.id.clone(), run.state.clone())
-                .await
-                .map_err(internal)?;
             return Ok(());
         }
     } else if let Some(mut rev_spec) = run.effective_reviewer() {
@@ -1519,9 +1885,6 @@ async fn reconcile_pipeline(
                     task_id: root_task.as_ref().map(|t| t.task_id.clone()),
                     time_ms: now,
                 });
-                store::save_state(&state.db, run.id.clone(), run.state.clone())
-                    .await
-                    .map_err(internal)?;
                 return Ok(());
             }
             if !files.is_empty() {
@@ -1550,9 +1913,6 @@ async fn reconcile_pipeline(
                     task_id: root_task.as_ref().map(|t| t.task_id.clone()),
                     time_ms: now,
                 });
-                store::save_state(&state.db, run.id.clone(), run.state.clone())
-                    .await
-                    .map_err(internal)?;
                 return Ok(());
             }
             run.state.last_diff_fingerprint = Some(fp);
@@ -1798,7 +2158,6 @@ async fn reconcile_pipeline(
                     });
                 }
             }
-            dirty = true;
         } else if run.state.mao_phase == "reviewing" {
             let rev_task = run
                 .state
@@ -1810,7 +2169,6 @@ async fn reconcile_pipeline(
                 if let Some((_, asid)) = agent_asid(&rt.binding) {
                     if run.state.reviewer_asid.as_deref() != Some(asid.as_str()) {
                         run.state.reviewer_asid = Some(asid);
-                        dirty = true;
                     }
                 }
                 match rt.state {
@@ -1968,7 +2326,6 @@ async fn reconcile_pipeline(
                                 time_ms: now,
                             });
                         }
-                        dirty = true;
                     }
                     TaskState::Failed => {
                         let round = run.state.round;
@@ -2142,13 +2499,6 @@ async fn reconcile_pipeline(
                                             .tree(&TaskId(root.to_string()), None, 1000)
                                             .await
                                             .map_err(internal)?;
-                                        store::save_state(
-                                            &state.db,
-                                            run.id.clone(),
-                                            run.state.clone(),
-                                        )
-                                        .await
-                                        .map_err(internal)?;
                                         return Ok(());
                                     }
                                     Err(error) => {
@@ -2156,13 +2506,6 @@ async fn reconcile_pipeline(
                                         run.state.review_summary = Some(format!(
                                             "Fallback reviewer dispatch failed: {error}"
                                         ));
-                                        store::save_state(
-                                            &state.db,
-                                            run.id.clone(),
-                                            run.state.clone(),
-                                        )
-                                        .await
-                                        .map_err(internal)?;
                                         return Ok(());
                                     }
                                 }
@@ -2183,11 +2526,9 @@ async fn reconcile_pipeline(
                         {
                             step.status = "failed".into();
                         }
-                        dirty = true;
                     }
                     TaskState::Cancelled => {
                         run.state.mao_phase = "cancelled".into();
-                        dirty = true;
                     }
                     _ => {}
                 }
@@ -2195,18 +2536,28 @@ async fn reconcile_pipeline(
         }
     }
 
-    if dirty {
-        store::save_state(&state.db, run.id.clone(), run.state.clone())
-            .await
-            .map_err(internal)?;
-    }
     Ok(())
 }
 
-/// The task tree is evidence of execution, never an automatic quality verdict
-/// unless the configured Reviewer explicitly approved the changes.
-async fn view(state: &AppState, run: Run) -> ApiResult<Json<Value>> {
-    let mut run = store::recover(&state.db, run).await.map_err(internal)?;
+/// Run one reconcile pass on the run, then present it.
+async fn view(state: &AppState, id: &str) -> ApiResult<Json<Value>> {
+    let body_state = state.clone();
+    let (run, tasks) = write_run(
+        state,
+        id,
+        "reconcile",
+        Box::new(move |run: &mut Run| async move { reconcile(&body_state, run).await }.boxed()),
+    )
+    .await?;
+    Ok(Json(render(&run, &tasks?)))
+}
+
+/// The run as clients see it, from `tasks` as observed. No locking and no
+/// reconciling. The task tree is evidence of execution, never an automatic
+/// quality verdict unless the configured Reviewer explicitly approved the
+/// changes.
+fn render(run: &Run, tasks: &[TaskView]) -> Value {
+    let attention = super::attention::attention(run, tasks);
     let eff_coder = run.effective_coder();
     let eff_reviewer = run.effective_reviewer();
     let candidates = run
@@ -2215,9 +2566,11 @@ async fn view(state: &AppState, run: Run) -> ApiResult<Json<Value>> {
         .as_ref()
         .map(|d| d.candidates.clone())
         .unwrap_or_default();
-    let Some(root) = run.task_id.clone() else {
-        return Ok(Json(json!({
-            "run": run,
+    let Some(root) = run.task_id.as_deref() else {
+        return json!({
+            "run": client_run(run),
+            "rev": run.rev,
+            "attention": attention,
             "phase": "dispatch_unconfirmed",
             "mao_phase": run.state.mao_phase,
             "round": run.state.round,
@@ -2267,28 +2620,9 @@ async fn view(state: &AppState, run: Run) -> ApiResult<Json<Value>> {
             "steps": run.state.steps,
             "tasks": [],
             "accepted": false
-        })));
+        });
     };
-    let lock = reconcile_lock(&run.id);
-    let _guard = lock.lock().await;
-    if let Ok(Some(fresh)) = store::read(&state.db, run.id.clone()).await {
-        run = fresh;
-    }
-    let root = run.task_id.clone().unwrap_or(root);
-    let mut tasks = load_orchestration_tasks(state, &run, &root)
-        .await
-        .map_err(internal)?;
-    reconcile_pipeline(state, &mut run, &mut tasks, &root).await?;
-    drop(_guard);
-    let eff_coder = run.effective_coder();
-    let eff_reviewer = run.effective_reviewer();
-    let candidates = run
-        .state
-        .route_decision
-        .as_ref()
-        .map(|d| d.candidates.clone())
-        .unwrap_or_default();
-    let subtasks = extract_subtasks_view(&tasks, &root, &run.task_ref());
+    let subtasks = extract_subtasks_view(tasks, root, &run.task_ref());
 
     let phase = if run.state.accepted {
         "completed"
@@ -2321,8 +2655,10 @@ async fn view(state: &AppState, run: Run) -> ApiResult<Json<Value>> {
     let total_additions: usize = run.state.files.iter().map(|f| f.additions).sum();
     let total_deletions: usize = run.state.files.iter().map(|f| f.deletions).sum();
 
-    Ok(Json(json!({
-        "run": run,
+    json!({
+        "run": client_run(run),
+        "rev": run.rev,
+        "attention": attention,
         "phase": phase,
         "mao_phase": run.state.mao_phase,
         "round": run.state.round,
@@ -2373,22 +2709,28 @@ async fn view(state: &AppState, run: Run) -> ApiResult<Json<Value>> {
         "tasks": tasks,
         "truncated": truncated,
         "accepted": run.state.accepted,
-    })))
+    })
 }
 
 async fn start(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Result<Json<Start>, axum::extract::rejection::JsonRejection>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Json<Value>> {
     let owner = require_device(&state, &headers)?;
-    let Json(request) = body.map_err(|_| {
+    let invalid = || {
         api_error(
             StatusCode::BAD_REQUEST,
             "invalid_request",
             "Invalid orchestration request",
         )
-    })?;
+    };
+    let Json(body) = body.map_err(|_| invalid())?;
+    // A request that names neither pool runs on the stored ones.
+    let sends_pools = ["shepherd_pool", "agent_pool", "worker_pool"]
+        .iter()
+        .any(|key| body.get(key).is_some());
+    let mut request: Start = serde_json::from_value(body).map_err(|_| invalid())?;
     use crate::tasks::service::{task_directory, valid_goal, valid_name};
     let reviewer_valid = request.reviewer.as_ref().is_none_or(|rev| {
         valid_name(&rev.agent)
@@ -2433,7 +2775,19 @@ async fn start(
         .await
         .map_err(internal)?
     {
+        // A retry is the request it repeats, whatever the settings say now.
+        if !sends_pools {
+            request.shepherd_pool = existing.request.shepherd_pool.clone();
+            request.agent_pool = existing.request.agent_pool.clone();
+        }
         return repeated(&state, existing, request).await;
+    }
+    // Before anything is routed or reserved, so the stored request shows the
+    // pools the run actually used.
+    if !sends_pools {
+        let stored = super::settings::read(&state.db).await.map_err(internal)?;
+        request.shepherd_pool = stored.shepherd_pool;
+        request.agent_pool = stored.agent_pool;
     }
     let expanded =
         crate::agents::directories::expand_directory_param(Some(&request.cwd)).unwrap_or_default();
@@ -2599,85 +2953,12 @@ async fn start(
             .unwrap_or(false),
         None => false,
     };
-    let (mut run, fresh) = store::reserve(&state.db, owner.clone(), request.clone())
+    let (reserved, fresh) = store::reserve(&state.db, owner.clone(), request.clone())
         .await
         .map_err(internal)?;
     if !fresh {
-        return repeated(&state, run, request).await;
+        return repeated(&state, reserved, request).await;
     }
-    if original_coder_title.is_some() {
-        run.state.original_coder_title = original_coder_title;
-    }
-    run.state.route_decision = Some(decision.clone());
-    run.state.skip_review = decision.skip_review;
-    if let Some((from_spec, to_spec, reason, agent_wide)) = pre_failover {
-        mark_candidate_exhausted(&mut run.state.exhausted_candidates, &from_spec, agent_wide);
-        run.state.active_coder = Some(to_spec.clone());
-        run.state.coder_asid = None;
-        run.state.failover_count = 1;
-        if let Some(first) = run.state.steps.first_mut() {
-            first.title = format!("Coding #1 · {}", to_spec.agent);
-            first.asid = None;
-        }
-        run.state.steps.insert(
-            0,
-            PipelineStep {
-                kind: "failover".into(),
-                round: 1,
-                title: format!(
-                    "Auto-switched Coder: {} → {}",
-                    candidate_display(&from_spec),
-                    candidate_display(&to_spec)
-                ),
-                detail: concise_excerpt(&reason, 220),
-                status: "warning".into(),
-                asid: None,
-                task_id: None,
-                time_ms: now_ms(),
-            },
-        );
-    } else if switched {
-        run.state.active_coder = Some(effective_coder.clone());
-        run.state.coder_asid = None;
-        if let Some(first) = run.state.steps.first_mut() {
-            first.title = format!("Coding #1 · {}", effective_coder.agent);
-            first.asid = None;
-        }
-        run.state.steps.insert(
-            0,
-            PipelineStep {
-                kind: "route".into(),
-                round: 1,
-                title: format!(
-                    "System-1 routed: {} → {}",
-                    candidate_display(&primary_coder),
-                    candidate_display(&effective_coder)
-                ),
-                detail: concise_excerpt(&decision.reason, 220),
-                status: "completed".into(),
-                asid: None,
-                task_id: None,
-                time_ms: now_ms(),
-            },
-        );
-    }
-    let by = Requested {
-        forwarding: ForwardingContext::Unknown,
-        by: TaskPrincipal {
-            kind: PrincipalKind::Device,
-            id: owner,
-        },
-        origin: TaskOrigin::Device,
-        parent: None,
-        name: None,
-        server_id: None,
-    };
-    let dispatch_goal = if run.request.reviewer.is_some() || run.request.auto_review == Some(false)
-    {
-        run.coding_prompt()
-    } else {
-        run.prompt()
-    };
     // Resolve linked computers so the Lead Coordinator can start remote sessions / commands across the fleet.
     let mut resolved_mentions = request.mentions.clone();
     let mut online_peer_names: Vec<String> = Vec::new();
@@ -2701,140 +2982,235 @@ async fn start(
             }
         }
     }
-    let worker_statuses = super::router::probe_worker_pool(&state, &run.request).await;
-    run.state.worker_statuses = worker_statuses.clone();
-    // Deliver a compact Turn-1 Shepherd Lead briefing with live Worker Pool quota %
-    // and `tasks.send` stateful worker communication instructions (never re-injected on warm follow-ups).
-    let extra_pool_inst = if !already_briefed
-        && !decision.skip_review
-        && (run.request.reviewer.is_some() || run.request.auto_review == Some(false))
-        && (!run.request.agent_pool.is_empty()
-            || !run.request.shepherd_pool.is_empty()
-            || worker_statuses.len() >= 2
-            || !online_peer_names.is_empty())
-    {
-        let inst = super::router::format_shepherd_lead_instruction(
-            &worker_statuses,
-            run.effective_reviewer().as_ref(),
-            &online_peer_names,
-        );
-        (!inst.is_empty()).then_some(inst)
-    } else {
-        None
-    };
-    let start_auto_approve = request.auto_approve.unwrap_or(true);
-    let dispatch_cwd =
-        dispatch_cwd_for_machine(&state, &cwd, coder_target_machine.as_deref(), false);
-    let mut delegated = state
-        .tasks
-        .delegate_in_session(
-            &state,
-            by.clone(),
-            DelegateRequest {
-                goal: dispatch_goal.clone(),
-                cwd: dispatch_cwd,
-                agent_id: Some(effective_coder.agent.clone()),
-                model: effective_coder.model.clone(),
-                variant: effective_coder.variant.clone(),
-                client_ref: Some(run.task_ref()),
-                label: None,
-                delivery: Some(Delivery::Session),
-                computer_ids: request.computer_ids.clone(),
-                mode: request.mode.clone(),
-                machine: coder_target_machine,
-                mentions: resolved_mentions.clone(),
-                session_id: None,
-                attachments: request.attachments.clone(),
+    let worker_statuses = super::router::probe_worker_pool(&state, &request).await;
+    let body_state = state.clone();
+    let (run, _) = write_run(
+        &state,
+        &reserved.id,
+        "started",
+        Box::new(move |run: &mut Run| {
+            async move {
+                let state = body_state;
+        if original_coder_title.is_some() {
+            run.state.original_coder_title = original_coder_title;
+        }
+        run.state.route_decision = Some(decision.clone());
+        run.state.skip_review = decision.skip_review;
+        if let Some((from_spec, to_spec, reason, agent_wide)) = pre_failover {
+            mark_candidate_exhausted(&mut run.state.exhausted_candidates, &from_spec, agent_wide);
+            run.state.active_coder = Some(to_spec.clone());
+            run.state.coder_asid = None;
+            run.state.failover_count = 1;
+            if let Some(first) = run.state.steps.first_mut() {
+                first.title = format!("Coding #1 · {}", to_spec.agent);
+                first.asid = None;
+            }
+            run.state.steps.insert(
+                0,
+                PipelineStep {
+                    kind: "failover".into(),
+                    round: 1,
+                    title: format!(
+                        "Auto-switched Coder: {} → {}",
+                        candidate_display(&from_spec),
+                        candidate_display(&to_spec)
+                    ),
+                    detail: concise_excerpt(&reason, 220),
+                    status: "warning".into(),
+                    asid: None,
+                    task_id: None,
+                    time_ms: now_ms(),
+                },
+            );
+        } else if switched {
+            run.state.active_coder = Some(effective_coder.clone());
+            run.state.coder_asid = None;
+            if let Some(first) = run.state.steps.first_mut() {
+                first.title = format!("Coding #1 · {}", effective_coder.agent);
+                first.asid = None;
+            }
+            run.state.steps.insert(
+                0,
+                PipelineStep {
+                    kind: "route".into(),
+                    round: 1,
+                    title: format!(
+                        "System-1 routed: {} → {}",
+                        candidate_display(&primary_coder),
+                        candidate_display(&effective_coder)
+                    ),
+                    detail: concise_excerpt(&decision.reason, 220),
+                    status: "completed".into(),
+                    asid: None,
+                    task_id: None,
+                    time_ms: now_ms(),
+                },
+            );
+        }
+        let by = Requested {
+            forwarding: ForwardingContext::Unknown,
+            by: TaskPrincipal {
+                kind: PrincipalKind::Device,
+                id: owner,
             },
-            effective_asid.as_deref(),
-            Some(&request.goal),
-            start_auto_approve,
-            extra_pool_inst.as_deref(),
-        )
-        .await;
-    if let Err(ref error) = delegated {
-        let err_msg = error.to_string();
-        if auto_failover
-            && (run.state.failover_count as usize) < start_max_failovers
-            && is_quota_or_capacity_error(&err_msg)
+            origin: TaskOrigin::Device,
+            parent: None,
+            name: None,
+            server_id: None,
+        };
+        let dispatch_goal = if run.request.reviewer.is_some() || run.request.auto_review == Some(false)
         {
-            mark_candidate_exhausted(&mut run.state.exhausted_candidates, &effective_coder, true);
-            if let Some(fallback) = select_fallback_candidate(
+            run.coding_prompt()
+        } else {
+            run.prompt()
+        };
+        run.state.worker_statuses = worker_statuses.clone();
+        // Deliver a compact Turn-1 Shepherd Lead briefing with live Worker Pool quota %
+        // and `tasks.send` stateful worker communication instructions (never re-injected on warm follow-ups).
+        let extra_pool_inst = if !already_briefed
+            && !decision.skip_review
+            && (run.request.reviewer.is_some() || run.request.auto_review == Some(false))
+            && (!run.request.agent_pool.is_empty()
+                || !run.request.shepherd_pool.is_empty()
+                || worker_statuses.len() >= 2
+                || !online_peer_names.is_empty())
+        {
+            let inst = super::router::format_shepherd_lead_instruction(
+                &worker_statuses,
+                run.effective_reviewer().as_ref(),
+                &online_peer_names,
+            );
+            (!inst.is_empty()).then_some(inst)
+        } else {
+            None
+        };
+        let start_auto_approve = request.auto_approve.unwrap_or(true);
+        let dispatch_cwd =
+            dispatch_cwd_for_machine(&state, &cwd, coder_target_machine.as_deref(), false);
+        let mut delegated = state
+            .tasks
+            .delegate_in_session(
                 &state,
-                run.lead_failover_pool(),
-                &run.state.exhausted_candidates,
-                Some(&effective_coder.agent),
-                requires_mcp,
+                by.clone(),
+                DelegateRequest {
+                    goal: dispatch_goal.clone(),
+                    cwd: dispatch_cwd,
+                    agent_id: Some(effective_coder.agent.clone()),
+                    model: effective_coder.model.clone(),
+                    variant: effective_coder.variant.clone(),
+                    client_ref: Some(run.task_ref()),
+                    label: None,
+                    delivery: Some(Delivery::Session),
+                    computer_ids: request.computer_ids.clone(),
+                    mode: request.mode.clone(),
+                    machine: coder_target_machine,
+                    mentions: resolved_mentions.clone(),
+                    session_id: None,
+                    attachments: request.attachments.clone(),
+                },
+                effective_asid.as_deref(),
+                Some(&request.goal),
+                start_auto_approve,
+                extra_pool_inst.as_deref(),
             )
-            .await
+            .await;
+        if let Err(ref error) = delegated {
+            let err_msg = error.to_string();
+            if auto_failover
+                && (run.state.failover_count as usize) < start_max_failovers
+                && is_quota_or_capacity_error(&err_msg)
             {
-                let prev_label = candidate_display(&effective_coder);
-                let next_label = candidate_display(&fallback);
-                run.state.failover_count = run.state.failover_count.saturating_add(1);
-                let fo_num = run.state.failover_count;
-                run.state.active_coder = Some(fallback.clone());
-                run.state.coder_asid = None;
-                run.state.steps.insert(
-                    run.state.steps.len().saturating_sub(1),
-                    PipelineStep {
-                        kind: "failover".into(),
-                        round: 1,
-                        title: format!("Auto-switched Coder: {prev_label} → {next_label}"),
-                        detail: concise_excerpt(&err_msg, 220),
-                        status: "warning".into(),
-                        asid: None,
-                        task_id: None,
-                        time_ms: now_ms(),
-                    },
-                );
-                if let Some(last) = run.state.steps.last_mut() {
-                    if last.kind == "coding" {
-                        last.title = format!("Coding #1 · {}", fallback.agent);
-                        last.asid = None;
-                    }
-                }
-                effective_coder = fallback;
-                let fo_machine = effective_coder
-                    .machine
-                    .clone()
-                    .or_else(|| request.machine.clone());
-                let fo_cwd = dispatch_cwd_for_machine(&state, &cwd, fo_machine.as_deref(), false);
-                delegated = state
-                    .tasks
-                    .delegate_in_session(
-                        &state,
-                        by,
-                        DelegateRequest {
-                            goal: dispatch_goal,
-                            cwd: fo_cwd,
-                            agent_id: Some(effective_coder.agent.clone()),
-                            model: effective_coder.model.clone(),
-                            variant: effective_coder.variant.clone(),
-                            client_ref: Some(format!("{}:failover:{fo_num}", run.task_ref())),
-                            label: None,
-                            delivery: Some(Delivery::Session),
-                            computer_ids: request.computer_ids,
-                            mode: request.mode,
-                            machine: fo_machine,
-                            mentions: resolved_mentions,
-                            session_id: None,
-                            attachments: request.attachments,
+                mark_candidate_exhausted(&mut run.state.exhausted_candidates, &effective_coder, true);
+                if let Some(fallback) = select_fallback_candidate(
+                    &state,
+                    run.lead_failover_pool(),
+                    &run.state.exhausted_candidates,
+                    Some(&effective_coder.agent),
+                    requires_mcp,
+                )
+                .await
+                {
+                    let prev_label = candidate_display(&effective_coder);
+                    let next_label = candidate_display(&fallback);
+                    run.state.failover_count = run.state.failover_count.saturating_add(1);
+                    let fo_num = run.state.failover_count;
+                    run.state.active_coder = Some(fallback.clone());
+                    run.state.coder_asid = None;
+                    run.state.steps.insert(
+                        run.state.steps.len().saturating_sub(1),
+                        PipelineStep {
+                            kind: "failover".into(),
+                            round: 1,
+                            title: format!("Auto-switched Coder: {prev_label} → {next_label}"),
+                            detail: concise_excerpt(&err_msg, 220),
+                            status: "warning".into(),
+                            asid: None,
+                            task_id: None,
+                            time_ms: now_ms(),
                         },
-                        None,
-                        Some(&request.goal),
-                        start_auto_approve,
-                        extra_pool_inst.as_deref(),
-                    )
-                    .await;
+                    );
+                    if let Some(last) = run.state.steps.last_mut() {
+                        if last.kind == "coding" {
+                            last.title = format!("Coding #1 · {}", fallback.agent);
+                            last.asid = None;
+                        }
+                    }
+                    effective_coder = fallback;
+                    let fo_machine = effective_coder
+                        .machine
+                        .clone()
+                        .or_else(|| request.machine.clone());
+                    let fo_cwd = dispatch_cwd_for_machine(&state, &cwd, fo_machine.as_deref(), false);
+                    delegated = state
+                        .tasks
+                        .delegate_in_session(
+                            &state,
+                            by,
+                            DelegateRequest {
+                                goal: dispatch_goal,
+                                cwd: fo_cwd,
+                                agent_id: Some(effective_coder.agent.clone()),
+                                model: effective_coder.model.clone(),
+                                variant: effective_coder.variant.clone(),
+                                client_ref: Some(format!("{}:failover:{fo_num}", run.task_ref())),
+                                label: None,
+                                delivery: Some(Delivery::Session),
+                                computer_ids: request.computer_ids,
+                                mode: request.mode,
+                                machine: fo_machine,
+                                mentions: resolved_mentions,
+                                session_id: None,
+                                attachments: request.attachments,
+                            },
+                            None,
+                            Some(&request.goal),
+                            start_auto_approve,
+                            extra_pool_inst.as_deref(),
+                        )
+                        .await;
+                }
             }
         }
-    }
-    match &delegated {
-        Ok(task) => {
-            run.task_id = Some(task.task_id.clone());
-            let _ = store::set_task_id(&state.db, run.id.clone(), task.task_id.clone()).await;
-            if let Some((_, asid)) = agent_asid(&task.binding) {
-                run.state.coder_asid = Some(asid.clone());
+        match &delegated {
+            Ok(task) => {
+                run.task_id = Some(task.task_id.clone());
+                if let Ok(rev) =
+                    store::set_task_id(&state.db, run.id.clone(), task.task_id.clone()).await
+                {
+                    run.rev = rev;
+                }
+                if let Some((_, asid)) = agent_asid(&task.binding) {
+                    run.state.coder_asid = Some(asid.clone());
+                    if let Some(coding_step) = run
+                        .state
+                        .steps
+                        .iter_mut()
+                        .rev()
+                        .find(|s| s.kind == "coding")
+                    {
+                        coding_step.asid = Some(asid);
+                    }
+                }
                 if let Some(coding_step) = run
                     .state
                     .steps
@@ -2842,27 +3218,22 @@ async fn start(
                     .rev()
                     .find(|s| s.kind == "coding")
                 {
-                    coding_step.asid = Some(asid);
+                    coding_step.task_id = Some(task.task_id.clone());
                 }
             }
-            if let Some(coding_step) = run
-                .state
-                .steps
-                .iter_mut()
-                .rev()
-                .find(|s| s.kind == "coding")
-            {
-                coding_step.task_id = Some(task.task_id.clone());
+            Err(error) => {
+                // Persisted reservation is deliberately not removed: a failed reply
+                // cannot establish that no side effect happened in the agent runtime.
+                tracing::warn!(run_id = %run.id, %error, "coordinator dispatch did not acknowledge success");
             }
-            let _ = store::save_state(&state.db, run.id.clone(), run.state.clone()).await;
         }
-        Err(error) => {
-            // Persisted reservation is deliberately not removed: a failed reply
-            // cannot establish that no side effect happened in the agent runtime.
-            tracing::warn!(run_id = %run.id, %error, "coordinator dispatch did not acknowledge success");
-        }
-    }
-    view(&state, run).await
+        Ok(())
+            }
+            .boxed()
+        }),
+    )
+    .await?;
+    view(&state, &run.id).await
 }
 
 #[derive(Deserialize, Default)]
@@ -3164,7 +3535,9 @@ async fn dispatch_on_demand_review(
     })?;
     if run.task_id.is_none() {
         run.task_id = Some(task.task_id.clone());
-        let _ = store::set_task_id(&state.db, run.id.clone(), task.task_id.clone()).await;
+        if let Ok(rev) = store::set_task_id(&state.db, run.id.clone(), task.task_id.clone()).await {
+            run.rev = rev;
+        }
     }
     if let Some((_, asid)) = agent_asid(&task.binding) {
         run.state.reviewer_asid = Some(asid);
@@ -3193,9 +3566,6 @@ async fn dispatch_on_demand_review(
         task_id: Some(task.task_id),
         time_ms: now,
     });
-    store::save_state(&state.db, run.id.clone(), run.state.clone())
-        .await
-        .map_err(internal)?;
     Ok(())
 }
 
@@ -3249,7 +3619,7 @@ async fn start_audit(
         .await
         .map_err(internal)?
     {
-        return view(&state, existing).await;
+        return view(&state, &existing.id).await;
     }
     let expanded =
         crate::agents::directories::expand_directory_param(Some(&req.cwd)).unwrap_or_default();
@@ -3316,29 +3686,49 @@ async fn start_audit(
         auto_failover: Some(req.auto_failover.unwrap_or(true)),
         auto_review: Some(false),
     };
-    let (mut run, fresh) = store::reserve(&state.db, owner.clone(), start_req)
+    let (reserved, fresh) = store::reserve(&state.db, owner.clone(), start_req)
         .await
         .map_err(internal)?;
     if !fresh {
-        return view(&state, run).await;
+        return view(&state, &reserved.id).await;
     }
-    run.state.coder_asid = req.asid;
-    run.state.original_coder_title = inferred_title;
-    if let Some(first) = run.state.steps.first_mut() {
-        first.status = "completed".into();
-        first.title = format!("Workspace ready · {}", run.request.coordinator);
-        first.detail = "Auditing session changes with configured Reviewer…".into();
-    }
-    dispatch_on_demand_review(
+    let body_state = state.clone();
+    let (run, dispatched) = write_run(
         &state,
-        &mut run,
-        &owner,
-        req.reviewer,
-        req.scope.as_deref(),
-        req.focus.as_deref(),
+        &reserved.id,
+        "review_started",
+        Box::new(move |run: &mut Run| {
+            async move {
+                let state = body_state;
+                let before = run.state.clone();
+                run.state.coder_asid = req.asid;
+                run.state.original_coder_title = inferred_title;
+                if let Some(first) = run.state.steps.first_mut() {
+                    first.status = "completed".into();
+                    first.title = format!("Workspace ready · {}", run.request.coordinator);
+                    first.detail = "Auditing session changes with configured Reviewer…".into();
+                }
+                let dispatched = dispatch_on_demand_review(
+                    &state,
+                    run,
+                    &owner,
+                    req.reviewer,
+                    req.scope.as_deref(),
+                    req.focus.as_deref(),
+                )
+                .await;
+                if dispatched.is_err() {
+                    // Nothing was delegated: leave the run as it was reserved.
+                    run.state = before;
+                }
+                dispatched
+            }
+            .boxed()
+        }),
     )
     .await?;
-    view(&state, run).await
+    dispatched?;
+    view(&state, &run.id).await
 }
 
 /// Trigger an on-demand Strong-Model Review & Audit (`POST /api/orchestrations/{id}/review`)
@@ -3350,42 +3740,58 @@ async fn trigger_review(
     body: Option<Json<Option<TriggerReviewBody>>>,
 ) -> ApiResult<Json<Value>> {
     let owner = require_device(&state, &headers)?;
-    let lock = reconcile_lock(&id);
-    let guard = lock.lock().await;
-    let mut run = load_run_for_action(&state, id, &owner).await?;
-    if run.state.mao_phase == "reviewing" {
-        return Err(api_error(
-            StatusCode::CONFLICT,
-            "review_busy",
-            "A code review is already running for this orchestration",
-        ));
-    }
-    let req_body = body.and_then(|Json(b)| b).unwrap_or_default();
-    if let Some(ref rev) = req_body.reviewer {
-        use crate::tasks::service::valid_name;
-        if !valid_name(&rev.agent)
-            || rev.model.as_deref().is_some_and(|v| !valid_name(v))
-            || rev.variant.as_deref().is_some_and(|v| !valid_name(v))
-            || rev.machine.as_deref().is_some_and(|v| !valid_name(v))
-        {
-            return Err(api_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                "Invalid reviewer specification",
-            ));
-        }
-    }
-    dispatch_on_demand_review(
+    let body_state = state.clone();
+    let (run, dispatched) = write_run(
         &state,
-        &mut run,
-        &owner,
-        req_body.reviewer,
-        req_body.scope.as_deref(),
-        req_body.focus.as_deref(),
+        &id,
+        "review_started",
+        Box::new(move |run: &mut Run| {
+            async move {
+                let state = body_state;
+                if run.state.mao_phase == "reviewing" {
+                    return Err(api_error(
+                        StatusCode::CONFLICT,
+                        "review_busy",
+                        "A code review is already running for this orchestration",
+                    ));
+                }
+                let req_body = body.and_then(|Json(b)| b).unwrap_or_default();
+                if let Some(ref rev) = req_body.reviewer {
+                    use crate::tasks::service::valid_name;
+                    if !valid_name(&rev.agent)
+                        || rev.model.as_deref().is_some_and(|v| !valid_name(v))
+                        || rev.variant.as_deref().is_some_and(|v| !valid_name(v))
+                        || rev.machine.as_deref().is_some_and(|v| !valid_name(v))
+                    {
+                        return Err(api_error(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request",
+                            "Invalid reviewer specification",
+                        ));
+                    }
+                }
+                let before = run.state.clone();
+                let dispatched = dispatch_on_demand_review(
+                    &state,
+                    run,
+                    &owner,
+                    req_body.reviewer,
+                    req_body.scope.as_deref(),
+                    req_body.focus.as_deref(),
+                )
+                .await;
+                if dispatched.is_err() {
+                    // Nothing was delegated: leave the run as it was.
+                    run.state = before;
+                }
+                dispatched
+            }
+            .boxed()
+        }),
     )
     .await?;
-    drop(guard);
-    view(&state, run).await
+    dispatched?;
+    view(&state, &run.id).await
 }
 
 #[derive(Deserialize, Default)]
@@ -3406,158 +3812,174 @@ async fn ask_advisor(
     body: Option<Json<Option<AdvisorBody>>>,
 ) -> ApiResult<Json<Value>> {
     let owner = require_device(&state, &headers)?;
-    let lock = reconcile_lock(&id);
-    let guard = lock.lock().await;
-    let mut run = load_run_for_action(&state, id, &owner).await?;
-    if run.state.advisor_task_id.is_some() {
-        return Err(api_error(
-            StatusCode::CONFLICT,
-            "advisor_busy",
-            "An advisor consultation is already running for this orchestration",
-        ));
-    }
-    let req_body = body.and_then(|Json(b)| b).unwrap_or_default();
-    let active_coder = run.effective_coder();
-    let candidates = super::router::probe_pool(&state, &run.request, false).await;
-    let healthy: Vec<&super::router::CandidateStatus> = candidates
-        .iter()
-        .filter(|c| c.health == "healthy")
-        .collect();
-
-    let advisor_spec = if let Some(ref requested_agent) = req_body.agent {
-        healthy
-            .iter()
-            .find(|c| c.spec.agent.eq_ignore_ascii_case(requested_agent))
-            .map(|c| c.spec.clone())
-    } else {
-        // Prefer a healthy reviewer or a different healthy agent from the pool so we get
-        // a genuine second opinion without duplicating the active coder model.
-        run.effective_reviewer()
-            .filter(|r| {
-                !r.agent.eq_ignore_ascii_case(&active_coder.agent)
-                    && healthy
-                        .iter()
-                        .any(|c| c.spec.agent.eq_ignore_ascii_case(&r.agent))
-            })
-            .or_else(|| {
-                healthy
-                    .iter()
-                    .find(|c| !c.spec.agent.eq_ignore_ascii_case(&active_coder.agent))
-                    .map(|c| c.spec.clone())
-            })
-            .or_else(|| healthy.first().map(|c| c.spec.clone()))
-    }
-    .ok_or_else(|| {
-        api_error(
-            StatusCode::CONFLICT,
-            "advisor_unavailable",
-            "No healthy advisor agent is currently available",
-        )
-    })?;
-
-    let (_, diff_summary) = if !run.state.base_commits.is_empty() {
-        let dir = run.request.cwd.clone();
-        let goal = run.request.goal.clone();
-        let bases = run.state.base_commits.clone();
-        let fps = run.state.base_worktree_fingerprints.clone();
-        let legacy = run.state.base_commit.clone();
-        tokio::task::spawn_blocking(move || {
-            super::collect_local_repos_diff_since(&dir, &goal, &bases, &fps, legacy.as_deref())
-        })
-        .await
-        .unwrap_or_default()
-    } else {
-        (Vec::new(), String::new())
-    };
-
-    let prompt = super::router::build_advisor_prompt(
-        &run.request.goal,
-        req_body.question.as_deref(),
-        run.state.coder_summary.as_deref(),
-        &diff_summary,
-    );
-    let now = now_ms();
-    let by = Requested {
-        forwarding: ForwardingContext::Unknown,
-        by: TaskPrincipal {
-            kind: PrincipalKind::Device,
-            id: owner,
-        },
-        origin: TaskOrigin::Device,
-        parent: run.task_id.clone().map(TaskId),
-        name: None,
-        server_id: None,
-    };
-    let delegated = state
-        .tasks
-        .delegate_in_session(
-            &state,
-            by,
-            DelegateRequest {
-                goal: prompt,
-                cwd: Some(run.request.cwd.clone()),
-                agent_id: Some(advisor_spec.agent.clone()),
-                model: advisor_spec.model.clone(),
-                variant: advisor_spec.variant.clone(),
-                client_ref: Some(format!("{}:advisor:{now}", run.task_ref())),
-                label: Some("Advisor".into()),
-                delivery: Some(Delivery::Session),
-                computer_ids: run.request.computer_ids.clone(),
-                mode: None,
-                machine: advisor_spec
-                    .machine
-                    .clone()
-                    .or_else(|| run.request.machine.clone()),
-                mentions: run.request.mentions.clone(),
-                session_id: None,
-                attachments: vec![],
-            },
-            run.state.advisor_asid.as_deref(),
-            Some("Shepherd Advisor"),
-            true,
-            None,
-        )
-        .await
-        .map_err(|err| {
-            api_error(
-                StatusCode::CONFLICT,
-                "advisor_dispatch_failed",
-                &format!("Could not dispatch advisor: {err}"),
-            )
-        })?;
-
-    if let Some((_, asid)) = agent_asid(&delegated.binding) {
-        run.state.advisor_asid = Some(asid);
-    }
-    link_child_session(
+    let body_state = state.clone();
+    let (run, consulted) = write_run(
         &state,
-        run.state.coder_asid.as_deref(),
-        &advisor_spec.agent,
-        run.state.advisor_asid.as_deref(),
-        Some(&delegated.task_id),
+        &id,
+        "advisor_started",
+        Box::new(move |run: &mut Run| {
+            async move {
+                let state = body_state;
+                if run.state.advisor_task_id.is_some() {
+                    return Err(api_error(
+                        StatusCode::CONFLICT,
+                        "advisor_busy",
+                        "An advisor consultation is already running for this orchestration",
+                    ));
+                }
+                let req_body = body.and_then(|Json(b)| b).unwrap_or_default();
+                let active_coder = run.effective_coder();
+                let candidates = super::router::probe_pool(&state, &run.request, false).await;
+                let healthy: Vec<&super::router::CandidateStatus> = candidates
+                    .iter()
+                    .filter(|c| c.health == "healthy")
+                    .collect();
+
+                let advisor_spec = if let Some(ref requested_agent) = req_body.agent {
+                    healthy
+                        .iter()
+                        .find(|c| c.spec.agent.eq_ignore_ascii_case(requested_agent))
+                        .map(|c| c.spec.clone())
+                } else {
+                    // Prefer a healthy reviewer or a different healthy agent from the pool so we get
+                    // a genuine second opinion without duplicating the active coder model.
+                    run.effective_reviewer()
+                        .filter(|r| {
+                            !r.agent.eq_ignore_ascii_case(&active_coder.agent)
+                                && healthy
+                                    .iter()
+                                    .any(|c| c.spec.agent.eq_ignore_ascii_case(&r.agent))
+                        })
+                        .or_else(|| {
+                            healthy
+                                .iter()
+                                .find(|c| !c.spec.agent.eq_ignore_ascii_case(&active_coder.agent))
+                                .map(|c| c.spec.clone())
+                        })
+                        .or_else(|| healthy.first().map(|c| c.spec.clone()))
+                }
+                .ok_or_else(|| {
+                    api_error(
+                        StatusCode::CONFLICT,
+                        "advisor_unavailable",
+                        "No healthy advisor agent is currently available",
+                    )
+                })?;
+
+                let (_, diff_summary) = if !run.state.base_commits.is_empty() {
+                    let dir = run.request.cwd.clone();
+                    let goal = run.request.goal.clone();
+                    let bases = run.state.base_commits.clone();
+                    let fps = run.state.base_worktree_fingerprints.clone();
+                    let legacy = run.state.base_commit.clone();
+                    tokio::task::spawn_blocking(move || {
+                        super::collect_local_repos_diff_since(
+                            &dir,
+                            &goal,
+                            &bases,
+                            &fps,
+                            legacy.as_deref(),
+                        )
+                    })
+                    .await
+                    .unwrap_or_default()
+                } else {
+                    (Vec::new(), String::new())
+                };
+
+                let prompt = super::router::build_advisor_prompt(
+                    &run.request.goal,
+                    req_body.question.as_deref(),
+                    run.state.coder_summary.as_deref(),
+                    &diff_summary,
+                );
+                let now = now_ms();
+                let by = Requested {
+                    forwarding: ForwardingContext::Unknown,
+                    by: TaskPrincipal {
+                        kind: PrincipalKind::Device,
+                        id: owner,
+                    },
+                    origin: TaskOrigin::Device,
+                    parent: run.task_id.clone().map(TaskId),
+                    name: None,
+                    server_id: None,
+                };
+                let delegated = state
+                    .tasks
+                    .delegate_in_session(
+                        &state,
+                        by,
+                        DelegateRequest {
+                            goal: prompt,
+                            cwd: Some(run.request.cwd.clone()),
+                            agent_id: Some(advisor_spec.agent.clone()),
+                            model: advisor_spec.model.clone(),
+                            variant: advisor_spec.variant.clone(),
+                            client_ref: Some(format!("{}:advisor:{now}", run.task_ref())),
+                            label: Some("Advisor".into()),
+                            delivery: Some(Delivery::Session),
+                            computer_ids: run.request.computer_ids.clone(),
+                            mode: None,
+                            machine: advisor_spec
+                                .machine
+                                .clone()
+                                .or_else(|| run.request.machine.clone()),
+                            mentions: run.request.mentions.clone(),
+                            session_id: None,
+                            attachments: vec![],
+                        },
+                        run.state.advisor_asid.as_deref(),
+                        Some("Shepherd Advisor"),
+                        true,
+                        None,
+                    )
+                    .await
+                    .map_err(|err| {
+                        api_error(
+                            StatusCode::CONFLICT,
+                            "advisor_dispatch_failed",
+                            &format!("Could not dispatch advisor: {err}"),
+                        )
+                    })?;
+
+                if let Some((_, asid)) = agent_asid(&delegated.binding) {
+                    run.state.advisor_asid = Some(asid);
+                }
+                link_child_session(
+                    &state,
+                    run.state.coder_asid.as_deref(),
+                    &advisor_spec.agent,
+                    run.state.advisor_asid.as_deref(),
+                    Some(&delegated.task_id),
+                )
+                .await;
+                run.state.advisor_agent = Some(advisor_spec.agent.clone());
+                run.state.advisor_task_id = Some(delegated.task_id.clone());
+                run.state.steps.push(PipelineStep {
+                    kind: "advisor".into(),
+                    round: run.state.round,
+                    title: format!("Advisor · {}", candidate_display(&advisor_spec)),
+                    detail: req_body
+                        .question
+                        .as_deref()
+                        .map(|q| concise_excerpt(q, 200))
+                        .unwrap_or_else(|| {
+                            "Consulting read-only advisor for second opinion…".into()
+                        }),
+                    status: "running".into(),
+                    asid: run.state.advisor_asid.clone(),
+                    task_id: Some(delegated.task_id.clone()),
+                    time_ms: now,
+                });
+                Ok(())
+            }
+            .boxed()
+        }),
     )
-    .await;
-    run.state.advisor_agent = Some(advisor_spec.agent.clone());
-    run.state.advisor_task_id = Some(delegated.task_id.clone());
-    run.state.steps.push(PipelineStep {
-        kind: "advisor".into(),
-        round: run.state.round,
-        title: format!("Advisor · {}", candidate_display(&advisor_spec)),
-        detail: req_body
-            .question
-            .as_deref()
-            .map(|q| concise_excerpt(q, 200))
-            .unwrap_or_else(|| "Consulting read-only advisor for second opinion…".into()),
-        status: "running".into(),
-        asid: run.state.advisor_asid.clone(),
-        task_id: Some(delegated.task_id.clone()),
-        time_ms: now,
-    });
-    store::save_state(&state.db, run.id.clone(), run.state.clone())
-        .await
-        .map_err(internal)?;
-    drop(guard);
-    view(&state, run).await
+    .await?;
+    consulted?;
+    view(&state, &run.id).await
 }
 
 fn format_findings_for_rework(findings: &[super::ReviewFinding]) -> String {
@@ -3580,55 +4002,38 @@ fn format_findings_for_rework(findings: &[super::ReviewFinding]) -> String {
     format!("\n\nStructured findings to fix:\n{items}")
 }
 
-async fn load_run_for_action(
-    state: &AppState,
-    id: String,
-    caller: &str,
-) -> Result<Run, (StatusCode, Json<Value>)> {
-    let run = store::read(&state.db, id)
-        .await
-        .map_err(internal)?
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::NOT_FOUND,
-                "orchestration_not_found",
-                "Orchestration not found",
-            )
-        })?;
-    if run.owner != caller && caller != crate::platform::local_client::DEVICE_ID {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "orchestration_forbidden",
-            "Only the device that created this orchestration can modify it",
-        ));
-    }
-    Ok(run)
-}
-
 async fn approve(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let owner = require_device(&state, &headers)?;
-    let mut run = load_run_for_action(&state, id, &owner).await?;
-    run.state.accepted = true;
-    run.state.mao_phase = "approved".into();
-    run.state.verdict = Some("approved".into());
-    run.state.steps.push(PipelineStep {
-        kind: "verdict".into(),
-        round: run.state.round,
-        title: "Accepted manually".into(),
-        detail: "Approved via control API".into(),
-        status: "completed".into(),
-        asid: None,
-        task_id: None,
-        time_ms: now_ms(),
-    });
-    store::save_state(&state.db, run.id.clone(), run.state.clone())
-        .await
-        .map_err(internal)?;
-    view(&state, run).await
+    require_device(&state, &headers)?;
+    let (run, _) = write_run(
+        &state,
+        &id,
+        "approved",
+        Box::new(move |run: &mut Run| {
+            async move {
+                run.state.accepted = true;
+                run.state.mao_phase = "approved".into();
+                run.state.verdict = Some("approved".into());
+                run.state.steps.push(PipelineStep {
+                    kind: "verdict".into(),
+                    round: run.state.round,
+                    title: "Accepted manually".into(),
+                    detail: "Approved via control API".into(),
+                    status: "completed".into(),
+                    asid: None,
+                    task_id: None,
+                    time_ms: now_ms(),
+                });
+                Ok(())
+            }
+            .boxed()
+        }),
+    )
+    .await?;
+    view(&state, &run.id).await
 }
 
 async fn rework(
@@ -3638,176 +4043,273 @@ async fn rework(
     body: Option<Json<Option<ReworkBody>>>,
 ) -> ApiResult<Json<Value>> {
     let owner = require_device(&state, &headers)?;
-    let mut run = load_run_for_action(&state, id, &owner).await?;
-    let next_round = run.state.round.saturating_add(1);
-    if next_round > run.state.max_rounds {
-        run.state.max_rounds = next_round;
-    }
-    run.state.round = next_round;
-    run.state.mao_phase = "coding".into();
-    run.state.accepted = false;
+    let body_state = state.clone();
+    let (run, _) = write_run(
+        &state,
+        &id,
+        "rework_started",
+        Box::new(move |run: &mut Run| {
+            async move {
+                let state = body_state;
+        let next_round = run.state.round.saturating_add(1);
+        if next_round > run.state.max_rounds {
+            run.state.max_rounds = next_round;
+        }
+        run.state.round = next_round;
+        run.state.mao_phase = "coding".into();
+        run.state.accepted = false;
 
-    let rework_body = body.and_then(|Json(b)| b).unwrap_or_default();
-    let feedback = rework_body
-        .feedback
-        .or_else(|| run.state.review_summary.clone())
-        .unwrap_or_else(|| "Continue improving based on review findings.".into());
-    let chosen_findings: Vec<super::ReviewFinding> = match rework_body.selected_findings {
-        Some(indices) => indices
-            .into_iter()
-            .filter_map(|i| run.state.findings.get(i).cloned())
-            .collect(),
-        None => run.state.findings.clone(),
-    };
-    let issues_block = format_findings_for_rework(&chosen_findings);
-    let rework_goal = format!(
-        "[Shepherd Manual Rework · Round {next_round}/{}]\n\nGoal:\n{}\n\nFeedback:\n{feedback}{issues_block}",
-        run.state.max_rounds, run.request.goal
-    );
-    let by = Requested {
-        forwarding: ForwardingContext::Unknown,
-        by: TaskPrincipal {
-            kind: PrincipalKind::Device,
-            id: owner,
-        },
-        origin: TaskOrigin::Device,
-        parent: run.task_id.clone().map(TaskId),
-        name: None,
-        server_id: None,
-    };
-    let active_coder = run.effective_coder();
-    let make_rework_req = |suffix: &str| DelegateRequest {
-        goal: rework_goal.clone(),
-        cwd: Some(run.request.cwd.clone()),
-        agent_id: Some(active_coder.agent.clone()),
-        model: active_coder.model.clone(),
-        variant: active_coder.variant.clone(),
-        client_ref: Some(format!("{}:rework:{next_round}{suffix}", run.task_ref())),
-        label: Some(format!("Rework #{next_round}")),
-        delivery: Some(Delivery::Session),
-        computer_ids: run.request.computer_ids.clone(),
-        mode: run.request.mode.clone(),
-        machine: active_coder
-            .machine
-            .clone()
-            .or_else(|| run.request.machine.clone()),
-        mentions: run.request.mentions.clone(),
-        session_id: None,
-        attachments: vec![],
-    };
-    let mut delegated = state
-        .tasks
-        .delegate_in_session(
-            &state,
-            by.clone(),
-            make_rework_req(""),
-            run.state.coder_asid.as_deref(),
-            Some(&format!("Shepherd Rework #{next_round}")),
-            run.request.auto_approve.unwrap_or(true),
-            None,
-        )
-        .await;
-    if delegated.is_err() && run.state.coder_asid.is_some() {
-        // Previous lead session may have disappeared across a restart; retry cleanly in a fresh session.
-        delegated = state
+        let rework_body = body.and_then(|Json(b)| b).unwrap_or_default();
+        let feedback = rework_body
+            .feedback
+            .or_else(|| run.state.review_summary.clone())
+            .unwrap_or_else(|| "Continue improving based on review findings.".into());
+        let chosen_findings: Vec<super::ReviewFinding> = match rework_body.selected_findings {
+            Some(indices) => indices
+                .into_iter()
+                .filter_map(|i| run.state.findings.get(i).cloned())
+                .collect(),
+            None => run.state.findings.clone(),
+        };
+        let issues_block = format_findings_for_rework(&chosen_findings);
+        let rework_goal = format!(
+            "[Shepherd Manual Rework · Round {next_round}/{}]\n\nGoal:\n{}\n\nFeedback:\n{feedback}{issues_block}",
+            run.state.max_rounds, run.request.goal
+        );
+        let by = Requested {
+            forwarding: ForwardingContext::Unknown,
+            by: TaskPrincipal {
+                kind: PrincipalKind::Device,
+                id: owner,
+            },
+            origin: TaskOrigin::Device,
+            parent: run.task_id.clone().map(TaskId),
+            name: None,
+            server_id: None,
+        };
+        let active_coder = run.effective_coder();
+        let make_rework_req = |suffix: &str| DelegateRequest {
+            goal: rework_goal.clone(),
+            cwd: Some(run.request.cwd.clone()),
+            agent_id: Some(active_coder.agent.clone()),
+            model: active_coder.model.clone(),
+            variant: active_coder.variant.clone(),
+            client_ref: Some(format!("{}:rework:{next_round}{suffix}", run.task_ref())),
+            label: Some(format!("Rework #{next_round}")),
+            delivery: Some(Delivery::Session),
+            computer_ids: run.request.computer_ids.clone(),
+            mode: run.request.mode.clone(),
+            machine: active_coder
+                .machine
+                .clone()
+                .or_else(|| run.request.machine.clone()),
+            mentions: run.request.mentions.clone(),
+            session_id: None,
+            attachments: vec![],
+        };
+        let mut delegated = state
             .tasks
             .delegate_in_session(
                 &state,
-                by,
-                make_rework_req(":fresh"),
-                None,
+                by.clone(),
+                make_rework_req(""),
+                run.state.coder_asid.as_deref(),
                 Some(&format!("Shepherd Rework #{next_round}")),
                 run.request.auto_approve.unwrap_or(true),
                 None,
             )
             .await;
-    }
-    let rework_tid = match &delegated {
-        Ok(task) => {
-            if let Some((_, asid)) = agent_asid(&task.binding) {
-                run.state.coder_asid = Some(asid);
+        if delegated.is_err() && run.state.coder_asid.is_some() {
+            // Previous lead session may have disappeared across a restart; retry cleanly in a fresh session.
+            delegated = state
+                .tasks
+                .delegate_in_session(
+                    &state,
+                    by,
+                    make_rework_req(":fresh"),
+                    None,
+                    Some(&format!("Shepherd Rework #{next_round}")),
+                    run.request.auto_approve.unwrap_or(true),
+                    None,
+                )
+                .await;
+        }
+        let rework_tid = match &delegated {
+            Ok(task) => {
+                if let Some((_, asid)) = agent_asid(&task.binding) {
+                    run.state.coder_asid = Some(asid);
+                }
+                Some(task.task_id.clone())
             }
-            Some(task.task_id.clone())
-        }
-        Err(error) => {
-            run.state.mao_phase = "failed".into();
-            run.state.review_summary = Some(format!("Rework dispatch failed: {error}"));
-            None
-        }
-    };
-    run.state.steps.push(PipelineStep {
-        kind: "rework".into(),
-        round: next_round,
-        title: format!("Rework #{next_round} · {}", active_coder.agent),
-        detail: match &delegated {
-            Ok(_) => concise_excerpt(&feedback, 220),
-            Err(error) => error.to_string(),
-        },
-        status: if delegated.is_ok() {
-            "running".into()
-        } else {
-            "failed".into()
-        },
-        asid: run.state.coder_asid.clone(),
-        task_id: rework_tid,
-        time_ms: now_ms(),
-    });
-    store::save_state(&state.db, run.id.clone(), run.state.clone())
-        .await
-        .map_err(internal)?;
-    view(&state, run).await
+            Err(error) => {
+                run.state.mao_phase = "failed".into();
+                run.state.review_summary = Some(format!("Rework dispatch failed: {error}"));
+                None
+            }
+        };
+        run.state.steps.push(PipelineStep {
+            kind: "rework".into(),
+            round: next_round,
+            title: format!("Rework #{next_round} · {}", active_coder.agent),
+            detail: match &delegated {
+                Ok(_) => concise_excerpt(&feedback, 220),
+                Err(error) => error.to_string(),
+            },
+            status: if delegated.is_ok() {
+                "running".into()
+            } else {
+                "failed".into()
+            },
+            asid: run.state.coder_asid.clone(),
+            task_id: rework_tid,
+            time_ms: now_ms(),
+        });
+        Ok(())
+            }
+            .boxed()
+        }),
+    )
+    .await?;
+    view(&state, &run.id).await
 }
 
+/// How long `cancel` waits for its state change before answering 202.
+#[cfg(not(test))]
+const CANCEL_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(test)]
+const CANCEL_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long `stop_run_tasks` waits for the run's task tree before stopping
+/// only the tasks the run record names.
+const STOP_TREE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Stop the run's root, reviewer and advisor tasks, every task a step
+/// recorded (a coder rework task is tracked only there), and every unsettled
+/// task of the run (`run_tasks_to_stop`: the root's tree and the tasks the
+/// Lead started). A tree that cannot be read in time leaves the named
+/// tasks. Stopping a task that has already settled, or is unknown, is a no-op.
+async fn stop_run_tasks(state: &AppState, by: &TaskPrincipal, run: &Run) {
+    let mut ids: Vec<String> = [
+        run.task_id.as_ref(),
+        run.state.reviewer_task_id.as_ref(),
+        run.state.advisor_task_id.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(
+        run.state
+            .steps
+            .iter()
+            .filter_map(|step| step.task_id.as_ref()),
+    )
+    .cloned()
+    .collect();
+    if let Some(root) = run.task_id.as_deref() {
+        let tree = tokio::time::timeout(STOP_TREE_WAIT, run_tasks_to_stop(state, run, root)).await;
+        match tree {
+            Ok(Ok(found)) => ids.extend(found),
+            Ok(Err(error)) => {
+                tracing::warn!(run = %run.id, %error, "run task tree unreadable; stopping the named tasks")
+            }
+            Err(_) => {
+                tracing::warn!(run = %run.id, "run task tree read timed out; stopping the named tasks")
+            }
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    for id in ids {
+        let _ = state.tasks.cancel(state, by, &TaskId(id)).await;
+    }
+}
+
+/// The run as stored, with its task tree, without the lock and without a pass.
+pub(super) async fn observe(state: &AppState, run: &Run) -> Value {
+    let tasks = match run.task_id.as_deref() {
+        Some(root) => load_orchestration_tasks(state, run, root)
+            .await
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    render(run, &tasks)
+}
+
+/// Cancel stays the way out of a run that is stuck: it stops the run's tasks
+/// first, without the run's lock, which releases a pass waiting on an agent.
+/// Then it queues the state change and waits for it for a bounded time; past
+/// that it answers 202 with the run as stored, and the change still lands.
 async fn cancel(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> ApiResult<Json<Value>> {
-    let owner = require_device(&state, &headers)?;
-    let mut run = load_run_for_action(&state, id, &owner).await?;
-    run.state.mao_phase = "cancelled".into();
-    run.state.accepted = false;
-    for step in &mut run.state.steps {
-        if step.status == "running" {
-            step.status = "cancelled".into();
-        }
-    }
-    run.state.steps.push(PipelineStep {
-        kind: "system".into(),
-        round: run.state.round,
-        title: "Stopped".into(),
-        detail: "Cancelled via control API".into(),
-        status: "cancelled".into(),
-        asid: None,
-        task_id: None,
-        time_ms: now_ms(),
-    });
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let caller = require_device(&state, &headers)?;
+    let seen = store::read(&state.db, id.clone())
+        .await
+        .map_err(internal)?
+        .ok_or_else(run_not_found)?;
     let principal = TaskPrincipal {
         kind: PrincipalKind::Device,
-        id: owner,
+        id: caller,
     };
-    if let Some(ref tid) = run.task_id {
-        let _ = state
-            .tasks
-            .cancel(&state, &principal, &TaskId(tid.clone()))
-            .await;
+    // A run that has finished stays as it ended: a cancel from an older
+    // screen changes nothing and stops nothing.
+    if super::attention::finished(&seen) {
+        return Ok((StatusCode::OK, Json(observe(&state, &seen).await)));
     }
-    if let Some(ref rtid) = run.state.reviewer_task_id {
-        let _ = state
-            .tasks
-            .cancel(&state, &principal, &TaskId(rtid.clone()))
-            .await;
+    stop_run_tasks(&state, &principal, &seen).await;
+    let body_state = state.clone();
+    let queued = spawn_write(
+        &state,
+        &id,
+        None,
+        "cancelled",
+        Box::new(move |run: &mut Run| {
+            async move {
+                let state = body_state;
+                // Nor does one that finished between this request and its
+                // turn (an approval landing first stands).
+                if super::attention::finished(run) {
+                    return Ok(());
+                }
+                run.state.mao_phase = "cancelled".into();
+                run.state.accepted = false;
+                for step in &mut run.state.steps {
+                    if step.status == "running" {
+                        step.status = "cancelled".into();
+                    }
+                }
+                run.state.steps.push(PipelineStep {
+                    kind: "system".into(),
+                    round: run.state.round,
+                    title: "Stopped".into(),
+                    detail: "Cancelled via control API".into(),
+                    status: "cancelled".into(),
+                    asid: None,
+                    task_id: None,
+                    time_ms: now_ms(),
+                });
+                // Tasks a pass started since the first stop.
+                stop_run_tasks(&state, &principal, run).await;
+                run.state.advisor_task_id = None;
+                Ok(())
+            }
+            .boxed()
+        }),
+    );
+    match tokio::time::timeout(CANCEL_WAIT, queued).await {
+        Ok(written) => {
+            let (run, _) = written.map_err(internal)??;
+            Ok((StatusCode::OK, Json(observe(&state, &run).await)))
+        }
+        Err(_) => {
+            let run = store::read(&state.db, id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(run_not_found)?;
+            Ok((StatusCode::ACCEPTED, Json(observe(&state, &run).await)))
+        }
     }
-    if let Some(ref atid) = run.state.advisor_task_id.take() {
-        let _ = state
-            .tasks
-            .cancel(&state, &principal, &TaskId(atid.clone()))
-            .await;
-    }
-    store::save_state(&state.db, run.id.clone(), run.state.clone())
-        .await
-        .map_err(internal)?;
-    view(&state, run).await
 }
 
 async fn repeated(state: &AppState, run: Run, request: Start) -> ApiResult<Json<Value>> {
@@ -3818,5 +4320,5 @@ async fn repeated(state: &AppState, run: Run, request: Start) -> ApiResult<Json<
             "client_ref already belongs to a different request",
         ));
     }
-    view(state, run).await
+    view(state, &run.id).await
 }

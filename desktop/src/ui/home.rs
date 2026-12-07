@@ -156,16 +156,6 @@ pub fn submit_start(s: &mut UiState) {
             &attachments,
             &computer_ids,
         );
-    if !gateway_mao && is_prompt {
-        super::orchestration::on_start_submitted(
-            s,
-            &pending_asid,
-            &prompt,
-            &cwd.display().to_string(),
-            &agent,
-            model.clone(),
-        );
-    }
     s.pending_start = Some((pending_asid.clone(), token));
     s.tiles_restored = true;
     if let Some(i) = s
@@ -204,7 +194,7 @@ pub fn submit_start(s: &mut UiState) {
             attachments,
             computer_ids,
             delivery: None,
-            auto_approve: mao_active,
+            auto_approve: false,
         }));
     }
 }

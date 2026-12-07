@@ -700,7 +700,7 @@ pub struct MaoPrefs {
     pub auto_failover: bool,
     /// Automatically run an independent Reviewer after every turn with code edits.
     /// Defaults to `false` (Model-led orchestration: the Lead Model decides whether
-    /// to delegate or review, and the user can invoke Ask Advisor anytime).
+    /// to delegate or review).
     #[serde(default)]
     pub auto_review: bool,
     /// Ordered Strong Shepherd pool (Lead Architect + Reviewer tier) for same-tier quota rotation.

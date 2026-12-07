@@ -528,9 +528,6 @@ fn send_session(s: &mut UiState, queue: bool) {
     } else {
         false
     };
-    if run_mao_for_turn && !gateway_mao {
-        super::orchestration::on_session_submitted(s, &asid, &text);
-    }
     if !gateway_mao {
         s.send(Command::Compose(ComposeCommand::Submit {
             token,
@@ -539,7 +536,7 @@ fn send_session(s: &mut UiState, queue: bool) {
             attachments,
             computer_ids,
             delivery: wire_delivery,
-            auto_approve: run_mao_for_turn,
+            auto_approve: false,
         }));
     }
 }

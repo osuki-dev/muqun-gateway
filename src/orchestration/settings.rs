@@ -1,0 +1,145 @@
+//! The Shepherd settings: whether clients offer orchestration, and the two
+//! model pools a start request uses when it names none. One value per
+//! gateway, so every paired device sees and edits the same one.
+
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+use super::ReviewerSpec;
+use crate::platform::store::sqlite::SqliteStore;
+
+/// Most entries one pool may hold, as on a start request.
+pub(crate) const MAX_POOL: usize = 12;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct Settings {
+    /// Bumped by every change; 0 when never written.
+    pub rev: u64,
+    pub enabled: bool,
+    pub shepherd_pool: Vec<ReviewerSpec>,
+    pub agent_pool: Vec<ReviewerSpec>,
+}
+
+/// A `PUT`: an absent field is left as stored. With `base_rev` the write
+/// applies only to that revision.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Patch {
+    pub enabled: Option<bool>,
+    pub shepherd_pool: Option<Vec<ReviewerSpec>>,
+    pub agent_pool: Option<Vec<ReviewerSpec>>,
+    pub base_rev: Option<u64>,
+}
+
+impl Patch {
+    /// Whether every pool it sets is one a start request would accept.
+    pub(crate) fn valid(&self) -> bool {
+        use crate::tasks::service::valid_name;
+        [&self.shepherd_pool, &self.agent_pool]
+            .into_iter()
+            .flatten()
+            .all(|pool| {
+                pool.len() <= MAX_POOL
+                    && pool.iter().all(|entry| {
+                        valid_name(&entry.agent)
+                            && entry.model.as_deref().is_none_or(valid_name)
+                            && entry.variant.as_deref().is_none_or(valid_name)
+                            && entry.machine.as_deref().is_none_or(valid_name)
+                    })
+            })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Written {
+    /// Stored as a new revision.
+    Changed(Settings),
+    /// The patch left every field as it was; nothing was stored.
+    Unchanged(Settings),
+    /// `base_rev` is not the stored revision; nothing was stored.
+    Conflict(Settings),
+}
+
+fn pool(raw: String) -> rusqlite::Result<Vec<ReviewerSpec>> {
+    serde_json::from_str(&raw).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+    })
+}
+
+fn load(db: &rusqlite::Connection) -> rusqlite::Result<Settings> {
+    let row = db
+        .query_row(
+            "SELECT rev,enabled,shepherd_pool,agent_pool FROM orchestration_settings WHERE id=1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((rev, enabled, shepherd_pool, agent_pool)) = row else {
+        return Ok(Settings::default());
+    };
+    Ok(Settings {
+        rev: rev as u64,
+        enabled,
+        shepherd_pool: pool(shepherd_pool)?,
+        agent_pool: pool(agent_pool)?,
+    })
+}
+
+/// The stored settings, or the never-written value.
+pub(crate) async fn read(db: &SqliteStore) -> anyhow::Result<Settings> {
+    db.call(|db| Ok(load(db)?)).await
+}
+
+/// Apply `patch` (already validated) in one transaction: compare with the
+/// stored value and store a new revision only when something changed.
+pub(crate) async fn write(db: &SqliteStore, patch: Patch, by: &str) -> anyhow::Result<Written> {
+    let by = by.to_owned();
+    db.call(move |db| {
+        let tx = db.transaction()?;
+        let stored = load(&tx)?;
+        if patch.base_rev.is_some_and(|base| base != stored.rev) {
+            return Ok(Written::Conflict(stored));
+        }
+        let next = Settings {
+            rev: stored.rev + 1,
+            enabled: patch.enabled.unwrap_or(stored.enabled),
+            shepherd_pool: patch
+                .shepherd_pool
+                .unwrap_or_else(|| stored.shepherd_pool.clone()),
+            agent_pool: patch
+                .agent_pool
+                .unwrap_or_else(|| stored.agent_pool.clone()),
+        };
+        let same = next.enabled == stored.enabled
+            && next.shepherd_pool == stored.shepherd_pool
+            && next.agent_pool == stored.agent_pool;
+        if same {
+            return Ok(Written::Unchanged(stored));
+        }
+        tx.execute(
+            "INSERT INTO orchestration_settings(id,rev,enabled,shepherd_pool,agent_pool,updated_ms,updated_by)
+             VALUES(1,?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(id) DO UPDATE SET rev=excluded.rev, enabled=excluded.enabled,
+               shepherd_pool=excluded.shepherd_pool, agent_pool=excluded.agent_pool,
+               updated_ms=excluded.updated_ms, updated_by=excluded.updated_by",
+            params![
+                next.rev as i64,
+                next.enabled,
+                serde_json::to_string(&next.shepherd_pool)?,
+                serde_json::to_string(&next.agent_pool)?,
+                crate::tasks::domain::now_ms() as i64,
+                by,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(Written::Changed(next))
+    })
+    .await
+}

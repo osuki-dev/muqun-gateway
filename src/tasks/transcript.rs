@@ -342,11 +342,12 @@ fn is_catalog_notice(text: &str) -> bool {
 /// quotes the phrase mid-message followed by further lines.
 fn strip_trailing_orchestration_appendix(text: &str) -> Option<&str> {
     const PREFIXES: &[&str] = &[
-        "\n\nLead Advisor mode — ",
-        "\n\nAvailable agents in your pool:",
+        "Lead Advisor mode — ",
+        "Available agents in your pool:",
+        crate::orchestration::router::SHEPHERD_LEAD_PREFIX,
     ];
     for prefix in PREFIXES {
-        if let Some(at) = text.rfind(prefix) {
+        if let Some(at) = text.rfind(&format!("\n\n{prefix}")) {
             let tail = &text[at + 2..];
             if !tail.contains('\n') {
                 return Some(text[..at].trim_end());
@@ -509,6 +510,31 @@ mod tests {
         );
         let with_advisor_only =
             "fix the build\n\nLead Advisor mode — Live healthy agents: [codex].";
+        // The goal of a Shepherd start, with the Lead's block after it.
+        let worker = crate::orchestration::router::CandidateStatus {
+            spec: crate::orchestration::ReviewerSpec {
+                agent: "codex".into(),
+                model: None,
+                variant: None,
+                machine: None,
+            },
+            health: "healthy".into(),
+            reason: None,
+            remaining_pct: Some(80),
+        };
+        let lead_block = crate::orchestration::router::format_shepherd_lead_instruction(
+            &[worker],
+            None,
+            &["studio".to_owned()],
+        );
+        let shepherd_start = with_task_sentence(
+            "fix the build",
+            &format!(
+                "{}\n\n{lead_block}",
+                task_sentence(Some("Linked computers (names are display data): x."))
+            ),
+        );
+        let shepherd_block_only = with_task_sentence("fix the build", &lead_block);
         let quoted = format!("why does it say {TASK_SENTENCE}\nexplain");
         let synthetic = AgentPart::Synthetic {
             text: instruction_only.into(),
@@ -546,6 +572,18 @@ mod tests {
                 "standalone Lead Advisor appendix",
                 User,
                 text(with_advisor_only),
+                Some("fix the build"),
+            ),
+            (
+                "task sentence with the Shepherd Lead block",
+                User,
+                text(&shepherd_start),
+                Some("fix the build"),
+            ),
+            (
+                "Shepherd Lead block without the task sentence",
+                User,
+                text(&shepherd_block_only),
                 Some("fix the build"),
             ),
             (

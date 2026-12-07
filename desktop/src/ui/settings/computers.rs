@@ -219,7 +219,7 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
                 )
         } else if saved {
             button(tr_ref(lang, "Switch computer"))
-                .on_press(move |s: &mut UiState| s.switch_computer(target_id.clone()))
+                .on_press(move |s: &mut UiState| s.connect_computer(target_id.clone()))
                 .build(k)
         } else {
             button(tr_ref(lang, "Pair"))

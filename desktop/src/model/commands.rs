@@ -35,6 +35,9 @@ pub enum Command {
     Voice(std::sync::Arc<VoiceStart>),
     /// Re-read agent status and the session list.
     Refresh,
+    /// Probe the shown computer's event socket now (or end its reconnect
+    /// wait) and re-read the open sessions and lists.
+    CheckConnection,
     /// Re-read background session inventories across paired computers in the fleet.
     /// `None` refreshes all paired computers; `Some(id)` refreshes that computer.
     RefreshFleetSessions(Option<String>),
@@ -445,21 +448,6 @@ pub enum Command {
         agent: String,
         directory: Option<String>,
         auto_approve: bool,
-    },
-    /// Capture baseline git commits asynchronously off the main UI thread when an MAO run starts.
-    MaoCaptureBaseline {
-        run_id: String,
-        cwd: String,
-        goal: String,
-    },
-    /// Gather git diff/changed-file context for an MAO Coder -> Reviewer handoff.
-    MaoPrepareReview {
-        run_id: String,
-        coder_asid: String,
-        cwd: String,
-        goal: String,
-        base_commit: Option<String>,
-        base_commits: std::collections::BTreeMap<String, String>,
     },
     /// Load external upstream MCP servers from the active Gateway's MCP Hub.
     LoadMcpUpstreams,

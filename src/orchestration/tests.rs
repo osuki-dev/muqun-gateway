@@ -298,6 +298,7 @@ fn reviewer_spec_included_in_prompt_and_round_bounds_validated() {
         created_ms: 1,
         task_id: None,
         state: super::RunState::for_request(&req),
+        rev: 0,
     };
     let prompt = run.prompt();
     assert!(prompt.contains("claude"));
@@ -333,28 +334,12 @@ async fn mao_pipeline_exposes_universal_deliverables_gates_and_control_actions()
     assert_eq!(created["quality_gates"].as_array().unwrap().len(), 4);
 
     let approve_path = format!("/api/orchestrations/{run_id}/approve");
-    let rework_path = format!("/api/orchestrations/{run_id}/rework");
-    let cancel_path = format!("/api/orchestrations/{run_id}/cancel");
-
-    for forbidden_path in [&approve_path, &rework_path, &cancel_path] {
-        let (status, _) = call(&state, "other-token", "POST", forbidden_path, Value::Null).await;
-        assert_eq!(
-            status,
-            StatusCode::FORBIDDEN,
-            "non-owner must be forbidden on {forbidden_path}"
-        );
-    }
 
     let (status, approved) = call(&state, "token", "POST", &approve_path, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{approved}");
     assert_eq!(approved["accepted"], true);
     assert_eq!(approved["mao_phase"], "approved");
     assert_eq!(approved["phase"], "completed");
-
-    let (status, cancelled) = call(&state, "token", "POST", &cancel_path, Value::Null).await;
-    assert_eq!(status, StatusCode::OK, "{cancelled}");
-    assert_eq!(cancelled["accepted"], false);
-    assert_eq!(cancelled["mao_phase"], "cancelled");
 }
 
 #[test]
@@ -429,7 +414,7 @@ async fn round_two_rework_tracks_new_rework_task_rather_than_settled_root() {
         task_id: Some(rework_task.id.0.clone()),
         time_ms: 2,
     });
-    store::save_state(&state.db, run.id.clone(), run.state.clone())
+    store::commit(&state.db, run.id.clone(), run.state.clone(), "test")
         .await
         .unwrap();
 
@@ -492,10 +477,11 @@ fn discovers_and_tracks_multiple_git_repositories_in_workspace() {
         .unwrap()
         .success());
 
-    let (files, summary) = super::collect_local_repos_diff(
+    let (files, summary) = super::collect_local_repos_diff_since(
         &ws.to_string_lossy(),
         "Sync gateway and app",
         &base_commits,
+        &Default::default(),
         None,
     );
     let paths: Vec<_> = files.iter().map(|f| f.path.as_str()).collect();
@@ -2438,7 +2424,7 @@ async fn worker_pool_defaults_apply_model_and_effort_to_tasks_delegate() {
             remaining_pct: Some(80),
         },
     ];
-    super::store::save_state(&state.db, run.id.clone(), run.state.clone())
+    super::store::commit(&state.db, run.id.clone(), run.state.clone(), "test")
         .await
         .unwrap();
 
@@ -2448,7 +2434,8 @@ async fn worker_pool_defaults_apply_model_and_effort_to_tasks_delegate() {
         ..Default::default()
     };
     super::apply_worker_pool_defaults(&state.db, Some("shepherd-asid-1"), None, &mut bare, false)
-        .await;
+        .await
+        .unwrap();
     assert_eq!(bare.agent_id.as_deref(), Some("codex"));
     assert_eq!(bare.model.as_deref(), Some("openai/gpt-6.2-sol"));
     assert_eq!(bare.variant.as_deref(), Some("xhigh"));
@@ -2466,7 +2453,8 @@ async fn worker_pool_defaults_apply_model_and_effort_to_tasks_delegate() {
         &mut by_agent,
         false,
     )
-    .await;
+    .await
+    .unwrap();
     assert_eq!(
         by_agent.model.as_deref(),
         Some("opencode-go/deepseek-v4.1-flash")
@@ -2487,6 +2475,1364 @@ async fn worker_pool_defaults_apply_model_and_effort_to_tasks_delegate() {
         &mut bare_model,
         false,
     )
-    .await;
+    .await
+    .unwrap();
     assert_eq!(bare_model.variant.as_deref(), Some("xhigh"));
+
+    // 4. An agent in none of the run's pools is refused, naming the allowed ones.
+    let outside = || crate::tasks::service::DelegateRequest {
+        goal: "Subtask D".into(),
+        agent_id: Some("claude".into()),
+        ..Default::default()
+    };
+    let mut refused = outside();
+    let refusal = super::apply_worker_pool_defaults(
+        &state.db,
+        Some("shepherd-asid-1"),
+        None,
+        &mut refused,
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(refusal.contains("`claude`"), "{refusal}");
+    assert!(refusal.ends_with("codex, opencode"), "{refusal}");
+
+    // 5. Once the run has finished, the pools no longer limit a delegation.
+    run.state.mao_phase = "approved".into();
+    super::store::commit(&state.db, run.id.clone(), run.state.clone(), "test")
+        .await
+        .unwrap();
+    let mut after = outside();
+    super::apply_worker_pool_defaults(&state.db, Some("shepherd-asid-1"), None, &mut after, false)
+        .await
+        .unwrap();
+    assert_eq!(after.agent_id.as_deref(), Some("claude"));
+}
+
+/// A run in "coding" whose coder task is done and left a finished child task,
+/// with a reviewer configured: the next pass dispatches the reviewer.
+async fn run_ready_for_review(state: &AppState) -> (Run, Task) {
+    let ws = crate::test_state_dir().join(format!("ready-for-review-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&ws).unwrap();
+    let mut req = request();
+    req.cwd = ws.to_string_lossy().into_owned();
+    req.reviewer = Some(ReviewerSpec {
+        agent: "opencode".into(),
+        model: None,
+        variant: None,
+        machine: None,
+    });
+    let (run, _) = store::reserve(&state.db, "owner".into(), req)
+        .await
+        .unwrap();
+    let root = insert_task(state, Some(run.task_ref()), None, TaskState::Done).await;
+    let child = insert_task(state, None, Some(root.id), TaskState::Done).await;
+    (run, child)
+}
+
+/// A pass parked inside the reviewer dispatch of a run ready for review, with
+/// an advisor task still working.
+async fn hold_a_pass(
+    state: &AppState,
+) -> (
+    Run,
+    Task,
+    crate::test_support::CallGate,
+    tokio::task::JoinHandle<(StatusCode, Value)>,
+) {
+    let gate = crate::test_support::CallGate::new("send_prompt");
+    let mut agent = FakeAgent::new("opencode");
+    agent.call_gate = Some(gate.clone());
+    state.agent_runtime.attach_for_test(agent.manager()).await;
+    let (mut run, _) = run_ready_for_review(state).await;
+    let root = store::recover(&state.db, run.clone())
+        .await
+        .unwrap()
+        .task_id
+        .unwrap();
+    let advisor = insert_task(
+        state,
+        Some(format!("{}:advisor:1", run.task_ref())),
+        Some(TaskId(root)),
+        TaskState::Working,
+    )
+    .await;
+    run.state.advisor_task_id = Some(advisor.id.0.clone());
+    store::commit(&state.db, run.id.clone(), run.state.clone(), "test")
+        .await
+        .unwrap();
+    let pass = tokio::spawn({
+        let (state, path) = (state.clone(), format!("/api/orchestrations/{}", run.id));
+        async move { call(&state, "token", "GET", &path, Value::Null).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), gate.waiting())
+        .await
+        .expect("the pass reaches the reviewer dispatch");
+    (run, advisor, gate, pass)
+}
+
+async fn task_state(state: &AppState, task: &Task) -> TaskState {
+    SqliteTaskStore::new(state.db.clone())
+        .get(&task.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .state
+}
+
+#[tokio::test]
+async fn cancel_during_a_background_pass_is_not_overwritten() {
+    let state = state();
+    let (run, advisor, gate, pass) = hold_a_pass(&state).await;
+    let path = format!("/api/orchestrations/{}", run.id);
+    let cancel = tokio::spawn({
+        let (state, path) = (state.clone(), format!("{path}/cancel"));
+        async move { call(&state, "token", "POST", &path, Value::Null).await }
+    });
+    // Cancel stops the run's tasks without waiting for the held pass.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while task_state(&state, &advisor).await != TaskState::Cancelled {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("cancel stops the tasks while the pass is held");
+    assert!(!pass.is_finished());
+
+    gate.release();
+    let (status, cancelled) = cancel.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    pass.await.unwrap();
+    let (_, view) = call(&state, "token", "GET", &path, Value::Null).await;
+    assert_eq!(view["mao_phase"], "cancelled", "{view}");
+    let (_, again) = call(&state, "token", "GET", &path, Value::Null).await;
+    assert_eq!(again["mao_phase"], "cancelled");
+    assert_eq!(again["rev"], view["rev"]);
+}
+
+#[tokio::test]
+async fn cancel_answers_202_past_its_wait_and_still_lands() {
+    let state = state();
+    let (run, _, gate, pass) = hold_a_pass(&state).await;
+    let path = format!("/api/orchestrations/{}", run.id);
+    let (status, queued) = call(
+        &state,
+        "token",
+        "POST",
+        &format!("{path}/cancel"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+
+    gate.release();
+    pass.await.unwrap();
+    let (_, view) = call(&state, "token", "GET", &path, Value::Null).await;
+    assert_eq!(view["mao_phase"], "cancelled", "{view}");
+}
+
+#[tokio::test]
+async fn another_paired_device_can_request_rework() {
+    let state = state();
+    let agent = FakeAgent::new("opencode").with_sessions(&[("coder-s", 1)]);
+    let prompts = agent.prompts.clone();
+    state.agent_runtime.attach_for_test(agent.manager()).await;
+    let (mut run, _) = store::reserve(&state.db, "owner".into(), request())
+        .await
+        .unwrap();
+    let root = insert_task(&state, Some(run.task_ref()), None, TaskState::Done).await;
+    store::set_task_id(&state.db, run.id.clone(), root.id.0.clone())
+        .await
+        .unwrap();
+    run.state.mao_phase = "changes_requested".into();
+    run.state.coder_asid = Some("coder-s".into());
+    store::commit(&state.db, run.id.clone(), run.state.clone(), "test")
+        .await
+        .unwrap();
+
+    let path = format!("/api/orchestrations/{}/rework", run.id);
+    let (status, reworked) = call(&state, "other-token", "POST", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{reworked}");
+    assert_eq!(reworked["mao_phase"], "coding");
+    assert_eq!(reworked["round"], 2);
+    assert!(prompts
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|p| p.contains("Shepherd Manual Rework")));
+}
+
+#[tokio::test]
+async fn another_paired_device_can_cancel_and_approve() {
+    let state = state();
+    let (first, _) = store::reserve(&state.db, "owner".into(), request())
+        .await
+        .unwrap();
+    let mut second_request = request();
+    second_request.client_ref = "request-2".into();
+    let (second, _) = store::reserve(&state.db, "owner".into(), second_request)
+        .await
+        .unwrap();
+
+    let approve = format!("/api/orchestrations/{}/approve", first.id);
+    let cancel = format!("/api/orchestrations/{}/cancel", second.id);
+    for path in [&approve, &cancel] {
+        let (status, denied) = call(&state, "peer-token", "POST", path, Value::Null).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+        assert_eq!(denied["error"]["code"], "peer_forbidden");
+    }
+
+    let (status, approved) = call(&state, "other-token", "POST", &approve, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert_eq!(approved["mao_phase"], "approved");
+    let (status, cancelled) = call(&state, "other-token", "POST", &cancel, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled["mao_phase"], "cancelled");
+}
+
+async fn run_event_count(state: &AppState, run_id: &str) -> i64 {
+    let run_id = run_id.to_owned();
+    state
+        .db
+        .call(move |db| {
+            Ok(db.query_row(
+                "SELECT COUNT(1) FROM run_events WHERE run_id=?1",
+                [run_id],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_unchanged_pass_assigns_no_revision() {
+    let state = state();
+    let (run, _) = store::reserve(&state.db, "owner".into(), request())
+        .await
+        .unwrap();
+    insert_task(&state, Some(run.task_ref()), None, TaskState::Working).await;
+    let path = format!("/api/orchestrations/{}", run.id);
+    // The first pass binds the task and records it on the coding step.
+    let (_, first) = call(&state, "token", "GET", &path, Value::Null).await;
+    assert!(first["rev"].as_u64().unwrap() > 0, "{first}");
+    let events = run_event_count(&state, &run.id).await;
+
+    let (_, again) = call(&state, "token", "GET", &path, Value::Null).await;
+    assert_eq!(again["rev"], first["rev"]);
+    assert_eq!(run_event_count(&state, &run.id).await, events);
+}
+
+#[tokio::test]
+async fn state_changed_before_a_failing_step_is_still_committed() {
+    let state = state();
+    let gate = crate::test_support::CallGate::new("send_prompt");
+    let mut agent = FakeAgent::new("opencode");
+    agent.call_gate = Some(gate.clone());
+    state.agent_runtime.attach_for_test(agent.manager()).await;
+    let (run, child) = run_ready_for_review(&state).await;
+    let path = format!("/api/orchestrations/{}", run.id);
+
+    let pass = tokio::spawn({
+        let (state, path) = (state.clone(), path.clone());
+        async move { call(&state, "token", "GET", &path, Value::Null).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), gate.waiting())
+        .await
+        .expect("the pass reaches the reviewer dispatch");
+    // The reviewer is being delegated; make the tree read after it fail.
+    state
+        .db
+        .call(move |db| {
+            db.execute(
+                "UPDATE tasks SET binding='{\"kind\":\"unknown\"}' WHERE id=?1",
+                [child.id.0],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    gate.release();
+    let (status, failed) = pass.await.unwrap();
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{failed}");
+
+    let stored = store::read(&state.db, run.id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state.mao_phase, "reviewing");
+    let reviewer_task = stored
+        .state
+        .reviewer_task_id
+        .clone()
+        .expect("reviewer task recorded");
+    let step = stored.state.steps.last().unwrap();
+    assert_eq!(step.kind, "review");
+    assert_eq!(step.task_id.as_deref(), Some(reviewer_task.as_str()));
+}
+
+#[tokio::test]
+async fn listing_skips_a_run_whose_lock_is_held() {
+    let state = state();
+    let (run, _, gate, pass) = hold_a_pass(&state).await;
+    let (status, listed) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        call(&state, "token", "GET", "/api/orchestrations", Value::Null),
+    )
+    .await
+    .expect("the list does not wait for the held run");
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["runs"][0]["id"], run.id);
+    assert_eq!(listed["runs"][0]["state"]["mao_phase"], "coding");
+    gate.release();
+    pass.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_run_skipped_while_locked_is_reconciled_when_the_lock_is_released() {
+    let state = state();
+    let (run, _, gate, pass) = hold_a_pass(&state).await;
+    super::spawn_reconciler(state.clone());
+
+    // The reviewer the held pass is delegating finishes, and its event reaches
+    // the background loop while the run's lock is held.
+    let root = store::read(&state.db, run.id.clone())
+        .await
+        .unwrap()
+        .unwrap()
+        .task_id
+        .unwrap();
+    let review_ref = format!("{}:review:1", run.task_ref());
+    let reviewer = state
+        .tasks
+        .tree(&TaskId(root), None, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.client_ref.as_deref() == Some(review_ref.as_str()))
+        .expect("the held pass delegated the reviewer");
+    let reviewer = SqliteTaskStore::new(state.db.clone())
+        .get(&TaskId(reviewer.task_id))
+        .await
+        .unwrap()
+        .unwrap();
+    state
+        .tasks
+        .settle(
+            &reviewer,
+            crate::tasks::domain::TaskChange {
+                reopen: false,
+                reopen_count: None,
+                reopened_ms: None,
+                expected_seq: None,
+                to: TaskState::Done,
+                source: "test".into(),
+                note: None,
+                summary: Some("Looks right.\nMAO_VERDICT: APPROVED".into()),
+                exit_code: Some(0),
+                binding: None,
+                session_title: None,
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !super::routes::is_marked_skipped(&run.id) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the background loop skips the locked run");
+
+    gate.release();
+    pass.await.unwrap();
+    // No client reads the run. The cap stays under the loop's 4 s tick, so
+    // only the pass run on release can approve it.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let stored = store::read(&state.db, run.id.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            if stored.state.mao_phase == "approved" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the skipped run is reconciled once its lock is released");
+}
+
+#[tokio::test]
+async fn cancel_stops_a_live_rework_task() {
+    let state = state();
+    let (mut run, _) = store::reserve(&state.db, "owner".into(), request())
+        .await
+        .unwrap();
+    let root = insert_task(&state, Some(run.task_ref()), None, TaskState::Done).await;
+    store::set_task_id(&state.db, run.id.clone(), root.id.0.clone())
+        .await
+        .unwrap();
+    let rework = insert_task(
+        &state,
+        Some(format!("{}:rework:2", run.task_ref())),
+        Some(root.id.clone()),
+        TaskState::Working,
+    )
+    .await;
+    run.state.round = 2;
+    run.state.reviewed_round = 1;
+    run.state.steps.push(super::PipelineStep {
+        kind: "rework".into(),
+        round: 2,
+        title: "Rework #2 · opencode".into(),
+        detail: "Fix edge case".into(),
+        status: "running".into(),
+        asid: None,
+        task_id: Some(rework.id.0.clone()),
+        time_ms: 2,
+    });
+    store::commit(&state.db, run.id.clone(), run.state.clone(), "test")
+        .await
+        .unwrap();
+
+    let path = format!("/api/orchestrations/{}/cancel", run.id);
+    let (status, cancelled) = call(&state, "token", "POST", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled["mao_phase"], "cancelled");
+    assert_eq!(task_state(&state, &rework).await, TaskState::Cancelled);
+}
+
+/// A tool call `name` in a Lead session's timeline, answered `output`.
+fn lead_call(
+    n: usize,
+    name: &str,
+    input: Value,
+    output: Value,
+) -> crate::agents::domain::TimelineItem {
+    serde_json::from_value(json!({
+        "id": format!("i{n}"), "message_id": format!("m{n}"), "role": "assistant",
+        "seq": n, "updated_ms": n,
+        "part": {
+            "type": "tool", "id": format!("c{n}"), "name": name,
+            "input": input, "output": output,
+            "state": "completed", "status": "completed"
+        }
+    }))
+    .unwrap()
+}
+
+/// A delegate result as the tool returns it: a text part holding the task
+/// view as JSON, a free-text goal included.
+fn delegated(task: &Task, goal: &str) -> Value {
+    let view = json!({ "goal": goal, "state": "working", "task_id": task.id.0 });
+    json!([{ "type": "text", "text": view.to_string() }])
+}
+
+/// A working run `client_ref` whose Lead is session `lead`.
+async fn working_run(state: &AppState, client_ref: &str, lead: &str) -> Run {
+    let mut req = request();
+    req.client_ref = client_ref.into();
+    let (mut run, _) = store::reserve(&state.db, "owner".into(), req)
+        .await
+        .unwrap();
+    let root = insert_task(state, Some(run.task_ref()), None, TaskState::Working).await;
+    store::set_task_id(&state.db, run.id.clone(), root.id.0.clone())
+        .await
+        .unwrap();
+    run.state.coder_asid = Some(lead.into());
+    store::commit(&state.db, run.id.clone(), run.state.clone(), "test")
+        .await
+        .unwrap();
+    run
+}
+
+async fn set_created(state: &AppState, task: &Task, created_ms: u64) {
+    let id = task.id.0.clone();
+    state
+        .db
+        .call(move |db| {
+            db.execute(
+                "UPDATE tasks SET created_ms=?1 WHERE id=?2",
+                rusqlite::params![created_ms as i64, id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+async fn cancel_run(state: &AppState, run: &Run) {
+    let path = format!("/api/orchestrations/{}/cancel", run.id);
+    let (status, cancelled) = call(state, "token", "POST", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled["mao_phase"], "cancelled");
+}
+
+#[tokio::test]
+async fn cancel_stops_the_tasks_the_lead_delegated() {
+    let state = state();
+    // Delegated by the Lead: no parent, and the run record names it nowhere.
+    // It belongs to the run only through the Lead session's delegate call,
+    // whose result each agent wraps its own way.
+    let as_text = insert_task(&state, None, None, TaskState::Working).await;
+    let as_mcp_result = insert_task(&state, None, None, TaskState::Working).await;
+    let as_content_part = insert_task(&state, None, None, TaskState::Working).await;
+    let view = |task: &Task| json!({ "goal": "parser", "task_id": task.id.0 }).to_string();
+    let mut agent = FakeAgent::new("opencode").with_sessions(&[("lead-s", 1)]);
+    agent.session_timelines.insert(
+        "lead-s".into(),
+        vec![
+            lead_call(
+                1,
+                "muqun_tasks_delegate",
+                json!({ "goal": "write the parser" }),
+                delegated(&as_text, "write the parser"),
+            ),
+            // The MCP result object itself, as a Codex Lead stores it.
+            lead_call(
+                2,
+                "muqun:tasks.delegate",
+                json!({ "goal": "parser" }),
+                json!({
+                    "content": [{ "type": "text", "text": view(&as_mcp_result) }],
+                    "structuredContent": null,
+                    "_meta": null
+                }),
+            ),
+            // A content part, as an ACP agent sends it.
+            lead_call(
+                3,
+                "muqun_tasks_delegate",
+                json!({ "goal": "parser" }),
+                json!([{
+                    "type": "content",
+                    "content": { "type": "text", "text": view(&as_content_part) }
+                }]),
+            ),
+        ],
+    );
+    state.agent_runtime.attach_for_test(agent.manager()).await;
+    let run = working_run(&state, "request-1", "lead-s").await;
+    // Created with the run, as a real delegation is.
+    for worker in [&as_text, &as_mcp_result, &as_content_part] {
+        set_created(&state, worker, run.created_ms).await;
+    }
+
+    cancel_run(&state, &run).await;
+    for worker in [&as_text, &as_mcp_result, &as_content_part] {
+        assert_eq!(task_state(&state, worker).await, TaskState::Cancelled);
+    }
+}
+
+/// Stop takes only the tasks a Lead started: an id it waits on, or that
+/// shows up in a goal or a command's output, may be another run's worker.
+#[tokio::test]
+async fn stopping_a_run_leaves_another_runs_worker_alone() {
+    let state = state();
+    let worker_a = insert_task(&state, None, None, TaskState::Working).await;
+    let worker_b = insert_task(&state, None, None, TaskState::Working).await;
+    let a = &worker_a.id.0;
+    let mut agent = FakeAgent::new("opencode").with_sessions(&[("lead-a", 1), ("lead-b", 2)]);
+    agent.session_timelines.insert(
+        "lead-a".into(),
+        vec![lead_call(
+            1,
+            "muqun_tasks_delegate",
+            json!({ "goal": "parser" }),
+            delegated(&worker_a, "parser"),
+        )],
+    );
+    agent.session_timelines.insert(
+        "lead-b".into(),
+        vec![
+            lead_call(
+                1,
+                "muqun_tasks_delegate",
+                json!({ "goal": format!("check how {a} is doing") }),
+                delegated(&worker_b, &format!("check how {a} is doing")),
+            ),
+            lead_call(
+                2,
+                "muqun_tasks_wait",
+                json!({ "task_id": a }),
+                json!({ "task_id": a, "state": "working" }),
+            ),
+            lead_call(
+                3,
+                "muqun_exec_run",
+                json!({ "command": "muqun tasks list" }),
+                json!(format!("{a}  working  parser")),
+            ),
+        ],
+    );
+    state.agent_runtime.attach_for_test(agent.manager()).await;
+    let run_a = working_run(&state, "request-a", "lead-a").await;
+    let run_b = working_run(&state, "request-b", "lead-b").await;
+    set_created(&state, &worker_a, run_a.created_ms).await;
+    set_created(&state, &worker_b, run_b.created_ms).await;
+
+    cancel_run(&state, &run_b).await;
+    assert_eq!(task_state(&state, &worker_b).await, TaskState::Cancelled);
+    assert_eq!(task_state(&state, &worker_a).await, TaskState::Working);
+}
+
+/// A Lead session that delegated many times before the run still has the
+/// run's newest delegation stopped; the older ones are not the run's.
+#[tokio::test]
+async fn cancel_reaches_a_fresh_delegation_behind_many_older_ones() {
+    let state = state();
+    let mut older = Vec::new();
+    for _ in 0..30 {
+        older.push(insert_task(&state, None, None, TaskState::Working).await);
+    }
+    let fresh = insert_task(&state, None, None, TaskState::Working).await;
+    let mut timeline: Vec<_> = older
+        .iter()
+        .enumerate()
+        .map(|(n, task)| {
+            lead_call(
+                n + 1,
+                "muqun_tasks_delegate",
+                json!({ "goal": "earlier work" }),
+                delegated(task, "earlier work"),
+            )
+        })
+        .collect();
+    timeline.push(lead_call(
+        older.len() + 1,
+        "muqun_tasks_delegate",
+        json!({ "goal": "this run's work" }),
+        delegated(&fresh, "this run's work"),
+    ));
+    let mut agent = FakeAgent::new("opencode").with_sessions(&[("lead-s", 1)]);
+    agent.session_timelines.insert("lead-s".into(), timeline);
+    state.agent_runtime.attach_for_test(agent.manager()).await;
+    let run = working_run(&state, "request-1", "lead-s").await;
+    set_created(&state, &fresh, run.created_ms).await;
+
+    cancel_run(&state, &run).await;
+    assert_eq!(task_state(&state, &fresh).await, TaskState::Cancelled);
+    assert_eq!(task_state(&state, &older[0]).await, TaskState::Working);
+}
+
+/// A cancel from a screen that has not seen the run finish leaves the run as
+/// it ended: same phase, same revision, no event, no task stopped.
+#[tokio::test]
+async fn cancel_of_a_finished_run_changes_nothing() {
+    let state = state();
+    let (run, _) = store::reserve(&state.db, "owner".into(), request())
+        .await
+        .unwrap();
+    let root = insert_task(&state, Some(run.task_ref()), None, TaskState::Done).await;
+    store::set_task_id(&state.db, run.id.clone(), root.id.0.clone())
+        .await
+        .unwrap();
+    let live = insert_task(
+        &state,
+        Some(format!("{}:rework:2", run.task_ref())),
+        Some(root.id.clone()),
+        TaskState::Working,
+    )
+    .await;
+    let path = format!("/api/orchestrations/{}", run.id);
+
+    // Approved by the person.
+    let (status, approved) = call(
+        &state,
+        "token",
+        "POST",
+        &format!("{path}/approve"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert_eq!(approved["attention"]["state"], "done", "{approved}");
+    let events = run_event_count(&state, &run.id).await;
+    let (status, cancelled) = call(
+        &state,
+        "other-token",
+        "POST",
+        &format!("{path}/cancel"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled["mao_phase"], "approved", "{cancelled}");
+    assert_eq!(cancelled["rev"], approved["rev"]);
+    assert_eq!(cancelled["attention"], approved["attention"]);
+    assert_eq!(run_event_count(&state, &run.id).await, events);
+    assert_eq!(task_state(&state, &live).await, TaskState::Working);
+
+    // Completed by the model.
+    let mut stored = store::read(&state.db, run.id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    stored.state.verdict = Some("model_led".into());
+    store::commit(&state.db, run.id.clone(), stored.state.clone(), "test")
+        .await
+        .unwrap();
+    let (_, completed) = call(&state, "token", "GET", &path, Value::Null).await;
+    assert_eq!(completed["attention"]["state"], "done", "{completed}");
+    let events = run_event_count(&state, &run.id).await;
+    let (status, cancelled) = call(
+        &state,
+        "token",
+        "POST",
+        &format!("{path}/cancel"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled["mao_phase"], "approved", "{cancelled}");
+    assert_eq!(
+        cancelled["deliverables"]["verdict"], "model_led",
+        "{cancelled}"
+    );
+    assert_eq!(cancelled["attention"]["code"], "completed_model_led");
+    assert_eq!(cancelled["rev"], completed["rev"]);
+    assert_eq!(run_event_count(&state, &run.id).await, events);
+    let steps = cancelled["steps"].as_array().unwrap();
+    assert!(
+        steps.iter().all(|step| step["title"] != "Stopped"),
+        "{cancelled}"
+    );
+    assert_eq!(task_state(&state, &live).await, TaskState::Working);
+}
+
+fn task_view(
+    id: &str,
+    client_ref: Option<String>,
+    state: TaskState,
+) -> crate::tasks::service::TaskView {
+    crate::tasks::service::TaskView {
+        task_id: id.into(),
+        state,
+        kind: TaskKind::Delegation,
+        goal: "bounded work".into(),
+        summary: None,
+        exit_code: None,
+        binding: TaskBinding::None,
+        created_ms: 1,
+        updated_ms: 1,
+        reopened_ms: None,
+        reopen_count: 0,
+        parent_task_id: None,
+        origin: Default::default(),
+        label: None,
+        title: id.into(),
+        requested_by: None,
+        children: Default::default(),
+        progress: None,
+        peer_reachable: None,
+        peer_last_seen_ms: None,
+        mentions: Vec::new(),
+        client_ref,
+        model: None,
+        variant: None,
+        reason: None,
+    }
+}
+
+fn failed_step(detail: &str) -> super::PipelineStep {
+    super::PipelineStep {
+        kind: "coding".into(),
+        round: 1,
+        title: "Coding".into(),
+        detail: detail.into(),
+        status: "failed".into(),
+        asid: None,
+        task_id: None,
+        time_ms: 1,
+    }
+}
+
+#[test]
+fn attention_follows_the_run_state() {
+    use super::attention::{attention, Attention, AttentionParams};
+    use TaskState::{Done, Waiting, Working};
+    let run_in = |phase: &str, edit: &dyn Fn(&mut super::RunState)| {
+        let mut state = super::RunState {
+            mao_phase: phase.into(),
+            round: 2,
+            max_rounds: 3,
+            ..Default::default()
+        };
+        edit(&mut state);
+        Run {
+            id: "o_1".into(),
+            owner: "owner".into(),
+            request: request(),
+            created_ms: 1,
+            task_id: Some("root".into()),
+            state,
+            rev: 4,
+        }
+    };
+    let none = |_: &mut super::RunState| {};
+    let internal = Some("orchestration:o_1:review:1".to_owned());
+    let no_params = AttentionParams::default();
+    let round_of = |round, max_rounds| AttentionParams {
+        round: Some(round),
+        max_rounds,
+        count: None,
+    };
+    let expect = |state: &'static str,
+                  line: &str,
+                  actions: &[&'static str],
+                  code: &'static str,
+                  params: AttentionParams| Attention {
+        state,
+        line: line.into(),
+        actions: actions.to_vec(),
+        code,
+        params,
+    };
+    let cases = [
+        (
+            "approved by the reviewer",
+            run_in("approved", &none),
+            vec![task_view("root", None, Done)],
+            expect("done", "Approved", &[], "approved", no_params),
+        ),
+        (
+            "approved by the lead",
+            run_in("approved", &|s| s.verdict = Some("model_led".into())),
+            vec![],
+            expect(
+                "done",
+                "Completed (model-led)",
+                &[],
+                "completed_model_led",
+                no_params,
+            ),
+        ),
+        (
+            "cancelled, even with a session still waiting",
+            run_in("cancelled", &none),
+            vec![task_view("root", None, Waiting)],
+            expect("cancelled", "Stopped", &[], "cancelled", no_params),
+        ),
+        (
+            "failed: the last failed step says why",
+            run_in("failed", &|s| {
+                s.steps = vec![failed_step("first"), failed_step("Coder crashed")];
+                s.steps.push(super::PipelineStep {
+                    status: "done".into(),
+                    ..failed_step("later, not failed")
+                });
+            }),
+            vec![],
+            expect("failed", "Coder crashed", &["rework"], "failed", no_params),
+        ),
+        (
+            "failed: a failed step without detail",
+            run_in("failed", &|s| s.steps = vec![failed_step("")]),
+            vec![],
+            expect("failed", "Failed", &["rework"], "failed", no_params),
+        ),
+        (
+            "failed as the coder failure path leaves it: the reason, not the goal",
+            run_in("failed", &|s| {
+                s.steps = vec![failed_step("Investigate terminal delay and verify the fix")];
+                s.review_summary =
+                    Some("\n  Coder task failed: provider quota exhausted  \nstack trace".into());
+            }),
+            vec![],
+            expect(
+                "failed",
+                "Coder task failed: provider quota exhausted",
+                &["rework"],
+                "failed",
+                no_params,
+            ),
+        ),
+        (
+            "changes requested",
+            run_in("changes_requested", &none),
+            vec![task_view("root", None, Waiting)],
+            expect(
+                "needs_you",
+                "Review requested changes (round 2 of 3)",
+                &["rework", "approve", "cancel"],
+                "changes_requested",
+                round_of(2, Some(3)),
+            ),
+        ),
+        (
+            "a waiting session while reviewing",
+            run_in("reviewing", &none),
+            vec![
+                task_view("root", None, Done),
+                task_view("review", internal.clone(), Waiting),
+            ],
+            expect(
+                "needs_you",
+                "A session is waiting for your answer",
+                &["cancel"],
+                "waiting_answer",
+                no_params,
+            ),
+        ),
+        (
+            "a waiting session wins over working sub-tasks",
+            run_in("coding", &none),
+            vec![
+                task_view("root", None, Working),
+                task_view("a", None, Waiting),
+                task_view("b", None, Working),
+                task_view("c", None, Working),
+            ],
+            expect(
+                "needs_you",
+                "A session is waiting for your answer",
+                &["cancel"],
+                "waiting_answer",
+                no_params,
+            ),
+        ),
+        (
+            "coding with sub-tasks; root, step tasks and finished ones do not count",
+            run_in("coding", &none),
+            vec![
+                task_view("root", None, Working),
+                task_view("review", internal.clone(), Working),
+                task_view("a", None, Working),
+                task_view("b", None, TaskState::Queued),
+                task_view("c", None, Done),
+            ],
+            expect(
+                "waiting_children",
+                "Waiting for 2 sub-task(s)",
+                &["cancel"],
+                "waiting_children",
+                AttentionParams {
+                    count: Some(2),
+                    ..AttentionParams::default()
+                },
+            ),
+        ),
+        (
+            "reviewing",
+            run_in("reviewing", &none),
+            vec![
+                task_view("root", None, Done),
+                task_view("review", internal.clone(), Working),
+            ],
+            expect(
+                "working",
+                "Reviewing (round 2 of 3)",
+                &["cancel"],
+                "reviewing",
+                round_of(2, Some(3)),
+            ),
+        ),
+        (
+            "coding alone",
+            run_in("coding", &none),
+            vec![
+                task_view("root", None, Working),
+                task_view("review", internal, Working),
+            ],
+            expect(
+                "working",
+                "Working (round 2)",
+                &["cancel"],
+                "working",
+                round_of(2, None),
+            ),
+        ),
+        (
+            "coding with an idle sub-task: nothing waits on it",
+            run_in("coding", &none),
+            vec![
+                task_view("root", None, Working),
+                task_view("a", None, TaskState::IdleUnconfirmed),
+            ],
+            expect(
+                "working",
+                "Working (round 2)",
+                &["cancel"],
+                "working",
+                round_of(2, None),
+            ),
+        ),
+    ];
+    for (case, run, tasks, expected) in cases {
+        assert_eq!(attention(&run, &tasks), expected, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_committed_change_is_published_once_with_its_revision() {
+    use tokio::sync::broadcast::error::TryRecvError;
+    let state = state();
+    let (run, _) = store::reserve(&state.db, "owner".into(), request())
+        .await
+        .unwrap();
+    let mut events = state.orchestration_events.subscribe();
+
+    let path = format!("/api/orchestrations/{}", run.id);
+    let (status, approved) = call(
+        &state,
+        "token",
+        "POST",
+        &format!("{path}/approve"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+        .await
+        .expect("the approval is published")
+        .unwrap();
+    let event = run_update(event);
+    assert_eq!(event.run_id, run.id);
+    assert_eq!(json!(event.rev), event.view["rev"]);
+    assert_eq!(event.view["mao_phase"], "approved");
+    assert_eq!(event.view["attention"]["state"], "done");
+
+    // The view is the run as a client reads it; reading changes nothing.
+    let (_, read) = call(&state, "token", "GET", &path, Value::Null).await;
+    assert_eq!(read, event.view);
+    call(&state, "token", "GET", &path, Value::Null).await;
+    assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+}
+
+#[tokio::test]
+async fn listed_runs_carry_rev_and_attention() {
+    let state = state();
+    let (run, _) = store::reserve(&state.db, "owner".into(), request())
+        .await
+        .unwrap();
+    let root = insert_task(&state, Some(run.task_ref()), None, TaskState::Working).await;
+    insert_task(&state, None, Some(root.id), TaskState::Working).await;
+
+    let (status, listed) = call(&state, "token", "GET", "/api/orchestrations", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let item = &listed["runs"][0];
+    assert_eq!(item["id"], run.id);
+    let (_, read) = call(
+        &state,
+        "token",
+        "GET",
+        &format!("/api/orchestrations/{}", run.id),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(item["rev"], read["rev"]);
+    // The copy a run keeps to notice attention changes stays internal.
+    assert!(item["state"].get("attention").is_none(), "{item}");
+    assert!(read["run"]["state"].get("attention").is_none(), "{read}");
+    let stored = store::read(&state.db, run.id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.state.attention.map(|mark| mark.state).as_deref(),
+        Some("waiting_children")
+    );
+    assert_eq!(item["attention"], read["attention"]);
+    assert_eq!(
+        item["attention"],
+        json!({
+            "state": "waiting_children",
+            "line": "Waiting for 1 sub-task(s)",
+            "actions": ["cancel"],
+            "code": "waiting_children",
+            "params": {"count": 1}
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_task_change_that_moves_attention_commits_and_publishes_once() {
+    use tokio::sync::broadcast::error::TryRecvError;
+    let state = state();
+    let (run, _) = store::reserve(&state.db, "owner".into(), request())
+        .await
+        .unwrap();
+    let root = insert_task(&state, Some(run.task_ref()), None, TaskState::Working).await;
+    let child = insert_task(&state, None, Some(root.id), TaskState::Working).await;
+    let path = format!("/api/orchestrations/{}", run.id);
+    let (_, before) = call(&state, "token", "GET", &path, Value::Null).await;
+    assert_eq!(before["attention"]["state"], "waiting_children", "{before}");
+    let mut events = state.orchestration_events.subscribe();
+
+    // The child asks the user something; nothing about the run itself moves.
+    state
+        .tasks
+        .settle(
+            &child,
+            crate::tasks::domain::TaskChange {
+                reopen: false,
+                reopen_count: None,
+                reopened_ms: None,
+                expected_seq: None,
+                to: TaskState::Waiting,
+                source: "test".into(),
+                note: None,
+                summary: None,
+                exit_code: None,
+                binding: None,
+                session_title: None,
+            },
+        )
+        .await
+        .unwrap();
+    let (_, after) = call(&state, "token", "GET", &path, Value::Null).await;
+    let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+        .await
+        .expect("the attention change is published")
+        .unwrap();
+    let event = run_update(event);
+    assert_eq!(
+        event.view["attention"]["state"], "needs_you",
+        "{}",
+        event.view
+    );
+    assert_eq!(event.rev, before["rev"].as_u64().unwrap() + 1);
+    assert_eq!(after["rev"], json!(event.rev));
+    assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+
+    let (_, again) = call(&state, "token", "GET", &path, Value::Null).await;
+    assert_eq!(again["rev"], after["rev"]);
+    assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+}
+
+const SETTINGS: &str = "/api/orchestrations/settings";
+
+async fn put_settings(state: &AppState, token: &str, body: Value) -> (StatusCode, Value) {
+    call(state, token, "PUT", SETTINGS, body).await
+}
+
+async fn stored_settings(state: &AppState) -> Value {
+    let (status, settings) = call(state, "token", "GET", SETTINGS, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{settings}");
+    settings
+}
+
+#[tokio::test]
+async fn settings_round_trip_and_revision() {
+    let state = state();
+    assert_eq!(
+        stored_settings(&state).await,
+        json!({"rev": 0, "enabled": false, "shepherd_pool": [], "agent_pool": []})
+    );
+
+    let (status, written) = put_settings(
+        &state,
+        "token",
+        json!({"enabled":true,"shepherd_pool":[{"agent":"claude","model":"opus"}],"agent_pool":[{"agent":"codex"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{written}");
+    let expected = json!({
+        "rev": 1,
+        "enabled": true,
+        "shepherd_pool": [{"agent": "claude", "model": "opus"}],
+        "agent_pool": [{"agent": "codex"}],
+    });
+    assert_eq!(written, expected);
+    assert_eq!(stored_settings(&state).await, expected);
+
+    let (status, disabled) = put_settings(&state, "token", json!({"enabled": false})).await;
+    assert_eq!(status, StatusCode::OK, "{disabled}");
+    let mut expected = expected;
+    expected["rev"] = json!(2);
+    expected["enabled"] = json!(false);
+    assert_eq!(disabled, expected);
+
+    let (status, again) = put_settings(&state, "token", json!({"enabled": false})).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again, expected);
+    assert_eq!(stored_settings(&state).await, expected);
+}
+
+#[tokio::test]
+async fn settings_write_with_a_stale_base_rev_is_refused() {
+    let state = state();
+    put_settings(&state, "token", json!({"enabled": true})).await;
+    let before = stored_settings(&state).await;
+    let (status, refused) = put_settings(
+        &state,
+        "token",
+        json!({"enabled": false, "agent_pool": [{"agent": "codex"}], "base_rev": 0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["rev"], 1);
+    assert_eq!(refused, before);
+    assert_eq!(stored_settings(&state).await, before);
+}
+
+#[tokio::test]
+async fn settings_reject_invalid_pools() {
+    let state = state();
+    put_settings(&state, "token", json!({"agent_pool": [{"agent": "codex"}]})).await;
+    let before = stored_settings(&state).await;
+    let thirteen: Vec<Value> = (0..13).map(|i| json!({"agent": format!("a{i}")})).collect();
+    for body in [
+        json!({"enabled": true, "shepherd_pool": thirteen}),
+        json!({"enabled": true, "agent_pool": [{"agent": ""}]}),
+        json!({"enabled": true, "agent_pool": [{"agent": "codex", "effort": "high"}]}),
+        json!({"enabled": true, "pools": []}),
+    ] {
+        let (status, refused) = put_settings(&state, "token", body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {refused}");
+        assert_eq!(stored_settings(&state).await, before, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn another_paired_device_can_change_settings() {
+    let state = state();
+    let (status, _) = put_settings(&state, "token", json!({"enabled": true})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, written) = put_settings(
+        &state,
+        "other-token",
+        json!({"agent_pool": [{"agent": "codex"}], "base_rev": 1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{written}");
+    assert_eq!(written["rev"], 2);
+    assert_eq!(written["enabled"], true);
+
+    let (status, denied) = put_settings(&state, "peer-token", json!({"enabled": false})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["error"]["code"], "peer_forbidden");
+    assert_eq!(stored_settings(&state).await["rev"], 2);
+}
+
+/// Healthy agents able to run the Lead.
+async fn attach_lead_candidates(state: &AppState, kinds: &[&'static str]) {
+    for kind in kinds {
+        let asid = format!("{kind}_s1");
+        let (kind, asid) = (*kind, asid.as_str());
+        let mut agent = FakeAgent::new(kind).with_sessions(&[(asid, 1)]);
+        agent.mcp = Some(Arc::new(Mutex::new(FakeMcp::default())));
+        state.agent_runtime.attach_for_test(agent.manager()).await;
+    }
+}
+
+#[tokio::test]
+async fn start_without_pools_uses_the_stored_pools() {
+    let state = state();
+    // The coordinator `request()` names is not connected, so the Lead comes
+    // from the pools.
+    attach_lead_candidates(&state, &["claude"]).await;
+    let (status, _) = put_settings(
+        &state,
+        "token",
+        json!({"shepherd_pool":[{"agent":"claude","model":"opus"}],"agent_pool":[{"agent":"codex"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let body = json!(request());
+    assert!(body.get("shepherd_pool").is_none() && body.get("agent_pool").is_none());
+    let (status, started) = call(&state, "token", "POST", "/api/orchestrations", body).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let stored = store::read(&state.db, started["run"]["id"].as_str().unwrap().into())
+        .await
+        .unwrap()
+        .unwrap();
+    let spec = |agent: &str, model: Option<&str>| ReviewerSpec {
+        agent: agent.into(),
+        model: model.map(Into::into),
+        variant: None,
+        machine: None,
+    };
+    assert_eq!(
+        stored.request.shepherd_pool,
+        vec![spec("claude", Some("opus"))]
+    );
+    assert_eq!(stored.request.agent_pool, vec![spec("codex", None)]);
+    assert_eq!(started["coder"]["agent"], "claude", "{started}");
+    assert_eq!(started["coder"]["model"], "opus");
+}
+
+#[tokio::test]
+async fn start_with_pools_ignores_the_stored_pools() {
+    let state = state();
+    attach_lead_candidates(&state, &["opencode", "claude"]).await;
+    put_settings(
+        &state,
+        "token",
+        json!({"shepherd_pool":[{"agent":"claude","model":"opus"}],"agent_pool":[{"agent":"codex"}]}),
+    )
+    .await;
+
+    let mut body = json!(request());
+    body["agent_pool"] = json!([{"agent": "opencode"}]);
+    let (status, started) = call(&state, "token", "POST", "/api/orchestrations", body).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let stored = store::read(&state.db, started["run"]["id"].as_str().unwrap().into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stored.request.shepherd_pool.is_empty());
+    assert_eq!(
+        stored.request.agent_pool,
+        vec![ReviewerSpec {
+            agent: "opencode".into(),
+            model: None,
+            variant: None,
+            machine: None,
+        }]
+    );
+    assert_eq!(started["coder"]["agent"], "opencode", "{started}");
+}
+
+fn run_update(event: super::events::OrchestrationEvent) -> super::events::OrchestrationUpdated {
+    match event {
+        super::events::OrchestrationEvent::Updated(update) => update,
+        other => panic!("expected a run update, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_session_starting_to_wait_is_published_without_waiting_for_the_tick() {
+    let state = state();
+    let (run, _) = store::reserve(&state.db, "owner".into(), request())
+        .await
+        .unwrap();
+    let root = insert_task(&state, Some(run.task_ref()), None, TaskState::Working).await;
+    let child = insert_task(&state, None, Some(root.id), TaskState::Working).await;
+    let path = format!("/api/orchestrations/{}", run.id);
+    call(&state, "token", "GET", &path, Value::Null).await;
+    let mut events = state.orchestration_events.subscribe();
+    super::spawn_reconciler(state.clone());
+    // Past the loop's first, immediate tick; its next is 4 s away.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    state
+        .tasks
+        .settle(
+            &child,
+            crate::tasks::domain::TaskChange {
+                reopen: false,
+                reopen_count: None,
+                reopened_ms: None,
+                expected_seq: None,
+                to: TaskState::Waiting,
+                source: "test".into(),
+                note: None,
+                summary: None,
+                exit_code: None,
+                binding: None,
+                session_title: None,
+            },
+        )
+        .await
+        .unwrap();
+    let event = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+        .await
+        .expect("the task event triggers a pass before the next tick")
+        .unwrap();
+    assert_eq!(run_update(event).view["attention"]["state"], "needs_you");
 }

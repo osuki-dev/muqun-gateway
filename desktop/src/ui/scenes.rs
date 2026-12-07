@@ -2161,7 +2161,7 @@ fn mao_sample_runs(now: u64) -> Vec<super::orchestration::MaoRun> {
 
     vec![
         MaoRun {
-            id: "mao-2".into(),
+            id: "o_demo2".into(),
             computer: "local".into(),
             goal: "Refactor session search indexer batch flush into background worker".into(),
             cwd: "/home/demo/gateway".into(),
@@ -2177,13 +2177,8 @@ fn mao_sample_runs(now: u64) -> Vec<super::orchestration::MaoRun> {
             },
             coder_asid: "s3".into(),
             reviewer_asid: Some("s3".into()),
-            pending_reviewer_token: None,
-            pending_review_diff: false,
-            pre_review_msg_id: None,
             base_commit: Some("a1b2c3d".into()),
             base_commits: Default::default(),
-            last_diff_fingerprint: None,
-            snapshot_retries: 0,
             round: 1,
             max_rounds: 2,
             phase: MaoPhase::Approved {
@@ -2231,7 +2226,7 @@ fn mao_sample_runs(now: u64) -> Vec<super::orchestration::MaoRun> {
             ..Default::default()
         },
         MaoRun {
-            id: "mao-1".into(),
+            id: "o_demo1".into(),
             computer: "local".into(),
             goal: "Add rate limiting middleware to /api/search and verify existing unit tests".into(),
             cwd: "/home/demo/gateway".into(),
@@ -2255,13 +2250,8 @@ fn mao_sample_runs(now: u64) -> Vec<super::orchestration::MaoRun> {
             },
             coder_asid: "s1".into(),
             reviewer_asid: Some("s2".into()),
-            pending_reviewer_token: None,
-            pending_review_diff: false,
-            pre_review_msg_id: None,
             base_commit: Some("e4f5g6h".into()),
             base_commits: Default::default(),
-            last_diff_fingerprint: None,
-            snapshot_retries: 0,
             round: 2,
             max_rounds: 2,
             phase: MaoPhase::Reviewing { round: 2 },
@@ -2358,7 +2348,7 @@ fn mao_session_scene(s: &mut UiState) {
     };
     let now = super::now_ms();
     s.orchestration.runs = mao_sample_runs(now);
-    s.orchestration.selected_run = Some("mao-1".into());
+    s.orchestration.selected_run = Some("o_demo1".into());
     s.demo = true;
 }
 

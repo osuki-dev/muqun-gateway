@@ -18,7 +18,9 @@ use super::compose::{self, ComposeCommand, ComposerUpdate, Deliver, Target};
 use super::inbox::{Inbox, SearchOutcome, UiAction, UiError, Update};
 use super::types::{DiffStat, SESSION_LIST_LIMIT};
 use crate::config::{ConfigEdit, DesktopConfig, SaveTargets, SplitPaths};
-use crate::hub::{DynamicHub, HubError, SessionHub, TaskHubEvent};
+use crate::hub::{
+    DynamicHub, HubError, OrchestrationFeed, OrchestrationHubEvent, SessionHub, TaskHubEvent,
+};
 
 /// How long the typed prefix must stand still before folders are listed.
 const COMPLETION_DEBOUNCE: Duration = Duration::from_millis(80);
@@ -31,6 +33,19 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 /// sidebar forever, while busy RPC adapters (e.g. Codex running subagents)
 /// may legitimately take > 6 s to project titles.
 const LIST_TIMEOUT: Duration = Duration::from_secs(6);
+/// A session read that opening a pane, switching computers or catching up
+/// after a reconnect waits for, at most.
+const PANE_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// A cold open, which waits for the gateway to start the agent: above the
+/// gateway's own 30 s limit on that start.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(35);
+/// Waits before each retry of a failed re-read after a reconnect; the last
+/// one repeats.
+const REREAD_RETRY: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    Duration::from_secs(10),
+];
 /// How long one linked computer has to say whether it has a file.
 const FILE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a timeline picture from another computer may take to arrive.
@@ -50,6 +65,16 @@ fn picture_slots(computer: &str) -> Arc<tokio::sync::Semaphore> {
         .entry(computer.to_string())
         .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(PICTURES_PER_COMPUTER)))
         .clone()
+}
+
+/// Shepherd settings requests name the computer whose gateway they are for,
+/// whichever computer is shown.
+fn is_settings_request(request: &crate::hub::OrchestrationRequest) -> bool {
+    matches!(
+        request,
+        crate::hub::OrchestrationRequest::SettingsRead
+            | crate::hub::OrchestrationRequest::SettingsWrite(_)
+    )
 }
 
 /// Whether the file a gateway resolved `reference` to is that file in that
@@ -470,6 +495,24 @@ async fn mark_missing(projects: &mut [muqun_gateway::agents::AgentProject]) {
     let _ = tokio::time::timeout(EXISTS_BUDGET, check).await;
 }
 
+/// `read`, failing as a network error when it takes longer than `limit`.
+async fn within<T>(
+    limit: Duration,
+    read: impl std::future::Future<Output = Result<T, HubError>>,
+) -> Result<T, HubError> {
+    tokio::time::timeout(limit, read).await.unwrap_or_else(|_| {
+        Err(HubError::Agent(AgentError::Network(format!(
+            "the computer did not answer within {} s",
+            limit.as_secs()
+        ))))
+    })
+}
+
+/// The wait before retry number `attempt` (from 0) of a failed re-read.
+fn reread_delay(attempt: usize) -> Duration {
+    REREAD_RETRY[attempt.min(REREAD_RETRY.len() - 1)]
+}
+
 /// Refreshes asked for within this of the last are folded into it.
 const REFRESH_DEDUPE: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -502,10 +545,20 @@ fn wanted(
 
 /// One kind of re-read that must not pile up: while one runs, any number of
 /// further requests fold into a single re-run after it finishes.
-#[derive(Default)]
 struct Coalesce {
     /// (running, asked again while running)
     state: Mutex<(bool, bool)>,
+    /// Bumped each time a request folds into a running one.
+    asked: watch::Sender<u64>,
+}
+
+impl Default for Coalesce {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            asked: watch::channel(0).0,
+        }
+    }
 }
 
 impl Coalesce {
@@ -515,10 +568,25 @@ impl Coalesce {
         let mut state = self.state.lock().unwrap();
         if state.0 {
             state.1 = true;
+            self.asked.send_modify(|n| *n += 1);
             false
         } else {
             state.0 = true;
             true
+        }
+    }
+
+    /// Wait out `delay` before a retry, unless the work is asked for again
+    /// meanwhile. True when it was: the caller ends this run so the next one
+    /// starts fresh.
+    async fn asked_within(&self, delay: Duration) -> bool {
+        let mut asked = self.asked.subscribe();
+        if self.state.lock().unwrap().1 {
+            return true;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => false,
+            _ = asked.changed() => true,
         }
     }
 
@@ -534,6 +602,50 @@ impl Coalesce {
         }
     }
 }
+
+/// The open-session re-reads: a [`Coalesce`] that also tracks which
+/// sessions its next pass reads.
+#[derive(Default)]
+struct Reread {
+    runs: Coalesce,
+    /// The session the running passes read (`None`: every open one), and
+    /// whether a request for anything else folded in since.
+    scope: Mutex<(Option<AgentSessionId>, bool)>,
+}
+
+impl Reread {
+    /// True when the caller starts the re-read loop for `target` (`None`:
+    /// every open session). Otherwise the request folds into the running
+    /// loop, widening its next pass when it asks for more than it reads.
+    fn begin(&self, target: Option<&AgentSessionId>) -> bool {
+        let mut scope = self.scope.lock().unwrap();
+        if self.runs.begin() {
+            *scope = (target.cloned(), false);
+            true
+        } else {
+            if target.is_none() || target != scope.0.as_ref() {
+                scope.1 = true;
+            }
+            false
+        }
+    }
+
+    /// End a pass. `None` when the loop is done; else what the next pass
+    /// reads.
+    fn again(&self) -> Option<Option<AgentSessionId>> {
+        let mut scope = self.scope.lock().unwrap();
+        if !self.runs.again() {
+            return None;
+        }
+        if std::mem::take(&mut scope.1) {
+            scope.0 = None;
+        }
+        Some(scope.0.clone())
+    }
+}
+
+/// A focus check relists only when the last relist is older than this.
+const RELIST_STALE: Duration = Duration::from_secs(60);
 
 const MAX_RECENTLY_DELETED_EPHEMERAL: usize = 128;
 const VCS_AGENT_COMMIT_MAX_DIFF_CHARS: usize = 8_000;
@@ -586,8 +698,10 @@ struct ConnectionState {
     /// Sessions open in split tiles beside the active one: their events
     /// stream too (`Command::WatchSessions`).
     watched: Mutex<Vec<AgentSessionId>>,
-    /// Re-reads of the active session's snapshot, after a resync.
-    reread: Coalesce,
+    /// Re-reads of the open sessions, after a resync.
+    reread: Reread,
+    /// When the last relist read the agents and the attached list.
+    relisted_at: Mutex<Option<std::time::Instant>>,
     /// Re-reads of every agent's list, after a resync.
     relist: Coalesce,
     /// Re-reads of the task list, after a task event.
@@ -823,6 +937,11 @@ impl Core {
             Command::ReadRemoteFile { computer, .. } => {
                 Some(crate::config::normalize_active_computer(computer))
             }
+            Command::Orchestration {
+                computer, request, ..
+            } if is_settings_request(request) => {
+                Some(crate::config::normalize_active_computer(computer))
+            }
             Command::Compose(compose_cmd) => match compose_cmd {
                 ComposeCommand::Catalog {
                     asid: Some(asid), ..
@@ -983,6 +1102,7 @@ impl Core {
                 .map(|s| s.generation)
                 .unwrap_or_else(|| self.connection_generation.fetch_add(1, Ordering::AcqRel) + 1)
         };
+        self.answer_unsent_settings(&command);
         let dummy = self.hub.connection(target.to_string(), generation);
         dummy
             .scope(async {
@@ -1016,6 +1136,29 @@ impl Core {
             .await;
     }
 
+    /// A settings request that cannot be sent still gets its answer, so the
+    /// UI never waits on it.
+    fn answer_unsent_settings(&self, command: &Command) {
+        if let Command::Orchestration {
+            computer,
+            ticket,
+            request,
+        } = command
+        {
+            if is_settings_request(request) {
+                self.inbox.push(Update::OrchestrationSettingsAnswer {
+                    computer: computer.clone(),
+                    ticket: *ticket,
+                    result: Err(crate::hub::OrchestrationError {
+                        message: "Computer is not connected".into(),
+                        uncertain: false,
+                        unsupported: false,
+                    }),
+                });
+            }
+        }
+    }
+
     fn start_subscriptions(self: &Arc<Self>) {
         let core = self.clone();
         let context = self.connection.lock().unwrap().clone();
@@ -1024,6 +1167,11 @@ impl Core {
             let task_events = async {
                 if let Some(events) = core.hub.task_events() {
                     core.clone().task_events(events).await;
+                }
+            };
+            let orchestration_events = async {
+                if let Some(feed) = core.hub.orchestration_feed() {
+                    core.clone().orchestration_events(feed).await;
                 }
             };
             let link_events = async {
@@ -1040,6 +1188,7 @@ impl Core {
                 core.clone().events(),
                 core.clone().watch_agents(),
                 task_events,
+                orchestration_events,
                 link_events
             );
         }));
@@ -1179,7 +1328,6 @@ impl Core {
                     | Command::PluginPackage(..)
                     | Command::ProbeRuntimes
                     | Command::InstallManagedRuntime(_)
-                    | Command::MaoPrepareReview { .. }
                     | Command::OpenUserConfig
                     | Command::ReloadUserConfig
                     | Command::InspectRemoteComputer { .. }
@@ -1191,6 +1339,7 @@ impl Core {
                     | Command::MintRemotePairingCode { .. }
             )
         {
+            self.answer_unsent_settings(&command);
             if let Command::OpenSession(asid) | Command::OpenTile(asid) = &command {
                 self.inbox.push(Update::SessionOpenFailed {
                     asid: asid.0.clone(),
@@ -1236,6 +1385,7 @@ impl Core {
         }
         match command {
             Command::Refresh => self.refresh().await,
+            Command::CheckConnection => self.check_connection(),
             Command::RefreshFleetSessions(target) => {
                 self.fleet
                     .refresh_sessions(target.as_deref(), self.inbox.clone());
@@ -1911,11 +2061,13 @@ impl Core {
                 } else {
                     computer.as_str()
                 };
+                let settings = is_settings_request(&request);
                 let origin_matches = crate::hub::connection_origin()
                     .is_none_or(|(c, _)| c == target || (c == "local" && target == "self"));
                 let result = if !origin_matches {
                     Err(crate::hub::OrchestrationError {
                         uncertain: false,
+                        unsupported: false,
                         message: "Computer is still switching; wait for it to connect".into(),
                     })
                 } else {
@@ -1929,14 +2081,23 @@ impl Core {
                                         | AgentError::NotAvailable(_)
                                 )
                             ),
+                            unsupported: matches!(&e, HubError::Agent(AgentError::Unsupported(_))),
                             message: e.to_string(),
                         }
                     })
                 };
-                self.inbox.push(Update::Orchestration {
-                    computer,
-                    ticket,
-                    result,
+                self.inbox.push(if settings {
+                    Update::OrchestrationSettingsAnswer {
+                        computer,
+                        ticket,
+                        result,
+                    }
+                } else {
+                    Update::Orchestration {
+                        computer,
+                        ticket,
+                        result,
+                    }
                 });
             }
             Command::RefreshTasks => self.refresh_tasks().await,
@@ -2655,169 +2816,6 @@ impl Core {
                         .await;
                 });
             }
-            Command::MaoCaptureBaseline { run_id, cwd, goal } => {
-                let allow_local_git = crate::hub::is_local_connection();
-                if !allow_local_git {
-                    self.inbox.push(Update::MaoBaselineCaptured {
-                        run_id,
-                        base_commit: None,
-                        base_commits: std::collections::BTreeMap::new(),
-                    });
-                    return;
-                }
-                let inbox = self.inbox.clone();
-                tokio::task::spawn_blocking(move || {
-                    let base_commits =
-                        muqun_gateway::orchestration::capture_base_commits(&cwd, &goal);
-                    let base_commit = base_commits.values().next().cloned();
-                    inbox.push(Update::MaoBaselineCaptured {
-                        run_id,
-                        base_commit,
-                        base_commits,
-                    });
-                });
-            }
-            Command::MaoPrepareReview {
-                run_id,
-                coder_asid,
-                cwd,
-                goal,
-                base_commit,
-                base_commits,
-            } => {
-                let hub = self.hub.clone();
-                let inbox = self.inbox.clone();
-                crate::hub::spawn_connected(async move {
-                    let mut summary = String::new();
-                    let mut changed_files: Vec<(String, usize, usize)> = Vec::new();
-                    let allow_local_git = crate::hub::connection_origin()
-                        .is_none_or(|(c, _)| c == "local" || c == "self");
-                    let repos = if allow_local_git {
-                        muqun_gateway::orchestration::discover_git_repos(&cwd, &goal)
-                    } else {
-                        Vec::new()
-                    };
-                    let has_local_git = !repos.is_empty() || !base_commits.is_empty();
-
-                    if allow_local_git && has_local_git {
-                        let cwd_clone = cwd.trim().to_string();
-                        let goal_clone = goal.clone();
-                        let base_map = base_commits.clone();
-                        let base = base_commit.clone();
-                        if let Ok((local_files, local_diff)) =
-                            tokio::task::spawn_blocking(move || {
-                                muqun_gateway::orchestration::collect_local_repos_diff(
-                                    &cwd_clone,
-                                    &goal_clone,
-                                    &base_map,
-                                    base.as_deref(),
-                                )
-                            })
-                            .await
-                        {
-                            let mut merged: Vec<muqun_gateway::orchestration::ChangedFile> =
-                                Vec::new();
-                            muqun_gateway::orchestration::merge_changed_files(
-                                &cwd,
-                                &mut merged,
-                                local_files,
-                            );
-                            summary = local_diff;
-                            changed_files = merged
-                                .into_iter()
-                                .map(|f| (f.path, f.additions, f.deletions))
-                                .collect();
-                        }
-                    }
-
-                    if !coder_asid.starts_with("new-") {
-                        if let Ok(Ok(files)) = tokio::time::timeout(
-                            LIST_TIMEOUT,
-                            hub.vcs_diff(&AgentSessionId(coder_asid.clone())),
-                        )
-                        .await
-                        {
-                            let non_empty: Vec<_> =
-                                files.iter().filter(|f| !f.path.trim().is_empty()).collect();
-                            if !non_empty.is_empty() {
-                                let prev_count = changed_files.len();
-                                let mut merged: Vec<muqun_gateway::orchestration::ChangedFile> =
-                                    changed_files
-                                        .into_iter()
-                                        .map(|(path, additions, deletions)| {
-                                            muqun_gateway::orchestration::ChangedFile {
-                                                path,
-                                                additions,
-                                                deletions,
-                                            }
-                                        })
-                                        .collect();
-                                let incoming = non_empty
-                                    .iter()
-                                    .take(32)
-                                    .map(|f| muqun_gateway::orchestration::ChangedFile {
-                                        path: f.path.clone(),
-                                        additions: f.additions,
-                                        deletions: f.deletions,
-                                    })
-                                    .collect();
-                                muqun_gateway::orchestration::merge_changed_files(
-                                    &cwd,
-                                    &mut merged,
-                                    incoming,
-                                );
-                                changed_files = merged
-                                    .into_iter()
-                                    .map(|f| (f.path, f.additions, f.deletions))
-                                    .collect();
-                                if summary.trim().is_empty() || changed_files.len() > prev_count {
-                                    if !summary.is_empty() {
-                                        summary.push('\n');
-                                    }
-                                    summary.push_str("Changed files (from session diff):\n");
-                                    for f in non_empty.iter().take(32) {
-                                        summary.push_str(&format!(
-                                            "- {} (+{} -{})\n",
-                                            muqun_gateway::orchestration::normalize_changed_path(
-                                                &cwd, &f.path,
-                                            ),
-                                            f.additions,
-                                            f.deletions
-                                        ));
-                                    }
-                                    if non_empty.len() > 32 {
-                                        summary.push_str(&format!(
-                                            "... and {} more file(s)\n",
-                                            non_empty.len() - 32
-                                        ));
-                                    }
-                                    let mut patches = String::new();
-                                    for f in non_empty {
-                                        if f.patch.trim().is_empty() {
-                                            continue;
-                                        }
-                                        let entry = format!("\n--- {}\n{}", f.path, f.patch);
-                                        if patches.len() + entry.len() > 10_000 {
-                                            break;
-                                        }
-                                        patches.push_str(&entry);
-                                    }
-                                    if !patches.is_empty() {
-                                        summary.push_str("\nDiff excerpt:\n");
-                                        summary.push_str(&patches);
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    inbox.push(Update::MaoReviewReady {
-                        run_id,
-                        diff_summary: summary,
-                        files: changed_files,
-                    });
-                });
-            }
             Command::OpenUserConfig => {
                 let store = self.config.clone();
                 let path = store.user_config_path().to_path_buf();
@@ -3192,7 +3190,7 @@ impl Core {
         }
         crate::hub::spawn_connected(self.clone().refresh_tasks());
         crate::hub::spawn_connected(self.clone().refresh_peers());
-        match self.hub.agents().await {
+        match within(LIST_TIMEOUT, self.hub.agents()).await {
             Ok(agents) => self.inbox.push(Update::Agents(agents)),
             Err(err) => {
                 tracing::warn!(%err, "agents list failed during refresh");
@@ -3203,7 +3201,9 @@ impl Core {
                 }));
             }
         }
-        let attached = self.hub.attached().await.unwrap_or_default();
+        let attached = within(LIST_TIMEOUT, self.hub.attached())
+            .await
+            .unwrap_or_default();
         self.spawn_lists(attached).await;
     }
 
@@ -3932,7 +3932,17 @@ impl Core {
 
     /// A session's snapshot to the view, and its waiting prompts to the
     /// composer (the view keeps no inbox).
-    fn push_snapshot(&self, mut snapshot: muqun_gateway::agents::ports::AgentSessionSnapshot) {
+    fn push_snapshot(&self, snapshot: muqun_gateway::agents::ports::AgentSessionSnapshot) {
+        self.push_read(snapshot, false);
+    }
+
+    /// [`Self::push_snapshot`]; `refresh` marks the second read of one open
+    /// (`Update::SnapshotRefresh`).
+    fn push_read(
+        &self,
+        mut snapshot: muqun_gateway::agents::ports::AgentSessionSnapshot,
+        refresh: bool,
+    ) {
         if !self.connection_is_current() || self.is_ephemeral(&snapshot.info.asid) {
             return;
         }
@@ -3943,7 +3953,11 @@ impl Core {
             .lock()
             .unwrap()
             .insert(snapshot.info.asid.0.clone(), snapshot.seq);
-        self.inbox.push(Update::Snapshot(Box::new(snapshot)));
+        self.inbox.push(if refresh {
+            Update::SnapshotRefresh(Box::new(snapshot))
+        } else {
+            Update::Snapshot(Box::new(snapshot))
+        });
     }
 
     async fn open(self: &Arc<Self>, asid: &AgentSessionId) {
@@ -3964,7 +3978,7 @@ impl Core {
         // Warm path: paint retained history now, wake the agent in the
         // background. Cold path still prepares, while the UI already shows
         // the opening placeholder or a desktop-cached timeline.
-        match self.hub.peek(asid).await {
+        match within(PANE_READ_TIMEOUT, self.hub.peek(asid)).await {
             Ok(Some(snapshot)) => {
                 if !self.is_open(asid) {
                     return;
@@ -3988,7 +4002,7 @@ impl Core {
                     if core.is_open(&wake) {
                         if let Ok(fresh) = hub.snapshot(&wake).await {
                             if core.is_open(&wake) {
-                                core.push_snapshot(fresh);
+                                core.push_read(fresh, true);
                             }
                         }
                     }
@@ -3996,7 +4010,7 @@ impl Core {
                 crate::hub::spawn_connected(self.clone().diff(asid.clone()));
                 crate::hub::spawn_connected(self.clone().descendants(asid.clone()));
             }
-            Ok(None) => match self.hub.open(asid).await {
+            Ok(None) => match within(OPEN_TIMEOUT, self.hub.open(asid)).await {
                 Ok(snapshot) => {
                     if !self.is_open(asid) {
                         return;
@@ -4080,7 +4094,7 @@ impl Core {
         if after == 0 {
             return false;
         }
-        match self.hub.timeline_after(asid, after).await {
+        match within(PANE_READ_TIMEOUT, self.hub.timeline_after(asid, after)).await {
             Ok(mut found) if !found.resync => {
                 self.ready_rows(&mut found.items);
                 if !found.items.is_empty() {
@@ -4394,6 +4408,41 @@ impl Core {
         }
     }
 
+    /// Follow the hub's run changes: each changed run goes where a
+    /// `GET /api/orchestrations/{id}` answer goes; subscribing, a resync or a
+    /// lag asks for the list again.
+    async fn orchestration_events(self: Arc<Self>, mut feed: OrchestrationFeed) {
+        let computer = crate::hub::connection_origin()
+            .map(|(computer, _)| computer)
+            .unwrap_or_default();
+        let feed_update = |live: bool| Update::OrchestrationFeed {
+            computer: computer.clone(),
+            live,
+        };
+        self.inbox.push(feed_update(*feed.live.borrow_and_update()));
+        loop {
+            match feed.events.recv().await {
+                Ok(OrchestrationHubEvent::Updated(view)) => {
+                    self.inbox.push(Update::Orchestration {
+                        computer: computer.clone(),
+                        ticket: 0,
+                        result: Ok(*view),
+                    })
+                }
+                Ok(OrchestrationHubEvent::Settings(settings)) => {
+                    self.inbox.push(Update::OrchestrationSettings {
+                        computer: computer.clone(),
+                        settings: *settings,
+                    })
+                }
+                Ok(OrchestrationHubEvent::Resync) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                    self.inbox.push(feed_update(*feed.live.borrow_and_update()))
+                }
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    }
+
     /// Re-read the task list in the background; a burst of events costs at
     /// most one read in flight and one after it.
     fn refresh_tasks_soon(self: &Arc<Self>) {
@@ -4446,67 +4495,147 @@ impl Core {
             }
         };
         let reread = !target_asids.is_empty();
-        let named_target = named.cloned();
-        if reread && self.state().reread.begin() {
-            let core = self.clone();
-            crate::hub::spawn_connected(async move {
-                loop {
-                    // Re-read the currently open sessions on every coalesced pass so a
-                    // reconnect or session switch mid-flight never misses the visible pane.
-                    let mut current_targets = Vec::new();
-                    if let Some(ref target) = named_target {
-                        if core.is_open(target) {
-                            current_targets.push(target.clone());
-                        }
-                    } else {
-                        if let Some(a) = core.state().active.lock().unwrap().clone() {
-                            current_targets.push(a);
-                        }
-                        for w in core.state().watched.lock().unwrap().iter() {
-                            if !current_targets.contains(w) {
-                                current_targets.push(w.clone());
-                            }
-                        }
-                    }
-                    for asid in &current_targets {
-                        if !core.is_open(asid) {
-                            continue;
-                        }
-                        if !core.catch_up(asid).await {
-                            match core.hub.snapshot(asid).await {
-                                Ok(snapshot) => core.push_snapshot(snapshot),
-                                Err(err) => {
-                                    tracing::debug!(asid = %asid.0, %err, "resync read failed")
-                                }
-                            }
-                        }
-                    }
-                    if !core.state().reread.again() {
+        if reread {
+            self.reread_soon(named);
+        }
+        if named.is_none() || !reread {
+            self.relist_soon();
+        }
+    }
+
+    /// Re-read `named` (`None`: every open session) in the background,
+    /// retrying a failed read while the session stays open and the socket
+    /// stays up. A burst costs at most one loop.
+    fn reread_soon(self: &Arc<Self>, named: Option<&AgentSessionId>) {
+        if !self.state().reread.begin(named) {
+            return;
+        }
+        let core = self.clone();
+        let mut target = named.cloned();
+        crate::hub::spawn_connected(async move {
+            loop {
+                let mut attempt = 0;
+                while !core.reread_open(target.as_ref()).await
+                    && core.link_up()
+                    && !core
+                        .state()
+                        .reread
+                        .runs
+                        .asked_within(reread_delay(attempt))
+                        .await
+                    && core.link_up()
+                {
+                    attempt += 1;
+                }
+                match core.state().reread.again() {
+                    Some(next) => target = next,
+                    None => break,
+                }
+            }
+        });
+    }
+
+    /// Read the agents and every attached agent's sessions again in the
+    /// background, retrying while the agents or the attached list fail.
+    fn relist_soon(self: &Arc<Self>) {
+        if !self.state().relist.begin() {
+            return;
+        }
+        let core = self.clone();
+        crate::hub::spawn_connected(async move {
+            loop {
+                let mut attempt = 0;
+                while !core.clone().relist().await && core.link_up() && core.connection_is_current()
+                {
+                    if core
+                        .state()
+                        .relist
+                        .asked_within(reread_delay(attempt))
+                        .await
+                    {
                         break;
                     }
+                    attempt += 1;
                 }
-            });
-        }
-        if (named.is_none() || !reread) && self.state().relist.begin() {
-            let core = self.clone();
-            crate::hub::spawn_connected(async move {
-                loop {
-                    core.clone().relist().await;
-                    if !core.state().relist.again() {
-                        break;
-                    }
+                if !core.state().relist.again() {
+                    break;
                 }
-            });
+            }
+        });
+    }
+
+    /// The window gained focus: probe the socket and re-read the open
+    /// sessions; relist only after the link was down or when the last
+    /// relist is old.
+    fn check_connection(self: &Arc<Self>) {
+        let link_was_down = !self.link_up();
+        self.hub.kick();
+        self.reread_soon(None);
+        let stale = self
+            .state()
+            .relisted_at
+            .lock()
+            .unwrap()
+            .is_none_or(|at| at.elapsed() > RELIST_STALE);
+        if link_was_down || stale {
+            self.relist_soon();
         }
+    }
+
+    /// Re-read `named` when it is open, else every open session. False when
+    /// a read failed for a session that is still open.
+    async fn reread_open(&self, named: Option<&AgentSessionId>) -> bool {
+        let mut targets = Vec::new();
+        if let Some(target) = named {
+            targets.push(target.clone());
+        } else {
+            if let Some(a) = self.state().active.lock().unwrap().clone() {
+                targets.push(a);
+            }
+            for w in self.state().watched.lock().unwrap().iter() {
+                if !targets.contains(w) {
+                    targets.push(w.clone());
+                }
+            }
+        }
+        let mut read_all = true;
+        for asid in &targets {
+            if !self.is_open(asid) || self.catch_up(asid).await {
+                continue;
+            }
+            match within(PANE_READ_TIMEOUT, self.hub.snapshot(asid)).await {
+                Ok(snapshot) => self.push_snapshot(snapshot),
+                // Gone from the gateway: reading again cannot bring it back.
+                Err(
+                    HubError::SessionNotFound(_) | HubError::Agent(AgentError::SessionNotFound(_)),
+                ) => {}
+                Err(err) => {
+                    tracing::debug!(asid = %asid.0, %err, "resync read failed");
+                    read_all &= !self.is_open(asid);
+                }
+            }
+        }
+        read_all
+    }
+
+    /// Whether the hub's event socket is up. While it is down, a failed
+    /// re-read waits for the reconnect, which asks for a fresh one.
+    fn link_up(&self) -> bool {
+        self.hub.link().is_none_or(|link| link.borrow().is_none())
     }
 
     /// Agents and every attached agent's sessions, finished before it
     /// returns (unlike [`Self::refresh`], which lists in the background).
-    async fn relist(self: Arc<Self>) {
-        if let Ok(agents) = self.hub.agents().await {
+    /// False when the agents or the attached list could not be read.
+    async fn relist(self: Arc<Self>) -> bool {
+        let agents = within(LIST_TIMEOUT, self.hub.agents()).await;
+        let read = agents.is_ok();
+        if let Ok(agents) = agents {
             self.inbox.push(Update::Agents(agents));
         }
-        let attached = self.hub.attached().await.unwrap_or_default();
+        let Ok(attached) = within(LIST_TIMEOUT, self.hub.attached()).await else {
+            return false;
+        };
         let lists: Vec<_> = attached
             .into_iter()
             .map(|agent| crate::hub::spawn_connected(self.clone().list_sessions(agent)))
@@ -4514,6 +4643,10 @@ impl Core {
         for list in lists {
             let _ = list.await;
         }
+        if read {
+            *self.state().relisted_at.lock().unwrap() = Some(std::time::Instant::now());
+        }
+        read
     }
 
     async fn complete_directories(
@@ -5291,6 +5424,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_settings_request_goes_to_its_own_computer_and_is_always_answered() {
+        let core = test_core();
+        core.clone()
+            .run(Command::Orchestration {
+                computer: "mini".into(),
+                ticket: 7,
+                request: crate::hub::OrchestrationRequest::SettingsWrite(
+                    serde_json::json!({"enabled": true, "base_rev": 2}),
+                ),
+            })
+            .await;
+        let updates = core.inbox.take();
+        let [Update::OrchestrationSettingsAnswer {
+            computer,
+            ticket: 7,
+            result: Err(err),
+        }] = updates.as_slice()
+        else {
+            panic!("expected the settings answer for mini, got {updates:?}");
+        };
+        assert_eq!(computer, "mini");
+        assert_eq!(err.message, "Computer is not connected");
+    }
+
+    #[tokio::test]
     async fn manual_pairing_uses_verified_identity_and_switches_once_after_saving() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5321,6 +5479,7 @@ mod tests {
         let core = test_core();
         let (tx, mut commands) = crate::model::commands::channel();
         let mut ui = crate::ui::UiState::new(tx);
+        ui.mode = crate::ui::Mode::Settings;
         ui.open_manual_pairing();
         ui.pairing_busy = true;
         let verify = |id: &str| Command::PairComputerToken {
@@ -5343,6 +5502,12 @@ mod tests {
         ui.apply_updates(core.inbox.take());
         http.await.unwrap();
         assert_eq!(ui.current_computer(), "lab-id");
+        // The sidebar's chooser names the computer the Desktop connected to.
+        assert_eq!(ui.sidebar_computer(), "lab-id");
+        assert!(
+            ui.mode == crate::ui::Mode::Settings,
+            "pairing stays in Settings"
+        );
         let mut switched = 0;
         while let Ok(cmd) = commands.try_recv() {
             match cmd {
@@ -5373,6 +5538,7 @@ mod tests {
             );
         }
         assert_eq!(restored.current_computer, "lab-id");
+        assert_eq!(restored.sidebar_computer, "lab-id");
         assert!(crate::configured_remote_hub(&restored).unwrap().is_some());
 
         ui.open_manual_pairing();
@@ -5942,6 +6108,25 @@ mod tests {
         state: Mutex<FakeCommitHubState>,
         switched_models: Mutex<Vec<(AgentSessionId, muqun_gateway::agents::ModelRef)>>,
         events: broadcast::Sender<AgentDomainEvent>,
+        faults: Mutex<Faults>,
+        link: watch::Sender<Option<String>>,
+    }
+
+    /// How the fake gateway misbehaves.
+    #[derive(Default)]
+    struct Faults {
+        /// `agents` never answers.
+        agents_hang: bool,
+        /// This many `snapshot` reads fail before they succeed again.
+        failing_snapshots: usize,
+        /// Every `snapshot` read of this session fails.
+        failing_asid: Option<String>,
+        /// The gateway no longer has this session.
+        missing_asid: Option<String>,
+        /// How long `open` takes before it answers.
+        open_delay: Duration,
+        /// How many times `agents` was asked.
+        agents_calls: usize,
     }
 
     impl FakeCommitHub {
@@ -5951,6 +6136,8 @@ mod tests {
                 state: Mutex::new(state),
                 switched_models: Mutex::new(Vec::new()),
                 events,
+                faults: Mutex::default(),
+                link: watch::channel(None).0,
             })
         }
     }
@@ -5998,7 +6185,17 @@ mod tests {
             &self,
         ) -> crate::hub::HubFuture<'_, Vec<muqun_gateway::platform::discovery::AgentDiscoveryInfo>>
         {
-            Box::pin(async { Ok(Vec::new()) })
+            let hang = {
+                let mut faults = self.faults.lock().unwrap();
+                faults.agents_calls += 1;
+                faults.agents_hang
+            };
+            Box::pin(async move {
+                if hang {
+                    std::future::pending::<()>().await;
+                }
+                Ok(Vec::new())
+            })
         }
         fn attached(&self) -> crate::hub::HubFuture<'_, Vec<String>> {
             Box::pin(async { Ok(Vec::new()) })
@@ -6060,7 +6257,12 @@ mod tests {
             &'a self,
             asid: &'a AgentSessionId,
         ) -> crate::hub::HubFuture<'a, muqun_gateway::agents::ports::AgentSessionSnapshot> {
-            self.snapshot(asid)
+            let delay = self.faults.lock().unwrap().open_delay;
+            let read = self.snapshot(asid);
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                read.await
+            })
         }
         fn peek<'a>(
             &'a self,
@@ -6076,6 +6278,26 @@ mod tests {
             let mut st = self.state.lock().unwrap();
             let idx = st.snapshot_calls;
             st.snapshot_calls += 1;
+            {
+                let mut faults = self.faults.lock().unwrap();
+                if faults.missing_asid.as_deref() == Some(asid.0.as_str()) {
+                    let asid = asid.0.clone();
+                    return Box::pin(async {
+                        Err(HubError::Agent(AgentError::SessionNotFound(asid)))
+                    });
+                }
+                if faults.failing_asid.as_deref() == Some(asid.0.as_str()) {
+                    return Box::pin(async {
+                        Err(HubError::Agent(AgentError::Network("unreachable".into())))
+                    });
+                }
+                if faults.failing_snapshots > 0 {
+                    faults.failing_snapshots -= 1;
+                    return Box::pin(async {
+                        Err(HubError::Agent(AgentError::Network("unreachable".into())))
+                    });
+                }
+            }
             let snap = if st.snapshots.is_empty() {
                 muqun_gateway::agents::ports::AgentSessionSnapshot {
                     info: fake_session_info(&asid.0, "codex", AgentSessionStatus::Idle),
@@ -6460,6 +6682,9 @@ mod tests {
         fn events(&self) -> broadcast::Receiver<AgentDomainEvent> {
             self.events.subscribe()
         }
+        fn link(&self) -> Option<tokio::sync::watch::Receiver<Option<String>>> {
+            Some(self.link.subscribe())
+        }
     }
 
     fn core_with_fake_hub(fake: Arc<FakeCommitHub>) -> Arc<Core> {
@@ -6485,6 +6710,158 @@ mod tests {
             edits: watch::channel(0).0,
             remote_poll_epochs: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn quiet_fake_hub() -> Arc<FakeCommitHub> {
+        FakeCommitHub::new(FakeCommitHubState {
+            created: Vec::new(),
+            sent: Vec::new(),
+            denied_permissions: Vec::new(),
+            deleted: Vec::new(),
+            committed: Vec::new(),
+            synced: Vec::new(),
+            snapshot_calls: 0,
+            files: crate::hub::GitChangedFiles::default(),
+            patches: HashMap::new(),
+            recent_commits: crate::hub::GitCommitsPage::default(),
+            snapshots: Vec::new(),
+            commit_result: Ok(String::new()),
+            push_result: Ok(String::new()),
+            listed_sessions: Vec::new(),
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_computer_that_never_answers_its_agent_list_shows_as_unreachable() {
+        let fake = quiet_fake_hub();
+        fake.faults.lock().unwrap().agents_hang = true;
+        let core = core_with_fake_hub(fake);
+        tokio::time::timeout(Duration::from_secs(60), core.clone().refresh())
+            .await
+            .expect("the refresh gives up on the agent list");
+        assert!(core.inbox.take().iter().any(|update| matches!(
+            update,
+            Update::Error(UiError { unreachable: true, message, .. })
+                if message.starts_with("Could not reach computer")
+        )));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_reread_after_a_reconnect_retries_until_it_lands_or_the_pane_closes() {
+        let fake = quiet_fake_hub();
+        let core = core_with_fake_hub(fake.clone());
+        let calls = || fake.state.lock().unwrap().snapshot_calls;
+        let snapshots = |core: &Arc<Core>| {
+            core.inbox
+                .take()
+                .into_iter()
+                .filter(|u| matches!(u, Update::Snapshot(_)))
+                .count()
+        };
+        *core.state().active.lock().unwrap() = Some(id("pane"));
+
+        // The first read fails; the retry a second later lands.
+        fake.faults.lock().unwrap().failing_snapshots = 1;
+        core.resync(None).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(calls(), 2);
+        assert_eq!(snapshots(&core), 1);
+
+        // Once the pane closes, a failing read is not tried again.
+        core.state().last_seq.lock().unwrap().clear();
+        fake.faults.lock().unwrap().failing_snapshots = usize::MAX;
+        core.resync(None).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(calls(), 3);
+        *core.state().active.lock().unwrap() = None;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(calls(), 3);
+        assert_eq!(snapshots(&core), 0);
+    }
+
+    /// The sessions the snapshots pushed so far belong to.
+    fn snapshots_of(core: &Arc<Core>) -> Vec<String> {
+        core.inbox
+            .take()
+            .into_iter()
+            .filter_map(|u| match u {
+                Update::Snapshot(snapshot) => Some(snapshot.info.asid.0.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_cold_open_still_opens() {
+        let fake = quiet_fake_hub();
+        fake.faults.lock().unwrap().open_delay = Duration::from_secs(12);
+        let core = core_with_fake_hub(fake);
+        *core.state().active.lock().unwrap() = Some(id("cold"));
+        core.open(&id("cold")).await;
+        let updates = core.inbox.take();
+        assert!(!updates
+            .iter()
+            .any(|u| matches!(u, Update::SessionOpenFailed { .. })));
+        assert!(updates
+            .iter()
+            .any(|u| matches!(u, Update::Snapshot(s) if s.info.asid.0 == "cold")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pane_is_reread_while_another_keeps_failing() {
+        let fake = quiet_fake_hub();
+        fake.faults.lock().unwrap().failing_asid = Some("a".into());
+        let core = core_with_fake_hub(fake);
+        *core.state().active.lock().unwrap() = Some(id("a"));
+        core.state().watched.lock().unwrap().push(id("b"));
+        core.resync(Some(&id("a"))).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        core.resync(Some(&id("b"))).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(snapshots_of(&core).contains(&"b".to_string()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_gone_from_the_gateway_is_not_read_again() {
+        let fake = quiet_fake_hub();
+        fake.faults.lock().unwrap().missing_asid = Some("gone".into());
+        let core = core_with_fake_hub(fake.clone());
+        *core.state().active.lock().unwrap() = Some(id("gone"));
+        core.resync(None).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(fake.state.lock().unwrap().snapshot_calls, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_reread_retry_stops_when_the_socket_drops() {
+        let fake = quiet_fake_hub();
+        fake.faults.lock().unwrap().failing_snapshots = usize::MAX;
+        let core = core_with_fake_hub(fake.clone());
+        *core.state().active.lock().unwrap() = Some(id("pane"));
+        core.resync(None).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fake.state.lock().unwrap().snapshot_calls, 1);
+        fake.link.send_replace(Some("connection reset".into()));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(fake.state.lock().unwrap().snapshot_calls, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn focus_relists_only_when_the_last_relist_is_old_or_the_link_was_down() {
+        let fake = quiet_fake_hub();
+        let core = core_with_fake_hub(fake.clone());
+        let agents_calls = || fake.faults.lock().unwrap().agents_calls;
+        core.check_connection();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(agents_calls(), 1, "never relisted yet");
+        core.check_connection();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(agents_calls(), 1, "healthy and listed a moment ago");
+        fake.link.send_replace(Some("connection reset".into()));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        core.check_connection();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(agents_calls(), 2, "the link was down");
     }
 
     #[tokio::test]

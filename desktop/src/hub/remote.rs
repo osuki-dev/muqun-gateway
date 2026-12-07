@@ -26,9 +26,9 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
 use super::{
-    CatalogView, HubError, HubFuture, HubMode, PeerMention, SavedPermission, SearchPage,
-    SearchQuery, SessionHub, ShellRow, TaskDefaults, TaskHubEvent, TaskRow, TaskStep,
-    TimelineCatchUp, WorktreeRow,
+    CatalogView, HubError, HubFuture, HubMode, OrchestrationFeed, OrchestrationHubEvent,
+    PeerMention, SavedPermission, SearchPage, SearchQuery, SessionHub, ShellRow, TaskDefaults,
+    TaskHubEvent, TaskRow, TaskStep, TimelineCatchUp, WorktreeRow,
 };
 
 const EVENT_CAPACITY: usize = 4096;
@@ -39,6 +39,15 @@ const BACKOFF_MAX: Duration = Duration::from_secs(15);
 const WS_PING_AFTER: Duration = Duration::from_secs(35);
 const WS_PONG_GRACE: Duration = Duration::from_secs(15);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often the connected event socket checks whether the machine slept.
+const WAKE_CHECK_EVERY: Duration = Duration::from_secs(3);
+/// How far the wall clock may run ahead of the monotonic clock between two
+/// checks before the gap counts as sleep.
+const WAKE_JUMP: Duration = Duration::from_secs(10);
+/// The capability read made alongside each event socket connect, at most.
+const CONNECT_CAPABILITIES_TIMEOUT: Duration = Duration::from_secs(10);
+/// The capability that makes the socket ask for `orchestration` frames.
+const ORCHESTRATION_EVENTS_CAPABILITY: &str = "agent_orchestration_events_v1";
 /// How long an answer about the gateway's capabilities holds: a gateway
 /// upgraded under a running desktop is noticed within this.
 const CAPABILITIES_FRESH: Duration = Duration::from_secs(60);
@@ -236,12 +245,20 @@ pub struct RemoteHub {
     events: broadcast::Sender<AgentDomainEvent>,
     /// `task.*` frames, which are not the session plane's events.
     task_events: broadcast::Sender<TaskHubEvent>,
+    /// `orchestration` frames, and a resync after every connect.
+    orchestration_events: broadcast::Sender<OrchestrationHubEvent>,
+    /// Whether the socket asked for `orchestration` frames
+    /// (`agent_orchestration_events_v1`); until then runs are polled.
+    orchestration_live: tokio::sync::watch::Sender<bool>,
     /// Per session, the cursor of the next older history page.
     cursors: Mutex<HashMap<String, String>>,
     /// `capabilities` of `GET /api/meta`, and when they were read.
-    capabilities: tokio::sync::Mutex<Option<(std::time::Instant, Vec<String>)>>,
+    capabilities: Mutex<Option<(std::time::Instant, Vec<String>)>>,
     /// Why the event socket is down (`None` while it is connected).
     link: tokio::sync::watch::Sender<Option<String>>,
+    /// Asks the event socket to probe its connection now, or to end its
+    /// wait before the next reconnect.
+    kick: Arc<tokio::sync::Notify>,
     shutdown: tokio::sync::watch::Sender<bool>,
 }
 
@@ -349,9 +366,12 @@ impl RemoteHub {
             transport_version: muqun_gateway::connectivity::transport::VERSION_V2,
             events: broadcast::channel(EVENT_CAPACITY).0,
             task_events: broadcast::channel(EVENT_CAPACITY).0,
+            orchestration_events: broadcast::channel(EVENT_CAPACITY).0,
+            orchestration_live: tokio::sync::watch::channel(false).0,
             cursors: Mutex::new(HashMap::new()),
-            capabilities: tokio::sync::Mutex::new(None),
+            capabilities: Mutex::new(None),
             link: tokio::sync::watch::channel(None).0,
+            kick: Arc::new(tokio::sync::Notify::new()),
             shutdown: shutdown_tx,
         });
         Ok(hub)
@@ -702,25 +722,45 @@ impl RemoteHub {
     /// Whether the gateway declares `capability` (`GET /api/meta`), read
     /// at most once per [`CAPABILITIES_FRESH`].
     async fn has_capability(&self, capability: &str) -> Result<bool, HubError> {
-        let mut known = self.capabilities.lock().await;
-        if known
+        let fresh = self
+            .capabilities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .is_none_or(|(at, _)| at.elapsed() > CAPABILITIES_FRESH)
-        {
-            let json = self.call(Method::GET, &["api", "meta"], &[], None).await?;
-            let list = json
-                .get("capabilities")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect();
-            *known = Some((std::time::Instant::now(), list));
+            .filter(|(at, _)| at.elapsed() <= CAPABILITIES_FRESH)
+            .map(|(_, list)| list.iter().any(|c| c == capability));
+        match fresh {
+            Some(found) => Ok(found),
+            None => Ok(self
+                .read_capabilities()
+                .await?
+                .iter()
+                .any(|c| c == capability)),
         }
-        Ok(known
-            .as_ref()
-            .is_some_and(|(_, list)| list.iter().any(|c| c == capability)))
+    }
+
+    /// `GET /api/meta`'s `capabilities`, read now. A successful read
+    /// replaces the cached list; the lock is not held across the request.
+    async fn read_capabilities(&self) -> Result<Vec<String>, HubError> {
+        let json = self.call(Method::GET, &["api", "meta"], &[], None).await?;
+        let list: Vec<String> = json
+            .get("capabilities")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        self.remember_capabilities(list.clone());
+        Ok(list)
+    }
+
+    fn remember_capabilities(&self, list: Vec<String>) {
+        *self
+            .capabilities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((std::time::Instant::now(), list));
     }
 
     fn unit(result: Result<Value, HubError>) -> Result<(), HubError> {
@@ -831,6 +871,23 @@ fn map_error(status: u16, body: &Value, asid: &str, raw: &str) -> HubError {
     }
 }
 
+impl RemoteHub {
+    /// Refuse a Shepherd settings request a gateway without
+    /// `agent_orchestration_settings_v1` would not understand.
+    async fn require_settings(&self) -> Result<(), HubError> {
+        if self
+            .has_capability("agent_orchestration_settings_v1")
+            .await?
+        {
+            Ok(())
+        } else {
+            Err(HubError::Agent(AgentError::Unsupported(
+                "This Gateway needs the Shepherd settings update".into(),
+            )))
+        }
+    }
+}
+
 impl SessionHub for RemoteHub {
     fn orchestration(&self, request: super::OrchestrationRequest) -> HubFuture<'_, Value> {
         Box::pin(async move {
@@ -893,85 +950,22 @@ impl SessionHub for RemoteHub {
                             obj.remove("shepherd_pool");
                         }
                     }
-                    self.call(Method::POST, &["api", "orchestrations"], &[], Some(body))
-                        .await
-                }
-                super::OrchestrationRequest::AuditStart(mut body) => {
-                    if !self.has_capability("agent_orchestration_audit_v1").await? {
-                        return Err(HubError::Agent(AgentError::Unsupported(
-                            "This Gateway needs the on-demand code audit update".into(),
-                        )));
-                    }
                     if !self
-                        .has_capability("shepherd_orchestration_v2")
+                        .has_capability("agent_orchestration_settings_v1")
                         .await
                         .unwrap_or(false)
                     {
+                        // A gateway that keeps no pools of its own gets
+                        // only the ones that name an agent.
                         if let Some(obj) = body.as_object_mut() {
-                            obj.remove("shepherd_pool");
+                            obj.retain(|key, value| {
+                                !(matches!(key.as_str(), "shepherd_pool" | "agent_pool")
+                                    && value.as_array().is_some_and(Vec::is_empty))
+                            });
                         }
                     }
-                    self.call(
-                        Method::POST,
-                        &["api", "orchestrations", "audit"],
-                        &[],
-                        Some(body),
-                    )
-                    .await
-                }
-                super::OrchestrationRequest::TriggerReview {
-                    run,
-                    reviewer,
-                    scope,
-                    focus,
-                } => {
-                    if !self.has_capability("agent_orchestration_audit_v1").await? {
-                        return Err(HubError::Agent(AgentError::Unsupported(
-                            "This Gateway needs the on-demand code audit update".into(),
-                        )));
-                    }
-                    let mut map = serde_json::Map::new();
-                    if let Some(rev) = reviewer {
-                        map.insert("reviewer".into(), rev);
-                    }
-                    if let Some(sc) = scope.filter(|s| !s.trim().is_empty()) {
-                        map.insert("scope".into(), json!(sc));
-                    }
-                    if let Some(fc) = focus.filter(|s| !s.trim().is_empty()) {
-                        map.insert("focus".into(), json!(fc));
-                    }
-                    self.call(
-                        Method::POST,
-                        &["api", "orchestrations", &run, "review"],
-                        &[],
-                        Some(Value::Object(map)),
-                    )
-                    .await
-                }
-                super::OrchestrationRequest::AskAdvisor {
-                    run,
-                    question,
-                    agent,
-                } => {
-                    if !self.has_capability("agent_orchestration_router_v1").await? {
-                        return Err(HubError::Agent(AgentError::Unsupported(
-                            "This Gateway needs the intelligent orchestration router update".into(),
-                        )));
-                    }
-                    let mut map = serde_json::Map::new();
-                    if let Some(q) = question.filter(|q| !q.trim().is_empty()) {
-                        map.insert("question".into(), json!(q));
-                    }
-                    if let Some(a) = agent.filter(|a| !a.trim().is_empty()) {
-                        map.insert("agent".into(), json!(a));
-                    }
-                    self.call(
-                        Method::POST,
-                        &["api", "orchestrations", &run, "advisor"],
-                        &[],
-                        Some(Value::Object(map)),
-                    )
-                    .await
+                    self.call(Method::POST, &["api", "orchestrations"], &[], Some(body))
+                        .await
                 }
                 super::OrchestrationRequest::Approve(id) => {
                     self.call(
@@ -1008,18 +1002,46 @@ impl SessionHub for RemoteHub {
                     .await
                 }
                 super::OrchestrationRequest::Cancel(id) => {
-                    self.call(
-                        Method::POST,
-                        &["api", "orchestrations", &id, "cancel"],
-                        &[],
-                        None,
-                    )
-                    .await
+                    let segments = ["api", "orchestrations", &id, "cancel"];
+                    let (status, json, text) = self
+                        .call_raw_json(Method::POST, &segments, &[], None)
+                        .await?;
+                    if status == 202 {
+                        Ok(json!({ "queued": json }))
+                    } else if (200..300).contains(&status) {
+                        Ok(json)
+                    } else {
+                        Err(map_error(status, &json, "", &text))
+                    }
                 }
                 super::OrchestrationRequest::CancelTask { run, task } => {
                     self.cancel_task(&task).await?;
                     self.call(Method::GET, &["api", "orchestrations", &run], &[], None)
                         .await
+                }
+                super::OrchestrationRequest::SettingsRead => {
+                    self.require_settings().await?;
+                    self.call(
+                        Method::GET,
+                        &["api", "orchestrations", "settings"],
+                        &[],
+                        None,
+                    )
+                    .await
+                }
+                super::OrchestrationRequest::SettingsWrite(body) => {
+                    self.require_settings().await?;
+                    let segments = ["api", "orchestrations", "settings"];
+                    let (status, json, text) = self
+                        .call_raw_json(Method::PUT, &segments, &[], Some(body))
+                        .await?;
+                    if (200..300).contains(&status) {
+                        Ok(json)
+                    } else if status == 409 {
+                        Ok(json!({ "conflict": json }))
+                    } else {
+                        Err(map_error(status, &json, "", &text))
+                    }
                 }
             }
         })
@@ -1447,6 +1469,10 @@ impl SessionHub for RemoteHub {
 
     fn link(&self) -> Option<tokio::sync::watch::Receiver<Option<String>>> {
         Some(self.link.subscribe())
+    }
+
+    fn kick(&self) {
+        self.kick.notify_one();
     }
 
     fn search<'a>(&'a self, query: &'a SearchQuery) -> HubFuture<'a, SearchPage> {
@@ -3055,6 +3081,13 @@ impl SessionHub for RemoteHub {
     fn task_events(&self) -> Option<broadcast::Receiver<TaskHubEvent>> {
         Some(self.task_events.subscribe())
     }
+
+    fn orchestration_feed(&self) -> Option<OrchestrationFeed> {
+        Some(OrchestrationFeed {
+            live: self.orchestration_live.subscribe(),
+            events: self.orchestration_events.subscribe(),
+        })
+    }
 }
 
 /// The file a `files.present` answer offers.
@@ -3262,7 +3295,7 @@ impl RemoteHub {
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect();
-        *self.capabilities.lock().await = Some((std::time::Instant::now(), capabilities.clone()));
+        self.remember_capabilities(capabilities.clone());
 
         let supports_remote_update = capabilities
             .iter()
@@ -3870,10 +3903,17 @@ async fn event_socket_with_timings(
             return;
         };
         let started = tokio::time::Instant::now();
-        let why = match run_socket(hub, &mut shutdown, timings).await {
-            Ok(()) => {
+        let kick = hub.kick.clone();
+        let ended = run_socket(hub, &mut shutdown, timings).await;
+        let woke = matches!(ended, Ok(SocketEnd::Woke));
+        let why = match ended {
+            Ok(SocketEnd::Closed) => {
                 tracing::info!("event socket closed");
                 "the gateway closed the connection".to_string()
+            }
+            Ok(SocketEnd::Woke) => {
+                tracing::info!("event socket: the computer slept; reconnecting");
+                "the computer was asleep".to_string()
             }
             Err(why) => {
                 tracing::warn!("event socket: {why}");
@@ -3885,20 +3925,77 @@ async fn event_socket_with_timings(
         }
         if let Some(hub) = weak.upgrade() {
             hub.link.send_replace(Some(why));
+            // Runs are read through the list until a socket subscribes again.
+            if hub.orchestration_live.send_if_modified(std::mem::take) {
+                let _ = hub.orchestration_events.send(OrchestrationHubEvent::Resync);
+            }
             // A restarted local gateway answers to a new token.
             hub.refresh_local_token();
         } else {
             return;
         }
 
+        if woke {
+            // Whatever the socket missed while asleep is read after this
+            // reconnect; waiting would only delay it.
+            backoff = backoff_start;
+            continue;
+        }
         if started.elapsed() > Duration::from_secs(30) {
             backoff = backoff_start;
         }
         tokio::select! {
             _ = shutdown.changed() => return,
             _ = tokio::time::sleep(backoff) => {}
+            _ = kick.notified() => {}
+            _ = wake() => {
+                backoff = backoff_start;
+                continue;
+            }
         }
         backoff = (backoff * 2).min(BACKOFF_MAX);
+    }
+}
+
+/// How a connected event socket ended without an error.
+#[derive(Debug, PartialEq)]
+enum SocketEnd {
+    /// The gateway closed it, or the hub is shutting down.
+    Closed,
+    /// The machine slept: the socket is probably dead, and what it missed
+    /// must be read again.
+    Woke,
+}
+
+/// Whether the machine slept between two clock readings: the wall clock
+/// (`wall`, `None` when it went backwards) moved more than [`WAKE_JUMP`]
+/// beyond the monotonic clock, which does not count time asleep.
+fn slept(wall: Option<Duration>, monotonic: Duration) -> bool {
+    wall.is_some_and(|wall| wall > monotonic + WAKE_JUMP)
+}
+
+/// Returns once the machine has slept, checking every [`WAKE_CHECK_EVERY`].
+async fn wake() {
+    let mut checked = (std::time::SystemTime::now(), std::time::Instant::now());
+    loop {
+        tokio::time::sleep(WAKE_CHECK_EVERY).await;
+        let now = (std::time::SystemTime::now(), std::time::Instant::now());
+        if slept(
+            now.0.duration_since(checked.0).ok(),
+            now.1.duration_since(checked.1),
+        ) {
+            return;
+        }
+        checked = now;
+    }
+}
+
+/// Aborts its task when dropped.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -3906,7 +4003,7 @@ async fn run_socket(
     hub: Arc<RemoteHub>,
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
     timings: SocketTimings,
-) -> Result<(), String> {
+) -> Result<SocketEnd, String> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
     use tokio_tungstenite::tungstenite::Message;
 
@@ -3922,6 +4019,19 @@ async fn run_socket(
         .as_str()
         .into_client_request()
         .map_err(|e| e.to_string())?;
+
+    // A gateway upgrade may add optional APIs while the desktop stays open,
+    // so every connect reads them again, alongside the handshake.
+    let mut capabilities = Some(AbortOnDrop(tokio::spawn({
+        let hub = hub.clone();
+        async move {
+            tokio::time::timeout(CONNECT_CAPABILITIES_TIMEOUT, hub.read_capabilities())
+                .await
+                .is_ok_and(|read| {
+                    read.is_ok_and(|list| list.iter().any(|c| c == ORCHESTRATION_EVENTS_CAPABILITY))
+                })
+        }
+    })));
 
     let mut nonce = None;
     if let (Some(material), Some(device_id)) = (&hub.material, &hub.device_id) {
@@ -3981,7 +4091,7 @@ async fn run_socket(
     let mut codec: Option<WsClientCodec> = None;
     if let (Some(material), Some(request_nonce)) = (&hub.material, nonce) {
         let first_msg = tokio::select! {
-            _ = shutdown.changed() => return Ok(()),
+            _ = shutdown.changed() => return Ok(SocketEnd::Closed),
             res = tokio::time::timeout(Duration::from_secs(10), socket.next()) => res
                 .map_err(|_| "event socket hello timed out".to_string())?
                 .ok_or_else(|| "socket closed before hello".to_string())?
@@ -3993,30 +4103,21 @@ async fn run_socket(
         };
         let first_val: Value =
             serde_json::from_str(&first_text).map_err(|e| format!("invalid hello json: {e}"))?;
-        let (mut client_codec, _hello) =
+        let (client_codec, _hello) =
             WsClientCodec::open_first(&first_val, material, "GET /api/ws", &request_nonce)
                 .map_err(|e| format!("hello open failed: {e}"))?;
-        let sub = client_codec
-            .seal(r#"{"t":"subscribe_all"}"#)
-            .map_err(|e| format!("seal subscribe: {e}"))?;
-        tokio::time::timeout(timings.write_timeout, socket.send(Message::text(sub)))
-            .await
-            .map_err(|_| "event socket subscribe timed out".to_string())?
-            .map_err(|e| e.to_string())?;
         codec = Some(client_codec);
-    } else {
-        tokio::time::timeout(
-            timings.write_timeout,
-            socket.send(Message::text(r#"{"t":"subscribe_all"}"#)),
-        )
-        .await
-        .map_err(|_| "event socket subscribe timed out".to_string())?
-        .map_err(|e| e.to_string())?;
     }
+    send_sealed(
+        &mut socket,
+        codec.as_mut(),
+        r#"{"t":"subscribe_all"}"#,
+        timings.write_timeout,
+    )
+    .await
+    .map_err(|e| format!("event socket subscribe: {e}"))?;
 
     tracing::info!("event socket connected");
-    // A Gateway upgrade may add optional APIs while Desktop stays open.
-    *hub.capabilities.lock().await = None;
     hub.link.send_replace(None);
     // Also catch up the first connection: initial HTTP reads may have finished
     // before the event subscription, or failed while the gateway was offline.
@@ -4025,6 +4126,8 @@ async fn run_socket(
         reason: "connected".into(),
     });
     let _ = hub.task_events.send(TaskHubEvent::Resync);
+    let _ = hub.orchestration_events.send(OrchestrationHubEvent::Resync);
+    let kick = hub.kick.clone();
     // A connected socket must not keep an abandoned computer alive forever.
     // Dropping the last owner closes shutdown and releases this socket.
     let weak = Arc::downgrade(&hub);
@@ -4032,6 +4135,12 @@ async fn run_socket(
 
     let mut last_rx = tokio::time::Instant::now();
     let mut pinged = false;
+    let mut wake_check = tokio::time::interval_at(
+        tokio::time::Instant::now() + WAKE_CHECK_EVERY,
+        WAKE_CHECK_EVERY,
+    );
+    wake_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut checked = (std::time::SystemTime::now(), std::time::Instant::now());
 
     loop {
         let deadline = last_rx
@@ -4040,31 +4149,55 @@ async fn run_socket(
             } else {
                 timings.ping_after
             };
-        tokio::select! {
+        let ping_now = tokio::select! {
             _ = shutdown.changed() => {
                 let _ = tokio::time::timeout(Duration::from_secs(2), socket.close(None)).await;
-                return Ok(());
+                return Ok(SocketEnd::Closed);
             }
+            live = async {
+                match capabilities.as_mut() {
+                    Some(read) => (&mut read.0).await.unwrap_or(false),
+                    None => std::future::pending().await,
+                }
+            } => {
+                capabilities = None;
+                if live {
+                    send_sealed(
+                        &mut socket,
+                        codec.as_mut(),
+                        r#"{"t":"subscribe_orchestrations"}"#,
+                        timings.write_timeout,
+                    )
+                    .await
+                    .map_err(|e| format!("event socket subscribe: {e}"))?;
+                    // Live before any further frame is read: the gateway
+                    // acknowledges the subscription with a run resync, which
+                    // re-reads the flag.
+                    if let Some(hub) = weak.upgrade() {
+                        hub.orchestration_live.send_replace(true);
+                    }
+                }
+                continue;
+            }
+            _ = wake_check.tick() => {
+                let now = (std::time::SystemTime::now(), std::time::Instant::now());
+                let wall = now.0.duration_since(checked.0).ok();
+                if slept(wall, now.1.duration_since(checked.1)) {
+                    return Ok(SocketEnd::Woke);
+                }
+                checked = now;
+                continue;
+            }
+            _ = kick.notified() => !pinged,
             _ = tokio::time::sleep_until(deadline) => {
                 if pinged {
                     return Err("event socket timed out".to_string());
                 }
-                let ping_wire = if let Some(c) = codec.as_mut() {
-                    c.seal(r#"{"t":"ping"}"#)
-                        .map_err(|e| format!("seal ping: {e}"))?
-                } else {
-                    r#"{"t":"ping"}"#.to_string()
-                };
-                tokio::time::timeout(timings.write_timeout, socket.send(Message::text(ping_wire)))
-                    .await
-                    .map_err(|_| "event socket ping timed out".to_string())?
-                    .map_err(|e| format!("event socket ping failed: {e}"))?;
-                last_rx = tokio::time::Instant::now();
-                pinged = true;
+                true
             }
             item = socket.next() => {
                 let Some(message) = item else {
-                    return Ok(());
+                    return Ok(SocketEnd::Closed);
                 };
                 let msg = message.map_err(|e| e.to_string())?;
                 last_rx = tokio::time::Instant::now();
@@ -4079,7 +4212,7 @@ async fn run_socket(
                             text.to_string()
                         }
                     }
-                    Message::Close(_) => return Ok(()),
+                    Message::Close(_) => return Ok(SocketEnd::Closed),
                     Message::Ping(payload) => {
                         tokio::time::timeout(timings.write_timeout, socket.send(Message::Pong(payload)))
                             .await
@@ -4101,29 +4234,77 @@ async fn run_socket(
                             let _ = hub.task_events.send(event);
                         }
                     }
+                    Some(Frame::Orchestration(event)) => {
+                        if let Some(hub) = weak.upgrade() {
+                            let _ = hub.orchestration_events.send(event);
+                        }
+                    }
                     Some(Frame::Error(code)) => {
                         return Err(format!("gateway socket error: {code}"));
                     }
                     None => {}
                 }
+                false
             }
+        };
+        if ping_now {
+            send_sealed(
+                &mut socket,
+                codec.as_mut(),
+                r#"{"t":"ping"}"#,
+                timings.write_timeout,
+            )
+            .await
+            .map_err(|e| format!("event socket ping: {e}"))?;
+            last_rx = tokio::time::Instant::now();
+            pinged = true;
         }
     }
 }
 
-/// What one server frame carries: a session event, a task change, or a fatal error.
+/// Send `text` on the event socket, sealed when the connection is encrypted.
+async fn send_sealed<S>(
+    socket: &mut S,
+    codec: Option<&mut WsClientCodec>,
+    text: &str,
+    write_timeout: Duration,
+) -> Result<(), String>
+where
+    S: futures::Sink<
+            tokio_tungstenite::tungstenite::Message,
+            Error = tokio_tungstenite::tungstenite::Error,
+        > + Unpin,
+{
+    let wire = match codec {
+        Some(c) => c.seal(text).map_err(|e| format!("seal: {e}"))?,
+        None => text.to_string(),
+    };
+    tokio::time::timeout(
+        write_timeout,
+        socket.send(tokio_tungstenite::tungstenite::Message::text(wire)),
+    )
+    .await
+    .map_err(|_| "timed out".to_string())?
+    .map_err(|e| e.to_string())
+}
+
+/// What one server frame carries: a session event, a task change, a run
+/// change, or a fatal error.
 #[derive(Debug, PartialEq)]
 enum Frame {
     Agent(Box<AgentDomainEvent>),
     Task(TaskHubEvent),
+    Orchestration(OrchestrationHubEvent),
     Error(String),
 }
 
 /// One server frame. `event` frames carry the event's own JSON in `data`: a
 /// session event, or -- named `task.updated` / `task.deleted` -- the task as
-/// `GET /api/tasks` shows it. `resync` asks for a re-read, of the tasks when
-/// it says `tasks: true`. `error` ends the connection so it reconnects cleanly.
-/// Everything else (hello, subscribed, pong) is neither's.
+/// `GET /api/tasks` shows it. `orchestration` frames carry one run as
+/// `GET /api/orchestrations/{id}` shows it, in `data.view`. `resync` asks for
+/// a re-read, of the tasks when it says `tasks: true`, of the runs when it
+/// says `orchestrations: true`. `error` ends the connection so it reconnects
+/// cleanly. Everything else (hello, subscribed, pong) is neither's.
 fn parse_frame(text: &str) -> Option<Frame> {
     let frame: Value = serde_json::from_str(text).ok()?;
     match frame.get("t")?.as_str()? {
@@ -4137,8 +4318,22 @@ fn parse_frame(text: &str) -> Option<Frame> {
                 None
             }
         },
+        "orchestration" => {
+            let data = frame.get("data")?;
+            let event = match frame_event_name(&frame)? {
+                "orchestration.updated" => {
+                    OrchestrationHubEvent::Updated(Box::new(data.get("view")?.clone()))
+                }
+                "orchestration.settings" => OrchestrationHubEvent::Settings(Box::new(data.clone())),
+                _ => return None,
+            };
+            Some(Frame::Orchestration(event))
+        }
         "resync" if frame.get("tasks").and_then(Value::as_bool) == Some(true) => {
             Some(Frame::Task(TaskHubEvent::Resync))
+        }
+        "resync" if frame.get("orchestrations").and_then(Value::as_bool) == Some(true) => {
+            Some(Frame::Orchestration(OrchestrationHubEvent::Resync))
         }
         "resync" => Some(Frame::Agent(Box::new(AgentDomainEvent::Resync {
             asid: AgentSessionId(frame.get("asid")?.as_str()?.to_string()),
@@ -4248,45 +4443,121 @@ fn is_remote_or_local_absolute(path: &str) -> bool {
 mod tests {
     use super::*;
 
-    async fn accept_subscription(
-        listener: &tokio::net::TcpListener,
-    ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
-        let (tcp, _) = listener.accept().await.unwrap();
-        let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
-        let sub = socket.next().await.unwrap().unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(sub.to_text().unwrap()).unwrap(),
-            json!({"t":"subscribe_all"})
-        );
-        socket
+    type Socket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+    /// A gateway on a local port. Capability reads (`GET /api/meta`) are
+    /// answered once `declared` holds the list; event sockets go to the test.
+    struct FakeGateway {
+        url: String,
+        sockets: tokio::sync::mpsc::UnboundedReceiver<tokio::net::TcpStream>,
+        declared: tokio::sync::watch::Sender<Option<Vec<String>>>,
     }
 
-    fn connect_fixture(listener: &tokio::net::TcpListener) -> Arc<RemoteHub> {
-        RemoteHub::start(LocalGateway {
-            url: format!("http://{}", listener.local_addr().unwrap()),
-            token: "isolated-test".into(),
-            device_id: None,
-            transport_key: None,
-        })
-        .unwrap()
+    impl FakeGateway {
+        async fn start(declared: Option<&[&str]>) -> Self {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let (to_test, sockets) = tokio::sync::mpsc::unbounded_channel();
+            let (declared, answers) = tokio::sync::watch::channel(
+                declared.map(|list| list.iter().map(|c| c.to_string()).collect()),
+            );
+            tokio::spawn(async move {
+                while let Ok((mut tcp, _)) = listener.accept().await {
+                    let to_test = to_test.clone();
+                    let mut answers = answers.clone();
+                    tokio::spawn(async move {
+                        let mut head = [0u8; 16];
+                        loop {
+                            match tcp.peek(&mut head).await {
+                                Ok(n) if n >= head.len() => break,
+                                Ok(0) | Err(_) => return,
+                                Ok(_) => tokio::task::yield_now().await,
+                            }
+                        }
+                        if !head.starts_with(b"GET /api/meta") {
+                            let _ = to_test.send(tcp);
+                            return;
+                        }
+                        let mut request = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match tcp.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => request.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        let Ok(list) = answers.wait_for(Option::is_some).await.map(|l| l.clone())
+                        else {
+                            return;
+                        };
+                        let body = json!({ "capabilities": list }).to_string();
+                        let _ = tcp
+                            .write_all(
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                    });
+                }
+            });
+            Self {
+                url,
+                sockets,
+                declared,
+            }
+        }
+
+        /// A gateway that declares no capabilities.
+        async fn plain() -> Self {
+            Self::start(Some(&[])).await
+        }
+
+        fn gateway(&self) -> LocalGateway {
+            LocalGateway {
+                url: self.url.clone(),
+                token: "isolated-test".into(),
+                device_id: None,
+                transport_key: None,
+            }
+        }
+
+        fn hub(&self) -> Arc<RemoteHub> {
+            RemoteHub::start(self.gateway()).unwrap()
+        }
+
+        /// The next event socket, after its `subscribe_all`.
+        async fn subscription(&mut self) -> Socket {
+            let tcp = self.sockets.recv().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let sub = socket.next().await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(sub.to_text().unwrap()).unwrap(),
+                json!({"t":"subscribe_all"})
+            );
+            socket
+        }
     }
 
     #[tokio::test]
     async fn saved_remote_computer_reopens_its_connection_before_reading_sessions() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut gateway = FakeGateway::plain().await;
             let mut config = crate::config::DesktopConfig {
                 current_computer: "qa-remote".into(),
                 ..Default::default()
             };
             config.computers.insert("qa-remote".into(), crate::config::ComputerProfile {
-                url: Some(format!("http://{}", listener.local_addr().unwrap())),
+                url: Some(gateway.url.clone()),
                 token: Some("isolated-test".into()),
                 ..Default::default()
             });
             let hub = crate::configured_remote_hub(&config).unwrap().expect("saved remote selected");
             let mut events = hub.events();
-            let mut socket = accept_subscription(&listener).await;
+            let mut socket = gateway.subscription().await;
             assert!(matches!(events.recv().await.unwrap(), AgentDomainEvent::Resync { .. }));
             socket.send(tokio_tungstenite::tungstenite::Message::text(
                 json!({"t":"event","event":"agent.permission.resolved","data":{
@@ -4298,25 +4569,172 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_socket_connects_before_the_capability_read_and_subscribes_to_runs_once_declared() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // The capability read is held: the socket still connects and
+            // resyncs, with runs not live.
+            let mut gateway = FakeGateway::start(None).await;
+            let hub = gateway.hub();
+            let mut events = hub.events();
+            let mut feed = hub.orchestration_feed().unwrap();
+            let mut socket = gateway.subscription().await;
+            assert!(matches!(
+                events.recv().await.unwrap(),
+                AgentDomainEvent::Resync { .. }
+            ));
+            assert_eq!(
+                feed.events.recv().await.unwrap(),
+                OrchestrationHubEvent::Resync
+            );
+            assert!(!*feed.live.borrow_and_update());
+
+            // Declared: the next frame asks for runs, and the feed is live
+            // by the time the gateway's acknowledging resync arrives.
+            gateway
+                .declared
+                .send_replace(Some(vec!["agent_orchestration_events_v1".into()]));
+            let second = socket.next().await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(second.to_text().unwrap()).unwrap(),
+                json!({"t":"subscribe_orchestrations"})
+            );
+            socket
+                .send(tokio_tungstenite::tungstenite::Message::text(
+                    r#"{"t":"resync","asid":"","orchestrations":true}"#,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                feed.events.recv().await.unwrap(),
+                OrchestrationHubEvent::Resync
+            );
+            assert!(*feed.live.borrow_and_update());
+
+            // Not declared: no such frame, and the feed is not live.
+            let mut gateway = FakeGateway::plain().await;
+            let hub = gateway.hub();
+            let feed = hub.orchestration_feed().unwrap();
+            let mut socket = gateway.subscription().await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), socket.next())
+                    .await
+                    .is_err(),
+                "no frame follows subscribe_all"
+            );
+            assert!(!*feed.live.borrow());
+        })
+        .await
+        .expect("both subscriptions settle within the budget");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_socket_stops_runs_arriving_live_until_it_subscribes_again() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut gateway = FakeGateway::start(Some(&["agent_orchestration_events_v1"])).await;
+            let hub = gateway.hub();
+            let mut feed = hub.orchestration_feed().unwrap();
+            let socket = gateway.subscription().await;
+            while !*feed.live.borrow_and_update() {
+                feed.live.changed().await.unwrap();
+            }
+            while feed.events.try_recv().is_ok() {}
+
+            drop(socket);
+            feed.live.changed().await.unwrap();
+            assert!(
+                !*feed.live.borrow_and_update(),
+                "runs are polled while the socket is down"
+            );
+            assert_eq!(
+                feed.events.recv().await.unwrap(),
+                OrchestrationHubEvent::Resync
+            );
+
+            let _socket = gateway.subscription().await;
+            while !*feed.live.borrow_and_update() {
+                feed.live.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("the live flag follows the socket");
+    }
+
+    #[tokio::test]
+    async fn a_kick_pings_a_connected_socket_and_keeps_it() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut gateway = FakeGateway::plain().await;
+            let hub = gateway.hub();
+            let mut events = hub.events();
+            let mut socket = gateway.subscription().await;
+            assert!(matches!(
+                events.recv().await.unwrap(),
+                AgentDomainEvent::Resync { .. }
+            ));
+
+            hub.kick();
+            let ping = socket.next().await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(ping.to_text().unwrap()).unwrap(),
+                json!({"t":"ping"})
+            );
+            socket
+                .send(tokio_tungstenite::tungstenite::Message::text(
+                    r#"{"t":"pong"}"#,
+                ))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(gateway.sockets.try_recv().is_err(), "no second connection");
+            socket
+                .send(tokio_tungstenite::tungstenite::Message::text(
+                    json!({"t":"event","event":"agent.permission.resolved","data":{
+                        "type":"agent.permission.resolved","asid":"kept","request_id":"r","seq":1
+                    }})
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+            assert!(matches!(
+                events.recv().await.unwrap(),
+                AgentDomainEvent::PermissionResolved { asid, .. } if asid.0 == "kept"
+            ));
+        })
+        .await
+        .expect("the kicked socket answers and stays");
+    }
+
+    #[test]
+    fn a_wall_clock_far_ahead_of_the_monotonic_clock_means_the_machine_slept() {
+        let secs = Duration::from_secs;
+        assert!(!slept(Some(secs(3)), secs(3)), "awake");
+        assert!(!slept(Some(secs(12)), secs(3)), "a small clock adjustment");
+        assert!(slept(Some(secs(600)), secs(3)), "ten minutes asleep");
+        assert!(!slept(None, secs(3)), "the wall clock went backwards");
+    }
+
+    #[tokio::test]
     async fn socket_reconnect_resyncs_then_delivers_and_releases_abandoned_hub() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let hub = connect_fixture(&listener);
+            let mut gateway = FakeGateway::plain().await;
+            let hub = gateway.hub();
             let mut events = hub.events();
             let mut tasks = hub.task_events().unwrap();
+            let mut runs = hub.orchestration_feed().unwrap().events;
             let mut link = hub.link().unwrap();
-            let socket = accept_subscription(&listener).await;
+            let socket = gateway.subscription().await;
             assert!(matches!(events.recv().await.unwrap(), AgentDomainEvent::Resync { asid, .. } if asid.0.is_empty()));
             assert_eq!(tasks.recv().await.unwrap(), TaskHubEvent::Resync);
+            assert_eq!(runs.recv().await.unwrap(), OrchestrationHubEvent::Resync);
             link.borrow_and_update();
             drop(socket);
             loop {
                 link.changed().await.unwrap();
                 if link.borrow_and_update().is_some() { break; }
             }
-            let mut socket = accept_subscription(&listener).await;
+            let mut socket = gateway.subscription().await;
             assert!(matches!(events.recv().await.unwrap(), AgentDomainEvent::Resync { .. }));
             assert_eq!(tasks.recv().await.unwrap(), TaskHubEvent::Resync);
+            assert_eq!(runs.recv().await.unwrap(), OrchestrationHubEvent::Resync);
             assert!(link.borrow().is_none());
             socket.send(tokio_tungstenite::tungstenite::Message::text(
                 json!({"t":"event","event":"agent.permission.resolved","data":{
@@ -4326,7 +4744,10 @@ mod tests {
             assert!(matches!(events.recv().await.unwrap(), AgentDomainEvent::PermissionResolved { asid, .. } if asid.0 == "isolated-session"));
             let weak = Arc::downgrade(&hub);
             drop(hub);
-            assert!(weak.upgrade().is_none(), "an idle socket must not own its hub");
+            // The capability read made beside the connect holds the hub until it answers.
+            while weak.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             // The peer observes a close rather than a leaked connection.
             assert!(matches!(socket.next().await, Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | None));
         }).await.expect("reconnect and cleanup complete within the budget");
@@ -4335,15 +4756,15 @@ mod tests {
     #[tokio::test]
     async fn switching_computers_moves_existing_link_subscription() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let first = connect_fixture(&a);
+            let mut a = FakeGateway::plain().await;
+            let mut b = FakeGateway::plain().await;
+            let first = a.hub();
             let first_weak = Arc::downgrade(&first);
             let hub = super::super::DynamicHub::new(first);
             let mut link = hub.link().unwrap();
-            let _socket_a = accept_subscription(&a).await;
-            let second = connect_fixture(&b);
-            let socket_b = accept_subscription(&b).await;
+            let _socket_a = a.subscription().await;
+            let second = b.hub();
+            let socket_b = b.subscription().await;
             hub.switch(second);
             link.borrow_and_update();
             drop(socket_b);
@@ -4353,8 +4774,10 @@ mod tests {
                     break;
                 }
             }
-            assert!(first_weak.upgrade().is_none());
-            let _socket_b = accept_subscription(&b).await;
+            while first_weak.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let _socket_b = b.subscription().await;
             loop {
                 link.changed().await.unwrap();
                 if link.borrow_and_update().is_none() {
@@ -4461,6 +4884,266 @@ mod tests {
             };
             assert_eq!(got, want, "{frame}");
         }
+    }
+
+    #[test]
+    fn an_orchestration_frame_is_parsed_with_its_view() {
+        let view = json!({
+            "run": {"id": "o_abc", "rev": 7, "state": {"mao_phase": "reviewing"}},
+            "rev": 7,
+            "attention": {"state": "working", "line": "Reviewing round 1", "actions": ["cancel"]},
+            "subtasks": []
+        });
+        let frame = json!({
+            "t": "orchestration",
+            "seq": 7,
+            "event": "orchestration.updated",
+            "data": {"run_id": "o_abc", "rev": 7, "view": view}
+        });
+        assert_eq!(
+            parse_frame(&frame.to_string()),
+            Some(Frame::Orchestration(OrchestrationHubEvent::Updated(
+                Box::new(view)
+            )))
+        );
+        assert_eq!(
+            parse_frame(r#"{"t":"resync","asid":"","orchestrations":true}"#),
+            Some(Frame::Orchestration(OrchestrationHubEvent::Resync))
+        );
+    }
+
+    #[test]
+    fn an_orchestration_settings_frame_carries_the_settings_and_unknown_events_are_ignored() {
+        let settings = json!({
+            "rev": 4,
+            "enabled": true,
+            "shepherd_pool": [{"agent": "codex", "model": "openai/gpt-6", "variant": "high"}],
+            "agent_pool": []
+        });
+        let frame = json!({
+            "t": "orchestration",
+            "seq": 4,
+            "event": "orchestration.settings",
+            "data": settings
+        });
+        assert_eq!(
+            parse_frame(&frame.to_string()),
+            Some(Frame::Orchestration(OrchestrationHubEvent::Settings(
+                Box::new(settings)
+            )))
+        );
+        let unknown = json!({
+            "t": "orchestration",
+            "seq": 5,
+            "event": "orchestration.archived",
+            "data": {"run_id": "o_abc", "view": {"id": "o_abc"}}
+        });
+        assert_eq!(parse_frame(&unknown.to_string()), None);
+    }
+
+    /// Answer `answers.len()` HTTP requests on `listener`, one per
+    /// connection, each with the next `(status, body)`; hands back the
+    /// request lines and bodies received.
+    async fn answer_http(
+        listener: tokio::net::TcpListener,
+        answers: Vec<(u16, Value)>,
+    ) -> Vec<(String, String)> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut seen = Vec::new();
+        for (status, body) in answers {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let (head_len, content_len) = loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&raw[..at]).to_ascii_lowercase();
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    break (at + 4, len);
+                }
+            };
+            while raw.len() < head_len + content_len {
+                let n = stream.read(&mut chunk).await.unwrap();
+                raw.extend_from_slice(&chunk[..n]);
+            }
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let line = text.lines().next().unwrap_or_default().to_string();
+            seen.push((line, text[head_len..].to_string()));
+            let body = body.to_string();
+            let reply = format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        }
+        seen
+    }
+
+    fn settings_client(listener: &tokio::net::TcpListener) -> crate::hub::ConnectionContext {
+        let hub = RemoteHub::client(
+            LocalGateway {
+                url: format!("http://{}", listener.local_addr().unwrap()),
+                token: "test-token".into(),
+                device_id: None,
+                transport_key: None,
+            },
+            reqwest::redirect::Policy::default(),
+        )
+        .unwrap();
+        crate::hub::ConnectionContext {
+            computer: "mini".into(),
+            generation: 1,
+            hub,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_orchestration_settings_write_answers_with_the_stored_settings() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctx = settings_client(&listener);
+        let stored = json!({"rev": 7, "enabled": true, "shepherd_pool": [], "agent_pool": []});
+        let server = tokio::spawn(answer_http(
+            listener,
+            vec![
+                (
+                    200,
+                    json!({"capabilities": [
+                        "agent_orchestration_preview_v1",
+                        "agent_orchestration_settings_v1"
+                    ]}),
+                ),
+                (409, stored.clone()),
+                (400, json!({"error": "pool too long"})),
+            ],
+        ));
+        let write = json!({"enabled": false, "base_rev": 6});
+        let answer = ctx
+            .clone()
+            .scope(
+                ctx.hub
+                    .orchestration(crate::hub::OrchestrationRequest::SettingsWrite(
+                        write.clone(),
+                    )),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer, json!({ "conflict": stored }));
+        let invalid = ctx
+            .clone()
+            .scope(
+                ctx.hub
+                    .orchestration(crate::hub::OrchestrationRequest::SettingsWrite(json!({}))),
+            )
+            .await;
+        assert!(invalid.is_err());
+        let seen = server.await.unwrap();
+        assert!(seen[1].0.starts_with("PUT /api/orchestrations/settings "));
+        assert_eq!(serde_json::from_str::<Value>(&seen[1].1).unwrap(), write);
+    }
+
+    #[tokio::test]
+    async fn a_queued_cancel_answers_with_the_stored_run_set_apart() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctx = settings_client(&listener);
+        let stored = json!({"run": {"id": "o_1", "rev": 4}, "rev": 4});
+        let cancelled = json!({"run": {"id": "o_1", "rev": 5}, "rev": 5});
+        let server = tokio::spawn(answer_http(
+            listener,
+            vec![
+                (
+                    200,
+                    json!({"capabilities": ["agent_orchestration_preview_v1"]}),
+                ),
+                (202, stored.clone()),
+                (200, cancelled.clone()),
+            ],
+        ));
+        let cancel = || {
+            ctx.clone().scope(
+                ctx.hub
+                    .orchestration(crate::hub::OrchestrationRequest::Cancel("o_1".into())),
+            )
+        };
+        assert_eq!(cancel().await.unwrap(), json!({ "queued": stored }));
+        assert_eq!(cancel().await.unwrap(), cancelled);
+        let seen = server.await.unwrap();
+        assert!(seen[1]
+            .0
+            .starts_with("POST /api/orchestrations/o_1/cancel "));
+    }
+
+    #[tokio::test]
+    async fn empty_start_pools_reach_only_a_gateway_that_keeps_pools() {
+        let start = json!({
+            "goal": "Fix it",
+            "shepherd_pool": [],
+            "agent_pool": [{"agent": "codex"}],
+        });
+        let mut sent = Vec::new();
+        for settings in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ctx = settings_client(&listener);
+            let mut capabilities = vec![
+                "agent_orchestration_preview_v1",
+                "agent_orchestration_pool_v1",
+                "shepherd_orchestration_v2",
+            ];
+            if settings {
+                capabilities.push("agent_orchestration_settings_v1");
+            }
+            let server = tokio::spawn(answer_http(
+                listener,
+                vec![
+                    (200, json!({ "capabilities": capabilities })),
+                    (200, json!({})),
+                ],
+            ));
+            ctx.clone()
+                .scope(
+                    ctx.hub
+                        .orchestration(crate::hub::OrchestrationRequest::Start(start.clone())),
+                )
+                .await
+                .unwrap();
+            let seen = server.await.unwrap();
+            sent.push(serde_json::from_str::<Value>(&seen[1].1).unwrap());
+        }
+        assert_eq!(
+            sent[0],
+            json!({"goal": "Fix it", "agent_pool": [{"agent": "codex"}]}),
+            "an older gateway gets the body it got before"
+        );
+        assert_eq!(sent[1], start);
+    }
+
+    #[tokio::test]
+    async fn orchestration_settings_are_refused_without_the_capability() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctx = settings_client(&listener);
+        let server = tokio::spawn(answer_http(
+            listener,
+            vec![(
+                200,
+                json!({"capabilities": ["agent_orchestration_preview_v1"]}),
+            )],
+        ));
+        let read = ctx
+            .clone()
+            .scope(
+                ctx.hub
+                    .orchestration(crate::hub::OrchestrationRequest::SettingsRead),
+            )
+            .await;
+        assert!(matches!(
+            read,
+            Err(HubError::Agent(AgentError::Unsupported(_)))
+        ));
+        assert_eq!(server.await.unwrap().len(), 1);
     }
 
     #[test]
@@ -4596,17 +5279,9 @@ mod tests {
     #[tokio::test]
     async fn silent_socket_pings_times_out_and_reconnects_to_resume_events() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let hub = RemoteHub::client(
-                LocalGateway {
-                    url: format!("http://{}", listener.local_addr().unwrap()),
-                    token: "isolated-test".into(),
-                    device_id: None,
-                    transport_key: None,
-                },
-                reqwest::redirect::Policy::default(),
-            )
-            .unwrap();
+            let mut gateway = FakeGateway::plain().await;
+            let hub = RemoteHub::client(gateway.gateway(), reqwest::redirect::Policy::default())
+                .unwrap();
             let timings = SocketTimings {
                 ping_after: Duration::from_millis(80),
                 pong_grace: Duration::from_millis(80),
@@ -4619,7 +5294,7 @@ mod tests {
                 Duration::from_millis(20),
             ));
             let mut events = hub.events();
-            let mut stalled_socket = accept_subscription(&listener).await;
+            let mut stalled_socket = gateway.subscription().await;
             assert!(matches!(
                 events.recv().await.unwrap(),
                 AgentDomainEvent::Resync { .. }
@@ -4634,7 +5309,7 @@ mod tests {
             );
 
             // Second connection succeeds, resyncs, and delivers live events again.
-            let mut healthy_socket = accept_subscription(&listener).await;
+            let mut healthy_socket = gateway.subscription().await;
             assert!(matches!(
                 events.recv().await.unwrap(),
                 AgentDomainEvent::Resync { .. }

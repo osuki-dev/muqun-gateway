@@ -16,8 +16,14 @@ pub(crate) const MIGRATION: Migration = Migration {
         parent_asid TEXT NOT NULL,
         task_id TEXT,
         updated_ms INTEGER NOT NULL);",
+        "ALTER TABLE orchestration_runs ADD COLUMN rev INTEGER NOT NULL DEFAULT 0;",
+        "CREATE TABLE run_events(run_id TEXT NOT NULL, rev INTEGER NOT NULL, at_ms INTEGER NOT NULL, cause TEXT NOT NULL, PRIMARY KEY(run_id, rev));",
+        "CREATE TABLE orchestration_settings(id INTEGER PRIMARY KEY CHECK(id = 1), rev INTEGER NOT NULL, enabled INTEGER NOT NULL, shepherd_pool TEXT NOT NULL, agent_pool TEXT NOT NULL, updated_ms INTEGER NOT NULL, updated_by TEXT NOT NULL);",
     ],
 };
+
+/// The columns `row` reads, in its order.
+const COLUMNS: &str = "id,owner,request,created_ms,task_id,state_json,rev";
 
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
     let request_str: String = row.get(2)?;
@@ -42,6 +48,7 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         created_ms: row.get::<_, i64>(3)? as u64,
         task_id: row.get(4)?,
         state,
+        rev: row.get::<_, i64>(6)? as u64,
     })
 }
 
@@ -70,7 +77,7 @@ pub(super) async fn reserve(
             ],
         )? == 1;
         let run = db.query_row(
-            "SELECT id,owner,request,created_ms,task_id,state_json FROM orchestration_runs WHERE owner=?1 AND client_ref=?2",
+            &format!("SELECT {COLUMNS} FROM orchestration_runs WHERE owner=?1 AND client_ref=?2"),
             params![owner, request.client_ref],
             row,
         )?;
@@ -79,33 +86,66 @@ pub(super) async fn reserve(
     .await
 }
 
-pub(super) async fn save_state(
+/// Assign the run's next revision and record why. Call inside the transaction
+/// that makes the change.
+fn next_revision(db: &rusqlite::Transaction<'_>, id: &str, cause: &str) -> rusqlite::Result<u64> {
+    let rev: i64 = db.query_row(
+        "UPDATE orchestration_runs SET rev=rev+1 WHERE id=?1 RETURNING rev",
+        [id],
+        |row| row.get(0),
+    )?;
+    db.execute(
+        "INSERT INTO run_events(run_id,rev,at_ms,cause) VALUES(?1,?2,?3,?4)",
+        params![id, rev, crate::tasks::domain::now_ms() as i64, cause],
+    )?;
+    Ok(rev as u64)
+}
+
+/// Store `state` as the run's next revision. Writes nothing and returns `None`
+/// when it equals what is stored.
+pub(super) async fn commit(
     db: &SqliteStore,
     id: String,
     state: super::RunState,
-) -> anyhow::Result<()> {
+    cause: &'static str,
+) -> anyhow::Result<Option<u64>> {
     db.call(move |db| {
         let json = serde_json::to_string(&state)?;
-        db.execute(
+        let tx = db.transaction()?;
+        let stored: Option<String> = tx.query_row(
+            "SELECT state_json FROM orchestration_runs WHERE id=?1",
+            [&id],
+            |row| row.get(0),
+        )?;
+        if stored.as_deref() == Some(json.as_str()) {
+            return Ok(None);
+        }
+        tx.execute(
             "UPDATE orchestration_runs SET state_json=?2 WHERE id=?1",
             params![id, json],
         )?;
-        Ok(())
+        let rev = next_revision(&tx, &id, cause)?;
+        tx.commit()?;
+        Ok(Some(rev))
     })
     .await
 }
 
+/// Bind the run to its root task. Returns the revision this assigned.
 pub(super) async fn set_task_id(
     db: &SqliteStore,
     id: String,
     task_id: String,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<u64> {
     db.call(move |db| {
-        db.execute(
+        let tx = db.transaction()?;
+        tx.execute(
             "UPDATE orchestration_runs SET task_id=?2 WHERE id=?1",
             params![id, task_id],
         )?;
-        Ok(())
+        let rev = next_revision(&tx, &id, "task_bound")?;
+        tx.commit()?;
+        Ok(rev)
     })
     .await
 }
@@ -114,7 +154,7 @@ pub(super) async fn read(db: &SqliteStore, id: String) -> anyhow::Result<Option<
     db.call(move |db| {
         Ok(db
             .query_row(
-                "SELECT id,owner,request,created_ms,task_id,state_json FROM orchestration_runs WHERE id=?1",
+                &format!("SELECT {COLUMNS} FROM orchestration_runs WHERE id=?1"),
                 [id],
                 row,
             )
@@ -158,16 +198,18 @@ pub(crate) async fn latest_for_caller(
     db.call(move |db| {
         Ok(db
             .query_row(
-                "SELECT id,owner,request,created_ms,task_id,state_json
-                 FROM orchestration_runs
-                 WHERE (?1 IS NOT NULL AND task_id = ?1)
-                    OR (?2 IS NOT NULL AND (
-                        json_extract(state_json, '$.coder_asid') = ?2
-                        OR json_extract(request, '$.session_id') = ?2
-                        OR json_extract(request, '$.asid') = ?2
-                    ))
-                 ORDER BY created_ms DESC, id DESC
-                 LIMIT 1",
+                &format!(
+                    "SELECT {COLUMNS}
+                     FROM orchestration_runs
+                     WHERE (?1 IS NOT NULL AND task_id = ?1)
+                        OR (?2 IS NOT NULL AND (
+                            json_extract(state_json, '$.coder_asid') = ?2
+                            OR json_extract(request, '$.session_id') = ?2
+                            OR json_extract(request, '$.asid') = ?2
+                        ))
+                     ORDER BY created_ms DESC, id DESC
+                     LIMIT 1"
+                ),
                 params![task_id, asid],
                 row,
             )
@@ -178,10 +220,12 @@ pub(crate) async fn latest_for_caller(
 
 pub(super) async fn list(db: &SqliteStore) -> anyhow::Result<Vec<Run>> {
     db.call(move |db| {
-        let mut query = db.prepare(
-            "SELECT id,owner,request,created_ms,task_id,state_json FROM orchestration_runs ORDER BY created_ms DESC,id LIMIT 100",
-        )?;
-        let rows = query.query_map([], row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut query = db.prepare(&format!(
+            "SELECT {COLUMNS} FROM orchestration_runs ORDER BY created_ms DESC,id LIMIT 100"
+        ))?;
+        let rows = query
+            .query_map([], row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     })
     .await
@@ -195,7 +239,9 @@ pub(super) async fn by_ref(
     db.call(move |db| {
         Ok(db
             .query_row(
-                "SELECT id,owner,request,created_ms,task_id,state_json FROM orchestration_runs WHERE owner=?1 AND client_ref=?2",
+                &format!(
+                    "SELECT {COLUMNS} FROM orchestration_runs WHERE owner=?1 AND client_ref=?2"
+                ),
                 params![owner, reference],
                 row,
             )
@@ -224,10 +270,15 @@ pub(super) async fn recover(db: &SqliteStore, run: Run) -> anyhow::Result<Run> {
                 )
                 .optional()?;
             if let Some(task) = &run.task_id {
-                db.execute(
+                let tx = db.transaction()?;
+                if tx.execute(
                     "UPDATE orchestration_runs SET task_id=?2 WHERE id=?1 AND task_id IS NULL",
                     params![run.id, task],
-                )?;
+                )? == 1
+                {
+                    run.rev = next_revision(&tx, &run.id, "task_bound")?;
+                }
+                tx.commit()?;
             }
         }
         Ok(run)

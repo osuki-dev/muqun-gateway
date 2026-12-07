@@ -1,7 +1,10 @@
 //! Goal-driven coordination over the existing task runtime. The coordinator
 //! chooses its own work; execution observations never imply accepted quality.
+mod attention;
+pub(crate) mod events;
 pub mod router;
 mod routes;
+pub(crate) mod settings;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -14,6 +17,17 @@ pub(crate) const ROUTER_CAPABILITY: &str = "agent_orchestration_router_v1";
 pub(crate) const MODEL_LED_CAPABILITY: &str = "agent_orchestration_model_led_v1";
 pub(crate) const AUDIT_CAPABILITY: &str = "agent_orchestration_audit_v1";
 pub(crate) const SHEPHERD_V2_CAPABILITY: &str = "shepherd_orchestration_v2";
+/// Any paired device may act on any run, and each committed change carries a
+/// revision (`rev`).
+pub(crate) const SHARED_CONTROL_CAPABILITY: &str = "agent_orchestration_shared_control_v1";
+/// `subscribe_orchestrations` on the event socket: one `orchestration` frame
+/// per committed change.
+pub(crate) const EVENTS_CAPABILITY: &str = "agent_orchestration_events_v1";
+/// Runs carry `attention`, the gateway's one-line status for them.
+pub(crate) const ATTENTION_CAPABILITY: &str = "agent_orchestration_attention_v1";
+/// `GET`/`PUT /api/orchestrations/settings` and the `orchestration.settings`
+/// frame.
+pub(crate) const SETTINGS_CAPABILITY: &str = "agent_orchestration_settings_v1";
 
 use serde::{Deserialize, Serialize};
 
@@ -152,6 +166,18 @@ pub struct RunState {
     pub advisor_summary: Option<String>,
     #[serde(default)]
     pub skip_review: bool,
+    /// The `attention` as of the last commit. Only compared, never served:
+    /// a pass that finds it changed commits, which publishes the change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention: Option<AttentionMark>,
+}
+
+/// What of a run's `attention` a client shows: a change in either is a
+/// change the run commits.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttentionMark {
+    pub state: String,
+    pub line: String,
 }
 
 impl Default for RunState {
@@ -187,6 +213,7 @@ impl Default for RunState {
             advisor_task_id: None,
             advisor_summary: None,
             skip_review: false,
+            attention: None,
         }
     }
 }
@@ -396,16 +423,53 @@ fn apply_worker_pool_defaults_from_run(
     }
 }
 
+/// Why the running `run` refuses a new delegation to `request.agent_id`: a
+/// run with a worker pool hands work only to agents in its `agent_pool`,
+/// `shepherd_pool` or `reviewer` (agent id, any case, any machine). `None`
+/// when no agent is named, the pool is empty, or the run has finished.
+fn pool_refusal(run: &Run, request: &crate::tasks::service::DelegateRequest) -> Option<String> {
+    let named = normalized_opt(request.agent_id.as_deref())?;
+    if run.request.agent_pool.is_empty() || attention::finished(run) {
+        return None;
+    }
+    let mut allowed: Vec<&str> = Vec::new();
+    for spec in run
+        .request
+        .agent_pool
+        .iter()
+        .chain(&run.request.shepherd_pool)
+        .chain(run.request.reviewer.as_ref())
+    {
+        let agent = spec.agent.trim();
+        if !agent.is_empty() && !allowed.iter().any(|a| a.eq_ignore_ascii_case(agent)) {
+            allowed.push(agent);
+        }
+    }
+    if allowed.iter().any(|a| a.eq_ignore_ascii_case(named)) {
+        return None;
+    }
+    Some(format!(
+        "agent `{named}` is not in this run's pools; delegate to one of: {}",
+        allowed.join(", ")
+    ))
+}
+
+/// The caller's run fills in a new delegation's worker from its pools, or
+/// refuses it when it names an agent outside them (`pool_refusal`).
 pub(crate) async fn apply_worker_pool_defaults(
     db: &crate::platform::store::sqlite::SqliteStore,
     caller_asid: Option<&str>,
     parent_task_id: Option<&str>,
     request: &mut crate::tasks::service::DelegateRequest,
     remote: bool,
-) {
+) -> Result<(), String> {
     if let Ok(Some(run)) = store::latest_for_caller(db, caller_asid, parent_task_id).await {
+        if let Some(refusal) = pool_refusal(&run, request) {
+            return Err(refusal);
+        }
         apply_worker_pool_defaults_from_run(&run, request, remote);
     }
+    Ok(())
 }
 
 pub fn is_quota_or_capacity_error(text: &str) -> bool {
@@ -960,16 +1024,6 @@ pub fn capture_branch_base_commits(
         }
     }
     map
-}
-
-pub fn collect_local_repos_diff(
-    cwd: &str,
-    goal: &str,
-    base_commits: &std::collections::BTreeMap<String, String>,
-    legacy_base: Option<&str>,
-) -> (Vec<ChangedFile>, String) {
-    let empty = std::collections::BTreeMap::new();
-    collect_local_repos_diff_since(cwd, goal, base_commits, &empty, legacy_base)
 }
 
 pub fn collect_local_repos_diff_since(
@@ -1711,6 +1765,28 @@ struct Run {
     task_id: Option<String>,
     #[serde(default)]
     state: RunState,
+    /// Bumped by every committed change; orders what clients see.
+    #[serde(default)]
+    rev: u64,
+}
+
+/// A run committed a new revision. Called after its lock is released. Never
+/// fails the write: with nobody listening it does nothing, and a send that
+/// finds nobody is dropped.
+async fn changed(state: &crate::AppState, run: &Run) {
+    if state.orchestration_events.receiver_count() == 0 {
+        return;
+    }
+    let view = routes::observe(state, run).await;
+    let _ = state
+        .orchestration_events
+        .send(events::OrchestrationEvent::Updated(
+            events::OrchestrationUpdated {
+                run_id: run.id.clone(),
+                rev: run.rev,
+                view,
+            },
+        ));
 }
 
 impl Run {
@@ -1948,6 +2024,7 @@ mod worker_pool_defaults_tests {
             created_ms: 1,
             task_id: None,
             state,
+            rev: 0,
         }
     }
 

@@ -1287,3 +1287,127 @@ fn composite_provider_child_identity_survives_socket_frames() {
     assert!(validate_asid(&"x".repeat(MAX_ASID_BYTES + 1)).is_err());
     assert!(validate_asid("child\ncontrol").is_err());
 }
+
+fn orchestration_update(rev: u64) -> crate::orchestration::events::OrchestrationEvent {
+    crate::orchestration::events::OrchestrationEvent::Updated(
+        crate::orchestration::events::OrchestrationUpdated {
+            run_id: "o_1".into(),
+            rev,
+            view: json!({ "rev": rev, "mao_phase": "coding" }),
+        },
+    )
+}
+
+const ORCHESTRATION_RESYNC: &str = r#"{"t":"resync","asid":"","orchestrations":true}"#;
+
+/// Subscribes an App socket to everything plus orchestrations, reading the
+/// acknowledgements: `subscribed`, then the resync that has it read the runs.
+async fn subscribe_orchestrations(client: &mut Client) {
+    assert_eq!(next_json(client).await["t"], "hello");
+    send_text(client, r#"{"t":"subscribe_all"}"#).await;
+    assert_eq!(next_json(client).await["t"], "subscribed");
+    send_text(client, r#"{"t":"subscribe_orchestrations"}"#).await;
+    assert_eq!(next_text(client).await.unwrap(), ORCHESTRATION_RESYNC);
+}
+
+#[tokio::test]
+async fn orchestration_frames_reach_only_connections_that_subscribed() {
+    let state = test_state(
+        "admin",
+        vec![
+            test_device("phone-1", TOKEN),
+            crate::test_support::test_peer_device("coding-1", "peer-token"),
+        ],
+    );
+    let events = state.orchestration_events.clone();
+    let addr = serve(state).await;
+    let (mut a, _) = connect(addr, &bearer()).await.unwrap();
+    assert_eq!(next_json(&mut a).await["t"], "hello");
+    send_text(&mut a, r#"{"t":"subscribe_all"}"#).await;
+    assert_eq!(next_json(&mut a).await["t"], "subscribed");
+    let (mut b, _) = connect(addr, &bearer()).await.unwrap();
+    subscribe_orchestrations(&mut b).await;
+    // A peer may not subscribe to everything; it asks for tasks and runs.
+    let peer_bearer = vec![("authorization", "Bearer peer-token".to_owned())];
+    let (mut peer, _) = connect(addr, &peer_bearer).await.unwrap();
+    assert_eq!(next_json(&mut peer).await["t"], "hello");
+    send_text(&mut peer, r#"{"t":"subscribe_tasks"}"#).await;
+    assert_eq!(next_json(&mut peer).await["t"], "subscribed");
+    send_text(&mut peer, r#"{"t":"subscribe_orchestrations"}"#).await;
+    send_text(&mut peer, r#"{"t":"ping"}"#).await;
+    // No acknowledgement, no close: the pong is the peer's next frame.
+    assert_eq!(next_json(&mut peer).await, json!({ "t": "pong" }));
+
+    events.send(orchestration_update(7)).unwrap();
+    assert_eq!(
+        next_text(&mut b).await.unwrap(),
+        r#"{"t":"orchestration","seq":7,"event":"orchestration.updated","data":{"run_id":"o_1","rev":7,"view":{"mao_phase":"coding","rev":7}}}"#
+    );
+    for (name, client) in [("subscribe_all only", &mut a), ("peer", &mut peer)] {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), next_text(client))
+                .await
+                .is_err(),
+            "{name} must not receive orchestration frames"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_lagging_orchestration_subscriber_is_told_to_resync() {
+    let state = test_state("admin", vec![test_device("phone-1", TOKEN)]);
+    let events = state.orchestration_events.clone();
+    let addr = serve(state).await;
+    let (mut client, _) = connect(addr, &bearer()).await.unwrap();
+    subscribe_orchestrations(&mut client).await;
+
+    // Sent without yielding, so the socket's receiver overflows before it
+    // reads anything.
+    let overflow = crate::orchestration::events::CAPACITY as u64 + 8;
+    for rev in 1..=overflow {
+        events.send(orchestration_update(rev)).unwrap();
+    }
+    assert_eq!(next_text(&mut client).await.unwrap(), ORCHESTRATION_RESYNC);
+    // What is still buffered follows, oldest first.
+    let next = next_json(&mut client).await;
+    assert_eq!(next["t"], "orchestration");
+    assert!(next["seq"].as_u64().unwrap() > 8);
+}
+
+#[tokio::test]
+async fn settings_change_reaches_subscribed_connections() {
+    use tower::ServiceExt as _;
+    let state = test_state("admin", vec![test_device("phone-1", TOKEN)]);
+    let addr = serve(state.clone()).await;
+    let (mut client, _) = connect(addr, &bearer()).await.unwrap();
+    subscribe_orchestrations(&mut client).await;
+
+    let put = |body: Value| {
+        let state = state.clone();
+        async move {
+            let request = axum::http::Request::builder()
+                .method("PUT")
+                .uri("/api/orchestrations/settings")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap();
+            let response = crate::orchestration::mount(Router::new())
+                .with_state(state)
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+    };
+    put(json!({"enabled": true, "agent_pool": [{"agent": "codex"}]})).await;
+    assert_eq!(
+        next_text(&mut client).await.unwrap(),
+        r#"{"t":"orchestration","seq":1,"event":"orchestration.settings","data":{"rev":1,"enabled":true,"shepherd_pool":[],"agent_pool":[{"agent":"codex"}]}}"#
+    );
+
+    // Nothing changes, so nothing is sent: the pong is the next frame.
+    put(json!({"enabled": true})).await;
+    send_text(&mut client, r#"{"t":"ping"}"#).await;
+    assert_eq!(next_json(&mut client).await, json!({ "t": "pong" }));
+}

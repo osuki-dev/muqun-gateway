@@ -2501,6 +2501,9 @@ Server → client:
 | `{"t":"task","asid":null,"seq":13,"event":"task.deleted","data":{"task_id":"…"}}` | The task was deleted (`DELETE /api/tasks/{id}`, capability `task_ledger_delete`): drop it. Under `subscribe_all` it arrives as `t:"event"`. |
 | `{"t":"defaults","default_cwd":"/home/user/project"}` | On a `subscribe_tasks` socket: the directory a task this device opens without `cwd` runs in (`"~"`, the home directory, when it has no usable previous one; `null` when unknown). See **Task updates** below. |
 | `{"t":"resync","asid":"ses_1"}` | This socket fell behind the gateway's event backlog; refetch that session. `asid` `""` means every session. One per subscribed session, or a single `""` under `subscribe_all`. With `"tasks":true` it is about task updates instead: refetch `GET /api/tasks`. |
+| `{"t":"orchestration","seq":7,"event":"orchestration.updated","data":{"run_id":"o_…","rev":7,"view":{…}}}` | On a `subscribe_orchestrations` socket: an orchestration run committed revision `rev` (also `seq`). `view` is the object `GET /api/orchestrations/{id}` returns. See **Orchestration updates** below. |
+| `{"t":"orchestration","seq":3,"event":"orchestration.settings","data":{"rev":3,"enabled":true,"shepherd_pool":[…],"agent_pool":[…]}}` | On a `subscribe_orchestrations` socket: the Shepherd settings were stored as revision `rev` (also `seq`). `data` is the object `GET /api/orchestrations/settings` returns. See **Shepherd settings** below. |
+| `{"t":"resync","asid":"","orchestrations":true}` | On a `subscribe_orchestrations` socket: refetch `GET /api/orchestrations` (and, with `agent_orchestration_settings_v1`, `GET /api/orchestrations/settings`). Sent as the acknowledgement of `subscribe_orchestrations` and when the socket fell behind the orchestration events. |
 | `{"t":"pong"}` | Answer to `ping`. |
 | `{"t":"error","code":"…"}` | Sent immediately before the gateway closes the socket (close code 1008). |
 
@@ -2512,6 +2515,7 @@ Client → server:
 | `{"t":"unsubscribe","asid":"ses_1"}` | Drop a session. No acknowledgement. |
 | `{"t":"subscribe_all"}` | Every session. `unsubscribe` does not narrow it; `subscribe_tasks` switches to task-only delivery. |
 | `{"t":"subscribe_tasks"}` | Task updates only. Replaces the socket's session subscriptions; a later `subscribe` or `subscribe_all` switches back to session delivery. That request's `subscribed` acknowledgement includes `"tasks":false` to report that `t:"task"` delivery ended (for example, `{"t":"subscribed","asid":"ses_1","tasks":false}` or `{"t":"subscribed","all":true,"tasks":false}`). Under `subscribe_all`, task updates still arrive as `t:"event"`. |
+| `{"t":"subscribe_orchestrations"}` | Orchestration run changes too (capability `agent_orchestration_events_v1`), in addition to whatever else the socket follows; no other subscription turns it off. Acknowledged with `{"t":"resync","asid":"","orchestrations":true}`. Another computer's socket may send it but never receives orchestration frames, nor the acknowledgement. |
 | `{"t":"ping"}` | Application-level liveness; answered with `pong`. |
 
 Unknown extra fields are ignored. An unknown `t` is `unknown_type` and a
@@ -2565,6 +2569,70 @@ the home directory -- always named from `~` when it is under home (`"~"`,
 `cwd`. `null` only when the task store cannot be read. `GET
 /api/tasks/defaults` answers `{"default_cwd": …}` by the same rule for a
 client without the socket.
+
+**Orchestration updates** (capability `agent_orchestration_events_v1`). Each
+change an orchestration run commits gives it a new revision, `rev`, carried by
+`GET /api/orchestrations/{id}` and by every item of `GET /api/orchestrations`.
+A socket that sent `subscribe_orchestrations` (usually after `subscribe_all`)
+gets one `orchestration` frame per committed change, with the run as
+`GET /api/orchestrations/{id}` shows it at that revision. Frames for different
+revisions of a run may arrive out of order: keep the view with the highest
+`rev` per `run_id`. `rev` also advances when the run's `attention` (state or
+line) changes because of the run's tasks, such as a sub-task starting to wait
+for an answer. Reading a run that did not change sends nothing. The
+acknowledgement and a lag both arrive as
+`{"t":"resync","asid":"","orchestrations":true}`: refetch
+`GET /api/orchestrations`, and do so after a reconnect as well.
+
+With `agent_orchestration_attention_v1`, a run (single or listed) carries
+`attention`: `{"state": …, "line": …, "actions": […], "code": …, "params": {…}}`,
+the gateway's one-line status for it. `state` is `working`, `waiting_children`,
+`needs_you`, `done`, `failed` or `cancelled`; `line` is English display text;
+`actions` lists the controls to offer now, from `approve`, `rework` and
+`cancel` (possibly none). `code` names the situation the line describes:
+`approved`, `completed_model_led`, `cancelled`, `failed`, `changes_requested`,
+`waiting_answer`, `waiting_children`, `reviewing` or `working`. `params` holds
+the numbers the line uses (`round`, `max_rounds`, `count`); a key is present
+only when the line uses it. A client shows its own localized text chosen by
+`code` and filled from `params`, and falls back to `line` for a `code` it does
+not know.
+
+With `agent_orchestration_shared_control_v1`, any paired device may approve,
+rework or cancel any run, whoever started it, and change the Shepherd
+settings. `POST /api/orchestrations/{id}/cancel` answers `200` with the run
+as the cancel left it, or `202` with the run as stored when its write is still queued
+behind another one after a bounded wait; the cancel still lands and is
+announced by an `orchestration.updated` frame. A cancel for a run whose
+`attention.state` is already `done`, `failed` or `cancelled` changes nothing:
+`200` with the run as stored, `rev` unchanged, no frame, and no task stopped;
+a run that finishes before the cancel's turn (an approval that landed first)
+keeps its ending too.
+
+**Shepherd settings** (capability `agent_orchestration_settings_v1`). The
+gateway keeps one settings object for every paired device:
+`{"rev": <u64>, "enabled": <bool>, "shepherd_pool": [<entry>…], "agent_pool": [<entry>…]}`,
+where `<entry>` is a start request's pool entry
+(`{"agent", "model"?, "variant"?, "machine"?}`). Never written, it is `rev` 0,
+`enabled` false and both pools empty.
+
+- `GET /api/orchestrations/settings` answers the object.
+- `PUT /api/orchestrations/settings` takes
+  `{"enabled"?, "shepherd_pool"?, "agent_pool"?, "base_rev"?}`. An absent key
+  leaves that field as it is. With `base_rev` different from the stored `rev`
+  the answer is `409` with the stored object. A pool of more than 12 entries, an
+  entry with an empty `agent` or an unknown key, or an unknown top-level key is
+  `400` and stores nothing. A body that changes nothing answers `200` with the
+  object unchanged and sends no frame; otherwise `rev` advances by one, the
+  answer is the new object and every `subscribe_orchestrations` socket gets one
+  `orchestration.settings` frame. Any paired App device may write; another
+  computer gets `403 peer_forbidden`.
+- `POST /api/orchestrations` with neither `shepherd_pool` nor `agent_pool`
+  runs on the stored pools, and the run's stored request shows them. A request
+  that carries either pool is used as sent. `enabled` does not gate a start.
+- While a run with a non-empty `agent_pool` is working, a new `tasks.delegate`
+  from its Lead that names an agent in none of the run's `agent_pool`,
+  `shepherd_pool` or `reviewer` is refused (`invalid_arguments`, naming the
+  agents allowed) and nothing is started.
 
 **Task fields and outcomes** (capability `task_outcome`; full contract in
 `docs/mcp.md`):

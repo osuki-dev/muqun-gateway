@@ -166,6 +166,9 @@ fn main() -> anyhow::Result<()> {
     .compositor(ui::fx::Fx::default())
     .on_focus(|s, focused, tx| {
         platform::notify::set_window_focused(focused);
+        if focused {
+            s.check_connection_on_focus();
+        }
         if focused
             && s.mode == ui::Mode::Session
             && s.selected.is_some()

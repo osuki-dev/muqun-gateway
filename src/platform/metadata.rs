@@ -45,6 +45,10 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     crate::orchestration::MODEL_LED_CAPABILITY,
     crate::orchestration::AUDIT_CAPABILITY,
     crate::orchestration::SHEPHERD_V2_CAPABILITY,
+    crate::orchestration::SHARED_CONTROL_CAPABILITY,
+    crate::orchestration::EVENTS_CAPABILITY,
+    crate::orchestration::ATTENTION_CAPABILITY,
+    crate::orchestration::SETTINGS_CAPABILITY,
     "task_send_v1",
     "agent_catalog",
     // `visibility`/`picker` on discovery agents and

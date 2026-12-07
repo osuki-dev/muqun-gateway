@@ -40,6 +40,7 @@ use tokio::sync::{broadcast, oneshot};
 use super::domain::AgentDomainEvent;
 use super::routes::agent_event_record;
 use crate::connectivity::authority::DeviceKind;
+use crate::orchestration::events::{OrchestrationEvent, OrchestrationUpdated};
 use crate::platform::http::require_device_or_peer;
 use crate::tasks::domain::{PrincipalKind, TaskId, TaskPrincipal, TaskState};
 use crate::tasks::events::TaskDomainEvent;
@@ -139,6 +140,7 @@ pub(crate) enum ClientFrame {
     Unsubscribe(String),
     SubscribeAll,
     SubscribeTasks,
+    SubscribeOrchestrations,
     SubscribeHome(crate::fleet::home::Subscription),
     UnsubscribeHome,
     History(HistoryRequest),
@@ -194,6 +196,7 @@ impl ClientFrame {
             "unsubscribe" => Ok(Self::Unsubscribe(asid()?)),
             "subscribe_all" => Ok(Self::SubscribeAll),
             "subscribe_tasks" => Ok(Self::SubscribeTasks),
+            "subscribe_orchestrations" => Ok(Self::SubscribeOrchestrations),
             "subscribe_home" => {
                 let home: crate::fleet::home::Subscription = serde_json::from_value(
                     value
@@ -323,6 +326,44 @@ pub(crate) fn resync_frame(asid: &str) -> String {
 /// so a client can tell this one apart and refetch only `GET /api/tasks`.
 pub(crate) fn task_resync_frame() -> String {
     String::from(r#"{"t":"resync","asid":"","tasks":true}"#)
+}
+
+/// One committed change of an orchestration run. `seq` is the run's revision;
+/// `data` is the run id, the revision and the run as
+/// `GET /api/orchestrations/{id}` shows it.
+pub(crate) fn orchestration_frame(update: &OrchestrationUpdated) -> String {
+    format!(
+        r#"{{"t":"orchestration","seq":{},"event":"orchestration.updated","data":{}}}"#,
+        update.rev,
+        serde_json::to_string(update).unwrap_or_else(|_| String::from("null"))
+    )
+}
+
+/// The settings were stored as revision `seq`; `data` is the settings object
+/// as `GET /api/orchestrations/settings` shows it.
+pub(crate) fn orchestration_settings_frame(
+    settings: &crate::orchestration::settings::Settings,
+) -> String {
+    format!(
+        r#"{{"t":"orchestration","seq":{},"event":"orchestration.settings","data":{}}}"#,
+        settings.rev,
+        serde_json::to_string(settings).unwrap_or_else(|_| String::from("null"))
+    )
+}
+
+fn orchestration_event_frame(event: &OrchestrationEvent) -> String {
+    match event {
+        OrchestrationEvent::Updated(update) => orchestration_frame(update),
+        OrchestrationEvent::Settings(settings) => orchestration_settings_frame(settings),
+    }
+}
+
+/// Read the runs and the settings again (`GET /api/orchestrations`,
+/// `GET /api/orchestrations/settings`): sent when orchestration frames were
+/// dropped, and as the acknowledgement of `subscribe_orchestrations`, since
+/// changes before it were never sent.
+pub(crate) fn orchestration_resync_frame() -> String {
+    String::from(r#"{"t":"resync","asid":"","orchestrations":true}"#)
 }
 
 pub(crate) fn subscribed_frame(asid: Option<&str>, tasks_ended: bool) -> String {
@@ -484,6 +525,8 @@ impl FrameCodec {
 pub(crate) struct Subscriptions {
     all: bool,
     tasks_only: bool,
+    /// Orchestration frames, independent of every other subscription.
+    orchestrations: bool,
     sessions: BTreeSet<String>,
 }
 
@@ -518,6 +561,10 @@ impl Subscriptions {
                 self.tasks_only = true;
                 Ok(Some(subscribed_tasks_frame()))
             }
+            ClientFrame::SubscribeOrchestrations => {
+                self.orchestrations = true;
+                Ok(Some(orchestration_resync_frame()))
+            }
             ClientFrame::SubscribeHome(_)
             | ClientFrame::UnsubscribeHome
             | ClientFrame::History(_)
@@ -542,6 +589,11 @@ impl Subscriptions {
     /// Whether task changes go out on this connection.
     pub(crate) fn wants_tasks(&self) -> bool {
         self.all || self.tasks_only
+    }
+
+    /// Whether orchestration changes go out on this connection.
+    pub(crate) fn wants_orchestrations(&self) -> bool {
+        self.orchestrations
     }
 
     pub(crate) fn tasks_only(&self) -> bool {
@@ -724,6 +776,7 @@ async fn open_event_socket(
     // the 101 and the first poll of the connection is missed.
     let events = state.agent_runtime.subscribe_events();
     let tasks = state.task_events.subscribe();
+    let orchestrations = state.orchestration_events.subscribe();
     upgrade
         .max_message_size(MAX_INBOUND_FRAME_BYTES)
         .max_frame_size(MAX_INBOUND_FRAME_BYTES)
@@ -734,10 +787,23 @@ async fn open_event_socket(
                 timings: state.ws_connections.timings,
             };
             connection
-                .run(state, device, connection_id, events, tasks, slot)
+                .run(
+                    state,
+                    device,
+                    connection_id,
+                    (events, tasks, orchestrations),
+                    slot,
+                )
                 .await;
         })
 }
+
+/// The broadcasts one connection follows, subscribed before its upgrade.
+type Receivers = (
+    broadcast::Receiver<AgentDomainEvent>,
+    broadcast::Receiver<TaskDomainEvent>,
+    broadcast::Receiver<OrchestrationEvent>,
+);
 
 struct Connection {
     socket: WebSocket,
@@ -813,8 +879,7 @@ impl Connection {
         state: AppState,
         device: TaskPrincipal,
         connection_id: String,
-        mut events: broadcast::Receiver<AgentDomainEvent>,
-        mut tasks: broadcast::Receiver<TaskDomainEvent>,
+        (mut events, mut tasks, mut orchestrations): Receivers,
         mut slot: WsSlot,
     ) {
         if self
@@ -939,6 +1004,11 @@ impl Connection {
                         .decode(text.as_str())
                         .and_then(|plaintext| ClientFrame::parse(&plaintext));
                     let tasks_now = matches!(frame, Ok(ClientFrame::SubscribeTasks));
+                    // Another computer never follows runs; asking is not an
+                    // error, it just never takes effect.
+                    if peer && matches!(frame, Ok(ClientFrame::SubscribeOrchestrations)) {
+                        continue;
+                    }
                     // Another computer follows tasks only, never an agent session.
                     let frame = frame.and_then(|frame| match frame {
                         ClientFrame::Subscribe(_)
@@ -1140,6 +1210,24 @@ impl Connection {
                         return;
                     }
                 },
+                // Read on every connection, so an unsubscribed one never
+                // holds a stale backlog; only a subscribed App is sent any.
+                update = orchestrations.recv() => {
+                    let wanted = subscriptions.wants_orchestrations() && !peer;
+                    let frame = match update {
+                        Ok(event) => orchestration_event_frame(&event),
+                        // Dropped changes may be a run's last; have the
+                        // client read the runs again.
+                        Err(broadcast::error::RecvError::Lagged(_)) => orchestration_resync_frame(),
+                        Err(broadcast::error::RecvError::Closed) => {
+                            self.close().await;
+                            return;
+                        }
+                    };
+                    if wanted && self.send(&frame).await.is_err() {
+                        return;
+                    }
+                }
             }
         }
     }

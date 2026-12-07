@@ -215,6 +215,10 @@ pub(crate) fn test_state(admin_token: &str, devices: Vec<DeviceRecord>) -> AppSt
         peers,
         tasks,
         task_events,
+        orchestration_events: tokio::sync::broadcast::channel(
+            crate::orchestration::events::CAPACITY,
+        )
+        .0,
         home_overview: Default::default(),
         search: Arc::new(crate::search::SearchService::disabled()),
         #[cfg(test)]
@@ -1242,6 +1246,8 @@ pub(crate) struct FakeAgent {
     pub catalog_gate: Option<Arc<tokio::sync::Notify>>,
     /// Hold `get_session` probes, as a slow agent asked about a foreign id does.
     pub session_gate: Option<Arc<tokio::sync::Notify>>,
+    /// Hold one named call until the test releases it.
+    pub call_gate: Option<CallGate>,
     pub timeline: Vec<agents::domain::TimelineItem>,
     /// A session's own timeline, in place of `timeline`, by asid.
     pub session_timelines: HashMap<String, Vec<agents::domain::TimelineItem>>,
@@ -1277,6 +1283,44 @@ pub(crate) struct FakeAgent {
     pub scoped: Option<Arc<Mutex<Vec<serde_json::Value>>>>,
 }
 
+/// Holds the first call named `call` inside the fake agent until
+/// [`CallGate::release`], so a test can act while an operation is parked
+/// mid-call.
+#[derive(Clone)]
+pub(crate) struct CallGate {
+    call: &'static str,
+    taken: Arc<std::sync::atomic::AtomicBool>,
+    held: Arc<tokio::sync::Notify>,
+    released: Arc<tokio::sync::Notify>,
+}
+
+impl CallGate {
+    pub fn new(call: &'static str) -> Self {
+        Self {
+            call,
+            taken: Arc::default(),
+            held: Arc::default(),
+            released: Arc::default(),
+        }
+    }
+
+    /// Resolves once a caller is waiting at the gate.
+    pub async fn waiting(&self) {
+        self.held.notified().await;
+    }
+
+    pub fn release(&self) {
+        self.released.notify_one();
+    }
+
+    async fn pass(&self, call: &str) {
+        if call == self.call && !self.taken.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.held.notify_one();
+            self.released.notified().await;
+        }
+    }
+}
+
 /// A fake agent service's MCP registration.
 #[derive(Default)]
 pub(crate) struct FakeMcp {
@@ -1296,6 +1340,7 @@ impl FakeAgent {
             catalog: Default::default(),
             catalog_gate: None,
             session_gate: None,
+            call_gate: None,
             timeline: Vec::new(),
             session_timelines: HashMap::new(),
             permissions: Arc::default(),
@@ -1609,7 +1654,12 @@ impl agents::ports::agent::AgentPort for FakeAgent {
             .push(delivery.map(str::to_owned));
         self.prompts.lock().unwrap().push(text.to_owned());
         self.attached.lock().unwrap().push(attachments.to_vec());
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            if let Some(gate) = &self.call_gate {
+                gate.pass("send_prompt").await;
+            }
+            Ok(())
+        })
     }
     fn revert_session<'a>(
         &'a self,

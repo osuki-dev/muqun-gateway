@@ -129,6 +129,9 @@ pub(crate) struct AppState {
     pub(crate) tasks: Arc<tasks::service::TaskService>,
     /// Every task change the service records, for the event socket.
     pub(crate) task_events: tokio::sync::broadcast::Sender<tasks::events::TaskDomainEvent>,
+    /// Every revision an orchestration run commits, for the event socket.
+    pub(crate) orchestration_events:
+        tokio::sync::broadcast::Sender<orchestration::events::OrchestrationEvent>,
     pub(crate) home_overview: Arc<fleet::home_overview::OverviewCache>,
     /// Full-text search over agent session content. See `search`.
     pub(crate) search: Arc<search::SearchService>,

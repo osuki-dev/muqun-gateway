@@ -150,6 +150,27 @@ pub enum Update {
         ticket: u64,
         result: Result<serde_json::Value, crate::hub::OrchestrationError>,
     },
+    /// The gateway's runs may have moved unseen (subscribed, reconnected, or
+    /// changes were dropped): read the list again. `live` says whether run
+    /// changes now arrive by themselves, so they need no polling.
+    OrchestrationFeed {
+        computer: String,
+        live: bool,
+    },
+    /// The answer to a Shepherd settings request. It reaches the UI whatever
+    /// computer is shown and from any connection, so a request in flight
+    /// always settles.
+    OrchestrationSettingsAnswer {
+        computer: String,
+        ticket: u64,
+        result: Result<serde_json::Value, crate::hub::OrchestrationError>,
+    },
+    /// The gateway's Shepherd settings changed (an `orchestration.settings`
+    /// frame): the settings object.
+    OrchestrationSettings {
+        computer: String,
+        settings: serde_json::Value,
+    },
     Computer {
         computer: String,
         generation: u64,
@@ -169,6 +190,9 @@ pub enum Update {
     /// The session was deleted locally; drop it from the list and clear if open.
     SessionGone(String),
     Snapshot(Box<AgentSessionSnapshot>),
+    /// The second read of the same open: the session read again after waking
+    /// it, right after a retained snapshot of it.
+    SnapshotRefresh(Box<AgentSessionSnapshot>),
     Event(Box<AgentDomainEvent>),
     Error(UiError),
     Projects {
@@ -349,18 +373,6 @@ pub enum Update {
         kind: muqun_gateway::platform::runtimes::RuntimeKind,
         result: Result<muqun_gateway::platform::runtimes::RuntimeStatus, String>,
     },
-    /// Baseline git commit map captured asynchronously for an MAO run.
-    MaoBaselineCaptured {
-        run_id: String,
-        base_commit: Option<String>,
-        base_commits: std::collections::BTreeMap<String, String>,
-    },
-    /// Prepared diff/context summary ready to dispatch to the MAO reviewer session.
-    MaoReviewReady {
-        run_id: String,
-        diff_summary: String,
-        files: Vec<(String, usize, usize)>,
-    },
     /// Built-in Muqun MCP server + upstream MCP Hub servers loaded from Gateway.
     /// The gateway's agent settings, as read now.
     AgentSettingsLoaded(Result<crate::hub::AgentSettings, String>),
@@ -527,6 +539,7 @@ impl Inbox {
                 | Update::ComputerPairingOutcome { .. }
                 | Update::RemoteComputerInspected { .. }
                 | Update::RemoteComputerAction { .. }
+                | Update::OrchestrationSettingsAnswer { .. }
                 | Update::FileProbed { .. }
                 | Update::ComputerPicture { .. }
                 | Update::ComputerFileLoaded { .. }
@@ -623,12 +636,12 @@ impl State {
     /// folded entirely into an earlier entry.
     fn accept(&mut self, update: Update) -> bool {
         match update {
-            Update::Snapshot(snapshot) => {
+            Update::Snapshot(ref snapshot) | Update::SnapshotRefresh(ref snapshot) => {
                 // The snapshot is the truth as of its `seq`; it also resets a
                 // session whose mirror restarted its numbering.
                 self.last_seq
                     .insert(snapshot.info.asid.0.clone(), snapshot.seq);
-                self.pending.push(Update::Snapshot(snapshot));
+                self.pending.push(update);
                 true
             }
             Update::Event(event) => self.accept_event(*event),
@@ -772,6 +785,40 @@ mod tests {
         );
         assert_eq!(inbox.computers.lock().unwrap().states.len(), 1);
         assert!(inbox.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_settings_answer_from_a_retired_connection_still_arrives() {
+        let inbox = Inbox::new();
+        let hub = crate::hub::RemoteHub::start(crate::hub::LocalGateway {
+            url: "http://127.0.0.1:1".into(),
+            token: "test-only".into(),
+            device_id: None,
+            transport_key: None,
+        })
+        .unwrap();
+        // This computer was connected again since the request went out.
+        inbox.computers.lock().unwrap().accept(
+            ("local".into(), 5),
+            Update::AgentSessions {
+                agent: "codex".into(),
+                sessions: vec![],
+            },
+        );
+        inbox.take();
+        crate::hub::ConnectionContext::new("local".into(), 1, hub)
+            .scope(async {
+                inbox.push(Update::OrchestrationSettingsAnswer {
+                    computer: "local".into(),
+                    ticket: 7,
+                    result: Ok(serde_json::json!({"rev": 1})),
+                })
+            })
+            .await;
+        assert!(matches!(
+            &inbox.take()[..],
+            [Update::OrchestrationSettingsAnswer { ticket: 7, .. }]
+        ));
     }
 
     use muqun_gateway::agents::{

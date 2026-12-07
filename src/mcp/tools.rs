@@ -1392,14 +1392,17 @@ impl MuqunMcp {
                 Err(error) => return Ok(task_error(error)),
             }
         } else {
-            crate::orchestration::apply_worker_pool_defaults(
+            if let Err(refusal) = crate::orchestration::apply_worker_pool_defaults(
                 &self.state.db,
                 caller_parent_asid.as_deref(),
                 by.parent.as_ref().map(|t| t.0.as_str()),
                 &mut request,
                 remote,
             )
-            .await;
+            .await
+            {
+                return Ok(invalid(&refusal));
+            }
             let auto_approve = self.state.config.allow_remote_auto_approve;
             match self
                 .state

@@ -383,7 +383,7 @@ mod tests {
         assert!(sanitized.starts_with("You are the designated"));
 
         s.orchestration.runs.push(crate::ui::orchestration::MaoRun {
-            id: "mao-1".into(),
+            id: "o_1".into(),
             reviewer: crate::ui::orchestration::MaoRole {
                 agent: "codex".into(),
                 model: None,

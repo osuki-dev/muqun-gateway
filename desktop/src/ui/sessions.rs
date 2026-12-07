@@ -1983,7 +1983,7 @@ mod tests {
 
         // MAO run owning reviewer, advisor, and delegated subtask
         s.orchestration.runs.push(MaoRun {
-            id: "mao-1".into(),
+            id: "o_1".into(),
             coder_asid: "root".into(),
             reviewer_asid: Some("mao-rev".into()),
             advisor_asid: Some("mao-adv".into()),
@@ -2176,7 +2176,7 @@ mod tests {
 
         s.sessions = vec![root, worker, reviewer];
         s.orchestration.runs.push(MaoRun {
-            id: "run-1".into(),
+            id: "o_run1".into(),
             coder_asid: "root-lead".into(),
             reviewer_asid: Some("reviewer-1".into()),
             subtasks: vec![MaoSubtaskView {
@@ -2222,7 +2222,7 @@ mod tests {
 
         s.sessions = vec![parent, child];
         s.orchestration.runs.push(MaoRun {
-            id: "run-1".into(),
+            id: "o_run1".into(),
             coder_asid: "root-lead".into(),
             subtasks: vec![MaoSubtaskView {
                 task_id: "t-worker-1".into(),

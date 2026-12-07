@@ -346,35 +346,34 @@ pub enum OrchestrationRequest {
     List,
     Read(String),
     Start(serde_json::Value),
-    AuditStart(serde_json::Value),
-    TriggerReview {
-        run: String,
-        reviewer: Option<serde_json::Value>,
-        scope: Option<String>,
-        focus: Option<String>,
-    },
-    AskAdvisor {
-        run: String,
-        question: Option<String>,
-        agent: Option<String>,
-    },
     Approve(String),
     Rework {
         run: String,
         feedback: Option<String>,
         selected_findings: Option<Vec<usize>>,
     },
+    /// Stop a run: the run after the stop, or `{"queued": <run as stored>}`
+    /// when the gateway answered `202` (the stop is still queued and arrives
+    /// with the next event or read).
     Cancel(String),
     CancelTask {
         run: String,
         task: String,
     },
+    /// The gateway's Shepherd settings (`GET /api/orchestrations/settings`).
+    SettingsRead,
+    /// Change the gateway's Shepherd settings (`PUT …/settings`): the new
+    /// settings, or `{"conflict": <stored settings>}` when another client
+    /// wrote since `base_rev`.
+    SettingsWrite(serde_json::Value),
 }
 
 #[derive(Debug, Clone)]
 pub struct OrchestrationError {
     pub message: String,
     pub uncertain: bool,
+    /// The hub or its gateway does not offer the request at all.
+    pub unsupported: bool,
 }
 
 /// What the composer offers for one agent in one folder: the gateway's
@@ -610,6 +609,27 @@ pub enum TaskHubEvent {
     /// Task events were missed (reconnect, or the gateway dropped some):
     /// read the list again.
     Resync,
+}
+
+/// A change to the gateway's orchestration runs, from a hub that is told of
+/// them (the gateway's `orchestration` frames on `/api/ws`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum OrchestrationHubEvent {
+    /// One run changed: the run as `GET /api/orchestrations/{id}` shows it.
+    Updated(Box<serde_json::Value>),
+    /// The Shepherd settings changed: the settings object as
+    /// `GET /api/orchestrations/settings` shows it.
+    Settings(Box<serde_json::Value>),
+    /// Run changes were missed (connect, reconnect, or the gateway dropped
+    /// some): read the list again.
+    Resync,
+}
+
+/// Run changes as they happen, and whether this connection receives them at
+/// all (a gateway without `agent_orchestration_events_v1` sends none).
+pub struct OrchestrationFeed {
+    pub live: tokio::sync::watch::Receiver<bool>,
+    pub events: broadcast::Receiver<OrchestrationHubEvent>,
 }
 
 /// One `GET /api/search` request (`docs/session-search.md`).
@@ -1396,9 +1416,17 @@ pub trait SessionHub: Send + Sync {
     fn link(&self) -> Option<tokio::sync::watch::Receiver<Option<String>>> {
         None
     }
+    /// Check the link now: probe a connected event socket, or end the wait
+    /// before the next reconnect. Nothing for a hub with no link.
+    fn kick(&self) {}
     /// Task changes as they happen, for a hub that is told of them; `None`
     /// when the hub has no task ledger to follow.
     fn task_events(&self) -> Option<broadcast::Receiver<TaskHubEvent>> {
+        None
+    }
+    /// Orchestration run changes as they happen; `None` when the hub has no
+    /// gateway to follow.
+    fn orchestration_feed(&self) -> Option<OrchestrationFeed> {
         None
     }
 }

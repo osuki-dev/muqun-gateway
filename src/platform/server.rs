@@ -273,6 +273,10 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
         peers,
         tasks,
         task_events,
+        orchestration_events: tokio::sync::broadcast::channel(
+            crate::orchestration::events::CAPACITY,
+        )
+        .0,
         home_overview: Default::default(),
         search,
         #[cfg(test)]

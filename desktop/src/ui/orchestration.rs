@@ -1,13 +1,13 @@
-//! MAO (Multi-Agent Orchestration · 智能编排) UI, pipeline state machine,
-//! and automated Coder ⇄ Reviewer execution loop.
+//! MAO (Multi-Agent Orchestration · 智能编排) UI: settings, controls, and a
+//! view of the Coder ⇄ Reviewer runs the gateway executes.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use muqun_gateway::agents::{
-    order_efforts, AgentPart, AgentSessionId, AgentSessionInfo, AgentSessionStatus, ModelRef,
-    TimelineRole, ToolCallStatus,
+    order_efforts, AgentPart, AgentSessionId, AgentSessionStatus, ModelRef, TimelineRole,
+    ToolCallStatus,
 };
 use muqun_gateway::platform::discovery::AgentDiscoveryInfo;
 use rune::{col, el, icon, row, text, Color, El, TextEdit, TextStyle, Tx};
@@ -163,6 +163,29 @@ pub struct MaoSubtaskView {
     pub updated_ms: u64,
 }
 
+/// The gateway's one-line account of a run (`attention` in its view): what is
+/// happening, whether it needs the user, and what the user may do now.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct MaoAttention {
+    pub state: String,
+    /// English; shown only for a `code` this desktop does not know.
+    pub line: String,
+    pub actions: Vec<String>,
+    /// Which situation `line` describes; the desktop words it itself.
+    pub code: String,
+    pub params: MaoAttentionParams,
+}
+
+/// The numbers an attention line uses; absent when it uses none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct MaoAttentionParams {
+    pub round: Option<u64>,
+    pub max_rounds: Option<u64>,
+    pub count: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct MaoRun {
@@ -174,13 +197,8 @@ pub struct MaoRun {
     pub reviewer: MaoRole,
     pub coder_asid: String,
     pub reviewer_asid: Option<String>,
-    pub pending_reviewer_token: Option<u64>,
-    pub pending_review_diff: bool,
-    pub pre_review_msg_id: Option<String>,
     pub base_commit: Option<String>,
     pub base_commits: std::collections::BTreeMap<String, String>,
-    pub last_diff_fingerprint: Option<String>,
-    pub snapshot_retries: u8,
     pub round: u8,
     pub max_rounds: u8,
     pub phase: MaoPhase,
@@ -203,6 +221,9 @@ pub struct MaoRun {
     pub expanded: bool,
     pub created_ms: u64,
     pub updated_ms: u64,
+    /// The gateway's revision of this run; 0 from a gateway that keeps none.
+    pub rev: u64,
+    pub attention: Option<MaoAttention>,
 }
 
 impl Default for MaoRun {
@@ -224,13 +245,8 @@ impl Default for MaoRun {
             },
             coder_asid: String::new(),
             reviewer_asid: None,
-            pending_reviewer_token: None,
-            pending_review_diff: false,
-            pre_review_msg_id: None,
             base_commit: None,
             base_commits: std::collections::BTreeMap::new(),
-            last_diff_fingerprint: None,
-            snapshot_retries: 0,
             round: 1,
             max_rounds: 2,
             phase: MaoPhase::Coding { round: 1 },
@@ -251,6 +267,8 @@ impl Default for MaoRun {
             expanded: false,
             created_ms: 0,
             updated_ms: 0,
+            rev: 0,
+            attention: None,
         }
     }
 }
@@ -414,6 +432,63 @@ impl MaoMenuAnchor {
     }
 }
 
+/// A Shepherd settings request in flight.
+#[derive(Debug, Clone, Copy)]
+pub enum SettingsTicket {
+    Read,
+    Write,
+}
+
+type SettingsFields = serde_json::Map<String, serde_json::Value>;
+
+/// One gateway's Shepherd settings, as this computer knows them. Edits go
+/// out one write at a time: what is shown is `fields` with the keys of the
+/// write in flight and then the held edits laid over it.
+#[derive(Debug, Clone, Default)]
+pub struct GatewaySettings {
+    /// The gateway's revision and fields, as last heard.
+    pub rev: u64,
+    pub fields: SettingsFields,
+    /// The keys of the write in flight, if any.
+    pub writing: Option<SettingsFields>,
+    /// Edits made while a write was in flight, sent after its answer.
+    pub held: SettingsFields,
+    /// The ticket of the latest write answer taken: a read sent before it
+    /// knows older settings.
+    pub written_by: u64,
+}
+
+impl GatewaySettings {
+    /// What the user sees: the gateway's fields under the unanswered edits.
+    fn shown(&self) -> SettingsFields {
+        let mut shown = self.fields.clone();
+        for (key, value) in self.writing.iter().flatten().chain(&self.held) {
+            shown.insert(key.clone(), value.clone());
+        }
+        shown
+    }
+
+    /// Take the gateway's settings when they are newer than those held, or
+    /// `always` (a read answer).
+    fn hear(&mut self, settings: &serde_json::Value, always: bool) -> bool {
+        let Some(rev) = settings.get("rev").and_then(|v| v.as_u64()) else {
+            return false;
+        };
+        if !always && rev <= self.rev {
+            return false;
+        }
+        self.rev = rev;
+        for key in SETTINGS_KEYS {
+            if let Some(value) = settings.get(key) {
+                self.fields.insert(key.into(), value.clone());
+            }
+        }
+        true
+    }
+}
+
+const SETTINGS_KEYS: [&str; 3] = ["enabled", "shepherd_pool", "agent_pool"];
+
 #[derive(Debug)]
 pub struct View {
     pub runs: Vec<MaoRun>,
@@ -424,9 +499,22 @@ pub struct View {
     pub reviewer_catalogs: HashMap<String, Arc<CatalogView>>,
     pub catalog_requests: HashMap<u64, String>,
     pub synced_computers: HashSet<String>,
+    /// Computers whose gateway sends run changes as they happen
+    /// (`agent_orchestration_events_v1`); the others are polled.
+    pub live_computers: HashSet<String>,
+    /// Computers whose gateway holds the Shepherd settings
+    /// (`agent_orchestration_settings_v1`), and what is known of them.
+    pub settings: HashMap<String, GatewaySettings>,
+    /// Edits made before this computer's gateway settings were read: sent
+    /// (or seeded) when the read answers, kept local if it fails.
+    pub settings_unread: SettingsFields,
+    /// This computer's gateway said it has no Shepherd settings; edits stay
+    /// local without asking again until its feed reconnects.
+    pub settings_unsupported: bool,
+    /// Settings requests in flight, by ticket, with the computer each went to.
+    pub settings_tickets: HashMap<u64, (String, SettingsTicket)>,
     pub enabled_sessions: HashSet<String>,
     pub gateway_start_tokens: HashMap<u64, (String, u64)>,
-    pub pending_audit_tickets: HashMap<u64, String>,
     pub pending_start_runs: HashMap<String, (String, u64)>,
     pub preserved_titles: HashMap<String, String>,
     pub last_gateway_poll_ms: u64,
@@ -440,7 +528,6 @@ pub struct View {
     pub expanded_turns: HashSet<String>,
     pub dismissed_runs: HashSet<String>,
     pub dismissed_quota_banners: HashSet<String>,
-    pub next_seq: u64,
 }
 
 fn runs_state_path() -> Option<PathBuf> {
@@ -458,7 +545,14 @@ fn load_persisted_runs() -> Vec<MaoRun> {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    parse_persisted_runs(&raw)
+}
+
+fn parse_persisted_runs(raw: &str) -> Vec<MaoRun> {
+    let runs: Vec<MaoRun> = serde_json::from_str(raw).unwrap_or_default();
+    runs.into_iter()
+        .filter(|r| r.id.starts_with("o_"))
+        .collect()
 }
 
 fn persist_runs(s: &UiState) {
@@ -512,11 +606,6 @@ fn persist_runs(s: &UiState) {
 impl Default for View {
     fn default() -> Self {
         let runs = load_persisted_runs();
-        let next_seq = runs
-            .iter()
-            .filter_map(|r| r.id.strip_prefix("mao-")?.parse::<u64>().ok())
-            .max()
-            .unwrap_or(0);
         let selected_run = runs.last().map(|r| r.id.clone());
         let enabled_sessions = runs
             .iter()
@@ -532,9 +621,13 @@ impl Default for View {
             reviewer_catalogs: HashMap::new(),
             catalog_requests: HashMap::new(),
             synced_computers: HashSet::new(),
+            live_computers: HashSet::new(),
+            settings: HashMap::new(),
+            settings_unread: SettingsFields::new(),
+            settings_unsupported: false,
+            settings_tickets: HashMap::new(),
             enabled_sessions,
             gateway_start_tokens: HashMap::new(),
-            pending_audit_tickets: HashMap::new(),
             pending_start_runs: HashMap::new(),
             preserved_titles: HashMap::new(),
             last_gateway_poll_ms: 0,
@@ -548,7 +641,6 @@ impl Default for View {
             expanded_turns: HashSet::new(),
             dismissed_runs: HashSet::new(),
             dismissed_quota_banners: HashSet::new(),
-            next_seq,
         }
     }
 }
@@ -724,168 +816,6 @@ impl View {
         };
         Some(label)
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReviewVerdict {
-    Approved { summary: String },
-    ChangesRequested { feedback: String },
-}
-
-pub fn parse_review_findings(reply: &str) -> Vec<MaoFinding> {
-    let mut findings = Vec::new();
-    for raw in reply.lines() {
-        let trimmed = raw
-            .trim()
-            .trim_start_matches('-')
-            .trim_start_matches('*')
-            .trim();
-        let upper = trimmed.to_ascii_uppercase();
-        let Some(pos) = upper.find("MAO_ISSUE:") else {
-            continue;
-        };
-        let mut rest = trimmed[pos + "MAO_ISSUE:".len()..].trim();
-        let mut severity = "medium".to_string();
-        if let Some(after_open) = rest.strip_prefix('[') {
-            if let Some(close) = after_open.find(']') {
-                let tag = after_open[..close].trim().to_ascii_uppercase();
-                severity = match tag.as_str() {
-                    "HIGH" | "CRITICAL" | "BLOCKER" => "high",
-                    "LOW" | "NIT" | "INFO" => "low",
-                    _ => "medium",
-                }
-                .to_string();
-                rest = after_open[close + 1..].trim();
-            }
-        }
-        let (location, message) = if let Some((loc, msg)) = rest.split_once('|') {
-            (loc.trim(), msg.trim())
-        } else if let Some((loc, msg)) = rest.split_once('—') {
-            (loc.trim(), msg.trim())
-        } else if let Some((loc, msg)) = rest.split_once(" - ") {
-            (loc.trim(), msg.trim())
-        } else {
-            ("workspace", rest)
-        };
-        if !message.is_empty() {
-            findings.push(MaoFinding {
-                severity,
-                location: if location.is_empty() {
-                    "workspace".into()
-                } else {
-                    location.to_string()
-                },
-                message: concise_excerpt(message, 220),
-            });
-        }
-        if findings.len() >= 16 {
-            break;
-        }
-    }
-    findings
-}
-
-pub fn clean_review_summary(reply: &str, max_chars: usize) -> String {
-    let lines: Vec<&str> = reply
-        .lines()
-        .filter(|line| {
-            let upper = line.trim().to_ascii_uppercase();
-            !upper.contains("MAO_VERDICT:") && !upper.contains("MAO_ISSUE:")
-        })
-        .collect();
-    let cleaned = lines.join("\n");
-    if !cleaned.trim().is_empty() {
-        return concise_excerpt(&cleaned, max_chars);
-    }
-    let findings = parse_review_findings(reply);
-    if !findings.is_empty() {
-        let joined = findings
-            .into_iter()
-            .map(|f| {
-                format!(
-                    "[{}] {}: {}",
-                    f.severity.to_uppercase(),
-                    f.location,
-                    f.message
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        return concise_excerpt(&joined, max_chars);
-    }
-    String::new()
-}
-
-pub fn parse_review_verdict(reply: &str) -> ReviewVerdict {
-    let trimmed = reply.trim();
-    if trimmed.is_empty() {
-        return ReviewVerdict::Approved {
-            summary: String::new(),
-        };
-    }
-
-    // Prefer an explicit last `MAO_VERDICT:` marker so quoted instructions
-    // earlier in a transcript do not override the actual final decision.
-    let mut explicit: Option<bool> = None;
-    for raw in trimmed.lines() {
-        let upper = raw.trim().to_ascii_uppercase();
-        if let Some(pos) = upper.find("MAO_VERDICT:") {
-            let tail = upper[pos + "MAO_VERDICT:".len()..].trim();
-            if tail.starts_with("CHANGES_REQUESTED")
-                || tail.starts_with("REQUEST_CHANGES")
-                || tail.starts_with("REJECTED")
-            {
-                explicit = Some(false);
-            } else if tail.starts_with("APPROVED") || tail.starts_with("PASS") {
-                explicit = Some(true);
-            }
-        }
-    }
-
-    let summary = clean_review_summary(trimmed, 2400);
-    let feedback = clean_review_summary(trimmed, 3200);
-    let findings = parse_review_findings(trimmed);
-    let low_only = !findings.is_empty() && findings.iter().all(|f| f.severity == "low");
-    match explicit {
-        Some(true) => ReviewVerdict::Approved { summary },
-        Some(false) if low_only => ReviewVerdict::Approved { summary },
-        Some(false) => ReviewVerdict::ChangesRequested { feedback },
-        None => {
-            let lower = trimmed.to_ascii_lowercase();
-            let negative = [
-                "changes requested",
-                "changes_requested",
-                "must fix",
-                "blocking issue",
-                "blocker:",
-                "need to fix",
-                "issues found",
-                "需要修改",
-                "存在问题",
-                "不通过",
-                "打回修改",
-            ];
-            if !low_only
-                && negative
-                    .iter()
-                    .any(|needle| lower.contains(needle) || trimmed.contains(needle))
-            {
-                ReviewVerdict::ChangesRequested { feedback }
-            } else {
-                ReviewVerdict::Approved { summary }
-            }
-        }
-    }
-}
-
-fn diff_fingerprint(files: &[(String, usize, usize)], diff_summary: &str) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut sorted: Vec<_> = files.to_vec();
-    sorted.sort();
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    sorted.hash(&mut hasher);
-    diff_summary.trim().hash(&mut hasher);
-    format!("{:016x}:{}", hasher.finish(), sorted.len())
 }
 
 fn concise_excerpt(text: &str, max_chars: usize) -> String {
@@ -1363,7 +1293,87 @@ fn variants_for_model(s: &UiState, agent_id: &str, model: Option<&ModelRef>) -> 
     tiers
 }
 
+/// Save an edit of the MAO preferences. When this computer's gateway holds
+/// the Shepherd settings, a change of the switch or a pool is also written
+/// there, whichever computer is shown, one write at a time; the edit shows
+/// at once.
 fn save_mao_prefs(s: &mut UiState, prefs: MaoPrefs) {
+    let shown = settings_body(&s.cfg.ui.mao);
+    let mut changed = settings_body(&prefs);
+    changed.retain(|key, value| shown.get(key) != Some(value));
+    store_mao_prefs(s, prefs);
+    if changed.is_empty() {
+        return;
+    }
+    let Some(gateway) = s.orchestration.settings.get_mut(SETTINGS_GATEWAY) else {
+        // Not read yet: keep the edit for the read's answer.
+        if !s.orchestration.settings_unsupported {
+            s.orchestration.settings_unread.extend(changed);
+            ensure_settings_read(s);
+        }
+        return;
+    };
+    if gateway.writing.is_some() {
+        gateway.held.extend(changed);
+    } else {
+        write_settings(s, SETTINGS_GATEWAY, changed);
+    }
+}
+
+/// Send `changed` to `computer`'s gateway as the one write in flight, based
+/// on the revision held.
+fn write_settings(s: &mut UiState, computer: &str, changed: SettingsFields) {
+    let Some(gateway) = s.orchestration.settings.get_mut(computer) else {
+        return;
+    };
+    let mut body = changed.clone();
+    body.insert("base_rev".into(), serde_json::json!(gateway.rev));
+    gateway.writing = Some(changed);
+    send_settings(
+        s,
+        computer,
+        SettingsTicket::Write,
+        crate::hub::OrchestrationRequest::SettingsWrite(serde_json::Value::Object(body)),
+    );
+}
+
+/// The switch and pools as the gateway's Shepherd settings carry them.
+fn settings_body(prefs: &MaoPrefs) -> SettingsFields {
+    let mut body = serde_json::Map::new();
+    body.insert("enabled".into(), serde_json::json!(prefs.enabled));
+    body.insert(
+        "shepherd_pool".into(),
+        serde_json::Value::Array(build_role_slice_json(&prefs.shepherd_pool)),
+    );
+    body.insert(
+        "agent_pool".into(),
+        serde_json::Value::Array(build_role_slice_json(&prefs.agent_pool)),
+    );
+    body
+}
+
+/// Send a settings request to `computer`'s gateway, whichever computer is
+/// shown; its answer is matched back to `computer`.
+fn send_settings(
+    s: &mut UiState,
+    computer: &str,
+    ticket_kind: SettingsTicket,
+    request: crate::hub::OrchestrationRequest,
+) {
+    let ticket = s.next_token;
+    s.next_token += 1;
+    s.orchestration
+        .settings_tickets
+        .insert(ticket, (computer.to_string(), ticket_kind));
+    s.send(Command::Orchestration {
+        computer: computer.to_string(),
+        ticket,
+        request,
+    });
+}
+
+/// Keep `prefs` locally, without telling the gateway.
+fn store_mao_prefs(s: &mut UiState, prefs: MaoPrefs) {
     let sync_start = s.cfg.ui.mao.shepherd_pool != prefs.shepherd_pool
         || (!s.cfg.ui.mao.enabled && prefs.enabled);
     s.edit(ConfigEdit::Mao(prefs));
@@ -1655,106 +1665,6 @@ fn toggle_auto_review(s: &mut UiState, anchor: MaoMenuAnchor) {
     s.menu = Some(OpenMenu::MaoReviewer(anchor));
 }
 
-pub fn on_baseline_captured(
-    s: &mut UiState,
-    run_id: &str,
-    base_commit: Option<String>,
-    base_commits: std::collections::BTreeMap<String, String>,
-) {
-    if base_commits.is_empty() && base_commit.is_none() {
-        return;
-    }
-    if let Some(run) = s.orchestration.runs.iter_mut().find(|r| r.id == run_id) {
-        if run.base_commits.is_empty() && !base_commits.is_empty() {
-            run.base_commits = base_commits;
-        }
-        if run.base_commit.is_none() {
-            run.base_commit = base_commit.or_else(|| run.base_commits.values().next().cloned());
-        }
-        persist_runs(s);
-    }
-}
-
-pub fn on_start_submitted(
-    s: &mut UiState,
-    pending_asid: &str,
-    prompt: &str,
-    cwd: &str,
-    coder_agent: &str,
-    coder_model: Option<ModelRef>,
-) {
-    if !is_start_enabled(s) {
-        return;
-    }
-    s.orchestration
-        .enabled_sessions
-        .insert(pending_asid.to_string());
-    let reviewer = effective_reviewer(s, coder_agent);
-    ensure_reviewer_catalog(s, &reviewer.agent);
-    let seq = {
-        s.orchestration.next_seq += 1;
-        s.orchestration.next_seq
-    };
-    let now = now_ms();
-    let max_rounds = s.cfg.ui.mao.max_rounds.clamp(1, 5);
-    let lang = s.cfg.general.language;
-    let coder_name = s.agent_name(coder_agent);
-    let id = format!("mao-{seq}");
-    let goal_str = prompt.trim().to_string();
-    let cwd_str = cwd.trim().to_string();
-    let run = MaoRun {
-        id: id.clone(),
-        computer: s.current_computer().to_string(),
-        goal: goal_str.clone(),
-        cwd: cwd_str.clone(),
-        coder: MaoRole {
-            agent: coder_agent.to_string(),
-            model: coder_model,
-            machine: None,
-        },
-        reviewer,
-        coder_asid: pending_asid.to_string(),
-        reviewer_asid: None,
-        pending_reviewer_token: None,
-        pending_review_diff: false,
-        pre_review_msg_id: None,
-        base_commit: None,
-        base_commits: std::collections::BTreeMap::new(),
-        last_diff_fingerprint: None,
-        snapshot_retries: 0,
-        round: 1,
-        max_rounds,
-        phase: MaoPhase::Coding { round: 1 },
-        files: Vec::new(),
-        coder_summary: String::new(),
-        review_summary: String::new(),
-        findings: Vec::new(),
-        steps: vec![MaoStep {
-            kind: MaoStepKind::Coding,
-            round: 1,
-            title: format!("{} #1 · {coder_name}", tr_ref(lang, "Coding")),
-            detail: concise_excerpt(prompt, 180),
-            status: "running",
-            asid: Some(pending_asid.to_string()),
-            time_ms: now,
-        }],
-        expanded: false,
-        created_ms: now,
-        updated_ms: now,
-        ..Default::default()
-    };
-    s.orchestration.runs.push(run);
-    s.orchestration.selected_run = Some(id.clone());
-    if !cwd_str.is_empty() {
-        s.send(Command::MaoCaptureBaseline {
-            run_id: id,
-            cwd: cwd_str,
-            goal: goal_str,
-        });
-    }
-    persist_runs(s);
-}
-
 pub fn preserve_session_title(s: &mut UiState, asid: &str) {
     if asid.is_empty()
         || asid.starts_with("new-")
@@ -1781,233 +1691,6 @@ pub fn on_user_renamed_session(s: &mut UiState, asid: &str, title: &str) {
         s.orchestration
             .preserved_titles
             .insert(asid.to_string(), trimmed.to_string());
-    }
-}
-
-pub fn on_session_submitted(s: &mut UiState, asid: &str, prompt: &str) {
-    if !is_session_mao_enabled(s, asid) {
-        return;
-    }
-    preserve_session_title(s, asid);
-    // Manual prompts inside a dedicated Reviewer session should not fork nested MAO runs.
-    if s.orchestration
-        .runs
-        .iter()
-        .any(|r| r.reviewer_asid.as_deref() == Some(asid))
-    {
-        return;
-    }
-
-    let now = now_ms();
-    let lang = s.cfg.general.language;
-    if let Some(existing_idx) = s
-        .orchestration
-        .runs
-        .iter()
-        .rposition(|r| r.coder_asid == asid)
-    {
-        if !s.orchestration.runs[existing_idx].is_active() {
-            let existing_coder = s.orchestration.runs[existing_idx].coder.agent.clone();
-            let coder_name = agents::name(&existing_coder, &s.agents);
-            let session_reviewer = effective_reviewer_for(s, &existing_coder, Some(asid));
-            let session_rounds = effective_max_rounds(s, Some(asid));
-            let existing = &mut s.orchestration.runs[existing_idx];
-            existing.reviewer = session_reviewer;
-            existing.round = 1;
-            existing.max_rounds = session_rounds;
-            existing.goal = prompt.trim().to_string();
-            existing.phase = MaoPhase::Coding { round: 1 };
-            existing.pending_review_diff = false;
-            existing.base_commits.clear();
-            existing.base_commit = None;
-            existing.last_diff_fingerprint = None;
-            existing.snapshot_retries = 0;
-            existing.files.clear();
-            existing.coder_summary.clear();
-            existing.review_summary.clear();
-            existing.findings.clear();
-            existing.updated_ms = now;
-            existing.steps.push(MaoStep {
-                kind: MaoStepKind::Coding,
-                round: 1,
-                title: format!("{} #1 · {coder_name}", tr_ref(lang, "Follow-up coding")),
-                detail: concise_excerpt(prompt, 180),
-                status: "running",
-                asid: Some(asid.to_string()),
-                time_ms: now,
-            });
-            let run_id = existing.id.clone();
-            let run_cwd = existing.cwd.clone();
-            let run_goal = existing.goal.clone();
-            s.orchestration.selected_run = Some(run_id.clone());
-            if !run_cwd.trim().is_empty() {
-                s.send(Command::MaoCaptureBaseline {
-                    run_id,
-                    cwd: run_cwd,
-                    goal: run_goal,
-                });
-            }
-            persist_runs(s);
-        } else {
-            s.orchestration.runs[existing_idx].updated_ms = now;
-        }
-        return;
-    }
-
-    let info = s.session_by_id(asid).cloned();
-    let coder_agent = info
-        .as_ref()
-        .map(|i| i.agent_id.clone())
-        .unwrap_or_else(|| s.start_agent.clone());
-    let coder_model = info.as_ref().and_then(|i| i.model.clone());
-    let cwd = info
-        .as_ref()
-        .and_then(|i| i.directory.clone())
-        .unwrap_or_default();
-    let reviewer = effective_reviewer_for(s, &coder_agent, Some(asid));
-    ensure_reviewer_catalog(s, &reviewer.agent);
-    let max_rounds = effective_max_rounds(s, Some(asid));
-    let seq = {
-        s.orchestration.next_seq += 1;
-        s.orchestration.next_seq
-    };
-    let coder_name = s.agent_name(&coder_agent);
-    let id = format!("mao-{seq}");
-    let goal_str = prompt.trim().to_string();
-    s.orchestration.runs.push(MaoRun {
-        id: id.clone(),
-        computer: s.current_computer().to_string(),
-        goal: goal_str.clone(),
-        cwd: cwd.clone(),
-        coder: MaoRole {
-            agent: coder_agent,
-            model: coder_model,
-            machine: None,
-        },
-        reviewer,
-        coder_asid: asid.to_string(),
-        reviewer_asid: None,
-        pending_reviewer_token: None,
-        pending_review_diff: false,
-        pre_review_msg_id: None,
-        base_commit: None,
-        base_commits: std::collections::BTreeMap::new(),
-        last_diff_fingerprint: None,
-        snapshot_retries: 0,
-        round: 1,
-        max_rounds,
-        phase: MaoPhase::Coding { round: 1 },
-        files: Vec::new(),
-        coder_summary: String::new(),
-        review_summary: String::new(),
-        findings: Vec::new(),
-        steps: vec![MaoStep {
-            kind: MaoStepKind::Coding,
-            round: 1,
-            title: format!("{} #1 · {coder_name}", tr_ref(lang, "Coding")),
-            detail: concise_excerpt(prompt, 180),
-            status: "running",
-            asid: Some(asid.to_string()),
-            time_ms: now,
-        }],
-        expanded: false,
-        created_ms: now,
-        updated_ms: now,
-        ..Default::default()
-    });
-    if !cwd.trim().is_empty() {
-        s.send(Command::MaoCaptureBaseline {
-            run_id: id.clone(),
-            cwd,
-            goal: goal_str,
-        });
-    }
-    s.orchestration.selected_run = Some(id);
-    s.sync_watch();
-    persist_runs(s);
-}
-
-pub fn on_session_created(s: &mut UiState, token: u64, info: &AgentSessionInfo) {
-    let pending_id = format!("new-{token}");
-    let real_id = info.asid.0.clone();
-    let mut promoted_mao = false;
-    if s.orchestration.enabled_sessions.remove(&pending_id)
-        && s.cfg.ui.mao.session_overrides.get(&real_id) != Some(&false)
-    {
-        s.orchestration.enabled_sessions.insert(real_id.clone());
-        promoted_mao = true;
-    }
-    let mut matched = false;
-    let mut lineage_pairs: Vec<(String, String)> = Vec::new();
-    let mut created_reviewer: Option<String> = None;
-    let mut baseline_captures: Vec<(String, String, String)> = Vec::new();
-
-    for run in &mut s.orchestration.runs {
-        if run.coder_asid == pending_id {
-            run.coder_asid = real_id.clone();
-            if s.cfg.ui.mao.session_overrides.get(&real_id) != Some(&false) {
-                s.orchestration.enabled_sessions.insert(real_id.clone());
-                promoted_mao = true;
-            }
-            if run.cwd.is_empty() {
-                if let Some(dir) = &info.directory {
-                    run.cwd = dir.clone();
-                }
-            }
-            if run.base_commits.is_empty() && !run.cwd.trim().is_empty() {
-                baseline_captures.push((run.id.clone(), run.cwd.clone(), run.goal.clone()));
-            }
-            for step in &mut run.steps {
-                if step.asid.as_deref() == Some(pending_id.as_str()) {
-                    step.asid = Some(real_id.clone());
-                }
-            }
-            run.updated_ms = now_ms();
-            matched = true;
-        }
-        if run.pending_reviewer_token == Some(token) {
-            run.pending_reviewer_token = None;
-            run.reviewer_asid = Some(real_id.clone());
-            if let Some(step) = run
-                .steps
-                .iter_mut()
-                .rev()
-                .find(|st| st.kind == MaoStepKind::Review && st.asid.is_none())
-            {
-                step.asid = Some(real_id.clone());
-            }
-            run.updated_ms = now_ms();
-            if !run.coder_asid.starts_with("new-") {
-                lineage_pairs.push((real_id.clone(), run.coder_asid.clone()));
-            }
-            created_reviewer = Some(real_id.clone());
-            matched = true;
-        }
-    }
-
-    for (run_id, cwd, goal) in baseline_captures {
-        s.send(Command::MaoCaptureBaseline { run_id, cwd, goal });
-    }
-    for (child, parent) in &lineage_pairs {
-        s.remember_subagent_context(child, Some(parent));
-    }
-    if let Some(rev_id) = created_reviewer {
-        s.timelines.entry(rev_id.clone()).or_default();
-        if s.mode == Mode::Session {
-            if let Some((_, coder_parent)) = lineage_pairs.first() {
-                if !coder_parent.starts_with("new-") && coder_parent != &rev_id {
-                    s.open_detail(coder_parent, &rev_id);
-                }
-            }
-        }
-    }
-    if promoted_mao {
-        set_session_mao_override(s, &real_id, true);
-    }
-    if matched {
-        s.auto_approve.insert(real_id, true);
-        s.sync_watch();
-        persist_runs(s);
     }
 }
 
@@ -2038,9 +1721,9 @@ fn latest_assistant_entry(
 }
 
 pub fn on_session_status(s: &mut UiState, asid: &str, status: AgentSessionStatus) {
-    let lang = s.cfg.general.language;
-    let now = now_ms();
-
+    if runs_arrive_live(s) {
+        return;
+    }
     let mut gateway_reads: Vec<String> = Vec::new();
     for run in &s.orchestration.runs {
         if !run.id.starts_with("o_") || !run.is_active() {
@@ -2062,714 +1745,6 @@ pub fn on_session_status(s: &mut UiState, asid: &str, status: AgentSessionStatus
     for run_id in &gateway_reads {
         request_gateway_read(s, run_id);
     }
-
-    // Check Coder state transitions first (local standalone runs only).
-    let mut prepare_cmd: Option<Command> = None;
-    for run in &mut s.orchestration.runs {
-        if run.id.starts_with("o_") || run.coder_asid != asid {
-            continue;
-        }
-        if let MaoPhase::Coding { .. } = run.phase {
-            match status {
-                AgentSessionStatus::Idle if !run.pending_review_diff => {
-                    run.pending_review_diff = true;
-                    run.updated_ms = now;
-                    if let Some(step) = run
-                        .steps
-                        .iter_mut()
-                        .rev()
-                        .find(|st| matches!(st.kind, MaoStepKind::Coding | MaoStepKind::Rework))
-                    {
-                        step.status = "completed";
-                    }
-                    prepare_cmd = Some(Command::MaoPrepareReview {
-                        run_id: run.id.clone(),
-                        coder_asid: run.coder_asid.clone(),
-                        cwd: run.cwd.clone(),
-                        goal: run.goal.clone(),
-                        base_commit: run.base_commit.clone(),
-                        base_commits: run.base_commits.clone(),
-                    });
-                }
-                AgentSessionStatus::Failed => {
-                    run.pending_review_diff = false;
-                    run.phase = MaoPhase::Failed {
-                        error: tr(lang, "Coder session failed."),
-                    };
-                    run.updated_ms = now;
-                    if let Some(step) = run.steps.last_mut() {
-                        if step.status == "running" {
-                            step.status = "failed";
-                        }
-                    }
-                }
-                AgentSessionStatus::Interrupted => {
-                    run.pending_review_diff = false;
-                    run.phase = MaoPhase::Cancelled;
-                    run.updated_ms = now;
-                    if let Some(step) = run.steps.last_mut() {
-                        if step.status == "running" {
-                            step.status = "cancelled";
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    if let Some(cmd) = prepare_cmd {
-        s.send(cmd);
-    }
-
-    // Check Reviewer state transitions.
-    #[derive(Clone)]
-    enum ReviewerOutcome {
-        NeedSnapshot(String),
-        Approved {
-            reviewer_name: String,
-            round: u8,
-        },
-        Rework {
-            coder_asid: String,
-            prompt: String,
-            echo: String,
-            round: u8,
-            reviewer_name: String,
-        },
-        MaxRoundsReached {
-            reviewer_name: String,
-            round: u8,
-        },
-    }
-
-    let mut outcomes: Vec<ReviewerOutcome> = Vec::new();
-    for run in &mut s.orchestration.runs {
-        if run.reviewer_asid.as_deref() != Some(asid) {
-            continue;
-        }
-        let MaoPhase::Reviewing { round } = run.phase else {
-            continue;
-        };
-        let reviewer_name = agents::name(&run.reviewer.agent, &s.agents);
-        match status {
-            AgentSessionStatus::Idle => {
-                let latest = latest_assistant_entry(&s.timelines, asid);
-                let fresh = latest
-                    .as_ref()
-                    .is_some_and(|(msg_id, _)| run.pre_review_msg_id.as_ref() != Some(msg_id));
-                if !fresh {
-                    run.snapshot_retries = run.snapshot_retries.saturating_add(1);
-                    if run.snapshot_retries == 1 {
-                        outcomes.push(ReviewerOutcome::NeedSnapshot(asid.to_string()));
-                    } else {
-                        let fallback = if run.review_summary.is_empty() {
-                            tr(lang, "Waiting for approval")
-                        } else {
-                            run.review_summary.clone()
-                        };
-                        run.phase = MaoPhase::ChangesRequested {
-                            round,
-                            feedback: fallback.clone(),
-                        };
-                        run.updated_ms = now;
-                        if let Some(step) = run
-                            .steps
-                            .iter_mut()
-                            .rev()
-                            .find(|st| st.kind == MaoStepKind::Review && st.round == round)
-                        {
-                            step.status = "warning";
-                            step.detail = concise_excerpt(&fallback, 220);
-                        }
-                        outcomes.push(ReviewerOutcome::MaxRoundsReached {
-                            reviewer_name,
-                            round,
-                        });
-                    }
-                    continue;
-                }
-                run.snapshot_retries = 0;
-                let (_, reply) = latest.unwrap();
-                run.findings = parse_review_findings(&reply);
-                run.review_summary = clean_review_summary(&reply, 600);
-                match parse_review_verdict(&reply) {
-                    ReviewVerdict::Approved { summary } => {
-                        run.phase = MaoPhase::Approved {
-                            round,
-                            summary: summary.clone(),
-                        };
-                        run.updated_ms = now;
-                        if let Some(step) = run
-                            .steps
-                            .iter_mut()
-                            .rev()
-                            .find(|st| st.kind == MaoStepKind::Review && st.round == round)
-                        {
-                            step.status = "completed";
-                            step.detail = clean_review_summary(&reply, 240);
-                        }
-                        run.steps.push(MaoStep {
-                            kind: MaoStepKind::Verdict,
-                            round,
-                            title: format!("{} #{round}", tr_ref(lang, "Review approved")),
-                            detail: if summary.is_empty() {
-                                tr(lang, "Reviewer approved the changes.")
-                            } else {
-                                summary
-                            },
-                            status: "completed",
-                            asid: Some(asid.to_string()),
-                            time_ms: now,
-                        });
-                        outcomes.push(ReviewerOutcome::Approved {
-                            reviewer_name,
-                            round,
-                        });
-                    }
-                    ReviewVerdict::ChangesRequested { feedback } => {
-                        if let Some(step) = run
-                            .steps
-                            .iter_mut()
-                            .rev()
-                            .find(|st| st.kind == MaoStepKind::Review && st.round == round)
-                        {
-                            step.status = "warning";
-                            step.detail = concise_excerpt(&feedback, 240);
-                        }
-                        if round < run.max_rounds {
-                            let next_round = round + 1;
-                            run.round = next_round;
-                            run.phase = MaoPhase::Coding { round: next_round };
-                            run.updated_ms = now;
-                            run.steps.push(MaoStep {
-                                kind: MaoStepKind::Rework,
-                                round: next_round,
-                                title: format!(
-                                    "{} #{next_round} · {}",
-                                    tr_ref(lang, "Rework"),
-                                    agents::name(&run.coder.agent, &s.agents)
-                                ),
-                                detail: concise_excerpt(&feedback, 220),
-                                status: "running",
-                                asid: Some(run.coder_asid.clone()),
-                                time_ms: now,
-                            });
-                            let prompt = build_rework_prompt(
-                                &run.goal,
-                                next_round,
-                                run.max_rounds,
-                                &reviewer_name,
-                                &feedback,
-                                &run.findings,
-                            );
-                            let echo = format!(
-                                "[Shepherd · Review Round {round} Feedback from {reviewer_name}]\n\n{}{}",
-                                concise_excerpt(&feedback, 600),
-                                format_findings_block(&run.findings)
-                            );
-                            outcomes.push(ReviewerOutcome::Rework {
-                                coder_asid: run.coder_asid.clone(),
-                                prompt,
-                                echo,
-                                round: next_round,
-                                reviewer_name,
-                            });
-                        } else {
-                            run.phase = MaoPhase::ChangesRequested {
-                                round,
-                                feedback: feedback.clone(),
-                            };
-                            run.updated_ms = now;
-                            run.steps.push(MaoStep {
-                                kind: MaoStepKind::Verdict,
-                                round,
-                                title: format!(
-                                    "{} ({}/{})",
-                                    tr_ref(lang, "Changes requested"),
-                                    round,
-                                    run.max_rounds
-                                ),
-                                detail: concise_excerpt(&feedback, 240),
-                                status: "warning",
-                                asid: Some(asid.to_string()),
-                                time_ms: now,
-                            });
-                            outcomes.push(ReviewerOutcome::MaxRoundsReached {
-                                reviewer_name,
-                                round,
-                            });
-                        }
-                    }
-                }
-            }
-            AgentSessionStatus::Failed => {
-                if let Some(step) = run.steps.last_mut() {
-                    if step.status == "running" {
-                        step.status = if run.files.is_empty() {
-                            "failed"
-                        } else {
-                            "warning"
-                        };
-                    }
-                }
-                if !run.files.is_empty() {
-                    run.phase = MaoPhase::ChangesRequested {
-                        round,
-                        feedback: tr(lang, "Reviewer session failed."),
-                    };
-                    outcomes.push(ReviewerOutcome::MaxRoundsReached {
-                        reviewer_name,
-                        round,
-                    });
-                } else {
-                    run.phase = MaoPhase::Failed {
-                        error: tr(lang, "Reviewer session failed."),
-                    };
-                }
-                run.updated_ms = now;
-            }
-            AgentSessionStatus::Interrupted => {
-                run.phase = MaoPhase::Cancelled;
-                run.updated_ms = now;
-                if let Some(step) = run.steps.last_mut() {
-                    if step.status == "running" {
-                        step.status = "cancelled";
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    for outcome in outcomes {
-        match outcome {
-            ReviewerOutcome::NeedSnapshot(rev_asid) => {
-                s.send(Command::OpenTile(AgentSessionId(rev_asid)));
-            }
-            ReviewerOutcome::Approved {
-                reviewer_name,
-                round,
-            } => {
-                s.sync_watch();
-                persist_runs(s);
-                s.notify(
-                    ToastLevel::Success,
-                    tr(lang, "Shepherd review approved"),
-                    Some(format!("{reviewer_name} · #{round}")),
-                );
-            }
-            ReviewerOutcome::Rework {
-                coder_asid,
-                prompt,
-                echo,
-                round,
-                reviewer_name,
-            } => {
-                let token = s.next_token;
-                s.next_token += 1;
-                s.echo_sent(&coder_asid, token, echo, &[], None);
-                let switching_from_reviewer = s
-                    .orchestration
-                    .runs
-                    .iter()
-                    .find(|r| r.coder_asid == coder_asid)
-                    .and_then(|r| r.reviewer_asid.clone())
-                    .filter(|rev| s.selected.as_deref() == Some(rev.as_str()));
-                s.send(Command::Compose(ComposeCommand::Submit {
-                    token,
-                    target: Target::Session(AgentSessionId(coder_asid.clone())),
-                    deliver: Deliver::Prompt(prompt),
-                    attachments: Vec::new(),
-                    computer_ids: Vec::new(),
-                    delivery: None,
-                    auto_approve: true,
-                }));
-                if let Some(rev_id) = switching_from_reviewer {
-                    s.open_session(&coder_asid);
-                    if rev_id != coder_asid {
-                        s.open_detail(&coder_asid, &rev_id);
-                    }
-                }
-                s.notify(
-                    ToastLevel::Info,
-                    tr(lang, "Shepherd rework dispatched"),
-                    Some(format!("{reviewer_name} → #{round}")),
-                );
-            }
-            ReviewerOutcome::MaxRoundsReached {
-                reviewer_name,
-                round,
-            } => {
-                s.sync_watch();
-                persist_runs(s);
-                s.notify(
-                    ToastLevel::Warning,
-                    tr(lang, "Shepherd review requested changes"),
-                    Some(format!("{reviewer_name} · #{round}")),
-                );
-            }
-        }
-    }
-    if s.orchestration.is_tracked(asid) {
-        persist_runs(s);
-    }
-}
-
-pub fn on_review_ready(
-    s: &mut UiState,
-    run_id: &str,
-    mut diff_summary: String,
-    files: Vec<(String, usize, usize)>,
-) {
-    let lang = s.cfg.general.language;
-    let now = now_ms();
-    let Some(idx) = s.orchestration.runs.iter().position(|r| r.id == run_id) else {
-        return;
-    };
-    let (coder_id_lookup, run_cwd_lookup) = {
-        let run = &s.orchestration.runs[idx];
-        (run.coder_asid.clone(), run.cwd.clone())
-    };
-    let mut merged: Vec<muqun_gateway::orchestration::ChangedFile> = Vec::new();
-    let incoming_files = files
-        .into_iter()
-        .map(
-            |(path, additions, deletions)| muqun_gateway::orchestration::ChangedFile {
-                path,
-                additions,
-                deletions,
-            },
-        )
-        .collect();
-    muqun_gateway::orchestration::merge_changed_files(&run_cwd_lookup, &mut merged, incoming_files);
-    if let Some(tl) = s.timelines.get(&coder_id_lookup) {
-        let turn_start = tl
-            .items
-            .iter()
-            .rposition(|item| item.role == TimelineRole::User)
-            .map_or(0, |idx| idx + 1);
-        let (tl_files, tl_evidence) = muqun_gateway::orchestration::extract_timeline_evidence(
-            tl.items[turn_start..].iter().map(|i| &i.part),
-        );
-        muqun_gateway::orchestration::merge_changed_files(&run_cwd_lookup, &mut merged, tl_files);
-        if !tl_evidence.trim().is_empty()
-            && (diff_summary.trim().is_empty()
-                || tl_evidence.contains("tasks.")
-                || tl_evidence.contains("exec.")
-                || tl_evidence.contains("muqun"))
-        {
-            if !diff_summary.trim().is_empty() {
-                diff_summary.push_str("\n\n");
-            }
-            diff_summary.push_str(tl_evidence.trim());
-        }
-    }
-    let files: Vec<(String, usize, usize)> = merged
-        .into_iter()
-        .map(|f| (f.path, f.additions, f.deletions))
-        .collect();
-    let (
-        coder_asid,
-        existing_rev,
-        goal,
-        round,
-        max_rounds,
-        reviewer,
-        cwd,
-        skip_review,
-        stagnant_rework,
-        prev_review_summary,
-        prev_findings,
-    ) = {
-        let run = &mut s.orchestration.runs[idx];
-        run.pending_review_diff = false;
-        let round = match run.phase {
-            MaoPhase::Coding { round } => round,
-            _ => return,
-        };
-        let empty_diff = files.is_empty() && diff_summary.trim().is_empty() && run.files.is_empty();
-        let fp = (!empty_diff).then(|| diff_fingerprint(&files, &diff_summary));
-        let stagnant_rework = round > 1
-            && fp
-                .as_ref()
-                .is_some_and(|cur| run.last_diff_fingerprint.as_deref() == Some(cur.as_str()));
-        if !stagnant_rework {
-            if let Some(f) = fp {
-                run.last_diff_fingerprint = Some(f);
-            }
-        }
-        if !files.is_empty() {
-            run.files = files
-                .into_iter()
-                .map(|(path, additions, deletions)| MaoDeliverableFile {
-                    path,
-                    additions,
-                    deletions,
-                })
-                .collect();
-        }
-        run.updated_ms = now;
-        (
-            run.coder_asid.clone(),
-            run.reviewer_asid.clone(),
-            run.goal.clone(),
-            round,
-            run.max_rounds,
-            run.reviewer.clone(),
-            run.cwd.clone(),
-            empty_diff,
-            stagnant_rework,
-            run.review_summary.clone(),
-            run.findings.clone(),
-        )
-    };
-
-    let recorded_coder_reply = latest_assistant_entry(&s.timelines, &coder_asid)
-        .map(|(_, text)| concise_excerpt(&text, 4000));
-
-    if skip_review {
-        let msg = tr(lang, "No code changes detected; skipped code review.");
-        let run = &mut s.orchestration.runs[idx];
-        if let Some(reply) = recorded_coder_reply {
-            run.coder_summary = concise_excerpt(&reply, 4000);
-        }
-        run.phase = MaoPhase::Approved {
-            round,
-            summary: msg.clone(),
-        };
-        run.review_summary = msg.clone();
-        run.findings.clear();
-        run.snapshot_retries = 0;
-        run.steps.push(MaoStep {
-            kind: MaoStepKind::Verdict,
-            round,
-            title: tr(lang, "Skipped review (no code changes)"),
-            detail: msg,
-            status: "completed",
-            asid: Some(coder_asid),
-            time_ms: now,
-        });
-        s.sync_watch();
-        persist_runs(s);
-        s.notify(
-            ToastLevel::Success,
-            tr(lang, "Shepherd review approved"),
-            Some(tr(lang, "Skipped review (no code changes)")),
-        );
-        return;
-    }
-
-    if stagnant_rework {
-        let reviewer_name = agents::name(&reviewer.agent, &s.agents);
-        let feedback = if prev_review_summary.is_empty() {
-            "Rework produced identical workspace diff; awaiting user decision.".into()
-        } else {
-            prev_review_summary
-        };
-        let run = &mut s.orchestration.runs[idx];
-        if let Some(reply) = recorded_coder_reply {
-            run.coder_summary = concise_excerpt(&reply, 4000);
-        }
-        run.phase = MaoPhase::ChangesRequested {
-            round,
-            feedback: feedback.clone(),
-        };
-        run.snapshot_retries = 0;
-        run.steps.push(MaoStep {
-            kind: MaoStepKind::Verdict,
-            round,
-            title: format!(
-                "{} ({round}/{max_rounds})",
-                tr_ref(lang, "Changes requested")
-            ),
-            detail: concise_excerpt(&feedback, 220),
-            status: "warning",
-            asid: Some(coder_asid),
-            time_ms: now,
-        });
-        s.sync_watch();
-        persist_runs(s);
-        s.notify(
-            ToastLevel::Warning,
-            tr(lang, "Shepherd review requested changes"),
-            Some(format!("{reviewer_name} · #{round}")),
-        );
-        return;
-    }
-
-    let coder_summary = recorded_coder_reply
-        .as_deref()
-        .unwrap_or("(No text response recorded yet.)")
-        .to_string();
-    let prompt = build_review_prompt(
-        &goal,
-        round,
-        max_rounds,
-        &coder_summary,
-        &diff_summary,
-        &prev_findings,
-    );
-    let pre_msg_id = existing_rev
-        .as_deref()
-        .and_then(|asid| latest_assistant_entry(&s.timelines, asid).map(|(id, _)| id));
-    let reviewer_name = agents::name(&reviewer.agent, &s.agents);
-    let token = s.next_token;
-    s.next_token += 1;
-
-    {
-        let run = &mut s.orchestration.runs[idx];
-        run.phase = MaoPhase::Reviewing { round };
-        run.snapshot_retries = 0;
-        if let Some(reply) = recorded_coder_reply {
-            run.coder_summary = concise_excerpt(&reply, 4000);
-        }
-        run.pre_review_msg_id = pre_msg_id;
-        run.steps.push(MaoStep {
-            kind: MaoStepKind::Review,
-            round,
-            title: format!("{} #{round} · {reviewer_name}", tr_ref(lang, "Code review")),
-            detail: if diff_summary.trim().is_empty() {
-                tr(lang, "Reviewing implementation and changes…")
-            } else {
-                concise_excerpt(&diff_summary, 220)
-            },
-            status: "running",
-            asid: existing_rev.clone(),
-            time_ms: now,
-        });
-        if existing_rev.is_none() {
-            run.pending_reviewer_token = Some(token);
-        }
-    }
-
-    if let Some(rev_asid) = existing_rev {
-        s.echo_sent(
-            &rev_asid,
-            token,
-            format!("[Shepherd · Code Review Round {round}/{max_rounds}]\n\n{diff_summary}"),
-            &[],
-            None,
-        );
-        s.send(Command::Compose(ComposeCommand::Submit {
-            token,
-            target: Target::Session(AgentSessionId(rev_asid.clone())),
-            deliver: Deliver::Prompt(prompt),
-            attachments: Vec::new(),
-            computer_ids: Vec::new(),
-            delivery: None,
-            auto_approve: true,
-        }));
-        if s.mode == Mode::Session && !coder_asid.starts_with("new-") && coder_asid != rev_asid {
-            s.open_detail(&coder_asid, &rev_asid);
-        }
-    } else {
-        s.send(Command::Compose(ComposeCommand::Submit {
-            token,
-            target: Target::New {
-                agent: reviewer.agent,
-                cwd: PathBuf::from(cwd),
-                model: reviewer.model,
-                mode: None,
-                worktree: false,
-            },
-            deliver: Deliver::Prompt(prompt),
-            attachments: Vec::new(),
-            computer_ids: Vec::new(),
-            delivery: None,
-            auto_approve: true,
-        }));
-    }
-    s.sync_watch();
-    persist_runs(s);
-}
-
-fn build_review_prompt(
-    goal: &str,
-    round: u8,
-    max_rounds: u8,
-    coder_summary: &str,
-    diff_summary: &str,
-    prev_findings: &[MaoFinding],
-) -> String {
-    let diff_block = if diff_summary.trim().is_empty() {
-        "(No local git diff returned cleanly; check remote/MCP task evidence, session tool logs, or workspace files before concluding.)"
-    } else {
-        diff_summary.trim()
-    };
-    let delta_section = if round > 1 && !prev_findings.is_empty() {
-        let items = prev_findings
-            .iter()
-            .take(8)
-            .map(|f| {
-                format!(
-                    "- [{}] {}: {}",
-                    f.severity.to_ascii_uppercase(),
-                    f.location,
-                    f.message
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!("Previous round issues to verify first (delta focus):\n{items}\n\n")
-    } else {
-        String::new()
-    };
-    format!(
-        "You are the designated **Read-Only Code Reviewer** in an automated Coder ⇄ Reviewer pipeline (Review Round {round}/{max_rounds}).\n\n\
-         STRICT RULES:\n\
-         - Read-only verifier: NEVER edit, create, delete, or commit source files in the workspace. Only read files/diffs/task outputs and run read-only verification checks or tests.\n\
-         - Tasks in Muqun may modify single/multiple local git repos, external filesystem paths, OR remote linked computers via Muqun MCP (`tasks.delegate`, `exec.run`). NEVER assume no work happened just because local `git diff` is empty when MCP/remote execution evidence or tool logs show real changes or test results.\n\
-         - NEVER ask interactive questions or wait for user confirmation; make a decisive verdict from the evidence and read-only checks.\n\
-         - Check for correctness bugs, edge cases, regressions, security issues, missing tests, and violations of project rules.\n\n\
-         User task goal:\n{goal}\n\n\
-         {delta_section}\
-         Coder summary:\n{coder_summary}\n\n\
-         Changed files / Execution evidence:\n{diff_block}\n\n\
-         Output format:\n\
-         - Provide a concise review summary first.\n\
-         - For each concrete issue found, include one line formatted exactly as:\n\
-           `MAO_ISSUE: [HIGH|MEDIUM|LOW] path:line | clear issue description and expected fix`\n\
-         - Your final line MUST start with exactly one of:\n\
-           - `MAO_VERDICT: APPROVED` — if the implementation is clean and ready.\n\
-           - `MAO_VERDICT: CHANGES_REQUESTED` — if high/medium issues must be fixed."
-    )
-}
-
-fn format_findings_block(findings: &[MaoFinding]) -> String {
-    if findings.is_empty() {
-        return String::new();
-    }
-    let items = findings
-        .iter()
-        .take(16)
-        .map(|f| {
-            format!(
-                "- [{}] {} | {}",
-                f.severity.to_ascii_uppercase(),
-                f.location,
-                f.message
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!("\n\nStructured findings to fix:\n{items}")
-}
-
-fn build_rework_prompt(
-    goal: &str,
-    round: u8,
-    max_rounds: u8,
-    reviewer_name: &str,
-    feedback: &str,
-    findings: &[MaoFinding],
-) -> String {
-    let issues_block = format_findings_block(findings);
-    format!(
-        "[Shepherd Automated Rework · Round {round}/{max_rounds}]\n\n\
-         Code Reviewer ({reviewer_name}) requested the following changes for task:\n{goal}\n\n\
-         Review feedback:\n{feedback}{issues_block}\n\n\
-         Please address every issue raised above, re-run verification/tests to confirm they pass, and summarize the fixes."
-    )
 }
 
 pub fn continue_rework(s: &mut UiState, run_id: &str) {
@@ -2791,169 +1766,46 @@ pub fn continue_rework(s: &mut UiState, run_id: &str) {
         None
     };
 
-    if run_id.starts_with("o_") {
-        let computer = s.current_computer().to_string();
-        if !computer.is_empty() && computer != "all" {
-            let run_ref = s.orchestration.runs.iter().find(|r| r.id == run_id);
-            let feedback = extra_note.map(|note| {
-                let prior = run_ref
-                    .map(|r| r.review_summary.trim())
-                    .filter(|summary| !summary.is_empty());
-                match prior {
-                    Some(prev) => format!("{prev}\n\nAdditional user guidance:\n{note}"),
-                    None => note,
-                }
-            });
-            let selected_findings = run_ref.and_then(|r| {
-                if r.findings.is_empty() {
-                    return None;
-                }
-                let excluded = s.orchestration.excluded_findings.get(run_id);
-                let indices: Vec<usize> = (0..r.findings.len())
-                    .filter(|i| excluded.is_none_or(|ex| !ex.contains(i)))
-                    .collect();
-                Some(indices)
-            });
-            let ticket = s.next_token;
-            s.next_token += 1;
-            s.send(Command::Orchestration {
-                computer,
-                ticket,
-                request: crate::hub::OrchestrationRequest::Rework {
-                    run: run_id.to_string(),
-                    feedback,
-                    selected_findings,
-                },
-            });
-            s.notify(
-                ToastLevel::Info,
-                tr(s.cfg.general.language, "Shepherd rework dispatched"),
-                None,
-            );
-        }
-        return;
-    }
-    let lang = s.cfg.general.language;
-    let now = now_ms();
-    let Some((coder_asid, prompt, echo, next_round, reviewer_name)) = (|| {
-        let excluded = s.orchestration.excluded_findings.get(run_id).cloned();
-        let run = s.orchestration.runs.iter_mut().find(|r| r.id == run_id)?;
-        let (round, base_feedback) = match &run.phase {
-            MaoPhase::ChangesRequested { round, feedback } => (*round, feedback.clone()),
-            MaoPhase::Failed { error } => (
-                run.round,
-                if !run.review_summary.trim().is_empty() {
-                    run.review_summary.clone()
-                } else {
-                    error.clone()
-                },
-            ),
-            _ => return None,
-        };
-        let feedback = match extra_note.as_deref() {
-            Some(note) if !base_feedback.trim().is_empty() => {
-                format!("{base_feedback}\n\nAdditional user guidance:\n{note}")
-            }
-            Some(note) => note.to_string(),
-            None => base_feedback,
-        };
-        let chosen_findings: Vec<MaoFinding> = run
-            .findings
-            .iter()
-            .enumerate()
-            .filter(|(idx, _)| excluded.as_ref().is_none_or(|ex| !ex.contains(idx)))
-            .map(|(_, f)| f.clone())
-            .collect();
-        let next_round = round.saturating_add(1);
-        if next_round > run.max_rounds {
-            run.max_rounds = next_round;
-        }
-        run.round = next_round;
-        run.phase = MaoPhase::Coding { round: next_round };
-        run.pending_review_diff = false;
-        run.updated_ms = now;
-        let coder_name = agents::name(&run.coder.agent, &s.agents);
-        let reviewer_name = agents::name(&run.reviewer.agent, &s.agents);
-        run.steps.push(MaoStep {
-            kind: MaoStepKind::Rework,
-            round: next_round,
-            title: format!("{} #{next_round} · {coder_name}", tr_ref(lang, "Rework")),
-            detail: concise_excerpt(&feedback, 220),
-            status: "running",
-            asid: Some(run.coder_asid.clone()),
-            time_ms: now,
-        });
-        let prompt = build_rework_prompt(
-            &run.goal,
-            next_round,
-            run.max_rounds,
-            &reviewer_name,
-            &feedback,
-            &chosen_findings,
-        );
-        let echo = format!(
-            "[Shepherd · Manual Rework Round {next_round}]\n\n{}{}",
-            concise_excerpt(&feedback, 600),
-            format_findings_block(&chosen_findings)
-        );
-        Some((
-            run.coder_asid.clone(),
-            prompt,
-            echo,
-            next_round,
-            reviewer_name,
-        ))
-    })() else {
-        return;
-    };
-
-    let token = s.next_token;
-    s.next_token += 1;
-    s.echo_sent(&coder_asid, token, echo, &[], None);
-    s.send(Command::Compose(ComposeCommand::Submit {
-        token,
-        target: Target::Session(AgentSessionId(coder_asid)),
-        deliver: Deliver::Prompt(prompt),
-        attachments: Vec::new(),
-        computer_ids: Vec::new(),
-        delivery: None,
-        auto_approve: true,
-    }));
-    s.notify(
-        ToastLevel::Info,
-        tr(lang, "Shepherd rework dispatched"),
-        Some(format!("{reviewer_name} → #{next_round}")),
-    );
-    s.sync_watch();
-    persist_runs(s);
-}
-
-pub fn ask_gateway_advisor(s: &mut UiState, run_id: &str, question: Option<String>) {
     let computer = s.current_computer().to_string();
     if computer.is_empty() || computer == "all" {
         return;
     }
-    if let Some(run) = s.orchestration.runs.iter_mut().find(|r| r.id == run_id) {
-        run.advisor_running = true;
-        run.expanded = true;
-    }
+    let run_ref = s.orchestration.runs.iter().find(|r| r.id == run_id);
+    let feedback = extra_note.map(|note| {
+        let prior = run_ref
+            .map(|r| r.review_summary.trim())
+            .filter(|summary| !summary.is_empty());
+        match prior {
+            Some(prev) => format!("{prev}\n\nAdditional user guidance:\n{note}"),
+            None => note,
+        }
+    });
+    let selected_findings = run_ref.and_then(|r| {
+        if r.findings.is_empty() {
+            return None;
+        }
+        let excluded = s.orchestration.excluded_findings.get(run_id);
+        let indices: Vec<usize> = (0..r.findings.len())
+            .filter(|i| excluded.is_none_or(|ex| !ex.contains(i)))
+            .collect();
+        Some(indices)
+    });
     let ticket = s.next_token;
     s.next_token += 1;
     s.send(Command::Orchestration {
         computer,
         ticket,
-        request: crate::hub::OrchestrationRequest::AskAdvisor {
+        request: crate::hub::OrchestrationRequest::Rework {
             run: run_id.to_string(),
-            question,
-            agent: None,
+            feedback,
+            selected_findings,
         },
     });
     s.notify(
         ToastLevel::Info,
-        tr(s.cfg.general.language, "Advisor consultation started"),
+        tr(s.cfg.general.language, "Shepherd rework dispatched"),
         None,
     );
-    s.sync_watch();
 }
 
 fn toggle_finding_selected(s: &mut UiState, run_id: &str, index: usize) {
@@ -3115,7 +1967,6 @@ pub fn mark_approved(s: &mut UiState, run_id: &str) {
             round,
             summary: tr(lang, "Accepted manually."),
         };
-        run.pending_review_diff = false;
         run.updated_ms = now;
         run.steps.push(MaoStep {
             kind: MaoStepKind::Verdict,
@@ -3149,7 +2000,8 @@ pub fn cancel_run(s: &mut UiState, run_id: &str) {
     let Some((coder, reviewer)) = (|| {
         let run = s.orchestration.runs.iter_mut().find(|r| r.id == run_id)?;
         run.phase = MaoPhase::Cancelled;
-        run.pending_review_diff = false;
+        // The gateway's account still describes the run before the stop.
+        run.attention = None;
         run.updated_ms = now;
         for step in &mut run.steps {
             if step.status == "running" {
@@ -3262,49 +2114,6 @@ pub fn composer_bar(s: &UiState, k: &Kit, layer: &mut Vec<El>, slot: Slot) -> El
             Placement::TopStart,
         );
         bar = bar.child(reviewer_menu);
-    }
-
-    if slot == Slot::Session {
-        if let Some(id) = asid.filter(|id| !id.is_empty() && !id.starts_with("new-")) {
-            let active_review = s
-                .orchestration
-                .run_for_session(id)
-                .filter(|r| matches!(r.phase, MaoPhase::Reviewing { .. }))
-                .map(|r| r.id.clone());
-            let audit_target = id.to_string();
-            let rev_short = s.agent_name(&reviewer.agent);
-            let audit_label = if active_review.is_some() {
-                tr(language, "Auditing…")
-            } else {
-                tr(language, "Audit")
-            };
-            let audit_btn = Button::new(audit_label)
-                .variant(if active_review.is_some() {
-                    ButtonVariant::Neutral
-                } else {
-                    ButtonVariant::GhostMuted
-                })
-                .control_size(ControlSize::Small)
-                .help(format!(
-                    "{} ({rev_short})",
-                    tr_ref(language, "Audit changes with configured Reviewer")
-                ))
-                .on_press(move |s: &mut UiState| {
-                    if let Some(ref run_id) = active_review {
-                        open_run_inspector(s, run_id);
-                    } else {
-                        audit_session(s, &audit_target, None);
-                    }
-                })
-                .build(k)
-                .key("mao-audit-session")
-                .h(28.0)
-                .px(10.0)
-                .py(0.0)
-                .radius(k.radius.lg)
-                .fill(k.c.layer_02.alpha(0.65));
-            bar = bar.child(audit_btn);
-        }
     }
 
     bar
@@ -3583,19 +2392,6 @@ fn reviewer_config_menu(
     let effective_failover = effective_auto_failover(s, current_asid);
     let effective_review = effective_auto_review(s, current_asid);
     menu = menu.separator();
-    if slot == Slot::Session {
-        if let Some(id) = current_asid.filter(|id| !id.is_empty() && !id.starts_with("new-")) {
-            let audit_id = id.to_string();
-            menu = menu.item(
-                MenuItem::new(tr_ref(language, "Audit changes now")).on_select(
-                    move |s: &mut UiState| {
-                        s.menu = None;
-                        audit_session(s, &audit_id, None);
-                    },
-                ),
-            );
-        }
-    }
     menu = menu
         .item(
             MenuItem::new(tr_ref(language, "Auto code review"))
@@ -4765,64 +3561,7 @@ pub fn session_banner_for(s: &UiState, k: &Kit, asid: &str, compact: bool) -> Op
         .is_active()
         .then(|| format_elapsed_short(run.created_ms, now_ms()))
         .flatten();
-    let live_summary = clean_one_line(&if run.advisor_running {
-        let adv_name = run
-            .advisor_agent
-            .as_deref()
-            .map(|a| s.agent_name(a))
-            .unwrap_or_else(|| tr(language, "Advisor"));
-        format!("{adv_name} · {}", tr_ref(language, "Advisor consulting…"))
-    } else if matches!(run.phase, MaoPhase::Reviewing { .. }) {
-        let rev_model = role_model_short(s, &run.reviewer);
-        let who = match rev_model {
-            Some(m) if !compact => format!("{reviewer_name} ({m})"),
-            _ => reviewer_name.clone(),
-        };
-        format!("{who} · {}", rev_live.activity_line)
-    } else if matches!(run.phase, MaoPhase::Coding { .. }) {
-        if let Some(running) = run
-            .subtasks
-            .iter()
-            .find(|t| matches!(t.state.as_str(), "working" | "dispatching"))
-        {
-            let name = running
-                .agent_id
-                .as_deref()
-                .map(|a| s.agent_name(a))
-                .unwrap_or_else(|| running.kind.clone());
-            match running.machine.as_deref().filter(|m| !m.is_empty()) {
-                Some(m) => format!("[{}] {name} · {}", s.computer_short_name(m), running.title),
-                None => format!("{name} · {}", running.title),
-            }
-        } else {
-            let lead_model = role_model_short(s, &run.coder);
-            let who = match lead_model {
-                Some(m) if !compact => format!("{coder_name} ({m})"),
-                _ => coder_name.clone(),
-            };
-            format!("{who} · {}", coder_live.activity_line)
-        }
-    } else if matches!(run.phase, MaoPhase::ChangesRequested { .. }) {
-        if !run.findings.is_empty() {
-            let high = run.findings.iter().filter(|f| f.severity == "high").count();
-            if high > 0 {
-                format!(
-                    "{} {} ({high} {})",
-                    run.findings.len(),
-                    tr_ref(language, "issues"),
-                    tr_ref(language, "high priority")
-                )
-            } else {
-                format!("{} {}", run.findings.len(), tr_ref(language, "issues"))
-            }
-        } else {
-            phase_summary_line(run, &coder_name, &reviewer_name, language)
-        }
-    } else if let MaoPhase::Failed { error } = &run.phase {
-        humanize_failure_reason(run, error, language)
-    } else {
-        phase_summary_line(run, &coder_name, &reviewer_name, language)
-    });
+    let live_summary = banner_summary(s, run, compact, &coder_live, &rev_live);
 
     let summary_with_time = match elapsed {
         Some(dur) if !compact => format!("{live_summary} · {dur}"),
@@ -5035,18 +3774,6 @@ pub fn session_banner_for(s: &UiState, k: &Kit, asid: &str, compact: bool) -> Op
                     );
             }
         }
-        MaoPhase::Approved { .. } if !compact && !run.coder_asid.starts_with("new-") => {
-            let audit_target = run.coder_asid.clone();
-            right_actions = right_actions.child(
-                Button::new(tr_ref(language, "Audit"))
-                    .variant(ButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .help(tr(language, "Audit changes with configured Reviewer"))
-                    .on_press(move |s: &mut UiState| audit_session(s, &audit_target, None))
-                    .build(k)
-                    .key("mao-banner-audit"),
-            );
-        }
         MaoPhase::Failed { error }
             if muqun_gateway::orchestration::is_quota_or_capacity_error(error)
                 && next_healthy_fallback_role(s, &run.coder.agent).is_some() =>
@@ -5138,14 +3865,148 @@ pub fn session_banner_for(s: &UiState, k: &Kit, asid: &str, compact: bool) -> Op
     )
 }
 
+/// The banner's line for where `run` stands, in the desktop's language.
+fn banner_summary(
+    s: &UiState,
+    run: &MaoRun,
+    compact: bool,
+    coder_live: &AgentLiveSnapshot,
+    rev_live: &AgentLiveSnapshot,
+) -> String {
+    let language = s.cfg.general.language;
+    let coder_name = s.agent_name(&run.coder.agent);
+    let reviewer_name = s.agent_name(&run.reviewer.agent);
+    let phase = match shown(run, language) {
+        Shown::Phase(phase) => phase,
+        Shown::Text(text) => return clean_one_line(&text),
+    };
+    clean_one_line(&if run.advisor_running {
+        let adv_name = run
+            .advisor_agent
+            .as_deref()
+            .map(|a| s.agent_name(a))
+            .unwrap_or_else(|| tr(language, "Advisor"));
+        format!("{adv_name} · {}", tr_ref(language, "Advisor consulting…"))
+    } else if matches!(phase, MaoPhase::Reviewing { .. }) {
+        let rev_model = role_model_short(s, &run.reviewer);
+        let who = match rev_model {
+            Some(m) if !compact => format!("{reviewer_name} ({m})"),
+            _ => reviewer_name.clone(),
+        };
+        format!("{who} · {}", rev_live.activity_line)
+    } else if matches!(phase, MaoPhase::Coding { .. }) {
+        if let Some(running) = run
+            .subtasks
+            .iter()
+            .find(|t| matches!(t.state.as_str(), "working" | "dispatching"))
+        {
+            let name = running
+                .agent_id
+                .as_deref()
+                .map(|a| s.agent_name(a))
+                .unwrap_or_else(|| running.kind.clone());
+            match running.machine.as_deref().filter(|m| !m.is_empty()) {
+                Some(m) => format!("[{}] {name} · {}", s.computer_short_name(m), running.title),
+                None => format!("{name} · {}", running.title),
+            }
+        } else {
+            let lead_model = role_model_short(s, &run.coder);
+            let who = match lead_model {
+                Some(m) if !compact => format!("{coder_name} ({m})"),
+                _ => coder_name.clone(),
+            };
+            format!("{who} · {}", coder_live.activity_line)
+        }
+    } else if matches!(phase, MaoPhase::ChangesRequested { .. }) {
+        if !run.findings.is_empty() {
+            let high = run.findings.iter().filter(|f| f.severity == "high").count();
+            if high > 0 {
+                format!(
+                    "{} {} ({high} {})",
+                    run.findings.len(),
+                    tr_ref(language, "issues"),
+                    tr_ref(language, "high priority")
+                )
+            } else {
+                format!("{} {}", run.findings.len(), tr_ref(language, "issues"))
+            }
+        } else {
+            phase_summary_line(run, &phase, &coder_name, &reviewer_name, language)
+        }
+    } else if let MaoPhase::Failed { error } = &phase {
+        humanize_failure_reason(run, error, language)
+    } else {
+        phase_summary_line(run, &phase, &coder_name, &reviewer_name, language)
+    })
+}
+
+/// What the banner and the inspector headline word: the situation the
+/// gateway names in `attention.code`, or the run's phase when it sends none.
+enum Shown {
+    /// Worded as the desktop words this phase.
+    Phase(MaoPhase),
+    /// A situation that is not a phase, or the gateway's English line for a
+    /// `code` this desktop does not know.
+    Text(String),
+}
+
+fn shown(run: &MaoRun, language: Language) -> Shown {
+    let Some(attention) = run.attention.as_ref() else {
+        return Shown::Phase(run.phase.clone());
+    };
+    let params = attention.params;
+    let round = params
+        .round
+        .and_then(|round| u8::try_from(round).ok())
+        .unwrap_or(run.round);
+    Shown::Phase(match attention.code.as_str() {
+        "working" => MaoPhase::Coding { round },
+        "reviewing" => MaoPhase::Reviewing { round },
+        "changes_requested" => MaoPhase::ChangesRequested {
+            round,
+            feedback: run.review_summary.clone(),
+        },
+        // `line` is only the first line of the error, cut short: the run's
+        // own error, when it has one (not the bare placeholder), keeps what
+        // the explanation keys on.
+        "failed" => match &run.phase {
+            MaoPhase::Failed { error } if !matches!(error.trim(), "" | "Failed") => {
+                run.phase.clone()
+            }
+            _ => MaoPhase::Failed {
+                error: attention.line.clone(),
+            },
+        },
+        "approved" | "completed_model_led" => MaoPhase::Approved {
+            round: run.round,
+            summary: run.review_summary.clone(),
+        },
+        "cancelled" => MaoPhase::Cancelled,
+        "waiting_children" => {
+            let count = params.count.unwrap_or(0).to_string();
+            return Shown::Text(
+                tr(language, "Waiting for {count} sub-task(s)").replace("{count}", &count),
+            );
+        }
+        "waiting_answer" => {
+            return Shown::Text(tr(language, "A session is waiting for your answer"))
+        }
+        _ => match attention.line.trim() {
+            "" => run.phase.clone(),
+            line => return Shown::Text(line.to_string()),
+        },
+    })
+}
+
 fn phase_summary_line(
     run: &MaoRun,
+    phase: &MaoPhase,
     coder_name: &str,
     reviewer_name: &str,
     language: Language,
 ) -> String {
     let has_rev = run.has_external_review();
-    match &run.phase {
+    match phase {
         MaoPhase::Coding { round } if *round == 1 => {
             if has_rev {
                 format!(
@@ -5886,9 +4747,13 @@ fn detail_headline(
     code_task: bool,
     language: Language,
 ) -> String {
+    let phase = match shown(run, language) {
+        Shown::Phase(phase) => phase,
+        Shown::Text(text) => return text,
+    };
     let high = run.findings.iter().filter(|f| f.severity == "high").count();
     let total = run.findings.len();
-    match &run.phase {
+    match &phase {
         MaoPhase::Coding { round } if *round == 1 => format!(
             "{lead_name} {}",
             tr_ref(language, "is working on your goal.")
@@ -6243,10 +5108,10 @@ fn pipeline_rail(
                     "{} {} · {}",
                     run.findings.len(),
                     tr_ref(language, "issues"),
-                    phase_summary_line(run, &lead_name, &rev_name, language)
+                    phase_summary_line(run, &run.phase, &lead_name, &rev_name, language)
                 )
             } else {
-                phase_summary_line(run, &lead_name, &rev_name, language)
+                phase_summary_line(run, &run.phase, &lead_name, &rev_name, language)
             };
             let mut rev_row = row()
                 .key("mao-rail-reviewer")
@@ -6634,21 +5499,6 @@ fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -> El {
         );
     }
 
-    if !run.is_active() && code_task && !visible_files.is_empty() {
-        if let Some(ref target) = diff_target {
-            has_hero_actions = true;
-            let audit_target = target.clone();
-            hero_actions = hero_actions.child(
-                Button::new(tr_ref(language, "Independent review"))
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
-                    .help(tr(language, "Audit changes with configured Reviewer"))
-                    .on_press(move |s: &mut UiState| audit_session(s, &audit_target, None))
-                    .build(k)
-                    .key("mao-detail-audit"),
-            );
-        }
-    }
     if code_task && !visible_files.is_empty() {
         if let Some(ref target) = diff_target {
             has_hero_actions = true;
@@ -6666,18 +5516,6 @@ fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -> El {
                 .key("mao-detail-diff"),
             );
         }
-    }
-    if run.id.starts_with("o_") && !run.advisor_running {
-        has_hero_actions = true;
-        let id_adv = run.id.clone();
-        hero_actions = hero_actions.child(
-            Button::new(tr_ref(language, "Ask Advisor"))
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut UiState| ask_gateway_advisor(s, &id_adv, None))
-                .build(k)
-                .key("mao-detail-advisor"),
-        );
     }
     if !run.is_active() {
         if let Some(ref target) = diff_target {
@@ -8704,6 +7542,206 @@ fn build_role_slice_json(entries: &[MaoRoleConfig]) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// The inverse of [`build_role_slice_json`]: pool entries off the wire.
+fn parse_role_slice_json(entries: &[serde_json::Value]) -> Vec<MaoRoleConfig> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let agent = entry.get("agent")?.as_str()?.trim();
+            if agent.is_empty() {
+                return None;
+            }
+            let text = |key: &str| entry.get(key).and_then(|v| v.as_str());
+            Some(MaoRoleConfig {
+                agent: agent.to_string(),
+                model: parse_gateway_model(text("model"), text("variant")),
+                machine: text("machine").map(str::to_string),
+            })
+        })
+        .collect()
+}
+
+/// The gateway whose Shepherd settings `cfg.ui.mao` mirrors: this computer's
+/// own, whichever computer is shown. Reads, the seed, edits and frames
+/// concern it alone; any other gateway is never read, so it is never written,
+/// its frames are not taken, and starts there carry the pools.
+const SETTINGS_GATEWAY: &str = "local";
+
+/// An `orchestration.settings` frame: taken when it is newer than what is
+/// held, from a gateway whose settings were read.
+pub fn on_gateway_settings(s: &mut UiState, computer: &str, settings: serde_json::Value) {
+    let key = crate::config::normalize_active_computer(computer);
+    let Some(gateway) = s.orchestration.settings.get_mut(&key) else {
+        return;
+    };
+    if gateway.hear(&settings, false) {
+        show_gateway_settings(s, &key);
+    }
+}
+
+/// Show `computer`'s settings, with the edits it has not answered yet.
+fn show_gateway_settings(s: &mut UiState, computer: &str) {
+    let Some(target) = s
+        .orchestration
+        .settings
+        .get(computer)
+        .map(GatewaySettings::shown)
+    else {
+        return;
+    };
+    let shown = settings_body(&s.cfg.ui.mao);
+    let mut next = s.cfg.ui.mao.clone();
+    if let Some(enabled) = target.get("enabled").and_then(|v| v.as_bool()) {
+        next.enabled = enabled;
+    }
+    for (key, pool) in [
+        ("shepherd_pool", &mut next.shepherd_pool),
+        ("agent_pool", &mut next.agent_pool),
+    ] {
+        // Entries the wire cannot carry (an agent not picked yet) stay
+        // while the pool is otherwise the same.
+        if let Some(entries) = target.get(key).and_then(|v| v.as_array()) {
+            if shown.get(key) != target.get(key) {
+                *pool = parse_role_slice_json(entries);
+            }
+        }
+    }
+    if next != s.cfg.ui.mao {
+        store_mao_prefs(s, next);
+    }
+}
+
+/// Read the Shepherd settings when the gateway they live on (re)connects or
+/// resyncs.
+fn request_settings_read(s: &mut UiState, computer: &str) {
+    if crate::config::normalize_active_computer(computer) == SETTINGS_GATEWAY {
+        s.orchestration.settings_unsupported = false;
+        send_settings(
+            s,
+            SETTINGS_GATEWAY,
+            SettingsTicket::Read,
+            crate::hub::OrchestrationRequest::SettingsRead,
+        );
+    }
+}
+
+/// Make sure a read of this computer's gateway settings is on its way (at
+/// app start, and for an edit made before they were read).
+pub fn ensure_settings_read(s: &mut UiState) {
+    let reading = s
+        .orchestration
+        .settings_tickets
+        .values()
+        .any(|(computer, kind)| {
+            computer == SETTINGS_GATEWAY && matches!(kind, SettingsTicket::Read)
+        });
+    if !reading {
+        request_settings_read(s, SETTINGS_GATEWAY);
+    }
+}
+
+/// The answer to the settings request sent with `number`.
+fn on_settings_answer(
+    s: &mut UiState,
+    computer: &str,
+    number: u64,
+    ticket: SettingsTicket,
+    result: Result<serde_json::Value, crate::hub::OrchestrationError>,
+) {
+    let key = crate::config::normalize_active_computer(computer);
+    match (ticket, result) {
+        (SettingsTicket::Read, Ok(settings)) => {
+            let local = settings_body(&s.cfg.ui.mao);
+            let never_written =
+                serde_json::json!({"enabled": false, "shepherd_pool": [], "agent_pool": []});
+            let gateway = s.orchestration.settings.entry(key.clone()).or_default();
+            // Requests are ordered, revisions are not: a read sent before
+            // the latest write answer taken knows less than it. A read sent
+            // later is applied even with a lower `rev`, which is how a reset
+            // gateway database takes effect.
+            if number < gateway.written_by || !gateway.hear(&settings, true) {
+                return;
+            }
+            s.orchestration.settings_unsupported = false;
+            let mut unread = std::mem::take(&mut s.orchestration.settings_unread);
+            if gateway.rev == 0
+                && gateway.writing.is_none()
+                && serde_json::Value::Object(local.clone()) != never_written
+            {
+                // A gateway that never had settings takes this computer's,
+                // edits made before the read included.
+                write_settings(s, &key, local);
+                return;
+            }
+            // Edits made before the read go out on the revision just heard.
+            unread.retain(|k, v| gateway.fields.get(k) != Some(v));
+            if unread.is_empty() {
+                show_gateway_settings(s, &key);
+            } else if gateway.writing.is_some() {
+                gateway.held.extend(unread);
+            } else {
+                write_settings(s, &key, unread);
+            }
+        }
+        (SettingsTicket::Read, Err(err)) => {
+            // The edits made before the read stay local values.
+            s.orchestration.settings_unread.clear();
+            // A gateway without the settings keeps the pools in each start.
+            if err.unsupported {
+                s.orchestration.settings.remove(&key);
+                s.orchestration.settings_unsupported = true;
+            }
+        }
+        (SettingsTicket::Write, Ok(answer)) => {
+            let Some(gateway) = s.orchestration.settings.get_mut(&key) else {
+                return;
+            };
+            gateway.writing = None;
+            gateway.written_by = number;
+            if let Some(stored) = answer.get("conflict") {
+                // Another client wrote first: its settings stand, also
+                // at a lower `rev` (the gateway's state was reset).
+                gateway.held.clear();
+                gateway.hear(stored, true);
+                show_gateway_settings(s, &key);
+                s.notify(
+                    ToastLevel::Warning,
+                    tr(
+                        s.cfg.general.language,
+                        "Shepherd settings were changed on another device",
+                    ),
+                    None,
+                );
+                return;
+            }
+            gateway.hear(&answer, false);
+            let mut next = std::mem::take(&mut gateway.held);
+            next.retain(|k, v| gateway.fields.get(k) != Some(v));
+            if next.is_empty() {
+                show_gateway_settings(s, &key);
+            } else {
+                write_settings(s, &key, next);
+            }
+        }
+        (SettingsTicket::Write, Err(err)) => {
+            if let Some(gateway) = s.orchestration.settings.get_mut(&key) {
+                gateway.writing = None;
+                gateway.held.clear();
+                // A gateway that never had settings has nothing to go back
+                // to; the next connect offers this computer's again.
+                if gateway.rev > 0 {
+                    show_gateway_settings(s, &key);
+                }
+            }
+            s.notify(
+                ToastLevel::Error,
+                tr(s.cfg.general.language, "Could not save"),
+                Some(err.message),
+            );
+        }
+    }
+}
+
 fn build_shepherd_pool_json(s: &UiState) -> Vec<serde_json::Value> {
     build_role_slice_json(&s.cfg.ui.mao.shepherd_pool)
 }
@@ -8765,214 +7803,6 @@ pub(super) fn resolve_shepherd_lead_for_new_start(
         return None;
     }
     first_healthy_shepherd_entry(s)
-}
-
-fn start_local_audit_fallback(s: &mut UiState, asid: &str) {
-    let Some(info) = s.session_by_id(asid).cloned() else {
-        return;
-    };
-    let cwd = info.directory.clone().unwrap_or_default();
-    if cwd.trim().is_empty() {
-        return;
-    }
-    preserve_session_title(s, asid);
-    let coder_agent = info.agent_id.clone();
-    let reviewer = effective_reviewer_for(s, &coder_agent, Some(asid));
-    ensure_reviewer_catalog(s, &reviewer.agent);
-    let max_rounds = effective_max_rounds(s, Some(asid));
-    let seq = {
-        s.orchestration.next_seq += 1;
-        s.orchestration.next_seq
-    };
-    let id = format!("mao-{seq}");
-    let now = now_ms();
-    let goal = if info.title.trim().is_empty() {
-        "Audit current workspace changes".to_string()
-    } else {
-        info.title.trim().to_string()
-    };
-    let lang = s.cfg.general.language;
-    let coder_name = s.agent_name(&coder_agent);
-    s.orchestration.runs.push(MaoRun {
-        id: id.clone(),
-        computer: s.current_computer().to_string(),
-        goal: goal.clone(),
-        cwd: cwd.clone(),
-        coder: MaoRole {
-            agent: coder_agent,
-            model: info.model,
-            machine: None,
-        },
-        reviewer,
-        coder_asid: asid.to_string(),
-        pending_review_diff: true,
-        round: 1,
-        max_rounds,
-        phase: MaoPhase::Coding { round: 1 },
-        steps: vec![MaoStep {
-            kind: MaoStepKind::Coding,
-            round: 1,
-            title: format!("{} · {coder_name}", tr_ref(lang, "Workspace ready")),
-            detail: concise_excerpt(&goal, 180),
-            status: "completed",
-            asid: Some(asid.to_string()),
-            time_ms: now,
-        }],
-        created_ms: now,
-        updated_ms: now,
-        ..Default::default()
-    });
-    s.orchestration.selected_run = Some(id.clone());
-    s.send(Command::MaoPrepareReview {
-        run_id: id,
-        coder_asid: asid.to_string(),
-        cwd,
-        goal,
-        base_commit: None,
-        base_commits: std::collections::BTreeMap::new(),
-    });
-    s.notify(ToastLevel::Info, tr(lang, "Code audit started"), None);
-    s.sync_watch();
-    persist_runs(s);
-}
-
-/// Trigger a 1-click Strong-Model Review & Audit on any coding session `asid`,
-/// using the user's configured Reviewer (`agent` + `model` + `effort` + `machine`).
-pub fn audit_session(s: &mut UiState, asid: &str, scope: Option<&str>) {
-    if !plugin_enabled(s) || asid.is_empty() || asid.starts_with("new-") {
-        return;
-    }
-    if let Some(existing) = s
-        .orchestration
-        .runs
-        .iter()
-        .rfind(|r| r.coder_asid == asid && matches!(r.phase, MaoPhase::Reviewing { .. }))
-    {
-        let id = existing.id.clone();
-        open_run_inspector(s, &id);
-        return;
-    }
-
-    let info = s.session_by_id(asid).cloned();
-    let coder_agent = info
-        .as_ref()
-        .map(|i| i.agent_id.clone())
-        .unwrap_or_else(|| s.start_agent.clone());
-    let coder_model = info.as_ref().and_then(|i| i.model.clone());
-    let cwd = info
-        .as_ref()
-        .and_then(|i| i.directory.clone())
-        .unwrap_or_default();
-    let reviewer = effective_reviewer_for(s, &coder_agent, Some(asid));
-    ensure_reviewer_catalog(s, &reviewer.agent);
-    let rev_name = s.agent_name(&reviewer.agent);
-    let rev_obj = build_reviewer_spec_json(s, &reviewer);
-    let scope_owned = scope.map(str::to_string);
-
-    if gateway_dispatch_available(s) {
-        let computer = s.current_computer().to_string();
-        if !computer.is_empty() && computer != "all" {
-            if let Some(existing_gw_id) = s
-                .orchestration
-                .runs
-                .iter()
-                .rfind(|r| r.id.starts_with("o_") && r.coder_asid == asid)
-                .map(|r| r.id.clone())
-            {
-                s.orchestration.dismissed_runs.remove(&existing_gw_id);
-                let ticket = s.next_token;
-                s.next_token += 1;
-                s.orchestration
-                    .pending_audit_tickets
-                    .insert(ticket, asid.to_string());
-                s.send(Command::Orchestration {
-                    computer,
-                    ticket,
-                    request: crate::hub::OrchestrationRequest::TriggerReview {
-                        run: existing_gw_id,
-                        reviewer: Some(rev_obj),
-                        scope: scope_owned,
-                        focus: None,
-                    },
-                });
-                s.notify(
-                    ToastLevel::Info,
-                    tr(s.cfg.general.language, "Code audit started"),
-                    Some(rev_name),
-                );
-                return;
-            }
-            if !cwd.trim().is_empty() {
-                preserve_session_title(s, asid);
-                let now = now_ms();
-                let ticket = s.next_token;
-                s.next_token += 1;
-                let client_ref = format!("desktop-audit-{ticket}-{now}");
-                let goal = s
-                    .timelines
-                    .get(asid)
-                    .and_then(|tl| {
-                        tl.items.iter().rev().find_map(|item| {
-                            if item.role == TimelineRole::User {
-                                if let AgentPart::Text { text } = &item.part {
-                                    let t = text.trim();
-                                    if !t.is_empty() {
-                                        return Some(concise_excerpt(t, 800));
-                                    }
-                                }
-                            }
-                            None
-                        })
-                    })
-                    .or_else(|| {
-                        info.as_ref()
-                            .map(|i| i.title.trim().to_string())
-                            .filter(|t| !t.is_empty() && t != asid)
-                    });
-                let shepherd_pool_json = build_shepherd_pool_json(s);
-                let pool_json = build_pool_json(s);
-                let mut body = serde_json::json!({
-                    "client_ref": client_ref,
-                    "cwd": cwd.trim(),
-                    "coordinator": coder_agent,
-                    "model": coder_model.as_ref().map(format_gateway_model_id),
-                    "variant": coder_model.as_ref().and_then(|m| m.variant.clone()),
-                    "asid": asid,
-                    "reviewer": rev_obj,
-                    "max_review_rounds": effective_max_rounds(s, Some(asid)),
-                    "auto_failover": effective_auto_failover(s, Some(asid)),
-                });
-                if let Some(g) = goal {
-                    body["goal"] = serde_json::json!(g);
-                }
-                if let Some(sc) = scope_owned {
-                    body["scope"] = serde_json::json!(sc);
-                }
-                if !shepherd_pool_json.is_empty() {
-                    body["shepherd_pool"] = serde_json::Value::Array(shepherd_pool_json);
-                }
-                if !pool_json.is_empty() {
-                    body["agent_pool"] = serde_json::Value::Array(pool_json);
-                }
-                s.orchestration
-                    .pending_audit_tickets
-                    .insert(ticket, asid.to_string());
-                s.send(Command::Orchestration {
-                    computer,
-                    ticket,
-                    request: crate::hub::OrchestrationRequest::AuditStart(body),
-                });
-                s.notify(
-                    ToastLevel::Info,
-                    tr(s.cfg.general.language, "Code audit started"),
-                    Some(rev_name),
-                );
-                return;
-            }
-        }
-    }
-
-    start_local_audit_fallback(s, asid);
 }
 
 #[cfg(test)]
@@ -9069,10 +7899,21 @@ pub fn dispatch_gateway_start_with_computers(
     if !computer_ids.is_empty() {
         body["computer_ids"] = serde_json::json!(computer_ids);
     }
-    if !shepherd_pool_json.is_empty() {
+    // A gateway holding written Shepherd settings uses its own pools; one at
+    // `rev` 0 (not yet seeded, or the seed failed) would use empty ones.
+    let gateway_pools = s
+        .orchestration
+        .settings
+        .get(&crate::config::normalize_active_computer(&computer))
+        .is_some_and(|gateway| gateway.rev >= 1);
+    // Another computer's gateway gets this computer's pools, empty ones too,
+    // so its own stored pools never apply; the hub leaves empty pools out
+    // for a gateway that keeps none.
+    let own_gateway = crate::config::normalize_active_computer(&computer) == SETTINGS_GATEWAY;
+    if !gateway_pools && (!own_gateway || !shepherd_pool_json.is_empty()) {
         body["shepherd_pool"] = serde_json::Value::Array(shepherd_pool_json);
     }
-    if !pool_json.is_empty() {
+    if !gateway_pools && (!own_gateway || !pool_json.is_empty()) {
         body["agent_pool"] = serde_json::Value::Array(pool_json);
     }
     if let Some(mode) = coder_mode {
@@ -9104,6 +7945,10 @@ pub fn request_gateway_read(s: &mut UiState, run_id: &str) {
     if computer.is_empty() || computer == "all" {
         return;
     }
+    send_gateway_read(s, computer, run_id);
+}
+
+fn send_gateway_read(s: &mut UiState, computer: String, run_id: &str) {
     let ticket = s.next_token;
     s.next_token += 1;
     s.send(Command::Orchestration {
@@ -9116,15 +7961,21 @@ pub fn request_gateway_read(s: &mut UiState, run_id: &str) {
 /// Automatically refresh active Gateway-managed orchestrations (including
 /// cross-machine Reviewers whose sessions do not emit local Idle events).
 pub fn poll_active_gateway_runs(s: &mut UiState, force: bool) {
-    if !gateway_dispatch_available(s) {
+    if !gateway_dispatch_available(s) || runs_arrive_live(s) {
         return;
     }
+    // Reads go to the shown computer, which knows only its own runs.
+    let computer = crate::config::normalize_active_computer(s.current_computer());
     let active_ids: Vec<String> = s
         .orchestration
         .runs
         .iter()
         .rev()
-        .filter(|r| r.id.starts_with("o_") && r.is_active())
+        .filter(|r| {
+            r.id.starts_with("o_")
+                && r.is_active()
+                && crate::config::normalize_active_computer(&r.computer) == computer
+        })
         .take(4)
         .map(|r| r.id.clone())
         .collect();
@@ -9139,6 +7990,40 @@ pub fn poll_active_gateway_runs(s: &mut UiState, force: bool) {
     s.orchestration.last_gateway_poll_ms = now;
     for id in active_ids {
         request_gateway_read(s, &id);
+    }
+}
+
+/// Whether the current computer's gateway sends run changes by itself, so
+/// nothing needs to ask for them.
+fn runs_arrive_live(s: &UiState) -> bool {
+    s.orchestration
+        .live_computers
+        .contains(&crate::config::normalize_active_computer(
+            s.current_computer(),
+        ))
+}
+
+/// Record whether `computer`'s runs arrive live.
+pub fn note_gateway_feed(s: &mut UiState, computer: &str, live: bool) {
+    let computer = crate::config::normalize_active_computer(computer);
+    if live {
+        s.orchestration.live_computers.insert(computer);
+    } else {
+        s.orchestration.live_computers.remove(&computer);
+    }
+}
+
+/// `computer`'s run feed (re)started or missed changes: record whether runs
+/// arrive live, and read the list again when it is the current computer and
+/// the Shepherd settings when they live on its gateway. Only the shown
+/// computer has a run feed.
+pub fn on_gateway_feed(s: &mut UiState, computer: &str, live: bool) {
+    note_gateway_feed(s, computer, live);
+    request_settings_read(s, computer);
+    if crate::config::normalize_active_computer(computer)
+        == crate::config::normalize_active_computer(s.current_computer())
+    {
+        request_gateway_sync(s);
     }
 }
 
@@ -9196,6 +8081,13 @@ fn adopt_gateway_coder_session(
             && s.pending_start.as_ref().is_some_and(|(_, t)| *t == token)
         {
             s.adopt_created_session(real_asid);
+            // The start answers after its prompt went out, so the first rows
+            // streamed before this session was watched: read them once, and
+            // hold the rows that stream in meanwhile.
+            s.timelines.entry(real_asid.to_string()).or_default();
+            s.adoption_reads
+                .insert(real_asid.to_string(), super::AdoptionRead::Read);
+            s.send(Command::OpenSession(AgentSessionId(real_asid.to_string())));
         } else if real_asid != pending_asid {
             s.open_session(real_asid);
         }
@@ -9235,24 +8127,15 @@ pub fn on_gateway_orchestration(
     ticket: u64,
     result: Result<serde_json::Value, crate::hub::OrchestrationError>,
 ) {
+    // A settings answer belongs to the gateway its request went to.
+    if let Some((target, settings)) = s.orchestration.settings_tickets.remove(&ticket) {
+        on_settings_answer(s, &target, ticket, settings, result);
+        return;
+    }
     let pending_start = s.orchestration.gateway_start_tokens.remove(&ticket);
-    let pending_audit_asid = s.orchestration.pending_audit_tickets.remove(&ticket);
     let payload = match result {
         Ok(payload) => payload,
         Err(err) => {
-            if let Some(audit_asid) = pending_audit_asid {
-                let lower = err.message.to_ascii_lowercase();
-                if lower.contains("needs the") || lower.contains("unsupported") {
-                    start_local_audit_fallback(s, &audit_asid);
-                } else {
-                    s.notify(
-                        ToastLevel::Error,
-                        tr(s.cfg.general.language, "Failed to start code audit"),
-                        Some(err.message),
-                    );
-                }
-                return;
-            }
             if let Some((pending_asid, token)) = pending_start {
                 s.echo_submitted(token, false);
                 if s.pending_start.as_ref().is_some_and(|(_, t)| *t == token) {
@@ -9270,16 +8153,6 @@ pub fn on_gateway_orchestration(
             return;
         }
     };
-    if pending_audit_asid.is_some() {
-        if let Some(run_id) = payload
-            .pointer("/run/id")
-            .and_then(|v| v.as_str())
-            .filter(|id| !id.is_empty())
-        {
-            s.orchestration.selected_run = Some(run_id.to_string());
-            s.orchestration.dismissed_runs.remove(run_id);
-        }
-    }
     let computer = if computer.is_empty() || computer == "self" {
         "local"
     } else {
@@ -9288,17 +8161,43 @@ pub fn on_gateway_orchestration(
     let mut changed = false;
     let mut newly_reviewing: Vec<(String, String)> = Vec::new();
     if let Some(runs) = payload.get("runs").and_then(|v| v.as_array()) {
+        let mut advanced = Vec::new();
         for raw in runs {
+            let id = raw.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+            let held = s
+                .orchestration
+                .runs
+                .iter()
+                .find(|r| r.id == id)
+                .map(|r| r.rev);
             if let Some(pair) = merge_gateway_run(s, computer, raw, None) {
                 changed = true;
                 if let Some(rev_pair) = pair {
                     newly_reviewing.push(rev_pair);
                 }
+                let rev = s
+                    .orchestration
+                    .runs
+                    .iter()
+                    .find(|r| r.id == id)
+                    .map(|r| r.rev);
+                if held.is_none_or(|held| rev > Some(held)) {
+                    advanced.push(id.to_string());
+                }
+            }
+        }
+        // List rows carry no sub-tasks: read each run that is new here or
+        // moved on, once. Without a live feed, polling reads them.
+        if s.orchestration
+            .live_computers
+            .contains(&crate::config::normalize_active_computer(computer))
+        {
+            for id in advanced {
+                send_gateway_read(s, computer.to_string(), &id);
             }
         }
     } else if let Some(single) = payload.get("run") {
-        let top_subtasks = payload.get("subtasks").and_then(|v| v.as_array());
-        if let Some(pair) = merge_gateway_run(s, computer, single, top_subtasks) {
+        if let Some(pair) = merge_gateway_run(s, computer, single, Some(&payload)) {
             changed = true;
             if let Some(rev_pair) = pair {
                 newly_reviewing.push(rev_pair);
@@ -9346,7 +8245,9 @@ pub fn on_gateway_orchestration(
                 s.orchestration
                     .pending_start_runs
                     .insert(id.clone(), (pending_asid, token));
-                request_gateway_read(s, &id);
+                if !runs_arrive_live(s) {
+                    request_gateway_read(s, &id);
+                }
             }
             s.sync_watch();
         }
@@ -9543,13 +8444,39 @@ fn remember_run_child_contexts(s: &mut UiState, run: &MaoRun) {
     }
 }
 
+/// Merge one gateway run (`raw`, a `run` object or a `GET /api/orchestrations`
+/// row, which carries its own `rev` and `attention`) into the list. `view` is
+/// the whole `GET /api/orchestrations/{id}` object around it, when there is
+/// one: its subtasks, revision and attention line. A view older than the run held
+/// (lower `rev`) is ignored; `rev` 0 comes from a gateway that keeps none.
 fn merge_gateway_run(
     s: &mut UiState,
     computer: &str,
     raw: &serde_json::Value,
-    top_subtasks: Option<&Vec<serde_json::Value>>,
+    view: Option<&serde_json::Value>,
 ) -> Option<Option<(String, String)>> {
     let id = raw.get("id").and_then(|v| v.as_str())?;
+    let revision = view
+        .and_then(|v| v.get("rev"))
+        .or_else(|| raw.get("rev"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if revision != 0
+        && s.orchestration
+            .runs
+            .iter()
+            .any(|r| r.id == id && revision < r.rev)
+    {
+        return None;
+    }
+    let attention = view
+        .and_then(|v| v.get("attention"))
+        .or_else(|| raw.get("attention"))
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value::<MaoAttention>(v.clone()).ok());
+    let top_subtasks = view
+        .and_then(|v| v.get("subtasks"))
+        .and_then(|v| v.as_array());
     let req = raw.get("request")?;
     let rev = req.get("reviewer").filter(|v| !v.is_null());
     let has_route = raw
@@ -9843,13 +8770,8 @@ fn merge_gateway_run(
         reviewer,
         coder_asid: coder_asid.clone(),
         reviewer_asid,
-        pending_reviewer_token: None,
-        pending_review_diff: false,
-        pre_review_msg_id: None,
         base_commit,
         base_commits,
-        last_diff_fingerprint: None,
-        snapshot_retries: 0,
         round,
         max_rounds,
         phase,
@@ -9870,6 +8792,8 @@ fn merge_gateway_run(
         expanded: auto_expand,
         created_ms,
         updated_ms,
+        rev: revision,
+        attention,
     };
 
     let rev_pair_if_local = (matches!(gw_run.phase, MaoPhase::Reviewing { .. })
@@ -9912,16 +8836,13 @@ fn merge_gateway_run(
         s.orchestration.enabled_sessions.insert(coder_asid.clone());
     }
 
-    if let Some(existing) = s.orchestration.runs.iter_mut().find(|r| {
-        r.id == id
-            || (!coder_asid.is_empty()
-                && r.computer == computer
-                && r.coder_asid == coder_asid
-                && r.goal == goal)
-    }) {
-        if existing.steps.len() > gw_run.steps.len() && existing.is_active() {
-            return None;
-        }
+    if let Some(existing) = s.orchestration.runs.iter_mut().find(|r| r.id == id) {
+        // A list row from a gateway that predates `attention` carries none; the
+        // same revision keeps its own.
+        let attention = match gw_run.attention {
+            None if revision != 0 && existing.rev == revision => existing.attention.clone(),
+            ref fresh => fresh.clone(),
+        };
         let was_same_rev = matches!(existing.phase, MaoPhase::Reviewing { .. })
             && existing.reviewer_asid == gw_run.reviewer_asid;
         let entered_decision_phase = matches!(gw_run.phase, MaoPhase::ChangesRequested { .. })
@@ -9937,6 +8858,7 @@ fn merge_gateway_run(
             id: existing.id.clone(),
             subtasks: merged_subtasks,
             expanded: existing.expanded || entered_decision_phase,
+            attention,
             ..gw_run
         };
         let snapshot = existing.clone();
@@ -9959,6 +8881,7 @@ fn merge_gateway_run(
 mod tests {
     use super::*;
     use crate::model::commands::Command;
+    use muqun_gateway::agents::AgentSessionInfo;
     use muqun_gateway::platform::discovery::{AgentAvailability, AgentFeatures};
 
     fn test_agent(id: &str, name: &str) -> AgentDiscoveryInfo {
@@ -10006,153 +8929,27 @@ mod tests {
         .unwrap()
     }
 
-    fn test_text_item(
-        id: &str,
-        message_id: &str,
-        text: &str,
-    ) -> muqun_gateway::agents::TimelineItem {
-        serde_json::from_value(serde_json::json!({
-            "id": id,
-            "message_id": message_id,
-            "role": "assistant",
-            "part": { "type": "text", "text": text },
-            "seq": 1,
-            "updated_ms": 3,
-            "ordinal": 0
-        }))
-        .unwrap()
+    #[test]
+    fn an_old_cache_keeps_gateway_runs_and_drops_client_side_ones() {
+        let raw = r#"[
+            {"id": "mao-7", "computer": "local", "goal": "fix", "coder_asid": "s1",
+             "pending_reviewer_token": 3, "pending_review_diff": true,
+             "pre_review_msg_id": "m1", "last_diff_fingerprint": "abc:1",
+             "snapshot_retries": 2, "phase": {"Coding": {"round": 1}}},
+            {"id": "o_abc", "computer": "local", "goal": "fix", "coder_asid": "s2",
+             "pending_reviewer_token": null, "pending_review_diff": false,
+             "pre_review_msg_id": null, "last_diff_fingerprint": null,
+             "snapshot_retries": 0, "phase": {"Approved": {"round": 1, "summary": "ok"}}}
+        ]"#;
+        let ids: Vec<String> = parse_persisted_runs(raw)
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(ids, ["o_abc"]);
     }
 
     #[test]
-    fn verdict_parser_respects_explicit_last_marker_and_fallbacks() {
-        assert_eq!(
-            parse_review_verdict("Looks good.\nMAO_VERDICT: APPROVED"),
-            ReviewVerdict::Approved {
-                summary: "Looks good.".into()
-            }
-        );
-        assert!(matches!(
-            parse_review_verdict(
-                "Note: MAO_VERDICT: APPROVED was mentioned in template, however null deref found.\nMAO_VERDICT: CHANGES_REQUESTED"
-            ),
-            ReviewVerdict::ChangesRequested { .. }
-        ));
-        assert!(matches!(
-            parse_review_verdict("存在问题：缺少边界判断，建议修改"),
-            ReviewVerdict::ChangesRequested { .. }
-        ));
-    }
-
-    #[test]
-    fn low_severity_only_findings_auto_approve_without_rework_loop() {
-        let reply = "\
-Overall implementation looks solid.\n\
-- MAO_ISSUE: [LOW] src/lib.rs:12 | Minor docstring typo\n\
-MAO_VERDICT: CHANGES_REQUESTED";
-
-        let findings = parse_review_findings(reply);
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].severity, "low");
-        assert!(matches!(
-            parse_review_verdict(reply),
-            ReviewVerdict::Approved { .. }
-        ));
-    }
-
-    #[test]
-    fn stagnant_rework_diff_short_circuits_ping_pong_loop() {
-        let (tx, mut rx) = crate::model::commands::channel();
-        let mut s = UiState::new(tx);
-        s.agents = vec![test_agent("claude", "Claude"), test_agent("codex", "Codex")];
-        s.cfg.ui.mao.enabled = true;
-        s.cfg.ui.mao.max_rounds = 3;
-
-        on_start_submitted(&mut s, "new-1", "Fix handler", "/tmp/repo", "claude", None);
-        on_session_created(&mut s, 1, &test_session("coder-1", "claude", "Fix handler"));
-        on_session_status(&mut s, "coder-1", AgentSessionStatus::Idle);
-        let run_id = s.orchestration.runs[0].id.clone();
-
-        on_review_ready(
-            &mut s,
-            &run_id,
-            "M src/lib.rs".into(),
-            vec![("src/lib.rs".into(), 10, 2)],
-        );
-        let rev_token = s.orchestration.runs[0].pending_reviewer_token.unwrap();
-        on_session_created(&mut s, rev_token, &test_session("rev-1", "codex", "Review"));
-        s.timelines
-            .entry("rev-1".into())
-            .or_default()
-            .replace(vec![test_text_item(
-                "r1",
-                "m1",
-                "Handle edge case.\nMAO_ISSUE: [HIGH] src/lib.rs:5 | Missing check\nMAO_VERDICT: CHANGES_REQUESTED",
-            )]);
-        on_session_status(&mut s, "rev-1", AgentSessionStatus::Idle);
-        assert_eq!(s.orchestration.runs[0].phase, MaoPhase::Coding { round: 2 });
-        while rx.try_recv().is_ok() {}
-
-        // Rework round produces the exact same diff -> must short-circuit without dispatching Reviewer again.
-        on_session_status(&mut s, "coder-1", AgentSessionStatus::Idle);
-        while rx.try_recv().is_ok() {}
-        on_review_ready(
-            &mut s,
-            &run_id,
-            "M src/lib.rs".into(),
-            vec![("src/lib.rs".into(), 10, 2)],
-        );
-
-        assert!(matches!(
-            s.orchestration.runs[0].phase,
-            MaoPhase::ChangesRequested { round: 2, .. }
-        ));
-        while let Ok(cmd) = rx.try_recv() {
-            assert!(
-                !matches!(cmd, Command::Compose(ComposeCommand::Submit { .. })),
-                "stagnant diff must not spawn another reviewer pass"
-            );
-        }
-    }
-
-    #[test]
-    fn empty_reviewer_reply_watchdog_unstalls_after_retry() {
-        let (tx, mut rx) = crate::model::commands::channel();
-        let mut s = UiState::new(tx);
-        s.agents = vec![test_agent("claude", "Claude"), test_agent("codex", "Codex")];
-        s.cfg.ui.mao.enabled = true;
-
-        on_start_submitted(&mut s, "new-1", "Fix bug", "/tmp/repo", "claude", None);
-        on_session_created(&mut s, 1, &test_session("coder-1", "claude", "Fix bug"));
-        let run_id = s.orchestration.runs[0].id.clone();
-
-        on_review_ready(
-            &mut s,
-            &run_id,
-            "M src/lib.rs".into(),
-            vec![("src/lib.rs".into(), 4, 1)],
-        );
-        let rev_token = s.orchestration.runs[0].pending_reviewer_token.unwrap();
-        on_session_created(&mut s, rev_token, &test_session("rev-1", "codex", "Review"));
-        while rx.try_recv().is_ok() {}
-
-        // 1st empty idle -> requests snapshot retry.
-        on_session_status(&mut s, "rev-1", AgentSessionStatus::Idle);
-        assert_eq!(
-            s.orchestration.runs[0].phase,
-            MaoPhase::Reviewing { round: 1 }
-        );
-        assert_eq!(s.orchestration.runs[0].snapshot_retries, 1);
-
-        // 2nd empty idle -> watchdog fail-open so pipeline never hangs in Reviewing.
-        on_session_status(&mut s, "rev-1", AgentSessionStatus::Idle);
-        assert!(matches!(
-            s.orchestration.runs[0].phase,
-            MaoPhase::ChangesRequested { round: 1, .. }
-        ));
-    }
-
-    #[test]
-    fn cheap_model_prefers_luna_and_serde_roundtrips_cleanly() {
+    fn cheap_model_prefers_luna() {
         let (tx, _rx) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
         let mut codex = test_agent("codex", "Codex");
@@ -10209,77 +9006,570 @@ MAO_VERDICT: CHANGES_REQUESTED";
             Some("medium")
         );
         assert_eq!(user_eff.machine.as_deref(), Some("mini"));
-
-        on_start_submitted(&mut s, "new-1", "Persist check", "/tmp/repo", "codex", None);
-        let json = serde_json::to_string(&s.orchestration.runs).unwrap();
-        let decoded: Vec<MaoRun> = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded, s.orchestration.runs);
     }
 
     #[test]
-    fn parses_structured_findings_and_strips_verdict_markers() {
-        let reply = "\
-Proxy validation still trusts the left-most forwarded header.\n\
-- MAO_ISSUE: [HIGH] src/proxy.rs:88 | Validate trusted proxy hops right-to-left\n\
-* MAO_ISSUE: [LOW] src/proxy_test.rs:14 | Add loopback test\n\
-MAO_VERDICT: CHANGES_REQUESTED";
+    fn a_list_row_with_a_newer_revision_brings_its_own_attention() {
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        let run = |rev: u64, phase: &str| {
+            serde_json::json!({
+                "id": "o_a",
+                "rev": rev,
+                "created_ms": 1000,
+                "request": {"goal": "Fix it", "cwd": "/repo", "coordinator": "claude", "reviewer": {"agent": "codex"}},
+                "state": {"mao_phase": phase, "round": 1, "max_rounds": 2, "coder_asid": "coder-1", "steps": []}
+            })
+        };
+        let view = serde_json::json!({
+            "run": run(3, "coding"),
+            "rev": 3,
+            "attention": {"state": "working", "line": "Lead is coding", "actions": ["cancel"]},
+            "subtasks": []
+        });
+        on_gateway_orchestration(&mut s, "local", 0, Ok(view));
 
-        let findings = parse_review_findings(reply);
-        assert_eq!(findings.len(), 2);
-        assert_eq!(findings[0].severity, "high");
-        assert_eq!(findings[0].location, "src/proxy.rs:88");
+        let mut row = run(5, "changes_requested");
+        row["attention"] = serde_json::json!({
+            "state": "needs_you",
+            "line": "Review found 2 issues",
+            "actions": ["approve", "rework", "cancel"]
+        });
+        on_gateway_orchestration(&mut s, "local", 1, Ok(serde_json::json!({ "runs": [row] })));
+
+        let held = &s.orchestration.runs[0];
+        assert_eq!(held.rev, 5);
         assert_eq!(
-            findings[0].message,
-            "Validate trusted proxy hops right-to-left"
+            held.attention.as_ref().map(|a| a.line.as_str()),
+            Some("Review found 2 issues")
         );
-        assert_eq!(findings[1].severity, "low");
-
-        let verdict = parse_review_verdict(reply);
-        match verdict {
-            ReviewVerdict::ChangesRequested { feedback } => {
-                assert!(!feedback.contains("MAO_VERDICT:"));
-                assert!(!feedback.contains("MAO_ISSUE:"));
-                assert!(feedback.contains("left-most forwarded header"));
-            }
-            _ => panic!("expected changes requested"),
-        }
+        assert_eq!(
+            held.attention
+                .as_ref()
+                .map(|a| (a.state.as_str(), a.actions.clone())),
+            Some((
+                "needs_you",
+                vec!["approve".to_string(), "rework".into(), "cancel".into()]
+            ))
+        );
     }
 
     #[test]
-    fn skips_reviewer_when_coder_produces_no_code_changes() {
+    fn a_view_with_a_lower_revision_does_not_replace_a_newer_one() {
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        let view = |id: &str, rev: u64, phase: &str| {
+            serde_json::json!({
+                "run": {
+                    "id": id,
+                    "rev": rev,
+                    "created_ms": 1000,
+                    "request": {"goal": "Fix it", "cwd": "/repo", "coordinator": "claude", "reviewer": {"agent": "codex"}},
+                    "state": {"mao_phase": phase, "round": 1, "max_rounds": 2, "coder_asid": "coder-1", "steps": []}
+                },
+                "rev": rev,
+                "subtasks": []
+            })
+        };
+        let held = |s: &UiState, id: &str| {
+            let run = s.orchestration.runs.iter().find(|r| r.id == id).unwrap();
+            (run.rev, run.phase.clone())
+        };
+
+        on_gateway_orchestration(&mut s, "local", 0, Ok(view("o_a", 5, "reviewing")));
+        on_gateway_orchestration(&mut s, "local", 0, Ok(view("o_a", 4, "coding")));
+        assert_eq!(held(&s, "o_a"), (5, MaoPhase::Reviewing { round: 1 }));
+
+        on_gateway_orchestration(&mut s, "local", 0, Ok(view("o_a", 6, "approved")));
+        let (rev, phase) = held(&s, "o_a");
+        assert_eq!(rev, 6);
+        assert!(matches!(phase, MaoPhase::Approved { .. }));
+
+        on_gateway_orchestration(&mut s, "local", 0, Ok(view("o_b", 0, "reviewing")));
+        on_gateway_orchestration(&mut s, "local", 0, Ok(view("o_b", 0, "coding")));
+        assert_eq!(held(&s, "o_b"), (0, MaoPhase::Coding { round: 1 }));
+    }
+
+    #[test]
+    fn a_run_feed_resync_reads_the_list_and_a_live_feed_stops_polling() {
         let (tx, mut rx) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
-        s.agents = vec![test_agent("claude", "Claude"), test_agent("codex", "Codex")];
-        s.cfg.ui.mao.enabled = true;
+        s.demo = false;
+        s.hub_label = "This computer".into();
+        s.orchestration.runs.push(MaoRun {
+            id: "o_live".into(),
+            coder_asid: "coder-1".into(),
+            phase: MaoPhase::Coding { round: 1 },
+            ..Default::default()
+        });
+        let sent = |rx: &mut crate::model::commands::CommandReceiver| {
+            let mut requests = Vec::new();
+            while let Ok(cmd) = rx.try_recv() {
+                if let Command::Orchestration { request, .. } = cmd {
+                    if !matches!(request, crate::hub::OrchestrationRequest::SettingsRead) {
+                        requests.push(request);
+                    }
+                }
+            }
+            requests
+        };
 
-        on_start_submitted(
-            &mut s,
-            "new-1",
-            "Explain architecture",
-            "/tmp/repo",
-            "claude",
-            None,
-        );
-        on_session_created(
-            &mut s,
-            1,
-            &test_session("coder-1", "claude", "Explain architecture"),
-        );
-        on_session_status(&mut s, "coder-1", AgentSessionStatus::Idle);
-        while rx.try_recv().is_ok() {}
-
-        let run_id = s.orchestration.runs[0].id.clone();
-        on_review_ready(&mut s, &run_id, String::new(), Vec::new());
-
+        on_gateway_feed(&mut s, "local", true);
         assert!(matches!(
-            s.orchestration.runs[0].phase,
-            MaoPhase::Approved { round: 1, .. }
+            sent(&mut rx).as_slice(),
+            [crate::hub::OrchestrationRequest::List]
         ));
-        assert!(s.orchestration.runs[0].reviewer_asid.is_none());
+        poll_active_gateway_runs(&mut s, true);
+        on_session_status(&mut s, "coder-1", AgentSessionStatus::Idle);
+        assert!(sent(&mut rx).is_empty());
+
+        on_gateway_feed(&mut s, "local", false);
+        assert!(matches!(
+            sent(&mut rx).as_slice(),
+            [crate::hub::OrchestrationRequest::List]
+        ));
+        poll_active_gateway_runs(&mut s, true);
+        assert!(matches!(
+            sent(&mut rx).as_slice(),
+            [crate::hub::OrchestrationRequest::Read(id)] if id == "o_live"
+        ));
+    }
+
+    #[test]
+    fn the_run_poller_asks_the_shown_computer_only_about_its_own_runs() {
+        let (tx, mut rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.demo = false;
+        s.hub_label = "mini".into();
+        s.cfg.current_computer = "mini".into();
+        for (id, computer) in [
+            ("o_mini", "mini"),
+            ("o_here", "local"),
+            ("o_studio", "studio"),
+        ] {
+            s.orchestration.runs.push(MaoRun {
+                id: id.into(),
+                computer: computer.into(),
+                phase: MaoPhase::Coding { round: 1 },
+                ..Default::default()
+            });
+        }
+        poll_active_gateway_runs(&mut s, true);
+        let mut reads = Vec::new();
         while let Ok(cmd) = rx.try_recv() {
-            assert!(
-                !matches!(cmd, Command::Compose(ComposeCommand::Submit { .. })),
-                "reviewer must not be dispatched on empty diff"
+            if let Command::Orchestration {
+                computer,
+                request: crate::hub::OrchestrationRequest::Read(id),
+                ..
+            } = cmd
+            {
+                reads.push((computer, id));
+            }
+        }
+        assert_eq!(reads, [("mini".to_string(), "o_mini".to_string())]);
+    }
+
+    #[test]
+    fn a_failed_run_explains_an_error_beyond_the_attention_line() {
+        let run = MaoRun {
+            id: "o_failed".into(),
+            phase: MaoPhase::Failed {
+                error: "Review stopped\nprovider answered 429: quota exceeded".into(),
+            },
+            attention: Some(MaoAttention {
+                state: "failed".into(),
+                line: "Review stopped".into(),
+                actions: vec![],
+                code: "failed".into(),
+                params: MaoAttentionParams::default(),
+            }),
+            ..Default::default()
+        };
+        let Shown::Phase(MaoPhase::Failed { error }) = shown(&run, Language::En) else {
+            panic!("a failed run shows its failure");
+        };
+        assert_eq!(
+            humanize_failure_reason(&run, &error, Language::En),
+            tr(
+                Language::En,
+                "The selected agent reached its usage limit. Add backup agents to your pool or retry with another model."
+            )
+        );
+    }
+
+    /// A gateway run in the shape `GET /api/orchestrations` lists it.
+    fn gateway_run_json(id: &str, rev: u64, phase: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "rev": rev,
+            "created_ms": 1000,
+            "request": {"goal": "Fix it", "cwd": "/repo", "coordinator": "claude", "reviewer": {"agent": "codex"}},
+            "state": {"mao_phase": phase, "round": 1, "max_rounds": 2, "coder_asid": "coder-1", "steps": []}
+        })
+    }
+
+    /// The run requests (not settings) sent since the last call.
+    fn run_requests(
+        rx: &mut crate::model::commands::CommandReceiver,
+    ) -> Vec<(u64, crate::hub::OrchestrationRequest)> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let Command::Orchestration {
+                ticket, request, ..
+            } = cmd
+            {
+                if !matches!(
+                    request,
+                    crate::hub::OrchestrationRequest::SettingsRead
+                        | crate::hub::OrchestrationRequest::SettingsWrite(_)
+                ) {
+                    out.push((ticket, request));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_list_sync_reads_each_run_it_advanced() {
+        let (tx, mut rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.demo = false;
+        s.hub_label = "This computer".into();
+        let subtask = |id: &str, state: &str| serde_json::json!({"task_id": id, "title": id, "kind": "worker", "state": state});
+        let view = |run: serde_json::Value, subtasks: serde_json::Value| {
+            let rev = run["rev"].clone();
+            serde_json::json!({"run": run, "rev": rev, "subtasks": subtasks})
+        };
+        let shown = |s: &UiState, id: &str| -> Vec<(String, String)> {
+            let run = s.orchestration.runs.iter().find(|r| r.id == id).unwrap();
+            run.subtasks
+                .iter()
+                .map(|t| (t.task_id.clone(), t.state.clone()))
+                .collect()
+        };
+        on_gateway_orchestration(
+            &mut s,
+            "local",
+            0,
+            Ok(view(
+                gateway_run_json("o_held", 3, "coding"),
+                serde_json::json!([
+                    subtask("a", "working"),
+                    subtask("b", "working"),
+                    subtask("c", "working")
+                ]),
+            )),
+        );
+        on_gateway_orchestration(
+            &mut s,
+            "local",
+            0,
+            Ok(view(
+                gateway_run_json("o_same", 2, "approved"),
+                serde_json::json!([]),
+            )),
+        );
+        on_gateway_feed(&mut s, "local", true);
+        run_requests(&mut rx);
+
+        let list = serde_json::json!({"runs": [
+            gateway_run_json("o_held", 6, "approved"),
+            gateway_run_json("o_same", 2, "approved"),
+        ]});
+        on_gateway_orchestration(&mut s, "local", 901, Ok(list.clone()));
+        let sent = run_requests(&mut rx);
+        let [(ticket, crate::hub::OrchestrationRequest::Read(id))] = sent.as_slice() else {
+            panic!("expected one read, got {sent:?}");
+        };
+        assert_eq!(id, "o_held");
+
+        on_gateway_orchestration(
+            &mut s,
+            "local",
+            *ticket,
+            Ok(view(
+                gateway_run_json("o_held", 6, "approved"),
+                serde_json::json!([subtask("a", "done"), subtask("b", "done")]),
+            )),
+        );
+        assert_eq!(
+            shown(&s, "o_held"),
+            [
+                ("a".to_string(), "done".to_string()),
+                ("b".into(), "done".into())
+            ]
+        );
+        assert!(run_requests(&mut rx).is_empty());
+
+        // The same list again advances nothing.
+        on_gateway_orchestration(&mut s, "local", 902, Ok(list));
+        assert!(run_requests(&mut rx).is_empty());
+
+        // A run new to this desktop is read too.
+        let with_new = serde_json::json!({"runs": [
+            gateway_run_json("o_held", 6, "approved"),
+            gateway_run_json("o_new", 1, "coding"),
+        ]});
+        on_gateway_orchestration(&mut s, "local", 903, Ok(with_new));
+        let sent = run_requests(&mut rx);
+        assert!(
+            matches!(sent.as_slice(), [(_, crate::hub::OrchestrationRequest::Read(id))] if id == "o_new"),
+            "{sent:?}"
+        );
+
+        // Without a live feed, polling reads them instead.
+        note_gateway_feed(&mut s, "local", false);
+        on_gateway_orchestration(
+            &mut s,
+            "local",
+            904,
+            Ok(serde_json::json!({"runs": [gateway_run_json("o_held", 7, "approved")]})),
+        );
+        assert!(run_requests(&mut rx).is_empty());
+    }
+
+    #[test]
+    fn a_queued_cancel_keeps_the_run_cancelled() {
+        let (tx, mut rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.demo = false;
+        s.hub_label = "This computer".into();
+        let mut stored = serde_json::json!({
+            "run": gateway_run_json("o_stop", 4, "coding"),
+            "rev": 4,
+            "attention": {"state": "working", "line": "Working (round 1)", "actions": ["cancel"],
+                          "code": "working", "params": {"round": 1}},
+            "subtasks": []
+        });
+        on_gateway_orchestration(&mut s, "local", 0, Ok(stored.clone()));
+        on_gateway_feed(&mut s, "local", true);
+        run_requests(&mut rx);
+
+        cancel_run(&mut s, "o_stop");
+        let ticket = run_requests(&mut rx)
+            .into_iter()
+            .find_map(|(ticket, request)| {
+                matches!(request, crate::hub::OrchestrationRequest::Cancel(_)).then_some(ticket)
+            })
+            .expect("the cancel is sent");
+        // `202`: the write is still queued; the answer is the run as stored.
+        on_gateway_orchestration(
+            &mut s,
+            "local",
+            ticket,
+            Ok(serde_json::json!({ "queued": stored.clone() })),
+        );
+        let held = |s: &UiState| {
+            let run = s
+                .orchestration
+                .runs
+                .iter()
+                .find(|r| r.id == "o_stop")
+                .unwrap();
+            (run.rev, run.phase.clone())
+        };
+        assert_eq!(held(&s), (4, MaoPhase::Cancelled));
+        let idle = AgentLiveSnapshot {
+            status_label: String::new(),
+            activity_line: "editing".into(),
+            waiting_attention: false,
+        };
+        assert_eq!(
+            banner_summary(&s, &s.orchestration.runs[0], true, &idle, &idle),
+            "Shepherd stopped.",
+            "the banner no longer words the run as working"
+        );
+
+        stored["run"] = gateway_run_json("o_stop", 5, "cancelled");
+        stored["rev"] = serde_json::json!(5);
+        stored["attention"] = serde_json::json!({
+            "state": "cancelled", "line": "Stopped", "actions": [], "code": "cancelled", "params": {}
+        });
+        on_gateway_orchestration(&mut s, "local", 0, Ok(stored));
+        assert_eq!(held(&s), (5, MaoPhase::Cancelled));
+        let run = &s.orchestration.runs[0];
+        assert_eq!(
+            run.attention.as_ref().map(|a| a.code.as_str()),
+            Some("cancelled")
+        );
+    }
+
+    #[test]
+    fn the_banner_words_the_gateways_situation_in_the_desktops_language() {
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        let language = Language::ZhCn;
+        s.cfg.general.language = language;
+        let live = |line: &str| AgentLiveSnapshot {
+            status_label: String::new(),
+            activity_line: line.into(),
+            waiting_attention: false,
+        };
+        let (coder_live, rev_live) = (live("编辑 main.rs"), live("读取 diff"));
+        let lead = s.agent_name("claude");
+        let reviewer = s.agent_name("codex");
+        let t = |en: &str| tr(language, en);
+        let finding = |severity: &str| MaoFinding {
+            severity: severity.into(),
+            location: "workspace".into(),
+            message: "fix".into(),
+        };
+        let base = MaoRun {
+            id: "o_1".into(),
+            coder: MaoRole {
+                agent: "claude".into(),
+                model: None,
+                machine: None,
+            },
+            reviewer: MaoRole {
+                agent: "codex".into(),
+                model: None,
+                machine: None,
+            },
+            coder_asid: "coder-1".into(),
+            reviewer_asid: Some("rev-1".into()),
+            findings: vec![finding("high"), finding("low")],
+            ..Default::default()
+        };
+        let with = |phase: MaoPhase, code: &str, line: &str, params: MaoAttentionParams| MaoRun {
+            phase,
+            attention: Some(MaoAttention {
+                state: "working".into(),
+                line: line.into(),
+                actions: vec![],
+                code: code.into(),
+                params,
+            }),
+            ..base.clone()
+        };
+        let round = MaoAttentionParams {
+            round: Some(1),
+            max_rounds: Some(2),
+            count: None,
+        };
+        let none = MaoAttentionParams::default();
+        let coding = MaoPhase::Coding { round: 1 };
+        let approved = MaoPhase::Approved {
+            round: 1,
+            summary: String::new(),
+        };
+        let model_led = MaoRun {
+            reviewer_asid: None,
+            findings: vec![],
+            model_led: true,
+            ..with(
+                approved.clone(),
+                "completed_model_led",
+                "Completed (model-led)",
+                none,
+            )
+        };
+        let cases = [
+            (
+                with(coding.clone(), "working", "Working (round 1)", round),
+                format!("{lead} · 编辑 main.rs"),
+                format!("{lead} {}", t("is working on your goal.")),
+            ),
+            (
+                with(
+                    MaoPhase::Reviewing { round: 1 },
+                    "reviewing",
+                    "Reviewing (round 1 of 2)",
+                    round,
+                ),
+                format!("{reviewer} · 读取 diff"),
+                format!("{reviewer} {} (1/2)", t("is reviewing workspace changes")),
+            ),
+            (
+                with(
+                    MaoPhase::ChangesRequested {
+                        round: 1,
+                        feedback: "Fix the two issues".into(),
+                    },
+                    "changes_requested",
+                    "Review requested changes (round 1 of 2)",
+                    round,
+                ),
+                format!("2 {} (1 {})", t("issues"), t("high priority")),
+                format!(
+                    "1 {} · {} 2",
+                    t("high-priority issues need your decision"),
+                    t("Total")
+                ),
+            ),
+            (
+                with(
+                    MaoPhase::Failed {
+                        error: "Failed".into(),
+                    },
+                    "failed",
+                    "Coder task failed: provider quota exhausted",
+                    none,
+                ),
+                t("The selected agent reached its usage limit. Add backup agents to your pool or retry with another model."),
+                t("Execution paused due to an error"),
+            ),
+            (
+                with(approved, "approved", "Approved", none),
+                format!("{reviewer} · #1 {}", t("approved the changes.")),
+                format!("{} {reviewer} (#1)", t("Reviewed and approved by")),
+            ),
+            (
+                model_led,
+                format!("{lead} · {}", t("Completed")),
+                format!("{} {lead}", t("Completed by")),
+            ),
+            (
+                with(MaoPhase::Cancelled, "cancelled", "Stopped", none),
+                t("Shepherd stopped."),
+                t("Collaboration stopped."),
+            ),
+            (
+                with(
+                    coding.clone(),
+                    "waiting_children",
+                    "Waiting for 3 sub-task(s)",
+                    MaoAttentionParams {
+                        count: Some(3),
+                        ..none
+                    },
+                ),
+                t("Waiting for {count} sub-task(s)").replace("{count}", "3"),
+                t("Waiting for {count} sub-task(s)").replace("{count}", "3"),
+            ),
+            (
+                with(
+                    coding.clone(),
+                    "waiting_answer",
+                    "A session is waiting for your answer",
+                    none,
+                ),
+                t("A session is waiting for your answer"),
+                t("A session is waiting for your answer"),
+            ),
+            (
+                with(coding.clone(), "paused_by_rule", "Paused by a rule", none),
+                "Paused by a rule".to_string(),
+                "Paused by a rule".to_string(),
+            ),
+            (
+                with(coding, "", "Lead is coding", none),
+                "Lead is coding".to_string(),
+                "Lead is coding".to_string(),
+            ),
+        ];
+        for (run, banner, headline) in cases {
+            let code = run.attention.as_ref().map(|a| a.code.clone());
+            assert_eq!(
+                banner_summary(&s, &run, true, &coder_live, &rev_live),
+                banner,
+                "banner for {code:?}"
+            );
+            assert_eq!(
+                detail_headline(&run, &lead, &reviewer, true, language),
+                headline,
+                "headline for {code:?}"
             );
         }
     }
@@ -10347,171 +9637,6 @@ MAO_VERDICT: CHANGES_REQUESTED";
             run.phase,
             MaoPhase::ChangesRequested { round: 1, .. }
         ));
-    }
-
-    #[test]
-    fn full_coder_review_rework_approved_loop() {
-        let (tx, mut rx) = crate::model::commands::channel();
-        let mut s = UiState::new(tx);
-        s.agents = vec![test_agent("claude", "Claude"), test_agent("codex", "Codex")];
-        s.cfg.ui.mao = MaoPrefs {
-            enabled: true,
-            reviewer: Some(MaoRoleConfig {
-                agent: "codex".into(),
-                model: Some(ModelRef {
-                    provider_id: "openai".into(),
-                    model_id: "gpt-5.3-codex".into(),
-                    variant: Some("high".into()),
-                }),
-                machine: None,
-            }),
-            max_rounds: 2,
-            ..Default::default()
-        };
-
-        // 1. User submits from Start composer -> pending run created.
-        let pending = "new-1";
-        on_start_submitted(
-            &mut s,
-            pending,
-            "Implement feature X",
-            "/tmp/repo",
-            "claude",
-            None,
-        );
-        assert_eq!(s.orchestration.runs.len(), 1);
-        assert_eq!(s.orchestration.runs[0].phase, MaoPhase::Coding { round: 1 });
-
-        // 2. Real Coder session created -> bound to run.
-        on_session_created(
-            &mut s,
-            1,
-            &test_session("coder-1", "claude", "Implement feature X"),
-        );
-        assert_eq!(s.orchestration.runs[0].coder_asid, "coder-1");
-
-        // 3. Coder completes round 1 -> MaoPrepareReview sent.
-        on_session_status(&mut s, "coder-1", AgentSessionStatus::Idle);
-        let mut saw_prepare = false;
-        while let Ok(cmd) = rx.try_recv() {
-            if let Command::MaoPrepareReview { coder_asid, .. } = cmd {
-                assert_eq!(coder_asid, "coder-1");
-                saw_prepare = true;
-            }
-        }
-        assert!(saw_prepare);
-        let run_id = s.orchestration.runs[0].id.clone();
-
-        // 4. Diff ready -> spawns Reviewer session and captures changed files.
-        on_review_ready(
-            &mut s,
-            &run_id,
-            "M src/lib.rs".into(),
-            vec![("src/lib.rs".into(), 18, 4)],
-        );
-        assert_eq!(s.orchestration.runs[0].files.len(), 1);
-        assert_eq!(s.orchestration.runs[0].files[0].additions, 18);
-        assert_eq!(
-            s.orchestration.runs[0].phase,
-            MaoPhase::Reviewing { round: 1 }
-        );
-        let rev_token = s.orchestration.runs[0].pending_reviewer_token.unwrap();
-        let mut saw_rev_submit = false;
-        while let Ok(cmd) = rx.try_recv() {
-            if let Command::Compose(ComposeCommand::Submit {
-                target: Target::New { agent, model, .. },
-                ..
-            }) = cmd
-            {
-                assert_eq!(agent, "codex");
-                assert_eq!(
-                    model.as_ref().and_then(|m| m.variant.as_deref()),
-                    Some("high")
-                );
-                saw_rev_submit = true;
-            }
-        }
-        assert!(saw_rev_submit);
-
-        // 5. Reviewer session created -> linked cleanly.
-        on_session_created(&mut s, rev_token, &test_session("rev-1", "codex", "Review"));
-        assert_eq!(
-            s.orchestration.runs[0].reviewer_asid.as_deref(),
-            Some("rev-1")
-        );
-
-        // 6. Reviewer finishes round 1 requesting changes -> automatic Rework Round 2.
-        s.timelines
-            .entry("rev-1".into())
-            .or_default()
-            .replace(vec![test_text_item(
-                "t1",
-                "m1",
-                "Missing error check.\nMAO_VERDICT: CHANGES_REQUESTED",
-            )]);
-        on_session_status(&mut s, "rev-1", AgentSessionStatus::Idle);
-        assert_eq!(s.orchestration.runs[0].phase, MaoPhase::Coding { round: 2 });
-        let mut saw_rework_submit = false;
-        while let Ok(cmd) = rx.try_recv() {
-            if let Command::Compose(ComposeCommand::Submit {
-                target: Target::Session(asid),
-                ..
-            }) = cmd
-            {
-                assert_eq!(asid.0, "coder-1");
-                saw_rework_submit = true;
-            }
-        }
-        assert!(saw_rework_submit);
-
-        // 7. Coder finishes round 2 -> diff ready -> Reviewer round 2 -> APPROVED!
-        on_session_status(&mut s, "coder-1", AgentSessionStatus::Idle);
-        on_review_ready(
-            &mut s,
-            &run_id,
-            "M src/lib.rs (fixed)".into(),
-            vec![("src/lib.rs".into(), 22, 5)],
-        );
-        assert_eq!(
-            s.orchestration.runs[0].phase,
-            MaoPhase::Reviewing { round: 2 }
-        );
-
-        s.timelines
-            .entry("rev-1".into())
-            .or_default()
-            .replace(vec![test_text_item(
-                "t2",
-                "m2",
-                "All checks pass.\nMAO_VERDICT: APPROVED",
-            )]);
-        on_session_status(&mut s, "rev-1", AgentSessionStatus::Idle);
-        assert!(matches!(
-            s.orchestration.runs[0].phase,
-            MaoPhase::Approved { round: 2, .. }
-        ));
-    }
-
-    #[test]
-    fn session_scope_does_not_hijack_unrelated_existing_sessions() {
-        let (tx, _rx) = crate::model::commands::channel();
-        let mut s = UiState::new(tx);
-        s.agents = vec![test_agent("claude", "Claude"), test_agent("codex", "Codex")];
-        s.cfg.ui.mao.enabled = true;
-        s.selected = Some("existing-unrelated-1".into());
-
-        // Start composer has MAO enabled, but an unrelated existing session is not automatically hijacked.
-        assert!(is_slot_enabled(&s, Slot::Start));
-        assert!(!is_slot_enabled(&s, Slot::Session));
-        on_session_submitted(&mut s, "existing-unrelated-1", "Quick question");
-        assert!(s.orchestration.runs.is_empty());
-
-        // Explicitly toggling MAO inside that session enables it for that session only.
-        toggle_enabled(&mut s, Slot::Session);
-        assert!(is_slot_enabled(&s, Slot::Session));
-        on_session_submitted(&mut s, "existing-unrelated-1", "Implement feature Y");
-        assert_eq!(s.orchestration.runs.len(), 1);
-        assert_eq!(s.orchestration.runs[0].coder_asid, "existing-unrelated-1");
     }
 
     #[test]
@@ -10842,6 +9967,239 @@ MAO_VERDICT: CHANGES_REQUESTED";
             .is_none_or(|list| list.is_empty()));
     }
 
+    /// A Home start with Shepherd on, answered with coder session `coder-21`:
+    /// the UI after adopting it, with the commands it sent drained.
+    fn adopt_shepherd_start(goal: &str) -> UiState {
+        let (tx, mut rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.hub_label = "Local Gateway".into();
+        s.agents = vec![test_agent("claude", "Claude"), test_agent("codex", "Codex")];
+        s.cfg.ui.mao.enabled = true;
+        s.pending_start = Some(("new-21".into(), 21));
+        s.selected = Some("new-21".into());
+        s.echo_sent("new-21", 21, goal.into(), &[], None);
+        assert!(dispatch_gateway_start(
+            &mut s,
+            "new-21",
+            21,
+            goal,
+            "/tmp/repo",
+            "claude",
+            None,
+            None,
+            None,
+            &[],
+        ));
+        let ticket = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|cmd| match cmd {
+                Command::Orchestration {
+                    ticket,
+                    request: crate::hub::OrchestrationRequest::Start(_),
+                    ..
+                } => Some(ticket),
+                _ => None,
+            })
+            .expect("start dispatched");
+        on_gateway_orchestration(
+            &mut s,
+            "local",
+            ticket,
+            Ok(serde_json::json!({
+                "run": {
+                    "id": "o_21",
+                    "owner": "local",
+                    "created_ms": 1700000000000u64,
+                    "request": {
+                        "client_ref": "c21",
+                        "goal": goal,
+                        "cwd": "/tmp/repo",
+                        "coordinator": "claude"
+                    },
+                    "state": {
+                        "round": 1,
+                        "max_rounds": 2,
+                        "mao_phase": "coding",
+                        "accepted": false,
+                        "coder_asid": "coder-21",
+                        "steps": []
+                    }
+                },
+                "coder": { "agent": "claude", "asid": "coder-21" }
+            })),
+        );
+        assert_eq!(s.selected.as_deref(), Some("coder-21"));
+        assert!(
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .any(|cmd| matches!(cmd, Command::OpenSession(asid) if asid.0 == "coder-21")),
+            "adoption reads the session's timeline"
+        );
+        s
+    }
+
+    fn row(id: &str, role: &str, text: &str, seq: u64) -> muqun_gateway::agents::TimelineItem {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "message_id": format!("m_{id}"), "role": role,
+            "part": { "type": "text", "text": text },
+            "seq": seq, "updated_ms": seq, "ordinal": 0
+        }))
+        .unwrap()
+    }
+
+    /// Rows of `coder-21` streamed in, as of `seq`.
+    fn upsert(
+        items: Vec<muqun_gateway::agents::TimelineItem>,
+        seq: u64,
+    ) -> crate::model::inbox::Update {
+        crate::model::inbox::Update::event(
+            muqun_gateway::agents::AgentDomainEvent::TimelineUpsert {
+                asid: AgentSessionId("coder-21".into()),
+                items,
+                groups: vec![],
+                seq,
+            },
+        )
+    }
+
+    /// A read of `coder-21`'s whole timeline, as of `seq`; `refresh` for the
+    /// warm open's second read.
+    fn coder_read(
+        timeline: Vec<muqun_gateway::agents::TimelineItem>,
+        seq: u64,
+        refresh: bool,
+    ) -> crate::model::inbox::Update {
+        let info: AgentSessionInfo = serde_json::from_value(serde_json::json!({
+            "asid": "coder-21", "agent_id": "claude", "title": "coder",
+            "status": "busy", "directory": "/tmp/repo", "updated_ms": 1
+        }))
+        .unwrap();
+        let snapshot = Box::new(muqun_gateway::agents::ports::AgentSessionSnapshot {
+            info,
+            timeline,
+            permissions: vec![],
+            forms: vec![],
+            inbox: vec![],
+            seq,
+        });
+        if refresh {
+            crate::model::inbox::Update::SnapshotRefresh(snapshot)
+        } else {
+            crate::model::inbox::Update::Snapshot(snapshot)
+        }
+    }
+
+    fn ids(s: &UiState) -> Vec<String> {
+        s.timelines["coder-21"]
+            .items
+            .iter()
+            .map(|i| i.id.clone())
+            .collect()
+    }
+
+    /// A Shepherd start answers after its prompt went out, so the first rows
+    /// streamed before the Desktop knew the session: adopting it reads the
+    /// timeline once, the first message meets its row and stays on top, and
+    /// rows streaming in around that read are neither lost nor doubled.
+    #[test]
+    fn adopted_shepherd_start_reads_its_timeline_and_keeps_the_first_message_on_top() {
+        let goal = "Tidy the release notes";
+        let mut s = adopt_shepherd_start(goal);
+
+        let user = || {
+            row(
+                "u1",
+                "user",
+                &format!(
+                    "{goal}\n\nShepherd Lead mode — You are the Architect, Dispatcher & Reviewer."
+                ),
+                1,
+            )
+        };
+        // Rows that streamed in while the read was on its way: one the read
+        // also holds, one newer than it, and a row the read holds in an older
+        // version (a call that was running at the read and finished after).
+        s.apply_updates(vec![upsert(
+            vec![
+                row("a1", "assistant", "Looking", 3),
+                row("t1", "assistant", "Tool finished", 6),
+                row("a2", "assistant", "Edited notes", 5),
+            ],
+            6,
+        )]);
+        s.apply_updates(vec![coder_read(
+            vec![
+                user(),
+                row("a1", "assistant", "Looking", 3),
+                row("t1", "assistant", "Tool running", 2),
+            ],
+            4,
+            false,
+        )]);
+        assert!(
+            s.echoes_of("coder-21").is_empty(),
+            "the first message met its row"
+        );
+        assert_eq!(ids(&s), ["u1", "a1", "t1", "a2"]);
+        assert_eq!(s.timelines["coder-21"].items[0].role, TimelineRole::User);
+        assert!(matches!(
+            &s.timelines["coder-21"].items[2].part,
+            AgentPart::Text { text } if text == "Tool finished"
+        ));
+
+        // Rows after the read: an update replaces its row, a new one follows.
+        s.apply_updates(vec![upsert(
+            vec![
+                row("a1", "assistant", "Looked", 6),
+                row("a3", "assistant", "Done", 7),
+            ],
+            7,
+        )]);
+        assert_eq!(ids(&s), ["u1", "a1", "t1", "a2", "a3"]);
+        assert!(matches!(
+            &s.timelines["coder-21"].items[1].part,
+            AgentPart::Text { text } if text == "Looked"
+        ));
+
+        // The warm open reads the session again after waking it; a row newer
+        // than that second read survives it too.
+        let read_so_far = || {
+            vec![
+                user(),
+                row("a1", "assistant", "Looked", 6),
+                row("t1", "assistant", "Tool finished", 6),
+                row("a2", "assistant", "Edited notes", 5),
+                row("a3", "assistant", "Done", 7),
+            ]
+        };
+        s.apply_updates(vec![upsert(vec![row("a4", "assistant", "Tests", 9)], 9)]);
+        s.apply_updates(vec![coder_read(read_so_far(), 8, true)]);
+        assert_eq!(ids(&s), ["u1", "a1", "t1", "a2", "a3", "a4"]);
+
+        // A later, ordinary read is a plain snapshot again.
+        s.apply_updates(vec![upsert(vec![row("a5", "assistant", "Late", 12)], 12)]);
+        let mut later = read_so_far();
+        later.push(row("a4", "assistant", "Tests", 9));
+        s.apply_updates(vec![coder_read(later, 11, false)]);
+        assert_eq!(ids(&s), ["u1", "a1", "t1", "a2", "a3", "a4"]);
+    }
+
+    /// A read that fails ends the adoption: a later ordinary read of the
+    /// session is a plain snapshot, as for any session.
+    #[test]
+    fn a_failed_adoption_read_leaves_later_reads_ordinary() {
+        let mut s = adopt_shepherd_start("Tidy the release notes");
+        s.apply_updates(vec![upsert(vec![row("a2", "assistant", "Stale", 5)], 5)]);
+        s.apply_updates(vec![crate::model::inbox::Update::SessionOpenFailed {
+            asid: "coder-21".into(),
+            message: "timed out".into(),
+        }]);
+        s.apply_updates(vec![coder_read(
+            vec![row("u1", "user", "Tidy", 1)],
+            2,
+            false,
+        )]);
+        assert_eq!(ids(&s), ["u1"]);
+    }
+
     #[test]
     fn conversational_followups_bypass_mao_orchestration_creation() {
         for q in [
@@ -10868,6 +10226,847 @@ MAO_VERDICT: CHANGES_REQUESTED";
                 "expected actionable task to remain eligible for MAO: {cmd}"
             );
         }
+    }
+
+    fn shepherd_entry(agent: &str, model: &str, effort: Option<&str>) -> MaoRoleConfig {
+        MaoRoleConfig {
+            agent: agent.into(),
+            model: Some(ModelRef {
+                provider_id: "prov".into(),
+                model_id: model.into(),
+                variant: effort.map(str::to_string),
+            }),
+            machine: None,
+        }
+    }
+
+    fn gateway_ui() -> (UiState, crate::model::commands::CommandReceiver) {
+        let (tx, rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.demo = false;
+        s.hub_label = "This computer".into();
+        (s, rx)
+    }
+
+    /// The settings requests sent since the last call, with their tickets.
+    fn settings_requests(
+        rx: &mut crate::model::commands::CommandReceiver,
+    ) -> Vec<(u64, crate::hub::OrchestrationRequest)> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let Command::Orchestration {
+                ticket, request, ..
+            } = cmd
+            {
+                if matches!(
+                    request,
+                    crate::hub::OrchestrationRequest::SettingsRead
+                        | crate::hub::OrchestrationRequest::SettingsWrite(_)
+                ) {
+                    out.push((ticket, request));
+                }
+            }
+        }
+        out
+    }
+
+    /// The run feed (re)starts and the gateway answers the settings read
+    /// with `settings`; the settings requests that follow.
+    fn connect_with_settings(
+        s: &mut UiState,
+        rx: &mut crate::model::commands::CommandReceiver,
+        settings: serde_json::Value,
+    ) -> Vec<(u64, crate::hub::OrchestrationRequest)> {
+        on_gateway_feed(s, "local", true);
+        let (ticket, _) = settings_requests(rx)
+            .into_iter()
+            .find(|(_, r)| matches!(r, crate::hub::OrchestrationRequest::SettingsRead))
+            .expect("the settings are read on connect");
+        on_gateway_orchestration(s, "local", ticket, Ok(settings));
+        settings_requests(rx)
+    }
+
+    fn settings_json(
+        rev: u64,
+        enabled: bool,
+        shepherd: &[MaoRoleConfig],
+        agents: &[MaoRoleConfig],
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "rev": rev,
+            "enabled": enabled,
+            "shepherd_pool": build_role_slice_json(shepherd),
+            "agent_pool": build_role_slice_json(agents),
+        })
+    }
+
+    #[test]
+    fn local_pools_are_sent_once_to_a_gateway_with_no_settings() {
+        let (mut s, mut rx) = gateway_ui();
+        let lead = shepherd_entry("codex", "gpt-6", Some("high"));
+        s.cfg.ui.mao.enabled = true;
+        s.cfg.ui.mao.shepherd_pool = vec![lead.clone()];
+
+        let sent = connect_with_settings(&mut s, &mut rx, settings_json(0, false, &[], &[]));
+        let [(ticket, crate::hub::OrchestrationRequest::SettingsWrite(body))] = sent.as_slice()
+        else {
+            panic!("expected exactly one settings write, got {sent:?}");
+        };
+        assert_eq!(
+            body,
+            &serde_json::json!({
+                "enabled": true,
+                "shepherd_pool": build_role_slice_json(std::slice::from_ref(&lead)),
+                "agent_pool": [],
+                "base_rev": 0,
+            })
+        );
+        on_gateway_orchestration(
+            &mut s,
+            "local",
+            *ticket,
+            Ok(settings_json(1, true, std::slice::from_ref(&lead), &[])),
+        );
+        assert!(settings_requests(&mut rx).is_empty());
+        assert!(s.cfg.ui.mao.enabled);
+        assert_eq!(s.cfg.ui.mao.shepherd_pool, vec![lead.clone()]);
+
+        let again = connect_with_settings(
+            &mut s,
+            &mut rx,
+            settings_json(1, true, std::slice::from_ref(&lead), &[]),
+        );
+        assert!(again.is_empty(), "nothing is written twice: {again:?}");
+    }
+
+    #[test]
+    fn gateway_settings_replace_local_values() {
+        let (mut s, mut rx) = gateway_ui();
+        s.cfg.ui.mao.enabled = false;
+        s.cfg.ui.mao.shepherd_pool = vec![shepherd_entry("codex", "gpt-6", Some("high"))];
+        let lead = shepherd_entry("claude", "opus-9", Some("max"));
+        let worker = MaoRoleConfig {
+            agent: "opencode".into(),
+            model: None,
+            machine: Some("mini".into()),
+        };
+
+        let sent = connect_with_settings(
+            &mut s,
+            &mut rx,
+            settings_json(
+                3,
+                true,
+                std::slice::from_ref(&lead),
+                std::slice::from_ref(&worker),
+            ),
+        );
+        assert!(sent.is_empty(), "no write is sent: {sent:?}");
+        assert!(s.cfg.ui.mao.enabled);
+        assert_eq!(s.cfg.ui.mao.shepherd_pool, vec![lead]);
+        assert_eq!(s.cfg.ui.mao.agent_pool, vec![worker]);
+    }
+
+    #[test]
+    fn an_older_settings_frame_is_ignored() {
+        let (mut s, mut rx) = gateway_ui();
+        let held = shepherd_entry("codex", "gpt-6", None);
+        let older = shepherd_entry("claude", "opus-8", None);
+        let newer = shepherd_entry("claude", "opus-9", Some("high"));
+        connect_with_settings(
+            &mut s,
+            &mut rx,
+            settings_json(5, true, std::slice::from_ref(&held), &[]),
+        );
+
+        on_gateway_settings(
+            &mut s,
+            "local",
+            settings_json(4, false, std::slice::from_ref(&older), &[]),
+        );
+        assert!(s.cfg.ui.mao.enabled);
+        assert_eq!(s.cfg.ui.mao.shepherd_pool, vec![held]);
+
+        on_gateway_settings(
+            &mut s,
+            "local",
+            settings_json(6, false, std::slice::from_ref(&newer), &[]),
+        );
+        assert!(!s.cfg.ui.mao.enabled);
+        assert_eq!(s.cfg.ui.mao.shepherd_pool, vec![newer]);
+        assert!(settings_requests(&mut rx).is_empty());
+    }
+
+    #[test]
+    fn a_refused_edit_takes_the_gateway_value() {
+        let (mut s, mut rx) = gateway_ui();
+        let held = shepherd_entry("codex", "gpt-6", None);
+        let theirs = shepherd_entry("claude", "opus-9", Some("high"));
+        connect_with_settings(
+            &mut s,
+            &mut rx,
+            settings_json(2, true, std::slice::from_ref(&held), &[]),
+        );
+
+        let mut edit = s.cfg.ui.mao.clone();
+        edit.enabled = false;
+        save_mao_prefs(&mut s, edit);
+        assert!(
+            !s.cfg.ui.mao.enabled,
+            "the edit shows while it is in flight"
+        );
+        let sent = settings_requests(&mut rx);
+        let [(ticket, crate::hub::OrchestrationRequest::SettingsWrite(body))] = sent.as_slice()
+        else {
+            panic!("expected one settings write, got {sent:?}");
+        };
+        assert_eq!(body, &serde_json::json!({"enabled": false, "base_rev": 2}));
+        let mut held_edit = s.cfg.ui.mao.clone();
+        held_edit.agent_pool = vec![shepherd_entry("opencode", "glm-9", None)];
+        save_mao_prefs(&mut s, held_edit);
+
+        on_gateway_orchestration(
+            &mut s,
+            "local",
+            *ticket,
+            Ok(serde_json::json!({
+                "conflict": settings_json(3, true, std::slice::from_ref(&theirs), &[])
+            })),
+        );
+        assert!(s.cfg.ui.mao.enabled);
+        assert_eq!(s.cfg.ui.mao.shepherd_pool, vec![theirs]);
+        assert!(
+            s.cfg.ui.mao.agent_pool.is_empty(),
+            "the held edit is dropped"
+        );
+        assert!(settings_requests(&mut rx).is_empty());
+        assert!(s.toasts.iter().any(|t| t.level == ToastLevel::Warning
+            && t.title == "Shepherd settings were changed on another device"));
+
+        // The gateway's state was reset: its conflict answer carries a lower
+        // `rev`, and it is what the next edit builds on.
+        let reset = shepherd_entry("opencode", "glm-9", None);
+        let mut edit = s.cfg.ui.mao.clone();
+        edit.enabled = false;
+        save_mao_prefs(&mut s, edit);
+        let sent = settings_requests(&mut rx);
+        let [(ticket, crate::hub::OrchestrationRequest::SettingsWrite(body))] = sent.as_slice()
+        else {
+            panic!("expected one settings write, got {sent:?}");
+        };
+        assert_eq!(body["base_rev"], 3);
+        on_gateway_orchestration(
+            &mut s,
+            "local",
+            *ticket,
+            Ok(serde_json::json!({
+                "conflict": settings_json(1, true, std::slice::from_ref(&reset), &[])
+            })),
+        );
+        assert!(s.cfg.ui.mao.enabled);
+        assert_eq!(s.cfg.ui.mao.shepherd_pool, vec![reset]);
+        let mut edit = s.cfg.ui.mao.clone();
+        edit.enabled = false;
+        save_mao_prefs(&mut s, edit);
+        let sent = settings_requests(&mut rx);
+        let [(_, crate::hub::OrchestrationRequest::SettingsWrite(body))] = sent.as_slice() else {
+            panic!("expected one settings write, got {sent:?}");
+        };
+        assert_eq!(body, &serde_json::json!({"enabled": false, "base_rev": 1}));
+    }
+
+    #[test]
+    fn settings_edits_go_to_the_gateway_one_at_a_time() {
+        let (mut s, mut rx) = gateway_ui();
+        let worker = shepherd_entry("opencode", "glm-9", None);
+        connect_with_settings(&mut s, &mut rx, settings_json(4, false, &[], &[]));
+
+        let mut edit = s.cfg.ui.mao.clone();
+        edit.enabled = true;
+        save_mao_prefs(&mut s, edit);
+        let mut edit = s.cfg.ui.mao.clone();
+        edit.agent_pool = vec![worker.clone()];
+        save_mao_prefs(&mut s, edit);
+        let sent = settings_requests(&mut rx);
+        let [(first, crate::hub::OrchestrationRequest::SettingsWrite(body))] = sent.as_slice()
+        else {
+            panic!("expected one settings write in flight, got {sent:?}");
+        };
+        assert_eq!(body, &serde_json::json!({"enabled": true, "base_rev": 4}));
+        assert!(s.cfg.ui.mao.enabled);
+        assert_eq!(s.cfg.ui.mao.agent_pool, vec![worker.clone()]);
+
+        // The gateway's own frame for the first write comes before its answer.
+        on_gateway_settings(&mut s, "local", settings_json(5, true, &[], &[]));
+        assert_eq!(s.cfg.ui.mao.agent_pool, vec![worker.clone()]);
+        on_gateway_orchestration(
+            &mut s,
+            "local",
+            *first,
+            Ok(settings_json(5, true, &[], &[])),
+        );
+        let sent = settings_requests(&mut rx);
+        let [(second, crate::hub::OrchestrationRequest::SettingsWrite(body))] = sent.as_slice()
+        else {
+            panic!("expected the held edit to follow, got {sent:?}");
+        };
+        assert_eq!(
+            body,
+            &serde_json::json!({
+                "agent_pool": build_role_slice_json(std::slice::from_ref(&worker)),
+                "base_rev": 5,
+            })
+        );
+        on_gateway_orchestration(
+            &mut s,
+            "local",
+            *second,
+            Ok(settings_json(6, true, &[], std::slice::from_ref(&worker))),
+        );
+        assert!(settings_requests(&mut rx).is_empty());
+        assert!(s.cfg.ui.mao.enabled);
+        assert_eq!(s.cfg.ui.mao.agent_pool, vec![worker]);
+    }
+
+    #[test]
+    fn a_held_settings_edit_follows_its_gateway_after_switching_computers() {
+        let (mut s, mut rx) = gateway_ui();
+        let worker = shepherd_entry("opencode", "glm-9", None);
+        connect_with_settings(&mut s, &mut rx, settings_json(4, false, &[], &[]));
+        let writes = |rx: &mut crate::model::commands::CommandReceiver| {
+            let mut out = Vec::new();
+            while let Ok(cmd) = rx.try_recv() {
+                if let Command::Orchestration {
+                    computer,
+                    ticket,
+                    request,
+                } = cmd
+                {
+                    out.push((computer, ticket, request));
+                }
+            }
+            out
+        };
+
+        let mut edit = s.cfg.ui.mao.clone();
+        edit.enabled = true;
+        save_mao_prefs(&mut s, edit);
+        let mut edit = s.cfg.ui.mao.clone();
+        edit.agent_pool = vec![worker.clone()];
+        save_mao_prefs(&mut s, edit);
+        let sent = writes(&mut rx);
+        let [(_, first, crate::hub::OrchestrationRequest::SettingsWrite(_))] = sent.as_slice()
+        else {
+            panic!("expected one settings write in flight, got {sent:?}");
+        };
+
+        s.cfg.current_computer = "mini".into();
+        on_gateway_orchestration(
+            &mut s,
+            "local",
+            *first,
+            Ok(settings_json(5, true, &[], &[])),
+        );
+        let sent = writes(&mut rx);
+        let [(target, second, crate::hub::OrchestrationRequest::SettingsWrite(body))] =
+            sent.as_slice()
+        else {
+            panic!("expected the held edit to follow, got {sent:?}");
+        };
+        assert_eq!(target, "local");
+        assert_eq!(
+            body,
+            &serde_json::json!({
+                "agent_pool": build_role_slice_json(std::slice::from_ref(&worker)),
+                "base_rev": 5,
+            })
+        );
+
+        // The answer comes back while another computer is shown.
+        on_gateway_orchestration(
+            &mut s,
+            "mini",
+            *second,
+            Ok(settings_json(6, true, &[], std::slice::from_ref(&worker))),
+        );
+        assert!(writes(&mut rx).is_empty());
+
+        s.cfg.current_computer = "local".into();
+        let mut edit = s.cfg.ui.mao.clone();
+        edit.enabled = false;
+        save_mao_prefs(&mut s, edit);
+        let sent = writes(&mut rx);
+        let [(target, _, crate::hub::OrchestrationRequest::SettingsWrite(body))] = sent.as_slice()
+        else {
+            panic!("expected the next edit to be sent at once, got {sent:?}");
+        };
+        assert_eq!(target, "local");
+        assert_eq!(body, &serde_json::json!({"enabled": false, "base_rev": 6}));
+    }
+
+    #[test]
+    fn another_clients_frame_does_not_wipe_an_edit_in_flight() {
+        let (mut s, mut rx) = gateway_ui();
+        let mine = shepherd_entry("codex", "gpt-6", Some("high"));
+        let theirs = shepherd_entry("opencode", "glm-9", None);
+        connect_with_settings(&mut s, &mut rx, settings_json(2, false, &[], &[]));
+
+        let mut edit = s.cfg.ui.mao.clone();
+        edit.shepherd_pool = vec![mine.clone()];
+        save_mao_prefs(&mut s, edit);
+        assert_eq!(settings_requests(&mut rx).len(), 1);
+
+        on_gateway_settings(
+            &mut s,
+            "local",
+            settings_json(3, true, &[], std::slice::from_ref(&theirs)),
+        );
+        assert_eq!(s.cfg.ui.mao.shepherd_pool, vec![mine]);
+        assert!(s.cfg.ui.mao.enabled);
+        assert_eq!(s.cfg.ui.mao.agent_pool, vec![theirs]);
+    }
+
+    #[test]
+    fn another_computers_gateway_leaves_the_settings_local() {
+        let (mut s, mut rx) = gateway_ui();
+        let lead = shepherd_entry("codex", "gpt-6", Some("high"));
+        let worker = shepherd_entry("opencode", "glm-9", None);
+        connect_with_settings(
+            &mut s,
+            &mut rx,
+            settings_json(
+                2,
+                true,
+                std::slice::from_ref(&lead),
+                std::slice::from_ref(&worker),
+            ),
+        );
+        s.cfg.current_computer = "mini".into();
+
+        on_gateway_feed(&mut s, "mini", true);
+        assert!(settings_requests(&mut rx).is_empty());
+
+        on_gateway_settings(&mut s, "mini", settings_json(9, false, &[], &[]));
+        assert!(s.cfg.ui.mao.enabled);
+        assert_eq!(s.cfg.ui.mao.shepherd_pool, vec![lead]);
+        assert_eq!(s.cfg.ui.mao.agent_pool, vec![worker]);
+
+        assert!(dispatch_gateway_start(
+            &mut s,
+            "new-9",
+            9,
+            "Fix it",
+            "/tmp",
+            "codex",
+            None,
+            None,
+            None,
+            &[],
+        ));
+        let mut body = None;
+        while let Ok(cmd) = rx.try_recv() {
+            if let Command::Orchestration {
+                request: crate::hub::OrchestrationRequest::Start(payload),
+                ..
+            } = cmd
+            {
+                body = Some(payload);
+            }
+        }
+        let body = body.expect("expected an orchestration start");
+        assert!(body.get("shepherd_pool").is_some(), "{body}");
+        assert!(body.get("agent_pool").is_some(), "{body}");
+    }
+
+    #[test]
+    fn an_edit_while_another_computer_is_shown_goes_to_this_computers_gateway() {
+        let (mut s, mut rx) = gateway_ui();
+        let worker = shepherd_entry("opencode", "glm-9", None);
+        let mut gateway = settings_json(2, true, &[], &[]);
+        connect_with_settings(&mut s, &mut rx, gateway.clone());
+        s.cfg.current_computer = "mini".into();
+
+        let mut edit = s.cfg.ui.mao.clone();
+        edit.agent_pool = vec![worker.clone()];
+        save_mao_prefs(&mut s, edit);
+        let writes = serve_this_computers_gateway(&mut s, &mut rx, &mut gateway);
+        assert_eq!(
+            writes,
+            vec![serde_json::json!({
+                "agent_pool": build_role_slice_json(std::slice::from_ref(&worker)),
+                "base_rev": 2,
+            })]
+        );
+
+        // Back on this computer, a fresh read shows what the gateway holds.
+        s.cfg.current_computer = "local".into();
+        assert!(connect_with_settings(&mut s, &mut rx, gateway).is_empty());
+        assert_eq!(s.cfg.ui.mao.agent_pool, vec![worker]);
+    }
+
+    /// Answer the settings requests sent so far as this computer's gateway
+    /// holding `gateway` would, until none is left; the writes it received.
+    /// Any settings request to another computer fails the test.
+    fn serve_this_computers_gateway(
+        s: &mut UiState,
+        rx: &mut crate::model::commands::CommandReceiver,
+        gateway: &mut serde_json::Value,
+    ) -> Vec<serde_json::Value> {
+        let mut writes = Vec::new();
+        loop {
+            let mut answered = false;
+            while let Ok(cmd) = rx.try_recv() {
+                let Command::Orchestration {
+                    computer,
+                    ticket,
+                    request,
+                } = cmd
+                else {
+                    continue;
+                };
+                let answer = match request {
+                    crate::hub::OrchestrationRequest::SettingsRead => gateway.clone(),
+                    crate::hub::OrchestrationRequest::SettingsWrite(body) => {
+                        writes.push(body.clone());
+                        if body["base_rev"] == gateway["rev"] {
+                            for key in SETTINGS_KEYS {
+                                if let Some(value) = body.get(key) {
+                                    gateway[key] = value.clone();
+                                }
+                            }
+                            gateway["rev"] =
+                                serde_json::json!(gateway["rev"].as_u64().unwrap() + 1);
+                            gateway.clone()
+                        } else {
+                            serde_json::json!({ "conflict": gateway.clone() })
+                        }
+                    }
+                    _ => continue,
+                };
+                assert_eq!(computer, "local", "settings went to another computer");
+                on_gateway_orchestration(s, &computer, ticket, Ok(answer));
+                answered = true;
+            }
+            if !answered {
+                return writes;
+            }
+        }
+    }
+
+    #[test]
+    fn an_edit_made_before_the_settings_were_read_goes_out_on_the_rev_read() {
+        let (mut s, mut rx) = gateway_ui();
+        s.cfg.current_computer = "mini".into();
+        let lead = shepherd_entry("codex", "gpt-6", Some("high"));
+        let worker = shepherd_entry("opencode", "glm-9", None);
+        let mut gateway = settings_json(3, true, std::slice::from_ref(&lead), &[]);
+
+        let mut edit = s.cfg.ui.mao.clone();
+        edit.agent_pool = vec![worker.clone()];
+        save_mao_prefs(&mut s, edit);
+        assert_eq!(s.cfg.ui.mao.agent_pool, vec![worker.clone()]);
+        let writes = serve_this_computers_gateway(&mut s, &mut rx, &mut gateway);
+        assert_eq!(
+            writes,
+            vec![serde_json::json!({
+                "agent_pool": build_role_slice_json(std::slice::from_ref(&worker)),
+                "base_rev": 3,
+            })]
+        );
+        assert!(s.cfg.ui.mao.enabled);
+        assert_eq!(s.cfg.ui.mao.shepherd_pool, vec![lead]);
+        assert_eq!(s.cfg.ui.mao.agent_pool, vec![worker.clone()]);
+
+        // A gateway that never had settings gets the edit with the seed.
+        let (mut s, mut rx) = gateway_ui();
+        s.cfg.current_computer = "mini".into();
+        let mut gateway = settings_json(0, false, &[], &[]);
+        let mut edit = s.cfg.ui.mao.clone();
+        edit.agent_pool = vec![worker.clone()];
+        save_mao_prefs(&mut s, edit);
+        let writes = serve_this_computers_gateway(&mut s, &mut rx, &mut gateway);
+        let [seed] = writes.as_slice() else {
+            panic!("expected one seed write, got {writes:?}");
+        };
+        assert_eq!(seed["base_rev"], 0);
+        assert_eq!(
+            seed["agent_pool"],
+            serde_json::json!(build_role_slice_json(std::slice::from_ref(&worker)))
+        );
+        assert_eq!(s.cfg.ui.mao.agent_pool, vec![worker]);
+    }
+
+    #[test]
+    fn a_read_sent_before_a_taken_write_answer_is_ignored() {
+        let (mut s, mut rx) = gateway_ui();
+        connect_with_settings(&mut s, &mut rx, settings_json(2, false, &[], &[]));
+        let read = |s: &mut UiState, rx: &mut crate::model::commands::CommandReceiver| {
+            on_gateway_feed(s, "local", true);
+            settings_requests(rx)
+                .into_iter()
+                .find(|(_, r)| matches!(r, crate::hub::OrchestrationRequest::SettingsRead))
+                .expect("a settings read")
+                .0
+        };
+
+        let old_read = read(&mut s, &mut rx);
+        let mut edit = s.cfg.ui.mao.clone();
+        edit.enabled = true;
+        save_mao_prefs(&mut s, edit);
+        let [(write, _)] = settings_requests(&mut rx)[..] else {
+            panic!("expected one settings write");
+        };
+        on_gateway_orchestration(&mut s, "local", write, Ok(settings_json(3, true, &[], &[])));
+        on_gateway_orchestration(
+            &mut s,
+            "local",
+            old_read,
+            Ok(settings_json(2, false, &[], &[])),
+        );
+        assert!(s.cfg.ui.mao.enabled);
+        assert_eq!(s.orchestration.settings[SETTINGS_GATEWAY].rev, 3);
+
+        // A read sent later wins even with a lower `rev` (a reset database).
+        let fresh_read = read(&mut s, &mut rx);
+        on_gateway_orchestration(
+            &mut s,
+            "local",
+            fresh_read,
+            Ok(settings_json(1, false, &[], &[])),
+        );
+        assert!(!s.cfg.ui.mao.enabled);
+        assert_eq!(s.orchestration.settings[SETTINGS_GATEWAY].rev, 1);
+    }
+
+    #[test]
+    fn a_settings_edit_the_gateway_never_got_restores_the_previous_value() {
+        let (mut s, mut rx) = gateway_ui();
+        let held = shepherd_entry("codex", "gpt-6", None);
+        connect_with_settings(
+            &mut s,
+            &mut rx,
+            settings_json(2, true, std::slice::from_ref(&held), &[]),
+        );
+
+        let mut edit = s.cfg.ui.mao.clone();
+        edit.shepherd_pool.clear();
+        save_mao_prefs(&mut s, edit);
+        let sent = settings_requests(&mut rx);
+        let [(ticket, _)] = sent.as_slice() else {
+            panic!("expected one settings write, got {sent:?}");
+        };
+        on_gateway_orchestration(
+            &mut s,
+            "local",
+            *ticket,
+            Err(crate::hub::OrchestrationError {
+                message: "the gateway did not answer".into(),
+                uncertain: true,
+                unsupported: false,
+            }),
+        );
+        assert_eq!(s.cfg.ui.mao.shepherd_pool, vec![held.clone()]);
+        assert!(settings_requests(&mut rx).is_empty());
+
+        // The gateway applied the edit and said so before the answer was lost.
+        let mut edit = s.cfg.ui.mao.clone();
+        edit.shepherd_pool.clear();
+        save_mao_prefs(&mut s, edit);
+        let sent = settings_requests(&mut rx);
+        let [(ticket, _)] = sent.as_slice() else {
+            panic!("expected one settings write, got {sent:?}");
+        };
+        on_gateway_settings(&mut s, "local", settings_json(3, true, &[], &[]));
+        on_gateway_orchestration(
+            &mut s,
+            "local",
+            *ticket,
+            Err(crate::hub::OrchestrationError {
+                message: "the gateway did not answer".into(),
+                uncertain: true,
+                unsupported: false,
+            }),
+        );
+        assert!(s.cfg.ui.mao.shepherd_pool.is_empty());
+    }
+
+    #[test]
+    fn a_gateway_without_settings_keeps_pools_local_and_in_the_start_body() {
+        let (mut s, mut rx) = gateway_ui();
+        let lead = shepherd_entry("codex", "gpt-6", Some("high"));
+        let refused = |unsupported: bool| crate::hub::OrchestrationError {
+            message: "This Gateway needs the Shepherd settings update".into(),
+            uncertain: false,
+            unsupported,
+        };
+        let read_refused = |s: &mut UiState,
+                            rx: &mut crate::model::commands::CommandReceiver,
+                            err: crate::hub::OrchestrationError| {
+            on_gateway_feed(s, "local", true);
+            let (ticket, _) = settings_requests(rx)
+                .into_iter()
+                .find(|(_, r)| matches!(r, crate::hub::OrchestrationRequest::SettingsRead))
+                .expect("the settings are read on connect");
+            on_gateway_orchestration(s, "local", ticket, Err(err));
+        };
+        let start_pools = |s: &mut UiState, rx: &mut crate::model::commands::CommandReceiver| {
+            assert!(dispatch_gateway_start(
+                s,
+                "new-8",
+                8,
+                "Fix it",
+                "/tmp",
+                "codex",
+                None,
+                None,
+                None,
+                &[],
+            ));
+            let mut body = None;
+            while let Ok(cmd) = rx.try_recv() {
+                if let Command::Orchestration {
+                    request: crate::hub::OrchestrationRequest::Start(payload),
+                    ..
+                } = cmd
+                {
+                    body = Some(payload);
+                }
+            }
+            body.expect("expected an orchestration start")
+                .get("shepherd_pool")
+                .is_some()
+        };
+
+        read_refused(&mut s, &mut rx, refused(true));
+        let mut edit = s.cfg.ui.mao.clone();
+        edit.shepherd_pool = vec![lead.clone()];
+        save_mao_prefs(&mut s, edit);
+        assert!(settings_requests(&mut rx).is_empty());
+        assert_eq!(s.cfg.ui.mao.shepherd_pool, vec![lead.clone()]);
+        assert!(start_pools(&mut s, &mut rx));
+
+        // A gateway that held settings and lost them after an update.
+        connect_with_settings(
+            &mut s,
+            &mut rx,
+            settings_json(4, true, std::slice::from_ref(&lead), &[]),
+        );
+        assert!(!start_pools(&mut s, &mut rx));
+        read_refused(&mut s, &mut rx, refused(false));
+        assert!(!start_pools(&mut s, &mut rx), "a passing refusal keeps it");
+        read_refused(&mut s, &mut rx, refused(true));
+        assert!(start_pools(&mut s, &mut rx));
+    }
+
+    #[test]
+    fn start_body_leaves_pools_to_the_gateway() {
+        let start_body = |s: &mut UiState, rx: &mut crate::model::commands::CommandReceiver| {
+            assert!(dispatch_gateway_start(
+                s,
+                "new-7",
+                7,
+                "Refactor auth middleware",
+                "/tmp",
+                "codex",
+                None,
+                None,
+                None,
+                &[],
+            ));
+            let mut body = None;
+            while let Ok(cmd) = rx.try_recv() {
+                if let Command::Orchestration {
+                    request: crate::hub::OrchestrationRequest::Start(payload),
+                    ..
+                } = cmd
+                {
+                    body = Some(payload);
+                }
+            }
+            body.expect("expected an orchestration start")
+        };
+        let lead = shepherd_entry("codex", "gpt-6", Some("high"));
+        let worker = shepherd_entry("opencode", "glm-9", None);
+
+        let (mut s, mut rx) = gateway_ui();
+        s.cfg.ui.mao.shepherd_pool = vec![lead.clone()];
+        s.cfg.ui.mao.agent_pool = vec![worker.clone()];
+        let body = start_body(&mut s, &mut rx);
+        assert!(body.get("shepherd_pool").is_some());
+        assert!(body.get("agent_pool").is_some());
+
+        // A gateway still at `rev` 0 (the seed failed) would use empty pools.
+        let seed = connect_with_settings(&mut s, &mut rx, settings_json(0, false, &[], &[]));
+        let [(ticket, _)] = seed.as_slice() else {
+            panic!("expected the seed write, got {seed:?}");
+        };
+        on_gateway_orchestration(
+            &mut s,
+            "local",
+            *ticket,
+            Err(crate::hub::OrchestrationError {
+                message: "bad request".into(),
+                uncertain: false,
+                unsupported: false,
+            }),
+        );
+        assert_eq!(s.cfg.ui.mao.shepherd_pool, vec![lead.clone()]);
+        let body = start_body(&mut s, &mut rx);
+        assert!(body.get("shepherd_pool").is_some(), "{body}");
+        assert!(body.get("agent_pool").is_some(), "{body}");
+
+        let (mut s, mut rx) = gateway_ui();
+        connect_with_settings(
+            &mut s,
+            &mut rx,
+            settings_json(
+                2,
+                true,
+                std::slice::from_ref(&lead),
+                std::slice::from_ref(&worker),
+            ),
+        );
+        let body = start_body(&mut s, &mut rx);
+        assert!(body.get("shepherd_pool").is_none(), "{body}");
+        assert!(body.get("agent_pool").is_none(), "{body}");
+        assert!(body.get("reviewer").is_some());
+
+        // Another computer's gateway gets this computer's pools even when
+        // both are empty, so its own stored pools do not apply.
+        let (mut s, mut rx) = gateway_ui();
+        s.cfg.current_computer = "mini".into();
+        let body = start_body(&mut s, &mut rx);
+        assert_eq!(body["shepherd_pool"], serde_json::json!([]), "{body}");
+        assert_eq!(body["agent_pool"], serde_json::json!([]), "{body}");
+        // This computer's gateway without settings: empty pools stay out.
+        s.cfg.current_computer = "local".into();
+        let body = start_body(&mut s, &mut rx);
+        assert!(body.get("shepherd_pool").is_none(), "{body}");
+        assert!(body.get("agent_pool").is_none(), "{body}");
+    }
+
+    #[test]
+    fn model_and_effort_survive_the_round_trip() {
+        let entries = vec![
+            MaoRoleConfig {
+                agent: "codex".into(),
+                model: Some(ModelRef {
+                    provider_id: "openai".into(),
+                    model_id: "gpt-6".into(),
+                    variant: Some("xhigh".into()),
+                }),
+                machine: Some("mini".into()),
+            },
+            MaoRoleConfig {
+                agent: "claude".into(),
+                model: None,
+                machine: None,
+            },
+        ];
+        assert_eq!(
+            parse_role_slice_json(&build_role_slice_json(&entries)),
+            entries
+        );
     }
 
     #[test]
@@ -11317,29 +11516,7 @@ MAO_VERDICT: CHANGES_REQUESTED";
         assert!(s.orchestration.is_internal_child_session("adv-2"));
         assert!(s.orchestration.is_internal_child_session("sub-asid-1"));
 
-        // 2. Ask Advisor emits `OrchestrationRequest::AskAdvisor`.
-        ask_gateway_advisor(&mut s, "o_turn_2", Some("Check edge cases".into()));
-        let mut saw_advisor = false;
-        while let Ok(cmd) = rx.try_recv() {
-            if let Command::Orchestration {
-                request:
-                    crate::hub::OrchestrationRequest::AskAdvisor {
-                        run,
-                        question,
-                        agent,
-                    },
-                ..
-            } = cmd
-            {
-                assert_eq!(run, "o_turn_2");
-                assert_eq!(question.as_deref(), Some("Check edge cases"));
-                assert_eq!(agent, None);
-                saw_advisor = true;
-            }
-        }
-        assert!(saw_advisor);
-
-        // 3. Selective findings rework excludes unchecked finding index.
+        // 2. Selective findings rework excludes unchecked finding index.
         let run2 = s
             .orchestration
             .runs
@@ -11465,8 +11642,6 @@ MAO_VERDICT: CHANGES_REQUESTED";
         assert!(!is_slot_enabled(&s, Slot::Session));
         assert!(!is_session_mao_enabled(&s, "s1"));
 
-        on_start_submitted(&mut s, "new-99", "Fix bug", "/tmp/repo", "claude", None);
-        assert!(s.orchestration.runs.is_empty());
         assert!(!dispatch_gateway_start(
             &mut s,
             "new-99",
@@ -11566,82 +11741,6 @@ MAO_VERDICT: CHANGES_REQUESTED";
             },
         ];
         assert!(candidate_health_strip(&s, &k, &candidates, "test").is_some());
-    }
-
-    #[test]
-    fn on_demand_audit_and_cross_computer_ids_dispatch_cleanly() {
-        let (tx, mut rx) = crate::model::commands::channel();
-        let mut s = UiState::new(tx);
-        s.demo = false;
-        s.hub_label = "This computer".into();
-        s.agents = vec![
-            test_agent("claude", "Claude Code"),
-            test_agent("codex", "Codex"),
-        ];
-        let mut sess = test_session("sess-dev-1", "claude", "Implement feature X");
-        sess.directory = Some("/tmp/repo".into());
-        s.sessions = vec![sess];
-        s.cfg.ui.mao.reviewer = Some(MaoRoleConfig {
-            agent: "codex".into(),
-            model: Some(ModelRef {
-                provider_id: "openai".into(),
-                model_id: "gpt-5-codex".into(),
-                variant: Some("high".into()),
-            }),
-            machine: Some("mini".into()),
-        });
-
-        // 1. Cross-computer `computer_ids` flow through `dispatch_gateway_start_with_computers`.
-        let computer_ids = vec!["srv_mini_1".to_string()];
-        assert!(dispatch_gateway_start_with_computers(
-            &mut s,
-            "sess-dev-1",
-            42,
-            "Build on @mini and verify",
-            "/tmp/repo",
-            "claude",
-            None,
-            None,
-            Some("sess-dev-1"),
-            &[],
-            &computer_ids,
-        ));
-        let mut saw_computer_ids = false;
-        while let Ok(cmd) = rx.try_recv() {
-            if let Command::Orchestration {
-                request: crate::hub::OrchestrationRequest::Start(body),
-                ..
-            } = cmd
-            {
-                assert_eq!(body["computer_ids"], serde_json::json!(["srv_mini_1"]));
-                assert_eq!(body["reviewer"]["agent"], "codex");
-                assert_eq!(body["reviewer"]["model"], "openai/gpt-5-codex");
-                assert_eq!(body["reviewer"]["variant"], "high");
-                assert_eq!(body["reviewer"]["machine"], "mini");
-                saw_computer_ids = true;
-            }
-        }
-        assert!(saw_computer_ids);
-
-        // 2. 1-click `audit_session` emits `AuditStart` with user-configured Reviewer & scope.
-        audit_session(&mut s, "sess-dev-1", Some("branch"));
-        let mut saw_audit = false;
-        while let Ok(cmd) = rx.try_recv() {
-            if let Command::Orchestration {
-                request: crate::hub::OrchestrationRequest::AuditStart(body),
-                ..
-            } = cmd
-            {
-                assert_eq!(body["asid"], "sess-dev-1");
-                assert_eq!(body["scope"], "branch");
-                assert_eq!(body["reviewer"]["agent"], "codex");
-                assert_eq!(body["reviewer"]["model"], "openai/gpt-5-codex");
-                assert_eq!(body["reviewer"]["variant"], "high");
-                assert_eq!(body["reviewer"]["machine"], "mini");
-                saw_audit = true;
-            }
-        }
-        assert!(saw_audit);
     }
 
     #[test]
@@ -11821,7 +11920,7 @@ MAO_VERDICT: CHANGES_REQUESTED";
                 "max_rounds": 2,
                 "coder_asid": "sess-main-11",
                 "coder_summary": "All checks passed.",
-                "review_summary": "Completed by Lead Model (model-led orchestration; use Ask Advisor anytime for a second opinion).",
+                "review_summary": "Completed by Lead Model (model-led orchestration).",
                 "files": [
                     {"path": "desktop/src/ui/orchestration.rs", "additions": 40, "deletions": 10},
                     {"path": "/home/ryu/.gemini/antigravity-cli/brain/3439/scratch/e2e.py", "additions": 492, "deletions": 20}

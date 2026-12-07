@@ -85,6 +85,16 @@ use crate::theme::store::ThemeEntry;
 pub use settings::SettingsTab;
 pub use tray::words as tray_words;
 
+/// How far the read of a session a Shepherd start was adopted into got
+/// (`UiState::adoption_reads`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdoptionRead {
+    /// Its first snapshot has not come yet.
+    Read,
+    /// The first came; the warm path's refresh of the same read may follow.
+    Refresh,
+}
+
 /// What the main pane shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
@@ -143,6 +153,8 @@ pub struct ToastItem {
 }
 
 const MAX_TOASTS: usize = 5;
+/// How often gaining window focus may ask for a connection check.
+const CONNECTION_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How many gallery themes the Themes tab lists before "Show more".
 pub(crate) const GALLERY_PAGE: usize = 36;
@@ -639,6 +651,10 @@ pub struct UiState {
     /// Echoed submits the gateway has not answered yet (their echo may
     /// already be gone, its row arrived first).
     pub echo_tokens: HashSet<u64>,
+    /// Sessions a Shepherd start was adopted into whose timeline is being
+    /// read, and how far that read got: rows that streamed in newer than it
+    /// survive it (`on_snapshot_on`).
+    pub adoption_reads: HashMap<String, AdoptionRead>,
     /// Staged Codex `(computer, asid) -> ModelRef` overrides awaiting the next
     /// `turn/start` acceptance, so background metadata/runtime updates do not
     /// snap the composer pill back to the previous turn's model.
@@ -689,6 +705,8 @@ pub struct UiState {
     pub jump: Option<search::PendingJump>,
     /// Why the link to the gateway is down, while it is.
     pub hub_down: Option<String>,
+    /// When gaining window focus last asked the core to check the connection.
+    connection_checked_at: Option<std::time::Instant>,
     /// Inline rename of a session row (its asid and computer) and the text being typed.
     pub rename_asid: Option<String>,
     pub rename_computer: Option<String>,
@@ -979,6 +997,7 @@ impl UiState {
             echoes: HashMap::new(),
             echo_rev: 0,
             echo_tokens: HashSet::new(),
+            adoption_reads: HashMap::new(),
             staged_session_models: HashMap::new(),
             diff_stat: DiffStat::default(),
             diff: None,
@@ -1015,6 +1034,7 @@ impl UiState {
             content: Default::default(),
             jump: None,
             hub_down: None,
+            connection_checked_at: None,
             rename_asid: None,
             rename_computer: None,
             rename_edit: TextEdit::new(""),
@@ -1231,6 +1251,21 @@ impl UiState {
 
     pub fn send(&self, command: Command) {
         commands::send(&self.commands, command);
+    }
+
+    /// The window gained focus: have the core check the shown computer's
+    /// connection and re-read what is on screen, at most once per
+    /// [`CONNECTION_CHECK_EVERY`].
+    pub fn check_connection_on_focus(&mut self) {
+        let now = std::time::Instant::now();
+        if self
+            .connection_checked_at
+            .is_some_and(|at| now.duration_since(at) < CONNECTION_CHECK_EVERY)
+        {
+            return;
+        }
+        self.connection_checked_at = Some(now);
+        self.send(Command::CheckConnection);
     }
 
     /// Fold a config edit into the mirror and tell the core.
@@ -2194,6 +2229,17 @@ impl UiState {
         }
     }
 
+    /// Connect to computer `id` from Settings (pairing, "Switch computer") and
+    /// make the sidebar's chooser name it too, unless the sidebar shows all
+    /// computers. Stays on the current page.
+    pub fn connect_computer(&mut self, id: String) {
+        self.switch_computer(id);
+        let current = crate::config::normalize_sidebar_computer(self.current_computer());
+        if self.sidebar_computer() != "all" && self.sidebar_computer() != current {
+            self.edit(ConfigEdit::SidebarComputer(current));
+        }
+    }
+
     pub fn switch_computer(&mut self, id: String) {
         if id == "all" {
             self.set_sidebar_computer("all".to_string());
@@ -2204,6 +2250,14 @@ impl UiState {
         let stay_in_settings = self.mode == Mode::Settings;
         let mut pending_receipts = Vec::new();
         if prev != id {
+            // A read still on its way from the computer left is not applied.
+            self.adoption_reads.clear();
+            // Reachability belongs to the computer left; the one shown next
+            // reports its own (its link and its first reads).
+            if self.error.as_ref().is_some_and(|e| e.unreachable) {
+                self.error = None;
+            }
+            self.hub_down = None;
             self.waiting_perms.clear();
             self.waiting_forms.clear();
             self.clear_composer_popup_state();
@@ -2760,6 +2814,9 @@ impl UiState {
                 .as_ref()
                 .is_some_and(|(pending, _)| pending == asid);
         if !is_optimistic {
+            // Opening a session ends any adoption read still on its way: the
+            // projection drops a read for a session no longer open.
+            self.adoption_reads.clear();
             self.sync_session_computer(&computer, asid);
             self.send(Command::OpenSession(AgentSessionId(asid.to_string())));
         }
@@ -4905,6 +4962,7 @@ impl UiState {
                     }
                 }
                 Update::SessionOpenFailed { asid, message } => {
+                    self.adoption_reads.remove(&asid);
                     self.session_open_errors.insert(asid, message);
                 }
                 Update::Agents(agents) => {
@@ -4977,7 +5035,7 @@ impl UiState {
                                 ),
                                 None,
                             );
-                            self.switch_computer(server_id);
+                            self.connect_computer(server_id);
                         }
                         Err(error) => {
                             self.pairing_error = Some(error);
@@ -5027,7 +5085,6 @@ impl UiState {
                     let asid = info.asid.clone();
                     self.merge_sessions(vec![(*info).clone()]);
                     if let Some(token) = start_token {
-                        orchestration::on_session_created(self, token, &info);
                         if self
                             .pending_start
                             .as_ref()
@@ -5037,6 +5094,10 @@ impl UiState {
                             if self.mode == Mode::Session
                                 && self.selected.as_deref() == Some(&asid.0)
                             {
+                                // An adoption read still on its way is
+                                // dropped by the projection once another
+                                // session is the active one.
+                                self.adoption_reads.clear();
                                 self.send(Command::FocusSession(asid));
                                 self.session_opened(&info);
                             } else if self.tile_of(&asid.0).is_some() && self.mode == Mode::Session
@@ -5063,7 +5124,8 @@ impl UiState {
                         self.mode = Mode::Home;
                     }
                 }
-                Update::Snapshot(snapshot) => self.on_snapshot(*snapshot),
+                Update::Snapshot(snapshot) => self.on_snapshot(*snapshot, false),
+                Update::SnapshotRefresh(snapshot) => self.on_snapshot(*snapshot, true),
                 Update::Event(event) => self.apply_event(*event),
                 Update::Error(mut err) => {
                     self.compacting_sessions.clear();
@@ -5484,17 +5546,18 @@ impl UiState {
                     computer,
                     ticket,
                     result,
+                }
+                | Update::OrchestrationSettingsAnswer {
+                    computer,
+                    ticket,
+                    result,
                 } => orchestration::on_gateway_orchestration(self, &computer, ticket, result),
-                Update::MaoBaselineCaptured {
-                    run_id,
-                    base_commit,
-                    base_commits,
-                } => orchestration::on_baseline_captured(self, &run_id, base_commit, base_commits),
-                Update::MaoReviewReady {
-                    run_id,
-                    diff_summary,
-                    files,
-                } => orchestration::on_review_ready(self, &run_id, diff_summary, files),
+                Update::OrchestrationFeed { computer, live } => {
+                    orchestration::on_gateway_feed(self, &computer, live)
+                }
+                Update::OrchestrationSettings { computer, settings } => {
+                    orchestration::on_gateway_settings(self, &computer, settings)
+                }
                 Update::RemoteComputerInspected {
                     computer_id,
                     result,
@@ -5654,6 +5717,8 @@ impl UiState {
                 });
                 self.refresh_start_catalog();
             }
+            // This computer's Shepherd settings, whichever computer is shown.
+            orchestration::ensure_settings_read(self);
         } else if !self.start_agent.is_empty()
             && self.start_catalog.is_none()
             && self.start_catalog_request == 0
@@ -5745,15 +5810,20 @@ impl UiState {
         }
     }
 
-    fn on_snapshot(&mut self, snapshot: muqun_gateway::agents::ports::AgentSessionSnapshot) {
+    fn on_snapshot(
+        &mut self,
+        snapshot: muqun_gateway::agents::ports::AgentSessionSnapshot,
+        refresh: bool,
+    ) {
         let computer = self.current_computer().to_string();
-        self.on_snapshot_on(&computer, snapshot);
+        self.on_snapshot_on(&computer, snapshot, refresh);
     }
 
     fn on_snapshot_on(
         &mut self,
         computer: &str,
         snapshot: muqun_gateway::agents::ports::AgentSessionSnapshot,
+        refresh: bool,
     ) {
         let computer = crate::config::normalize_active_computer(computer);
         self.session_open_errors.remove(&snapshot.info.asid.0);
@@ -5764,8 +5834,24 @@ impl UiState {
             self.selected.as_deref() == Some(&asid) && self.active_session_computer() == computer;
         let in_tile = self.tile_of_on(&computer, &asid).is_some();
         let tracked = self.orchestration.is_tracked(&asid);
+        // An adoption read is its first snapshot and, on the warm path, the
+        // refresh that follows it; it ends with them, applied or not.
+        let stage = self.adoption_reads.remove(&asid);
+        let adoption_read = match (stage, refresh) {
+            (Some(AdoptionRead::Read), false) | (Some(AdoptionRead::Refresh), true) => true,
+            // A refresh of an earlier open: the adoption read is still due.
+            (Some(AdoptionRead::Read), true) => {
+                self.adoption_reads.insert(asid.clone(), AdoptionRead::Read);
+                false
+            }
+            _ => false,
+        };
         if !selected && !in_tile && !tracked {
             return;
+        }
+        if adoption_read && !refresh {
+            self.adoption_reads
+                .insert(asid.clone(), AdoptionRead::Refresh);
         }
         let focused = selected && self.mode == Mode::Session;
         let first_read = !self.timelines.contains_key(&asid);
@@ -5775,7 +5861,23 @@ impl UiState {
         let flat = self.cfg.general.flat_tool_calls;
         let tl = self.timelines.entry(asid.clone()).or_default();
         tl.flat = flat;
+        // The read after a Shepherd start races the rows streaming in: a row
+        // (or a row's update) newer than the read that already arrived is
+        // kept, not wiped. Put back by id, it replaces the read's older
+        // version in place.
+        let newer: Vec<_> = if adoption_read {
+            tl.items
+                .iter()
+                .filter(|i| i.seq > snapshot.seq)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
         tl.replace(snapshot.timeline);
+        if !newer.is_empty() {
+            tl.upsert_with_groups(newer, Vec::new());
+        }
         self.echo_rows(&asid);
         self.waiting_perms
             .insert(asid.clone(), snapshot.permissions);
@@ -6074,10 +6176,10 @@ impl UiState {
                     if matches_pending {
                         let asid = info.asid.clone();
                         self.merge_sessions_on(&computer, vec![(*info).clone()]);
-                        orchestration::on_session_created(self, token, &info);
                         self.adopt_created_session(&asid.0);
                         if self.mode == Mode::Session && self.selected.as_deref() == Some(&asid.0) {
                             self.sync_session_computer(&computer, &asid.0);
+                            self.adoption_reads.clear();
                             self.send(Command::FocusSession(asid));
                             self.session_opened(&info);
                         } else if self.tile_of_on(&computer, &asid.0).is_some()
@@ -6150,11 +6252,11 @@ impl UiState {
                 self.merge_sessions_on(&computer, sessions);
                 self.restore_tiles();
             }
-            Update::Snapshot(snapshot) => {
+            Update::Snapshot(snapshot) | Update::SnapshotRefresh(snapshot) => {
                 if self.session_open_on_computer(&computer, &snapshot.info.asid.0)
                     || self.orchestration.is_tracked(&snapshot.info.asid.0)
                 {
-                    self.on_snapshot_on(&computer, *snapshot);
+                    self.on_snapshot_on(&computer, *snapshot, false);
                 }
             }
             Update::Event(event) => {
@@ -6381,6 +6483,9 @@ impl UiState {
                 }
             }
             Update::Composer(composer) => self.on_composer_on(&computer, *composer),
+            Update::OrchestrationFeed { live, .. } => {
+                orchestration::note_gateway_feed(self, &computer, live)
+            }
             Update::MediaReady => {
                 if self.has_any_open_session_on(&computer) {
                     for tl in self.timelines.values_mut() {
@@ -7967,6 +8072,41 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Command::OpenUserConfig)));
         s.reload_user_config();
         assert!(matches!(rx.try_recv(), Ok(Command::ReloadUserConfig)));
+    }
+
+    #[test]
+    fn switching_computers_drops_the_previous_computers_reachability() {
+        let (tx, _rx) = commands::channel();
+        let mut s = UiState::new(tx);
+        s.apply_updates(vec![
+            Update::Error(UiError {
+                message: "Could not reach computer: connection refused".into(),
+                detail: None,
+                unreachable: true,
+            }),
+            Update::HubLink(Some("connection refused".into())),
+        ]);
+        assert!(s.error.is_some() && s.hub_down.is_some());
+        s.switch_computer("mini".into());
+        assert!(s.error.is_none(), "the banner named the computer left");
+        assert!(s.hub_down.is_none(), "the link row named the computer left");
+    }
+
+    #[test]
+    fn focus_asks_for_a_connection_check_at_most_once_per_interval() {
+        let (tx, mut rx) = commands::channel();
+        let mut s = UiState::new(tx);
+        let checks = |rx: &mut commands::CommandReceiver| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|c| matches!(c, Command::CheckConnection))
+                .count()
+        };
+        s.check_connection_on_focus();
+        s.check_connection_on_focus();
+        assert_eq!(checks(&mut rx), 1);
+        s.connection_checked_at = Some(std::time::Instant::now() - CONNECTION_CHECK_EVERY);
+        s.check_connection_on_focus();
+        assert_eq!(checks(&mut rx), 1);
     }
 
     #[test]

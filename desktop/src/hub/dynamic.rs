@@ -15,9 +15,9 @@ use muqun_gateway::platform::StoredUpload;
 use tokio::sync::{broadcast, watch};
 
 use super::{
-    CatalogView, HubFuture, HubMode, PeerMention, SavedPermission, SearchPage, SearchQuery,
-    SessionHub, ShellRow, TaskDefaults, TaskHubEvent, TaskRow, TaskStep, TimelineCatchUp,
-    WorktreeRow,
+    CatalogView, HubFuture, HubMode, OrchestrationFeed, OrchestrationHubEvent, PeerMention,
+    SavedPermission, SearchPage, SearchQuery, SessionHub, ShellRow, TaskDefaults, TaskHubEvent,
+    TaskRow, TaskStep, TimelineCatchUp, WorktreeRow,
 };
 
 const EVENT_CAPACITY: usize = 4096;
@@ -80,6 +80,9 @@ pub struct DynamicHub {
     task_events: broadcast::Sender<TaskHubEvent>,
     forward_abort: Mutex<Option<tokio::task::AbortHandle>>,
     task_forward_abort: Mutex<Option<tokio::task::AbortHandle>>,
+    orchestration_events: broadcast::Sender<OrchestrationHubEvent>,
+    orchestration_live: watch::Sender<bool>,
+    orchestration_forward_abort: Mutex<Option<tokio::task::AbortHandle>>,
     link: watch::Sender<Option<String>>,
     link_forward_abort: Mutex<Option<tokio::task::AbortHandle>>,
 }
@@ -101,6 +104,9 @@ impl DynamicHub {
             task_events: task_events_tx,
             forward_abort: Mutex::new(None),
             task_forward_abort: Mutex::new(None),
+            orchestration_events: broadcast::channel(EVENT_CAPACITY).0,
+            orchestration_live: watch::channel(false).0,
+            orchestration_forward_abort: Mutex::new(None),
             link: watch::channel(None).0,
             link_forward_abort: Mutex::new(None),
         });
@@ -124,6 +130,9 @@ impl DynamicHub {
         if let Some(handle) = self.task_forward_abort.lock().unwrap().take() {
             handle.abort();
         }
+        if let Some(handle) = self.orchestration_forward_abort.lock().unwrap().take() {
+            handle.abort();
+        }
         if let Some(handle) = self.link_forward_abort.lock().unwrap().take() {
             handle.abort();
         }
@@ -134,6 +143,16 @@ impl DynamicHub {
         if let Some(task_rx) = hub.task_events() {
             let task2 = tokio::spawn(forward_tasks(task_rx, self.task_events.clone()));
             *self.task_forward_abort.lock().unwrap() = Some(task2.abort_handle());
+        }
+        if let Some(feed) = hub.orchestration_feed() {
+            let task = tokio::spawn(forward_orchestrations(
+                feed,
+                self.orchestration_events.clone(),
+                self.orchestration_live.clone(),
+            ));
+            *self.orchestration_forward_abort.lock().unwrap() = Some(task.abort_handle());
+        } else {
+            self.orchestration_live.send_replace(false);
         }
         if let Some(mut link) = hub.link() {
             self.link.send_replace(link.borrow_and_update().clone());
@@ -161,6 +180,7 @@ impl Drop for DynamicHub {
         for slot in [
             &self.forward_abort,
             &self.task_forward_abort,
+            &self.orchestration_forward_abort,
             &self.link_forward_abort,
         ] {
             if let Some(handle) = slot.lock().unwrap().take() {
@@ -198,6 +218,32 @@ async fn forward_tasks(
             Err(broadcast::error::RecvError::Closed) => return,
         };
         let _ = tx.send(event);
+    }
+}
+
+async fn forward_orchestrations(
+    mut feed: OrchestrationFeed,
+    tx: broadcast::Sender<OrchestrationHubEvent>,
+    live: watch::Sender<bool>,
+) {
+    live.send_replace(*feed.live.borrow_and_update());
+    loop {
+        tokio::select! {
+            changed = feed.live.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                live.send_replace(*feed.live.borrow_and_update());
+            }
+            event = feed.events.recv() => {
+                let event = match event {
+                    Ok(event) => event,
+                    Err(broadcast::error::RecvError::Lagged(_)) => OrchestrationHubEvent::Resync,
+                    Err(broadcast::error::RecvError::Closed) => return,
+                };
+                let _ = tx.send(event);
+            }
+        }
     }
 }
 
@@ -896,11 +942,27 @@ impl SessionHub for DynamicHub {
         Some(self.link.subscribe())
     }
 
+    fn kick(&self) {
+        if CONNECTION.try_with(|c| c.hub.kick()).is_err() {
+            self.current.read().unwrap().kick();
+        }
+    }
+
     fn task_events(&self) -> Option<broadcast::Receiver<TaskHubEvent>> {
         if let Ok(events) = CONNECTION.try_with(|c| c.hub.task_events()) {
             return events;
         }
         Some(self.task_events.subscribe())
+    }
+
+    fn orchestration_feed(&self) -> Option<OrchestrationFeed> {
+        if let Ok(feed) = CONNECTION.try_with(|c| c.hub.orchestration_feed()) {
+            return feed;
+        }
+        Some(OrchestrationFeed {
+            live: self.orchestration_live.subscribe(),
+            events: self.orchestration_events.subscribe(),
+        })
     }
 }
 

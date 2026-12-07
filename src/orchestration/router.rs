@@ -741,6 +741,10 @@ pub fn build_advisor_prompt(
     parts.join("\n\n")
 }
 
+/// How the Shepherd Lead briefing starts; the served transcript cuts the
+/// block from the person's first message by it (`tasks::transcript`).
+pub const SHEPHERD_LEAD_PREFIX: &str = "Shepherd Lead mode — ";
+
 /// Build the Turn-1 Shepherd Lead briefing with live Worker Pool quota percentages
 /// and `tasks.send` stateful worker communication instructions.
 pub fn format_shepherd_lead_instruction(
@@ -792,7 +796,7 @@ pub fn format_shepherd_lead_instruction(
         )
     };
     format!(
-        "Shepherd Lead mode — You are the Architect, Dispatcher & Reviewer. \
+        "{SHEPHERD_LEAD_PREFIX}You are the Architect, Dispatcher & Reviewer. \
          Workers (live quota): [{}].{skip_note}{rev_note}{peers_note} \
          Handle trivial Q&A or small edits (<~30 lines) directly to save tokens. \
          Delegate larger/noisy/remote coding to healthy Workers via tasks.delegate (passing the Worker's configured agent_id, model, and variant; omit mode unless verified; retain task_id and rotate to next healthy Worker if quota is exhausted or LOW). \
