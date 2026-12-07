@@ -159,6 +159,7 @@ pub(crate) async fn admit_delegation(
     if !standing.lead {
         return Err(BOTS_CANNOT_DELEGATE.into());
     }
+    let run = &local_entries(state, run);
     apply_pool_defaults_for_tier(run, request, remote, spec.tier.unwrap_or_default());
     pool_rule(run, request, remote)?;
     Ok(Some(run.id.clone()))
@@ -293,17 +294,16 @@ fn apply_pool_defaults_for_tier(
         request.variant = None;
     }
 
-    let strong_specs: Vec<&ReviewerSpec> = match tier {
-        Tier::Strong => run
-            .request
-            .shepherd_pool
-            .iter()
-            .filter(|spec| machine_matches(spec))
-            .collect(),
-        Tier::Fast => Vec::new(),
-    };
-    if !strong_specs.is_empty() {
-        worker_specs = strong_specs;
+    // The tier's pool first; the other one when the tier's has no Bot here.
+    // The reviewer entry is never picked for unnamed work.
+    let shepherd_specs: Vec<&ReviewerSpec> = run
+        .request
+        .shepherd_pool
+        .iter()
+        .filter(|spec| machine_matches(spec))
+        .collect();
+    if !shepherd_specs.is_empty() && (tier == Tier::Strong || worker_specs.is_empty()) {
+        worker_specs = shepherd_specs;
     }
 
     match normalized_opt(request.agent_id.as_deref()).map(str::to_owned) {
@@ -323,7 +323,15 @@ fn apply_pool_defaults_for_tier(
                     return;
                 }
             }
-            if let Some(spec) = worker_specs.first() {
+            // A model no entry names goes only to an entry that names none.
+            let open = if request.model.is_some() {
+                worker_specs
+                    .iter()
+                    .find(|spec| normalized_opt(spec.model.as_deref()).is_none())
+            } else {
+                worker_specs.first()
+            };
+            if let Some(spec) = open {
                 request.agent_id = Some(spec.agent.clone());
                 if request.model.is_none() {
                     request.model = spec.model.clone();
@@ -358,6 +366,27 @@ fn apply_pool_defaults_for_tier(
     }
 }
 
+/// `run` with every pool entry that names this computer (its label or
+/// server id, as candidate probing decides) turned into a local entry, one
+/// that names no machine.
+fn local_entries(state: &AppState, run: &Run) -> Run {
+    let mut run = run.clone();
+    let request = &mut run.request;
+    for spec in request
+        .agent_pool
+        .iter_mut()
+        .chain(request.shepherd_pool.iter_mut())
+        .chain(request.reviewer.iter_mut())
+    {
+        if spec.machine.is_some()
+            && super::candidates::is_self_machine(state, spec.machine.as_deref())
+        {
+            spec.machine = None;
+        }
+    }
+    run
+}
+
 /// An agent id as the comparison sees it: the registry keys agents by their
 /// lowercase kind (`claude`, `opencode`), so case and surrounding space do
 /// not make another agent.
@@ -375,12 +404,52 @@ fn machine_allows(spec: &ReviewerSpec, remote: bool, machine: Option<&str>) -> b
     }
 }
 
+/// Why a delegation that names no agent found no Bot: the entries that
+/// would take it where it goes (and its model, when it names one), so that
+/// naming one of them is admitted.
+fn unplaced(
+    entries: &[&ReviewerSpec],
+    remote: bool,
+    machine: Option<&str>,
+    model: Option<&str>,
+) -> String {
+    let place = machine.unwrap_or("this computer");
+    let model = normalized_opt(model);
+    let mut offers: Vec<String> = Vec::new();
+    for spec in entries {
+        if !machine_allows(spec, remote, machine) {
+            continue;
+        }
+        let offer = match (normalized_opt(spec.model.as_deref()), model) {
+            (Some(only), Some(asked)) if !model_id_matches(only, asked) => continue,
+            (Some(only), None) => format!("{} ({only})", canonical_agent(&spec.agent)),
+            _ => canonical_agent(&spec.agent),
+        };
+        if !offers.contains(&offer) {
+            offers.push(offer);
+        }
+    }
+    let what = match model {
+        Some(model) => format!("for model `{model}` on {place}"),
+        None => format!("on {place}"),
+    };
+    if offers.is_empty() {
+        return format!(
+            "this run's pools have no Bot {what}; delegate elsewhere or change the model"
+        );
+    }
+    format!(
+        "no Bot was picked {what}; name an agent_id from: {}",
+        offers.join(", ")
+    )
+}
+
 /// The pool rule for a delegation of the running `run`, after the pools
 /// filled it in. When any pool (`agent_pool`, `shepherd_pool`, `reviewer`)
 /// is configured, the delegation must name an agent (case does not matter)
 /// with an entry that allows the machine it goes to and, when the entry
 /// names a model or variant, that model and variant. The request then
-/// carries the pool entry's spelling of the agent and, when it named no model,
+/// carries the canonical agent id and, when it named no model,
 /// the entry's. Why not, otherwise. A finished run, or one with no pools,
 /// binds nothing.
 fn pool_rule(
@@ -409,9 +478,16 @@ fn pool_rule(
     let allowed = allowed.join(", ");
     let machine = normalized_machine(request.machine.as_deref()).filter(|_| remote);
     let Some(named) = normalized_opt(request.agent_id.as_deref()).map(canonical_agent) else {
-        let place = machine.unwrap_or("this computer");
-        return Err(format!(
-            "this run's pools have no Bot on {place}; name an agent_id from: {allowed}"
+        // Unnamed work is picked from the Bot pools only; with none there,
+        // the default agent takes it as in a run without pools.
+        if run.request.agent_pool.is_empty() && run.request.shepherd_pool.is_empty() {
+            return Ok(());
+        }
+        return Err(unplaced(
+            &entries,
+            remote,
+            machine,
+            request.model.as_deref(),
         ));
     };
     let of_agent: Vec<&ReviewerSpec> = entries
@@ -468,7 +544,7 @@ fn pool_rule(
             offered.join(", ")
         ));
     };
-    request.agent_id = Some(fits.agent.trim().to_owned());
+    request.agent_id = Some(named);
     if model.is_none() {
         request.model = normalized_opt(fits.model.as_deref()).map(str::to_owned);
         if variant.is_none() {
@@ -508,6 +584,7 @@ pub(crate) mod test_runs {
         pub lead_asid: Option<&'a str>,
         pub agent_pool: Vec<ReviewerSpec>,
         pub shepherd_pool: Vec<ReviewerSpec>,
+        pub reviewer: Option<ReviewerSpec>,
         /// `mao_phase`, e.g. "coding" or "cancelled".
         pub phase: &'a str,
         pub frozen: bool,
@@ -525,7 +602,7 @@ pub(crate) mod test_runs {
             asid: None,
             attachments: Vec::new(),
             mode: None,
-            reviewer: None,
+            reviewer: setup.reviewer,
             max_review_rounds: None,
             computer_ids: Vec::new(),
             mentions: Vec::new(),
@@ -725,6 +802,7 @@ mod admission_tests {
             lead_asid: None,
             agent_pool: vec![opencode()],
             shepherd_pool: Vec::new(),
+            reviewer: None,
             phase: "coding",
             frozen,
         };

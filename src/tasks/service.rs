@@ -3002,29 +3002,43 @@ impl TaskService {
             // paused, waiting) is finished or cancelled first.
             return Err(TaskError::ChildrenOpen(open));
         }
-        let open = self
-            .store
-            .get(id)
-            .await?
-            .is_some_and(|task| !task.state.is_terminal());
-        if open {
-            let stored = match result {
-                Some(result) => Some(result.clone()),
-                // A store that keeps no results has no question to clear.
-                None => self
-                    .result_of(id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .filter(|stored| stored.question.is_some())
-                    .map(|stored| crate::orchestration::kernel::types::WorkResult {
-                        question: None,
-                        ..stored
-                    }),
-            };
-            if let Some(stored) = stored {
-                self.set_result(id, &stored).await?;
-            }
+        let stored = match result {
+            Some(result) => Some(result.clone()),
+            // A store that keeps no results has no question to clear.
+            None => self
+                .result_of(id)
+                .await
+                .ok()
+                .flatten()
+                .filter(|stored| stored.question.is_some())
+                .map(|stored| crate::orchestration::kernel::types::WorkResult {
+                    question: None,
+                    ..stored
+                }),
+        };
+        if let Some(stored) = stored {
+            // Only while the task has not ended: the first completion's
+            // result stands.
+            let json =
+                serde_json::to_string(&stored).map_err(|error| TaskError::Store(error.into()))?;
+            let [done, failed, cancelled] =
+                [TaskState::Done, TaskState::Failed, TaskState::Cancelled].map(|state| {
+                    serde_json::to_value(state)
+                        .ok()
+                        .and_then(|text| text.as_str().map(str::to_owned))
+                        .unwrap_or_default()
+                });
+            let sql = self.store.sqlite().ok_or_else(|| {
+                TaskError::Store(anyhow::anyhow!("the task store keeps no results"))
+            })?;
+            let id = id.0.clone();
+            sql.call(move |c| {
+                Ok(c.execute(
+                    "UPDATE tasks SET result_json = ?2 WHERE id = ?1 AND state NOT IN (?3, ?4, ?5)",
+                    rusqlite::params![id, json, done, failed, cancelled],
+                )?)
+            })
+            .await?;
         }
         self.finish(id, to).await
     }

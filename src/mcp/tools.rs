@@ -1841,16 +1841,39 @@ impl MuqunMcp {
                     "reuse_task_id must refer to an agent session sub-task",
                 ));
             };
+            // What the warm session runs unless this request names another
+            // model: the pool rule judges that, not only what was asked.
+            let running = match self.state.agent_runtime.manager_for_agent(&agent_id).await {
+                Some(manager) => manager
+                    .sessions()
+                    .get_session(&asid)
+                    .await
+                    .ok()
+                    .and_then(|info| info.model),
+                None => None,
+            };
             if request.agent_id.is_none() {
                 request.agent_id = Some(agent_id);
             }
             // The warm session keeps its agent and model: the run's pools
             // only decide whether it may be reached, not what it runs.
+            let (model, variant) = match (&request.model, running) {
+                (Some(model), _) => (Some(model.clone()), request.variant.clone()),
+                (None, Some(running)) => {
+                    let model = if running.provider_id.is_empty() {
+                        running.model_id
+                    } else {
+                        format!("{}/{}", running.provider_id, running.model_id)
+                    };
+                    (Some(model), request.variant.clone().or(running.variant))
+                }
+                (None, None) => (None, request.variant.clone()),
+            };
             let mut probe = DelegateRequest {
                 goal: request.goal.clone(),
                 agent_id: request.agent_id.clone(),
-                model: request.model.clone(),
-                variant: request.variant.clone(),
+                model,
+                variant,
                 machine: request.machine.clone(),
                 ..Default::default()
             };
@@ -4556,6 +4579,7 @@ for line in sys.stdin:
                     lead_asid: None,
                     agent_pool: vec![spec("opencode")],
                     shepherd_pool: Vec::new(),
+                    reviewer: None,
                     phase: "cancelled",
                     frozen: false,
                 },
@@ -4590,6 +4614,7 @@ for line in sys.stdin:
                     lead_asid: None,
                     agent_pool: vec![spec("opencode")],
                     shepherd_pool: Vec::new(),
+                    reviewer: None,
                     phase: "coding",
                     frozen: false,
                 },
@@ -4649,6 +4674,7 @@ for line in sys.stdin:
                     lead_asid: None,
                     agent_pool: vec![spec("opencode")],
                     shepherd_pool: vec![spec("codex")],
+                    reviewer: None,
                     phase: "coding",
                     frozen: false,
                 },
@@ -4684,23 +4710,34 @@ for line in sys.stdin:
         }
 
         /// The pool rule binds a run's Lead by agent (whatever its case),
-        /// model and machine, and any configured pool binds it.
+        /// model, variant and machine, and any configured pool binds it. An
+        /// entry for this computer, named by its label, is a local entry.
         #[tokio::test]
         async fn the_pools_bind_agent_spelling_model_and_machine() {
             let state = test_state("admin", Vec::new());
-            attach(&state, &["opencode", "codex", "claude"]).await;
+            attach(&state, &["opencode", "codex", "claude", "cursor"]).await;
             let lead = pane_task(&state, "%7").await;
             let codex = ReviewerSpec {
                 model: Some("openai/gpt-6.2-sol".into()),
-                ..spec("codex")
+                variant: Some("xhigh".into()),
+                ..spec("Codex")
+            };
+            let claude = ReviewerSpec {
+                machine: Some("mini".into()),
+                ..spec("claude")
+            };
+            let cursor = ReviewerSpec {
+                machine: Some(state.config.label.clone()),
+                ..spec("cursor")
             };
             let run = store_run(
                 &state,
                 Setup {
                     lead_task: Some(&lead.0),
                     lead_asid: None,
-                    agent_pool: vec![spec("opencode"), codex],
+                    agent_pool: vec![spec("opencode"), codex, claude, cursor],
                     shepherd_pool: Vec::new(),
+                    reviewer: None,
                     phase: "coding",
                     frozen: false,
                 },
@@ -4708,14 +4745,25 @@ for line in sys.stdin:
             .await;
             let mcp = MuqunMcp::new(state.clone(), session("%7"));
 
-            // Another spelling of an agent in the pool is that agent.
-            let spelled = DelegateArgs {
-                agent_id: Some("OpenCode".into()),
-                ..goal("in the pool")
-            };
-            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(spelled)).await);
-            assert!(!error, "{body}");
-            assert_eq!(agent_of(&body), "opencode", "{body}");
+            let admitted = [
+                // Another spelling of an agent in the pool is that agent.
+                (Some("OpenCode"), None, None, "opencode"),
+                // An entry spelled `Codex` runs the agent `codex`.
+                (Some("codex"), Some("gpt-6.2-sol"), None, "codex"),
+                // An entry that names this computer is a local entry.
+                (Some("cursor"), None, None, "cursor"),
+            ];
+            for (agent, model, variant, runs) in admitted {
+                let args = DelegateArgs {
+                    agent_id: agent.map(str::to_owned),
+                    model: model.map(str::to_owned),
+                    variant: variant.map(str::to_owned),
+                    ..goal("in the pool")
+                };
+                let (error, _, body) = answer(mcp.tasks_delegate(Parameters(args)).await);
+                assert!(!error, "{agent:?}: {body}");
+                assert_eq!(agent_of(&body), runs, "{body}");
+            }
 
             let refused = [
                 // An agent of the pool with a model none of its entries has.
@@ -4724,10 +4772,22 @@ for line in sys.stdin:
                     model: Some("gpt-4-mini".into()),
                     ..goal("other model")
                 },
+                // The right model with another variant than its entry's.
+                DelegateArgs {
+                    agent_id: Some("codex".into()),
+                    model: Some("gpt-6.2-sol".into()),
+                    variant: Some("low".into()),
+                    ..goal("other effort")
+                },
+                // An agent whose only entry is for another computer, here.
+                DelegateArgs {
+                    agent_id: Some("claude".into()),
+                    ..goal("wrong computer")
+                },
                 // Another computer, no agent named, and no entry there: its
                 // default agent would run outside the pools.
                 DelegateArgs {
-                    machine: Some("mini".into()),
+                    machine: Some("studio".into()),
                     ..goal("elsewhere")
                 },
             ];
@@ -4736,7 +4796,7 @@ for line in sys.stdin:
                 assert!(error, "{body}");
                 assert_eq!(body["error"], "invalid_arguments", "{body}");
             }
-            assert_eq!(run_task_ids(&state, &run).await.len(), 2);
+            assert_eq!(run_task_ids(&state, &run).await.len(), 4);
 
             // Only a shepherd pool is configured: it binds too.
             let lead = pane_task(&state, "%8").await;
@@ -4747,6 +4807,7 @@ for line in sys.stdin:
                     lead_asid: None,
                     agent_pool: Vec::new(),
                     shepherd_pool: vec![spec("codex")],
+                    reviewer: None,
                     phase: "coding",
                     frozen: false,
                 },
@@ -4758,6 +4819,100 @@ for line in sys.stdin:
                 ..goal("outside both")
             };
             let (error, _, body) = answer(mcp.tasks_delegate(Parameters(outside)).await);
+            assert!(error, "{body}");
+            assert_eq!(body["error"], "invalid_arguments", "{body}");
+        }
+
+        /// The reviewer entry admits its agent when named, but is no pool to
+        /// pick from: with no Bot pool, unnamed work goes to the default
+        /// agent as in a run without pools.
+        #[tokio::test]
+        async fn a_reviewer_alone_is_not_a_pool_to_pick_from() {
+            let state = test_state("admin", Vec::new());
+            attach(&state, &["opencode", "codex"]).await;
+            let lead = pane_task(&state, "%7").await;
+            store_run(
+                &state,
+                Setup {
+                    lead_task: Some(&lead.0),
+                    lead_asid: None,
+                    agent_pool: Vec::new(),
+                    shepherd_pool: Vec::new(),
+                    reviewer: Some(spec("codex")),
+                    phase: "coding",
+                    frozen: false,
+                },
+            )
+            .await;
+            let mcp = MuqunMcp::new(state.clone(), session("%7"));
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(goal("unnamed"))).await);
+            assert!(!error, "{body}");
+
+            let named = DelegateArgs {
+                agent_id: Some("codex".into()),
+                ..goal("the reviewer's agent")
+            };
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(named)).await);
+            assert!(!error, "{body}");
+            assert_eq!(agent_of(&body), "codex", "{body}");
+
+            let outside = DelegateArgs {
+                agent_id: Some("opencode".into()),
+                ..goal("not the reviewer's agent")
+            };
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(outside)).await);
+            assert!(error, "{body}");
+            assert_eq!(body["error"], "invalid_arguments", "{body}");
+        }
+
+        /// A warm session reused through `reuse_task_id` is judged by the
+        /// model it runs, not only by what the call names.
+        #[tokio::test]
+        async fn a_reused_session_on_a_model_outside_the_pool_is_refused() {
+            let state = test_state("admin", Vec::new());
+            let mut bot_agent = FakeAgent::new("opencode").with_sessions(&[(ASID, 1)]);
+            bot_agent.sessions[0].model = Some(crate::agents::domain::ModelRef {
+                provider_id: "other".into(),
+                model_id: "big-model".into(),
+                variant: None,
+            });
+            state
+                .agent_runtime
+                .attach_for_test(bot_agent.manager())
+                .await;
+            let lead = pane_task(&state, "%7").await;
+            let pooled = ReviewerSpec {
+                model: Some("opencode-go/small-model".into()),
+                ..spec("opencode")
+            };
+            store_run(
+                &state,
+                Setup {
+                    lead_task: Some(&lead.0),
+                    lead_asid: None,
+                    agent_pool: vec![pooled],
+                    shepherd_pool: Vec::new(),
+                    reviewer: None,
+                    phase: "coding",
+                    frozen: false,
+                },
+            )
+            .await;
+            let mcp = MuqunMcp::new(state.clone(), session("%7"));
+            let (error, _, first) = answer(mcp.tasks_delegate(Parameters(goal("part one"))).await);
+            assert!(!error, "{first}");
+            let first = TaskId(first["task_id"].as_str().unwrap().into());
+            state
+                .tasks
+                .complete(&first, "part one done", Outcome::Done)
+                .await
+                .unwrap();
+
+            let again = DelegateArgs {
+                reuse_task_id: Some(first.0.clone()),
+                ..goal("part two")
+            };
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(again)).await);
             assert!(error, "{body}");
             assert_eq!(body["error"], "invalid_arguments", "{body}");
         }
@@ -4793,6 +4948,7 @@ for line in sys.stdin:
                     lead_asid: Some("lead-asid"),
                     agent_pool: vec![spec("opencode")],
                     shepherd_pool: Vec::new(),
+                    reviewer: None,
                     phase: "coding",
                     frozen: false,
                 },
@@ -4858,6 +5014,7 @@ for line in sys.stdin:
                     lead_asid: Some("lead-asid"),
                     agent_pool: vec![spec("opencode")],
                     shepherd_pool: Vec::new(),
+                    reviewer: None,
                     phase: "cancelled",
                     frozen: false,
                 },
@@ -5012,6 +5169,18 @@ for line in sys.stdin:
                 state.tasks.task(&id).await.unwrap().unwrap().state,
                 TaskState::Done
             );
+
+            // A second completion of the ended task leaves its result.
+            let late = WorkResult {
+                files: vec!["src/other.rs".into()],
+                ..Default::default()
+            };
+            state
+                .tasks
+                .complete_with(&id, "again", Outcome::Done, Some(&late))
+                .await
+                .unwrap();
+            assert_eq!(state.tasks.result_of(&id).await.unwrap().unwrap(), stored);
         }
 
         /// D6: an agent that cannot start says why, in its own words, instead
