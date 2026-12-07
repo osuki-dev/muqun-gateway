@@ -11,18 +11,36 @@ use super::{
 /// and their notes share enough words. Line numbers are never compared. Notes with no
 /// words left after filtering are never the same issue as anything.
 pub(crate) fn same_issue(a: &IssueRef, b: &IssueRef) -> bool {
-    if let (Some(fa), Some(fb)) = (&a.file, &b.file) {
-        if normalize_file(fa) != normalize_file(fb) {
-            return false;
+    Key::of(a).matches(&Key::of(b))
+}
+
+/// An issue reduced to what is compared, so each note is tokenised once.
+struct Key<'a> {
+    file: Option<&'a str>,
+    words: BTreeSet<String>,
+}
+
+impl<'a> Key<'a> {
+    fn of(issue: &'a IssueRef) -> Self {
+        Key {
+            file: issue.file.as_deref().map(normalize_file),
+            words: note_words(&issue.note),
         }
     }
-    let (wa, wb) = (note_words(&a.note), note_words(&b.note));
-    let union = wa.union(&wb).count();
-    if union == 0 {
-        return false;
+
+    fn matches(&self, other: &Key<'_>) -> bool {
+        if let (Some(a), Some(b)) = (self.file, other.file) {
+            if a != b {
+                return false;
+            }
+        }
+        let union = self.words.union(&other.words).count();
+        if union == 0 {
+            return false;
+        }
+        let shared = self.words.intersection(&other.words).count();
+        shared as f64 / union as f64 >= ISSUE_SAME_JACCARD
     }
-    let shared = wa.intersection(&wb).count();
-    shared as f64 / union as f64 >= ISSUE_SAME_JACCARD
 }
 
 /// Trims, strips leading `./` and a trailing `:line` or `:line:column`, so a file
@@ -59,9 +77,11 @@ fn note_words(note: &str) -> BTreeSet<String> {
 
 /// How many issues of this round match some issue of the previous one (saturating).
 pub(crate) fn surviving(prev: &[IssueRef], now: &[IssueRef]) -> u8 {
+    let prev: Vec<Key> = prev.iter().map(Key::of).collect();
     let n = now
         .iter()
-        .filter(|issue| prev.iter().any(|p| same_issue(p, issue)))
+        .map(Key::of)
+        .filter(|issue| prev.iter().any(|p| p.matches(issue)))
         .count();
     u8::try_from(n).unwrap_or(u8::MAX)
 }

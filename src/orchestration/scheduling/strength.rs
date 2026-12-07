@@ -10,12 +10,15 @@ use std::collections::BTreeSet;
 
 use super::{ChangedPath, ReviewLevel, ReviewStrength, StrictReason, REVIEW_STRENGTH_PATHS};
 
-/// Prose files. They are documentation only under a `docs`/`doc` directory or with a
-/// well-known documentation name; any other Markdown or text file may be read by an
-/// agent or a build (`notes.md`, `requirements.txt`) and is not documentation.
-const TEXT_EXTENSIONS: &[&str] = &["md", "mdx", "rst", "adoc", "txt"];
+/// Prose files that are documentation under a `docs`/`doc` directory or with a
+/// well-known documentation name. Any other Markdown file may be read by an agent
+/// (`notes.md`) and is not documentation.
+const PROSE_EXTENSIONS: &[&str] = &["md", "mdx", "rst", "adoc"];
+/// Text files are often build inputs (`requirements.txt`, `CMakeLists.txt`, even under
+/// `docs/`), so they are documentation only with a well-known documentation name.
+const TEXT_EXTENSIONS: &[&str] = &["txt"];
 /// Directories whose prose files are documentation.
-const TEXT_DOCS_DIRS: &[&str] = &["docs", "doc"];
+const PROSE_DOCS_DIRS: &[&str] = &["docs", "doc"];
 /// File-name prefixes (exact case) that are documentation at any depth.
 const DOC_NAME_PREFIXES: &[&str] = &[
     "README",
@@ -31,14 +34,15 @@ const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "svg"];
 /// agents. Dot directories are already excluded by the hidden-component rule; they are
 /// listed so that rule is not the only guard.
 const NOT_DOCS_DIRS: &[&str] = &[
-    "src", "assets", "locales", "skills", "prompts", ".claude", ".cursor", ".github", ".codex",
-    ".agents",
+    "src", "assets", "locales", "skills", "prompts", "agents", ".claude", ".cursor", ".github",
+    ".codex", ".agents",
 ];
 /// Agent instruction files act as code, wherever they are (any case).
 const AGENT_FILES: &[&str] = &[
     "agents.md",
     "claude.md",
     "gemini.md",
+    "codex.md",
     "skill.md",
     "copilot-instructions.md",
     "llms.txt",
@@ -50,6 +54,12 @@ const AGENT_EXTENSIONS: &[&str] = &["mdc"];
 const PERMISSION_WORDS: &[&str] = &[
     "auth",
     "authz",
+    "authentication",
+    "authorization",
+    "oauth",
+    "password",
+    "passwd",
+    "jwt",
     "permission",
     "permissions",
     "acl",
@@ -63,11 +73,24 @@ const PERMISSION_WORDS: &[&str] = &[
     "policy",
     "security",
 ];
-const MIGRATION_WORDS: &[&str] = &["migration", "migrations", "schema"];
+const MIGRATION_WORDS: &[&str] = &["migration", "migrations", "migrate", "schema"];
 const MONEY_WORDS: &[&str] = &[
     "billing", "payment", "payments", "invoice", "invoices", "price", "pricing", "refund",
     "refunds", "wallet", "currency", "credit", "credits",
 ];
+
+/// Classifies a change list that may have been unreadable. `None` (git output that
+/// did not parse, or could not be fetched) is `Strict` with no reasons: an unknown
+/// change gets the strongest review, never a weaker one.
+pub(crate) fn classify_or_strict(changes: Option<&[ChangedPath]>) -> ReviewStrength {
+    match changes {
+        Some(changes) => classify(changes),
+        None => ReviewStrength {
+            level: ReviewLevel::Strict,
+            ..ReviewStrength::default()
+        },
+    }
+}
 
 pub(crate) fn classify(changes: &[ChangedPath]) -> ReviewStrength {
     if changes.is_empty() {
@@ -145,8 +168,12 @@ fn is_docs(path: &str) -> bool {
         return false;
     }
     let in_dir = |list: &[&str]| dirs.iter().any(|d| list.contains(d));
+    let known_name = DOC_NAME_PREFIXES.iter().any(|p| name.starts_with(p));
+    if PROSE_EXTENSIONS.contains(&ext) {
+        return in_dir(PROSE_DOCS_DIRS) || known_name;
+    }
     if TEXT_EXTENSIONS.contains(&ext) {
-        return in_dir(TEXT_DOCS_DIRS) || DOC_NAME_PREFIXES.iter().any(|p| name.starts_with(p));
+        return known_name;
     }
     IMAGE_EXTENSIONS.contains(&ext) && in_dir(&["docs"])
 }
@@ -197,15 +224,13 @@ fn words(path: &str) -> Vec<String> {
 }
 
 /// Reads `git diff --numstat -M -z`: `a\td\tpath\0`, renames `a\td\t\0old\0new\0`,
-/// binary counts `-`. Output that is broken anywhere (cut off, a missing final NUL, a
-/// count that is not a number, a rename without its new path) yields an empty list,
-/// which `classify` turns into `Standard`: dropping only the broken record could leave
-/// a docs-only list and skip review.
-pub(crate) fn parse_numstat_z(out: &str) -> Vec<ChangedPath> {
-    parse_records(out).unwrap_or_default()
-}
-
-fn parse_records(out: &str) -> Option<Vec<ChangedPath>> {
+/// binary counts `-`. Line breaks after the last NUL are ignored (nothing legal follows
+/// it). Output that is broken anywhere (cut at either end, a missing final NUL, a count
+/// that is not a number, a rename without its new path) is `None`, which
+/// `classify_or_strict` turns into `Strict`: dropping only the broken record could
+/// leave a docs-only list and skip review.
+pub(crate) fn parse_numstat_z(out: &str) -> Option<Vec<ChangedPath>> {
+    let out = out.trim_end_matches(['\n', '\r']);
     if out.is_empty() {
         return Some(Vec::new());
     }
@@ -253,26 +278,46 @@ fn count(field: &str) -> Option<Option<u32>> {
 
 /// `(CREATE|ALTER|DROP)\s+(TABLE|INDEX)\b`, case-insensitive, over the added lines
 /// joined by newlines (so a statement split across lines still counts). Like the
-/// pattern, there is no word boundary before the verb. One modifier word between verb
-/// and noun (`CREATE UNIQUE INDEX`, `CREATE TEMP TABLE`) also counts: it only adds
-/// review.
+/// pattern, there is no word boundary before the verb. Widened, since it only adds
+/// review: up to two modifier words may sit between verb and noun
+/// (`CREATE GLOBAL TEMPORARY TABLE`), and a string continuation (backslash at the end
+/// of a line) or a literal `\n` / `\t` escape counts as whitespace, so SQL inside a Rust
+/// string literal is still found. Comments between the words are not handled.
 pub(crate) fn has_schema_statement<'a>(added_lines: impl IntoIterator<Item = &'a str>) -> bool {
-    const MODIFIERS: &[&str] = &["unique", "temp", "temporary", "virtual"];
+    const MODIFIERS: &[&str] = &[
+        "unique",
+        "temp",
+        "temporary",
+        "virtual",
+        "global",
+        "local",
+        "clustered",
+        "nonclustered",
+        "fulltext",
+        "spatial",
+        "unlogged",
+    ];
     let mut text = String::new();
     for line in added_lines {
         text.push_str(line);
         text.push('\n');
     }
     text.make_ascii_lowercase();
+    let text = text
+        .replace("\\\n", " ")
+        .replace("\\n", " ")
+        .replace("\\t", " ");
     ["create", "alter", "drop"].iter().any(|verb| {
         text.match_indices(verb).any(|(at, _)| {
-            let Some(object) = after_word(&text[at..], verb) else {
+            let Some(mut object) = after_word(&text[at..], verb) else {
                 return false;
             };
-            let object = MODIFIERS
-                .iter()
-                .find_map(|m| after_word(object, m))
-                .unwrap_or(object);
+            for _ in 0..2 {
+                match MODIFIERS.iter().find_map(|m| after_word(object, m)) {
+                    Some(rest) => object = rest,
+                    None => break,
+                }
+            }
             ["table", "index"].iter().any(|noun| {
                 object.strip_prefix(noun).is_some_and(|after| {
                     !after
@@ -300,6 +345,12 @@ pub(crate) fn strict_addendum(strength: &ReviewStrength) -> String {
     let mut text = String::from(
         "This change touches sensitive code, so review it strictly. Name the file and line for every issue you raise.",
     );
+    if strength.reasons.is_empty() {
+        text.push_str(
+            "\n\nThe list of changed files could not be read, so treat every changed file as sensitive: \
+             check permissions, schema changes and money handling wherever they appear.",
+        );
+    }
     for reason in &strength.reasons {
         text.push_str("\n\n");
         text.push_str(match reason {
@@ -425,6 +476,35 @@ mod tests {
         ]));
         assert!(has_schema_statement(["Drop\tIndex idx_a;"]));
         assert!(has_schema_statement(["create", "  table t (id int);"]));
+        // SQL inside a Rust string: a line continuation or a `\n` escape is whitespace;
+        // two modifier words are allowed between verb and noun.
+        assert!(has_schema_statement([
+            "    \"CREATE \\",
+            "     TABLE t (id INT)\";"
+        ]));
+        assert!(has_schema_statement(["\"CREATE\\nTABLE t (id INT)\""]));
+        assert!(has_schema_statement([
+            "CREATE GLOBAL TEMPORARY TABLE t (a int);"
+        ]));
+        assert!(!has_schema_statement([
+            "CREATE GLOBAL TEMPORARY UNLOGGED TABLE t;"
+        ]));
+        for (path, reason) in [
+            ("src/authentication/mod.rs", Some(StrictReason::Permissions)),
+            ("src/api/oauth_callback.rs", Some(StrictReason::Permissions)),
+            (
+                "src/login/passwordReset.ts",
+                Some(StrictReason::Permissions),
+            ),
+            ("db/migrate/0001_users.rb", Some(StrictReason::Migrations)),
+            ("src/session/mod.rs", None),
+        ] {
+            assert_eq!(
+                classify(&[p(path)]).reasons.first().copied(),
+                reason,
+                "{path:?}"
+            );
+        }
         assert!(!has_schema_statement([
             "drop tables_cache();",
             "created table",
@@ -488,9 +568,15 @@ mod tests {
             ("tools/plan.txt", false),
             ("LICENSE", false),
             ("Makefile", false),
+            ("docs/CODEX.md", false),
+            ("docs/agents/review.md", false),
+            ("docs/notes.txt", false),
+            ("docs/requirements.txt", false),
+            ("docs/CMakeLists.txt", false),
+            ("docs/robots.txt", false),
             ("docs/guide.md", true),
             ("doc/intro.rst", true),
-            ("docs/notes.txt", true),
+            ("docs/README.txt", true),
             ("README.md", true),
             ("crates/x/README.md", true),
             ("CHANGELOG.md", true),
@@ -508,7 +594,8 @@ mod tests {
         let v = parse_numstat_z(concat!(
             "3\t1\tsrc/a.rs\0-\t-\tdocs/x.png\0",
             "0\t0\t\0docs/a.md\0docs/b.md\0"
-        ));
+        ))
+        .unwrap();
         assert_eq!(v.len(), 3);
         assert_eq!(
             (v[1].additions, v[2].old_path.as_deref(), v[2].path.as_str()),
@@ -517,7 +604,7 @@ mod tests {
     }
 
     #[test]
-    fn broken_numstat_yields_nothing_so_review_is_never_skipped() {
+    fn unreadable_numstat_gets_the_strict_review() {
         let good = "1\t0\tdocs/a.md\0";
         for broken in [
             format!("{good}1\t0\tsrc/au"),          // cut off, no final NUL
@@ -529,15 +616,29 @@ mod tests {
             format!("{good}1\t0\t\0\0docs/y.md\0"), // empty old path
             format!("rc/a.rs\0{good}"),             // cut at the front (output tail)
         ] {
-            assert_eq!(parse_numstat_z(&broken), Vec::new(), "{broken:?}");
-            assert_eq!(
-                classify(&parse_numstat_z(&broken)).level,
-                ReviewLevel::Standard
-            );
+            assert_eq!(parse_numstat_z(&broken), None, "{broken:?}");
+            let s = classify_or_strict(parse_numstat_z(&broken).as_deref());
+            assert_eq!((s.level, s.reasons), (ReviewLevel::Strict, vec![]));
         }
-        assert_eq!(parse_numstat_z(""), Vec::new());
+        // An empty, well-formed list stays Standard.
+        assert_eq!(
+            classify_or_strict(parse_numstat_z("").as_deref()).level,
+            ReviewLevel::Standard
+        );
+        // Line breaks after the final NUL are tolerated; the strict path is kept.
+        let s = classify_or_strict(parse_numstat_z("1\t0\tsrc/auth/login.rs\0\r\n\n").as_deref());
+        assert_eq!(
+            (s.level, s.reasons, s.paths),
+            (
+                ReviewLevel::Strict,
+                vec![StrictReason::Permissions],
+                vec!["src/auth/login.rs".to_owned()]
+            )
+        );
+        // A marker line after the output is not tolerated: unreadable, so Strict.
+        assert_eq!(parse_numstat_z("1\t0\tdocs/a.md\0\n__end__\n"), None);
         // Paths may contain tabs under -z; huge counts saturate.
-        let v = parse_numstat_z("99999999999\t2\tdocs/a\tb.md\0");
+        let v = parse_numstat_z("99999999999\t2\tdocs/a\tb.md\0").unwrap();
         assert_eq!(
             (v[0].additions, v[0].path.as_str()),
             (Some(u32::MAX), "docs/a\tb.md")
