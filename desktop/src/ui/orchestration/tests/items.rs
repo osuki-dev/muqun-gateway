@@ -6,12 +6,12 @@ fn full_view() -> serde_json::Value {
         "hold": {"kind": "paused", "mode": "freeze", "at_ms": 1000, "settled": false},
         "items": [
             {
-                "task_id": "t1", "role": "bot", "title": "Parser", "state": "working",
+                "task_id": "t1", "asid": "s-bot-2", "role": "bot", "title": "Parser", "state": "working",
                 "status": {"kind": "running"},
                 "agent": {"agent": "codex", "model": "openai/gpt-x", "variant": "high"},
                 "attempt": 2,
                 "attempts": [
-                    {"n": 1, "agent": "claude", "model": "anthropic/m1", "started_ms": 10,
+                    {"n": 1, "asid": "s-bot-1", "agent": "claude", "model": "anthropic/m1", "started_ms": 10,
                      "ended_ms": 20, "end_reason": {"kind": "quota", "resets_at_ms": null}},
                     {"n": 2, "agent": {"agent": "codex", "model": "openai/gpt-x"},
                      "model": "openai/gpt-x", "started_ms": 30, "ended_ms": null, "end_reason": null}
@@ -57,6 +57,9 @@ fn parse_v2_reads_items_gates_and_hold() {
     assert_eq!(ns, [1, 2]);
     assert_eq!(first.attempts[0].end_reason.as_deref(), Some("quota"));
     assert_eq!(first.attempts[1].agent.as_deref(), Some("codex"));
+    assert_eq!(first.asid.as_deref(), Some("s-bot-2"));
+    assert_eq!(first.attempts[0].asid.as_deref(), Some("s-bot-1"));
+    assert_eq!(v2.items[1].asid, None);
     let merge = v2.items[1].merge.as_ref().expect("merge");
     assert_eq!(merge.kind, "conflict");
     assert_eq!(merge.files, ["src/a.rs", "src/b.rs"]);
@@ -123,4 +126,33 @@ fn a_stored_run_with_an_unreadable_v2_still_loads() {
     assert_eq!(ids, ["o_a", "o_b"]);
     assert_eq!(runs[0].v2.items.len(), 1);
     assert_eq!(runs[0].v2.items[0].task_id, "t1");
+}
+
+#[test]
+fn a_pathological_view_parses_to_a_bounded_result() {
+    let mut deep = serde_json::json!("x");
+    for _ in 0..60 {
+        deep = serde_json::json!({ "a": deep });
+    }
+    let mut items = vec![
+        serde_json::json!({"task_id": "deep", "title": deep}),
+        serde_json::json!({"task_id": "wide", "result": {"files": vec!["f"; 3000]}}),
+    ];
+    items.extend((2..5000).map(|i| serde_json::json!({"task_id": format!("t{i}"), "role": "bot"})));
+    let run = serde_json::json!({"command": "c", "at_ms": 1});
+    let view = serde_json::json!({
+        "items": items,
+        "gates": {"verification": "failed", "runs": vec![run; 3000]},
+        "requirements": vec![serde_json::json!({"text": "r"}); 3000],
+    });
+
+    let v2 = parse_v2(&view);
+
+    // The first LIST_CAP elements are read; the two oversized ones are dropped.
+    assert_eq!(v2.items.len(), LIST_CAP - 2);
+    assert_eq!(v2.items[0].task_id, "t2");
+    assert_eq!(v2.requirements.len(), LIST_CAP);
+    // Gates too large to read fall back to their defaults.
+    assert!(v2.gates.runs.is_empty());
+    assert_eq!(v2.gates.verification, "pending");
 }

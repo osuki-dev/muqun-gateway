@@ -81,7 +81,7 @@ pub(super) fn panel(s: &UiState, k: &Kit, run: &MaoRun) -> El {
         if !v2.items.is_empty() {
             let mut rows = col().w_full().gap(4.0);
             for (idx, item) in v2.items.iter().enumerate() {
-                rows = rows.child(item_row(s, k, v2, idx, item, language));
+                rows = rows.child(item_row(s, k, run, v2, idx, item, language));
             }
             body = body.child(section(k, tr_ref(language, "Who is doing what"), rows));
         }
@@ -107,7 +107,33 @@ fn section(k: &Kit, title: &str, content: El) -> El {
         .child(content)
 }
 
-/// Known words are translated; anything newer is shown as the gateway sent it.
+/// Text from the gateway or a model, made safe for a one-line label: no
+/// control characters, no bidi or zero-width format characters, no line
+/// breaks, at most `max` characters.
+fn label(raw: &str, max: usize) -> String {
+    let visible: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .filter(|c| {
+            !matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{061C}' | '\u{FEFF}')
+        })
+        .collect();
+    let line = clean_one_line(&visible);
+    if line.chars().count() <= max {
+        return line;
+    }
+    let mut cut: String = line.chars().take(max.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
+}
+
+/// The cap for a name, a branch or a file path.
+const SHORT: usize = 120;
+/// The cap for a title, a summary or a note.
+const LONG: usize = 400;
+
+/// Roles, states, kinds and gate statuses the Desktop knows are translated;
+/// anything else gets one neutral word, never the raw text.
 fn word(language: Language, raw: &str) -> String {
     let english = match raw {
         "lead" => "Lead",
@@ -135,7 +161,23 @@ fn word(language: Language, raw: &str) -> String {
         "merged" => "Merged",
         "conflict" => "Merge conflict",
         "kept" => "Kept apart",
-        other => return other.replace('_', " "),
+        "working" => "Working",
+        "waiting" => "Waiting",
+        "dispatching" => "Starting",
+        "idle_unconfirmed" => "Finished",
+        _ => "Other",
+    };
+    tr(language, english)
+}
+
+fn severity_word(language: Language, raw: &str) -> String {
+    let english = match raw {
+        "critical" => "Critical",
+        "high" => "High",
+        "medium" => "Medium",
+        "low" => "Low",
+        "info" => "Info",
+        _ => "Note",
     };
     tr(language, english)
 }
@@ -183,10 +225,11 @@ fn agent_label(s: &UiState, agent: &str, model: Option<&str>, variant: Option<&s
         model,
         machine: None,
     };
-    match role_model_short(s, &role) {
+    let shown = match role_model_short(s, &role) {
         Some(m) => format!("{name} · {m}"),
         None => name,
-    }
+    };
+    label(&shown, SHORT)
 }
 
 fn caption(k: &Kit, line: String) -> El {
@@ -200,6 +243,7 @@ fn caption(k: &Kit, line: String) -> El {
 fn item_row(
     s: &UiState,
     k: &Kit,
+    run: &MaoRun,
     v2: &MaoV2,
     idx: usize,
     item: &MaoItem,
@@ -218,7 +262,7 @@ fn item_row(
         );
     }
     if !item.title.trim().is_empty() {
-        title = format!("{title} · {}", clean_one_line(&item.title));
+        title = format!("{title} · {}", label(&item.title, LONG));
     }
 
     // A settled item shows the task's end state, which may be a failure.
@@ -235,7 +279,7 @@ fn item_row(
     };
     let mut facts = vec![match (status, &item.status.reason) {
         ("failed", Some(reason)) if !reason.is_empty() => {
-            format!("{}: {}", word(language, status), clean_one_line(reason))
+            format!("{}: {}", word(language, status), label(reason, LONG))
         }
         _ => word(language, status),
     }];
@@ -259,14 +303,11 @@ fn item_row(
         .rev()
         .find(|r| !item.task_id.is_empty() && r.item.as_deref() == Some(item.task_id.as_str()))
     {
+        let command = label(&run.command, SHORT);
         facts.push(match run.exit_code {
-            Some(0) => format!("{} {}", tr_ref(language, "Verified"), run.command),
-            Some(code) => format!(
-                "{} {} ({code})",
-                tr_ref(language, "Verify failed"),
-                run.command
-            ),
-            None => format!("{} {}", tr_ref(language, "Verification"), run.command),
+            Some(0) => format!("{} {command}", tr_ref(language, "Verified")),
+            Some(code) => format!("{} {} ({code})", tr_ref(language, "Verify failed"), command),
+            None => format!("{} {command}", tr_ref(language, "Verification")),
         });
     }
 
@@ -333,7 +374,7 @@ fn item_row(
             format!(
                 "{} {}{merge}",
                 tr_ref(language, "Work directory"),
-                wt.branch
+                label(&wt.branch, SHORT)
             ),
         ));
     }
@@ -345,7 +386,7 @@ fn item_row(
         };
         for f in &m.files {
             lines = lines.child(
-                text(f.clone())
+                text(label(f, SHORT))
                     .font(k.ty.mono)
                     .color(color)
                     .single_line()
@@ -359,6 +400,34 @@ fn item_row(
         .as_ref()
         .filter(|a| !a.agent.is_empty())
         .map(|a| agents::mark(&a.agent, 12.0, s.dark));
+    let open = item
+        .asid
+        .as_deref()
+        .filter(|a| !a.is_empty() && !a.starts_with("new-"))
+        .map(|target| {
+            let target = target.to_string();
+            let parent = (!run.coder_asid.is_empty()
+                && !run.coder_asid.starts_with("new-")
+                && run.coder_asid != target)
+                .then(|| run.coder_asid.clone());
+            let agent = item.agent.as_ref().map(|a| a.agent.clone());
+            Button::new(tr_ref(language, "Open"))
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut UiState| {
+                    s.remember_subagent_context_with_agent(
+                        &target,
+                        parent.as_deref(),
+                        agent.as_deref(),
+                    );
+                    match &parent {
+                        Some(p) => s.open_detail(p, &target),
+                        None => s.open_session(&target),
+                    }
+                })
+                .build(k)
+                .key(format!("mao-item-open-{idx}"))
+        });
     row()
         .key(format!("mao-item-{idx}"))
         .w_full()
@@ -375,6 +444,7 @@ fn item_row(
         )
         .children(mark)
         .child(lines)
+        .children(open)
 }
 
 fn gates_block(s: &UiState, k: &Kit, gates: &MaoGates, language: Language) -> El {
@@ -390,7 +460,7 @@ fn gates_block(s: &UiState, k: &Kit, gates: &MaoGates, language: Language) -> El
             .map(|code| format!(" · {} {code}", tr_ref(language, "exit")))
             .unwrap_or_default();
         verification = verification.child(
-            text(format!("{}{exit}", run.command))
+            text(format!("{}{exit}", label(&run.command, SHORT)))
                 .font(k.ty.mono)
                 .color(if run.exit_code.is_some_and(|c| c != 0) {
                     k.c.danger.fg
@@ -420,19 +490,19 @@ fn gates_block(s: &UiState, k: &Kit, gates: &MaoGates, language: Language) -> El
     }
     if let Some(v) = &gates.verdict {
         if !v.summary.trim().is_empty() {
-            review = review.child(caption(k, clean_one_line(&v.summary)));
+            review = review.child(caption(k, label(&v.summary, LONG)));
         }
         for issue in &v.issues {
             let place = match (&issue.file, issue.line) {
-                (Some(f), Some(l)) => format!(" · {f}:{l}"),
-                (Some(f), None) => format!(" · {f}"),
+                (Some(f), Some(l)) => format!(" · {}:{l}", label(f, SHORT)),
+                (Some(f), None) => format!(" · {}", label(f, SHORT)),
                 _ => String::new(),
             };
             review = review.child(
                 text(format!(
                     "{}{place} · {}",
-                    issue.severity,
-                    clean_one_line(&issue.note)
+                    severity_word(language, &issue.severity),
+                    label(&issue.note, LONG)
                 ))
                 .font(k.ty.caption())
                 .color(if issue.severity == "high" {

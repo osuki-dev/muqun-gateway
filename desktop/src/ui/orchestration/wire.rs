@@ -45,8 +45,10 @@ pub struct MaoItemStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MaoWorkSpec {
+    #[serde(deserialize_with = "lenient_list")]
     pub depends_on: Vec<String>,
     pub scope: Option<Vec<String>>,
+    #[serde(deserialize_with = "lenient_list")]
     pub verify: Vec<String>,
     /// `fast` or `strong`.
     pub tier: Option<String>,
@@ -65,9 +67,13 @@ pub struct MaoVerifyClaim {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MaoWorkResult {
+    #[serde(deserialize_with = "lenient_list")]
     pub files: Vec<String>,
+    #[serde(deserialize_with = "lenient_list")]
     pub verification: Vec<MaoVerifyClaim>,
+    #[serde(deserialize_with = "lenient_list")]
     pub open_issues: Vec<String>,
+    #[serde(deserialize_with = "lenient_opt")]
     pub review: Option<MaoVerdict>,
     pub question: Option<String>,
 }
@@ -87,6 +93,7 @@ pub struct MaoReviewIssue {
 pub struct MaoVerdict {
     pub outcome: String,
     pub summary: String,
+    #[serde(deserialize_with = "lenient_list")]
     pub issues: Vec<MaoReviewIssue>,
 }
 
@@ -104,6 +111,7 @@ pub struct MaoWorktree {
 pub struct MaoMerge {
     pub kind: String,
     /// The conflicting files (`conflict`).
+    #[serde(deserialize_with = "lenient_list")]
     pub files: Vec<String>,
 }
 
@@ -119,6 +127,8 @@ pub struct MaoChanges {
 #[serde(default)]
 pub struct MaoAttempt {
     pub n: u32,
+    /// The agent session this attempt ran in.
+    pub asid: Option<String>,
     /// The agent id; a spec object in the view is read for its `agent`.
     #[serde(deserialize_with = "agent_id")]
     pub agent: Option<String>,
@@ -137,18 +147,28 @@ pub struct MaoAttempt {
 #[serde(default)]
 pub struct MaoItem {
     pub task_id: String,
+    /// The agent session of the live or last attempt.
+    pub asid: Option<String>,
     pub role: String,
     pub title: String,
     /// The task's state.
     pub state: String,
+    #[serde(deserialize_with = "lenient")]
     pub status: MaoItemStatus,
+    #[serde(deserialize_with = "lenient_opt")]
     pub agent: Option<MaoAgentSpec>,
     pub attempt: u32,
+    #[serde(deserialize_with = "lenient_list")]
     pub attempts: Vec<MaoAttempt>,
+    #[serde(deserialize_with = "lenient")]
     pub spec: MaoWorkSpec,
+    #[serde(deserialize_with = "lenient_opt")]
     pub result: Option<MaoWorkResult>,
+    #[serde(deserialize_with = "lenient_opt")]
     pub worktree: Option<MaoWorktree>,
+    #[serde(deserialize_with = "lenient_opt")]
     pub merge: Option<MaoMerge>,
+    #[serde(deserialize_with = "lenient_opt")]
     pub changes: Option<MaoChanges>,
 }
 
@@ -171,9 +191,12 @@ pub struct MaoVerifyRun {
 #[serde(default)]
 pub struct MaoGates {
     pub verification: String,
+    #[serde(deserialize_with = "lenient_list")]
     pub runs: Vec<MaoVerifyRun>,
     pub review: String,
+    #[serde(deserialize_with = "lenient_opt")]
     pub reviewer: Option<MaoAgentSpec>,
+    #[serde(deserialize_with = "lenient_opt")]
     pub verdict: Option<MaoVerdict>,
 }
 
@@ -219,28 +242,50 @@ impl Default for MaoGates {
     }
 }
 
-/// Reads the step-2 parts of a run view. Never fails: each top-level key,
-/// each item and each requirement is read on its own, `null` is the same as
-/// absent, and a field of the wrong type falls back to its default without
-/// losing its siblings. A missing hold reads as `none`, a missing gate as
-/// `pending`.
+/// The most elements kept of any list in the view.
+pub const LIST_CAP: usize = 200;
+/// The most JSON nodes read for one item, requirement, hold or gates value.
+const NODE_CAP: usize = 2_000;
+/// The deepest nesting read for one such value.
+const DEPTH_CAP: usize = 16;
+
+/// Reads the step-2 parts of a run view. Never fails, and does bounded work:
+/// - each top-level key, each item and each requirement is read on its own;
+/// - `null` is the same as absent; a field of the wrong type falls back to
+///   its default without losing its siblings, a bad list element is dropped;
+/// - the top-level lists read at most [`LIST_CAP`] elements, and an item,
+///   requirement, hold or gates value larger or deeper than the caps is
+///   dropped whole, so nested lists stay within the caps too;
+/// - a missing hold reads as `none`, a missing gate as `pending`.
 pub fn parse_v2(view: &Value) -> MaoV2 {
-    let key = |k: &str| view.get(k).filter(|v| !v.is_null());
-    let mut hold: MaoHold = key("hold").map(salvage).unwrap_or_default();
+    let key = |k: &str| view.get(k).filter(|v| !v.is_null() && within_caps(v));
+    let mut hold: MaoHold = key("hold").map(|v| salvage(v.clone())).unwrap_or_default();
     if hold.kind.is_empty() {
         hold.kind = "none".into();
     }
-    let mut gates: MaoGates = key("gates").map(salvage).unwrap_or_default();
+    let mut gates: MaoGates = key("gates").map(|v| salvage(v.clone())).unwrap_or_default();
     for status in [&mut gates.verification, &mut gates.review] {
         if status.is_empty() {
             *status = "pending".into();
         }
     }
+    let list = |k: &str| -> Vec<Value> {
+        view.get(k)
+            .and_then(Value::as_array)
+            .map(|xs| {
+                xs.iter()
+                    .take(LIST_CAP)
+                    .filter(|x| x.is_object() && within_caps(x))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     MaoV2 {
         hold,
-        items: list(key("items")),
+        items: list("items").into_iter().map(salvage).collect(),
         gates,
-        requirements: list(key("requirements")),
+        requirements: list("requirements").into_iter().map(salvage).collect(),
     }
 }
 
@@ -251,69 +296,90 @@ pub(super) fn lenient_v2<'de, D: Deserializer<'de>>(d: D) -> Result<MaoV2, D::Er
     Ok(parse_v2(&value))
 }
 
-fn list<T: DeserializeOwned + Default>(v: Option<&Value>) -> Vec<T> {
-    v.and_then(Value::as_array)
-        .map(|xs| xs.iter().filter(|x| x.is_object()).map(salvage).collect())
-        .unwrap_or_default()
+/// Whether `v` stays within [`NODE_CAP`] and [`DEPTH_CAP`]. Stops as soon as
+/// a cap is passed, so it never walks more than [`NODE_CAP`] nodes.
+fn within_caps(v: &Value) -> bool {
+    fn walk(v: &Value, depth: usize, budget: &mut usize) -> bool {
+        if depth > DEPTH_CAP || *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        match v {
+            Value::Object(map) => map.values().all(|x| walk(x, depth + 1, budget)),
+            Value::Array(xs) => xs.iter().all(|x| walk(x, depth + 1, budget)),
+            _ => true,
+        }
+    }
+    let mut budget = NODE_CAP;
+    walk(v, 0, &mut budget)
 }
 
-/// Reads `T` from `v`, dropping only the parts that do not fit.
-fn salvage<T: DeserializeOwned + Default>(v: &Value) -> T {
-    let v = strip_nulls(v);
+/// Reads `T` from an object, one level deep: when the whole does not parse,
+/// each field is tried alone and only the fields that parse are kept. Nested
+/// structs and lists do the same through their own `deserialize_with`, so
+/// every node is read a bounded number of times.
+fn salvage<T: DeserializeOwned + Default>(v: Value) -> T {
     if let Ok(t) = T::deserialize(&v) {
         return t;
     }
-    let fits = |c: &Value| T::deserialize(c).is_ok();
-    prune(v, &|x| x, &fits)
-        .and_then(|kept| T::deserialize(&kept).ok())
-        .unwrap_or_default()
-}
-
-/// Keeps the largest part of `v` that still parses once `wrap` puts it back
-/// at its place in a minimal value: an object loses its bad keys, an array
-/// its bad elements, a bad scalar is dropped. Every view type defaults its
-/// missing fields, so a minimal value parses.
-fn prune(v: Value, wrap: &dyn Fn(Value) -> Value, fits: &dyn Fn(&Value) -> bool) -> Option<Value> {
-    if fits(&wrap(v.clone())) {
-        return Some(v);
-    }
-    let kept = match v {
-        Value::Object(map) => {
-            let mut kept = Map::new();
-            for (k, x) in map {
-                let at = |y: Value| wrap(Value::Object(Map::from_iter([(k.clone(), y)])));
-                if let Some(y) = prune(x, &at, fits) {
-                    kept.insert(k, y);
-                }
-            }
-            Value::Object(kept)
-        }
-        Value::Array(xs) => Value::Array(
-            xs.into_iter()
-                .filter_map(|x| prune(x, &|y| wrap(Value::Array(vec![y])), fits))
-                .collect(),
-        ),
-        _ => return None,
+    let Value::Object(map) = v else {
+        return T::default();
     };
-    fits(&wrap(kept.clone())).then_some(kept)
+    let mut kept = Map::new();
+    for (k, x) in map {
+        let one = Value::Object(Map::from_iter([(k, x)]));
+        if T::deserialize(&one).is_ok() {
+            if let Value::Object(one) = one {
+                kept.extend(one);
+            }
+        }
+    }
+    T::deserialize(&Value::Object(kept)).unwrap_or_default()
 }
 
-fn strip_nulls(v: &Value) -> Value {
-    match v {
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .filter(|(_, x)| !x.is_null())
-                .map(|(k, x)| (k.clone(), strip_nulls(x)))
-                .collect(),
-        ),
-        Value::Array(xs) => Value::Array(
-            xs.iter()
-                .filter(|x| !x.is_null())
-                .map(strip_nulls)
-                .collect(),
-        ),
-        other => other.clone(),
-    }
+/// A struct field read with [`salvage`]; anything but an object is the default.
+fn lenient<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    Ok(match Value::deserialize(d)? {
+        v @ Value::Object(_) => salvage(v),
+        _ => T::default(),
+    })
+}
+
+/// An optional struct field: `None` unless an object was sent.
+fn lenient_opt<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    Ok(match Value::deserialize(d)? {
+        v @ Value::Object(_) => Some(salvage(v)),
+        _ => None,
+    })
+}
+
+/// A list field: at most [`LIST_CAP`] elements; an element that does not
+/// parse is dropped, an object element is salvaged.
+fn lenient_list<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    let Value::Array(xs) = Value::deserialize(d)? else {
+        return Ok(Vec::new());
+    };
+    Ok(xs
+        .into_iter()
+        .take(LIST_CAP)
+        .filter_map(|x| match x {
+            Value::Null => None,
+            v @ Value::Object(_) => Some(salvage(v)),
+            v => T::deserialize(&v).ok(),
+        })
+        .collect())
 }
 
 /// A string, or the string `field` of an object.
