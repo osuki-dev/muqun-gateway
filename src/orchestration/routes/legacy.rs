@@ -614,10 +614,8 @@ pub(super) async fn ask_advisor(
                 let req_body = body.and_then(|Json(b)| b).unwrap_or_default();
                 let active_coder = run.effective_coder();
                 let candidates = super::router::probe_pool(&state, &run.request, false).await;
-                let healthy: Vec<&super::router::CandidateStatus> = candidates
-                    .iter()
-                    .filter(|c| c.health == "healthy")
-                    .collect();
+                let healthy: Vec<&super::router::CandidateStatus> =
+                    candidates.iter().filter(|c| c.is_usable()).collect();
 
                 let advisor_spec = if let Some(ref requested_agent) = req_body.agent {
                     healthy

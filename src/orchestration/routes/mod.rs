@@ -25,6 +25,7 @@ use super::{
 pub(super) use super::candidates::{fallback_preference_rank, is_self_machine};
 pub(super) use control::observe;
 pub(super) use tasks_view::is_active_subtask;
+pub(super) use tasks_view::latest_assistant_text;
 #[cfg(test)]
 pub(super) use write::is_marked_skipped;
 pub(crate) use write::spawn_reconciler;

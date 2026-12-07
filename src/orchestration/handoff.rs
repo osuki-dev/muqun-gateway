@@ -10,7 +10,6 @@
 use super::candidates::{earliest_reset, status_of, usable_in_order, CandidateStatus};
 use super::kernel::types::{Choice, Item, ItemStatus, Requirement, Role, Tier, VerifyRun};
 use super::{ReviewerSpec, Run};
-use crate::agents::domain::{AgentPart, AgentSessionId, TimelineRole};
 use crate::tasks::domain::{TaskBinding, TaskId};
 use crate::AppState;
 use std::time::{Duration, Instant};
@@ -342,6 +341,60 @@ fn repo_root(dir: &std::path::Path, budget: Instant) -> Result<std::path::PathBu
     }
 }
 
+/// The repositories directly under a work directory, as far as one listing
+/// within `budget` finds them.
+struct Listing {
+    /// At most [`MAX_REPOS`], in name order.
+    repos: Vec<std::path::PathBuf>,
+    /// More repositories were there than are listed.
+    more: bool,
+    /// The budget ran out before the listing was done.
+    out_of_time: bool,
+}
+
+/// The repositories directly under `dir`: children carrying their own
+/// `.git` (hidden ones, `target` and `node_modules` skipped). It only lists;
+/// no git runs, and it stops when `budget` is used up.
+fn repositories_under(dir: &std::path::Path, budget: Instant) -> Listing {
+    let mut listing = Listing {
+        repos: Vec::new(),
+        more: false,
+        out_of_time: false,
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return listing;
+    };
+    let mut children: Vec<std::path::PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        if Instant::now() >= budget {
+            listing.out_of_time = true;
+            return listing;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with('.') || matches!(name, "target" | "node_modules") {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() && path.join(".git").exists() {
+            children.push(path);
+        }
+    }
+    children.sort();
+    for child in children {
+        let root = child.canonicalize().unwrap_or(child);
+        if listing.repos.contains(&root) {
+            continue;
+        }
+        if listing.repos.len() == MAX_REPOS {
+            listing.more = true;
+            break;
+        }
+        listing.repos.push(root);
+    }
+    listing
+}
+
 /// `git status --porcelain` and `git diff --stat` against the base commit of
 /// each repository the run recorded a base for. Everything else is said in
 /// the [`UNREADABLE`] form, added to the diff stat: a place that could not be
@@ -397,13 +450,21 @@ fn workspace_changes(
             Err(why) => unreadable.push(format!("{cwd}: {}", why.words())),
         }
         if listable {
-            // Only lists: a repository under the work directory carries its
-            // own `.git`, so no git runs for it.
-            for found in super::discover_git_repos(cwd, "") {
+            let listing = repositories_under(std::path::Path::new(cwd), budget);
+            for found in listing.repos {
                 let known = repos.iter().any(|(r, _)| *r == found) || unbased.contains(&found);
                 if !known {
                     unreadable.push(format!("{}: not recorded at start", found.display()));
                 }
+            }
+            if listing.out_of_time {
+                unreadable.push(format!(
+                    "{cwd}: time budget used up while listing its repositories"
+                ));
+            } else if listing.more {
+                unreadable.push(format!(
+                    "{cwd}: holds more repositories than were listed ({MAX_REPOS})"
+                ));
             }
         }
     }
@@ -508,39 +569,8 @@ async fn last_text_of(state: &AppState, task_id: &str) -> Option<String> {
             _ => return None,
         },
     };
-    let text = assistant_text(state, &agent, &asid).await?;
+    let text = super::routes::latest_assistant_text(state, &agent, &asid).await?;
     Some(last_chars(&text, MAX_LAST_TEXT).to_owned())
-}
-
-/// The text of the latest assistant message of a local session.
-async fn assistant_text(state: &AppState, agent_id: &str, asid: &str) -> Option<String> {
-    let manager = state.agent_runtime.manager_for_agent(agent_id).await?;
-    let snapshot = manager
-        .sessions()
-        .get_snapshot(&AgentSessionId(asid.to_string()))
-        .await
-        .ok()?;
-    let last = snapshot
-        .timeline
-        .iter()
-        .rev()
-        .find(|item| {
-            item.role == TimelineRole::Assistant && matches!(item.part, AgentPart::Text { .. })
-        })?
-        .message_id
-        .clone();
-    let mut text = String::new();
-    for item in &snapshot.timeline {
-        if item.role == TimelineRole::Assistant && item.message_id == last {
-            if let AgentPart::Text { text: chunk } = &item.part {
-                if !text.is_empty() && !chunk.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(chunk);
-            }
-        }
-    }
-    (!text.trim().is_empty()).then_some(text)
 }
 
 /// The handoff text: every section of [`SECTIONS`] in order, each within its
@@ -1348,6 +1378,40 @@ mod tests {
         assert_eq!(unread.len(), 1, "{text}");
         assert!(unread[0].contains("created"), "{text}");
         assert!(unread[0].contains("not recorded at start"), "{text}");
+    }
+
+    /// A workspace with more repositories than are listed says so; the
+    /// listing is never silently short.
+    #[tokio::test]
+    async fn a_workspace_with_more_repositories_than_listed_says_so() {
+        let work = tempfile::tempdir().unwrap();
+        for n in 0..(MAX_REPOS + 2) {
+            std::fs::create_dir_all(work.path().join(format!("repo{n:02}/.git"))).unwrap();
+        }
+        let (_, text) = changes_text(&run_in(work.path(), &[])).await;
+        let unread: Vec<&str> = text.lines().filter(|l| l.starts_with(UNREADABLE)).collect();
+        let named = unread
+            .iter()
+            .filter(|l| l.contains("not recorded at start"))
+            .count();
+        assert_eq!(named, MAX_REPOS, "{text}");
+        assert!(
+            unread.iter().any(|l| l.contains("more repositories")),
+            "{text}"
+        );
+    }
+
+    /// The listing of a work directory stops at the gather budget.
+    #[test]
+    fn listing_repositories_stops_at_the_budget() {
+        let work = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(work.path().join("repo/.git")).unwrap();
+        let spent = repositories_under(work.path(), Instant::now());
+        assert!(spent.out_of_time);
+        assert!(spent.repos.is_empty());
+        let listed = repositories_under(work.path(), Instant::now() + Duration::from_secs(30));
+        assert!(!listed.out_of_time && !listed.more);
+        assert_eq!(listed.repos.len(), 1);
     }
 
     #[tokio::test]

@@ -356,7 +356,7 @@ async fn start_run(
                 .iter()
                 .find(|c| c.spec.agent.eq_ignore_ascii_case(&primary_coder.agent))
         });
-    let primary_was_healthy = primary_candidate_status.is_some_and(|c| c.health == "healthy");
+    let primary_was_healthy = primary_candidate_status.is_some_and(|c| c.is_usable());
 
     let pre_failover: Option<(ReviewerSpec, ReviewerSpec, String, bool)> =
         if switched && !primary_was_healthy {

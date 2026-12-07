@@ -125,7 +125,7 @@ pub(super) async fn decide_route(
     let candidates = probe_pool(state, request, require_mcp).await;
     let healthy: Vec<&CandidateStatus> = candidates
         .iter()
-        .filter(|c| c.health == "healthy" && !is_candidate_exhausted(exhausted, &c.spec))
+        .filter(|c| c.is_usable() && !is_candidate_exhausted(exhausted, &c.spec))
         .collect();
 
     let cache_warm = request.asid.is_some()
@@ -141,7 +141,7 @@ pub(super) async fn decide_route(
                 .iter()
                 .find(|c| c.spec.agent.eq_ignore_ascii_case(&primary.agent))
         });
-    let primary_healthy = primary_status.is_some_and(|c| c.health == "healthy")
+    let primary_healthy = primary_status.is_some_and(|c| c.is_usable())
         && !is_candidate_exhausted(exhausted, primary);
 
     // 1. If primary is healthy and prompt cache is warm -> LOCK sticky parent!
@@ -423,7 +423,7 @@ pub fn format_advisor_coordinator_instruction_with_peers(
 ) -> String {
     let healthy: Vec<String> = candidates
         .iter()
-        .filter(|c| c.health == "healthy")
+        .filter(|c| c.is_usable())
         .take(8)
         .map(|c| candidate_display(&c.spec))
         .collect();
@@ -501,7 +501,7 @@ pub fn format_shepherd_lead_instruction(
 ) -> String {
     let healthy: Vec<String> = workers
         .iter()
-        .filter(|c| c.health == "healthy")
+        .filter(|c| c.is_usable())
         .take(8)
         .map(|c| {
             let base = candidate_display(&c.spec);
