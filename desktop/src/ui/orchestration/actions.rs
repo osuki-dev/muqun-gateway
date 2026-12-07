@@ -45,9 +45,9 @@ pub struct ControlPress {
     /// When it was sent (a monotonic clock): a press older than
     /// [`PRESS_HOLD`] no longer holds the run's buttons.
     pub sent: std::time::Instant,
-    /// Which command it is: the action, its item and its mode. A new press
-    /// of the same command reuses this press's `client_ref` until an
-    /// answer arrives.
+    /// Which command it is: the action, its item, its mode and the agent it
+    /// asks for. A new press of the same command reuses this press's
+    /// `client_ref` until an answer arrives.
     pub command: String,
     /// Sent with the command, so a resend of the same press is one command
     /// to the gateway.
@@ -424,10 +424,14 @@ fn call(
         .iter()
         .find(|r| r.id == run_id)
         .map(|r| crate::config::normalize_active_computer(&r.computer))?;
-    let command = match body.get("mode").and_then(|mode| mode.as_str()) {
+    let mut command = match body.get("mode").and_then(|mode| mode.as_str()) {
         Some(mode) => format!("{action}#{mode}"),
         None => action.to_string(),
     };
+    // A retry with another agent is another command.
+    if let Some(agent) = body.get("agent") {
+        command.push_str(&format!("@{agent}"));
+    }
     // The unanswered press of this command takes its place; presses for a
     // forgotten computer go.
     let earlier: Vec<u64> = s

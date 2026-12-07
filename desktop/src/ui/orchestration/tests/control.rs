@@ -442,6 +442,39 @@ fn a_command_pressed_again_before_any_answer_keeps_its_client_ref() {
 }
 
 #[test]
+fn a_retry_with_another_agent_is_a_new_command() {
+    let (mut s, mut rx) = state();
+    s.orchestration.runs = vec![run_with(
+        "o_r",
+        "item_failed",
+        &["retry_item", "cancel"],
+        MaoAttentionParams {
+            item: Some("t_1".into()),
+            ..Default::default()
+        },
+    )];
+    let codex = serde_json::json!({"agent": "codex", "model": "gpt-5.6-luna"});
+    let claude = serde_json::json!({"agent": "claude", "model": "sonnet"});
+    let t0 = std::time::Instant::now();
+    actions::retry_item(&mut s, "o_r", "t_1", Some(codex), t0);
+    let first = sent(&mut rx).remove(0);
+
+    // The first request is still unanswered when the person picks another
+    // agent: the gateway must see a new command, not the first one again.
+    let later = t0 + actions::PRESS_HOLD;
+    actions::retry_item(&mut s, "o_r", "t_1", Some(claude.clone()), later);
+    let second = sent(&mut rx).remove(0);
+    assert_ne!(second.client_ref, first.client_ref);
+
+    // The same choice pressed again is still the same command.
+    let latest = later + actions::PRESS_HOLD;
+    actions::retry_item(&mut s, "o_r", "t_1", Some(claude), latest);
+    let third = sent(&mut rx).remove(0);
+    assert_eq!(third.what, second.what);
+    assert_eq!(third.client_ref, second.client_ref);
+}
+
+#[test]
 fn gateway_text_is_one_safe_line() {
     // A bidi override, a zero-width space, a bell, a newline, a tag
     // character and a Hangul filler, then far too much text.
