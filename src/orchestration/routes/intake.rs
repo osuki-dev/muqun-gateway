@@ -167,10 +167,12 @@ pub(super) async fn write_session_switch(
         .await
         .map_err(internal)?;
     if changed {
-        // Listeners are not told yet: the `orchestration.settings` frame with
-        // data `{"asid","enabled"}` needs an event variant of its own on the
-        // orchestration channel, which `OrchestrationEvent` does not have.
-        tracing::debug!(%asid, enabled, "session orchestration switch changed");
+        let _ = state.orchestration_events.send(
+            crate::orchestration::events::OrchestrationEvent::SessionSwitch {
+                asid: asid.clone(),
+                enabled,
+            },
+        );
     }
     Ok(Json(json!({"asid": asid, "enabled": enabled})))
 }

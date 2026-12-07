@@ -311,6 +311,12 @@ impl AgentPort for DeepseekDriver {
         true
     }
 
+    /// It takes MCP servers at runtime but keeps no per-session
+    /// instruction, so a task's sentence never waits for one.
+    fn takes_session_instructions(&self) -> bool {
+        false
+    }
+
     fn mcp_server_connected<'a>(
         &'a self,
         name: &'a str,

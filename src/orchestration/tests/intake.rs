@@ -259,19 +259,40 @@ async fn session_switch_round_trip() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (_, read) = call(&state, "token", "GET", path, json!(null)).await;
     assert_eq!(read["enabled"], true);
+}
 
-    // Only a write that changes the stored value counts as a change, which
-    // is what decides whether listeners are told.
-    use crate::orchestration::settings::set_session_switch;
-    assert!(!set_session_switch(&state.db, "s1", true, "owner")
-        .await
-        .unwrap());
-    assert!(set_session_switch(&state.db, "s1", false, "owner")
-        .await
-        .unwrap());
-    assert!(set_session_switch(&state.db, "s2", false, "owner")
-        .await
-        .unwrap());
+/// A write that changes a session's switch tells every listener in one
+/// `orchestration.settings` frame naming the session; a write that changes
+/// nothing tells nobody.
+#[tokio::test]
+async fn a_session_switch_write_sends_one_frame_and_an_unchanged_one_none() {
+    use crate::orchestration::events::OrchestrationEvent;
+    let state = state();
+    let mut events = state.orchestration_events.subscribe();
+    let path = "/api/orchestrations/sessions/s1";
+    for enabled in [true, true] {
+        let (status, _) = call(&state, "token", "PUT", path, json!({"enabled": enabled})).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let event = events.try_recv().unwrap();
+    assert!(matches!(
+        &event,
+        OrchestrationEvent::SessionSwitch { asid, enabled: true } if asid == "s1"
+    ));
+    assert!(
+        events.try_recv().is_err(),
+        "an unchanged write sent a frame"
+    );
+
+    let OrchestrationEvent::SessionSwitch { asid, enabled } = event else {
+        unreachable!()
+    };
+    let frame: serde_json::Value = serde_json::from_str(
+        &crate::agents::ws_routes::orchestration_session_switch_frame(&asid, enabled),
+    )
+    .unwrap();
+    assert_eq!(frame["event"], "orchestration.settings");
+    assert_eq!(frame["data"], json!({"asid": "s1", "enabled": true}));
 }
 
 #[test]

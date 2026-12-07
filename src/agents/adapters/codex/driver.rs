@@ -2956,6 +2956,12 @@ impl AgentPort for CodexDriver {
         true
     }
 
+    /// It takes MCP servers at runtime but keeps no per-session
+    /// instruction, so a task's sentence never waits for one.
+    fn takes_session_instructions(&self) -> bool {
+        false
+    }
+
     fn refresh_session_mcp<'a>(&'a self, asid: &'a str) -> AgentFuture<'a, bool> {
         Box::pin(async move {
             self.client

@@ -351,11 +351,26 @@ pub(crate) fn orchestration_settings_frame(
     )
 }
 
+/// A session's switch changed: `data` is `{"asid","enabled"}` as
+/// `GET /api/orchestrations/sessions/{asid}` shows it. `seq` is 0 and `data`
+/// has no `rev`, so a client that reads every settings frame as the
+/// gateway-wide settings drops this one instead of taking `enabled` for the
+/// gateway's switch.
+pub(crate) fn orchestration_session_switch_frame(asid: &str, enabled: bool) -> String {
+    format!(
+        r#"{{"t":"orchestration","seq":0,"event":"orchestration.settings","data":{}}}"#,
+        serde_json::json!({"asid": asid, "enabled": enabled})
+    )
+}
+
 fn orchestration_event_frame(event: &OrchestrationEvent) -> String {
     match event {
         OrchestrationEvent::Updated(update) => orchestration_frame(update),
         OrchestrationEvent::Settings(settings) => orchestration_settings_frame(settings),
         OrchestrationEvent::Bots(c) => crate::orchestration::bots::orchestration_bots_frame(c),
+        OrchestrationEvent::SessionSwitch { asid, enabled } => {
+            orchestration_session_switch_frame(asid, *enabled)
+        }
     }
 }
 

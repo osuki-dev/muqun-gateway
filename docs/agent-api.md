@@ -2503,6 +2503,7 @@ Server → client:
 | `{"t":"resync","asid":"ses_1"}` | This socket fell behind the gateway's event backlog; refetch that session. `asid` `""` means every session. One per subscribed session, or a single `""` under `subscribe_all`. With `"tasks":true` it is about task updates instead: refetch `GET /api/tasks`. |
 | `{"t":"orchestration","seq":7,"event":"orchestration.updated","data":{"run_id":"o_…","rev":7,"view":{…}}}` | On a `subscribe_orchestrations` socket: an orchestration run committed revision `rev` (also `seq`). `view` is the object `GET /api/orchestrations/{id}` returns. See **Orchestration updates** below. |
 | `{"t":"orchestration","seq":3,"event":"orchestration.settings","data":{"rev":3,"enabled":true,"shepherd_pool":[…],"agent_pool":[…]}}` | On a `subscribe_orchestrations` socket: the Shepherd settings were stored as revision `rev` (also `seq`). `data` is the object `GET /api/orchestrations/settings` returns. See **Shepherd settings** below. |
+| `{"t":"orchestration","seq":0,"event":"orchestration.settings","data":{"asid":"ses_1","enabled":false}}` | On a `subscribe_orchestrations` socket (capability `agent_orchestration_session_switch_v1`): one session's orchestration switch changed. `data` has `asid` and no `rev`, which tells it apart from the gateway-wide settings. See **Shepherd settings** below. |
 | `{"t":"resync","asid":"","orchestrations":true}` | On a `subscribe_orchestrations` socket: refetch `GET /api/orchestrations` (and, with `agent_orchestration_settings_v1`, `GET /api/orchestrations/settings`). Sent as the acknowledgement of `subscribe_orchestrations` and when the socket fell behind the orchestration events. |
 | `{"t":"pong"}` | Answer to `ping`. |
 | `{"t":"error","code":"…"}` | Sent immediately before the gateway closes the socket (close code 1008). |
@@ -2629,6 +2630,41 @@ where `<entry>` is a start request's pool entry
 - `POST /api/orchestrations` with neither `shepherd_pool` nor `agent_pool`
   runs on the stored pools, and the run's stored request shows them. A request
   that carries either pool is used as sent. `enabled` does not gate a start.
+- With `agent_orchestration_session_switch_v1`, orchestration can also be
+  switched per agent session. `GET /api/orchestrations/sessions/{asid}`
+  answers `{"asid", "enabled"}`, with `enabled` `null` when no device has set
+  it for that session. `PUT /api/orchestrations/sessions/{asid}` takes
+  `{"enabled": <bool>}` and answers the same object. A write that changes the
+  stored value sends every `subscribe_orchestrations` socket one
+  `orchestration.settings` frame with `seq` 0 and data `{"asid", "enabled"}`;
+  a write that changes nothing sends none. A start in a session switched off
+  is refused with `400 shepherd_off`. Deleting the session forgets its switch.
+- With `agent_orchestration_intake_v1`, `coordinator` on
+  `POST /api/orchestrations` is optional, and a request without it is routed
+  by the gateway. The answer carries `routed`:
+  - `"plain"`: the message is a question, not work. The body is only
+    `{"routed": "plain"}` and nothing was started; send the message to the
+    session as an ordinary prompt.
+  - `"requirement"`: the session has a run that is not finished; the message
+    was handed to it as a requirement and the answer is that run. A message
+    with attachments is refused there with
+    `400 requirement_attachments_unsupported`.
+  - `"run"`: a run was started. The gateway picked its Lead -- the session's
+    own agent when the request names a session with messages, else the first
+    entry of the Shepherd pool that is connected, has the Muqun tools and has
+    quota left -- and names it in the run's `request.coordinator`, `model`
+    and `variant`. When the session's own agent cannot lead, the answer is
+    `409 lead_unavailable` and the session is not moved; when no pool entry
+    can, `409 coordinator_unavailable`.
+
+  A request with `coordinator` starts a run as before and carries
+  `"routed": "run"`. A repeat with the same `client_ref` answers what the
+  first was routed to; the same `client_ref` with a different body is
+  `409 client_ref_conflict`. `POST /api/orchestrations/{id}/requirement`
+  takes `{"text", "client_ref"?}` (text at most 24 KiB) and hands the run a
+  requirement directly: `200` with the run, `404` for an unknown run, `409`
+  with a top-level `code` and the `run` when the run cannot take it now, and
+  `503 unavailable` when it should be tried again.
 - While a run with a non-empty `agent_pool` is working, a new `tasks.delegate`
   from its Lead that names an agent in none of the run's `agent_pool`,
   `shepherd_pool` or `reviewer` is refused (`invalid_arguments`, naming the

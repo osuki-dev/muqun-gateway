@@ -15,6 +15,8 @@ pub(crate) enum OrchestrationEvent {
     Settings(super::settings::Settings),
     /// A Bot was created, changed or deleted.
     Bots(super::bots::BotsChange),
+    /// A session's orchestration switch was set to a new value.
+    SessionSwitch { asid: String, enabled: bool },
 }
 
 /// A run committed revision `rev`. `view` is the run as

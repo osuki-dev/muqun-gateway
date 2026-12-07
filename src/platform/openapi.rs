@@ -1209,14 +1209,14 @@ fn tasks_fleet_mcp_paths() -> Vec<(&'static str, Value)> {
                 "summary": "List the newest 100 orchestration runs visible to paired Apps; requires agent_orchestration_preview_v1. With agent_orchestration_shared_control_v1, any paired device may approve, rework or cancel any run.",
                 "responses": {"200":{"description":"{runs:[…]}: run records, each with rev (the run's revision, bumped by every committed change) and attention {state, line, actions, code, params} computed as on the single run (capability agent_orchestration_attention_v1); read an individual run for current execution state"},"401":{"description":"Authentication required"},"403":{"description":"App device required"}}
             },"post": {
-                "summary": "Start a goal-driven coordinator using native agent and Muqun task tools; requires agent_orchestration_preview_v1. With agent_orchestration_settings_v1, a request that carries neither shepherd_pool nor agent_pool runs on the stored settings' pools; a request that carries either is used as sent.",
+                "summary": "Start a goal-driven coordinator using native agent and Muqun task tools; requires agent_orchestration_preview_v1. With agent_orchestration_settings_v1, a request that carries neither shepherd_pool nor agent_pool runs on the stored settings' pools; a request that carries either is used as sent. With agent_orchestration_intake_v1, a request without coordinator is routed by the gateway: a question is answered {routed:\"plain\"} and starts nothing, a message in a session whose run is not finished becomes that run's requirement, anything else starts a run whose Lead the gateway picks (the session's own agent, else the first usable entry of the Shepherd pool) and names in request.coordinator, model and variant.",
                 "requestBody": json_body(json!({"type":"object","additionalProperties":false,
-                    "required":["client_ref","goal","cwd","coordinator"],
+                    "required":["client_ref","goal","cwd"],
                     "properties":{
                         "client_ref":{"type":"string","description":"Required idempotency key, scoped to this device; reuse only for an identical request"},
                         "goal":{"type":"string","description":"User objective and constraints, maximum 24 KiB"},
                         "cwd":{"type":"string","description":"Existing absolute project directory"},
-                        "coordinator":{"type":"string","description":"Attached native agent that supports Muqun MCP registration"},
+                        "coordinator":{"type":"string","description":"Attached native agent that supports Muqun MCP registration. Required without agent_orchestration_intake_v1; absent, the gateway routes the message and picks the Lead"},
                         "model":{"type":"string"},
                         "variant":{"type":"string"},
                         "asid":{"type":"string"},
@@ -1229,7 +1229,36 @@ fn tasks_fleet_mcp_paths() -> Vec<(&'static str, Value)> {
                         }},
                         "max_review_rounds":{"type":"integer","minimum":1,"maximum":5}
                     }})),
-                "responses":{"200":{"description":"Run and observed task tree. dispatch_unconfirmed means delivery is not confirmed; never automatically resubmit with a new key. accepted is false: execution is not quality verification."},"400":{"description":"Invalid request or directory"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"409":{"description":"Coordinator unavailable or idempotency key reused with a different request"}}
+                "responses":{"200":{"description":"Run and observed task tree. dispatch_unconfirmed means delivery is not confirmed; never automatically resubmit with a new key. accepted is false: execution is not quality verification. With agent_orchestration_intake_v1 the answer carries routed: \"run\" (a run, as here), \"requirement\" (the run the message was handed to) or \"plain\" (the body is only {routed:\"plain\"}: send the message to the session as an ordinary prompt). A repeat with the same client_ref answers what the first one was routed to."},"400":{"description":"Invalid request or directory; shepherd_off: orchestration is switched off for this session; requirement_attachments_unsupported: the message would become a requirement of a running run, which cannot carry attachments"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"409":{"description":"coordinator_unavailable: no Lead is available; lead_unavailable: the session's own agent cannot lead now (not connected, no Muqun tools or out of quota), and the session is not moved to another; client_ref_conflict: the idempotency key was used for a different request"}}
+            }}),
+        ),
+        (
+            "/api/orchestrations/{id}/requirement",
+            json!({"post": {
+                "summary":"Hand a running run a new requirement from the person; requires agent_orchestration_intake_v1",
+                "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+                "requestBody": json_body(json!({"type":"object","additionalProperties":false,
+                    "required":["text"],
+                    "properties":{
+                        "text":{"type":"string","description":"The requirement, maximum 24 KiB"},
+                        "client_ref":{"type":"string","description":"Idempotency key: a repeat records the requirement once"}
+                    }})),
+                "responses":{"200":{"description":"The run as GET /api/orchestrations/{id} shows it"},"400":{"description":"invalid_request: no text, or text over 24 KiB"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"Unknown run"},"409":{"description":"The run cannot take a requirement now; the body is the error with a top-level code and the run as it stands"},"503":{"description":"unavailable: the run could not take the requirement now; try again"}}
+            }}),
+        ),
+        (
+            "/api/orchestrations/sessions/{asid}",
+            json!({"get": {
+                "summary":"Read whether orchestration is switched on for one agent session; requires agent_orchestration_session_switch_v1",
+                "parameters":[{"name":"asid","in":"path","required":true,"schema":{"type":"string"}}],
+                "responses":{"200":{"description":"{asid, enabled}: enabled is true, false, or null when no device has set it for this session"},"400":{"description":"invalid_request: invalid session id"},"401":{"description":"Authentication required"},"403":{"description":"App device required"}}
+            },"put": {
+                "summary":"Switch orchestration on or off for one agent session; a start in a session switched off is refused with shepherd_off",
+                "parameters":[{"name":"asid","in":"path","required":true,"schema":{"type":"string"}}],
+                "requestBody": json_body(json!({"type":"object","additionalProperties":false,
+                    "required":["enabled"],
+                    "properties":{"enabled":{"type":"boolean"}}})),
+                "responses":{"200":{"description":"{asid, enabled} as stored. A write that changes the stored value sends subscribe_orchestrations sockets one orchestration.settings frame with seq 0 and data {asid, enabled}; one that changes nothing sends none. The switch is forgotten when the session is deleted."},"400":{"description":"invalid_request: invalid session id or body"},"401":{"description":"Authentication required"},"403":{"description":"App device required"}}
             }}),
         ),
         (

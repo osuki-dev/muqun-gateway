@@ -3753,6 +3753,10 @@ async fn do_delete_agent_session(
         .await;
     state.preview_cache.delete(&state.db, asid).await;
     super::child_usage::forget(&state.db, manager.agent().kind(), asid).await;
+    if let Err(error) = crate::orchestration::settings::forget_session_switch(&state.db, asid).await
+    {
+        tracing::warn!(%error, "could not forget a deleted session's orchestration switch");
+    }
     // A session started for another computer's task takes its credential
     // with it.
     crate::mcp::session_tokens::session_deleted(state, manager.agent().kind(), asid).await;
@@ -6393,6 +6397,35 @@ mod tests {
             .oneshot(request.body(axum::body::Body::empty()).unwrap())
             .await
             .unwrap()
+    }
+
+    /// A deleted session's orchestration switch goes with it: a new session
+    /// that later gets the same id starts with none.
+    #[tokio::test]
+    async fn a_deleted_session_forgets_its_orchestration_switch() {
+        use crate::orchestration::settings::{session_switch, set_session_switch};
+        let opencode = FakeAgent::new("opencode")
+            .with_sessions(&[("gone", 1), ("kept", 1)])
+            .with_session_deletion();
+        let state = state_with(vec![opencode]).await;
+        for asid in ["gone", "kept"] {
+            set_session_switch(&state.db, asid, false, "owner")
+                .await
+                .unwrap();
+        }
+
+        let response = delete_response(
+            state.clone(),
+            "/api/agents/opencode/sessions/gone",
+            Some("device-token"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(session_switch(&state.db, "gone").await.unwrap(), None);
+        assert_eq!(
+            session_switch(&state.db, "kept").await.unwrap(),
+            Some(false)
+        );
     }
 
     #[tokio::test]

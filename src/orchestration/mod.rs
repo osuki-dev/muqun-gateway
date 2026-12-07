@@ -44,6 +44,12 @@ pub(crate) const ATTENTION_CAPABILITY: &str = "agent_orchestration_attention_v1"
 /// `GET`/`PUT /api/orchestrations/settings` and the `orchestration.settings`
 /// frame.
 pub(crate) const SETTINGS_CAPABILITY: &str = "agent_orchestration_settings_v1";
+/// A start without `coordinator` is routed by the gateway (`routed`), and
+/// `POST /api/orchestrations/{id}/requirement` hands a running run more work.
+pub(crate) const INTAKE_CAPABILITY: &str = "agent_orchestration_intake_v1";
+/// `GET`/`PUT /api/orchestrations/sessions/{asid}` and the
+/// `orchestration.settings` frame that names a session.
+pub(crate) const SESSION_SWITCH_CAPABILITY: &str = "agent_orchestration_session_switch_v1";
 
 use serde::{Deserialize, Serialize};
 

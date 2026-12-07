@@ -179,6 +179,19 @@ pub(crate) async fn session_switch(db: &SqliteStore, asid: &str) -> anyhow::Resu
     .await
 }
 
+/// Forget the switch of session `asid`, which was deleted.
+pub(crate) async fn forget_session_switch(db: &SqliteStore, asid: &str) -> anyhow::Result<()> {
+    let asid = asid.to_owned();
+    db.call(move |db| {
+        db.execute(
+            "DELETE FROM orchestration_session_switches WHERE asid=?1",
+            params![asid],
+        )?;
+        Ok(())
+    })
+    .await
+}
+
 /// Store the switch of session `asid`. `true` when that changed what was
 /// stored, including a first value for a session that had none.
 pub(crate) async fn set_session_switch(
