@@ -164,7 +164,9 @@ base=$full
 /// For every gitlink in the temporary tree (a submodule or an embedded repository):
 /// its HEAD and the tree of its real content (tracked and untracked files, its own
 /// ignore rules applied), built like the top-level tree in a second temporary index;
-/// one level deep. These lines are hashed together. A
+/// one level deep: a nested tree that holds a gitlink of its own (a submodule or an
+/// untracked embedded repository two levels down) stops the script, so deeper work
+/// is never invisible. These lines are hashed together. A
 /// gitlink whose directory has no `.git` (not checked out) counts as absent. More
 /// than 32, a name git has to quote, one whose git directory (a `.git` directory, or
 /// the target of a `gitdir:` file) lies outside the work tree, or one that cannot be
@@ -201,6 +203,9 @@ while IFS= read -r line; do
     rm -f "$GIT_INDEX_FILE" || exit 1
     g -C "$p" read-tree --end-of-options "$nhead" || exit 1
     g -C "$p" add -A -- . || exit 1
+    g -C "$p" ls-files -s > "$tmpd/nls" || exit 1
+    deep=$(awk 'substr($0, 1, 7) == "160000 " { c++ } END { print c + 0 }' "$tmpd/nls") || exit 1
+    [ "$deep" = 0 ] || exit 1
     g -C "$p" write-tree) || exit 9
   printf '%s %s %s\n' "$nhead" "$ntree" "$p" >> "$tmpd/nested" || exit 9
 done < "$tmpd/links"
@@ -719,6 +724,14 @@ mod tests {
         let odd = repo.nested("we\"ird");
         assert_eq!(fingerprint(sh, repo.cwd()).await, None);
         std::fs::remove_dir_all(odd).unwrap();
+        assert!(fingerprint(sh, repo.cwd()).await.is_some());
+        // A repository two levels down, here with an uncommitted edit, is unreadable:
+        // it is never invisible.
+        let deep = repo.nested("vendor/lib/deep");
+        std::fs::write(deep.join("f"), "uncommitted\n").unwrap();
+        assert_eq!(fingerprint(sh, repo.cwd()).await, None);
+        std::fs::remove_dir_all(deep).unwrap();
+        assert!(fingerprint(sh, repo.cwd()).await.is_some());
 
         // Up to 32 nested repositories are read; one more makes the fingerprint unknown.
         for n in 1..32 {
