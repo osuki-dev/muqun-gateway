@@ -24,12 +24,15 @@ use crate::tasks::domain::now_ms;
 use crate::AppState;
 
 /// Effects that log when each try of each action starts and ends, wait
-/// `delay`, and answer `Done`. A key listed in `fail_once` fails its first
-/// try; with `panic_once` the very first try panics.
+/// `delay` (or the key's own wait in `slow`), and answer `Done`. A key listed
+/// in `fail_once` fails its first try, one in `fail_always` every try; with
+/// `panic_once` the very first try panics.
 #[derive(Default)]
 struct Recorder {
     delay: Duration,
+    slow: Vec<(&'static str, Duration)>,
     fail_once: Vec<&'static str>,
+    fail_always: Vec<&'static str>,
     panic_once: bool,
     calls: Mutex<Vec<(String, u64)>>,
     events: Mutex<Vec<String>>,
@@ -84,10 +87,17 @@ impl Effects for Recorder {
             }
             let live = self.live.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak.fetch_max(live, Ordering::SeqCst);
-            tokio::time::sleep(self.delay).await;
+            let delay = self
+                .slow
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map_or(self.delay, |(_, d)| *d);
+            tokio::time::sleep(delay).await;
             self.live.fetch_sub(1, Ordering::SeqCst);
             self.events.lock().unwrap().push(format!("end {key}"));
-            if self.fail_once.contains(&key) && tries_of_key == 1 {
+            let fail = self.fail_always.contains(&key)
+                || (self.fail_once.contains(&key) && tries_of_key == 1);
+            if fail {
                 ActionOutcome::Failed {
                     reason: "the first try fails".into(),
                 }
@@ -700,16 +710,23 @@ async fn an_interrupt_in_backoff_holds_a_later_send_to_its_task() {
 }
 
 #[tokio::test]
-async fn a_cancel_of_all_waits_for_a_start_in_backoff_and_holds_later_starts() {
+async fn a_barrier_waits_for_a_start_in_backoff_and_holds_later_starts() {
     static HEARD: Heard = Mutex::new(Vec::new());
     fn decide(state: &RunState, input: &Input, now: u64) -> Decision {
         heard(&HEARD, input);
         match input {
             Input::Tick => plan(state, vec![planned("start/t-1", start("t-1"), now)]),
+            // A review has no single target task.
             Input::Cancel => {
-                let task_ids = vec!["t-1".into(), "t-2".into()];
-                let cancel = Action::CancelTasks { task_ids };
-                plan(state, vec![planned("cancel", cancel, now)])
+                let review = Action::StartReview {
+                    reviewer: ReviewerSpec {
+                        agent: "opencode".into(),
+                        model: None,
+                        variant: None,
+                        machine: None,
+                    },
+                };
+                plan(state, vec![planned("review", review, now)])
             }
             Input::Approve => plan(state, vec![planned("start/t-2", start("t-2"), now)]),
             _ => unchanged(state),
@@ -722,7 +739,7 @@ async fn a_cancel_of_all_waits_for_a_start_in_backoff_and_holds_later_starts() {
         ..Recorder::default()
     });
     Kernel::with(decide, effects.clone()).start(&state);
-    let run = new_run(&state, "cancel-order").await;
+    let run = new_run(&state, "barrier-order").await;
 
     kernel::submit(&state, &run.id, Input::Tick, None)
         .await
@@ -742,8 +759,8 @@ async fn a_cancel_of_all_waits_for_a_start_in_backoff_and_holds_later_starts() {
     })
     .await;
 
-    assert!(effects.last("end start/t-1") < effects.first("start cancel"));
-    assert!(effects.last("end cancel") < effects.first("start start/t-2"));
+    assert!(effects.last("end start/t-1") < effects.first("start review"));
+    assert!(effects.last("end review") < effects.first("start start/t-2"));
 }
 
 #[tokio::test]
@@ -802,4 +819,327 @@ async fn only_the_lead_of_an_unfinished_paused_run_holds_its_wakes() {
         .await
         .unwrap();
     assert!(!kernel::holds_wakes(&state, "lead-asid").await);
+}
+
+#[tokio::test]
+async fn a_try_is_claimed_once() {
+    fn decide(state: &RunState, _input: &Input, now: u64) -> Decision {
+        plan(
+            state,
+            vec![
+                planned("send/t-1", send("t-1"), now),
+                planned("send/t-2", send("t-2"), now),
+            ],
+        )
+    }
+    let state = state();
+    let run = new_run(&state, "claimed").await;
+    let decision = decide(&run.state, &Input::Tick, now_ms());
+    kernel_store::commit_decision(&state.db, &run.id, &decision, None, &Value::Null)
+        .await
+        .unwrap();
+    let effects = Arc::new(Recorder {
+        fail_once: vec!["send/t-1"],
+        ..Recorder::default()
+    });
+    let kernel = Kernel::with(decide, effects.clone());
+    // Both read before either try: what a pass holds when a try ends.
+    let read = kernel_store::pending(&state.db).await.unwrap();
+    assert_eq!(read.len(), 2);
+
+    // A failed try put back for later, then the same read again: no try
+    // before its backoff.
+    kernel.try_action(&state, &read[0]).await;
+    kernel.try_action(&state, &read[0]).await;
+    // A finished action, then the same read again: no second try.
+    kernel.try_action(&state, &read[1]).await;
+    kernel.try_action(&state, &read[1]).await;
+
+    let keys: Vec<_> = effects.calls().into_iter().map(|(k, _)| k).collect();
+    assert_eq!(keys, vec!["send/t-1", "send/t-2"]);
+}
+
+#[tokio::test]
+async fn a_delayed_action_waits_for_a_later_one_running_on_its_task() {
+    static HEARD: Heard = Mutex::new(Vec::new());
+    fn decide(state: &RunState, input: &Input, now: u64) -> Decision {
+        heard(&HEARD, input);
+        match input {
+            Input::Tick => plan(
+                state,
+                vec![
+                    planned("pick/t-1", send("t-1"), now + 300),
+                    planned("start/t-1", start("t-1"), now),
+                ],
+            ),
+            _ => unchanged(state),
+        }
+    }
+    let state = state();
+    let effects = Arc::new(Recorder {
+        delay: Duration::from_millis(20),
+        slow: vec![("start/t-1", Duration::from_millis(1_000))],
+        ..Recorder::default()
+    });
+    Kernel::with(decide, effects.clone()).start(&state);
+    let run = new_run(&state, "delayed").await;
+    kernel::submit(&state, &run.id, Input::Tick, None)
+        .await
+        .unwrap();
+    wait_until("both outcomes", Duration::from_secs(10), || {
+        HEARD.lock().unwrap().len() == 2
+    })
+    .await;
+
+    assert!(effects.last("end start/t-1") < effects.first("start pick/t-1"));
+}
+
+#[tokio::test]
+async fn a_cancel_behind_a_long_action_starts_at_once() {
+    fn decide(state: &RunState, input: &Input, now: u64) -> Decision {
+        match input {
+            Input::Tick => plan(state, vec![planned("start/t-1", start("t-1"), now)]),
+            Input::Cancel => {
+                let task_ids = vec!["t-1".into(), "t-2".into()];
+                let cancel = Action::CancelTasks { task_ids };
+                plan(state, vec![planned("cancel", cancel, now)])
+            }
+            _ => unchanged(state),
+        }
+    }
+    let state = state();
+    let effects = Arc::new(Recorder {
+        slow: vec![("start/t-1", Duration::from_secs(30))],
+        ..Recorder::default()
+    });
+    Kernel::with(decide, effects.clone()).start(&state);
+    let run = new_run(&state, "urgent").await;
+    kernel::submit(&state, &run.id, Input::Tick, None)
+        .await
+        .unwrap();
+    wait_until("the start to run", Duration::from_secs(5), || {
+        effects.events().contains(&"start start/t-1".to_string())
+    })
+    .await;
+
+    kernel::submit(&state, &run.id, Input::Cancel, None)
+        .await
+        .unwrap();
+    wait_until("the cancel to run", Duration::from_secs(3), || {
+        effects.events().contains(&"end cancel".to_string())
+    })
+    .await;
+    assert!(!effects.events().contains(&"end start/t-1".to_string()));
+    state.orchestration_kernel.stop();
+}
+
+#[tokio::test]
+async fn a_stopped_runs_actions_never_start_and_running_ones_are_dropped() {
+    fn decide(state: &RunState, input: &Input, now: u64) -> Decision {
+        match input {
+            Input::Tick => plan(
+                state,
+                vec![
+                    planned("start/t-1", start("t-1"), now),
+                    planned("send/t-2", send("t-2"), now + 400),
+                ],
+            ),
+            Input::Cancel => {
+                let mut next = state.clone();
+                next.mao_phase = "cancelled".into();
+                let task_ids = vec!["t-1".into(), "t-2".into()];
+                let cancel = Action::CancelTasks { task_ids };
+                plan(&next, vec![planned("cancel", cancel, now)])
+            }
+            _ => unchanged(state),
+        }
+    }
+    let state = state();
+    let effects = Arc::new(Recorder {
+        slow: vec![("start/t-1", Duration::from_secs(30))],
+        ..Recorder::default()
+    });
+    Kernel::with(decide, effects.clone()).start(&state);
+    let run = new_run(&state, "stopped").await;
+    kernel::submit(&state, &run.id, Input::Tick, None)
+        .await
+        .unwrap();
+    wait_until("the start to run", Duration::from_secs(5), || {
+        effects.events().contains(&"start start/t-1".to_string())
+    })
+    .await;
+    kernel::submit(&state, &run.id, Input::Cancel, None)
+        .await
+        .unwrap();
+
+    let (db, run_id) = (state.db.clone(), run.id.clone());
+    let unfinished = move || {
+        let (db, run_id) = (db.clone(), run_id.clone());
+        async move {
+            db.call(move |db| {
+                Ok(db.query_row(
+                    "SELECT COUNT(1) FROM run_actions WHERE run_id=?1 AND done_ms IS NULL",
+                    [run_id],
+                    |row| row.get::<_, i64>(0),
+                )?)
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let start = Instant::now();
+    while unfinished().await > 0 {
+        assert!(start.elapsed() < Duration::from_secs(5), "actions left");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let events = effects.events();
+    assert!(events.contains(&"end cancel".to_string()), "{events:?}");
+    assert!(!events.contains(&"end start/t-1".to_string()), "{events:?}");
+    assert!(
+        !events.contains(&"start send/t-2".to_string()),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_verification_is_tried_once() {
+    static HEARD: Heard = Mutex::new(Vec::new());
+    fn decide(state: &RunState, input: &Input, now: u64) -> Decision {
+        heard(&HEARD, input);
+        let verify = Action::RunVerify {
+            item: Some("t-1".into()),
+            command: "cargo test".into(),
+        };
+        match input {
+            Input::Tick => plan(state, vec![planned("verify/t-1", verify, now)]),
+            _ => unchanged(state),
+        }
+    }
+    let state = state();
+    let effects = Arc::new(Recorder {
+        fail_always: vec!["verify/t-1"],
+        ..Recorder::default()
+    });
+    Kernel::with(decide, effects.clone()).start(&state);
+    let run = new_run(&state, "verify").await;
+    kernel::submit(&state, &run.id, Input::Tick, None)
+        .await
+        .unwrap();
+    wait_until("the outcome", Duration::from_secs(5), || {
+        !HEARD.lock().unwrap().is_empty()
+    })
+    .await;
+
+    assert_eq!(effects.calls().len(), 1);
+    assert!(matches!(
+        HEARD.lock().unwrap()[..],
+        [(_, ActionOutcome::Failed { .. })]
+    ));
+}
+
+#[tokio::test]
+async fn a_run_that_cannot_take_its_outcome_holds_up_no_other_at_start() {
+    static HEARD: Heard = Mutex::new(Vec::new());
+    fn decide(state: &RunState, input: &Input, _now: u64) -> Decision {
+        if let Input::ActionDone { .. } = input {
+            assert_ne!(
+                state.coder_asid.as_deref(),
+                Some("stuck"),
+                "this run cannot decide"
+            );
+        }
+        heard(&HEARD, input);
+        match input {
+            Input::Tick => plan(state, vec![planned("send/t-1", send("t-1"), u64::MAX)]),
+            _ => unchanged(state),
+        }
+    }
+    let state = state();
+    let mut stuck = new_run(&state, "stuck").await;
+    stuck.state.coder_asid = Some("stuck".into());
+    store::commit(&state.db, stuck.id.clone(), stuck.state.clone(), "test")
+        .await
+        .unwrap();
+    let healthy = new_run(&state, "healthy").await;
+    let done = ActionOutcome::Done {
+        detail: Value::Null,
+    };
+    // Both outcomes were recorded, the stuck run's first, and not reported.
+    for run in [&stuck, &healthy] {
+        let run = stored(&state, run).await;
+        let decision = decide(&run.state, &Input::Tick, 0);
+        kernel_store::commit_decision(&state.db, &run.id, &decision, None, &Value::Null)
+            .await
+            .unwrap();
+        kernel_store::finish(&state.db, &run.id, "send/t-1", &done)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    Kernel::with(decide, Arc::new(Recorder::default())).start(&state);
+    wait_until("the healthy run's outcome", Duration::from_secs(3), || {
+        !HEARD.lock().unwrap().is_empty()
+    })
+    .await;
+    state.orchestration_kernel.stop();
+}
+
+#[tokio::test]
+async fn pruning_forgets_only_old_closed_runs() {
+    let state = state();
+    let day = 24 * 60 * 60 * 1000;
+    let mut runs = Vec::new();
+    for (name, phase, age) in [
+        ("old-cancelled", "cancelled", 8 * day),
+        ("old-approved", "approved", 8 * day),
+        ("old-failed", "failed", 8 * day),
+        ("old-open", "coding", 8 * day),
+        ("new-cancelled", "cancelled", day),
+    ] {
+        let mut run = new_run(&state, name).await;
+        run.state.mao_phase = phase.into();
+        store::commit(&state.db, run.id.clone(), run.state.clone(), "test")
+            .await
+            .unwrap();
+        let (id, at) = (run.id.clone(), (now_ms() - age) as i64);
+        state
+            .db
+            .call(move |db| {
+                db.execute("UPDATE run_events SET at_ms=?2 WHERE run_id=?1", rusqlite::params![id, at])?;
+                db.execute(
+                    "INSERT INTO run_actions(run_id,key,kind,body,not_before_ms,created_ms,done_ms,outcome)
+                     VALUES(?1,'k','send','{}',0,0,?2,'{}')",
+                    rusqlite::params![id, at],
+                )?;
+                db.execute(
+                    "INSERT INTO run_inputs(run_id,client_ref,at_ms,answer) VALUES(?1,'r',?2,'{}')",
+                    rusqlite::params![id, at],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        runs.push((name, run.id));
+    }
+
+    kernel_store::prune(&state.db, 7 * day).await.unwrap();
+
+    for (name, id) in runs {
+        let kept: i64 = state
+            .db
+            .call(move |db| {
+                Ok(db.query_row(
+                    "SELECT (SELECT COUNT(1) FROM run_actions WHERE run_id=?1)
+                          + (SELECT COUNT(1) FROM run_inputs WHERE run_id=?1)",
+                    [id],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        let forgotten = matches!(name, "old-cancelled" | "old-approved");
+        assert_eq!(kept, if forgotten { 0 } else { 2 }, "{name}");
+    }
 }

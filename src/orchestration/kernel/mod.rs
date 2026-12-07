@@ -17,7 +17,7 @@ mod run_loop;
 pub(crate) mod store;
 pub(crate) mod types;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -59,8 +59,9 @@ struct Inner {
     /// Wakes the executor after a commit that planned actions, and when an
     /// action's try ends.
     wake: Notify,
-    /// The actions (run, key) being tried in this process.
-    running: Mutex<HashSet<(String, String)>>,
+    /// The actions (run, key) handled in this process, with the task trying
+    /// each, so a stopped run's try can be dropped.
+    running: Mutex<HashMap<(String, String), Option<tokio::task::AbortHandle>>>,
     /// One permit per action being tried: the cap over all runs.
     permits: Arc<Semaphore>,
     /// Every task the kernel started, so a test can stop it like a restart.
@@ -231,6 +232,13 @@ pub(crate) fn spawn(state: AppState) {
 /// creates (delegations, commands, review tasks) carries
 /// `store::effect_ref(run_id, key)` as its `client_ref`, so a try repeated
 /// after a restart finds the earlier creation.
+///
+/// An effect must stop its work when its future is dropped (it owns and
+/// aborts what it spawns, child processes are killed on drop): the kernel
+/// drops it at the action's deadline and when the run is stopped. A try that
+/// reaches its deadline is final; to be tried again, an effect returns
+/// `ActionOutcome::Failed` instead of hanging. A panic counts as a failed
+/// try.
 pub(crate) trait Effects: Send + Sync {
     fn run<'a>(
         &'a self,
@@ -258,6 +266,16 @@ impl Effects for NoEffects {
             }
         }
         .boxed()
+    }
+}
+
+#[cfg(test)]
+impl Kernel {
+    /// Try one action as the executor read it (`pending`), outside the
+    /// executor's loop.
+    pub(crate) async fn try_action(&self, state: &AppState, pending: &store::Pending) {
+        let action = serde_json::from_str(&pending.body).ok();
+        executor::execute(state, &self.wiring, pending, action).await;
     }
 }
 
