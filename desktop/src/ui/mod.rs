@@ -6785,14 +6785,18 @@ impl UiState {
                         .iter()
                         .find(|p| matches!(p.server_id.as_str(), "self" | "local"))
                     {
-                        if !remote_self.name.trim().is_empty() {
+                        // Without a `machine_id` its `/api/meta` did not answer and the
+                        // name is only its host: keep the name saved at pairing.
+                        let named =
+                            remote_self.machine_id.is_some() && !remote_self.name.trim().is_empty();
+                        if named {
                             self.cfg.computers.entry(curr.clone()).or_default().name =
                                 remote_self.name.clone();
                         }
                         if let Some(existing) = self.peers.iter_mut().find(|p| p.server_id == curr)
                         {
                             existing.reachable = remote_self.reachable;
-                            if !remote_self.name.trim().is_empty() {
+                            if named {
                                 existing.name = remote_self.name.clone();
                             }
                         }
@@ -8107,6 +8111,53 @@ mod tests {
         s.connection_checked_at = Some(std::time::Instant::now() - CONNECTION_CHECK_EVERY);
         s.check_connection_on_focus();
         assert_eq!(checks(&mut rx), 1);
+    }
+
+    #[test]
+    fn an_unreachable_paired_computer_keeps_its_saved_name() {
+        let (tx, mut rx) = commands::channel();
+        let mut s = UiState::new(tx);
+        s.cfg.computers.insert(
+            "srv-mini".into(),
+            crate::config::ComputerProfile {
+                name: "mini".into(),
+                url: Some("http://10.0.0.9:8787".into()),
+                token: Some("tok".into()),
+                ..Default::default()
+            },
+        );
+        s.switch_computer("srv-mini".into());
+        while rx.try_recv().is_ok() {}
+        // What the remote's peer list says when its `/api/meta` does not answer.
+        s.apply_updates(vec![Update::Composer(Box::new(ComposerUpdate::Peers {
+            peers: vec![PeerMention {
+                server_id: "self".into(),
+                name: "10.0.0.9".into(),
+                reachable: true,
+                revoked: false,
+                current: true,
+                url: Some("http://10.0.0.9:8787/".into()),
+                machine_id: None,
+            }],
+        }))]);
+        assert_eq!(s.computer_name("srv-mini"), "mini");
+        assert!(
+            !std::iter::from_fn(|| rx.try_recv().ok()).any(|c| matches!(c, Command::Edit(_))),
+            "nothing is written to the config file on this path"
+        );
+        // Once it answers, the name it reports is taken.
+        s.apply_updates(vec![Update::Composer(Box::new(ComposerUpdate::Peers {
+            peers: vec![PeerMention {
+                server_id: "self".into(),
+                name: "mini-renamed".into(),
+                reachable: true,
+                revoked: false,
+                current: true,
+                url: None,
+                machine_id: Some("srv-mini".into()),
+            }],
+        }))]);
+        assert_eq!(s.computer_name("srv-mini"), "mini-renamed");
     }
 
     #[test]
