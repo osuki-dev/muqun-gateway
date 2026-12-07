@@ -4683,6 +4683,85 @@ for line in sys.stdin:
             assert_eq!(run_task_ids(&state, &run).await.len(), 3);
         }
 
+        /// The pool rule binds a run's Lead by agent (whatever its case),
+        /// model and machine, and any configured pool binds it.
+        #[tokio::test]
+        async fn the_pools_bind_agent_spelling_model_and_machine() {
+            let state = test_state("admin", Vec::new());
+            attach(&state, &["opencode", "codex", "claude"]).await;
+            let lead = pane_task(&state, "%7").await;
+            let codex = ReviewerSpec {
+                model: Some("openai/gpt-6.2-sol".into()),
+                ..spec("codex")
+            };
+            let run = store_run(
+                &state,
+                Setup {
+                    lead_task: Some(&lead.0),
+                    lead_asid: None,
+                    agent_pool: vec![spec("opencode"), codex],
+                    shepherd_pool: Vec::new(),
+                    phase: "coding",
+                    frozen: false,
+                },
+            )
+            .await;
+            let mcp = MuqunMcp::new(state.clone(), session("%7"));
+
+            // Another spelling of an agent in the pool is that agent.
+            let spelled = DelegateArgs {
+                agent_id: Some("OpenCode".into()),
+                ..goal("in the pool")
+            };
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(spelled)).await);
+            assert!(!error, "{body}");
+            assert_eq!(agent_of(&body), "opencode", "{body}");
+
+            let refused = [
+                // An agent of the pool with a model none of its entries has.
+                DelegateArgs {
+                    agent_id: Some("codex".into()),
+                    model: Some("gpt-4-mini".into()),
+                    ..goal("other model")
+                },
+                // Another computer, no agent named, and no entry there: its
+                // default agent would run outside the pools.
+                DelegateArgs {
+                    machine: Some("mini".into()),
+                    ..goal("elsewhere")
+                },
+            ];
+            for args in refused {
+                let (error, _, body) = answer(mcp.tasks_delegate(Parameters(args)).await);
+                assert!(error, "{body}");
+                assert_eq!(body["error"], "invalid_arguments", "{body}");
+            }
+            assert_eq!(run_task_ids(&state, &run).await.len(), 2);
+
+            // Only a shepherd pool is configured: it binds too.
+            let lead = pane_task(&state, "%8").await;
+            store_run(
+                &state,
+                Setup {
+                    lead_task: Some(&lead.0),
+                    lead_asid: None,
+                    agent_pool: Vec::new(),
+                    shepherd_pool: vec![spec("codex")],
+                    phase: "coding",
+                    frozen: false,
+                },
+            )
+            .await;
+            let mcp = MuqunMcp::new(state.clone(), session("%8"));
+            let outside = DelegateArgs {
+                agent_id: Some("claude".into()),
+                ..goal("outside both")
+            };
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(outside)).await);
+            assert!(error, "{body}");
+            assert_eq!(body["error"], "invalid_arguments", "{body}");
+        }
+
         /// A session reused through `reuse_task_id` joins the Lead's run, even
         /// when the Lead's credential leaves its new task without a parent.
         #[tokio::test]

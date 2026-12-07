@@ -145,6 +145,11 @@ pub(crate) async fn admit_delegation(
         return Ok(None);
     };
     let run = &standing.run;
+    // `standing` keeps a finished run only for a caller whose own task in it
+    // is still open; once that task has ended the session delegates as an
+    // ordinary one. The rest of the window at Stop is closed where the run's
+    // credentials are revoked, and a session recorded as a Bot attempt of a
+    // run stays unable to delegate.
     if attention::finished(run) {
         return Err(RUN_CLOSED.into());
     }
@@ -154,10 +159,8 @@ pub(crate) async fn admit_delegation(
     if !standing.lead {
         return Err(BOTS_CANNOT_DELEGATE.into());
     }
-    if let Some(refusal) = pool_refusal(run, request) {
-        return Err(refusal);
-    }
     apply_pool_defaults_for_tier(run, request, remote, spec.tier.unwrap_or_default());
+    pool_rule(run, request, remote)?;
     Ok(Some(run.id.clone()))
 }
 
@@ -304,7 +307,10 @@ fn apply_pool_defaults_for_tier(
     }
 
     match normalized_opt(request.agent_id.as_deref()).map(str::to_owned) {
-        None if !remote => {
+        // On another computer only the entries for that machine qualify
+        // (`machine_matches`), so none leaves the agent unnamed and the
+        // pool rule refuses it.
+        None => {
             if let Some(req_model) = request.model.as_deref().map(str::trim).map(str::to_owned) {
                 if let Some(spec) = find_matching_spec(&worker_specs, None, &req_model) {
                     request.agent_id = Some(spec.agent.clone());
@@ -349,43 +355,131 @@ fn apply_pool_defaults_for_tier(
                 }
             }
         }
-        _ => {}
     }
 }
 
-/// Why the running `run` refuses a new delegation to `request.agent_id`: a
-/// run with a Bot pool hands work only to agents in its `agent_pool`,
-/// `shepherd_pool` or `reviewer` (agent id, any case, any machine). `None`
-/// when no agent is named, the pool is empty, or the run has finished.
-fn pool_refusal(run: &Run, request: &crate::tasks::service::DelegateRequest) -> Option<String> {
-    let named = normalized_opt(request.agent_id.as_deref())?;
-    if run.request.agent_pool.is_empty() || attention::finished(run) {
-        return None;
+/// An agent id as the comparison sees it: the registry keys agents by their
+/// lowercase kind (`claude`, `opencode`), so case and surrounding space do
+/// not make another agent.
+fn canonical_agent(agent: &str) -> String {
+    agent.trim().to_ascii_lowercase()
+}
+
+/// Whether pool entry `spec` lets its agent run where the delegation goes:
+/// an entry that names a machine allows its agent only there; one that
+/// names none (or `self`) allows it anywhere, as before.
+fn machine_allows(spec: &ReviewerSpec, remote: bool, machine: Option<&str>) -> bool {
+    match normalized_machine(spec.machine.as_deref()) {
+        None => true,
+        Some(only) => remote && machine.is_some_and(|m| m.eq_ignore_ascii_case(only)),
     }
-    let mut allowed: Vec<&str> = Vec::new();
-    for spec in run
+}
+
+/// The pool rule for a delegation of the running `run`, after the pools
+/// filled it in. When any pool (`agent_pool`, `shepherd_pool`, `reviewer`)
+/// is configured, the delegation must name an agent (case does not matter)
+/// with an entry that allows the machine it goes to and, when the entry
+/// names a model or variant, that model and variant. The request then
+/// carries the pool entry's spelling of the agent and, when it named no model,
+/// the entry's. Why not, otherwise. A finished run, or one with no pools,
+/// binds nothing.
+fn pool_rule(
+    run: &Run,
+    request: &mut crate::tasks::service::DelegateRequest,
+    remote: bool,
+) -> Result<(), String> {
+    let entries: Vec<&ReviewerSpec> = run
         .request
         .agent_pool
         .iter()
         .chain(&run.request.shepherd_pool)
         .chain(run.request.reviewer.as_ref())
-    {
-        let agent = spec.agent.trim();
-        if !agent.is_empty() && !allowed.iter().any(|a| a.eq_ignore_ascii_case(agent)) {
+        .filter(|spec| !spec.agent.trim().is_empty())
+        .collect();
+    if entries.is_empty() || attention::finished(run) {
+        return Ok(());
+    }
+    let mut allowed: Vec<String> = Vec::new();
+    for spec in &entries {
+        let agent = canonical_agent(&spec.agent);
+        if !allowed.contains(&agent) {
             allowed.push(agent);
         }
     }
-    if allowed.iter().any(|a| a.eq_ignore_ascii_case(named)) {
-        return None;
+    let allowed = allowed.join(", ");
+    let machine = normalized_machine(request.machine.as_deref()).filter(|_| remote);
+    let Some(named) = normalized_opt(request.agent_id.as_deref()).map(canonical_agent) else {
+        let place = machine.unwrap_or("this computer");
+        return Err(format!(
+            "this run's pools have no Bot on {place}; name an agent_id from: {allowed}"
+        ));
+    };
+    let of_agent: Vec<&ReviewerSpec> = entries
+        .iter()
+        .copied()
+        .filter(|spec| canonical_agent(&spec.agent) == named)
+        .collect();
+    if of_agent.is_empty() {
+        return Err(format!(
+            "agent `{named}` is not in this run's pools; delegate to one of: {allowed}"
+        ));
     }
-    Some(format!(
-        "agent `{named}` is not in this run's pools; delegate to one of: {}",
-        allowed.join(", ")
-    ))
+    let placed: Vec<&ReviewerSpec> = of_agent
+        .iter()
+        .copied()
+        .filter(|spec| machine_allows(spec, remote, machine))
+        .collect();
+    if placed.is_empty() {
+        let places: Vec<&str> = of_agent
+            .iter()
+            .filter_map(|spec| normalized_machine(spec.machine.as_deref()))
+            .collect();
+        return Err(format!(
+            "agent `{named}` runs for this run only on: {}",
+            places.join(", ")
+        ));
+    }
+    let model = normalized_opt(request.model.as_deref());
+    let variant = normalized_opt(request.variant.as_deref());
+    let fits = placed.iter().copied().find(|spec| {
+        let model_ok = match (normalized_opt(spec.model.as_deref()), model) {
+            (Some(only), Some(asked)) => model_id_matches(only, asked),
+            _ => true,
+        };
+        let variant_ok = match (normalized_opt(spec.variant.as_deref()), variant) {
+            (Some(only), Some(asked)) => only.eq_ignore_ascii_case(asked),
+            _ => true,
+        };
+        model_ok && variant_ok
+    });
+    let Some(fits) = fits else {
+        let offered: Vec<String> = placed
+            .iter()
+            .filter_map(|spec| {
+                let model = normalized_opt(spec.model.as_deref())?;
+                Some(match normalized_opt(spec.variant.as_deref()) {
+                    Some(variant) => format!("{model} ({variant})"),
+                    None => model.to_owned(),
+                })
+            })
+            .collect();
+        return Err(format!(
+            "agent `{named}` takes only these models in this run's pools: {}",
+            offered.join(", ")
+        ));
+    };
+    request.agent_id = Some(fits.agent.trim().to_owned());
+    if model.is_none() {
+        request.model = normalized_opt(fits.model.as_deref()).map(str::to_owned);
+        if variant.is_none() {
+            request.variant = normalized_opt(fits.variant.as_deref()).map(str::to_owned);
+        }
+    }
+    Ok(())
 }
 
 /// The caller's run fills in a new delegation's Bot from its pools, or
-/// refuses it when it names an agent outside them (`pool_refusal`).
+/// refuses it under the pool rule (`pool_rule`).
 pub(crate) async fn apply_worker_pool_defaults(
     db: &crate::platform::store::sqlite::SqliteStore,
     caller_asid: Option<&str>,
@@ -394,10 +488,8 @@ pub(crate) async fn apply_worker_pool_defaults(
     remote: bool,
 ) -> Result<(), String> {
     if let Ok(Some(run)) = store::latest_for_caller(db, caller_asid, parent_task_id).await {
-        if let Some(refusal) = pool_refusal(&run, request) {
-            return Err(refusal);
-        }
         apply_worker_pool_defaults_from_run(&run, request, remote);
+        pool_rule(&run, request, remote)?;
     }
     Ok(())
 }
