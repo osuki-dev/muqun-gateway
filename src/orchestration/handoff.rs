@@ -13,6 +13,7 @@ use super::{ReviewerSpec, Run};
 use crate::agents::domain::{AgentPart, AgentSessionId, TimelineRole};
 use crate::tasks::domain::{TaskBinding, TaskId};
 use crate::AppState;
+use std::time::{Duration, Instant};
 
 /// What a successor needs to know about a run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -99,9 +100,13 @@ fn is_commit_id(base: &str) -> bool {
 }
 
 /// How long one git call in `gather` may take.
-const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long all git calls of one `gather` may take together.
+const GATHER_BUDGET: Duration = Duration::from_secs(90);
 /// Bytes kept of one git output.
 const MAX_GIT_BYTES: usize = 256 * 1024;
+/// How long the output reader may take after the deadline killed the group.
+const READER_GRACE: Duration = Duration::from_millis(500);
 
 /// Why a git call gave nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,7 +115,7 @@ enum GitFailure {
     NotRun,
     /// git ran and failed.
     Failed,
-    /// git did not finish within [`GIT_TIMEOUT`]; it was killed.
+    /// git did not finish before its deadline; its process group was killed.
     TimedOut,
 }
 
@@ -124,136 +129,330 @@ impl GitFailure {
     }
 }
 
-/// Runs git in `dir` with prompts off, no stdin, and a deadline. The output is
-/// read on its own thread (so a full pipe cannot stall git) and capped.
-fn git(dir: &std::path::Path, args: &[&str]) -> Result<String, GitFailure> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    let mut child = Command::new("git")
+/// What a command wrote, cut at a line boundary when it was too long.
+#[derive(Debug, PartialEq, Eq)]
+struct Output {
+    text: String,
+    /// The limit the output was cut at, when it was cut.
+    cut_at: Option<String>,
+}
+
+/// Cuts `text` to `max_lines` lines; says so when it did.
+fn cut_lines(output: Output, max_lines: usize) -> Output {
+    if output.text.lines().count() <= max_lines {
+        return output;
+    }
+    let mut text = output
+        .text
+        .lines()
+        .take(max_lines)
+        .collect::<Vec<_>>()
+        .join("\n");
+    text.push('\n');
+    Output {
+        text,
+        cut_at: Some(format!("{max_lines} lines")),
+    }
+}
+
+/// Runs git in `dir` with a clean git environment, prompts and pager off, and
+/// the earlier of [`GIT_TIMEOUT`] and `budget` as its deadline.
+fn git(dir: &std::path::Path, args: &[&str], budget: Instant) -> Result<Output, GitFailure> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("--no-pager")
         .arg("--no-optional-locks")
         .arg("-C")
         .arg(dir)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
+        .args(args);
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+    ] {
+        cmd.env_remove(name);
+    }
+    cmd.env("GIT_TERMINAL_PROMPT", "0").env("GIT_PAGER", "cat");
+    let deadline = (Instant::now() + GIT_TIMEOUT).min(budget);
+    run_with_deadline(cmd, deadline).map(|out| cut_lines(out, MAX_GIT_LINES))
+}
+
+/// Runs `cmd` in its own process group, with stdin and stderr closed, and
+/// collects at most [`MAX_GIT_BYTES`] of its output (cut at a line break).
+///
+/// It never outlives `deadline` by more than [`READER_GRACE`]: at the deadline
+/// the whole group is killed. When the command itself exits, whatever it
+/// left running in its group is killed too, so a descendant holding the
+/// output open cannot stall the read, and the reader thread always ends.
+fn run_with_deadline(
+    mut cmd: std::process::Command,
+    deadline: Instant,
+) -> Result<Output, GitFailure> {
+    use std::io::Read;
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| GitFailure::NotRun)?;
-    let mut stdout = child.stdout.take().ok_or(GitFailure::Failed)?;
-    let reader = std::thread::spawn(move || {
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = cmd.spawn().map_err(|_| GitFailure::NotRun)?;
+    let Some(mut stdout) = child.stdout.take() else {
+        kill_group(&mut child);
+        let _ = child.wait();
+        return Err(GitFailure::Failed);
+    };
+    let (sender, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut kept = Vec::new();
+        let mut cut = false;
         let mut chunk = [0u8; 8192];
+        // Keeps reading past the cap, so the command never blocks on a full
+        // pipe; ends when every writer has closed the pipe.
         while let Ok(n) = stdout.read(&mut chunk) {
             if n == 0 {
                 break;
             }
             let room = MAX_GIT_BYTES.saturating_sub(kept.len());
+            cut |= n > room;
             kept.extend_from_slice(&chunk[..n.min(room)]);
         }
-        kept
+        let _ = sender.send((kept, cut));
     });
-    let deadline = std::time::Instant::now() + GIT_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(GitFailure::TimedOut);
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(GitFailure::Failed);
-            }
-        }
+
+    let exited = wait_until(&mut child, deadline);
+    // Exited or not: nothing of the group may live on.
+    kill_group(&mut child);
+    let status = child.wait().ok();
+    let read = received.recv_timeout(
+        deadline
+            .saturating_duration_since(Instant::now())
+            .max(READER_GRACE),
+    );
+    if !exited {
+        return Err(GitFailure::TimedOut);
+    }
+    let Ok((mut kept, cut)) = read else {
+        return Err(GitFailure::TimedOut);
     };
-    let out = reader.join().unwrap_or_default();
-    if status.success() {
-        Ok(String::from_utf8_lossy(&out).into_owned())
-    } else {
-        Err(GitFailure::Failed)
+    if !status.is_some_and(|s| s.success()) {
+        return Err(GitFailure::Failed);
+    }
+    if cut {
+        // Never a part of a line, nor of a character.
+        kept.truncate(
+            kept.iter()
+                .rposition(|b| *b == b'\n')
+                .map_or(0, |at| at + 1),
+        );
+    }
+    Ok(Output {
+        text: String::from_utf8_lossy(&kept).into_owned(),
+        cut_at: cut.then(|| format!("{} KiB", MAX_GIT_BYTES / 1024)),
+    })
+}
+
+/// Waits for `child` to exit, without reaping it, until `deadline`. True when
+/// it exited.
+fn wait_until(child: &mut std::process::Child, deadline: Instant) -> bool {
+    loop {
+        if has_exited(child) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+fn has_exited(child: &mut std::process::Child) -> bool {
+    let pid: libc::id_t = child.id();
+    // SAFETY: a zeroed siginfo_t is a valid out-parameter for waitid.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: waits on our own unreaped child; WNOWAIT leaves it unreaped,
+    // so its id (and its group's id) cannot be reused before `kill_group`.
+    let done = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    // SAFETY: waitid filled `info`; si_pid is 0 while the child still runs.
+    done != 0 || unsafe { info.si_pid() } != 0
+}
+
+#[cfg(not(unix))]
+fn has_exited(child: &mut std::process::Child) -> bool {
+    !matches!(child.try_wait(), Ok(None))
+}
+
+/// Kills the child's whole process group (the child alone where there are
+/// no groups). Call it before the child is reaped.
+fn kill_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(group) = i32::try_from(child.id()) {
+        // SAFETY: process_group(0) made the child the leader of this group,
+        // and it is not reaped yet, so the id still names our group.
+        unsafe { libc::killpg(group, libc::SIGKILL) };
+        return;
+    }
+    let _ = child.kill();
+}
+
+/// Why the root of a directory's repository could not be found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootFailure {
+    Gone,
+    NotRepository,
+    Git(GitFailure),
+}
+
+impl RootFailure {
+    fn words(self) -> &'static str {
+        match self {
+            RootFailure::Gone => "gone",
+            RootFailure::NotRepository => "not a repository",
+            RootFailure::Git(failure) => failure.words(),
+        }
     }
 }
 
 /// The root of the repository `dir` is in.
-fn repo_root(dir: &std::path::Path) -> Result<std::path::PathBuf, &'static str> {
+fn repo_root(dir: &std::path::Path, budget: Instant) -> Result<std::path::PathBuf, RootFailure> {
     if !dir.is_dir() {
-        return Err("gone");
+        return Err(RootFailure::Gone);
     }
     if dir.join(".git").exists() {
         return Ok(dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()));
     }
-    match git(dir, &["rev-parse", "--show-toplevel"]) {
+    match git(dir, &["rev-parse", "--show-toplevel"], budget) {
         Ok(root) => {
-            let root = std::path::PathBuf::from(root.trim());
+            let root = std::path::PathBuf::from(root.text.trim());
             Ok(root.canonicalize().unwrap_or(root))
         }
-        Err(GitFailure::Failed) => Err("not a repository"),
-        Err(other) => Err(other.words()),
+        Err(GitFailure::Failed) => Err(RootFailure::NotRepository),
+        Err(other) => Err(RootFailure::Git(other)),
     }
 }
 
 /// `git status --porcelain` and `git diff --stat` against the base commit of
-/// each repository the run recorded a base for, and of the work directory's
-/// repository. A place whose changes cannot be read adds an [`UNREADABLE`]
-/// line to the diff stat instead.
+/// each repository the run recorded a base for. Everything else is said in
+/// the [`UNREADABLE`] form, added to the diff stat: a place that could not be
+/// read, an output that was cut, the work directory's repository when no base
+/// was recorded for it, and a repository under the work directory that was not
+/// recorded at start. "No changes" can only follow from a full read against a
+/// recorded base.
 fn workspace_changes(
     cwd: &str,
     bases: &std::collections::BTreeMap<String, String>,
     legacy_base: Option<&str>,
 ) -> (String, String) {
+    let budget = Instant::now() + GATHER_BUDGET;
     let mut unreadable: Vec<String> = Vec::new();
-    let mut repos: Vec<(std::path::PathBuf, Option<String>)> = Vec::new();
-    let mut add = |repo: std::path::PathBuf, base: Option<String>| {
-        if repos.len() < MAX_REPOS && !repos.iter().any(|(r, _)| *r == repo) {
-            repos.push((repo, base));
-        }
-    };
+    // Read against a recorded base.
+    let mut repos: Vec<(std::path::PathBuf, String)> = Vec::new();
     for (path, base) in bases {
-        match repo_root(std::path::Path::new(path)) {
-            Ok(root) => add(root, Some(base.clone())),
-            Err(why) => unreadable.push(format!("{path}: {why}")),
+        match repo_root(std::path::Path::new(path), budget) {
+            Ok(root) => {
+                if repos.len() < MAX_REPOS && !repos.iter().any(|(r, _)| *r == root) {
+                    repos.push((root, base.clone()));
+                }
+            }
+            Err(why) => unreadable.push(format!("{path}: {}", why.words())),
         }
     }
     let cwd = cwd.trim();
-    if !cwd.is_empty() {
-        match repo_root(std::path::Path::new(cwd)) {
+    // Repositories with no recorded base: only their status is read.
+    let mut unbased: Vec<std::path::PathBuf> = Vec::new();
+    if cwd.is_empty() {
+        if repos.is_empty() && unreadable.is_empty() {
+            unreadable.push("no work directory".to_owned());
+        }
+    } else {
+        match repo_root(std::path::Path::new(cwd), budget) {
             Ok(root) => {
-                let base = bases
-                    .is_empty()
-                    .then(|| legacy_base.map(str::to_owned))
-                    .flatten();
-                add(root, base);
+                let recorded = repos.iter().any(|(r, _)| *r == root);
+                if recorded {
+                    // Read against its recorded base above.
+                } else if let Some(base) = legacy_base.filter(|_| bases.is_empty()) {
+                    repos.push((root, base.to_owned()));
+                } else {
+                    unreadable.push(format!("{}: no base was recorded at start", root.display()));
+                    unbased.push(root);
+                }
+                // Only lists: a repository under the work directory carries
+                // its own `.git`, so no git runs for it.
+                for found in super::discover_git_repos(cwd, "") {
+                    let known = repos.iter().any(|(r, _)| *r == found) || unbased.contains(&found);
+                    if !known {
+                        unreadable.push(format!("{}: not recorded at start", found.display()));
+                    }
+                }
             }
             // The recorded repositories are what the run works in.
-            Err(_) if !bases.is_empty() => {}
-            Err(why) => unreadable.push(format!("{cwd}: {why}")),
+            Err(RootFailure::Gone | RootFailure::NotRepository) if !bases.is_empty() => {}
+            Err(why) => unreadable.push(format!("{cwd}: {}", why.words())),
         }
     }
-    if repos.is_empty() && unreadable.is_empty() {
-        unreadable.push("no work directory".to_owned());
-    }
-    let named = repos.len() + unreadable.len() > 1;
+    let named = repos.len() + unbased.len() + unreadable.len() > 1;
     let mut status = String::new();
     let mut stat = String::new();
-    for (repo, base) in &repos {
+    let push = |out: &mut String,
+                unreadable: &mut Vec<String>,
+                place: &std::path::Path,
+                what: &str,
+                read: Option<Output>| {
+        let Some(read) = read else { return };
+        if let Some(limit) = &read.cut_at {
+            unreadable.push(format!(
+                "{}: {what}: changes were cut at {limit}",
+                place.display()
+            ));
+        }
+        if read.text.trim().is_empty() {
+            return;
+        }
+        if named {
+            out.push_str(&format!("{}:\n", place.display()));
+        }
+        out.push_str(read.text.trim_end());
+        out.push('\n');
+    };
+    let based = repos.iter().map(|(r, b)| (r, Some(b)));
+    let unbased_iter = unbased.iter().map(|r| (r, None));
+    for (repo, base) in based.chain(unbased_iter) {
         let place = repo.display();
-        let porcelain = git(repo, &["status", "--porcelain"]);
-        let diff = match base.as_deref() {
+        if Instant::now() >= budget {
+            unreadable.push(format!("{place}: time budget used up"));
+            continue;
+        }
+        let porcelain = match git(repo, &["status", "--porcelain"], budget) {
+            Ok(read) => Some(read),
+            Err(failure) => {
+                unreadable.push(format!("{place}: git status: {}", failure.words()));
+                None
+            }
+        };
+        let diff = match base.map(String::as_str) {
+            // No recorded base: the index is not a base; said above.
+            None => None,
             Some(base) if !is_commit_id(base) => {
                 unreadable.push(format!("{place}: the stored base is not a commit id"));
                 None
             }
-            Some(base) => match git(repo, &["diff", "--stat", "--end-of-options", base]) {
+            Some(base) => match git(repo, &["diff", "--stat", "--end-of-options", base], budget) {
                 Ok(diff) => Some(diff),
                 Err(GitFailure::Failed) => {
                     let commit = format!("{base}^{{commit}}");
-                    let why = match git(repo, &["cat-file", "-e", "--end-of-options", &commit]) {
+                    let why = match git(
+                        repo,
+                        &["cat-file", "-e", "--end-of-options", &commit],
+                        budget,
+                    ) {
                         Ok(_) => "git diff failed".to_owned(),
                         Err(GitFailure::Failed) => {
                             format!("base commit {} not found", first_chars(base, 12))
@@ -268,41 +467,14 @@ fn workspace_changes(
                     None
                 }
             },
-            None => match git(repo, &["diff", "--stat"]) {
-                Ok(diff) => Some(diff),
-                Err(failure) => {
-                    unreadable.push(format!("{place}: git diff: {}", failure.words()));
-                    None
-                }
-            },
         };
-        let porcelain = match porcelain {
-            Ok(text) => Some(text),
-            Err(failure) => {
-                unreadable.push(format!("{place}: git status: {}", failure.words()));
-                None
-            }
-        };
-        for (out, text) in [(&mut status, porcelain), (&mut stat, diff)] {
-            let text = first_lines(&text.unwrap_or_default(), MAX_GIT_LINES);
-            if text.trim().is_empty() {
-                continue;
-            }
-            if named {
-                out.push_str(&format!("{place}:\n"));
-            }
-            out.push_str(text.trim_end());
-            out.push('\n');
-        }
+        push(&mut status, &mut unreadable, repo, "git status", porcelain);
+        push(&mut stat, &mut unreadable, repo, "git diff", diff);
     }
     for why in unreadable {
         stat.push_str(&format!("{UNREADABLE} {why}\n"));
     }
     (status, stat)
-}
-
-fn first_lines(text: &str, n: usize) -> String {
-    text.lines().take(n).collect::<Vec<_>>().join("\n")
 }
 
 /// The last assistant text of the task's latest attempt that had a session,
@@ -737,10 +909,17 @@ pub(crate) fn skipped_for_signin<'p>(
         Tier::Fast => &[&pools.fast, &pools.strong],
         Tier::Strong => &[&pools.strong],
     };
+    let mut seen: Vec<String> = Vec::new();
     pools
         .iter()
         .flat_map(|pool| pool.iter())
         .filter(|spec| status_of(spec, health).is_some_and(CandidateStatus::needs_signin))
+        .filter(|spec| {
+            let key = super::candidate_key(spec);
+            let first = !seen.contains(&key);
+            seen.push(key);
+            first
+        })
         .collect()
 }
 
@@ -1012,8 +1191,11 @@ mod tests {
         std::fs::write(repo.join("kept.txt"), "one\n").unwrap();
         git(repo, &["add", "."]);
         git(repo, &["commit", "-qm", "base"]);
-        let base = super::git(repo, &["rev-parse", "HEAD"]).unwrap();
-        let root = super::repo_root(repo).unwrap();
+        let later = Instant::now() + Duration::from_secs(60);
+        let base = super::git(repo, &["rev-parse", "HEAD"], later)
+            .unwrap()
+            .text;
+        let root = super::repo_root(repo, later).unwrap();
         (root.display().to_string(), base.trim().to_owned())
     }
 
@@ -1110,5 +1292,97 @@ mod tests {
         let (_, text) = changes_text(&run_in(dir.path(), &[(&root, &base)])).await;
         assert!(!written.exists(), "git ran with the stored base");
         assert!(text.contains(UNREADABLE), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_repository_without_a_recorded_base_is_never_read_as_unchanged() {
+        // Committed after start, and no base was recorded for it.
+        let dir = tempfile::tempdir().unwrap();
+        let (root, _) = repo_with_base(dir.path());
+        std::fs::write(dir.path().join("later.txt"), "two\n").unwrap();
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-qm", "work"]);
+        let (_, text) = changes_text(&run_in(dir.path(), &[])).await;
+        let unread: Vec<&str> = text.lines().filter(|l| l.starts_with(UNREADABLE)).collect();
+        assert_eq!(unread.len(), 1, "{text}");
+        assert!(unread[0].contains(&root), "{text}");
+        assert!(
+            unread[0].contains("no base was recorded at start"),
+            "{text}"
+        );
+
+        // A repository under the work directory that was not recorded.
+        let work = tempfile::tempdir().unwrap();
+        let (work_root, base) = repo_with_base(work.path());
+        let cloned = work.path().join("cloned");
+        std::fs::create_dir(&cloned).unwrap();
+        git(&cloned, &["init", "-q"]);
+        let (_, text) = changes_text(&run_in(work.path(), &[(&work_root, &base)])).await;
+        let unread: Vec<&str> = text.lines().filter(|l| l.starts_with(UNREADABLE)).collect();
+        assert_eq!(unread.len(), 1, "{text}");
+        assert!(unread[0].contains("cloned"), "{text}");
+        assert!(unread[0].contains("not recorded at start"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn output_cut_at_a_limit_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, base) = repo_with_base(dir.path());
+        for n in 0..(MAX_GIT_LINES + 5) {
+            std::fs::write(dir.path().join(format!("f{n}.txt")), "x\n").unwrap();
+        }
+        let (facts, text) = changes_text(&run_in(dir.path(), &[(&root, &base)])).await;
+        assert_eq!(
+            facts.status.lines().count(),
+            MAX_GIT_LINES,
+            "{}",
+            facts.status
+        );
+        assert!(
+            text.lines()
+                .any(|l| l.starts_with(UNREADABLE) && l.contains("changes were cut at")),
+            "{text}"
+        );
+    }
+
+    fn sh(script: &str) -> std::process::Command {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", script]);
+        cmd
+    }
+
+    #[test]
+    fn the_runner_cuts_at_a_line_and_says_so() {
+        let later = Instant::now() + Duration::from_secs(20);
+        let out = run_with_deadline(sh("yes abcdefgh | head -c 2000000"), later).unwrap();
+        assert!(out.cut_at.is_some());
+        assert!(out.text.len() <= MAX_GIT_BYTES);
+        assert!(out.text.lines().all(|l| l == "abcdefgh"));
+        assert!(out.text.ends_with('\n'));
+    }
+
+    #[test]
+    fn the_runner_never_outlives_its_deadline() {
+        let started = Instant::now();
+        let hung = run_with_deadline(sh("sleep 30"), started + Duration::from_millis(200));
+        assert_eq!(hung, Err(GitFailure::TimedOut));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+
+        // The command is done, but what it left running holds the output.
+        let started = Instant::now();
+        let left = run_with_deadline(
+            sh("sleep 30 & echo hi"),
+            started + Duration::from_millis(500),
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(left.map(|out| out.text), Ok("hi\n".to_owned()));
     }
 }
