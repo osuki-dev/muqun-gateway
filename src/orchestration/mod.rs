@@ -1,22 +1,22 @@
 //! Goal-driven coordination over the existing task runtime. The coordinator
 //! chooses its own work; execution observations never imply accepted quality.
-mod admission;
+pub(crate) mod admission;
 mod attention;
-mod candidates;
+pub(crate) mod candidates;
 pub(crate) mod events;
-mod handoff;
-mod intake;
+pub(crate) mod handoff;
+pub(crate) mod intake;
 pub(crate) mod kernel;
 mod locks;
-mod quality;
+pub(crate) mod quality;
 pub mod router;
 mod routes;
-mod schedule;
+pub(crate) mod schedule;
 pub(crate) mod settings;
 mod store;
 #[cfg(test)]
 mod tests;
-mod workspace;
+pub(crate) mod workspace;
 
 pub(crate) use admission::apply_worker_pool_defaults;
 use kernel::types::{Gates, Hold, Item, Outgoing, Requirement};

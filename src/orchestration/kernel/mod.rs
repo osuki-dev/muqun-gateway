@@ -4,12 +4,17 @@
 #![allow(dead_code)]
 
 pub(crate) mod decide;
+
 mod executor;
 mod run_loop;
 pub(crate) mod store;
 pub(crate) mod types;
 
 use futures::future::BoxFuture;
+
+/// `kernel::decide(state, input, now_ms)`, as the contract names it.
+#[allow(unused_imports)]
+pub(crate) use decide::decide;
 
 use types::{Action, ActionOutcome, Input};
 

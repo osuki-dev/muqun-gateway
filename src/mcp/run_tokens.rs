@@ -5,6 +5,7 @@
 
 use serde_json::Value;
 
+use super::lineage::Call;
 use super::tokens::{AssistantSession, IssuedToken};
 use crate::orchestration::kernel::types::Role;
 use crate::platform::store::sqlite::{Migration, SqliteStore};
@@ -69,12 +70,11 @@ pub(crate) async fn servers_for_session(
     None
 }
 
-/// The run `session` calls for; `call` is the calling agent session id,
-/// when the host told it.
+/// The run `session` calls for through `call`, if any.
 pub(crate) async fn run_caller(
     _state: &AppState,
     _session: &AssistantSession,
-    _call: Option<&str>,
+    _call: &Call<'_>,
 ) -> Option<RunCaller> {
     None
 }
