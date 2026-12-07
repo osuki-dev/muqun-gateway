@@ -30,7 +30,9 @@ const MAX_GOAL_CHARS: usize = 4_000;
 const MAX_REQUIREMENTS: usize = 20;
 const MAX_REQUIREMENT_CHARS: usize = 1_000;
 const MAX_EVIDENCE_CHARS: usize = 12_000;
-const UNREADABLE: &str = "The review verdict could not be read.";
+/// The summary of a verdict that could not be read; `decide` can tell such a
+/// rejection (no issues to fix) from a real one by it.
+pub(crate) const UNREADABLE: &str = "The review verdict could not be read.";
 
 /// The first usable pool entry that is independent of every author: its
 /// (agent, model) differs from each author's. The same agent on the same
@@ -40,25 +42,19 @@ pub(crate) fn pick_reviewer(
     authors: &[ReviewerSpec],
     health: &[CandidateStatus],
 ) -> ReviewerPick {
-    pick_from(pool, authors, |spec| {
-        health
-            .iter()
-            .find(|status| same_candidate(&status.spec, spec))
-            .is_some_and(usable)
-    })
-}
-
-fn pick_from(
-    pool: &[ReviewerSpec],
-    authors: &[ReviewerSpec],
-    usable: impl Fn(&ReviewerSpec) -> bool,
-) -> ReviewerPick {
     if authors.is_empty() {
         // Nobody is known to have written the work: independence cannot be shown.
         return ReviewerPick::NotIndependent;
     }
+    let usable_spec = |spec: &ReviewerSpec| {
+        let key = super::candidate_key(spec);
+        health
+            .iter()
+            .find(|status| super::candidate_key(&status.spec) == key)
+            .is_some_and(usable)
+    };
     pool.iter()
-        .find(|spec| usable(spec) && authors.iter().all(|author| independent(spec, author)))
+        .find(|spec| usable_spec(spec) && authors.iter().all(|author| independent(spec, author)))
         .map(|spec| ReviewerPick::Independent(spec.clone()))
         .unwrap_or(ReviewerPick::NotIndependent)
 }
@@ -67,10 +63,6 @@ fn pick_from(
 /// know is not usable.
 fn usable(status: &CandidateStatus) -> bool {
     matches!(status.health.as_str(), "healthy" | "ok" | "low")
-}
-
-fn same_candidate(a: &ReviewerSpec, b: &ReviewerSpec) -> bool {
-    super::candidate_key(a) == super::candidate_key(b)
 }
 
 fn norm_agent(spec: &ReviewerSpec) -> String {
@@ -148,11 +140,15 @@ pub(crate) fn parse_review_signed(
     }
     if let Some(nonce) = nonce.map(str::trim).filter(|n| !n.is_empty()) {
         let reply = tail(reply, MAX_REPLY_BYTES);
-        if let Some(verdict) = json_verdict(reply, nonce) {
-            return verdict;
-        }
-        if let Some(verdict) = marker_verdict(reply, nonce) {
-            return verdict;
+        // Every signed verdict is read, JSON (last first) before markers; a
+        // rejection anywhere wins, else the first approval.
+        let mut found = json_verdicts(reply, nonce);
+        found.extend(marker_verdict(reply, nonce));
+        let rejection = found
+            .iter()
+            .position(|v| v.outcome == ReviewOutcome::ChangesRequested);
+        if !found.is_empty() {
+            return found.swap_remove(rejection.unwrap_or(0));
         }
     }
     ReviewVerdict {
@@ -174,10 +170,9 @@ fn tail(text: &str, max: usize) -> &str {
     &text[start..]
 }
 
-/// The verdict objects carrying `nonce`: the last rejection if there is one,
-/// else the last approval.
-fn json_verdict(reply: &str, nonce: &str) -> Option<ReviewVerdict> {
-    let mut found: Vec<ReviewVerdict> = reply
+/// The verdict objects carrying `nonce`, last first.
+fn json_verdicts(reply: &str, nonce: &str) -> Vec<ReviewVerdict> {
+    reply
         .match_indices('{')
         .rev()
         .take(MAX_JSON_ATTEMPTS)
@@ -189,14 +184,7 @@ fn json_verdict(reply: &str, nonce: &str) -> Option<ReviewVerdict> {
             let signed = value.get("nonce").and_then(Value::as_str).map(str::trim) == Some(nonce);
             signed.then(|| verdict_from_value(&value)).flatten()
         })
-        .collect();
-    let rejection = found
-        .iter()
-        .position(|v| v.outcome == ReviewOutcome::ChangesRequested);
-    match rejection {
-        Some(at) => Some(found.swap_remove(at)),
-        None => found.into_iter().next(),
-    }
+        .collect()
 }
 
 fn verdict_from_value(value: &Value) -> Option<ReviewVerdict> {
@@ -675,12 +663,13 @@ mod tests {
         let verdict = parse_review_signed(Some(&structured), &reply, Some(n));
         assert_eq!(verdict.outcome, ReviewOutcome::Pass);
 
-        // Without it, the fenced block beats the markers, and its issues are read.
+        // Without it, the fenced block (unknown fields and all) is read before
+        // the markers: its outcome, summary and issues are the verdict.
         let reply = format!(
-            "{markers}\nFinal answer:\n```json\n{{\"outcome\":\"pass\",\"summary\":\"ok\",\"nonce\":\"{n}\",\"extra\":1,\"issues\":[{{\"severity\":\"low\",\"file\":\"a.rs\",\"line\":3,\"note\":\"nit\"}}]}}\n```\n"
+            "MAO_VERDICT: APPROVED {n}\nFinal answer:\n```json\n{{\"outcome\":\"changes_requested\",\"summary\":\"ok\",\"nonce\":\"{n}\",\"extra\":1,\"issues\":[{{\"severity\":\"low\",\"file\":\"a.rs\",\"line\":3,\"note\":\"nit\"}}]}}\n```\n"
         );
         let verdict = parse_review_signed(None, &reply, Some(n));
-        assert_eq!(verdict.outcome, ReviewOutcome::Pass);
+        assert_eq!(verdict.outcome, ReviewOutcome::ChangesRequested);
         assert_eq!(verdict.issues.len(), 1);
         assert_eq!(verdict.issues[0].line, Some(3));
 
@@ -745,7 +734,10 @@ mod tests {
         let both_json = format!(
             "{{\"outcome\":\"changes_requested\",\"summary\":\"a\",\"nonce\":\"{n}\"}}\n{{\"outcome\":\"pass\",\"summary\":\"b\",\"nonce\":\"{n}\"}}"
         );
-        for reply in [both_markers, both_json] {
+        let pass_json_reject_marker = format!(
+            "{{\"outcome\":\"pass\",\"summary\":\"b\",\"nonce\":\"{n}\"}}\nMAO_VERDICT: CHANGES_REQUESTED {n}"
+        );
+        for reply in [both_markers, both_json, pass_json_reject_marker] {
             let verdict = parse_review_signed(None, &reply, Some(n));
             assert_eq!(verdict.outcome, ReviewOutcome::ChangesRequested);
         }
