@@ -426,7 +426,7 @@ pub(crate) fn test_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 pub(crate) fn asset_test_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = crate::platform::store::test_files_dir().join(format!(
         "herdr-assets-{name}-{}-{}",
         std::process::id(),
         uuid::Uuid::new_v4()

@@ -2229,7 +2229,7 @@ for raw in sys.stdin.buffer:
             eprintln!("python3 missing; skipping");
             return None;
         }
-        let dir = std::env::temp_dir().join(format!("muqun-pi-driver-{}", uuid::Uuid::new_v4()));
+        let dir = crate::test_state_dir().join(format!("muqun-pi-driver-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(dir.join("sessions")).unwrap();
         let binary = dir.join("pi");
         std::fs::write(&binary, FAKE_PI).unwrap();
@@ -2541,7 +2541,7 @@ for raw in sys.stdin.buffer:
     async fn real_pi_idle_exit_and_same_id_context_resume() {
         use std::os::unix::fs::PermissionsExt;
         let root =
-            std::env::temp_dir().join(format!("muqun-pi-idle-live-{}", uuid::Uuid::new_v4()));
+            crate::test_state_dir().join(format!("muqun-pi-idle-live-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join("sessions")).unwrap();
         let extension = root.join("muqun-extension.js");
         std::fs::write(&extension, mapper::EXTENSION_SOURCE).unwrap();
@@ -2663,7 +2663,7 @@ for raw in sys.stdin.buffer:
                 ))
             })
             .collect();
-        let root = std::env::temp_dir().join(format!(
+        let root = crate::test_state_dir().join(format!(
             "muqun-pi-production-profile-{}",
             uuid::Uuid::new_v4()
         ));

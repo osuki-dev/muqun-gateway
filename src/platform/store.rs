@@ -122,6 +122,13 @@ pub(crate) fn test_state_dir() -> std::path::PathBuf {
     test_state::dir()
 }
 
+/// Where a test keeps fixture files the gateway is to treat as the user's
+/// own (outside its state directory); removed when the process exits.
+#[cfg(test)]
+pub(crate) fn test_files_dir() -> std::path::PathBuf {
+    test_state::files_dir()
+}
+
 #[cfg(test)]
 pub(crate) fn state_dir() -> anyhow::Result<std::path::PathBuf> {
     Ok(test_state_dir())

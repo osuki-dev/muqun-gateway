@@ -271,7 +271,7 @@ mod tests {
     use super::*;
 
     fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::test_state_dir().join(format!(
             "muqun-dirs-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()

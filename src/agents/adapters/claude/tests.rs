@@ -49,7 +49,7 @@ fn lines(path: &std::path::Path) -> Vec<Value> {
 async fn listing_starts_nothing_and_sessions_get_launch_mcp_and_model() {
     use std::os::unix::fs::PermissionsExt;
     let directory =
-        std::env::temp_dir().join(format!("muqun-claude-driver-{}", uuid::Uuid::new_v4()));
+        crate::test_state_dir().join(format!("muqun-claude-driver-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&directory).unwrap();
     let fake = directory.join("fake-claude-agent-acp");
     std::fs::write(&fake, FAKE).unwrap();
@@ -330,7 +330,8 @@ async fn real_modes_instruction_question_steer_rename_and_owned_delete() {
     let adapter = std::env::var("CLAUDE_ACP_TEST_ADAPTER").expect("adapter path");
     let cwd = std::env::var("CLAUDE_ACP_TEST_WORKSPACE").expect("workspace");
     let claude = crate::agents::tasks::find_on_path("claude").expect("claude");
-    let store = std::env::temp_dir().join(format!("muqun-claude-owned-{}", uuid::Uuid::new_v4()));
+    let store =
+        crate::test_state_dir().join(format!("muqun-claude-owned-{}", uuid::Uuid::new_v4()));
     let start = || {
         let driver: Arc<ClaudeDriver> = ClaudeDriver::new(
             "node".into(),
@@ -546,7 +547,7 @@ for line in sys.stdin:
 async fn a_scoped_session_restarts_with_its_own_servers_and_an_ordinary_one_with_the_shared() {
     use std::os::unix::fs::PermissionsExt;
     let directory =
-        std::env::temp_dir().join(format!("muqun-claude-scoped-{}", uuid::Uuid::new_v4()));
+        crate::test_state_dir().join(format!("muqun-claude-scoped-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&directory).unwrap();
     let fake = directory.join("fake-claude-agent-acp");
     std::fs::write(&fake, RESUMING).unwrap();

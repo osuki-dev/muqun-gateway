@@ -8,36 +8,51 @@
 //! the owner holds a lock on a mark inside its directory for as long as it
 //! lives, and the kernel lets go of that lock however the process ends.
 //! Directories without the mark are never swept.
+//!
+//! A second directory, [`files_dir`], holds fixture files a test hands the
+//! gateway as the user's own: those must not lie under the state directory,
+//! whose files the gateway refuses to serve. It ends the same way.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 const PREFIX: &str = "muqun-gateway-test-state-";
+const FILES_PREFIX: &str = "muqun-gateway-test-files-";
 const OWNER_MARK: &str = ".owner.lock";
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
+static FILES_DIR: OnceLock<PathBuf> = OnceLock::new();
 static OWNER_PID: OnceLock<u32> = OnceLock::new();
+static AT_EXIT: std::sync::Once = std::sync::Once::new();
 #[cfg(unix)]
-static OWNER_LOCK: OnceLock<std::fs::File> = OnceLock::new();
+static OWNER_LOCKS: std::sync::Mutex<Vec<std::fs::File>> = std::sync::Mutex::new(Vec::new());
 
 /// This process's state directory, created on first use.
 pub(crate) fn dir() -> PathBuf {
-    DIR.get_or_init(create).clone()
+    DIR.get_or_init(|| create(PREFIX)).clone()
 }
 
-fn create() -> PathBuf {
+/// This process's directory for fixture files outside the state directory,
+/// created on first use.
+pub(crate) fn files_dir() -> PathBuf {
+    FILES_DIR.get_or_init(|| create(FILES_PREFIX)).clone()
+}
+
+fn create(prefix: &str) -> PathBuf {
     let base = std::env::temp_dir();
     sweep(&base);
     let pid = std::process::id();
-    let dir = base.join(format!("{PREFIX}{pid}-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).expect("failed to create the test state directory");
+    let dir = base.join(format!("{prefix}{pid}-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("failed to create a test directory");
     let _ = OWNER_PID.set(pid);
     hold(&dir);
-    #[cfg(unix)]
-    // SAFETY: registers a plain function with no captured state.
-    unsafe {
-        libc::atexit(remove_at_exit);
-    }
+    AT_EXIT.call_once(|| {
+        #[cfg(unix)]
+        // SAFETY: registers a plain function with no captured state.
+        unsafe {
+            libc::atexit(remove_at_exit);
+        }
+    });
     dir
 }
 
@@ -55,7 +70,10 @@ fn hold(dir: &Path) {
         return;
     }
     if std::fs::rename(&staging, dir.join(OWNER_MARK)).is_ok() {
-        let _ = OWNER_LOCK.set(file);
+        OWNER_LOCKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(file);
     }
 }
 
@@ -70,7 +88,9 @@ fn sweep(base: &Path) {
         return;
     };
     for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with(PREFIX)
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with(PREFIX) || name.starts_with(FILES_PREFIX))
             || !entry.file_type().is_ok_and(|kind| kind.is_dir())
         {
             continue;
@@ -96,7 +116,7 @@ extern "C" fn remove_at_exit() {
         if OWNER_PID.get() != Some(&std::process::id()) {
             return;
         }
-        if let Some(dir) = DIR.get() {
+        for dir in [DIR.get(), FILES_DIR.get()].into_iter().flatten() {
             // A store thread may still be writing as the process ends.
             for _ in 0..2 {
                 if std::fs::remove_dir_all(dir).is_ok() || !dir.exists() {

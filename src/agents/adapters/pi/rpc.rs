@@ -1250,7 +1250,7 @@ for raw in sys.stdin.buffer:
             eprintln!("python3 missing; skipping");
             return None;
         }
-        let dir = std::env::temp_dir().join(format!("muqun-pi-rpc-{}", uuid::Uuid::new_v4()));
+        let dir = crate::test_state_dir().join(format!("muqun-pi-rpc-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let dir = std::fs::canonicalize(&dir).unwrap();
         let binary = dir.join("pi");
