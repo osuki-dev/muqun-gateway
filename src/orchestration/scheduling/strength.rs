@@ -13,7 +13,8 @@ use super::{ChangedPath, ReviewLevel, ReviewStrength, StrictReason, REVIEW_STREN
 /// Prose files that are documentation under a `docs`/`doc` directory or with a
 /// well-known documentation name. Any other Markdown file may be read by an agent
 /// (`notes.md`) and is not documentation.
-const PROSE_EXTENSIONS: &[&str] = &["md", "mdx", "rst", "adoc"];
+/// `mdx` is not here: a docs build runs it as code.
+const PROSE_EXTENSIONS: &[&str] = &["md", "rst", "adoc"];
 /// Text files are often build inputs (`requirements.txt`, `CMakeLists.txt`, even under
 /// `docs/`), so they are documentation only with a well-known documentation name.
 const TEXT_EXTENSIONS: &[&str] = &["txt"];
@@ -54,12 +55,6 @@ const AGENT_EXTENSIONS: &[&str] = &["mdc"];
 const PERMISSION_WORDS: &[&str] = &[
     "auth",
     "authz",
-    "authentication",
-    "authorization",
-    "oauth",
-    "password",
-    "passwd",
-    "jwt",
     "permission",
     "permissions",
     "acl",
@@ -73,7 +68,19 @@ const PERMISSION_WORDS: &[&str] = &[
     "policy",
     "security",
 ];
-const MIGRATION_WORDS: &[&str] = &["migration", "migrations", "migrate", "schema"];
+/// Permission stems: a path word that starts with one is strict (`oauth2`, `passwords`,
+/// `authorize`, `jwtauth`), while `author` and `authority` are not.
+const PERMISSION_STEMS: &[&str] = &[
+    "authenticat",
+    "authoriz",
+    "oauth",
+    "password",
+    "passwd",
+    "jwt",
+];
+const MIGRATION_WORDS: &[&str] = &["migration", "migrations", "schema"];
+/// Migration stems, matched like `PERMISSION_STEMS` (`migrate`, `migrator`; not `immigrate`).
+const MIGRATION_STEMS: &[&str] = &["migrat"];
 const MONEY_WORDS: &[&str] = &[
     "billing", "payment", "payments", "invoice", "invoices", "price", "pricing", "refund",
     "refunds", "wallet", "currency", "credit", "credits",
@@ -181,16 +188,17 @@ fn is_docs(path: &str) -> bool {
 fn strict_reasons(path: &str) -> Vec<StrictReason> {
     let words = words(path);
     let has = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
+    let has_stem = |stems: &[&str]| words.iter().any(|w| stems.iter().any(|s| w.starts_with(s)));
     let sql = path
         .rsplit('/')
         .next()
         .and_then(|name| name.rsplit_once('.'))
         .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("sql"));
     let mut out = Vec::new();
-    if has(PERMISSION_WORDS) {
+    if has(PERMISSION_WORDS) || has_stem(PERMISSION_STEMS) {
         out.push(StrictReason::Permissions);
     }
-    if sql || has(MIGRATION_WORDS) {
+    if sql || has(MIGRATION_WORDS) || has_stem(MIGRATION_STEMS) {
         out.push(StrictReason::Migrations);
     }
     if has(MONEY_WORDS) {
@@ -228,7 +236,9 @@ fn words(path: &str) -> Vec<String> {
 /// it). Output that is broken anywhere (cut at either end, a missing final NUL, a count
 /// that is not a number, a rename without its new path) is `None`, which
 /// `classify_or_strict` turns into `Strict`: dropping only the broken record could
-/// leave a docs-only list and skip review.
+/// leave a docs-only list and skip review. The parser cannot see a cut that falls on a
+/// record boundary, so a caller whose output was capped, or whose git call failed, must
+/// pass `None` to `classify_or_strict` and never parse partial text.
 pub(crate) fn parse_numstat_z(out: &str) -> Option<Vec<ChangedPath>> {
     let out = out.trim_end_matches(['\n', '\r']);
     if out.is_empty() {
@@ -279,23 +289,28 @@ fn count(field: &str) -> Option<Option<u32>> {
 /// `(CREATE|ALTER|DROP)\s+(TABLE|INDEX)\b`, case-insensitive, over the added lines
 /// joined by newlines (so a statement split across lines still counts). Like the
 /// pattern, there is no word boundary before the verb. Widened, since it only adds
-/// review: up to two modifier words may sit between verb and noun
-/// (`CREATE GLOBAL TEMPORARY TABLE`), and a string continuation (backslash at the end
-/// of a line) or a literal `\n` / `\t` escape counts as whitespace, so SQL inside a Rust
-/// string literal is still found. Comments between the words are not handled.
+/// review: up to two modifiers may sit between verb and noun
+/// (`CREATE GLOBAL TEMPORARY TABLE`, `CREATE OR REPLACE TEMP TABLE`), and a string
+/// continuation (backslash at the end of a line, LF or CRLF) or a literal `\n` / `\t`
+/// escape counts as whitespace, so SQL inside a Rust string literal is still found.
+/// Comments between the words are not handled.
 pub(crate) fn has_schema_statement<'a>(added_lines: impl IntoIterator<Item = &'a str>) -> bool {
-    const MODIFIERS: &[&str] = &[
-        "unique",
-        "temp",
-        "temporary",
-        "virtual",
-        "global",
-        "local",
-        "clustered",
-        "nonclustered",
-        "fulltext",
-        "spatial",
-        "unlogged",
+    const MODIFIERS: &[&[&str]] = &[
+        &["or", "replace"],
+        &["unique"],
+        &["temp"],
+        &["temporary"],
+        &["virtual"],
+        &["global"],
+        &["local"],
+        &["clustered"],
+        &["nonclustered"],
+        &["fulltext"],
+        &["spatial"],
+        &["unlogged"],
+        &["foreign"],
+        &["external"],
+        &["transient"],
     ];
     let mut text = String::new();
     for line in added_lines {
@@ -304,6 +319,7 @@ pub(crate) fn has_schema_statement<'a>(added_lines: impl IntoIterator<Item = &'a
     }
     text.make_ascii_lowercase();
     let text = text
+        .replace("\\\r\n", " ")
         .replace("\\\n", " ")
         .replace("\\n", " ")
         .replace("\\t", " ");
@@ -313,7 +329,10 @@ pub(crate) fn has_schema_statement<'a>(added_lines: impl IntoIterator<Item = &'a
                 return false;
             };
             for _ in 0..2 {
-                match MODIFIERS.iter().find_map(|m| after_word(object, m)) {
+                let modifier = MODIFIERS
+                    .iter()
+                    .find_map(|words| words.iter().try_fold(object, |t, w| after_word(t, w)));
+                match modifier {
                     Some(rest) => object = rest,
                     None => break,
                 }
@@ -486,17 +505,28 @@ mod tests {
         assert!(has_schema_statement([
             "CREATE GLOBAL TEMPORARY TABLE t (a int);"
         ]));
-        assert!(!has_schema_statement([
-            "CREATE GLOBAL TEMPORARY UNLOGGED TABLE t;"
+        assert!(has_schema_statement([
+            "    \"CREATE OR REPLACE \\\r",
+            "     TEMP TABLE t (id INT)\";"
         ]));
+        // The stems added after the plan match as prefixes; the plan's words stay whole.
         for (path, reason) in [
             ("src/authentication/mod.rs", Some(StrictReason::Permissions)),
             ("src/api/oauth_callback.rs", Some(StrictReason::Permissions)),
+            ("src/oauth2/client.rs", Some(StrictReason::Permissions)),
+            ("src/authenticate.rs", Some(StrictReason::Permissions)),
+            ("src/authorize.rs", Some(StrictReason::Permissions)),
+            ("src/user/passwords.rs", Some(StrictReason::Permissions)),
+            ("src/JWTAuth.ts", Some(StrictReason::Permissions)),
             (
                 "src/login/passwordReset.ts",
                 Some(StrictReason::Permissions),
             ),
             ("db/migrate/0001_users.rb", Some(StrictReason::Migrations)),
+            ("src/store/migrations.rs", Some(StrictReason::Migrations)),
+            ("src/author.rs", None),
+            ("src/authority.rs", None),
+            ("src/immigrate.rs", None),
             ("src/session/mod.rs", None),
         ] {
             assert_eq!(
@@ -574,6 +604,7 @@ mod tests {
             ("docs/requirements.txt", false),
             ("docs/CMakeLists.txt", false),
             ("docs/robots.txt", false),
+            ("docs/x.mdx", false),
             ("docs/guide.md", true),
             ("doc/intro.rst", true),
             ("docs/README.txt", true),
