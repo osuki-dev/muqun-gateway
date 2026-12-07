@@ -30,8 +30,16 @@ pub(super) fn is_hidden_sidebar_session(
     s: &UiState,
     info: &muqun_gateway::agents::AgentSessionInfo,
 ) -> bool {
-    s.is_subagent_session(info) || s.orchestration.is_internal_child_session(&info.asid.0)
+    s.is_subagent_session(info) || s.is_run_child_session(&info.asid.0)
 }
+
+type Session = muqun_gateway::agents::AgentSessionInfo;
+/// Grouped sessions by their main session's `(computer, asid)`; each child
+/// with the computer it runs on.
+type Children = HashMap<(String, String), Vec<(String, Session)>>;
+
+/// The key the "Delegated" group keeps its expand/collapse choice under.
+const DELEGATED: (&str, &str) = ("*", "delegated");
 
 struct SidebarPass<'a> {
     index: super::session_lineage::LineageIndex<'a>,
@@ -39,29 +47,38 @@ struct SidebarPass<'a> {
     recent_sessions: Option<Vec<(String, &'a muqun_gateway::agents::AgentSessionInfo)>>,
     by_id: HashMap<&'a str, (String, &'a muqun_gateway::agents::AgentSessionInfo)>,
     selected_root: Option<&'a str>,
-    children_by_root: HashMap<(String, String), Vec<muqun_gateway::agents::AgentSessionInfo>>,
+    children_by_root: Children,
+    /// Grouped sessions whose main session is not in the list.
+    delegated: Vec<(String, Session)>,
     now: u64,
 }
 
 impl<'a> SidebarPass<'a> {
-    fn new(s: &'a UiState, with_children: bool) -> Self {
+    fn new(s: &'a UiState) -> Self {
         let now = now_ms();
         let index = super::session_lineage::LineageIndex::new(s);
         let all_sessions = index.sidebar_sessions();
         let mut by_id = HashMap::with_capacity(all_sessions.len());
+        let mut top = std::collections::HashSet::with_capacity(all_sessions.len());
         for (computer, info) in &all_sessions {
             by_id
                 .entry(info.asid.0.as_str())
                 .or_insert_with(|| (computer.clone(), *info));
+            top.insert((computer.clone(), info.asid.0.clone()));
         }
         let selected_root = s.selected.as_deref().and_then(|id| index.sidebar_root(id));
-        let recent_sessions = (!s.sidebar_all_sessions)
-            .then(|| recent_sessions_from(s, &index, all_sessions.clone(), selected_root, now));
-        let children_by_root = if with_children {
-            index.children_by_root()
-        } else {
-            HashMap::new()
-        };
+        let children_by_root = index.children_by_root();
+        let delegated = index.delegated(&top);
+        let recent_sessions = (!s.sidebar_all_sessions).then(|| {
+            recent_sessions_from(
+                s,
+                &index,
+                &children_by_root,
+                all_sessions.clone(),
+                selected_root,
+                now,
+            )
+        });
         Self {
             index,
             all_sessions,
@@ -69,6 +86,7 @@ impl<'a> SidebarPass<'a> {
             by_id,
             selected_root,
             children_by_root,
+            delegated,
             now,
         }
     }
@@ -80,6 +98,7 @@ impl<'a> SidebarPass<'a> {
             recent_sessions_from(
                 s,
                 &self.index,
+                &self.children_by_root,
                 self.all_sessions.clone(),
                 self.selected_root,
                 self.now,
@@ -95,32 +114,49 @@ fn recent_sessions(
     let index = super::session_lineage::LineageIndex::new(s);
     let sessions = index.sidebar_sessions();
     let selected_root = s.selected.as_deref().and_then(|id| index.sidebar_root(id));
-    recent_sessions_from(s, &index, sessions, selected_root, now)
+    let children = index.children_by_root();
+    recent_sessions_from(s, &index, &children, sessions, selected_root, now)
 }
 
+/// A main session's activity time: its own, or its newest grouped child's.
+fn group_updated(children: &Children, computer: &str, info: &Session) -> u64 {
+    children
+        .get(&(computer.to_string(), info.asid.0.clone()))
+        .into_iter()
+        .flatten()
+        .map(|(_, child)| child.updated_ms)
+        .fold(info.updated_ms, u64::max)
+}
+
+/// Main sessions only (grouped children never take a place of their own),
+/// newest activity first, a child's activity counting for its main session.
 fn recent_sessions_from<'a>(
     s: &'a UiState,
     index: &super::session_lineage::LineageIndex<'a>,
+    children: &Children,
     mut sessions: Vec<(String, &'a muqun_gateway::agents::AgentSessionInfo)>,
     selected_root: Option<&'a str>,
     now: u64,
 ) -> Vec<(String, &'a muqun_gateway::agents::AgentSessionInfo)> {
     let last_seen = |(computer, info): &(String, &muqun_gateway::agents::AgentSessionInfo)| {
-        info.updated_ms.max(info.time_viewed.unwrap_or(0)).max(
-            s.sidebar_opened
-                .get(&format!("{computer}:{}", info.asid.0))
-                .copied()
-                .unwrap_or(0),
-        )
+        group_updated(children, computer, info)
+            .max(info.time_viewed.unwrap_or(0))
+            .max(
+                s.sidebar_opened
+                    .get(&format!("{computer}:{}", info.asid.0))
+                    .copied()
+                    .unwrap_or(0),
+            )
     };
     // Sort strictly by actual session activity (`updated_ms`), never by
     // `time_viewed` or `sidebar_opened`, so hovering split tiles or clicking
     // a sidebar row only moves the highlight and never reorders the list.
-    sessions.sort_by(|(ca, a), (cb, b)| {
-        b.updated_ms
-            .cmp(&a.updated_ms)
-            .then_with(|| a.asid.0.cmp(&b.asid.0))
-            .then_with(|| ca.cmp(cb))
+    sessions.sort_by_cached_key(|(computer, info)| {
+        (
+            std::cmp::Reverse(group_updated(children, computer, info)),
+            info.asid.0.clone(),
+            computer.clone(),
+        )
     });
     let active_comp = s.active_session_computer();
     let open_tile_roots: std::collections::HashSet<(String, String)> = s
@@ -133,14 +169,15 @@ fn recent_sessions_from<'a>(
             Some((s.tile_computer(i), root))
         })
         .collect();
-    let active_roots: std::collections::HashSet<(String, String)> = sessions
+    let busy = |computer: &str, info: &Session| {
+        matches!(
+            s.activity_on(computer, info),
+            Activity::Working | Activity::NeedsYou
+        )
+    };
+    let mut active_roots: std::collections::HashSet<(String, String)> = sessions
         .iter()
-        .filter(|(computer, info)| {
-            matches!(
-                s.activity_on(computer, info),
-                Activity::Working | Activity::NeedsYou
-            )
-        })
+        .filter(|(computer, info)| busy(computer, info))
         .map(|(computer, info)| {
             let root = index
                 .sidebar_root(&info.asid.0)
@@ -149,6 +186,12 @@ fn recent_sessions_from<'a>(
             (computer.clone(), root)
         })
         .collect();
+    active_roots.extend(
+        children
+            .iter()
+            .filter(|(_, list)| list.iter().any(|(c, child)| busy(c, child)))
+            .map(|(key, _)| key.clone()),
+    );
     let mut ordinary = 0;
     sessions.retain(|entry| {
         let (computer, info) = entry;
@@ -256,11 +299,7 @@ fn scope<'a>(s: &'a UiState, pass: &SidebarPass<'a>, k: &Kit, layer: &mut Vec<El
     } else {
         "Recent sessions"
     });
-    let count = if s.sidebar_all_sessions {
-        pass.all_sessions.len()
-    } else {
-        pass.recent(s).len()
-    };
+    let count = session_count(s, pass);
     let trigger = k
         .interactive(
             rune::row()
@@ -330,6 +369,15 @@ fn scope<'a>(s: &'a UiState, pass: &SidebarPass<'a>, k: &Kit, layer: &mut Vec<El
     rune::row().w_full().center_y().child(menu.build(k, layer))
 }
 
+/// The number beside "Recent sessions"/"All sessions": main sessions only.
+fn session_count(s: &UiState, pass: &SidebarPass<'_>) -> usize {
+    if s.sidebar_all_sessions {
+        pass.all_sessions.len()
+    } else {
+        pass.recent(s).len()
+    }
+}
+
 fn project_label(language: crate::config::Language, p: &Project) -> String {
     if p.is_no_folder() {
         super::copy::tr(language, "No folder")
@@ -345,6 +393,7 @@ fn tree_rows(
     s: &UiState,
     all: &[Project],
     by_id: &HashMap<&str, (String, &muqun_gateway::agents::AgentSessionInfo)>,
+    children: &Children,
 ) -> Vec<TreeRow> {
     let query = s.search.text.trim().to_lowercase();
     flatten(
@@ -364,7 +413,23 @@ fn tree_rows(
                 PER_PROJECT
             },
         },
-        |asid| by_id.get(asid).map(|(_, info)| title_of(info)),
+        // A search finds a main session by its grouped children's titles too.
+        |asid| {
+            by_id.get(asid).map(|(computer, info)| {
+                let mut title = title_of(info);
+                if !query.is_empty() {
+                    for (_, child) in children
+                        .get(&(computer.clone(), asid.to_string()))
+                        .into_iter()
+                        .flatten()
+                    {
+                        title.push('\n');
+                        title.push_str(&title_of(child));
+                    }
+                }
+                title
+            })
+        },
     )
 }
 
@@ -376,14 +441,19 @@ pub fn listed(s: &UiState) -> Vec<String> {
             .map(|(_, i)| i.asid.0.clone())
             .collect();
     }
-    let pass = SidebarPass::new(s, false);
-    tree_rows(s, &projects_with(s, &pass), &pass.by_id)
-        .into_iter()
-        .filter_map(|row| match row {
-            TreeRow::Session { asid, .. } => Some(asid),
-            _ => None,
-        })
-        .collect()
+    let pass = SidebarPass::new(s);
+    tree_rows(
+        s,
+        &projects_with(s, &pass),
+        &pass.by_id,
+        &pass.children_by_root,
+    )
+    .into_iter()
+    .filter_map(|row| match row {
+        TreeRow::Session { asid, .. } => Some(asid),
+        _ => None,
+    })
+    .collect()
 }
 
 fn tree<'a>(
@@ -399,11 +469,12 @@ fn tree<'a>(
         for (computer, info) in recent {
             push_session_group(s, pass, k, layer, &mut out, &computer, info);
         }
+        push_delegated_group(s, pass, k, &mut out);
         return (out, has_listed);
     }
     let all = projects_with(s, pass);
     let by_id: HashMap<&str, &Project> = all.iter().map(|p| (p.id.as_str(), p)).collect();
-    let rows = tree_rows(s, &all, &pass.by_id);
+    let rows = tree_rows(s, &all, &pass.by_id, &pass.children_by_root);
     let has_listed = rows.iter().any(|r| matches!(r, TreeRow::Session { .. }));
     let mut out = Vec::with_capacity(rows.len());
     for (i, row) in rows.into_iter().enumerate() {
@@ -473,6 +544,7 @@ fn tree<'a>(
             }
         }
     }
+    push_delegated_group(s, pass, k, &mut out);
     (out, has_listed)
 }
 
@@ -762,7 +834,7 @@ fn avatar_with_state(
 fn child_role_label(
     s: &UiState,
     pass: &SidebarPass<'_>,
-    child: &muqun_gateway::agents::AgentSessionInfo,
+    child: &Session,
     language: crate::config::Language,
 ) -> String {
     let cid = child.asid.0.as_str();
@@ -781,11 +853,15 @@ fn child_role_label(
     s.agent_name(&child.agent_id)
 }
 
+/// Whether a group shows its children. The person's own choice wins;
+/// otherwise a group opens while it holds the open session, while a child
+/// needs the person (`needs_you`), or while a search matches a child.
+/// Working children alone leave it closed: the row's badge says so.
 fn is_group_expanded_with_root(
     s: &UiState,
     computer: &str,
     root_asid: &str,
-    has_working_child: bool,
+    needs_you: bool,
     selected_root: Option<&str>,
 ) -> bool {
     let key = format!("{computer}:{root_asid}");
@@ -799,8 +875,47 @@ fn is_group_expanded_with_root(
         && s.selected
             .as_deref()
             .is_some_and(|sel| sel != root_asid && selected_root == Some(root_asid));
-    let live_on_computer = computer == s.current_computer() || s.has_any_open_session_on(computer);
-    viewing_child || (live_on_computer && has_working_child)
+    viewing_child || needs_you
+}
+
+/// How many children work (or wait on the person), and whether any needs
+/// the person or matches the search: what opens a group by itself.
+fn children_state(
+    s: &UiState,
+    pass: &SidebarPass<'_>,
+    children: &[(String, Session)],
+) -> (usize, bool) {
+    let query = s.search.text.trim().to_lowercase();
+    let mut working = 0;
+    let mut opens = false;
+    for (comp, child) in children {
+        let activity = s.activity_on(comp, child);
+        if matches!(activity, Activity::Working | Activity::NeedsYou) {
+            working += 1;
+        }
+        opens |= activity == Activity::NeedsYou
+            || pass.index.child_needs_you(&child.asid.0)
+            || (!query.is_empty() && title_of(child).to_lowercase().contains(&query));
+    }
+    (working, opens)
+}
+
+/// A main session's children, how many work, and whether the group is open.
+fn group<'p>(
+    s: &UiState,
+    pass: &'p SidebarPass<'_>,
+    computer: &str,
+    asid: &str,
+) -> (&'p [(String, Session)], usize, bool) {
+    let children = pass
+        .children_by_root
+        .get(&(computer.to_string(), asid.to_string()))
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let (working, opens) = children_state(s, pass, children);
+    let expanded = !children.is_empty()
+        && is_group_expanded_with_root(s, computer, asid, opens, pass.selected_root);
+    (children, working, expanded)
 }
 
 fn push_session_group<'a>(
@@ -813,22 +928,7 @@ fn push_session_group<'a>(
     info: &muqun_gateway::agents::AgentSessionInfo,
 ) {
     let asid = info.asid.0.as_str();
-    let empty = Vec::new();
-    let children = pass
-        .children_by_root
-        .get(&(computer.to_string(), asid.to_string()))
-        .unwrap_or(&empty);
-    let working_children = children
-        .iter()
-        .filter(|c| {
-            matches!(
-                s.activity_on(computer, c),
-                Activity::Working | Activity::NeedsYou
-            )
-        })
-        .count();
-    let expanded = !children.is_empty()
-        && is_group_expanded_with_root(s, computer, asid, working_children > 0, pass.selected_root);
+    let (children, working_children, expanded) = group(s, pass, computer, asid);
     out.push(session_row(
         s,
         pass,
@@ -841,50 +941,210 @@ fn push_session_group<'a>(
         expanded,
     ));
     if expanded {
-        out.push(session_children_block(s, pass, k, computer, asid, children));
+        out.push(session_children_block(
+            s,
+            pass,
+            k,
+            Some(computer),
+            &if computer == s.current_computer() {
+                asid.to_string()
+            } else {
+                format!("{computer}-{asid}")
+            },
+            children,
+        ));
     }
 }
 
+/// The grouped sessions whose main session is not in the list, as the
+/// "Delegated" group lists them: the recent list keeps the recent or busy
+/// ones, a search the ones whose title matches.
+fn delegated_members(s: &UiState, pass: &SidebarPass<'_>) -> Vec<(String, Session)> {
+    let query = s.search.text.trim().to_lowercase();
+    pass.delegated
+        .iter()
+        .filter(|(comp, info)| {
+            if !query.is_empty() {
+                title_of(info).to_lowercase().contains(&query)
+            } else if s.sidebar_all_sessions {
+                true
+            } else {
+                pass.now.saturating_sub(info.updated_ms) <= RECENT_AGE_MS
+                    || pass.index.child_needs_you(&info.asid.0)
+                    || matches!(
+                        s.activity_on(comp, info),
+                        Activity::Working | Activity::NeedsYou
+                    )
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+/// The grouped sessions whose main session is not in the list, under one
+/// group at the end, collapsed unless one of them needs the person.
+fn push_delegated_group(s: &UiState, pass: &SidebarPass<'_>, k: &Kit, out: &mut Vec<El>) {
+    let members = delegated_members(s, pass);
+    if members.is_empty() {
+        return;
+    }
+    let (working, opens) = children_state(s, pass, &members);
+    let (key_comp, key_root) = DELEGATED;
+    let viewing = s.mode == Mode::Session
+        && members.iter().any(|(comp, info)| {
+            *comp == s.active_session_computer() && s.selected.as_deref() == Some(&info.asid.0)
+        });
+    let expanded = is_group_expanded_with_root(s, key_comp, key_root, opens || viewing, None);
+    let language = s.cfg.general.language;
+    let title = super::copy::tr(language, "Delegated");
+    let accent = working > 0;
+    let header = k
+        .interactive(
+            rune::row()
+                .key("session-group-delegated")
+                .w_full()
+                .h(30.0)
+                .px(10.0)
+                .gap(6.0)
+                .mt(6.0)
+                .center_y()
+                .radius(k.radius.md)
+                .role("button")
+                .label(title.clone())
+                .child(
+                    rune::text(title)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    rune::row()
+                        .h(16.0)
+                        .px(5.5)
+                        .center()
+                        .radius(k.radius.sm)
+                        .fill(if accent {
+                            k.c.bg_accent.alpha(if s.dark { 0.20 } else { 0.12 })
+                        } else {
+                            k.c.text_base.alpha(0.08)
+                        })
+                        .child(
+                            rune::text(members.len().to_string())
+                                .font(k.ty.caption())
+                                .color(if accent {
+                                    k.c.text_accent
+                                } else {
+                                    k.c.text_faint
+                                }),
+                        ),
+                )
+                .child(super::art::directional_arrow(
+                    s,
+                    k,
+                    9.0,
+                    if expanded {
+                        std::f32::consts::FRAC_PI_2
+                    } else {
+                        0.0
+                    },
+                    k.c.text_faint,
+                )),
+        )
+        .on_press(move |s: &mut UiState| s.toggle_session_group(key_comp, key_root, expanded));
+    out.push(header);
+    if expanded {
+        out.push(session_children_block(
+            s,
+            pass,
+            k,
+            None,
+            "delegated",
+            &members,
+        ));
+    }
+}
+
+/// A main session's group as the sidebar draws it: each child's computer,
+/// session and role label, and whether the group is open.
+#[cfg(test)]
+pub(super) fn group_of(
+    s: &UiState,
+    computer: &str,
+    root: &str,
+) -> (Vec<(String, String, String)>, bool) {
+    let pass = SidebarPass::new(s);
+    let (children, _, expanded) = group(s, &pass, computer, root);
+    let rows = children
+        .iter()
+        .map(|(comp, child)| {
+            (
+                comp.clone(),
+                child.asid.0.clone(),
+                child_role_label(s, &pass, child, s.cfg.general.language),
+            )
+        })
+        .collect();
+    (rows, expanded)
+}
+
+/// The "Delegated" group's members and the number the sidebar's scope shows.
+#[cfg(test)]
+pub(super) fn delegated_and_count(s: &UiState) -> (Vec<(String, String)>, usize) {
+    let pass = SidebarPass::new(s);
+    let members = delegated_members(s, &pass)
+        .iter()
+        .map(|(comp, info)| (comp.clone(), info.asid.0.clone()))
+        .collect();
+    (members, session_count(s, &pass))
+}
+
+/// The rows of a group's children. `computer` is the main session's; a child
+/// on another computer names it, as does any child of the "Delegated" group
+/// (`None`) while the sidebar shows all computers.
 fn session_children_block(
     s: &UiState,
     pass: &SidebarPass<'_>,
     k: &Kit,
-    computer: &str,
-    root_asid: &str,
-    children: &[muqun_gateway::agents::AgentSessionInfo],
+    computer: Option<&str>,
+    key: &str,
+    children: &[(String, Session)],
 ) -> El {
-    let is_active_computer = computer == s.current_computer();
-    let is_focused_computer = computer == s.active_session_computer();
     let language = s.cfg.general.language;
     let look = s.look();
     let [accent, _, _] = look.highlight_colors(k);
     let now = pass.now;
+    let all_scope = s.sidebar_computer() == "all";
     let mut list = rune::col()
-        .key(format!("session-children-list-{computer}-{root_asid}"))
+        .key(format!("session-children-list-{key}"))
         .grow(1.0)
         .min_w(0.0)
         .pl(8.0)
         .gap(2.0);
 
-    for child in children.iter().take(16) {
+    for (child_comp, child) in children.iter().take(16) {
         let cid = child.asid.0.clone();
-        let activity = s.activity_on(computer, child);
-        let selected = is_focused_computer
+        let activity = s.activity_on(child_comp, child);
+        let selected = *child_comp == s.active_session_computer()
             && s.mode == Mode::Session
             && s.selected.as_deref() == Some(cid.as_str());
-        let role = child_role_label(s, pass, child, language);
+        let mut role = child_role_label(s, pass, child, language);
+        if computer.map_or(all_scope, |c| c != child_comp) {
+            role = format!("{role} · {}", s.computer_short_name(child_comp));
+        }
         let right_meta = if matches!(activity, Activity::Working | Activity::NeedsYou) {
             role
         } else {
             format!("{role} · {}", ago(child.updated_ms, now, language))
         };
-        let comp = computer.to_string();
+        let comp = child_comp.clone();
         let cid_click = cid.clone();
         let item = rune::row()
-            .key(if is_active_computer {
+            .key(if *child_comp == s.current_computer() {
                 format!("session-child-{cid}")
             } else {
-                format!("session-child-{computer}-{cid}")
+                format!("session-child-{child_comp}-{cid}")
             })
             .w_full()
             .h(34.0)
@@ -932,11 +1192,7 @@ fn session_children_block(
     }
 
     rune::row()
-        .key(if is_active_computer {
-            format!("session-children-{root_asid}")
-        } else {
-            format!("session-children-{computer}-{root_asid}")
-        })
+        .key(format!("session-children-{key}"))
         .w_full()
         .pl(20.0)
         .pr(4.0)
@@ -1320,7 +1576,7 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
 pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     let language = s.cfg.general.language;
     let titles = super::search::titles_shown(s);
-    let pass = SidebarPass::new(s, titles);
+    let pass = SidebarPass::new(s);
     let header_box = rune::col()
         .key("sidebar-header-box")
         .w_full()
@@ -2287,17 +2543,17 @@ mod tests {
 
         // Top-level navigation stays strictly at root-lead, while children group under root-lead.
         assert_eq!(listed(&s), vec!["root-lead"]);
-        let children = s.children_of_root_session("local", "root-lead");
-        assert_eq!(children.len(), 2);
-        assert_eq!(children[0].asid.0, "worker-1");
-        assert_eq!(children[1].asid.0, "reviewer-1");
+        let (children, expanded) = group_of(&s, "local", "root-lead");
+        let ids: Vec<_> = children.iter().map(|(_, id, _)| id.as_str()).collect();
+        assert_eq!(ids, vec!["worker-1", "reviewer-1"]);
 
-        // Auto-expanded while worker-1 is Busy; collapsible via toggle_session_group.
-        assert!(s.is_session_group_expanded("local", "root-lead", true));
-        s.toggle_session_group("local", "root-lead", true);
-        assert!(!s.is_session_group_expanded("local", "root-lead", true));
+        // A working child alone leaves the group collapsed (its badge says
+        // so); the person's toggle opens and closes it.
+        assert!(!expanded);
         s.toggle_session_group("local", "root-lead", false);
-        assert!(s.is_session_group_expanded("local", "root-lead", false));
+        assert!(group_of(&s, "local", "root-lead").1);
+        s.toggle_session_group("local", "root-lead", true);
+        assert!(!group_of(&s, "local", "root-lead").1);
     }
 
     #[test]
@@ -2333,6 +2589,7 @@ mod tests {
         s.open_in_tile("worker-1");
         s.focus_tile(0);
         s.mode = Mode::Session;
+        s.toggle_session_group("local", "root-lead", false);
 
         let mut rt = Runtime::new(s, crate::ui::view, (1400.0, 900.0), Env::new(true, 1.0));
         for _ in 0..60 {
