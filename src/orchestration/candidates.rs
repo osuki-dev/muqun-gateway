@@ -14,6 +14,9 @@ pub struct CandidateStatus {
     /// Live minimum remaining quota percentage `[0, 100]` when reported by `account_limits`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remaining_pct: Option<u8>,
+    /// When an exhausted candidate's quota window resets, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at_ms: Option<u64>,
 }
 
 fn candidate_agent_key(spec: &ReviewerSpec) -> String {
@@ -308,6 +311,7 @@ async fn probe_specs(
                 health: "healthy".into(),
                 reason: None,
                 remaining_pct,
+                resets_at_ms: None,
             }),
             Err((reason, _)) => {
                 let health = if reason.contains("not connected") || reason.contains("no Muqun MCP")
@@ -321,6 +325,7 @@ async fn probe_specs(
                     health: health.into(),
                     reason: Some(reason),
                     remaining_pct,
+                    resets_at_ms: None,
                 });
             }
         }

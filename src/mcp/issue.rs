@@ -298,7 +298,8 @@ pub(crate) async fn sweep_closed_panes(state: &AppState) -> usize {
             } => Some((row.id, session_id, pane_id)),
             TokenBinding::Agent { .. }
             | TokenBinding::Runtime { .. }
-            | TokenBinding::Task { .. } => None,
+            | TokenBinding::Task { .. }
+            | TokenBinding::Run { .. } => None,
         })
         .collect();
     if pane_tokens.is_empty() {

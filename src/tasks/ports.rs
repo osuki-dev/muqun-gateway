@@ -11,6 +11,11 @@ use super::domain::{
 pub(crate) type TaskFuture<'a, T> = Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send + 'a>>;
 
 pub(crate) trait TaskStore: Send + Sync {
+    /// The SQLite store the tasks live in, for the columns kept outside
+    /// `Task` (`tasks::attempts`). `None` for a store that has none.
+    fn sqlite(&self) -> Option<std::sync::Arc<crate::platform::store::sqlite::SqliteStore>> {
+        None
+    }
     /// Assigns `seq` and appends the creation event.
     fn insert<'a>(&'a self, task: &'a Task) -> TaskFuture<'a, Task>;
     fn get<'a>(&'a self, id: &'a TaskId) -> TaskFuture<'a, Option<Task>>;

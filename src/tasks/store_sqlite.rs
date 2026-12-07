@@ -66,6 +66,11 @@ ALTER TABLE task_restricted_sessions ADD COLUMN reason TEXT;
 ", "
 ALTER TABLE task_notices ADD COLUMN barrier_group TEXT;
 CREATE INDEX task_notices_by_barrier ON task_notices(barrier_group) WHERE barrier_group IS NOT NULL;
+", "
+ALTER TABLE tasks ADD COLUMN run_id TEXT;
+ALTER TABLE tasks ADD COLUMN spec_json TEXT;
+ALTER TABLE tasks ADD COLUMN result_json TEXT;
+CREATE INDEX tasks_by_run ON tasks(run_id) WHERE run_id IS NOT NULL;
 "],
 };
 
@@ -83,6 +88,10 @@ impl SqliteTaskStore {
 }
 
 impl TaskStore for SqliteTaskStore {
+    fn sqlite(&self) -> Option<Arc<SqliteStore>> {
+        Some(self.db.clone())
+    }
+
     fn insert<'a>(&'a self, task: &'a Task) -> TaskFuture<'a, Task> {
         let task = task.clone();
         Box::pin(self.db.call(move |c| {
@@ -90,8 +99,10 @@ impl TaskStore for SqliteTaskStore {
             let seq = next_seq(&tx)?;
             let mut task = task;
             task.seq = seq;
+            // A task started from another inherits its parent's run (`run_id`):
+            // the only place run ids are inherited.
             tx.execute(
-                &format!("INSERT INTO tasks({TASK_COLUMNS}) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)"),
+                &format!("INSERT INTO tasks({TASK_COLUMNS}, run_id) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, (SELECT parent.run_id FROM tasks parent WHERE parent.id = ?13))"),
                 params![
                     task.id.0,
                     enum_text(&task.kind)?,

@@ -73,16 +73,18 @@ pub(crate) async fn resolve_caller_scope(
     call: Option<&crate::mcp::lineage::Call<'_>>,
 ) -> CallerScope {
     match &session.binding {
-        TokenBinding::Task { task_id } => match state.tasks.task(&TaskId(task_id.clone())).await {
-            Ok(Some(task)) => {
-                if task.origin == TaskOrigin::Peer || task.requester_server_id.is_some() {
-                    CallerScope::RemoteOrRestricted
-                } else {
-                    CallerScope::LocalTask
+        TokenBinding::Task { task_id } | TokenBinding::Run { task_id, .. } => {
+            match state.tasks.task(&TaskId(task_id.clone())).await {
+                Ok(Some(task)) => {
+                    if task.origin == TaskOrigin::Peer || task.requester_server_id.is_some() {
+                        CallerScope::RemoteOrRestricted
+                    } else {
+                        CallerScope::LocalTask
+                    }
                 }
+                _ => CallerScope::RemoteOrRestricted,
             }
-            _ => CallerScope::RemoteOrRestricted,
-        },
+        }
         TokenBinding::Pane {
             session_id,
             pane_id,

@@ -6,7 +6,16 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use super::ReviewerSpec;
-use crate::platform::store::sqlite::SqliteStore;
+use crate::platform::store::sqlite::{Migration, SqliteStore};
+
+/// The per-session orchestration switch (`/api/orchestrations/sessions/{asid}`).
+pub(crate) const SESSIONS_MIGRATION: Migration = Migration {
+    namespace: "orchestration_sessions",
+    steps: &["
+CREATE TABLE orchestration_session_switches(asid TEXT PRIMARY KEY, enabled INTEGER NOT NULL,
+  updated_ms INTEGER NOT NULL, updated_by TEXT NOT NULL);
+"],
+};
 
 /// Most entries one pool may hold, as on a start request.
 pub(crate) const MAX_POOL: usize = 12;
