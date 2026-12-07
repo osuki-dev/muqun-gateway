@@ -4,7 +4,7 @@ use super::*;
 
 // ---- Dashboard Page (Mode::Mao) -----------------------------------------------------------
 
-pub fn page_view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
+pub fn page_view(s: &UiState, k: &Kit, _layer: &mut Vec<El>) -> El {
     let language = s.cfg.general.language;
     let card_w = rune::memo::layout_with("main", |r| r[2])
         .unwrap_or(1080.0)
@@ -62,7 +62,7 @@ pub fn page_view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         .max_w(MAX_W)
         .h_full()
         .min_h(0.0)
-        .child(page_head(s, k, layer, stacked))
+        .child(page_head(s, k, stacked))
         .children((!s.orchestration.runs.is_empty()).then(|| page_filters(s, k)))
         .child(body);
 
@@ -76,27 +76,9 @@ pub fn page_view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(el().grow(1.0))
 }
 
-fn page_head(s: &UiState, k: &Kit, layer: &mut Vec<El>, stacked: bool) -> El {
+fn page_head(s: &UiState, k: &Kit, stacked: bool) -> El {
     let language = s.cfg.general.language;
-    let coder_id = s.start_agent.clone();
-    let reviewer = effective_reviewer(s, &coder_id);
-    let max_rounds = s.cfg.ui.mao.max_rounds.clamp(1, 5);
-    let reviewer_menu = reviewer_config_menu(
-        s,
-        k,
-        layer,
-        MaoMenuAnchor::Page,
-        &coder_id,
-        &reviewer,
-        max_rounds,
-        Placement::BottomEnd,
-    );
-
-    let mut controls = row().gap(8.0).center_y().flex_wrap();
-    if s.cfg.ui.mao.auto_review {
-        controls = controls.child(reviewer_menu);
-    }
-    controls = controls.child(
+    let controls = row().gap(8.0).center_y().flex_wrap().child(
         Button::new(tr_ref(language, "New task"))
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
@@ -145,7 +127,7 @@ fn page_head(s: &UiState, k: &Kit, layer: &mut Vec<El>, stacked: bool) -> El {
                 .child(
                     text(tr_ref(
                         language,
-                        "Set a goal once. Agents execute, review independently, and switch automatically if quotas run out.",
+                        "Set a goal once. A Lead plans the work, Bots build the pieces, and the result is verified and reviewed by a model that did not write it.",
                     ))
                     .key("page-subtitle")
                     .font(k.ty.small)
@@ -269,10 +251,10 @@ pub(super) fn page_empty(s: &UiState, k: &Kit) -> El {
         ),
         (
             "2",
-            tr_ref(language, "Independent review loop"),
+            tr_ref(language, "Verified and independently reviewed"),
             tr_ref(
                 language,
-                "A second agent reviews the output, surfaces high-priority issues clearly, and iterates with you until ready.",
+                "The gateway runs the verify commands on the final changes, and a strong model that did not write them reviews them. A run that could not be checked says so.",
             ),
         ),
         (

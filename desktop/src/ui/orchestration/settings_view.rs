@@ -73,7 +73,7 @@ fn import_connected_agents_to_pool(s: &mut UiState) {
 }
 
 /// Intelligently builds the two-tier `shepherd_pool` (strong lead & self-review)
-/// and `agent_pool` (fast worker & linked fleet) from connected healthy agents,
+/// and `agent_pool` (fast Bots & linked fleet) from connected healthy agents,
 /// live quota telemetry, and model catalogs.
 pub fn apply_recommended_shepherd_pools(s: &mut UiState) {
     let usable = usable_agents(s);
@@ -131,7 +131,7 @@ pub fn apply_recommended_shepherd_pools(s: &mut UiState) {
             machine: None,
         });
     }
-    // Append a cross-machine Worker slot on the first reachable linked peer (e.g. `@mini`).
+    // Append a cross-machine Bot slot on the first reachable linked peer (e.g. `@mini`).
     if let Some(peer) = s
         .peers
         .iter()
@@ -169,7 +169,7 @@ pub fn apply_recommended_shepherd_pools(s: &mut UiState) {
     let lang = s.cfg.general.language;
     s.notify(
         ToastLevel::Info,
-        tr(lang, "Applied recommended Shepherd & Worker pools"),
+        tr(lang, "Applied recommended Shepherd & Bot pools"),
         None,
     );
 }
@@ -796,27 +796,13 @@ fn build_pool_tier_rows(
 }
 
 /// Settings → Agents configuration card for Shepherd dual-tier orchestration,
-/// Strong Shepherd Pool, Fast Worker Pool, live quota telemetry, and same-tier rotation.
+/// Strong Shepherd Pool, Fast Bot Pool, live quota telemetry, and same-tier rotation.
 pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     let language = s.cfg.general.language;
     let enabled = s.cfg.ui.mao.enabled;
-    let auto_failover = s.cfg.ui.mao.auto_failover;
-    let coder_id = s.start_agent.clone();
-    let reviewer = effective_reviewer(s, &coder_id);
-    let max_rounds = s.cfg.ui.mao.max_rounds.clamp(1, 5);
-    let reviewer_menu = reviewer_config_menu(
-        s,
-        k,
-        layer,
-        MaoMenuAnchor::Settings,
-        &coder_id,
-        &reviewer,
-        max_rounds,
-        Placement::BottomStart,
-    );
     let add_shepherd_btn =
         tier_pool_add_menu(s, k, layer, PoolTier::Shepherd, "+ Add Strong Model");
-    let add_worker_btn = tier_pool_add_menu(s, k, layer, PoolTier::Worker, "+ Add Worker");
+    let add_worker_btn = tier_pool_add_menu(s, k, layer, PoolTier::Worker, "+ Add Bot");
     let shepherd_empty = s.cfg.ui.mao.shepherd_pool.is_empty();
 
     let shepherd_list = build_pool_tier_rows(
@@ -832,59 +818,11 @@ pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         k,
         layer,
         PoolTier::Worker,
-        "Add fast or high-quota models (e.g. OpenCode Flash, Gemini Flash, Codex Luna, @mini) for delegated sub-sessions.",
+        "Add fast or high-quota models (e.g. OpenCode Flash, Gemini Flash, Codex Luna, @mini) to run as Bots.",
         true,
     );
 
-    let mut footer_options = row()
-        .w_full()
-        .gap(8.0)
-        .pt(4.0)
-        .center_y()
-        .flex_wrap()
-        .child(
-            Button::new(if auto_failover {
-                tr_ref(language, "Quota auto-switch: On")
-            } else {
-                tr_ref(language, "Quota auto-switch: Off")
-            })
-            .variant(if auto_failover {
-                ButtonVariant::Neutral
-            } else {
-                ButtonVariant::GhostMuted
-            })
-            .control_size(ControlSize::Small)
-            .on_press(|s: &mut UiState| {
-                let mut next = s.cfg.ui.mao.clone();
-                next.auto_failover = !next.auto_failover;
-                save_mao_prefs(s, next);
-            })
-            .build(k)
-            .key("settings-mao-failover-toggle"),
-        )
-        .child(
-            Button::new(if s.cfg.ui.mao.auto_review {
-                tr_ref(language, "Extra independent review: On")
-            } else {
-                tr_ref(language, "Extra independent review: Off")
-            })
-            .variant(if s.cfg.ui.mao.auto_review {
-                ButtonVariant::Neutral
-            } else {
-                ButtonVariant::GhostMuted
-            })
-            .control_size(ControlSize::Small)
-            .on_press(|s: &mut UiState| {
-                let mut next = s.cfg.ui.mao.clone();
-                next.auto_review = !next.auto_review;
-                save_mao_prefs(s, next);
-            })
-            .build(k)
-            .key("settings-mao-review-toggle"),
-        );
-    if s.cfg.ui.mao.auto_review {
-        footer_options = footer_options.child(reviewer_menu);
-    }
+    let mut footer_options = row().w_full().gap(8.0).pt(4.0).center_y().flex_wrap();
     footer_options = footer_options.child(el().grow(1.0)).child(
         Button::new(format!("{} ↗", tr_ref(language, "Open Shepherd dashboard")))
             .variant(ButtonVariant::GhostMuted)
@@ -958,7 +896,7 @@ pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(
             text(tr_ref(
                 language,
-                "Strong models in the Shepherd pool plan tasks and review diffs in your main session; fast models in the Worker pool code in grouped sub-sessions. Each pool rotates automatically when quota runs low.",
+                "Strong models in the Shepherd pool plan the work in your main session; fast models in the Bot pool build the pieces in grouped sub-sessions. The gateway checks the final changes and has a model that did not write them review them. When a model runs low on quota, the gateway hands its work to the next one in the pool.",
             ))
             .font(k.ty.small)
             .color(k.c.text_muted)
@@ -991,7 +929,7 @@ pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                                 .child(
                                     text(tr_ref(
                                         language,
-                                        "Leads planning, dispatches workers, and self-reviews diffs (#1 → #2 priority).",
+                                        "Plans the work, dispatches Bots, and checks each piece (#1 → #2 priority).",
                                     ))
                                     .font(k.ty.caption())
                                     .color(k.c.text_faint)
@@ -1020,7 +958,7 @@ pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                                 .child(
                                     text(tr_ref(
                                         language,
-                                        "2. Worker pool · Fast Coding & Fleet (fast / high-quota models)",
+                                        "2. Bot pool · Fast Coding & Fleet (fast / high-quota models)",
                                     ))
                                     .font(k.ty.small_medium)
                                     .color(k.c.text_base),

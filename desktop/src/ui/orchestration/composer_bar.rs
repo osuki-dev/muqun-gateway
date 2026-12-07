@@ -4,13 +4,9 @@ use super::*;
 
 // ---- Composer Bar -------------------------------------------------------------------------
 
-pub fn composer_bar(s: &UiState, k: &Kit, layer: &mut Vec<El>, slot: Slot) -> El {
+pub fn composer_bar(s: &UiState, k: &Kit, _layer: &mut Vec<El>, slot: Slot) -> El {
     let language = s.cfg.general.language;
     let enabled = is_slot_enabled(s, slot);
-    let coder_id = active_coder_agent(s, slot);
-    let asid = slot_asid(s, slot);
-    let reviewer = effective_reviewer_for(s, &coder_id, asid);
-    let max_rounds = effective_max_rounds(s, asid);
 
     let icon_color = if enabled {
         k.c.bg_accent
@@ -31,7 +27,7 @@ pub fn composer_bar(s: &UiState, k: &Kit, layer: &mut Vec<El>, slot: Slot) -> El
         .control_size(ControlSize::Small)
         .help(tr(
             language,
-            "Enable Coder ⇄ Reviewer intelligent orchestration",
+            "Shepherd: a Lead plans the work and hands pieces to Bots",
         ))
         .on_press(move |s: &mut UiState| toggle_enabled(s, slot))
         .build(k)
@@ -54,7 +50,7 @@ pub fn composer_bar(s: &UiState, k: &Kit, layer: &mut Vec<El>, slot: Slot) -> El
         toggle.fill(k.c.layer_02.alpha(0.65))
     };
 
-    let mut bar = row()
+    row()
         .key(match slot {
             Slot::Start => "mao-bar-start",
             Slot::Session => "mao-bar-session",
@@ -62,29 +58,7 @@ pub fn composer_bar(s: &UiState, k: &Kit, layer: &mut Vec<El>, slot: Slot) -> El
         .gap(6.0)
         .center_y()
         .flex_wrap()
-        .child(toggle);
-
-    let has_session_run = slot == Slot::Session
-        && asid.is_some_and(|id| s.orchestration.run_for_session(id).is_some());
-    if (enabled || has_session_run) && effective_auto_review(s, asid) {
-        let anchor = match slot {
-            Slot::Start => MaoMenuAnchor::StartComposer,
-            Slot::Session => MaoMenuAnchor::SessionComposer,
-        };
-        let reviewer_menu = reviewer_config_menu(
-            s,
-            k,
-            layer,
-            anchor,
-            &coder_id,
-            &reviewer,
-            max_rounds,
-            Placement::TopStart,
-        );
-        bar = bar.child(reviewer_menu);
-    }
-
-    bar
+        .child(toggle)
 }
 
 fn reviewer_summary_label(

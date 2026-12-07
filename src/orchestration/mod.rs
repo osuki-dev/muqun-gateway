@@ -83,7 +83,7 @@ struct Start {
     /// Ordered Strong Shepherd pool (Lead Architect + Reviewer tier) for same-tier quota rotation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) shepherd_pool: Vec<ReviewerSpec>,
-    /// Ordered Fast / High-Quota Worker pool for delegated execution and worker-tier quota rotation.
+    /// Ordered Fast / High-Quota Bot pool for delegated execution and Bot-tier quota rotation.
     #[serde(default, alias = "worker_pool", skip_serializing_if = "Vec::is_empty")]
     pub(crate) agent_pool: Vec<ReviewerSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1780,13 +1780,13 @@ impl Run {
              Investigate before deciding whether to delegate. Dynamically choose the work, agents,\n\
              models and dependencies from actual findings; no fixed team or task template.\n\
              Use fleet.describe to discover available agents. Delegate bounded tasks through\n\
-             tasks.delegate, retaining each returned task_id. Give each worker the goal, allowed\n\
+             tasks.delegate, retaining each returned task_id. Give each Bot the goal, allowed\n\
              scope, constraints, required deliverables and observable acceptance criteria.\n\
              Use tasks.read/tasks.wait to inspect actual results before scheduling dependent work.\n\
              Use exec.run for verification so exit status and output are recorded as tasks.\n\
-             A worker being idle or saying done is not proof. Inspect changes and verification\n\
+             A Bot being idle or saying done is not proof. Inspect changes and verification\n\
              evidence. Review and test the same revision; revalidate after integration.\n\
-             Keep writes serial unless workers have isolated worktrees. Preserve existing changes.\n\
+             Keep writes serial unless Bots have isolated worktrees. Preserve existing changes.\n\
              Do not expand the user's permissions, answer trust prompts, publish, merge to main,\n\
              or repeat a submission whose delivery is uncertain. Honor repository instructions.\n\
              Stop repetitive failed approaches and explain the blocker instead of looping.\n\
