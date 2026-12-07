@@ -1552,12 +1552,12 @@
   "Mo": "月度",
   "Set a goal once. A Lead plans the work, Bots build the pieces, and the result is verified and reviewed by a model that did not write it.": "目標只需設定一次。Lead 規劃工作，Bot 完成各塊任務，結果經過驗證，並由未參與編寫的模型審查。",
   "Verified and independently reviewed": "驗證與獨立審查",
-  "The gateway runs the verify commands on the final changes, and a strong model that did not write them reviews them. A run that could not be checked says so.": "Gateway 在最終改動上執行驗證命令，並由未參與編寫的強模型審查。無法驗證的編排會如實標明。",
   "Applied recommended Shepherd & Bot pools": "已自動應用推薦的領牧池與 Bot 池配置",
   "+ Add Bot": "+ 新增 Bot",
   "Plans the work, dispatches Bots, and checks each piece (#1 → #2 priority).": "負責拆解規劃、排程 Bot 並逐塊驗收（按 #1 → #2 順序輪換）。",
   "2. Bot pool · Fast Coding & Fleet (fast / high-quota models)": "2. Bot 池 · 高速開發與跨機節點（放快模型 / 高額度模型）",
   "Add fast or high-quota models (e.g. OpenCode Flash, Gemini Flash, Codex Luna, @mini) to run as Bots.": "新增高速或高額度模型（如 OpenCode Flash、Gemini Flash、Codex Luna、@mini）作為 Bot 執行任務。",
-  "Strong models in the Shepherd pool plan the work in your main session and review the changes; fast models in the Bot pool build the pieces in grouped sub-sessions. Each pool rotates automatically when quota runs low.": "「領牧池」強模型在主會話負責拆解規劃並審查改動；「Bot 池」快模型在分組子會話中完成各塊工作。任一模型額度不足時自動在同級池內輪換。",
-  "Shepherd: a Lead plans the work and hands pieces to Bots": "Shepherd：由 Lead 規劃工作，並把各塊交給 Bot"
+  "Shepherd: a Lead plans the work and hands pieces to Bots": "Shepherd：由 Lead 規劃工作，並把各塊交給 Bot",
+  "The gateway runs the verify commands on the final changes, and a strong model that did not write them reviews them. A run that could not be checked says so.": "Gateway 在最終改動上執行驗證命令，並由未參與編寫的強模型審查。無法完成驗證時會如實標明。",
+  "Strong models in the Shepherd pool plan the work in your main session; fast models in the Bot pool build the pieces in grouped sub-sessions. The gateway checks the final changes and has a model that did not write them review them. When a model runs low on quota, the gateway hands its work to the next one in the pool.": "「領牧池」強模型在主會話中規劃工作；「Bot 池」快模型在分組子會話中完成各塊工作。Gateway 會檢查最終改動，並由未參與編寫的模型審查。某個模型額度不足時，Gateway 會把它的工作交給池中的下一個模型。"
 }

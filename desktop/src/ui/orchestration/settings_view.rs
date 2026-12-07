@@ -896,7 +896,7 @@ pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(
             text(tr_ref(
                 language,
-                "Strong models in the Shepherd pool plan the work in your main session and review the changes; fast models in the Bot pool build the pieces in grouped sub-sessions. Each pool rotates automatically when quota runs low.",
+                "Strong models in the Shepherd pool plan the work in your main session; fast models in the Bot pool build the pieces in grouped sub-sessions. The gateway checks the final changes and has a model that did not write them review them. When a model runs low on quota, the gateway hands its work to the next one in the pool.",
             ))
             .font(k.ty.small)
             .color(k.c.text_muted)

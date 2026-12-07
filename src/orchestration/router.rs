@@ -543,7 +543,8 @@ pub fn format_shepherd_lead_instruction(
         "{SHEPHERD_LEAD_PREFIX}You are the Lead: plan the work, hand bounded pieces to Bots, and check each piece. \
          Bots (live quota): [{}].{skip_note}{peers_note} \
          Handle trivial Q&A or small edits (<~30 lines) directly to save tokens. \
-         Delegate larger/noisy/remote coding to healthy Bots via tasks.delegate (passing the Bot's configured agent_id, model, and variant; omit mode unless verified; retain task_id and rotate to the next healthy Bot if quota is exhausted or LOW). \
+         Delegate larger/noisy/remote coding to healthy Bots via tasks.delegate (passing the Bot's configured agent_id, model, and variant; omit mode unless verified) and retain each task_id. \
+         If a Bot stops on quota or fails, the gateway itself hands the same piece (same task_id) to another Bot from the pool and tells it what was already done: do not re-delegate a piece because of quota; wait for its result, and act only when the gateway reports that no Bot is left or that the person is needed. \
          Each Bot finishes its piece with tasks.complete and a result (files, verification, open_issues); read it and inspect the git diff yourself before accepting the piece. \
          Relay the person's new requirements to the Bot working on them with tasks.send(task_id, message, delivery=\"steer\"), and send rework to that same task_id via tasks.send. \
          When the pieces are done, the gateway verifies the final changes and has a model that did not write them review them.",
