@@ -211,10 +211,9 @@ pub struct PiDriver {
     /// The child environment: the Muqun MCP variables when MCP is on, and
     /// `MUQUN_PI_APPROVALS` for the bundled extension.
     env: Vec<(String, String)>,
-    /// Sessions that may not hold the driver-wide credential, started or
-    /// forked in this process: asid → their own Muqun MCP variables (none
-    /// for a fork), given to every child started for them
-    /// ([`PiDriver::session_env`]).
+    /// Sessions started in this process with their own credential: asid →
+    /// their own Muqun MCP variables, given to every child started for them
+    /// ([`PiDriver::session_env`]); dropped when the session is deleted.
     scoped: Mutex<HashMap<String, Vec<(String, String)>>>,
     /// The gateway store, which remembers scoped sessions across restarts.
     /// Without it no session can be started with its own credential.
@@ -408,9 +407,9 @@ impl PiDriver {
 
     /// The child environment for session `asid` (`None`: a new ordinary
     /// session). A session started with its own credential gets that; one
-    /// the store says is isolated, or any session when the store cannot
-    /// answer, gets no Muqun MCP variables; only other sessions get the
-    /// driver-wide ones.
+    /// the store says is isolated, or any session when there is no store or
+    /// it cannot answer, gets no Muqun MCP variables; only other sessions get
+    /// the driver-wide ones.
     async fn session_env(&self, asid: Option<&str>) -> Vec<(String, String)> {
         let Some(id) = asid else {
             return self.env.clone();
@@ -429,9 +428,10 @@ impl PiDriver {
         if self.scoped.lock().unwrap().contains_key(id) {
             return true;
         }
-        // Without a store no session was started with its own credential.
+        // Without the store nothing proves the session is an ordinary one.
         let Some(db) = self.db.get() else {
-            return false;
+            tracing::warn!("no store to tell whether a pi session is isolated; giving it no tools");
+            return true;
         };
         let asid = id.to_owned();
         match db
@@ -1638,7 +1638,9 @@ impl AgentPort for PiDriver {
             let own = scoped_env(mcp_servers)?;
             let info = self.create_with(directory, model, Some(own)).await?;
             if auto_approve {
-                let _ = self.set_auto_approve(&info.asid.0, true).await;
+                if let Err(error) = self.set_auto_approve(&info.asid.0, true).await {
+                    tracing::warn!(%error, "could not turn on auto-approve for a scoped pi session");
+                }
             }
             Ok(info)
         })
@@ -1908,27 +1910,19 @@ impl AgentPort for PiDriver {
             if message_id.is_some() {
                 return Err(AgentError::Unsupported("fork at a message boundary".into()));
             }
-            // A fork of an isolated session is a new session no task is
-            // bound to: it gets no credential at all.
-            let isolated = self.isolated(session_id).await;
+            // A fork of an isolated session would be a new session no task
+            // is bound to, and nothing durable could keep it from the
+            // driver-wide credential after a restart: refuse it.
+            if self.isolated(session_id).await {
+                return Err(AgentError::Unsupported(
+                    "forking a session that may not hold the shared credential".into(),
+                ));
+            }
             let _one = self.spawn_lock.lock().await;
             self.ensure_open()?;
             self.reserve_slot(None)?;
-            let info = super::fork::clone_session(
-                &self.cmd,
-                &self.store,
-                &self.host,
-                &self.stop,
-                session_id,
-            )
-            .await?;
-            if isolated {
-                self.scoped
-                    .lock()
-                    .unwrap()
-                    .insert(info.asid.0.clone(), Vec::new());
-            }
-            Ok(info)
+            super::fork::clone_session(&self.cmd, &self.store, &self.host, &self.stop, session_id)
+                .await
         })
     }
 
@@ -2038,12 +2032,16 @@ impl AgentPort for PiDriver {
             if let Ok(mut cursors) = self.history.lock() {
                 cursors.remove(session_id);
             }
-            match self.store.find(session_id).await {
+            let deleted = match self.store.find(session_id).await {
                 Ok(file) => self.store.delete(&file).await,
                 // A fresh session never written to disk is gone with its child.
                 Err(AgentError::SessionNotFound(_)) if was_live => Ok(()),
                 Err(error) => Err(error),
+            };
+            if deleted.is_ok() {
+                self.scoped.lock().unwrap().remove(session_id);
             }
+            deleted
         })
     }
 
@@ -2214,13 +2212,15 @@ for raw in sys.stdin.buffer:
     /// A driver over the stand-in and a scratch directory, or `None` when
     /// the host has no python3.
     fn fake_driver(idle_timeout: Duration) -> Option<(PiDriver, PathBuf)> {
-        fake_driver_with(idle_timeout, Vec::new())
+        fake_driver_with(idle_timeout, Vec::new(), true)
     }
 
-    /// [`fake_driver`] whose children get `env` (the Muqun MCP variables).
+    /// [`fake_driver`] whose children get `env` (the Muqun MCP variables),
+    /// with the gateway store in its directory when `store`.
     fn fake_driver_with(
         idle_timeout: Duration,
         env: Vec<(String, String)>,
+        store: bool,
     ) -> Option<(PiDriver, PathBuf)> {
         let python = std::process::Command::new("python3")
             .arg("--version")
@@ -2240,8 +2240,78 @@ for raw in sys.stdin.buffer:
             binary,
             extension: dir.join("muqun-extension.js"),
         };
-        let store = SessionStore::new(dir.join("sessions"));
-        Some((PiDriver::new(cmd, store, true, idle_timeout, env), dir))
+        let sessions = SessionStore::new(dir.join("sessions"));
+        let driver = PiDriver::new(cmd, sessions, true, idle_timeout, env);
+        if store {
+            driver.attach_store(
+                crate::platform::store::sqlite::SqliteStore::open(
+                    &dir.join("store.sqlite3"),
+                    None,
+                    crate::platform::store::sqlite::ALL_MIGRATIONS,
+                )
+                .unwrap(),
+            );
+        }
+        Some((driver, dir))
+    }
+
+    fn shared_mcp() -> Vec<(String, String)> {
+        vec![
+            (MCP_URL.to_string(), "http://127.0.0.1:1/mcp".to_string()),
+            (MCP_TOKEN.to_string(), "shared".to_string()),
+        ]
+    }
+
+    /// The MCP credential each child the fake started got, in start order.
+    fn spawned_tokens(dir: &Path) -> Vec<Value> {
+        std::fs::read_to_string(dir.join("spawns.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["token"].clone())
+            .collect()
+    }
+
+    /// Without the store nothing proves a session it did not start is an
+    /// ordinary one: its child gets no shared credential.
+    #[tokio::test]
+    async fn without_a_store_an_unknown_session_gets_no_shared_credential() {
+        let Some((driver, dir)) = fake_driver_with(Duration::from_secs(600), shared_mcp(), false)
+        else {
+            return;
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        std::fs::write(
+            dir.join("sessions")
+                .join(format!("2026-10-14T06-51-18-225Z_{id}.jsonl")),
+            format!("{}\n", json!({"type":"session", "id":id, "cwd":dir})),
+        )
+        .unwrap();
+        driver.prepare_selected_session(&id).await.unwrap();
+        assert!(!driver.session_mcp_connected(&id, None).await.unwrap());
+        driver.host.shutdown_all().await;
+        assert_eq!(spawned_tokens(&dir), [Value::Null]);
+    }
+
+    /// A fork of a session that may not hold the shared credential would
+    /// lose that mark at the next restart, so it is refused.
+    #[tokio::test]
+    async fn a_session_with_its_own_credential_is_never_forked() {
+        let Some((driver, dir)) = fake_driver_with(Duration::from_secs(600), shared_mcp(), true)
+        else {
+            return;
+        };
+        let own = json!([{"name":"muqun","url":"http://127.0.0.1:1/mcp",
+                          "headers":[{"name":"Authorization","value":"Bearer t-1"}]}]);
+        let scoped = driver
+            .create_scoped_session(dir.to_str(), None, None, false, &own)
+            .await
+            .unwrap();
+        assert!(matches!(
+            driver.fork_session(&scoped.asid.0, None).await,
+            Err(AgentError::Unsupported(_))
+        ));
+        driver.host.shutdown_all().await;
+        assert_eq!(spawned_tokens(&dir), [json!("t-1")]);
     }
 
     /// The MCP credential each child was started with, in start order: a
@@ -2275,16 +2345,11 @@ for raw in sys.stdin.buffer:
             ("MUQUN_MCP_URL".to_string(), url.to_string()),
             ("MUQUN_MCP_TOKEN".to_string(), "shared".to_string()),
         ];
-        let Some((driver, dir)) = fake_driver_with(Duration::from_secs(600), shared.clone()) else {
+        let Some((driver, dir)) = fake_driver_with(Duration::from_secs(600), shared.clone(), true)
+        else {
             return;
         };
-        let db = crate::platform::store::sqlite::SqliteStore::open(
-            &dir.join("store.sqlite3"),
-            None,
-            crate::platform::store::sqlite::ALL_MIGRATIONS,
-        )
-        .unwrap();
-        driver.attach_store(db.clone());
+        let db = driver.db.get().unwrap().clone();
         let project = dir.join("project");
         std::fs::create_dir_all(&project).unwrap();
         let cwd = project.to_str().unwrap();

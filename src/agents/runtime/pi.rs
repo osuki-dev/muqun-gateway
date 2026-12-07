@@ -315,6 +315,11 @@ impl AgentRuntime {
             Duration::from_secs(self.pi.config.idle_timeout_secs.max(1)),
             env,
         ));
+        // Before any session is created or resumed: without the store the
+        // driver gives no session it did not start the shared credential.
+        if let Some(db) = self.store() {
+            driver.attach_store(db);
+        }
         if !self.pi.enabled() {
             driver.shutdown_and_wait().await;
             if let (Some(wiring), Some((env, previous))) = (self.mcp.get(), &minted) {

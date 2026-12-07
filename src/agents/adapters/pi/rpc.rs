@@ -96,7 +96,7 @@ pub struct PiCommandLine {
 }
 
 /// What one child is started for.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PiLaunch {
     /// Resume this session file; `None` lets Pi create a new session in `cwd`.
     pub session_file: Option<PathBuf>,
@@ -109,6 +109,19 @@ pub struct PiLaunch {
     /// extension, so user extensions cannot slow or break it; without a
     /// session file it also passes `--no-session` so no session is written.
     pub no_extensions: bool,
+}
+
+/// `env` holds credentials (`MUQUN_MCP_TOKEN`): only its names are shown.
+impl std::fmt::Debug for PiLaunch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PiLaunch")
+            .field("session_file", &self.session_file)
+            .field("session_id", &self.session_id)
+            .field("cwd", &self.cwd)
+            .field("env", &self.env.iter().map(|(k, _)| k).collect::<Vec<_>>())
+            .field("no_extensions", &self.no_extensions)
+            .finish()
+    }
 }
 
 impl PiLaunch {
