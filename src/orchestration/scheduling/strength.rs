@@ -10,15 +10,42 @@ use std::collections::BTreeSet;
 
 use super::{ChangedPath, ReviewLevel, ReviewStrength, StrictReason, REVIEW_STRENGTH_PATHS};
 
-/// Documentation anywhere outside the excluded directories.
-const DOC_EXTENSIONS: &[&str] = &["md", "mdx", "rst", "adoc"];
-/// Documentation only under a `docs` directory (`requirements.txt` and
-/// `CMakeLists.txt` are build inputs, not prose).
-const DOCS_DIR_EXTENSIONS: &[&str] = &["txt", "png", "jpg", "jpeg", "gif", "svg"];
-/// Files under these directories are read by the program or by agents.
-const NOT_DOCS_DIRS: &[&str] = &["src", "assets", "locales", "skills", "prompts"];
-/// Agent instruction files act as code.
-const AGENT_FILES: &[&str] = &["agents.md", "skill.md"];
+/// Prose files. They are documentation only under a `docs`/`doc` directory or with a
+/// well-known documentation name; any other Markdown or text file may be read by an
+/// agent or a build (`notes.md`, `requirements.txt`) and is not documentation.
+const TEXT_EXTENSIONS: &[&str] = &["md", "mdx", "rst", "adoc", "txt"];
+/// Directories whose prose files are documentation.
+const TEXT_DOCS_DIRS: &[&str] = &["docs", "doc"];
+/// File-name prefixes (exact case) that are documentation at any depth.
+const DOC_NAME_PREFIXES: &[&str] = &[
+    "README",
+    "CHANGELOG",
+    "LICENSE",
+    "CONTRIBUTING",
+    "NOTICE",
+    "AUTHORS",
+];
+/// Images are documentation only under a `docs` directory.
+const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "svg"];
+/// Files under these directories (any depth, any case) are read by the program or by
+/// agents. Dot directories are already excluded by the hidden-component rule; they are
+/// listed so that rule is not the only guard.
+const NOT_DOCS_DIRS: &[&str] = &[
+    "src", "assets", "locales", "skills", "prompts", ".claude", ".cursor", ".github", ".codex",
+    ".agents",
+];
+/// Agent instruction files act as code, wherever they are (any case).
+const AGENT_FILES: &[&str] = &[
+    "agents.md",
+    "claude.md",
+    "gemini.md",
+    "skill.md",
+    "copilot-instructions.md",
+    "llms.txt",
+    ".cursorrules",
+];
+/// Agent rule files by extension (any case).
+const AGENT_EXTENSIONS: &[&str] = &["mdc"];
 
 const PERMISSION_WORDS: &[&str] = &[
     "auth",
@@ -114,7 +141,14 @@ fn is_docs(path: &str) -> bool {
     let Some((_, ext)) = name.rsplit_once('.') else {
         return false;
     };
-    DOC_EXTENSIONS.contains(&ext) || (dirs.contains(&"docs") && DOCS_DIR_EXTENSIONS.contains(&ext))
+    if AGENT_EXTENSIONS.iter().any(|e| ext.eq_ignore_ascii_case(e)) {
+        return false;
+    }
+    let in_dir = |list: &[&str]| dirs.iter().any(|d| list.contains(d));
+    if TEXT_EXTENSIONS.contains(&ext) {
+        return in_dir(TEXT_DOCS_DIRS) || DOC_NAME_PREFIXES.iter().any(|p| name.starts_with(p));
+    }
+    IMAGE_EXTENSIONS.contains(&ext) && in_dir(&["docs"])
 }
 
 fn strict_reasons(path: &str) -> Vec<StrictReason> {
@@ -219,8 +253,11 @@ fn count(field: &str) -> Option<Option<u32>> {
 
 /// `(CREATE|ALTER|DROP)\s+(TABLE|INDEX)\b`, case-insensitive, over the added lines
 /// joined by newlines (so a statement split across lines still counts). Like the
-/// pattern, there is no word boundary before the verb.
+/// pattern, there is no word boundary before the verb. One modifier word between verb
+/// and noun (`CREATE UNIQUE INDEX`, `CREATE TEMP TABLE`) also counts: it only adds
+/// review.
 pub(crate) fn has_schema_statement<'a>(added_lines: impl IntoIterator<Item = &'a str>) -> bool {
+    const MODIFIERS: &[&str] = &["unique", "temp", "temporary", "virtual"];
     let mut text = String::new();
     for line in added_lines {
         text.push_str(line);
@@ -229,19 +266,30 @@ pub(crate) fn has_schema_statement<'a>(added_lines: impl IntoIterator<Item = &'a
     text.make_ascii_lowercase();
     ["create", "alter", "drop"].iter().any(|verb| {
         text.match_indices(verb).any(|(at, _)| {
-            let rest = &text[at + verb.len()..];
-            let object = rest.trim_start();
-            object.len() < rest.len()
-                && ["table", "index"].iter().any(|noun| {
-                    object.strip_prefix(noun).is_some_and(|after| {
-                        !after
-                            .chars()
-                            .next()
-                            .is_some_and(|c| c.is_alphanumeric() || c == '_')
-                    })
+            let Some(object) = after_word(&text[at..], verb) else {
+                return false;
+            };
+            let object = MODIFIERS
+                .iter()
+                .find_map(|m| after_word(object, m))
+                .unwrap_or(object);
+            ["table", "index"].iter().any(|noun| {
+                object.strip_prefix(noun).is_some_and(|after| {
+                    !after
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '_')
                 })
+            })
         })
     })
+}
+
+/// The text after `word` and at least one whitespace character, if `text` starts so.
+fn after_word<'t>(text: &'t str, word: &str) -> Option<&'t str> {
+    let rest = text.strip_prefix(word)?;
+    let trimmed = rest.trim_start();
+    (trimmed.len() < rest.len()).then_some(trimmed)
 }
 
 /// Extra instructions for a strict review; empty unless the level is `Strict`.
@@ -373,9 +421,9 @@ mod tests {
         // `\b` after the object word holds; camelCase words and repeated reasons.
         assert!(has_schema_statement([
             "CREATE",
-            "\tUNIQUE INDEX x;",
-            "Drop\tIndex idx_a;"
+            "\tUNIQUE INDEX x ON t (a);"
         ]));
+        assert!(has_schema_statement(["Drop\tIndex idx_a;"]));
         assert!(has_schema_statement(["create", "  table t (id int);"]));
         assert!(!has_schema_statement([
             "drop tables_cache();",
@@ -405,6 +453,7 @@ mod tests {
             "docs/",
             "docs/guide.md/",
             "README.MD",
+            "readme",
             "Docs/img/flow.png",
             "docs/img/FLOW.PNG",
             "pkg/Src/notes.md",
@@ -419,10 +468,38 @@ mod tests {
         ] {
             assert_ne!(classify(&[p(odd)]).level, ReviewLevel::Skip, "{odd:?}");
         }
-        assert_eq!(
-            classify(&[p("docs/notes.txt"), p("docs/a/b.rst")]).level,
-            ReviewLevel::Skip
-        );
+    }
+
+    #[test]
+    fn only_known_documentation_counts_as_documentation() {
+        for (path, docs) in [
+            ("CLAUDE.md", false),
+            ("GEMINI.md", false),
+            ("docs/AGENTS.md", false),
+            ("docs/claude.md", false),
+            ("docs/llms.txt", false),
+            ("docs/github/copilot-instructions.md", false),
+            ("docs/rules/x.MDC", false),
+            (".cursor/rules/x.mdc", false),
+            (".cursorrules", false),
+            (".claude/commands/review.md", false),
+            ("pkg/skills/x/README.md", false),
+            ("notes.md", false),
+            ("tools/plan.txt", false),
+            ("LICENSE", false),
+            ("Makefile", false),
+            ("docs/guide.md", true),
+            ("doc/intro.rst", true),
+            ("docs/notes.txt", true),
+            ("README.md", true),
+            ("crates/x/README.md", true),
+            ("CHANGELOG.md", true),
+            ("LICENSE.txt", true),
+            ("docs/img/flow.svg", true),
+        ] {
+            let level = classify(&[p(path)]).level;
+            assert_eq!(level == ReviewLevel::Skip, docs, "{path:?} gave {level:?}");
+        }
     }
 
     #[test]
@@ -450,6 +527,7 @@ mod tests {
             format!("{good}+1\t0\tsrc/a.rs\0"),     // signed count
             format!("{good}1\tsrc/a.rs\0"),         // missing field
             format!("{good}1\t0\t\0\0docs/y.md\0"), // empty old path
+            format!("rc/a.rs\0{good}"),             // cut at the front (output tail)
         ] {
             assert_eq!(parse_numstat_z(&broken), Vec::new(), "{broken:?}");
             assert_eq!(
