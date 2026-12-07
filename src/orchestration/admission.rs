@@ -452,6 +452,9 @@ enum Bound<'a> {
     Here,
     /// The entry names another computer.
     Peer(&'a str),
+    /// The entry's machine is no name a computer can have (it carries a
+    /// control character): it allows its agent nowhere.
+    Nowhere,
 }
 
 impl Here {
@@ -483,6 +486,7 @@ impl Here {
     fn bound<'a>(&self, spec: &'a ReviewerSpec) -> Bound<'a> {
         match spec.machine.as_deref().map(str::trim) {
             None | Some("") => Bound::Anywhere,
+            Some(machine) if machine.chars().any(char::is_control) => Bound::Nowhere,
             Some(machine) if self.is(machine) => Bound::Here,
             Some(machine) => Bound::Peer(machine),
         }
@@ -497,6 +501,7 @@ impl Bound<'_> {
             Bound::Anywhere => true,
             Bound::Here => !remote,
             Bound::Peer(only) => remote && machine.is_some_and(|m| m.eq_ignore_ascii_case(only)),
+            Bound::Nowhere => false,
         }
     }
 
@@ -930,6 +935,14 @@ mod admission_tests {
         };
         let blank = Here::default();
         assert_eq!(blank.bound(&on(" ")), Bound::Anywhere);
+        // A control character makes no name: not this computer (whose empty
+        // id and label must not match it either), not a peer a remote call
+        // naming the same string could reach.
+        for odd in ["\u{0}", "mini\u{7}"] {
+            assert_eq!(blank.bound(&on(odd)), Bound::Nowhere);
+            assert!(!blank.bound(&on(odd)).allows(false, None));
+            assert!(!blank.bound(&on(odd)).allows(true, Some(odd)));
+        }
         assert_eq!(blank.bound(&on("self")), Bound::Here);
         assert_eq!(blank.bound(&on("mini")), Bound::Peer("mini"));
         let here = Here {
@@ -946,18 +959,6 @@ mod admission_tests {
             ..here
         };
         assert_eq!(shadowed.bound(&on("studio")), Bound::Peer("studio"));
-    }
-
-    /// An entry whose machine is a NUL is never this computer, not even one
-    /// whose server id and label are empty (review M-3).
-    #[test]
-    fn a_nul_machine_never_binds_an_entry_to_this_computer() {
-        let nul = ReviewerSpec {
-            machine: Some("\u{0}".into()),
-            ..opencode()
-        };
-        assert_eq!(Here::default().bound(&nul), Bound::Peer("\u{0}"));
-        assert!(!Here::default().bound(&nul).allows(false, None));
     }
 
     fn caller(run_id: &str, role: Role) -> RunCaller {

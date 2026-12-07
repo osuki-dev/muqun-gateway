@@ -64,6 +64,56 @@ async fn a_second_run_in_the_same_lead_session_is_briefed_again() {
     assert!(sent[1].contains(SHEPHERD_LEAD_PREFIX), "{}", sent[1]);
 }
 
+/// An agent that keeps no per-session instruction gets the briefing in its
+/// first prompt, where it stays in the conversation: a later run in that
+/// session is not briefed again, a run in a new session is.
+#[tokio::test]
+async fn a_lead_without_session_instructions_is_briefed_once_per_session() {
+    let state = state();
+    let mut lead = FakeAgent::new("opencode")
+        .with_sessions(&[("lead_s1", 1), ("lead_s2", 1)])
+        .without_session_instructions();
+    lead.mcp = Some(Arc::new(Mutex::new(FakeMcp::default())));
+    let prompts = lead.prompts.clone();
+    state.agent_runtime.attach_for_test(lead.manager()).await;
+
+    let ask = |client_ref: &str, asid: &str| {
+        let mut body = request();
+        body.client_ref = client_ref.into();
+        body.asid = Some(asid.into());
+        body.auto_review = Some(false);
+        body.agent_pool = vec![spec("opencode")];
+        body
+    };
+    for (client_ref, asid) in [
+        ("once-1", "lead_s1"),
+        ("once-2", "lead_s1"),
+        ("once-3", "lead_s2"),
+    ] {
+        let (status, run) = call(
+            &state,
+            "token",
+            "POST",
+            "/api/orchestrations",
+            json!(ask(client_ref, asid)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{run}");
+        let cancel = format!(
+            "/api/orchestrations/{}/cancel",
+            run["run"]["id"].as_str().unwrap()
+        );
+        let (status, cancelled) = call(&state, "token", "POST", &cancel, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{cancelled}");
+    }
+
+    let sent = prompts.lock().unwrap();
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert!(sent[0].contains(SHEPHERD_LEAD_PREFIX), "{}", sent[0]);
+    assert!(!sent[1].contains(SHEPHERD_LEAD_PREFIX), "{}", sent[1]);
+    assert!(sent[2].contains(SHEPHERD_LEAD_PREFIX), "{}", sent[2]);
+}
+
 /// An agent whose session `asid` already has a message.
 fn with_a_message(mut agent: FakeAgent, asid: &str) -> FakeAgent {
     agent.session_timelines.insert(
@@ -319,13 +369,8 @@ async fn a_session_switch_write_sends_one_frame_and_an_unchanged_one_none() {
         "an unchanged write sent a frame"
     );
 
-    let OrchestrationEvent::SessionSwitch { asid, enabled } = event else {
-        unreachable!()
-    };
-    let frame: serde_json::Value = serde_json::from_str(
-        &crate::agents::ws_routes::orchestration_session_switch_frame(&asid, enabled),
-    )
-    .unwrap();
+    let frame: serde_json::Value =
+        serde_json::from_str(&crate::agents::ws_routes::orchestration_event_frame(&event)).unwrap();
     assert_eq!(frame["event"], "orchestration.settings");
     assert_eq!(frame["data"], json!({"asid": "s1", "enabled": true}));
 }

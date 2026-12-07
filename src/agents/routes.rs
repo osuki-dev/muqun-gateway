@@ -6413,18 +6413,18 @@ mod tests {
         let opencode = FakeAgent::new("opencode")
             .with_sessions(&[("shared", 1)])
             .with_session_deletion();
-        let t3 = FakeAgent::new("t3")
+        let codex = FakeAgent::new("codex")
             .with_sessions(&[("shared", 1)])
             .with_session_deletion();
-        let state = state_with(vec![opencode, t3]).await;
+        let state = state_with(vec![opencode, codex]).await;
         set_session_switch(&state.db, "opencode", "shared", false, "owner")
             .await
             .unwrap();
         assert_eq!(
-            session_switch(&state.db, "t3", "shared").await.unwrap(),
+            session_switch(&state.db, "codex", "shared").await.unwrap(),
             None
         );
-        set_session_switch(&state.db, "t3", "shared", true, "owner")
+        set_session_switch(&state.db, "codex", "shared", true, "owner")
             .await
             .unwrap();
 
@@ -6442,7 +6442,7 @@ mod tests {
             None
         );
         assert_eq!(
-            session_switch(&state.db, "t3", "shared").await.unwrap(),
+            session_switch(&state.db, "codex", "shared").await.unwrap(),
             Some(true)
         );
     }

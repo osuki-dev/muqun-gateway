@@ -1282,6 +1282,8 @@ pub(crate) struct FakeAgent {
     pub scoped: Option<Arc<Mutex<Vec<serde_json::Value>>>>,
     /// Refuse every prompt the way a real agent does at dispatch.
     pub dispatch_error: Option<DispatchError>,
+    /// Takes MCP servers but keeps no per-session instruction.
+    pub no_session_instructions: bool,
 }
 
 /// How a [`FakeAgent`] refuses a prompt.
@@ -1384,7 +1386,14 @@ impl FakeAgent {
             account_limits: None,
             unsupported_find_files: false,
             dispatch_error: None,
+            no_session_instructions: false,
         }
+    }
+
+    /// An agent that keeps no per-session instruction.
+    pub fn without_session_instructions(mut self) -> Self {
+        self.no_session_instructions = true;
+        self
     }
 
     /// An agent that refuses every prompt with `error`.
@@ -1467,6 +1476,10 @@ impl agents::ports::agent::AgentPort for FakeAgent {
 
     fn adds_mcp_servers(&self) -> bool {
         self.mcp.is_some()
+    }
+
+    fn takes_session_instructions(&self) -> bool {
+        self.adds_mcp_servers() && !self.no_session_instructions
     }
 
     fn scoped_session_credentials(&self) -> bool {

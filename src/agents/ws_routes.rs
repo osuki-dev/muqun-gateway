@@ -363,7 +363,7 @@ pub(crate) fn orchestration_session_switch_frame(asid: &str, enabled: bool) -> S
     )
 }
 
-fn orchestration_event_frame(event: &OrchestrationEvent) -> String {
+pub(crate) fn orchestration_event_frame(event: &OrchestrationEvent) -> String {
     match event {
         OrchestrationEvent::Updated(update) => orchestration_frame(update),
         OrchestrationEvent::Settings(settings) => orchestration_settings_frame(settings),
