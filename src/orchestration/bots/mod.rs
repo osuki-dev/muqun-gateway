@@ -357,6 +357,50 @@ pub(crate) fn briefing_lines(bots: &[Bot], health: &[CandidateStatus]) -> String
     )
 }
 
+/// One stored change to the Bots, as the `orchestration.bots` frame carries
+/// it: `{"change":"upsert","bot":{…}}` or `{"change":"deleted","id","rev"}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BotsChange {
+    Upsert(Bot),
+    Deleted { id: String, rev: u64 },
+}
+
+impl BotsChange {
+    /// The Bot's revision after this change.
+    pub(crate) fn rev(&self) -> u64 {
+        match self {
+            BotsChange::Upsert(bot) => bot.rev,
+            BotsChange::Deleted { rev, .. } => *rev,
+        }
+    }
+}
+
+impl Serialize for BotsChange {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        #[serde(tag = "change", rename_all = "snake_case")]
+        enum Wire<'a> {
+            Upsert { bot: &'a Bot },
+            Deleted { id: &'a str, rev: u64 },
+        }
+        match self {
+            BotsChange::Upsert(bot) => Wire::Upsert { bot },
+            BotsChange::Deleted { id, rev } => Wire::Deleted { id, rev: *rev },
+        }
+        .serialize(serializer)
+    }
+}
+
+/// The live frame of one stored change: `seq` is the Bot's revision after
+/// it. A client keeps it only when that is higher than the one it holds.
+pub(crate) fn orchestration_bots_frame(change: &BotsChange) -> String {
+    format!(
+        r#"{{"t":"orchestration","seq":{},"event":"orchestration.bots","data":{}}}"#,
+        change.rev(),
+        serde_json::to_string(change).unwrap_or_else(|_| String::from("null"))
+    )
+}
+
 /// A Bot for a test: id `b_<name lowercase>`, rev 1, no role, no fallback.
 #[cfg(test)]
 pub(crate) fn bot_for_test(name: &str, agent: &str) -> Bot {

@@ -192,3 +192,280 @@ async fn the_thirty_third_bot_is_refused() {
     );
     assert_eq!(store::list(&db).await.unwrap().len(), 32);
 }
+
+const BOTS: &str = "/api/orchestrations/bots";
+
+fn state() -> crate::AppState {
+    crate::test_state(
+        "admin",
+        vec![
+            crate::test_device("owner", "token"),
+            crate::test_device("other", "other-token"),
+            crate::test_support::test_peer_device("peer", "peer-token"),
+        ],
+    )
+}
+
+async fn call(
+    state: &crate::AppState,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: serde_json::Value,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let response = super::super::routes::mount(axum::Router::new())
+        .with_state(state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+mod routes {
+    use axum::http::StatusCode;
+    use serde_json::{json, Value};
+
+    use super::super::{orchestration_bots_frame, BotsChange};
+    use super::{call, state, BOTS};
+    use crate::orchestration::events::OrchestrationEvent;
+
+    #[tokio::test]
+    async fn bots_round_trip_through_the_routes() {
+        let s = state();
+        let (st, ada) = call(
+            &s,
+            "token",
+            "POST",
+            BOTS,
+            json!({"name":"Ada","role":"Reviews Rust.","spec":{"agent":"claude","model":"opus"}}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        assert_eq!(ada["rev"], 1);
+        assert!(ada["id"].as_str().unwrap().starts_with("b_"));
+        let (_, listed) = call(&s, "token", "GET", BOTS, Value::Null).await;
+        assert_eq!(listed["bots"], json!([ada.clone()]));
+        let path = format!("{BOTS}/{}", ada["id"].as_str().unwrap());
+        let (st, edited) = call(
+            &s,
+            "other-token",
+            "PUT",
+            &path,
+            json!({"role":"Reviews Go.","base_rev":1}),
+        )
+        .await;
+        assert_eq!(
+            (st, edited["rev"].clone(), edited["role"].clone()),
+            (StatusCode::OK, json!(2), json!("Reviews Go."))
+        );
+        let (st, del) = call(
+            &s,
+            "token",
+            "POST",
+            &format!("{path}/delete"),
+            json!({"base_rev":2}),
+        )
+        .await;
+        assert_eq!(
+            (st, del),
+            (StatusCode::OK, json!({"deleted": ada["id"], "rev": 3}))
+        );
+        assert_eq!(
+            call(&s, "token", "GET", BOTS, Value::Null).await.1,
+            json!({"bots": []})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_edit_or_a_name_taken_in_another_case_changes_nothing() {
+        let s = state();
+        let (_, ada) = call(
+            &s,
+            "token",
+            "POST",
+            BOTS,
+            json!({"name":"Ada","spec":{"agent":"claude"}}),
+        )
+        .await;
+        let ada_path = format!("{BOTS}/{}", ada["id"].as_str().unwrap());
+        let (st, _) = call(
+            &s,
+            "token",
+            "PUT",
+            &ada_path,
+            json!({"role":"Reviews Rust."}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, rex) = call(
+            &s,
+            "token",
+            "POST",
+            BOTS,
+            json!({"name":"Rex","spec":{"agent":"codex"}}),
+        )
+        .await;
+        let rex_path = format!("{BOTS}/{}", rex["id"].as_str().unwrap());
+        let snapshot = call(&s, "token", "GET", BOTS, Value::Null).await.1;
+        let (st, body) = call(
+            &s,
+            "other-token",
+            "PUT",
+            &ada_path,
+            json!({"role":"x","base_rev":1}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(body["rev"], 2);
+        assert_eq!(body["id"], ada["id"]);
+        let (st, body) = call(&s, "token", "PUT", &rex_path, json!({"name":"ADA"})).await;
+        assert_eq!(
+            (st, body["error"]["code"].clone(), body["bot"]["id"].clone()),
+            (StatusCode::CONFLICT, json!("name_taken"), ada["id"].clone())
+        );
+        let (st, body) = call(
+            &s,
+            "token",
+            "POST",
+            BOTS,
+            json!({"name":"ada ","spec":{"agent":"codex"}}),
+        )
+        .await;
+        assert_eq!(
+            (st, body["error"]["code"].clone()),
+            (StatusCode::CONFLICT, json!("name_taken"))
+        );
+        assert_eq!(
+            call(&s, "token", "GET", BOTS, Value::Null).await.1,
+            snapshot
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_bodies_and_peers_are_refused() {
+        let s = state();
+        let (st, _) = call(
+            &s,
+            "token",
+            "POST",
+            BOTS,
+            json!({"name":"Ada","spec":{"agent":"claude","effort":"high"}}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, _) = call(
+            &s,
+            "token",
+            "POST",
+            BOTS,
+            json!({"name":"Ada","spec":{"agent":"claude"},"colour":1}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, body) = call(
+            &s,
+            "token",
+            "POST",
+            BOTS,
+            json!({"name":"bot","spec":{"agent":"claude"}}),
+        )
+        .await;
+        assert_eq!(
+            (st, body["error"]["code"].clone()),
+            (StatusCode::BAD_REQUEST, json!("name_reserved"))
+        );
+        let (st, body) = call(
+            &s,
+            "token",
+            "PUT",
+            &format!("{BOTS}/b_{}", "0".repeat(32)),
+            json!({"role":"x"}),
+        )
+        .await;
+        assert_eq!(
+            (st, body["error"]["code"].clone()),
+            (StatusCode::NOT_FOUND, json!("bot_not_found"))
+        );
+        // A peer gateway may neither read nor change the Bots.
+        for (method, path, body) in [
+            ("GET", BOTS.to_owned(), Value::Null),
+            (
+                "POST",
+                BOTS.to_owned(),
+                json!({"name":"Ada","spec":{"agent":"claude"}}),
+            ),
+        ] {
+            let (st, body) = call(&s, "peer-token", method, &path, body).await;
+            assert_eq!(
+                (st, body["error"]["code"].clone()),
+                (StatusCode::FORBIDDEN, json!("peer_forbidden")),
+                "{method}"
+            );
+        }
+        assert_eq!(
+            call(&s, "token", "GET", BOTS, Value::Null).await.1,
+            json!({"bots": []})
+        );
+    }
+
+    #[tokio::test]
+    async fn each_change_is_announced_once_in_order() {
+        let s = state();
+        let mut rx = s.orchestration_events.subscribe();
+        let (_, ada) = call(
+            &s,
+            "token",
+            "POST",
+            BOTS,
+            json!({"name":"Ada","role":"Reviews Rust.","spec":{"agent":"claude"}}),
+        )
+        .await;
+        let path = format!("{BOTS}/{}", ada["id"].as_str().unwrap());
+        call(&s, "token", "PUT", &path, json!({"role":"Reviews Rust."})).await;
+        call(&s, "token", "PUT", &path, json!({"role":"Reviews Go."})).await;
+        call(&s, "token", "POST", &format!("{path}/delete"), json!({})).await;
+        let mut kinds = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                OrchestrationEvent::Bots(BotsChange::Upsert(bot)) => {
+                    kinds.push(("upsert", bot.rev))
+                }
+                OrchestrationEvent::Bots(BotsChange::Deleted { id, rev }) => {
+                    assert_eq!(json!(id), ada["id"]);
+                    kinds.push(("deleted", rev))
+                }
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        assert_eq!(kinds, [("upsert", 1), ("upsert", 2), ("deleted", 3)]);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn the_bots_frame_carries_the_change_with_its_revision() {
+        let frame: Value = serde_json::from_str(&orchestration_bots_frame(&BotsChange::Deleted {
+            id: "b_1".into(),
+            rev: 4,
+        }))
+        .unwrap();
+        assert_eq!(
+            frame,
+            json!({"t":"orchestration","seq":4,"event":"orchestration.bots","data":{"change":"deleted","id":"b_1","rev":4}})
+        );
+    }
+}
