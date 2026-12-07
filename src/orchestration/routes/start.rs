@@ -103,13 +103,6 @@ pub(super) async fn start(
             "Supply a goal, client_ref and coordinator; goal maximum is 24 KiB",
         ));
     }
-    let conflict = || {
-        api_error(
-            StatusCode::CONFLICT,
-            "client_ref_conflict",
-            "client_ref already belongs to a different request",
-        )
-    };
     // A repeat does what its first request was routed to, whatever the
     // session or the classifier would say now.
     let recorded = intake::recorded(&state.db, &owner, &request.client_ref)
@@ -119,7 +112,7 @@ pub(super) async fn start(
         .as_ref()
         .is_some_and(|recorded| recorded.body_hash != body_hash)
     {
-        return Err(conflict());
+        return Err(client_ref_conflict());
     }
     // Replay is a read, even when the original workspace or agent is gone.
     let replays_run = recorded
@@ -141,7 +134,11 @@ pub(super) async fn start(
         }
         return routed(repeated(&state, existing, request).await, "run");
     }
-    let routed_as = match recorded {
+    // A recorded `run` without a run is one that was refused, or never got
+    // to reserve: nothing was done, so it is routed afresh (the session
+    // switch included). A run's decision is recorded only right before it
+    // is reserved (`start_run`), so no refusal leaves a record behind.
+    let routed_as = match recorded.filter(|recorded| recorded.routed != Routed::Run) {
         Some(recorded) => recorded.routed,
         None => {
             // A start is the person's intent, so it is refused only when
@@ -162,60 +159,66 @@ pub(super) async fn start(
                     ));
                 }
             }
-            let routed_now = route(&state, &request, picks_lead).await?;
-            let stored = intake::record(
-                &state.db,
-                &owner,
-                &request.client_ref,
-                &body_hash,
-                &routed_now,
-            )
-            .await
-            .map_err(internal)?;
-            if stored.body_hash != body_hash {
-                return Err(conflict());
+            match route(&state, &request, picks_lead).await? {
+                Routed::Run => Routed::Run,
+                routed_now => {
+                    let stored = intake::record(
+                        &state.db,
+                        &owner,
+                        &request.client_ref,
+                        &body_hash,
+                        &routed_now,
+                    )
+                    .await
+                    .map_err(internal)?;
+                    if stored.body_hash != body_hash {
+                        return Err(client_ref_conflict());
+                    }
+                    stored.routed
+                }
             }
-            stored.routed
         }
     };
+    match answer_recorded(&state, routed_as, &request).await {
+        Some(answer) => answer,
+        None => start_run(state, owner, request, sends_pools, picks_lead, body_hash).await,
+    }
+}
+
+fn client_ref_conflict() -> (StatusCode, Json<Value>) {
+    api_error(
+        StatusCode::CONFLICT,
+        "client_ref_conflict",
+        "client_ref already belongs to a different request",
+    )
+}
+
+/// Act on a message recorded as `plain` or as a requirement; `None` for `run`.
+async fn answer_recorded(
+    state: &AppState,
+    routed_as: Routed,
+    request: &Start,
+) -> Option<ApiResult<Json<Value>>> {
     match routed_as {
-        Routed::Plain => return Ok(Json(json!({"routed": "plain"}))),
+        Routed::Plain => Some(Ok(Json(json!({"routed": "plain"})))),
         Routed::Requirement(run_id) => {
-            let run = store::read(&state.db, run_id)
-                .await
-                .map_err(internal)?
-                .ok_or_else(super::run_not_found)?;
+            let run = match store::read(&state.db, run_id).await {
+                Ok(Some(run)) => run,
+                Ok(None) => return Some(Err(super::run_not_found())),
+                Err(error) => return Some(Err(internal(error))),
+            };
             // Never the same request as one on `/requirement` in the kernel.
             let answer = super::intake::submit_requirement(
-                &state,
+                state,
                 &run,
-                request.goal,
+                request.goal.clone(),
                 Some(format!("start:{}", request.client_ref)),
             )
             .await;
-            return routed(answer, "requirement");
+            Some(routed(answer, "requirement"))
         }
-        Routed::Run => {}
+        Routed::Run => None,
     }
-    // A refusal from here on leaves nothing recorded, so a retry is routed
-    // afresh (the session switch included) rather than replayed as a run.
-    let client_ref = request.client_ref.clone();
-    let answer = start_run(
-        state.clone(),
-        owner.clone(),
-        request,
-        sends_pools,
-        picks_lead,
-    )
-    .await;
-    if let Err((status, _)) = &answer {
-        if status.is_client_error() {
-            if let Err(error) = intake::forget(&state.db, &owner, &client_ref).await {
-                tracing::warn!(%error, "a refused start's routing was not forgotten");
-            }
-        }
-    }
-    answer
 }
 
 /// Start the run of a message routed as `run`.
@@ -225,6 +228,7 @@ async fn start_run(
     mut request: Start,
     sends_pools: bool,
     picks_lead: bool,
+    body_hash: String,
 ) -> ApiResult<Json<Value>> {
     use crate::tasks::service::task_directory;
     // Before anything is routed or reserved, so the stored request shows the
@@ -439,6 +443,23 @@ async fn start_run(
             .unwrap_or(false),
         _ => false,
     };
+    // Recorded right before the run is reserved: every refusal above leaves
+    // no record. Of two racing copies, the first decision recorded wins.
+    let stored = intake::record(
+        &state.db,
+        &owner,
+        &request.client_ref,
+        &body_hash,
+        &Routed::Run,
+    )
+    .await
+    .map_err(internal)?;
+    if stored.body_hash != body_hash {
+        return Err(client_ref_conflict());
+    }
+    if let Some(answer) = answer_recorded(&state, stored.routed, &request).await {
+        return answer;
+    }
     let (reserved, fresh) = store::reserve(&state.db, owner.clone(), request.clone())
         .await
         .map_err(internal)?;
@@ -608,20 +629,35 @@ async fn start_run(
                 && is_quota_or_capacity_error(&err_msg)
             {
                 mark_candidate_exhausted(&mut run.state.exhausted_candidates, &effective_coder, true);
-                if let Some(fallback) = select_fallback_candidate(
+                let fallback = select_fallback_candidate(
                     &state,
                     run.lead_failover_pool(),
                     &run.state.exhausted_candidates,
                     Some(&effective_coder.agent),
                     requires_mcp,
                 )
-                .await
-                {
+                .await;
+                // The new Lead is stored, request and state together, before
+                // anything is sent to it; a failed write leaves the old one.
+                let fallback = match fallback {
+                    Some(fallback) => match crate::orchestration::intake::take_over(
+                        &state.db, run, &fallback, picks_lead,
+                    )
+                    .await
+                    {
+                        Ok(()) => Some(fallback),
+                        Err(error) => {
+                            tracing::warn!(run_id = %run.id, %error, "the Lead takeover was not stored");
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                if let Some(fallback) = fallback {
                     let prev_label = candidate_display(&effective_coder);
                     let next_label = candidate_display(&fallback);
                     run.state.failover_count = run.state.failover_count.saturating_add(1);
                     let fo_num = run.state.failover_count;
-                    crate::orchestration::intake::take_over(run, &fallback, picks_lead);
                     run.state.steps.insert(
                         run.state.steps.len().saturating_sub(1),
                         PipelineStep {
@@ -783,9 +819,14 @@ async fn route(state: &AppState, request: &Start, picks_lead: bool) -> ApiResult
 async fn pick_lead(state: &AppState, request: &Start) -> ApiResult<(ReviewerSpec, bool)> {
     if let Some(asid) = request.asid.as_deref() {
         if let Some(manager) = state.agent_runtime.manager_for_session(asid).await {
-            let model = match manager.sessions().get_session(asid).await {
-                Ok(info) => info.model,
-                Err(_) => None,
+            let model = match tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                manager.sessions().get_session(asid),
+            )
+            .await
+            {
+                Ok(Ok(info)) => info.model,
+                _ => None,
             };
             let lead = ReviewerSpec {
                 agent: manager.agent().kind().to_string(),

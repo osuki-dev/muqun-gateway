@@ -131,6 +131,32 @@ pub(super) async fn commit(
     .await
 }
 
+/// Store a new Lead as the run's next revision: the request that names it
+/// and the state that runs it, in one transaction.
+pub(super) async fn commit_lead(
+    db: &SqliteStore,
+    id: String,
+    request: super::Start,
+    state: super::RunState,
+    cause: &'static str,
+) -> anyhow::Result<u64> {
+    db.call(move |db| {
+        let tx = db.transaction()?;
+        tx.execute(
+            "UPDATE orchestration_runs SET request=?2, state_json=?3 WHERE id=?1",
+            params![
+                id,
+                serde_json::to_string(&request)?,
+                serde_json::to_string(&state)?
+            ],
+        )?;
+        let rev = next_revision(&tx, &id, cause)?;
+        tx.commit()?;
+        Ok(rev)
+    })
+    .await
+}
+
 /// File the run's root task under the run (`tasks.run_id`), unless it
 /// already belongs to one. Tasks started from it inherit the run.
 fn bind_root(tx: &rusqlite::Transaction<'_>, run_id: &str, task_id: &str) -> rusqlite::Result<()> {

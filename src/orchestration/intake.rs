@@ -271,30 +271,36 @@ pub(crate) async fn record(
     .await
 }
 
-/// Hand the Lead of `run` over to `to` at dispatch. When the gateway named
-/// the Lead (`names_lead`), the stored request names the one that took over,
-/// in the same write.
-pub(crate) fn take_over(run: &mut super::Run, to: &super::ReviewerSpec, names_lead: bool) {
-    run.state.active_coder = Some(to.clone());
-    run.state.coder_asid = None;
+/// Hand the Lead of `run` over to `to` at dispatch. The new state, and when
+/// the gateway named the Lead (`names_lead`) the request naming `to`, are
+/// stored together as the run's next revision before `run` changes, so the
+/// store never holds one without the other.
+pub(crate) async fn take_over(
+    db: &SqliteStore,
+    run: &mut super::Run,
+    to: &super::ReviewerSpec,
+    names_lead: bool,
+) -> anyhow::Result<()> {
+    let mut state = run.state.clone();
+    state.active_coder = Some(to.clone());
+    state.coder_asid = None;
+    let mut request = run.request.clone();
     if names_lead {
-        run.request.coordinator = to.agent.clone();
-        run.request.model = to.model.clone();
-        run.request.variant = to.variant.clone();
-        run.request.machine = to.machine.clone().or(run.request.machine.take());
+        request.coordinator = to.agent.clone();
+        request.model = to.model.clone();
+        request.variant = to.variant.clone();
+        request.machine = to.machine.clone().or(request.machine.take());
     }
-}
-
-/// Forget the routing recorded for `client_ref`: the start was refused, so a
-/// retry is routed afresh.
-pub(crate) async fn forget(db: &SqliteStore, owner: &str, client_ref: &str) -> anyhow::Result<()> {
-    let (owner, client_ref) = (owner.to_owned(), client_ref.to_owned());
-    db.call(move |db| {
-        db.execute(
-            "DELETE FROM orchestration_intake_refs WHERE owner=?1 AND client_ref=?2",
-            params![owner, client_ref],
-        )?;
-        Ok(())
-    })
-    .await
+    let rev = super::store::commit_lead(
+        db,
+        run.id.clone(),
+        request.clone(),
+        state.clone(),
+        "lead_taken_over",
+    )
+    .await?;
+    run.state = state;
+    run.request = request;
+    run.rev = rev;
+    Ok(())
 }

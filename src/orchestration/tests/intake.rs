@@ -491,11 +491,80 @@ async fn a_lead_taken_over_at_dispatch_is_the_one_the_request_names() {
         variant: Some("high".into()),
         machine: None,
     };
-    crate::orchestration::intake::take_over(&mut run, &fallback, true);
-    assert_eq!(run.state.active_coder.as_ref(), Some(&fallback));
-    assert_eq!(run.state.coder_asid, None);
-    let view = serde_json::to_value(&run).unwrap();
-    assert_eq!(view["request"]["coordinator"], "opencode");
+    crate::orchestration::intake::take_over(&state.db, &mut run, &fallback, true)
+        .await
+        .unwrap();
+
+    // Read back from the store, not the value in hand.
+    let stored = crate::orchestration::store::read(&state.db, run.id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state.active_coder.as_ref(), Some(&fallback));
+    assert_eq!(stored.state.coder_asid, None);
+    let view = serde_json::to_value(&stored).unwrap();
+    assert_eq!(view["request"]["coordinator"], "opencode", "{view}");
     assert_eq!(view["request"]["model"], "deepseek/deepseek-pro");
     assert_eq!(view["request"]["variant"], "high");
+}
+
+#[tokio::test]
+async fn a_start_that_loses_the_reserve_race_keeps_its_record() {
+    let state = state();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let mut lead = with_a_message(FakeAgent::new("opencode").with_sessions(&[("s1", 1)]), "s1");
+    lead.mcp = Some(Arc::new(Mutex::new(FakeMcp::default())));
+    lead.session_gate = Some(gate.clone());
+    let prompts = lead.prompts.clone();
+    state.agent_runtime.attach_for_test(lead.manager()).await;
+    let pools = |agent: &str| json!({"shepherd_pool": [{"agent": agent}], "agent_pool": []});
+    let settings = "/api/orchestrations/settings";
+    let (status, _) = call(&state, "token", "PUT", settings, pools("opencode")).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Two copies of one request; the pools change between their reads, so
+    // the one that loses the reserve race finds a different stored request.
+    let mut body = routed_body("race-1", "Add a retry to the upload and verify it");
+    body["asid"] = json!("s1");
+    let post = |body: serde_json::Value| {
+        let state = state.clone();
+        tokio::spawn(
+            async move { call(&state, "token", "POST", "/api/orchestrations", body).await },
+        )
+    };
+    let first = post(body.clone());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let (status, _) = call(&state, "token", "PUT", settings, pools("codex")).await;
+    assert_eq!(status, StatusCode::OK);
+    let second = post(body.clone());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let releaser = {
+        let gate = gate.clone();
+        tokio::spawn(async move {
+            loop {
+                gate.notify_one();
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+    };
+    let (a, b) = (first.await.unwrap(), second.await.unwrap());
+    let (won, lost) = if a.0 == StatusCode::OK {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(won.0, StatusCode::OK, "{}", won.1);
+    assert_eq!(lost.0, StatusCode::CONFLICT, "{}", lost.1);
+    assert_eq!(lost.1["error"]["code"], "client_ref_conflict");
+
+    // A run exists, so the record stays, and the repeat answers that run.
+    let recorded = crate::orchestration::intake::recorded(&state.db, "owner", "race-1")
+        .await
+        .unwrap();
+    assert!(recorded.is_some());
+    let (status, again) = call(&state, "token", "POST", "/api/orchestrations", body).await;
+    releaser.abort();
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["run"]["id"], won.1["run"]["id"]);
+    assert_eq!(prompts.lock().unwrap().len(), 1);
 }
