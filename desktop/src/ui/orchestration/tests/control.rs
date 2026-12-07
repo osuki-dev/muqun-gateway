@@ -394,25 +394,52 @@ fn a_press_never_holds_a_run_for_good() {
         &["pause", "cancel"],
         MaoAttentionParams::default(),
     )];
+    let t0 = std::time::Instant::now();
     // The run's computer is forgotten while a press waits.
-    actions::press(&mut s, "o_h", Act::Pause);
+    actions::press_at(&mut s, "o_h", Act::Pause, t0);
     s.forgotten_computers.insert("peer-b".into());
-    assert!(!actions::pending(&s, "o_h"));
+    assert!(!actions::pending_at(&s, "o_h", t0));
     s.forgotten_computers.clear();
 
     // An answer that never comes holds the buttons no longer than the
     // request could take.
-    for press in s.orchestration.control_tickets.values_mut() {
-        press.sent_ms = now_ms() - actions::PRESS_HOLD_MS - 1;
-    }
-    assert!(!actions::pending(&s, "o_h"));
-    actions::press(&mut s, "o_h", Act::Cancel);
+    assert!(actions::pending_at(&s, "o_h", t0));
+    let later = t0 + actions::PRESS_HOLD;
+    assert!(!actions::pending_at(&s, "o_h", later));
+    actions::press_at(&mut s, "o_h", Act::Cancel, later);
     assert_eq!(sent(&mut rx).len(), 2);
-    assert_eq!(
-        s.orchestration.control_tickets.len(),
-        1,
-        "the stale press is gone"
-    );
+}
+
+#[test]
+fn a_command_pressed_again_before_any_answer_keeps_its_client_ref() {
+    let (mut s, mut rx) = state();
+    s.orchestration.runs = vec![run_with(
+        "o_i",
+        "item_failed",
+        &["retry_item", "skip_item", "cancel"],
+        MaoAttentionParams {
+            item: Some("t_1".into()),
+            ..Default::default()
+        },
+    )];
+    let retry = || Act::RetryItem("t_1".into());
+    let t0 = std::time::Instant::now();
+    actions::press_at(&mut s, "o_i", retry(), t0);
+    let first = sent(&mut rx).remove(0);
+
+    // The request is still on its way when the press stops holding the
+    // run: pressing the same command again names the same command.
+    let later = t0 + actions::PRESS_HOLD;
+    actions::press_at(&mut s, "o_i", retry(), later);
+    let second = sent(&mut rx).remove(0);
+    assert_eq!(second.what, first.what);
+    assert_eq!(second.client_ref, first.client_ref);
+
+    // Once an answer came, the next press is a new command.
+    on_gateway_orchestration(&mut s, "peer-b", second.ticket, Ok(serde_json::json!({})));
+    actions::press_at(&mut s, "o_i", retry(), later);
+    let third = sent(&mut rx).remove(0);
+    assert_ne!(third.client_ref, first.client_ref);
 }
 
 #[test]

@@ -42,9 +42,13 @@ pub struct ControlPress {
     pub run: String,
     /// The computer the command went to.
     pub computer: String,
-    /// When it was sent: a press older than [`PRESS_HOLD_MS`] no longer
-    /// holds the run's buttons.
-    pub sent_ms: u64,
+    /// When it was sent (a monotonic clock): a press older than
+    /// [`PRESS_HOLD`] no longer holds the run's buttons.
+    pub sent: std::time::Instant,
+    /// Which command it is: the action, its item and its mode. A new press
+    /// of the same command reuses this press's `client_ref` until an
+    /// answer arrives.
+    pub command: String,
     /// Sent with the command, so a resend of the same press is one command
     /// to the gateway.
     pub client_ref: String,
@@ -131,18 +135,22 @@ fn todays(s: &UiState, run: &MaoRun, place: Place) -> Vec<Act> {
 
 /// How long a press holds its run's buttons at most: the request's timeout
 /// (120 s) and a margin. An answer that never comes cannot hold them longer.
-pub(super) const PRESS_HOLD_MS: u64 = 130_000;
+pub(super) const PRESS_HOLD: std::time::Duration = std::time::Duration::from_secs(130);
 
-/// Whether `press` still waits for its answer: it is recent, and its
+/// Whether `press` still holds its run's buttons: it is recent, and its
 /// computer was not forgotten.
-fn live(s: &UiState, press: &ControlPress, now: u64) -> bool {
-    now.saturating_sub(press.sent_ms) < PRESS_HOLD_MS
+fn live(s: &UiState, press: &ControlPress, now: std::time::Instant) -> bool {
+    now.saturating_duration_since(press.sent) < PRESS_HOLD
         && !s.forgotten_computers.contains(&press.computer)
 }
 
 /// Whether a command for run `run_id` is waiting for its answer.
 pub(super) fn pending(s: &UiState, run_id: &str) -> bool {
-    let now = now_ms();
+    pending_at(s, run_id, std::time::Instant::now())
+}
+
+/// [`pending`] at `now`.
+pub(super) fn pending_at(s: &UiState, run_id: &str, now: std::time::Instant) -> bool {
     s.orchestration
         .control_tickets
         .values()
@@ -270,7 +278,9 @@ pub(super) fn retry_choices(s: &UiState, k: &Kit, run: &MaoRun) -> Option<El> {
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
                 .disabled(busy)
-                .on_press(move |s: &mut UiState| retry_item(s, &id, &item, Some(spec.clone())))
+                .on_press(move |s: &mut UiState| {
+                    retry_item(s, &id, &item, Some(spec.clone()), std::time::Instant::now())
+                })
                 .build(k)
                 .key(format!("mao-detail-retry-with-{idx}")),
         );
@@ -281,31 +291,36 @@ pub(super) fn retry_choices(s: &UiState, k: &Kit, run: &MaoRun) -> Option<El> {
 /// What pressing `act` on run `run_id` does. A press while a command for
 /// the run is in flight sends nothing.
 pub(super) fn press(s: &mut UiState, run_id: &str, act: Act) {
-    if sends(&act) && pending(s, run_id) {
+    press_at(s, run_id, act, std::time::Instant::now());
+}
+
+/// [`press`] at `now`.
+pub(super) fn press_at(s: &mut UiState, run_id: &str, act: Act, now: std::time::Instant) {
+    if sends(&act) && pending_at(s, run_id, now) {
         return;
     }
     match act {
-        Act::Rework => rework(s, run_id),
+        Act::Rework => rework(s, run_id, now),
         Act::Approve => {
-            call(s, run_id, "approve", serde_json::json!({}), None);
+            call(s, run_id, "approve", serde_json::json!({}), None, now);
         }
         Act::Cancel => {
-            call(s, run_id, "cancel", serde_json::json!({}), None);
+            call(s, run_id, "cancel", serde_json::json!({}), None, now);
         }
-        Act::Pause => pause(s, run_id, "after_turn"),
-        Act::Freeze => pause(s, run_id, "freeze"),
+        Act::Pause => pause(s, run_id, "after_turn", now),
+        Act::Freeze => pause(s, run_id, "freeze", now),
         Act::Resume => {
             let note = typed_note(s, run_id);
             let mut body = serde_json::json!({});
             if let Some(note) = &note {
                 body["note"] = serde_json::json!(note);
             }
-            call(s, run_id, "resume", body, note);
+            call(s, run_id, "resume", body, note, now);
         }
-        Act::RetryItem(item) => retry_item(s, run_id, &item, None),
+        Act::RetryItem(item) => retry_item(s, run_id, &item, None, now),
         Act::SkipItem(item) => {
             let path = format!("items/{item}/skip");
-            call(s, run_id, &path, serde_json::json!({}), None);
+            call(s, run_id, &path, serde_json::json!({}), None, now);
         }
         Act::Review => open_run_inspector(s, run_id),
         Act::SwitchToFallback => {
@@ -322,13 +337,13 @@ pub(super) fn press(s: &mut UiState, run_id: &str, act: Act) {
     }
 }
 
-fn pause(s: &mut UiState, run_id: &str, mode: &str) {
+fn pause(s: &mut UiState, run_id: &str, mode: &str, now: std::time::Instant) {
     let body = serde_json::json!({ "mode": mode });
-    call(s, run_id, "pause", body, None);
+    call(s, run_id, "pause", body, None, now);
 }
 
 /// Another round, with the findings picked and the note typed for it.
-fn rework(s: &mut UiState, run_id: &str) {
+fn rework(s: &mut UiState, run_id: &str, now: std::time::Instant) {
     let note = typed_note(s, run_id);
     let Some(run) = s.orchestration.runs.iter().find(|r| r.id == run_id) else {
         return;
@@ -349,7 +364,7 @@ fn rework(s: &mut UiState, run_id: &str) {
             .collect();
         body["selected_findings"] = serde_json::json!(indices);
     }
-    if let Some(ticket) = call(s, run_id, "rework", body, note) {
+    if let Some(ticket) = call(s, run_id, "rework", body, note, now) {
         if let Some(press) = s.orchestration.control_tickets.get_mut(&ticket) {
             press.rework = true;
         }
@@ -363,15 +378,16 @@ pub(super) fn retry_item(
     run_id: &str,
     item: &str,
     agent: Option<serde_json::Value>,
+    now: std::time::Instant,
 ) {
-    if pending(s, run_id) || !plain_segment(item) {
+    if pending_at(s, run_id, now) || !plain_segment(item) {
         return;
     }
     let mut body = serde_json::json!({});
     if let Some(agent) = agent {
         body["agent"] = agent;
     }
-    call(s, run_id, &format!("items/{item}/retry"), body, None);
+    call(s, run_id, &format!("items/{item}/retry"), body, None, now);
 }
 
 /// The note typed in the inspector for `run_id`. It stays in its field until
@@ -386,15 +402,21 @@ fn typed_note(s: &UiState, run_id: &str) -> Option<String> {
     (mine && !note.is_empty()).then(|| note.to_string())
 }
 
-/// POST `{run}/{action}` with `body` and a fresh `client_ref`, to the
-/// computer the run lives on (which need not be the one shown). Returns the
-/// ticket, or `None` when the run is not held.
+/// POST `{run}/{action}` with `body` and a `client_ref`, to the computer
+/// the run lives on (which need not be the one shown). Returns the ticket,
+/// or `None` when the run is not held.
+///
+/// The `client_ref` is fresh, unless an earlier press of the same command
+/// for this run got no answer yet (it outlived [`PRESS_HOLD`] while its
+/// request was still on its way): then it is that press's, so the gateway
+/// runs the command once.
 fn call(
     s: &mut UiState,
     run_id: &str,
     action: &str,
     mut body: serde_json::Value,
     note: Option<String>,
+    now: std::time::Instant,
 ) -> Option<u64> {
     let computer = s
         .orchestration
@@ -402,20 +424,32 @@ fn call(
         .iter()
         .find(|r| r.id == run_id)
         .map(|r| crate::config::normalize_active_computer(&r.computer))?;
-    let client_ref = format!("desk-{}", uuid::Uuid::new_v4().simple());
-    body["client_ref"] = serde_json::json!(client_ref);
-    // Presses that can no longer be answered here go.
-    let now = now_ms();
-    let stale: Vec<u64> = s
+    let command = match body.get("mode").and_then(|mode| mode.as_str()) {
+        Some(mode) => format!("{action}#{mode}"),
+        None => action.to_string(),
+    };
+    // The unanswered press of this command takes its place; presses for a
+    // forgotten computer go.
+    let earlier: Vec<u64> = s
         .orchestration
         .control_tickets
         .iter()
-        .filter(|(_, press)| !live(s, press, now))
+        .filter(|(_, press)| {
+            (press.run == run_id && press.command == command)
+                || s.forgotten_computers.contains(&press.computer)
+        })
         .map(|(ticket, _)| *ticket)
         .collect();
-    for ticket in stale {
-        s.orchestration.control_tickets.remove(&ticket);
+    let mut reused = None;
+    for ticket in earlier {
+        if let Some(press) = s.orchestration.control_tickets.remove(&ticket) {
+            if press.run == run_id && press.command == command {
+                reused = Some(press.client_ref);
+            }
+        }
     }
+    let client_ref = reused.unwrap_or_else(|| format!("desk-{}", uuid::Uuid::new_v4().simple()));
+    body["client_ref"] = serde_json::json!(client_ref);
     let ticket = s.next_token;
     s.next_token += 1;
     s.orchestration.control_tickets.insert(
@@ -423,7 +457,8 @@ fn call(
         ControlPress {
             run: run_id.to_string(),
             computer: computer.clone(),
-            sent_ms: now,
+            sent: now,
+            command,
             client_ref,
             note,
             rework: false,

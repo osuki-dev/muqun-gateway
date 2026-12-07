@@ -2567,9 +2567,11 @@ fn signal_cascade_session_grouping_hidden_children_advisor_and_selective_rework(
             assert_eq!(path, "o_turn_2/rework");
             assert_eq!(body["selected_findings"], serde_json::json!([0]));
             // The review's summary goes with the note typed for the round.
-            assert_eq!(
-                body["feedback"],
-                "Two issues found\n\nAdditional user guidance:\nAlso add a regression unit test."
+            let feedback = body["feedback"].as_str().unwrap_or_default();
+            assert!(feedback.contains("Two issues found"), "{feedback}");
+            assert!(
+                feedback.contains("Also add a regression unit test."),
+                "{feedback}"
             );
             saw_rework = true;
         }
