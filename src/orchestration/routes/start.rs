@@ -134,11 +134,21 @@ pub(super) async fn start(
         }
         return routed(repeated(&state, existing, request).await, "run");
     }
-    // A recorded `run` without a run is one that was refused, or never got
-    // to reserve: nothing was done, so it is routed afresh (the session
-    // switch included). A run's decision is recorded only right before it
-    // is reserved (`start_run`), so no refusal leaves a record behind.
-    let routed_as = match recorded.filter(|recorded| recorded.routed != Routed::Run) {
+    // A recorded `run` without a run never got to reserve (the gateway
+    // stopped in between): nothing was done, so the record is dropped and the
+    // message routed afresh (the session switch included), and its new
+    // routing is recorded in its place. A run's decision is recorded only
+    // right before it is reserved (`start_run`), so no refusal leaves one.
+    let recorded = match recorded {
+        Some(recorded) if recorded.routed == Routed::Run => {
+            intake::drop_unreserved(&state.db, &owner, &request.client_ref)
+                .await
+                .map_err(internal)?;
+            None
+        }
+        recorded => recorded,
+    };
+    let routed_as = match recorded {
         Some(recorded) => recorded.routed,
         None => {
             // A start is the person's intent, so it is refused only when

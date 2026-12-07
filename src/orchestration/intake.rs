@@ -271,6 +271,24 @@ pub(crate) async fn record(
     .await
 }
 
+/// Drop a recorded `run` for `client_ref` whose run was never reserved.
+pub(crate) async fn drop_unreserved(
+    db: &SqliteStore,
+    owner: &str,
+    client_ref: &str,
+) -> anyhow::Result<()> {
+    let (owner, client_ref) = (owner.to_owned(), client_ref.to_owned());
+    db.call(move |db| {
+        db.execute(
+            "DELETE FROM orchestration_intake_refs
+             WHERE owner=?1 AND client_ref=?2 AND routed='run'",
+            params![owner, client_ref],
+        )?;
+        Ok(())
+    })
+    .await
+}
+
 /// Hand the Lead of `run` over to `to` at dispatch. The new state, and when
 /// the gateway named the Lead (`names_lead`) the request naming `to`, are
 /// stored together as the run's next revision before `run` changes, so the
