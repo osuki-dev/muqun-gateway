@@ -454,72 +454,6 @@ fn a_list_sync_reads_each_run_it_advanced() {
 }
 
 #[test]
-fn a_queued_cancel_keeps_the_run_cancelled() {
-    let (tx, mut rx) = crate::model::commands::channel();
-    let mut s = UiState::new(tx);
-    s.demo = false;
-    s.hub_label = "This computer".into();
-    let mut stored = serde_json::json!({
-        "run": gateway_run_json("o_stop", 4, "coding"),
-        "rev": 4,
-        "attention": {"state": "working", "line": "Working (round 1)", "actions": ["cancel"],
-                      "code": "working", "params": {"round": 1}},
-        "subtasks": []
-    });
-    on_gateway_orchestration(&mut s, "local", 0, Ok(stored.clone()));
-    on_gateway_feed(&mut s, "local", true);
-    run_requests(&mut rx);
-
-    cancel_run(&mut s, "o_stop");
-    let ticket = run_requests(&mut rx)
-        .into_iter()
-        .find_map(|(ticket, request)| {
-            matches!(request, crate::hub::OrchestrationRequest::Cancel(_)).then_some(ticket)
-        })
-        .expect("the cancel is sent");
-    // `202`: the write is still queued; the answer is the run as stored.
-    on_gateway_orchestration(
-        &mut s,
-        "local",
-        ticket,
-        Ok(serde_json::json!({ "queued": stored.clone() })),
-    );
-    let held = |s: &UiState| {
-        let run = s
-            .orchestration
-            .runs
-            .iter()
-            .find(|r| r.id == "o_stop")
-            .unwrap();
-        (run.rev, run.phase.clone())
-    };
-    assert_eq!(held(&s), (4, MaoPhase::Cancelled));
-    let idle = AgentLiveSnapshot {
-        status_label: String::new(),
-        activity_line: "editing".into(),
-        waiting_attention: false,
-    };
-    assert_eq!(
-        banner_summary(&s, &s.orchestration.runs[0], true, &idle, &idle),
-        "Shepherd stopped.",
-        "the banner no longer words the run as working"
-    );
-
-    stored["run"] = gateway_run_json("o_stop", 5, "cancelled");
-    stored["rev"] = serde_json::json!(5);
-    stored["attention"] = serde_json::json!({
-        "state": "cancelled", "line": "Stopped", "actions": [], "code": "cancelled", "params": {}
-    });
-    on_gateway_orchestration(&mut s, "local", 0, Ok(stored));
-    assert_eq!(held(&s), (5, MaoPhase::Cancelled));
-    let run = &s.orchestration.runs[0];
-    assert_eq!(
-        run.attention.as_ref().map(|a| a.code.as_str()),
-        Some("cancelled")
-    );
-}
-
-#[test]
 fn the_banner_words_the_gateways_situation_in_the_desktops_language() {
     let (tx, _rx) = crate::model::commands::channel();
     let mut s = UiState::new(tx);
@@ -584,7 +518,7 @@ fn the_banner_words_the_gateways_situation_in_the_desktops_language() {
         findings: vec![],
         model_led: true,
         ..with(
-            approved.clone(),
+            approved,
             "completed_model_led",
             "Completed (model-led)",
             none.clone(),
@@ -634,11 +568,6 @@ fn the_banner_words_the_gateways_situation_in_the_desktops_language() {
                 ),
                 t("The selected agent reached its usage limit. Add backup agents to your pool or retry with another model."),
                 t("Execution paused due to an error"),
-            ),
-            (
-                with(approved, "approved", "Approved", none.clone()),
-                format!("{reviewer} · #1 {}", t("approved the changes.")),
-                format!("{} {reviewer} (#1)", t("Reviewed and approved by")),
             ),
             (
                 model_led,
@@ -892,37 +821,6 @@ fn gateway_dispatch_start_and_cross_machine_reviewer_control_actions() {
             .is_none_or(|list| list.is_empty()),
         "optimistic echo should reconcile against wrapped orchestration prompt"
     );
-
-    // Control actions on o_* runs forward to Gateway endpoints (with optional extra rework note).
-    s.orchestration.rework_note = TextEdit::new("Also add a regression unit test.");
-    s.orchestration.rework_note_run = Some("o_gw_99".into());
-    continue_rework(&mut s, "o_gw_99");
-    assert!(s.orchestration.rework_note.text.is_empty());
-    mark_approved(&mut s, "o_gw_99");
-    cancel_run(&mut s, "o_gw_99");
-    let mut saw = (false, false, false);
-    while let Ok(cmd) = rx.try_recv() {
-        if let Command::Orchestration { request, .. } = cmd {
-            match request {
-                crate::hub::OrchestrationRequest::Rework { run, feedback, .. }
-                    if run == "o_gw_99" =>
-                {
-                    assert!(feedback
-                        .as_deref()
-                        .is_some_and(|f| f.contains("regression unit test")));
-                    saw.0 = true;
-                }
-                crate::hub::OrchestrationRequest::Approve(run) if run == "o_gw_99" => {
-                    saw.1 = true;
-                }
-                crate::hub::OrchestrationRequest::Cancel(run) if run == "o_gw_99" => {
-                    saw.2 = true;
-                }
-                _ => {}
-            }
-        }
-    }
-    assert_eq!(saw, (true, true, true));
 
     // Active Gateway run polling emits Read(id) and throttles rapid repeats.
     s.orchestration.runs[0].phase = MaoPhase::Reviewing { round: 1 };
@@ -2654,22 +2552,32 @@ fn signal_cascade_session_grouping_hidden_children_advisor_and_selective_rework(
             message: "Nit 2".into(),
         },
     ];
+    run2.review_summary = "Two issues found".into();
     toggle_finding_selected(&mut s, "o_turn_2", 1);
-    continue_rework(&mut s, "o_turn_2");
+    s.orchestration.rework_note = TextEdit::new("Also add a regression unit test.");
+    s.orchestration.rework_note_run = Some("o_turn_2".into());
+    actions::press(&mut s, "o_turn_2", actions::Act::Rework);
     let mut saw_rework = false;
     while let Ok(cmd) = rx.try_recv() {
         if let Command::Orchestration {
             request:
-                crate::hub::OrchestrationRequest::Rework {
-                    run,
-                    selected_findings,
+                crate::hub::OrchestrationRequest::Call {
+                    path,
+                    body: Some(body),
                     ..
                 },
             ..
         } = cmd
         {
-            assert_eq!(run, "o_turn_2");
-            assert_eq!(selected_findings, Some(vec![0]));
+            assert_eq!(path, "o_turn_2/rework");
+            assert_eq!(body["selected_findings"], serde_json::json!([0]));
+            // The review's summary goes with the note typed for the round.
+            let feedback = body["feedback"].as_str().unwrap_or_default();
+            assert!(feedback.contains("Two issues found"), "{feedback}");
+            assert!(
+                feedback.contains("Also add a regression unit test."),
+                "{feedback}"
+            );
             saw_rework = true;
         }
     }

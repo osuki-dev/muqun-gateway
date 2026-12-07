@@ -575,6 +575,8 @@ pub struct View {
     pub dismissed_runs: HashSet<String>,
     pub dismissed_quota_banners: HashSet<String>,
     pub bots: bots::Bots,
+    /// Commands sent for run buttons, by ticket, until their answer.
+    pub control_tickets: HashMap<u64, actions::ControlPress>,
 }
 
 fn runs_state_path() -> Option<PathBuf> {
@@ -689,6 +691,7 @@ impl Default for View {
             dismissed_runs: HashSet::new(),
             dismissed_quota_banners: HashSet::new(),
             bots: Default::default(),
+            control_tickets: HashMap::new(),
         }
     }
 }

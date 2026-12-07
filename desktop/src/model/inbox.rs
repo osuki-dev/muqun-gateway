@@ -145,6 +145,8 @@ pub enum SearchOutcome {
 
 #[derive(Debug, Clone)]
 pub enum Update {
+    /// The answer to an orchestration request (`ticket` from 1 on), or a
+    /// live run frame from the gateway's feed (`ticket` 0).
     Orchestration {
         computer: String,
         ticket: u64,
@@ -527,29 +529,36 @@ impl Inbox {
     }
 
     pub fn push(&self, update: Update) {
-        if !matches!(
-            update,
-            Update::Ui(_)
-                | Update::FleetAttention(_)
-                | Update::FleetAttentionUnavailable(_)
-                | Update::FleetSessions { .. }
-                | Update::FleetLink { .. }
-                | Update::Theme(_)
-                | Update::Voice(_)
-                | Update::Storage(_)
-                | Update::Runtimes(_)
-                | Update::PluginPackageProgress(..)
-                | Update::PluginPackage(..)
-                | Update::RuntimeInstalled { .. }
-                | Update::ComputerPairingRequested { .. }
-                | Update::ComputerPairingOutcome { .. }
-                | Update::RemoteComputerInspected { .. }
-                | Update::RemoteComputerAction { .. }
-                | Update::OrchestrationSettingsAnswer { .. }
-                | Update::FileProbed { .. }
-                | Update::ComputerPicture { .. }
-                | Update::ComputerFileLoaded { .. }
-        ) {
+        // The answer to an orchestration request names its computer and
+        // its ticket, so it is never stale: it reaches the UI whatever
+        // happened to the connection it ran on. A live frame (ticket 0)
+        // follows its connection like any other update.
+        let answer = matches!(&update, Update::Orchestration { ticket, .. } if *ticket != 0);
+        if !answer
+            && !matches!(
+                update,
+                Update::Ui(_)
+                    | Update::FleetAttention(_)
+                    | Update::FleetAttentionUnavailable(_)
+                    | Update::FleetSessions { .. }
+                    | Update::FleetLink { .. }
+                    | Update::Theme(_)
+                    | Update::Voice(_)
+                    | Update::Storage(_)
+                    | Update::Runtimes(_)
+                    | Update::PluginPackageProgress(..)
+                    | Update::PluginPackage(..)
+                    | Update::RuntimeInstalled { .. }
+                    | Update::ComputerPairingRequested { .. }
+                    | Update::ComputerPairingOutcome { .. }
+                    | Update::RemoteComputerInspected { .. }
+                    | Update::RemoteComputerAction { .. }
+                    | Update::OrchestrationSettingsAnswer { .. }
+                    | Update::FileProbed { .. }
+                    | Update::ComputerPicture { .. }
+                    | Update::ComputerFileLoaded { .. }
+            )
+        {
             if let Some(origin) = crate::hub::connection_origin() {
                 let kept = self.computers.lock().unwrap().accept(origin, update);
                 if kept {

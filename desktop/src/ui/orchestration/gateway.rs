@@ -715,6 +715,11 @@ pub fn on_gateway_orchestration(
         on_settings_answer(s, &target, ticket, settings, result);
         return;
     }
+    // A run button's answer.
+    if let Some(press) = s.orchestration.control_tickets.remove(&ticket) {
+        actions::on_control_answer(s, computer, press, result);
+        return;
+    }
     let pending_start = s.orchestration.gateway_start_tokens.remove(&ticket);
     let payload = match result {
         Ok(payload) => payload,
