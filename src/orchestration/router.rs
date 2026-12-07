@@ -492,11 +492,11 @@ pub fn build_advisor_prompt(
 /// block from the person's first message by it (`tasks::transcript`).
 pub const SHEPHERD_LEAD_PREFIX: &str = "Shepherd Lead mode — ";
 
-/// Build the Turn-1 Shepherd Lead briefing with live Worker Pool quota percentages
-/// and `tasks.send` stateful worker communication instructions.
+/// Build the Turn-1 Shepherd Lead briefing with live Bot pool quota percentages
+/// and how to talk to Bots with `tasks.send`.
 pub fn format_shepherd_lead_instruction(
     workers: &[CandidateStatus],
-    reviewer: Option<&ReviewerSpec>,
+    _reviewer: Option<&ReviewerSpec>,
     peer_labels: &[String],
 ) -> String {
     let healthy: Vec<String> = workers
@@ -526,9 +526,6 @@ pub fn format_shepherd_lead_instruction(
     } else {
         format!(" Skip exhausted: [{}].", exhausted.join(", "))
     };
-    let rev_note = reviewer
-        .map(|r| format!(" External reviewer: {}.", candidate_display(r)))
-        .unwrap_or_default();
     let peers_note = if peer_labels.is_empty() {
         String::new()
     } else {
@@ -543,11 +540,13 @@ pub fn format_shepherd_lead_instruction(
         )
     };
     format!(
-        "{SHEPHERD_LEAD_PREFIX}You are the Architect, Dispatcher & Reviewer. \
-         Workers (live quota): [{}].{skip_note}{rev_note}{peers_note} \
+        "{SHEPHERD_LEAD_PREFIX}You are the Lead: plan the work, hand bounded pieces to Bots, and check each piece. \
+         Bots (live quota): [{}].{skip_note}{peers_note} \
          Handle trivial Q&A or small edits (<~30 lines) directly to save tokens. \
-         Delegate larger/noisy/remote coding to healthy Workers via tasks.delegate (passing the Worker's configured agent_id, model, and variant; omit mode unless verified; retain task_id and rotate to next healthy Worker if quota is exhausted or LOW). \
-         Use tasks.send(task_id, message, delivery=\"steer\") to push mid-turn user requirement updates into an active Worker, and inspect git diff yourself before finishing — sending rework fixes to that same task_id via tasks.send.",
+         Delegate larger/noisy/remote coding to healthy Bots via tasks.delegate (passing the Bot's configured agent_id, model, and variant; omit mode unless verified; retain task_id and rotate to the next healthy Bot if quota is exhausted or LOW). \
+         Each Bot finishes its piece with tasks.complete and a result (files, verification, open_issues); read it and inspect the git diff yourself before accepting the piece. \
+         Relay the person's new requirements to the Bot working on them with tasks.send(task_id, message, delivery=\"steer\"), and send rework to that same task_id via tasks.send. \
+         When the pieces are done, the gateway verifies the final changes and has a model that did not write them review them.",
         healthy.join(", ")
     )
 }
