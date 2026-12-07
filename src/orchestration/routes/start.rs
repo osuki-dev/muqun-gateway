@@ -64,7 +64,7 @@ pub(super) async fn start(
         .iter()
         .any(|key| body.get(key).is_some());
     let mut request: Start = serde_json::from_value(body).map_err(|_| invalid())?;
-    use crate::tasks::service::{task_directory, valid_goal, valid_name};
+    use crate::tasks::service::{valid_goal, valid_name};
     let reviewer_valid = request.reviewer.as_ref().is_none_or(|rev| {
         valid_name(&rev.agent)
             && rev.model.as_deref().is_none_or(valid_name)
@@ -185,17 +185,48 @@ pub(super) async fn start(
                 .await
                 .map_err(internal)?
                 .ok_or_else(super::run_not_found)?;
+            // Never the same request as one on `/requirement` in the kernel.
             let answer = super::intake::submit_requirement(
                 &state,
                 &run,
                 request.goal,
-                Some(request.client_ref),
+                Some(format!("start:{}", request.client_ref)),
             )
             .await;
             return routed(answer, "requirement");
         }
         Routed::Run => {}
     }
+    // A refusal from here on leaves nothing recorded, so a retry is routed
+    // afresh (the session switch included) rather than replayed as a run.
+    let client_ref = request.client_ref.clone();
+    let answer = start_run(
+        state.clone(),
+        owner.clone(),
+        request,
+        sends_pools,
+        picks_lead,
+    )
+    .await;
+    if let Err((status, _)) = &answer {
+        if status.is_client_error() {
+            if let Err(error) = intake::forget(&state.db, &owner, &client_ref).await {
+                tracing::warn!(%error, "a refused start's routing was not forgotten");
+            }
+        }
+    }
+    answer
+}
+
+/// Start the run of a message routed as `run`.
+async fn start_run(
+    state: AppState,
+    owner: String,
+    mut request: Start,
+    sends_pools: bool,
+    picks_lead: bool,
+) -> ApiResult<Json<Value>> {
+    use crate::tasks::service::task_directory;
     // Before anything is routed or reserved, so the stored request shows the
     // pools the run actually used.
     if !sends_pools {
@@ -590,8 +621,7 @@ pub(super) async fn start(
                     let next_label = candidate_display(&fallback);
                     run.state.failover_count = run.state.failover_count.saturating_add(1);
                     let fo_num = run.state.failover_count;
-                    run.state.active_coder = Some(fallback.clone());
-                    run.state.coder_asid = None;
+                    crate::orchestration::intake::take_over(run, &fallback, picks_lead);
                     run.state.steps.insert(
                         run.state.steps.len().saturating_sub(1),
                         PipelineStep {
@@ -701,6 +731,14 @@ fn take_lead(request: &mut Start, stored: &Start) {
     request.machine = stored.machine.clone();
 }
 
+fn lead_unavailable() -> (StatusCode, Json<Value>) {
+    api_error(
+        StatusCode::CONFLICT,
+        "lead_unavailable",
+        "This session's agent cannot lead an orchestration now",
+    )
+}
+
 /// How the gateway took a message it was not told how to take: a requirement
 /// for the unfinished run of its session, a plain message for a question, or
 /// a run. A body that names its `coordinator` always starts a run.
@@ -761,24 +799,25 @@ async fn pick_lead(state: &AppState, request: &Start) -> ApiResult<(ReviewerSpec
                 variant: model.and_then(|model| model.variant),
                 machine: None,
             };
-            // Unknown counts as having messages: never move on a guess.
-            let has_messages = manager
-                .agent()
-                .get_timeline(asid, 1)
-                .await
-                .map_or(true, |items| !items.is_empty());
+            // Unknown (an error or no answer in time) counts as having
+            // messages: never move on a guess.
+            let has_messages = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                manager.agent().get_timeline(asid, 1),
+            )
+            .await
+            .map_or(true, |read| read.map_or(true, |items| !items.is_empty()));
             if !has_messages {
                 return Ok((lead, false));
             }
             if check_candidate_quota(state, &lead, true).await.is_err() {
-                return Err(api_error(
-                    StatusCode::CONFLICT,
-                    "lead_unavailable",
-                    "This session's agent cannot lead an orchestration now",
-                ));
+                return Err(lead_unavailable());
             }
             return Ok((lead, true));
         }
+        // No attached agent owns the session: it may well have messages, so
+        // it is not moved to another agent.
+        return Err(lead_unavailable());
     }
     for spec in &request.shepherd_pool {
         if check_candidate_quota(state, spec, true).await.is_ok() {

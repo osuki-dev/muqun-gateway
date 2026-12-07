@@ -415,8 +415,87 @@ fn a_request_is_work_whatever_it_ends_with() {
         "  could you rename foo to bar?",
         "Please explain the cache layer?",
         "WOULD YOU look at the flaky test?",
+        "@bot  can   you move the save button?",
+        "(\"Please\" explain the cache layer?)",
     ] {
         assert_eq!(classify(text), Work, "{text:?}");
         assert!(!is_lightweight_query(text), "{text:?}");
     }
+}
+
+#[tokio::test]
+async fn a_session_whose_agent_is_away_is_refused_not_moved() {
+    let state = state();
+    let mut pool_lead = FakeAgent::new("codex");
+    pool_lead.mcp = Some(Arc::new(Mutex::new(FakeMcp::default())));
+    let pool_prompts = pool_lead.prompts.clone();
+    state
+        .agent_runtime
+        .attach_for_test(pool_lead.manager())
+        .await;
+    let pools = json!({"shepherd_pool": [{"agent": "codex"}], "agent_pool": [{"agent": "codex"}]});
+    let (status, _) = call(
+        &state,
+        "token",
+        "PUT",
+        "/api/orchestrations/settings",
+        pools,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // No attached agent owns `s1`.
+    let mut body = routed_body("away-1", "Add a retry to the upload and verify it");
+    body["asid"] = json!("s1");
+    let (status, answer) = call(&state, "token", "POST", "/api/orchestrations", body).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"]["code"], "lead_unavailable");
+    assert_eq!(run_count(&state).await, 0);
+    assert!(pool_prompts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_start_is_evaluated_afresh_on_retry() {
+    let state = state();
+    // The session's agent has no Muqun tools: the first try is refused.
+    let owner = with_a_message(FakeAgent::new("opencode").with_sessions(&[("s1", 1)]), "s1");
+    state.agent_runtime.attach_for_test(owner.manager()).await;
+    let mut body = routed_body("retry-1", "Add a retry to the upload and verify it");
+    body["asid"] = json!("s1");
+    let (status, answer) = call(&state, "token", "POST", "/api/orchestrations", body.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"]["code"], "lead_unavailable");
+
+    // Switched off since: the retry is refused for that, not replayed.
+    let path = "/api/orchestrations/sessions/s1";
+    let (status, _) = call(&state, "token", "PUT", path, json!({"enabled": false})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, answer) = call(&state, "token", "POST", "/api/orchestrations", body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert_eq!(answer["error"]["code"], "shepherd_off");
+}
+
+#[tokio::test]
+async fn a_lead_taken_over_at_dispatch_is_the_one_the_request_names() {
+    let state = state();
+    let mut first = request();
+    first.client_ref = "takeover-1".into();
+    first.coordinator = "codex".into();
+    first.model = Some("openai/gpt-6".into());
+    let (mut run, _) = crate::orchestration::store::reserve(&state.db, "owner".into(), first)
+        .await
+        .unwrap();
+    let fallback = ReviewerSpec {
+        agent: "opencode".into(),
+        model: Some("deepseek/deepseek-pro".into()),
+        variant: Some("high".into()),
+        machine: None,
+    };
+    crate::orchestration::intake::take_over(&mut run, &fallback, true);
+    assert_eq!(run.state.active_coder.as_ref(), Some(&fallback));
+    assert_eq!(run.state.coder_asid, None);
+    let view = serde_json::to_value(&run).unwrap();
+    assert_eq!(view["request"]["coordinator"], "opencode");
+    assert_eq!(view["request"]["model"], "deepseek/deepseek-pro");
+    assert_eq!(view["request"]["variant"], "high");
 }

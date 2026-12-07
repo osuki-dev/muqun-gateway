@@ -53,8 +53,24 @@ pub(crate) fn classify(text: &str) -> Intake {
 /// "please ..."): a request is work whatever it ends with.
 fn opens_with_request(lower: &str) -> bool {
     const OPENERS: &[&str] = &["can you", "could you", "would you", "will you", "please"];
+    // Leading quotes, brackets, mentions (`@name`) and other marks do not
+    // count, nor does repeated whitespace.
+    let mut rest = lower;
+    loop {
+        rest = rest.trim_start();
+        if let Some(mention) = rest.strip_prefix('@') {
+            rest = mention.trim_start_matches(|c: char| !c.is_whitespace());
+        } else if rest.starts_with(|c: char| !c.is_alphanumeric()) {
+            rest = rest.trim_start_matches(|c: char| {
+                !c.is_alphanumeric() && !c.is_whitespace() && c != '@'
+            });
+        } else {
+            break;
+        }
+    }
+    let words = rest.split_whitespace().collect::<Vec<_>>().join(" ");
     OPENERS.iter().any(|opener| {
-        lower
+        words
             .strip_prefix(opener)
             .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric()))
     })
@@ -251,6 +267,34 @@ pub(crate) async fn record(
         )?;
         tx.commit()?;
         Ok(stored)
+    })
+    .await
+}
+
+/// Hand the Lead of `run` over to `to` at dispatch. When the gateway named
+/// the Lead (`names_lead`), the stored request names the one that took over,
+/// in the same write.
+pub(crate) fn take_over(run: &mut super::Run, to: &super::ReviewerSpec, names_lead: bool) {
+    run.state.active_coder = Some(to.clone());
+    run.state.coder_asid = None;
+    if names_lead {
+        run.request.coordinator = to.agent.clone();
+        run.request.model = to.model.clone();
+        run.request.variant = to.variant.clone();
+        run.request.machine = to.machine.clone().or(run.request.machine.take());
+    }
+}
+
+/// Forget the routing recorded for `client_ref`: the start was refused, so a
+/// retry is routed afresh.
+pub(crate) async fn forget(db: &SqliteStore, owner: &str, client_ref: &str) -> anyhow::Result<()> {
+    let (owner, client_ref) = (owner.to_owned(), client_ref.to_owned());
+    db.call(move |db| {
+        db.execute(
+            "DELETE FROM orchestration_intake_refs WHERE owner=?1 AND client_ref=?2",
+            params![owner, client_ref],
+        )?;
+        Ok(())
     })
     .await
 }
