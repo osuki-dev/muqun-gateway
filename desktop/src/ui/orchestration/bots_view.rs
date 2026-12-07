@@ -1,14 +1,19 @@
 //! The named Bot list in the Shepherd card of Settings › Agents: this
 //! computer's Bots, and the editor for one of them.
 
-use super::bots::{self, Draft, DraftError, Listing, MaoBot, MaoBotSpec};
+use super::bots::{
+    self, clean_line, Draft, DraftError, Listing, MaoBot, MaoBotSpec, MAX_FALLBACK, MAX_NAME_CHARS,
+    MAX_ROLE_CHARS,
+};
 use super::*;
 use rune_kit::TextArea;
 
 const MODEL_MENU: &str = "bot-model";
 const FALLBACK_MENU: &str = "bot-fallback";
-const MAX_FALLBACK: usize = 4;
-const MAX_ROLE_CHARS: usize = 2000;
+/// Longest gateway text drawn in a row: a name, a role preview, a model.
+const SHOWN_NAME: usize = 40;
+const SHOWN_LINE: usize = 120;
+const SHOWN_LABEL: usize = 80;
 
 fn menu(key: &str) -> OpenMenu {
     OpenMenu::Setting(key.to_string())
@@ -82,7 +87,7 @@ fn pick(s: &mut UiState, key: &str, role: MaoRoleConfig) {
 /// A model as the pool rows show it: agent, model, effort, computer.
 fn spec_label(s: &UiState, spec: &MaoBotSpec) -> String {
     let language = s.cfg.general.language;
-    let mut label = s.agent_name(&spec.agent);
+    let mut label = clean_line(&s.agent_name(&spec.agent), SHOWN_NAME);
     label.push_str(" · ");
     match bots::spec_role(spec).and_then(|role| role.model) {
         Some(model) => {
@@ -101,7 +106,7 @@ fn spec_label(s: &UiState, spec: &MaoBotSpec) -> String {
         label.push_str(" @ ");
         label.push_str(machine);
     }
-    label
+    clean_line(&label, SHOWN_LABEL)
 }
 
 /// A model pill that opens the picker, styled like the pool rows' pills.
@@ -217,13 +222,7 @@ fn picker(
 
 fn bot_row(s: &UiState, k: &Kit, bot: &MaoBot, busy: bool) -> El {
     let language = s.cfg.general.language;
-    let role_line = bot
-        .role
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let role_line = clean_line(bot.role.lines().next().unwrap_or_default(), SHOWN_LINE);
     let (edit_id, delete_id) = (bot.id.clone(), bot.id.clone());
     row()
         .key(format!("settings-bot-row-{}", bot.id))
@@ -237,10 +236,12 @@ fn bot_row(s: &UiState, k: &Kit, bot: &MaoBot, busy: bool) -> El {
         .border(1.0, k.c.border_weak)
         .child(agents::mark(&bot.spec.agent, 14.0, s.dark))
         .child(
-            text(bot.name.clone())
+            text(clean_line(&bot.name, SHOWN_NAME))
                 .font(k.ty.small_medium)
                 .color(k.c.text_base)
-                .single_line(),
+                .single_line()
+                .truncate()
+                .min_w(0.0),
         )
         .child(
             text(role_line)
@@ -367,13 +368,28 @@ fn editor(s: &UiState, k: &Kit, layer: &mut Vec<El>, draft: &Draft) -> El {
     }
 
     let role_chars = draft.role.text.chars().count();
-    let left = MAX_ROLE_CHARS as i64 - role_chars as i64;
+    let name_chars = draft.name.text.chars().count();
+    let role_over = role_chars > MAX_ROLE_CHARS;
+    let name_over = name_chars > MAX_NAME_CHARS;
     let error = draft.error.as_ref().map(|error| match error {
         DraftError::NameTaken => tr(language, "A Bot with this name already exists"),
         DraftError::Stale => tr(language, "Changed on another device; showing the latest"),
+        DraftError::Gone => tr(
+            language,
+            "This Bot was deleted on another device; saving creates it again",
+        ),
         DraftError::Refused(reason) => reason.clone(),
     });
-    let can_save = bots::can_save(draft) && left >= 0;
+    let can_save = bots::can_save(draft);
+    let counter = |count: usize, max: usize| {
+        text(format!("{count}/{max}"))
+            .font(k.ty.caption())
+            .color(if count > max {
+                k.c.danger.fg
+            } else {
+                k.c.text_faint
+            })
+    };
 
     let mut actions = row().w_full().gap(8.0).center_y();
     if let Some(error) = error {
@@ -434,12 +450,14 @@ fn editor(s: &UiState, k: &Kit, layer: &mut Vec<El>, draft: &Draft) -> El {
                             .label(tr_ref(language, "Name"))
                             .placeholder(tr_ref(language, "Name"))
                             .width(None)
+                            .invalid(name_over)
                             .disabled(draft.saving)
                             .on_edit(name_edit)
                             .build(k)
                             .key("settings-bot-name"),
                     ),
                 )
+                .child(counter(name_chars, MAX_NAME_CHARS))
                 .child(model_picker),
         )
         .child(
@@ -448,22 +466,17 @@ fn editor(s: &UiState, k: &Kit, layer: &mut Vec<El>, draft: &Draft) -> El {
                 .placeholder(tr_ref(language, "What this Bot does, in a few sentences"))
                 .width(None)
                 .auto_grow(2, 6)
-                .invalid(left < 0)
+                .invalid(role_over)
                 .disabled(draft.saving)
                 .on_edit(role_edit)
                 .build(k)
                 .key("settings-bot-role"),
         )
         .child(
-            row().w_full().child(el().grow(1.0)).child(
-                text(format!("{role_chars}/{MAX_ROLE_CHARS}"))
-                    .font(k.ty.caption())
-                    .color(if left < 0 {
-                        k.c.danger.fg
-                    } else {
-                        k.c.text_faint
-                    }),
-            ),
+            row()
+                .w_full()
+                .child(el().grow(1.0))
+                .child(counter(role_chars, MAX_ROLE_CHARS)),
         )
         .child(fallback_row)
         .child(actions)
@@ -509,7 +522,12 @@ pub(super) fn section(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             _ => rows = rows.child(bot_row(s, k, bot, draft.is_some_and(|d| d.saving))),
         }
     }
-    if let Some(d) = draft.filter(|d| d.id.is_none()) {
+    // A new Bot, or an edit whose Bot is not listed: never left undrawn.
+    let unlisted = |d: &&Draft| {
+        d.id.as_deref()
+            .is_none_or(|id| !list.iter().any(|b| b.id == id))
+    };
+    if let Some(d) = draft.filter(unlisted) {
         rows = rows.child(editor(s, k, layer, d));
     }
 
