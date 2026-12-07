@@ -225,7 +225,12 @@ fn a_run_feed_resync_reads_the_list_and_a_live_feed_stops_polling() {
         let mut requests = Vec::new();
         while let Ok(cmd) = rx.try_recv() {
             if let Command::Orchestration { request, .. } = cmd {
-                if !matches!(request, crate::hub::OrchestrationRequest::SettingsRead) {
+                if !matches!(&request, crate::hub::OrchestrationRequest::SettingsRead)
+                    && !matches!(
+                        &request,
+                        crate::hub::OrchestrationRequest::Call { path, .. } if path == "bots"
+                    )
+                {
                     requests.push(request);
                 }
             }
