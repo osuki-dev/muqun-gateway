@@ -110,16 +110,19 @@ async fn run_local(cwd: &str, script: &str, env: &[(String, String)]) -> anyhow:
     Err(anyhow::anyhow!("shell script timed out"))
 }
 
-/// Fixed start of every script: no inherited repository override, C locale, no
-/// optional index writes, `g` = git with hooks and fsmonitor off, run from the top
-/// of the work tree, then the first line.
+/// Fixed start of every script: stderr dropped (a host that merges it into stdout
+/// cannot break the framing), every inherited `GIT_*` cleared, C locale, no system
+/// or global config, no lazy fetch, no optional index writes, `g` = git with hooks,
+/// fsmonitor, global attributes and global excludes off, run from the top of the
+/// work tree, then the first line.
 const PRELUDE: &str = r#"set -u
+exec 2>/dev/null
 for v in $(env | sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 LC_ALL=C; export LC_ALL
 GIT_CONFIG_NOSYSTEM=1; GIT_CONFIG_GLOBAL=/dev/null; GIT_OPTIONAL_LOCKS=0
-GIT_TERMINAL_PROMPT=0; GIT_PAGER=cat
-export GIT_CONFIG_NOSYSTEM GIT_CONFIG_GLOBAL GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT GIT_PAGER
-g() { git --no-pager --no-optional-locks -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null "$@"; }
+GIT_TERMINAL_PROMPT=0; GIT_PAGER=cat; GIT_NO_LAZY_FETCH=1
+export GIT_CONFIG_NOSYSTEM GIT_CONFIG_GLOBAL GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT GIT_PAGER GIT_NO_LAZY_FETCH
+g() { git --no-pager --no-optional-locks -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null -c core.excludesFile=/dev/null "$@"; }
 top=$(g rev-parse --show-toplevel) || exit 3
 cd "$top" || exit 3
 topr=$(pwd -P) || exit 3
@@ -130,8 +133,13 @@ const END: &str = "printf '__end__ %s\\n' \"$nonce\"\n";
 
 /// The working tree (tracked and untracked, ignored files excluded) as a tree in a
 /// temporary index that HEAD is read into. Sets `head` (`none` when HEAD is unborn;
-/// a HEAD that exists but cannot be read stops the script) and `tree`.
-const TEMP_TREE: &str = r#"tmpd=$(mktemp -d "${TMPDIR:-/tmp}/muqun-git.XXXXXX") || exit 3
+/// a HEAD that exists but cannot be read stops the script) and `tree`. A `TMPDIR`
+/// that is relative or inside the work tree is not used (`/tmp` instead), so the
+/// temporary index never lands in the tree it describes.
+const TEMP_TREE: &str = r#"tbase=${TMPDIR:-/tmp}
+case "$tbase" in /*) ;; *) tbase=/tmp ;; esac
+case "$(cd "$tbase" && pwd -P)/" in "$topr"/*) tbase=/tmp ;; esac
+tmpd=$(mktemp -d "$tbase/muqun-git.XXXXXX") || exit 3
 trap 'rm -rf "$tmpd"' EXIT
 trap 'exit 4' HUP INT TERM
 GIT_INDEX_FILE="$tmpd/index"; export GIT_INDEX_FILE
@@ -154,7 +162,9 @@ base=$full
 "#;
 
 /// For every gitlink in the temporary tree (a submodule or an embedded repository):
-/// its HEAD and a hash of its `git status --porcelain=v1 -z`, hashed together. A
+/// its HEAD and the tree of its real content (tracked and untracked files, its own
+/// ignore rules applied), built like the top-level tree in a second temporary index;
+/// one level deep. These lines are hashed together. A
 /// gitlink whose directory has no `.git` (not checked out) counts as absent. More
 /// than 32, a name git has to quote, one whose git directory (a `.git` directory, or
 /// the target of a `gitdir:` file) lies outside the work tree, or one that cannot be
@@ -163,6 +173,7 @@ base=$full
 const FINGERPRINT: &str = r#"g -c core.quotePath=false ls-files -s > "$tmpd/ls" || exit 5
 awk 'substr($0, 1, 7) == "160000 "' "$tmpd/ls" > "$tmpd/links" || exit 5
 tab=$(printf '\t')
+cr=$(printf '\r')
 : > "$tmpd/nested" || exit 5
 n=0
 while IFS= read -r line; do
@@ -175,19 +186,23 @@ while IFS= read -r line; do
     continue
   fi
   if [ -d "$p/.git" ] && [ ! -L "$p/.git" ]; then
-    gd=$p/.git
+    gd=./$p/.git
   else
     first=
     IFS= read -r first < "$p/.git" || [ -n "$first" ] || exit 9
+    first=${first%"$cr"}
     case "$first" in 'gitdir: '?*) gd=${first#gitdir: } ;; *) exit 9 ;; esac
-    case "$gd" in /*) ;; *) gd=$p/$gd ;; esac
+    case "$gd" in /*) ;; *) gd=./$p/$gd ;; esac
   fi
   gdr=$(cd "$gd" && pwd -P) || exit 9
   case "$gdr" in "$topr"/*) ;; *) exit 9 ;; esac
   nhead=$(unset GIT_INDEX_FILE; g -C "$p" rev-parse -q --verify --end-of-options 'HEAD^{commit}') || exit 9
-  (unset GIT_INDEX_FILE; g -C "$p" status --porcelain=v1 -z) > "$tmpd/st" || exit 9
-  nst=$(g hash-object --no-filters --stdin < "$tmpd/st") || exit 9
-  printf '%s %s %s\n' "$nhead" "$nst" "$p" >> "$tmpd/nested" || exit 9
+  ntree=$(GIT_INDEX_FILE="$tmpd/nidx"; export GIT_INDEX_FILE
+    rm -f "$GIT_INDEX_FILE" || exit 1
+    g -C "$p" read-tree --end-of-options "$nhead" || exit 1
+    g -C "$p" add -A -- . || exit 1
+    g -C "$p" write-tree) || exit 9
+  printf '%s %s %s\n' "$nhead" "$ntree" "$p" >> "$tmpd/nested" || exit 9
 done < "$tmpd/links"
 if [ "$n" -eq 0 ]; then
   nested=none
@@ -204,39 +219,46 @@ printf 'fp:%s:%s:%s\n' "$head" "$tree" "$nested"
 /// change (file to symlink, say) is one numstat entry but two patch blocks with the
 /// same `diff --git` line, so a repeated header keeps the ordinal.
 ///
-/// The statement rule follows `strength::has_schema_statement`: a verb, up to two
-/// modifier words, then `table` or `index` as a whole word, case-insensitive, with
-/// a statement allowed to span the last three added lines of a file; a trailing
-/// backslash and literal `\n` / `\t` escapes count as space. Whitespace is built
-/// from character codes so every awk reads the bracket the same way.
+/// The statement rule is a stopgap copy of `strength::has_schema_statement`: all
+/// added lines of a file are joined with newlines and lowercased; a backslash at the
+/// end of a line (before LF or CRLF) and literal `\n` / `\t` escapes count as space;
+/// then a verb (`create|alter|drop`) followed by whitespace, up to two of the same
+/// modifier words (`or replace`, `unique`, `temp`, ...), and `table` or `index` as a
+/// whole word. The joined text is bounded by the scan bound: past it the file being
+/// read and every later one count as schema changes (S3). Whitespace is built from
+/// character codes so every awk reads the bracket the same way.
 const CHANGED_PATHS: &str = r#"g diff-tree -r -M --numstat -z --end-of-options "$base" "$tree" -- || exit 7
 printf '\000__scan__\n'
 { g diff-tree -r -M -p -U0 --no-color --end-of-options "$base" "$tree" -- || printf '\n__gitfail__\n'; } | awk -v max="$scan_max" '
+function judge() { if (idx >= 0 && buf ~ re) print "s " idx; buf = ""; sep = "" }
 BEGIN {
-  idx = -1; inhead = 0; seen = 0; hit = 0; last = ""; p1 = ""; p2 = ""
-  ws = "[ " sprintf("%c%c%c%c", 9, 11, 12, 13) "]+"
-  m = "(unique|temp|temporary|virtual|global|local|clustered|nonclustered|fulltext|spatial|unlogged)"
+  idx = -1; inhead = 0; seen = 0; last = ""; buf = ""; sep = ""
+  ws = "[ " sprintf("%c%c%c%c%c", 9, 10, 11, 12, 13) "]+"
+  m = "(or" ws "replace|unique|temp|temporary|virtual|global|local|clustered|nonclustered|fulltext|spatial|unlogged|foreign|external|transient)"
   re = "(create|alter|drop)" ws "(" m ws ")?(" m ws ")?(table|index)([^a-z0-9_]|$)"
+  bs = sprintf("%c", 92); cr = sprintf("%c", 13); nl = sprintf("%c", 10)
 }
 {
   seen += length($0) + 1
   if (seen > max) { print "t " idx; done = 1; exit }
   if ($0 == "__gitfail__") { print "t " idx; done = 1; exit }
   if (substr($0, 1, 11) == "diff --git ") {
-    if ($0 != last) { idx++; hit = 0; p1 = ""; p2 = "" }
+    if ($0 != last) { judge(); idx++ }
     last = $0; inhead = 1; next
   }
   if (inhead) { if (substr($0, 1, 2) == "@@") inhead = 0; next }
-  if (!hit && substr($0, 1, 1) == "+") {
+  if (substr($0, 1, 1) == "+") {
     l = tolower(substr($0, 2))
-    sub(/\\$/, "", l)
+    k = length(l)
+    cont = 0
+    if (k >= 2 && substr(l, k, 1) == cr && substr(l, k - 1, 1) == bs) { l = substr(l, 1, k - 2); cont = 1 }
+    else if (k >= 1 && substr(l, k, 1) == bs) { l = substr(l, 1, k - 1); cont = 1 }
     gsub(/\\[nt]/, " ", l)
-    if ((p2 " " p1 " " l) ~ re) { print "s " idx; hit = 1 }
-    p2 = p1
-    p1 = length(l) > 200 ? substr(l, length(l) - 199) : l
+    buf = buf sep l
+    sep = cont ? " " : nl
   }
 }
-END { if (!done) print "n " (idx + 1) }' || exit 8
+END { if (!done) { judge(); print "n " (idx + 1) } }' || exit 8
 "#;
 
 const STATUS_AND_STAT: &str = r#"st=$(g status --porcelain) || exit 7
@@ -530,9 +552,12 @@ mod tests {
             let home = tempfile::tempdir().unwrap();
             let root = dir.path().canonicalize().unwrap();
             assert!(!root.starts_with(env!("CARGO_MANIFEST_DIR")));
-            let shell = TestShell {
-                env: isolated_env(home.path()),
-            };
+            // The scripts must clear inherited `GIT_*`: these would otherwise point
+            // every call at a repository and index that do not exist.
+            let mut env = isolated_env(home.path());
+            env.push(("GIT_DIR".into(), "/nonexistent/git".into()));
+            env.push(("GIT_INDEX_FILE".into(), "/nonexistent/index".into()));
+            let shell = TestShell { env };
             let repo = Self {
                 _dir: dir,
                 home,
@@ -572,7 +597,7 @@ mod tests {
                 .env_remove("GIT_DIR")
                 .env_remove("GIT_WORK_TREE")
                 .env_remove("GIT_INDEX_FILE")
-                .envs(self.shell.env.iter().map(|(k, v)| (k, v)))
+                .envs(isolated_env(self.home.path()))
                 .env("GIT_OPTIONAL_LOCKS", "0")
                 .output()
                 .unwrap();
@@ -676,7 +701,24 @@ mod tests {
         std::fs::write(nested.join("f"), "edited\n").unwrap();
         let f2 = fingerprint(sh, repo.cwd()).await.unwrap();
         assert_ne!(f1, f2);
+        assert_eq!(fingerprint(sh, repo.cwd()).await.unwrap(), f2);
+        // A second edit of the already modified file is seen.
+        std::fs::write(nested.join("f"), "edited again\n").unwrap();
+        let f3 = fingerprint(sh, repo.cwd()).await.unwrap();
+        assert_ne!(f2, f3);
+        // So is a new file in a directory that is already untracked there.
+        std::fs::create_dir(nested.join("ud")).unwrap();
+        std::fs::write(nested.join("ud/one"), "1\n").unwrap();
+        let f4 = fingerprint(sh, repo.cwd()).await.unwrap();
+        std::fs::write(nested.join("ud/two"), "2\n").unwrap();
+        let f5 = fingerprint(sh, repo.cwd()).await.unwrap();
+        assert_ne!(f4, f5);
+        assert_eq!(fingerprint(sh, repo.cwd()).await.unwrap(), f5);
         assert_eq!(repo.state(), before);
+        // A nested path git has to quote is unreadable.
+        let odd = repo.nested("we\"ird");
+        assert_eq!(fingerprint(sh, repo.cwd()).await, None);
+        std::fs::remove_dir_all(odd).unwrap();
 
         // Up to 32 nested repositories are read; one more makes the fingerprint unknown.
         for n in 1..32 {
@@ -766,22 +808,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn schema_statements_with_modifiers_or_split_lines_are_flagged_like_the_strength_rule() {
+    async fn schema_statements_are_flagged_exactly_like_the_strength_rule() {
+        // The inputs of `strength::has_schema_statement`'s tests, one file each, plus
+        // the modifiers and splits that rule accepts; the flags must match its answers.
+        let cases: &[(&[&str], bool)] = &[
+            (
+                &["let x = 1;", "  alter table tasks add column run_id TEXT;"],
+                true,
+            ),
+            (&["let table = create();"], false),
+            (&["CREATE", "\tUNIQUE INDEX x ON t (a);"], true),
+            (&["Drop\tIndex idx_a;"], true),
+            (&["create", "  table t (id int);"], true),
+            (&["    \"CREATE \\", "     TABLE t (id INT)\";"], true),
+            (&["\"CREATE\\nTABLE t (id INT)\""], true),
+            (&["CREATE GLOBAL TEMPORARY TABLE t (a int);"], true),
+            (
+                &[
+                    "    \"CREATE OR REPLACE \\\r",
+                    "     TEMP TABLE t (id INT)\";",
+                ],
+                true,
+            ),
+            (
+                &["drop tables_cache();", "created table", "alter_table()"],
+                false,
+            ),
+            (&["CREATE OR REPLACE TABLE t (a int);"], true),
+            (&["create foreign table t (a int);"], true),
+            (&["CREATE EXTERNAL TABLE t (a int);"], true),
+            (&["create transient table t (a int);"], true),
+            (&["CREATE UNIQUE UNLOGGED TEMP TABLE t;"], false),
+            (&["we create tables daily; drop indexes too"], false),
+            (&["CREATE", "", "UNIQUE", "", "INDEX i ON t (a);"], true),
+        ];
         let repo = Repo::new();
         let base = repo.head();
-        repo.write("a.sql", "CREATE UNIQUE INDEX i ON t(x);\n");
-        repo.write("b.sql", "create global\ttemporary table t (x int);\n");
-        repo.write("c.sql", "-- split\nCREATE\n  TABLE t (x int);\n");
-        repo.write("d.txt", "we create tables daily; drop indexes too\n");
-        repo.write("e.txt", "CREATE UNIQUE UNLOGGED TEMP TABLE t;\n");
-
+        for (n, (lines, _)) in cases.iter().enumerate() {
+            repo.write(
+                &format!("case{n:02}.txt"),
+                &format!("{}\n", lines.join("\n")),
+            );
+        }
         let paths = changed_paths(&repo.shell, repo.cwd(), &base).await.unwrap();
-        let flagged: Vec<&str> = paths
-            .iter()
-            .filter(|c| c.schema_sql)
-            .map(|c| c.path.as_str())
-            .collect();
-        assert_eq!(flagged, ["a.sql", "b.sql", "c.sql"], "{paths:?}");
+        assert_eq!(paths.len(), cases.len());
+        for (n, (lines, flagged)) in cases.iter().enumerate() {
+            let path = format!("case{n:02}.txt");
+            let got = paths.iter().find(|c| c.path == path).unwrap().schema_sql;
+            assert_eq!(got, *flagged, "{lines:?}");
+        }
     }
 
     #[tokio::test]
@@ -909,11 +984,20 @@ mod tests {
             assert_eq!(host.0.load(Ordering::SeqCst), 0, "{base}");
         }
         assert!(!repo.root.join("pwned").exists());
-        // Valid hex that names no commit is unknown too.
+        // Valid hex that names no commit is unknown too, and so is a tag named like
+        // hex that is not a prefix of the commit it points to.
         assert_eq!(
             changed_paths(&repo.shell, repo.cwd(), "deadbeef00").await,
             None
         );
+        let tag = if repo.head().starts_with("cafe1234") {
+            "beef1234"
+        } else {
+            "cafe1234"
+        };
+        repo.git(&["tag", tag]);
+        assert_eq!(changed_paths(&repo.shell, repo.cwd(), tag).await, None);
+        assert_eq!(status_and_stat(&repo.shell, repo.cwd(), tag).await, None);
     }
 
     #[tokio::test]
