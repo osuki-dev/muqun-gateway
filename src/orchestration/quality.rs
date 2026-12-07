@@ -135,8 +135,12 @@ pub(crate) fn parse_review_signed(
     let mut found: Vec<ReviewVerdict> = result.and_then(|r| r.review.clone()).into_iter().collect();
     if let Some(nonce) = nonce {
         let reply = tail(reply, MAX_REPLY_BYTES);
-        found.extend(json_verdicts(reply, nonce));
+        let (verdicts, spans) = json_verdicts(reply, nonce);
+        found.extend(verdicts);
         found.extend(marker_verdict(reply, nonce));
+        if !every_nonce_is_read(reply, nonce, &spans) {
+            found.push(unreadable());
+        }
     }
     // The first rejection in channel order (structured, JSON, markers), else
     // the first approval.
@@ -170,22 +174,36 @@ fn tail(text: &str, max: usize) -> &str {
     &text[start..]
 }
 
-/// The verdict objects carrying `nonce`, last first. A signed object without
-/// a known outcome is an unreadable rejection.
-fn json_verdicts(reply: &str, nonce: &str) -> Vec<ReviewVerdict> {
+/// The verdict objects carrying `nonce`, last first, with the byte span of
+/// each. A signed object without a known outcome is an unreadable rejection.
+fn json_verdicts(reply: &str, nonce: &str) -> (Vec<ReviewVerdict>, Vec<(usize, usize)>) {
     reply
         .match_indices('{')
         .rev()
         .take(MAX_JSON_ATTEMPTS)
         .filter_map(|(at, _)| {
-            let value = serde_json::Deserializer::from_str(&reply[at..])
-                .into_iter::<Value>()
-                .next()?
-                .ok()?;
+            let mut stream = serde_json::Deserializer::from_str(&reply[at..]).into_iter::<Value>();
+            let value = stream.next()?.ok()?;
             let signed = value.get("nonce").and_then(Value::as_str).map(str::trim) == Some(nonce);
-            signed.then(|| verdict_from_value(&value).unwrap_or_else(unreadable))
+            let span = (at, at + stream.byte_offset());
+            signed.then(|| (verdict_from_value(&value).unwrap_or_else(unreadable), span))
         })
-        .collect()
+        .unzip()
+}
+
+/// Whether every occurrence of `nonce` in the reply belongs to a verdict that
+/// was read: inside a parsed signed JSON object, or on a `MAO_VERDICT:` line.
+/// The nonce is the reviewer speaking, so a signed verdict that could not be
+/// parsed (cut, too deeply nested, outside the window tried) is not skipped.
+fn every_nonce_is_read(reply: &str, nonce: &str, spans: &[(usize, usize)]) -> bool {
+    reply.match_indices(nonce).all(|(at, _)| {
+        let start = reply[..at].rfind('\n').map_or(0, |i| i + 1);
+        let end = reply[at..].find('\n').map_or(reply.len(), |i| at + i);
+        spans.iter().any(|&(from, to)| from <= at && at < to)
+            || reply[start..end]
+                .to_ascii_uppercase()
+                .contains("MAO_VERDICT:")
+    })
 }
 
 fn verdict_from_value(value: &Value) -> Option<ReviewVerdict> {
@@ -280,7 +298,8 @@ const REJECTING_MARKERS: [&str; 3] = ["CHANGES_REQUESTED", "REQUEST_CHANGES", "R
 const APPROVING_MARKERS: [&str; 2] = ["APPROVED", "PASS"];
 
 /// The old text markers, on lines that carry `nonce`. Every `MAO_VERDICT:` on
-/// such a line is read, by its whole first word. A rejecting word or a word
+/// such a line is read, by its first word up to whitespace (`APPROVED-X` is
+/// not `APPROVED`). A rejecting word or a word
 /// this build does not know makes it `ChangesRequested`, whatever the issues'
 /// severities say.
 fn marker_verdict(reply: &str, nonce: &str) -> Option<ReviewVerdict> {
@@ -292,7 +311,7 @@ fn marker_verdict(reply: &str, nonce: &str) -> Option<ReviewVerdict> {
             let word: String = upper[at + MARKER.len()..]
                 .trim_start()
                 .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .take_while(|c| !c.is_whitespace())
                 .collect();
             if REJECTING_MARKERS.contains(&word.as_str()) {
                 rejected = true;
@@ -327,7 +346,7 @@ fn marker_verdict(reply: &str, nonce: &str) -> Option<ReviewVerdict> {
         } else {
             ReviewOutcome::Pass
         },
-        summary: clean_review_summary(reply, MAX_SUMMARY_CHARS),
+        summary: clean_review_summary(&reply.replace(nonce, ""), MAX_SUMMARY_CHARS),
         issues,
     })
 }
@@ -540,7 +559,9 @@ pub(crate) fn final_gate(
     });
     match passed {
         false => GateStatus::Pending,
-        true if plan.declared.is_empty() || !plan.dropped.is_empty() => GateStatus::Unverified,
+        true if plan.declared.iter().all(|c| c.trim().is_empty()) || !plan.dropped.is_empty() => {
+            GateStatus::Unverified
+        }
         true => GateStatus::Passed,
     }
 }
@@ -693,7 +714,7 @@ mod tests {
     }
 
     #[test]
-    fn structured_result_wins_over_text_and_markers_are_the_last_resort() {
+    fn contradicting_verdicts_never_approve() {
         let nonce = review_nonce("run-1", 1);
         let n = nonce.as_str();
         let json = |outcome: &str| {
@@ -720,6 +741,18 @@ mod tests {
         let verdict = parse_review_signed(Some(&pass), &json("pass"), Some(n));
         assert_eq!(verdict.outcome, ReviewOutcome::Pass);
         assert_eq!(verdict.summary, "structured pass");
+        // A signed verdict that cannot be parsed is the reviewer speaking: it
+        // is not skipped, so the structured pass does not stand.
+        let cut = format!("```json\n{{\"outcome\":\"changes_requested\",\"nonce\":\"{n}\",\n```");
+        let deep = format!(
+            "{{\"nonce\":\"{n}\",\"outcome\":\"pass\",\"x\":{}1{}}}",
+            "[".repeat(300),
+            "]".repeat(300)
+        );
+        for reply in [cut, deep] {
+            let verdict = parse_review_signed(Some(&pass), &reply, Some(n));
+            assert_eq!(verdict.outcome, ReviewOutcome::ChangesRequested);
+        }
         // Structured alone stands; unsigned text never adds to it.
         let verdict = parse_review_signed(Some(&pass), "MAO_VERDICT: REJECTED", Some(n));
         assert_eq!(verdict.outcome, ReviewOutcome::Pass);
@@ -799,12 +832,14 @@ mod tests {
             "{{\"outcome\":\"pass\",\"summary\":\"b\",\"nonce\":\"{n}\"}}\nMAO_VERDICT: CHANGES_REQUESTED {n}"
         );
         let password = format!("MAO_VERDICT: PASSWORD {n}");
+        let qualified = format!("MAO_VERDICT: APPROVED-WITH-ISSUES {n}");
         for reply in [
             both_markers,
             one_line,
             both_json,
             pass_json_reject_marker,
             password,
+            qualified,
         ] {
             let verdict = parse_review_signed(None, &reply, Some(n));
             assert_eq!(verdict.outcome, ReviewOutcome::ChangesRequested);
@@ -884,6 +919,16 @@ mod tests {
         let plan = final_plan(&[item("t1", &[])], &[reported(&["true"])]);
         let runs = vec![run("true", Some(0), "f1")];
         assert_eq!(final_gate(&runs, Some("f1"), &plan), GateStatus::Unverified);
+        // A blank declared entry is no declared command.
+        let blank = FinalCommands {
+            declared: vec![" ".into()],
+            reported: vec!["true".into()],
+            dropped: Vec::new(),
+        };
+        assert_eq!(
+            final_gate(&runs, Some("f1"), &blank),
+            GateStatus::Unverified
+        );
 
         // With a declared command: every command must pass, and a reported
         // one that fails fails the gate.
@@ -944,7 +989,7 @@ mod tests {
     }
 
     #[test]
-    fn final_commands_are_deduplicated_and_capped() {
+    fn final_plan_deduplicates_caps_and_bounds_what_it_drops() {
         let items = vec![
             item("t1", &["cargo test", " ", "cargo clippy"]),
             item("t2", &["cargo test ", "c3", "c4"]),
