@@ -494,6 +494,19 @@ pub enum Command {
         tool: String,
         arguments: serde_json::Value,
     },
+    /// Start a browser sign-in for one Hub server.
+    StartMcpSignIn {
+        id: String,
+    },
+    /// Finish a pending Hub sign-in with the address the browser ended on.
+    FinishMcpSignIn {
+        id: String,
+        callback_url: String,
+    },
+    /// Forget one Hub server's sign-in.
+    SignOutMcpUpstream {
+        id: String,
+    },
 }
 
 pub type CommandSender = mpsc::UnboundedSender<Command>;

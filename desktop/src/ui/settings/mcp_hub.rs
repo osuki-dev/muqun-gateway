@@ -7,10 +7,14 @@ use std::collections::{BTreeMap, HashSet};
 use rune::{col, el, row as hrow, text, El, TextEdit};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput};
 
-use super::{button, choice, empty, field, flag, group, group_with, row, status, Tone};
+use super::{
+    button, button_w, choice, empty, field, field_button, flag, group, group_with, row, status,
+    Tone,
+};
 use crate::hub::{
-    McpBuiltinView, McpHubError, McpHubSnapshot, McpToolCallResult, McpUpstreamToolPreview,
-    McpUpstreamTransport, McpUpstreamUpsert, McpUpstreamView,
+    McpBuiltinView, McpHubError, McpHubSnapshot, McpSignInStart, McpToolCallResult,
+    McpUpstreamAuth, McpUpstreamToolPreview, McpUpstreamTransport, McpUpstreamUpsert,
+    McpUpstreamView, MCP_HUB_OAUTH_CAPABILITY,
 };
 use crate::model::commands::Command;
 use crate::ui::copy::tr_ref;
@@ -18,9 +22,29 @@ use crate::ui::UiState;
 
 #[cfg(test)]
 const MASKED_SECRET: &str = "••••••••";
-const SCOPES: [&str; 3] = ["local_only", "tasks", "all"];
+/// The scope choices in display order, each its wire value and its label
+/// (`all` first as the normal choice). Values are looked up by name.
+const SCOPE_CHOICES: [(&str, &str); 3] = [
+    ("all", "All sessions"),
+    ("tasks", "Local + tasks"),
+    ("local_only", "Local only"),
+];
+/// What the add-server form starts on.
+const NEW_SERVER_SCOPE: &str = "all";
 const ISOLATIONS: [&str; 2] = ["shared", "per_session"];
 const MAX_PREVIEW_CHARS: usize = 4000;
+/// How often a waiting sign-in re-reads the server list.
+const SIGN_IN_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long a sign-in is waited for before the gateway says how long.
+const SIGN_IN_START_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A browser sign-in this Desktop started and is waiting on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignInWait {
+    pub id: String,
+    pub until: std::time::Instant,
+    pub next_check: std::time::Instant,
+}
 
 /// Built-in quick-start templates for the "Add MCP server" form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +134,15 @@ pub struct McpHubState {
     pub tool_calling: Option<(String, String)>,
     /// Last live tool test result or error.
     pub tool_call_output: Option<ToolCallPanelResult>,
+    /// The gateway offers browser sign-in (`mcp_hub_oauth_v1`).
+    pub sign_in: bool,
+    /// The sign-in started here and still waited on.
+    pub waiting: Option<SignInWait>,
+    /// The address the browser ended on, pasted to finish a sign-in.
+    pub callback_input: TextEdit,
+    /// A server whose waited-on sign-in just finished: probe it, since the
+    /// list may have been read before the gateway's own probe ended.
+    pub probe_after_sign_in: Option<String>,
 }
 
 impl Default for McpHubState {
@@ -132,7 +165,7 @@ impl Default for McpHubState {
             command_input: TextEdit::new(""),
             args_input: TextEdit::new(""),
             env_input: TextEdit::new(""),
-            scope_idx: 0,
+            scope_idx: scope_index(NEW_SERVER_SCOPE),
             isolation_idx: 0,
             timeout_input: TextEdit::new("30"),
             allowed_tools_input: TextEdit::new(""),
@@ -145,6 +178,10 @@ impl Default for McpHubState {
             tool_args_error: None,
             tool_calling: None,
             tool_call_output: None,
+            sign_in: false,
+            waiting: None,
+            callback_input: TextEdit::new(""),
+            probe_after_sign_in: None,
         }
     }
 }
@@ -164,13 +201,87 @@ impl McpHubState {
         self.tool_args_error = None;
         self.tool_calling = None;
         self.tool_call_output = None;
+        self.sign_in = false;
+        self.waiting = None;
+        self.callback_input = TextEdit::new("");
+        self.probe_after_sign_in = None;
         self.close_form();
+    }
+
+    /// The sign-in button was pressed for `id`.
+    pub fn begin_sign_in(&mut self, id: &str) {
+        let now = std::time::Instant::now();
+        self.busy_ids.insert(id.to_owned());
+        self.callback_input = TextEdit::new("");
+        self.waiting = Some(SignInWait {
+            id: id.to_owned(),
+            until: now + SIGN_IN_START_WAIT,
+            next_check: now + SIGN_IN_START_WAIT,
+        });
+    }
+
+    /// The gateway answered a sign-in start. Returns the address to open in
+    /// the browser: only while this Desktop still waits on that sign-in (not
+    /// after a computer switch) and only an http(s) one.
+    pub fn apply_sign_in_started(
+        &mut self,
+        id: String,
+        result: Result<McpSignInStart, String>,
+    ) -> Option<String> {
+        self.busy_ids.remove(&id);
+        let waited = self.waiting.as_ref().is_some_and(|w| w.id == id);
+        match result {
+            Ok(start) if waited => {
+                let now = std::time::Instant::now();
+                self.waiting = Some(SignInWait {
+                    id,
+                    until: now + std::time::Duration::from_secs(start.expires_in_s.max(1)),
+                    next_check: now + SIGN_IN_POLL,
+                });
+                let url = start.authorize_url;
+                (url.starts_with("https://") || url.starts_with("http://")).then_some(url)
+            }
+            Ok(_) => None,
+            Err(msg) => {
+                if waited {
+                    self.waiting = None;
+                }
+                self.error = Some(msg);
+                None
+            }
+        }
+    }
+
+    /// Stop waiting once the waited-on server is no longer signing in. A
+    /// server that ended signed in is probed next unless `probed` already.
+    fn settle_wait(&mut self, probed: bool) {
+        let Some(wait) = &self.waiting else {
+            return;
+        };
+        if self.busy_ids.contains(&wait.id) {
+            return;
+        }
+        let status = self
+            .upstreams
+            .iter()
+            .find(|u| u.id == wait.id)
+            .and_then(|u| u.auth.as_ref())
+            .map(|a| a.status.as_str());
+        match status {
+            Some("signing_in") => return,
+            Some("signed_in") if !probed => {
+                self.probe_after_sign_in = Some(wait.id.clone());
+            }
+            _ => {}
+        }
+        self.waiting = None;
+        self.callback_input = TextEdit::new("");
     }
 
     pub fn apply_template(&mut self, template: McpTemplate) {
         self.form_open = true;
         self.editing_id = None;
-        self.scope_idx = 0; // local_only
+        self.scope_idx = scope_index(NEW_SERVER_SCOPE);
         self.isolation_idx = 0; // shared
         self.timeout_input = TextEdit::new("30");
         self.allowed_tools_input = TextEdit::new("");
@@ -286,7 +397,7 @@ impl McpHubState {
         self.command_input = TextEdit::new("");
         self.args_input = TextEdit::new("");
         self.env_input = TextEdit::new("");
-        self.scope_idx = 0;
+        self.scope_idx = scope_index(NEW_SERVER_SCOPE);
         self.isolation_idx = 0;
         self.timeout_input = TextEdit::new("30");
         self.allowed_tools_input = TextEdit::new("");
@@ -431,7 +542,7 @@ impl McpHubState {
             McpUpstreamUpsert {
                 label,
                 enabled,
-                scope: SCOPES[self.scope_idx.min(SCOPES.len() - 1)].to_owned(),
+                scope: scope_value(self.scope_idx).to_owned(),
                 isolation: ISOLATIONS[self.isolation_idx.min(ISOLATIONS.len() - 1)].to_owned(),
                 timeout_s,
                 allowed_tools,
@@ -447,12 +558,19 @@ impl McpHubState {
             Ok(snapshot) => {
                 self.builtin = snapshot.builtin;
                 self.upstreams = snapshot.upstreams;
+                self.sign_in = snapshot
+                    .capabilities
+                    .iter()
+                    .any(|c| c == MCP_HUB_OAUTH_CAPABILITY);
                 self.unsupported_reason = None;
                 self.error = None;
+                self.settle_wait(false);
             }
             Err(McpHubError::Unsupported(reason)) => {
                 self.builtin = None;
                 self.upstreams.clear();
+                self.sign_in = false;
+                self.waiting = None;
                 self.unsupported_reason = Some(reason);
                 self.error = None;
             }
@@ -462,13 +580,16 @@ impl McpHubState {
         }
     }
 
-    pub fn apply_saved(&mut self, id: String, result: Result<McpUpstreamView, String>) {
+    /// Returns whether the saved server should be probed now: an HTTP server
+    /// saved from the form, so one that asks for sign-in says so at once.
+    pub fn apply_saved(&mut self, id: String, result: Result<McpUpstreamView, String>) -> bool {
         self.busy_ids.remove(&id);
         self.form_saving = false;
         match result {
             Ok(view) => {
                 self.error = None;
                 self.form_error = None;
+                let http = matches!(view.transport, McpUpstreamTransport::Http { .. });
                 if let Some(slot) = self.upstreams.iter_mut().find(|u| u.id == view.id) {
                     *slot = view;
                 } else {
@@ -479,7 +600,9 @@ impl McpHubState {
                         || self.id_input.text.trim().eq_ignore_ascii_case(&id))
                 {
                     self.close_form();
+                    return http;
                 }
+                false
             }
             Err(msg) => {
                 if self.form_open {
@@ -487,6 +610,7 @@ impl McpHubState {
                 } else {
                     self.error = Some(msg);
                 }
+                false
             }
         }
     }
@@ -545,6 +669,7 @@ impl McpHubState {
                 self.error = Some(msg);
             }
         }
+        self.settle_wait(true);
     }
 }
 
@@ -558,8 +683,14 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
 }
 
+/// The choice for a scope value; an unknown one shows as the narrowest.
 fn scope_index(scope: &str) -> usize {
-    SCOPES.iter().position(|s| *s == scope).unwrap_or(0)
+    let at = |value: &str| SCOPE_CHOICES.iter().position(|(v, _)| *v == value);
+    at(scope).or_else(|| at("local_only")).unwrap_or(0)
+}
+
+fn scope_value(index: usize) -> &'static str {
+    SCOPE_CHOICES[index.min(SCOPE_CHOICES.len() - 1)].0
 }
 
 fn isolation_index(iso: &str) -> usize {
@@ -815,6 +946,137 @@ fn submit_tool_test(s: &mut UiState, server_id: &str, tool_name: &str) {
             s.mcp_hub.tool_args_error = Some(localized);
         }
     }
+}
+
+/// Keep a waiting sign-in's status fresh: re-read the list every few
+/// seconds while the MCP Hub page shows, until it settles or runs out.
+pub fn poll_sign_in(s: &mut UiState, tx: &mut rune::Tx) -> bool {
+    let Some(wait) = s.mcp_hub.waiting.clone() else {
+        return false;
+    };
+    let now = std::time::Instant::now();
+    let shown =
+        s.mode == crate::ui::Mode::Settings && s.settings_tab == crate::ui::SettingsTab::McpHub;
+    if now >= wait.until {
+        s.mcp_hub.waiting = None;
+        s.mcp_hub.callback_input = TextEdit::new("");
+        // What the gateway says now, not what it said while waiting.
+        if shown && !s.mcp_hub.loading {
+            s.send(Command::LoadMcpUpstreams);
+        }
+        return true;
+    }
+    if shown && now >= wait.next_check {
+        if let Some(w) = s.mcp_hub.waiting.as_mut() {
+            w.next_check = now + SIGN_IN_POLL;
+        }
+        if !s.mcp_hub.loading {
+            s.send(Command::LoadMcpUpstreams);
+        }
+    }
+    // Off the page only the end of the wait is kept in view.
+    let next = match &s.mcp_hub.waiting {
+        Some(w) if shown => w.next_check.min(w.until),
+        _ => wait.until,
+    };
+    tx.wake_after(next.saturating_duration_since(now) + std::time::Duration::from_millis(2));
+    false
+}
+
+/// The sign-in rows of a server that needs or has a browser sign-in.
+fn sign_in_rows(
+    s: &UiState,
+    k: &Kit,
+    upstream: &McpUpstreamView,
+    auth: &McpUpstreamAuth,
+) -> Vec<El> {
+    let lang = s.cfg.general.language;
+    let t = |en| tr_ref(lang, en);
+    let id = upstream.id.clone();
+    let busy = s.mcp_hub.busy_ids.contains(&id);
+    let waiting = s.mcp_hub.waiting.as_ref().is_some_and(|w| w.id == id);
+    let key = format!("mcp-signin-{id}");
+    let start_id = id.clone();
+    let start = button(t("Sign in"))
+        .variant(ButtonVariant::Submit)
+        .disabled(busy)
+        .on_press(move |s: &mut UiState| {
+            s.mcp_hub.begin_sign_in(&start_id);
+            s.send(Command::StartMcpSignIn {
+                id: start_id.clone(),
+            });
+        })
+        .build(k)
+        .key(format!("mcp-signin-btn-{id}"));
+    if waiting || auth.status == "signing_in" {
+        let finish_label = t("Finish");
+        let finish_id = id.clone();
+        let input = TextInput::new(&s.mcp_hub.callback_input)
+            .label(t("Address the browser ended on"))
+            .placeholder("http://127.0.0.1:…/api/mcp/oauth/callback?code=…")
+            .on_edit(|s: &mut UiState| &mut s.mcp_hub.callback_input);
+        let finish = button(finish_label)
+            .disabled(busy)
+            .on_press(move |s: &mut UiState| {
+                let pasted = s.mcp_hub.callback_input.text.trim().to_owned();
+                if pasted.is_empty() {
+                    return;
+                }
+                s.mcp_hub.busy_ids.insert(finish_id.clone());
+                s.send(Command::FinishMcpSignIn {
+                    id: finish_id.clone(),
+                    callback_url: pasted,
+                });
+            });
+        return vec![
+            row(
+                k,
+                &key,
+                t("Waiting for the browser sign-in…"),
+                t("If the browser runs on another computer, paste the address it ended on."),
+                field_button(
+                    input,
+                    &s.mcp_hub.callback_input,
+                    k,
+                    &format!("mcp-callback-{id}"),
+                    finish,
+                    button_w(k, finish_label),
+                ),
+            ),
+            row(
+                k,
+                &format!("mcp-signin-again-{id}"),
+                t("Start again"),
+                t("Closed the browser tab, or it never opened? Start the sign-in again."),
+                start,
+            ),
+        ];
+    }
+    if auth.status == "signed_in" {
+        let detail = auth.scopes.join(" ");
+        let out_id = id.clone();
+        return vec![row(
+            k,
+            &key,
+            t("Signed in"),
+            &detail,
+            button(t("Sign out"))
+                .disabled(busy)
+                .on_press(move |s: &mut UiState| {
+                    s.mcp_hub.busy_ids.insert(out_id.clone());
+                    s.send(Command::SignOutMcpUpstream { id: out_id.clone() });
+                })
+                .build(k)
+                .key(format!("mcp-signout-{id}")),
+        )];
+    }
+    vec![row(
+        k,
+        &key,
+        t("Needs sign-in"),
+        t("This server asks for a browser sign-in before agents can use it."),
+        start,
+    )]
 }
 
 pub(super) fn actions(s: &UiState, k: &Kit) -> Vec<El> {
@@ -1313,12 +1575,12 @@ fn editor_form(s: &UiState, k: &Kit) -> El {
         ));
     }
 
-    let scope_labels = [t("Local only"), t("Local + tasks"), t("All")];
+    let scope_labels = SCOPE_CHOICES.map(|(_, label)| t(label));
     rows.push(row(
         k,
         "mcp-scope",
         t("Access scope"),
-        t("Default Local only blocks delegated sub-tasks and remote peer tasks from calling this server."),
+        t("All sessions is the normal choice. Narrow it to keep delegated sub-tasks or remote peer tasks from calling this server."),
         choice(k, "mcp-scope", &scope_labels, s.mcp_hub.scope_idx, |s, i| {
             s.mcp_hub.scope_idx = i;
         }),
@@ -1458,6 +1720,17 @@ fn upstream_card(s: &UiState, k: &Kit, upstream: &McpUpstreamView) -> El {
         )
     } else if upstream.last_error.is_some() {
         (k.c.danger.fg, t("Error").to_owned())
+    } else if let Some(auth) = upstream
+        .auth
+        .as_ref()
+        .filter(|a| s.mcp_hub.sign_in && a.status != "signed_in")
+    {
+        let label = if auth.status == "signing_in" {
+            t("Signing in")
+        } else {
+            t("Needs sign-in")
+        };
+        (k.c.warning.icon, label.to_owned())
     } else {
         (k.c.text_muted.alpha(0.6), t("Not probed").to_owned())
     };
@@ -1616,7 +1889,7 @@ fn upstream_card(s: &UiState, k: &Kit, upstream: &McpUpstreamView) -> El {
         card_actions,
     ));
 
-    let scope_labels = [t("Local only"), t("Local + tasks"), t("All")];
+    let scope_labels = SCOPE_CHOICES.map(|(_, label)| t(label));
     let scope_view = upstream.clone();
     rows.push(row(
         k,
@@ -1630,13 +1903,17 @@ fn upstream_card(s: &UiState, k: &Kit, upstream: &McpUpstreamView) -> El {
             scope_index(&upstream.scope),
             move |s, i| {
                 let mut body = upsert_from_view(&scope_view);
-                body.scope = SCOPES[i.min(SCOPES.len() - 1)].to_owned();
+                body.scope = scope_value(i).to_owned();
                 let uid = scope_view.id.clone();
                 s.mcp_hub.busy_ids.insert(uid.clone());
                 s.send(Command::UpsertMcpUpstream { id: uid, body });
             },
         ),
     ));
+
+    if let (true, Some(auth)) = (s.mcp_hub.sign_in, &upstream.auth) {
+        rows.extend(sign_in_rows(s, k, upstream, auth));
+    }
 
     if let Some(err) = &upstream.last_error {
         rows.push(status(k, &format!("mcp-err-{id}"), Tone::Bad, err.clone()));
@@ -2104,7 +2381,7 @@ mod tests {
         st.id_input = TextEdit::new("GitHub_Prod");
         st.label_input = TextEdit::new("GitHub");
         st.auth_header_input = TextEdit::new("Bearer tok-123");
-        st.scope_idx = 1;
+        st.scope_idx = scope_index("tasks");
         st.isolation_idx = 1;
         let (id, body) = st.build_upsert().unwrap();
         assert_eq!(id, "github_prod");
@@ -2148,6 +2425,7 @@ mod tests {
             }],
             last_probed_ms: Some(1234),
             last_error: None,
+            auth: None,
         };
         st.upstreams = vec![view.clone()];
         st.open_edit_form(&view);
@@ -2209,6 +2487,7 @@ mod tests {
                 skills: Vec::new(),
             }),
             upstreams: Vec::new(),
+            capabilities: Vec::new(),
         }));
         assert!(st.unsupported_reason.is_none());
         assert_eq!(st.builtin.as_ref().map(|b| b.id.as_str()), Some("muqun"));
@@ -2232,6 +2511,7 @@ mod tests {
             tools: Vec::new(),
             last_probed_ms: Some(99),
             last_error: None,
+            auth: None,
         };
         st.open_new_form();
         st.id_input = TextEdit::new("demo");
@@ -2256,7 +2536,6 @@ mod tests {
             .args_input
             .text
             .contains("@modelcontextprotocol/server-filesystem"));
-        assert_eq!(st.scope_idx, 0);
         assert_eq!(st.timeout_input.text, "30");
 
         st.apply_template(McpTemplate::GitHub);
@@ -2276,11 +2555,10 @@ mod tests {
         assert_eq!(st.id_input.text, "tailscale-mcp");
         assert_eq!(st.transport_idx, 0);
         assert_eq!(st.url_input.text, "http://100.x.y.z:3000/mcp");
-        assert_eq!(st.scope_idx, 0);
         assert!(st.command_input.text.is_empty());
         let (id, body) = st.build_upsert().unwrap();
         assert_eq!(id, "tailscale-mcp");
-        assert_eq!(body.scope, "local_only");
+        assert_eq!(body.scope, "all");
     }
 
     #[test]
@@ -2367,5 +2645,76 @@ mod tests {
         // Clicking same tool again collapses inspector.
         st.toggle_inspected_tool("github", &tool);
         assert!(st.inspected_tool.is_none());
+    }
+
+    #[test]
+    fn a_sign_in_opens_the_browser_only_while_waited_on_and_ends_when_settled() {
+        let start = || {
+            Ok(McpSignInStart {
+                authorize_url: "https://auth.example.com/authorize?state=x".into(),
+                expires_in_s: 600,
+                redirect_uri: String::new(),
+            })
+        };
+        let view = |status: &str| McpUpstreamView {
+            id: "remote".into(),
+            label: None,
+            enabled: true,
+            scope: "all".into(),
+            isolation: "shared".into(),
+            timeout_s: 30,
+            allowed_tools: Vec::new(),
+            denied_tools: Vec::new(),
+            transport: McpUpstreamTransport::Http {
+                url: "https://mcp.example.com/mcp".into(),
+                headers: BTreeMap::new(),
+            },
+            healthy: false,
+            tool_count: 0,
+            skill_count: 0,
+            tools: Vec::new(),
+            last_probed_ms: None,
+            last_error: None,
+            auth: Some(McpUpstreamAuth {
+                status: status.into(),
+                scopes: Vec::new(),
+            }),
+        };
+        let snapshot = |status: &str| McpHubSnapshot {
+            builtin: None,
+            upstreams: vec![view(status)],
+            capabilities: vec![MCP_HUB_OAUTH_CAPABILITY.into()],
+        };
+
+        let mut st = McpHubState::default();
+        st.begin_sign_in("remote");
+        assert!(st.apply_sign_in_started("remote".into(), start()).is_some());
+        st.apply_loaded(Ok(snapshot("signing_in")));
+        assert!(st.waiting.is_some());
+        st.apply_loaded(Ok(snapshot("signed_in")));
+        assert!(st.waiting.is_none());
+        assert_eq!(st.probe_after_sign_in.take().as_deref(), Some("remote"));
+
+        // Finished from a pasted address: kept until it succeeds, and the
+        // finish's own probe needs no second one.
+        st.begin_sign_in("remote");
+        st.apply_sign_in_started("remote".into(), start());
+        st.apply_loaded(Ok(snapshot("signing_in")));
+        st.callback_input = TextEdit::new("http://127.0.0.1:1/cb?code=c&state=s");
+        st.busy_ids.insert("remote".into());
+        st.apply_probed("remote".into(), Err("sign-in was refused".into()));
+        assert!(st.waiting.is_some());
+        assert!(!st.callback_input.text.is_empty());
+        st.busy_ids.insert("remote".into());
+        st.apply_probed("remote".into(), Ok(view("signed_in")));
+        assert!(st.waiting.is_none());
+        assert!(st.callback_input.text.is_empty());
+        assert!(st.probe_after_sign_in.is_none());
+
+        // A start answered after a computer switch opens nothing.
+        st.begin_sign_in("remote");
+        st.reset_for_switch();
+        assert!(st.apply_sign_in_started("remote".into(), start()).is_none());
+        assert!(st.waiting.is_none());
     }
 }

@@ -1269,7 +1269,6 @@
   "Environment variables": "Environment variables",
   "Optional KEY=VALUE pairs separated by ';' (sensitive values stay masked on edit).": "Optional KEY=VALUE pairs separated by ';' (sensitive values stay masked on edit).",
   "Access scope": "Access scope",
-  "Default Local only blocks delegated sub-tasks and remote peer tasks from calling this server.": "Default Local only blocks delegated sub-tasks and remote peer tasks from calling this server.",
   "Controls which Muqun sessions and tasks may call this MCP server.": "Controls which Muqun sessions and tasks may call this MCP server.",
   "Local only": "Local only",
   "Local + tasks": "Local + tasks",
@@ -1613,5 +1612,18 @@
   "Changed on another device; showing the latest": "Изменено на другом устройстве; показана последняя версия",
   "Could not delete": "Не удалось удалить",
   "This Bot was deleted on another device; saving creates it again": "Этот Bot удалён на другом устройстве; при сохранении он будет создан заново",
-  "Could not send the message": "Не удалось отправить сообщение"
+  "Could not send the message": "Не удалось отправить сообщение",
+  "All sessions is the normal choice. Narrow it to keep delegated sub-tasks or remote peer tasks from calling this server.": "Обычно выбирают «Все сеансы». Сузьте, чтобы делегированные подзадачи или удалённые задачи не вызывали этот сервер.",
+  "Finish": "Завершить",
+  "Sign in": "Войти",
+  "Sign out": "Выйти",
+  "Signed in": "Вход выполнен",
+  "Needs sign-in": "Требуется вход",
+  "This server asks for a browser sign-in before agents can use it.": "Этот сервер требует входа в браузере, прежде чем агенты смогут им пользоваться.",
+  "Waiting for the browser sign-in…": "Ожидание входа в браузере…",
+  "If the browser runs on another computer, paste the address it ended on.": "Если браузер открыт на другом компьютере, вставьте адрес, на котором он остановился.",
+  "Address the browser ended on": "Адрес, на котором остановился браузер",
+  "Start again": "Начать заново",
+  "Closed the browser tab, or it never opened? Start the sign-in again.": "Закрыли вкладку браузера или она не открылась? Начните вход заново.",
+  "Signing in": "Выполняется вход"
 }

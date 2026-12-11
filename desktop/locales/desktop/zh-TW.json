@@ -1163,7 +1163,6 @@
   "Environment variables": "環境變數",
   "Optional KEY=VALUE pairs separated by ';' (sensitive values stay masked on edit).": "可選的 KEY=VALUE 清單，使用 ';' 分隔（敏感值編輯時維持遮罩）。",
   "Access scope": "存取範圍",
-  "Default Local only blocks delegated sub-tasks and remote peer tasks from calling this server.": "預設「僅本機主工作階段」會禁止委派子任務與跨機遠端任務呼叫該服務。",
   "Controls which Muqun sessions and tasks may call this MCP server.": "控制哪些 Muqun 工作階段與任務可以呼叫該 MCP 服務。",
   "Local only": "僅本機主工作階段",
   "Local + tasks": "本機與子任務",
@@ -1613,5 +1612,18 @@
   "Changed on another device; showing the latest": "已在其他裝置上更改，正在顯示最新版本",
   "Could not delete": "無法刪除",
   "This Bot was deleted on another device; saving creates it again": "此 Bot 已在其他裝置上刪除，儲存將重新建立它",
-  "Could not send the message": "無法傳送訊息"
+  "Could not send the message": "無法傳送訊息",
+  "All sessions is the normal choice. Narrow it to keep delegated sub-tasks or remote peer tasks from calling this server.": "通常選「所有工作階段」。如需禁止委派子任務或跨機遠端任務呼叫此服務，可縮小範圍。",
+  "Finish": "完成",
+  "Sign in": "登入",
+  "Sign out": "登出",
+  "Signed in": "已登入",
+  "Needs sign-in": "需要登入",
+  "This server asks for a browser sign-in before agents can use it.": "此服務需要先在瀏覽器中登入，代理才能使用。",
+  "Waiting for the browser sign-in…": "正在等待瀏覽器登入…",
+  "If the browser runs on another computer, paste the address it ended on.": "如果瀏覽器在另一台電腦上，請貼上它最後停留的網址。",
+  "Address the browser ended on": "瀏覽器最後停留的網址",
+  "Start again": "重新開始",
+  "Closed the browser tab, or it never opened? Start the sign-in again.": "關閉了瀏覽器分頁，或它沒有開啟？請重新開始登入。",
+  "Signing in": "正在登入"
 }

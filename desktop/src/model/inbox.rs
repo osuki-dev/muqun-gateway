@@ -422,6 +422,11 @@ pub enum Update {
         id: String,
         result: Result<crate::hub::McpUpstreamView, String>,
     },
+    /// A Hub sign-in was started: open its address in the browser.
+    McpSignInStarted {
+        id: String,
+        result: Result<crate::hub::McpSignInStart, String>,
+    },
     /// Live test call to one upstream MCP tool completed.
     McpUpstreamToolCalled {
         id: String,

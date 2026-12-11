@@ -1269,7 +1269,6 @@
   "Environment variables": "Environment variables",
   "Optional KEY=VALUE pairs separated by ';' (sensitive values stay masked on edit).": "Optional KEY=VALUE pairs separated by ';' (sensitive values stay masked on edit).",
   "Access scope": "Access scope",
-  "Default Local only blocks delegated sub-tasks and remote peer tasks from calling this server.": "Default Local only blocks delegated sub-tasks and remote peer tasks from calling this server.",
   "Controls which Muqun sessions and tasks may call this MCP server.": "Controls which Muqun sessions and tasks may call this MCP server.",
   "Local only": "Local only",
   "Local + tasks": "Local + tasks",
@@ -1613,5 +1612,18 @@
   "Changed on another device; showing the latest": "別のデバイスで変更されました。最新の内容を表示しています",
   "Could not delete": "削除できませんでした",
   "This Bot was deleted on another device; saving creates it again": "この Bot は別のデバイスで削除されました。保存すると再作成されます",
-  "Could not send the message": "メッセージを送信できませんでした"
+  "Could not send the message": "メッセージを送信できませんでした",
+  "All sessions is the normal choice. Narrow it to keep delegated sub-tasks or remote peer tasks from calling this server.": "通常は「すべてのセッション」を選びます。委任されたサブタスクやリモートのタスクからこのサーバーを呼ばせたくない場合は範囲を狭めてください。",
+  "Finish": "完了",
+  "Sign in": "サインイン",
+  "Sign out": "サインアウト",
+  "Signed in": "サインイン済み",
+  "Needs sign-in": "サインインが必要",
+  "This server asks for a browser sign-in before agents can use it.": "エージェントが使う前に、このサーバーはブラウザでのサインインを求めています。",
+  "Waiting for the browser sign-in…": "ブラウザでのサインインを待っています…",
+  "If the browser runs on another computer, paste the address it ended on.": "ブラウザが別のコンピューターで動いている場合は、最後に表示されたアドレスを貼り付けてください。",
+  "Address the browser ended on": "ブラウザが最後に表示したアドレス",
+  "Start again": "やり直す",
+  "Closed the browser tab, or it never opened? Start the sign-in again.": "ブラウザのタブを閉じた、または開かなかった場合は、サインインをやり直してください。",
+  "Signing in": "サインイン中"
 }

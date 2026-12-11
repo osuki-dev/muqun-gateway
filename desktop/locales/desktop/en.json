@@ -1163,7 +1163,6 @@
   "Environment variables": "Environment variables",
   "Optional KEY=VALUE pairs separated by ';' (sensitive values stay masked on edit).": "Optional KEY=VALUE pairs separated by ';' (sensitive values stay masked on edit).",
   "Access scope": "Access scope",
-  "Default Local only blocks delegated sub-tasks and remote peer tasks from calling this server.": "Default Local only blocks delegated sub-tasks and remote peer tasks from calling this server.",
   "Controls which Muqun sessions and tasks may call this MCP server.": "Controls which Muqun sessions and tasks may call this MCP server.",
   "Local only": "Local only",
   "Local + tasks": "Local + tasks",
@@ -1613,5 +1612,18 @@
   "Changed on another device; showing the latest": "Changed on another device; showing the latest",
   "Could not delete": "Could not delete",
   "This Bot was deleted on another device; saving creates it again": "This Bot was deleted on another device; saving creates it again",
-  "Could not send the message": "Could not send the message"
+  "Could not send the message": "Could not send the message",
+  "All sessions is the normal choice. Narrow it to keep delegated sub-tasks or remote peer tasks from calling this server.": "All sessions is the normal choice. Narrow it to keep delegated sub-tasks or remote peer tasks from calling this server.",
+  "Finish": "Finish",
+  "Sign in": "Sign in",
+  "Sign out": "Sign out",
+  "Signed in": "Signed in",
+  "Needs sign-in": "Needs sign-in",
+  "This server asks for a browser sign-in before agents can use it.": "This server asks for a browser sign-in before agents can use it.",
+  "Waiting for the browser sign-in…": "Waiting for the browser sign-in…",
+  "If the browser runs on another computer, paste the address it ended on.": "If the browser runs on another computer, paste the address it ended on.",
+  "Address the browser ended on": "Address the browser ended on",
+  "Start again": "Start again",
+  "Closed the browser tab, or it never opened? Start the sign-in again.": "Closed the browser tab, or it never opened? Start the sign-in again.",
+  "Signing in": "Signing in"
 }

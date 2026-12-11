@@ -1269,7 +1269,6 @@
   "Environment variables": "Environment variables",
   "Optional KEY=VALUE pairs separated by ';' (sensitive values stay masked on edit).": "Optional KEY=VALUE pairs separated by ';' (sensitive values stay masked on edit).",
   "Access scope": "Access scope",
-  "Default Local only blocks delegated sub-tasks and remote peer tasks from calling this server.": "Default Local only blocks delegated sub-tasks and remote peer tasks from calling this server.",
   "Controls which Muqun sessions and tasks may call this MCP server.": "Controls which Muqun sessions and tasks may call this MCP server.",
   "Local only": "Local only",
   "Local + tasks": "Local + tasks",
@@ -1613,5 +1612,18 @@
   "Changed on another device; showing the latest": "Auf einem anderen Gerät geändert; der neueste Stand wird angezeigt",
   "Could not delete": "Konnte nicht gelöscht werden",
   "This Bot was deleted on another device; saving creates it again": "Dieser Bot wurde auf einem anderen Gerät gelöscht; Speichern legt ihn neu an",
-  "Could not send the message": "Die Nachricht konnte nicht gesendet werden"
+  "Could not send the message": "Die Nachricht konnte nicht gesendet werden",
+  "All sessions is the normal choice. Narrow it to keep delegated sub-tasks or remote peer tasks from calling this server.": "„Alle Sitzungen“ ist die übliche Wahl. Schränken Sie sie ein, damit delegierte Teilaufgaben oder entfernte Aufgaben diesen Server nicht aufrufen.",
+  "Finish": "Abschließen",
+  "Sign in": "Anmelden",
+  "Sign out": "Abmelden",
+  "Signed in": "Angemeldet",
+  "Needs sign-in": "Anmeldung erforderlich",
+  "This server asks for a browser sign-in before agents can use it.": "Dieser Server verlangt eine Anmeldung im Browser, bevor Agenten ihn nutzen können.",
+  "Waiting for the browser sign-in…": "Warte auf die Anmeldung im Browser…",
+  "If the browser runs on another computer, paste the address it ended on.": "Läuft der Browser auf einem anderen Computer, fügen Sie die Adresse ein, bei der er gelandet ist.",
+  "Address the browser ended on": "Adresse, bei der der Browser gelandet ist",
+  "Start again": "Neu starten",
+  "Closed the browser tab, or it never opened? Start the sign-in again.": "Browser-Tab geschlossen oder nie geöffnet? Starten Sie die Anmeldung neu.",
+  "Signing in": "Anmeldung läuft"
 }

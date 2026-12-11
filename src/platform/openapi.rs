@@ -1533,6 +1533,7 @@ fn tasks_fleet_mcp_paths() -> Vec<(&'static str, Value)> {
             "/api/mcp/upstreams",
             json!({ "get": {
                 "summary": "List Muqun's built-in MCP server status/tools/skills and external upstream MCP servers registered in Muqun's unified MCP Hub (sensitive headers/env masked). Requires a device token and mcp_hub_v1",
+                "description": "capability stays mcp_hub_v1; capabilities lists every Hub capability (mcp_hub_oauth_v1 when browser sign-in is available). With mcp_hub_oauth_v1 an upstream that needs or has a browser sign-in carries auth {status: needs_sign_in | signing_in | signed_in, scopes}; auth is absent for every other upstream. Tokens, client secrets and PKCE verifiers never appear.",
                 "responses": ok_response()
             }}),
         ),
@@ -1541,6 +1542,7 @@ fn tasks_fleet_mcp_paths() -> Vec<(&'static str, Value)> {
             json!({
                 "put": {
                     "summary": "Create or update an external upstream MCP server in Muqun's unified MCP Hub. Requires a device token and mcp_hub_v1",
+                    "description": "scope is local_only, tasks or all. Omitted on create it is all; omitted on an update the server keeps its saved scope.",
                     "parameters": [path_param("id")],
                     "responses": ok_response()
                 },
@@ -1557,6 +1559,67 @@ fn tasks_fleet_mcp_paths() -> Vec<(&'static str, Value)> {
                 "summary": "Connect to an upstream MCP server, refresh its cached tools/skills catalog, and return live health status. Requires a device token and mcp_hub_v1",
                 "parameters": [path_param("id")],
                 "responses": ok_response()
+            }}),
+        ),
+        (
+            "/api/mcp/upstreams/{id}/login",
+            json!({ "post": {
+                "summary": "Start a browser sign-in (MCP authorization: OAuth 2.1, dynamic client registration, PKCE) for an HTTP upstream without a fixed Authorization header. Runs discovery and registration and opens a pending sign-in valid expires_in_s seconds; open authorize_url in a browser. 409 sign_in_no_loopback when this gateway does not listen on a loopback address for the browser to return to. Requires a device token and mcp_hub_oauth_v1",
+                "parameters": [path_param("id")],
+                "responses": with_errors(json_ok("Pending sign-in", json!({
+                    "type": "object",
+                    "required": ["authorize_url", "expires_in_s", "redirect_uri"],
+                    "properties": {
+                        "authorize_url": { "type": "string" },
+                        "expires_in_s": { "type": "integer" },
+                        "redirect_uri": { "type": "string", "description": "This gateway's loopback callback, GET /api/mcp/oauth/callback" }
+                    }
+                })), &[
+                    ("400", "sign_in_unsupported"),
+                    ("404", "upstream_not_found"),
+                    ("502", "sign_in_failed: discovery or registration failed")
+                ])
+            }}),
+        ),
+        (
+            "/api/mcp/upstreams/{id}/login/finish",
+            json!({ "post": {
+                "summary": "Finish a pending sign-in with the address the browser ended on (for a browser on another computer than the gateway). Answers { upstream } after probing it. Requires a device token and mcp_hub_oauth_v1",
+                "parameters": [path_param("id")],
+                "requestBody": json_body(json!({
+                    "type": "object",
+                    "required": ["callback_url"],
+                    "properties": { "callback_url": { "type": "string" } }
+                })),
+                "responses": with_errors(ok_response(), &[
+                    ("400", "invalid_request, invalid_callback_url, sign_in_not_pending"),
+                    ("404", "upstream_not_found"),
+                    ("502", "sign_in_failed")
+                ])
+            }}),
+        ),
+        (
+            "/api/mcp/upstreams/{id}/logout",
+            json!({ "post": {
+                "summary": "Forget an upstream's sign-in tokens (the client registration is kept), revoking the refresh token where the server allows. Answers { upstream }. Requires a device token and mcp_hub_oauth_v1",
+                "parameters": [path_param("id")],
+                "responses": ok_response()
+            }}),
+        ),
+        (
+            "/api/mcp/oauth/callback",
+            json!({ "get": {
+                "summary": "The browser's return from an upstream's authorization server. Unauthenticated: only a pending sign-in's one-time state (valid 10 minutes) admits it; an unknown, used or expired state changes nothing. Answers a small HTML page. mcp_hub_oauth_v1",
+                "security": [],
+                "parameters": [
+                    { "name": "code", "in": "query", "required": false, "schema": { "type": "string" } },
+                    { "name": "state", "in": "query", "required": false, "schema": { "type": "string" } },
+                    { "name": "error", "in": "query", "required": false, "schema": { "type": "string" } }
+                ],
+                "responses": {
+                    "200": { "description": "Signed in (text/html)" },
+                    "400": { "description": "Sign-in did not finish (text/html)" }
+                }
             }}),
         ),
         (

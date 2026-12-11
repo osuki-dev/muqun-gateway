@@ -1269,7 +1269,6 @@
   "Environment variables": "Environment variables",
   "Optional KEY=VALUE pairs separated by ';' (sensitive values stay masked on edit).": "Optional KEY=VALUE pairs separated by ';' (sensitive values stay masked on edit).",
   "Access scope": "Access scope",
-  "Default Local only blocks delegated sub-tasks and remote peer tasks from calling this server.": "Default Local only blocks delegated sub-tasks and remote peer tasks from calling this server.",
   "Controls which Muqun sessions and tasks may call this MCP server.": "Controls which Muqun sessions and tasks may call this MCP server.",
   "Local only": "Local only",
   "Local + tasks": "Local + tasks",
@@ -1613,5 +1612,18 @@
   "Changed on another device; showing the latest": "มีการเปลี่ยนแปลงบนอุปกรณ์อื่น กำลังแสดงเวอร์ชันล่าสุด",
   "Could not delete": "ไม่สามารถลบได้",
   "This Bot was deleted on another device; saving creates it again": "Bot นี้ถูกลบบนอุปกรณ์อื่นแล้ว การบันทึกจะสร้างขึ้นใหม่",
-  "Could not send the message": "ส่งข้อความไม่สำเร็จ"
+  "Could not send the message": "ส่งข้อความไม่สำเร็จ",
+  "All sessions is the normal choice. Narrow it to keep delegated sub-tasks or remote peer tasks from calling this server.": "โดยปกติให้เลือก \"ทุกเซสชัน\" จำกัดให้แคบลงหากไม่ต้องการให้งานย่อยที่มอบหมายหรืองานระยะไกลเรียกเซิร์ฟเวอร์นี้",
+  "Finish": "เสร็จสิ้น",
+  "Sign in": "ลงชื่อเข้าใช้",
+  "Sign out": "ออกจากระบบ",
+  "Signed in": "ลงชื่อเข้าใช้แล้ว",
+  "Needs sign-in": "ต้องลงชื่อเข้าใช้",
+  "This server asks for a browser sign-in before agents can use it.": "เซิร์ฟเวอร์นี้ต้องลงชื่อเข้าใช้ในเบราว์เซอร์ก่อนที่เอเจนต์จะใช้งานได้",
+  "Waiting for the browser sign-in…": "กำลังรอการลงชื่อเข้าใช้ในเบราว์เซอร์…",
+  "If the browser runs on another computer, paste the address it ended on.": "หากเบราว์เซอร์ทำงานบนคอมพิวเตอร์เครื่องอื่น ให้วางที่อยู่สุดท้ายที่เบราว์เซอร์แสดง",
+  "Address the browser ended on": "ที่อยู่สุดท้ายที่เบราว์เซอร์แสดง",
+  "Start again": "เริ่มใหม่",
+  "Closed the browser tab, or it never opened? Start the sign-in again.": "ปิดแท็บเบราว์เซอร์ไปแล้ว หรือแท็บไม่เปิดขึ้นมา? เริ่มการลงชื่อเข้าใช้ใหม่",
+  "Signing in": "กำลังลงชื่อเข้าใช้"
 }

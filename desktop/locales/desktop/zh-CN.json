@@ -1163,7 +1163,6 @@
   "Environment variables": "环境变量",
   "Optional KEY=VALUE pairs separated by ';' (sensitive values stay masked on edit).": "可选的 KEY=VALUE 列表，使用 ';' 分隔（敏感值编辑时保持脱敏）。",
   "Access scope": "访问范围",
-  "Default Local only blocks delegated sub-tasks and remote peer tasks from calling this server.": "默认「仅本机主会话」会禁止委派子任务和跨机远程任务调用该服务。",
   "Controls which Muqun sessions and tasks may call this MCP server.": "控制哪些 Muqun 会话和任务可以调用该 MCP 服务。",
   "Local only": "仅本机主会话",
   "Local + tasks": "本机与子任务",
@@ -1613,5 +1612,18 @@
   "Changed on another device; showing the latest": "已在其他设备上更改，正在显示最新版本",
   "Could not delete": "无法删除",
   "This Bot was deleted on another device; saving creates it again": "此 Bot 已在其他设备上删除，保存将重新创建它",
-  "Could not send the message": "无法发送消息"
+  "Could not send the message": "无法发送消息",
+  "All sessions is the normal choice. Narrow it to keep delegated sub-tasks or remote peer tasks from calling this server.": "通常选「所有会话」。如需禁止委派子任务或跨机远程任务调用该服务，可收窄范围。",
+  "Finish": "完成",
+  "Sign in": "登录",
+  "Sign out": "退出登录",
+  "Signed in": "已登录",
+  "Needs sign-in": "需要登录",
+  "This server asks for a browser sign-in before agents can use it.": "该服务需要先在浏览器中登录，智能体才能使用。",
+  "Waiting for the browser sign-in…": "正在等待浏览器登录…",
+  "If the browser runs on another computer, paste the address it ended on.": "如果浏览器在另一台电脑上，请粘贴它最后停留的地址。",
+  "Address the browser ended on": "浏览器最后停留的地址",
+  "Start again": "重新开始",
+  "Closed the browser tab, or it never opened? Start the sign-in again.": "关闭了浏览器标签页，或者它没有打开？请重新开始登录。",
+  "Signing in": "正在登录"
 }

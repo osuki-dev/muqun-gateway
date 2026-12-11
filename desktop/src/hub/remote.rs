@@ -722,6 +722,16 @@ impl RemoteHub {
         Ok(snapshot)
     }
 
+    /// Refuse a Hub sign-in call on a gateway that does not declare it.
+    async fn require_mcp_sign_in(&self) -> Result<(), HubError> {
+        if self.has_capability(super::MCP_HUB_OAUTH_CAPABILITY).await? {
+            return Ok(());
+        }
+        Err(HubError::Agent(AgentError::Unsupported(
+            "This Gateway needs the MCP Hub sign-in update (mcp_hub_oauth_v1).".into(),
+        )))
+    }
+
     /// Whether the gateway declares `capability` (`GET /api/meta`), read
     /// at most once per [`CAPABILITIES_FRESH`].
     async fn has_capability(&self, capability: &str) -> Result<bool, HubError> {
@@ -3109,6 +3119,55 @@ impl SessionHub for RemoteHub {
                 )
                 .await?;
             decode(json.get("data").cloned().unwrap_or(Value::Null))
+        })
+    }
+
+    fn start_mcp_sign_in<'a>(&'a self, id: &'a str) -> HubFuture<'a, super::McpSignInStart> {
+        Box::pin(async move {
+            self.require_mcp_sign_in().await?;
+            let json = self
+                .call(
+                    Method::POST,
+                    &["api", "mcp", "upstreams", id, "login"],
+                    &[],
+                    None,
+                )
+                .await?;
+            decode(json)
+        })
+    }
+
+    fn finish_mcp_sign_in<'a>(
+        &'a self,
+        id: &'a str,
+        callback_url: &'a str,
+    ) -> HubFuture<'a, super::McpUpstreamView> {
+        Box::pin(async move {
+            self.require_mcp_sign_in().await?;
+            let json = self
+                .call(
+                    Method::POST,
+                    &["api", "mcp", "upstreams", id, "login", "finish"],
+                    &[],
+                    Some(json!({ "callback_url": callback_url })),
+                )
+                .await?;
+            decode(json.get("upstream").cloned().unwrap_or(Value::Null))
+        })
+    }
+
+    fn sign_out_mcp_upstream<'a>(&'a self, id: &'a str) -> HubFuture<'a, super::McpUpstreamView> {
+        Box::pin(async move {
+            self.require_mcp_sign_in().await?;
+            let json = self
+                .call(
+                    Method::POST,
+                    &["api", "mcp", "upstreams", id, "logout"],
+                    &[],
+                    None,
+                )
+                .await?;
+            decode(json.get("upstream").cloned().unwrap_or(Value::Null))
         })
     }
 

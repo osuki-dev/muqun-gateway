@@ -1269,7 +1269,6 @@
   "Environment variables": "Environment variables",
   "Optional KEY=VALUE pairs separated by ';' (sensitive values stay masked on edit).": "Optional KEY=VALUE pairs separated by ';' (sensitive values stay masked on edit).",
   "Access scope": "Access scope",
-  "Default Local only blocks delegated sub-tasks and remote peer tasks from calling this server.": "Default Local only blocks delegated sub-tasks and remote peer tasks from calling this server.",
   "Controls which Muqun sessions and tasks may call this MCP server.": "Controls which Muqun sessions and tasks may call this MCP server.",
   "Local only": "Local only",
   "Local + tasks": "Local + tasks",
@@ -1613,5 +1612,18 @@
   "Changed on another device; showing the latest": "Modifié sur un autre appareil ; affichage de la dernière version",
   "Could not delete": "Impossible de supprimer",
   "This Bot was deleted on another device; saving creates it again": "Ce Bot a été supprimé sur un autre appareil ; l’enregistrer le recrée",
-  "Could not send the message": "Impossible d’envoyer le message"
+  "Could not send the message": "Impossible d’envoyer le message",
+  "All sessions is the normal choice. Narrow it to keep delegated sub-tasks or remote peer tasks from calling this server.": "« Toutes les sessions » est le choix habituel. Restreignez-le pour empêcher les sous-tâches déléguées ou les tâches distantes d’appeler ce serveur.",
+  "Finish": "Terminer",
+  "Sign in": "Se connecter",
+  "Sign out": "Se déconnecter",
+  "Signed in": "Connecté",
+  "Needs sign-in": "Connexion requise",
+  "This server asks for a browser sign-in before agents can use it.": "Ce serveur demande une connexion dans le navigateur avant que les agents puissent l’utiliser.",
+  "Waiting for the browser sign-in…": "En attente de la connexion dans le navigateur…",
+  "If the browser runs on another computer, paste the address it ended on.": "Si le navigateur tourne sur un autre ordinateur, collez l’adresse sur laquelle il s’est arrêté.",
+  "Address the browser ended on": "Adresse finale du navigateur",
+  "Start again": "Recommencer",
+  "Closed the browser tab, or it never opened? Start the sign-in again.": "Onglet du navigateur fermé ou jamais ouvert ? Recommencez la connexion.",
+  "Signing in": "Connexion en cours"
 }

@@ -29,6 +29,9 @@ use crate::platform::config::{
 use crate::tasks::domain::{now_ms, TaskFilter, TaskId, TaskOrigin};
 use crate::{api_error, require_device, ApiResult, AppState};
 
+pub(crate) mod auth;
+pub(crate) use auth::OAUTH_CAPABILITY;
+
 pub(crate) const CAPABILITY: &str = "mcp_hub_v1";
 
 pub(crate) const MASKED_SECRET: &str = "••••••••";
@@ -228,6 +231,8 @@ pub(crate) struct McpHub {
     runtime: RwLock<HashMap<String, UpstreamRuntimeState>>,
     workers: RwLock<HashMap<String, Arc<UpstreamWorker>>>,
     http: reqwest::Client,
+    /// Browser sign-in records and pending sign-ins. See [`auth`].
+    auth: auth::HubAuth,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -296,6 +301,9 @@ pub(crate) struct UpstreamView {
     pub(crate) tools: Vec<UpstreamToolPreview>,
     pub(crate) last_probed_ms: Option<u64>,
     pub(crate) last_error: Option<String>,
+    /// Present only for a server that needs or has a browser sign-in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) auth: Option<auth::UpstreamAuthView>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -305,8 +313,9 @@ pub(crate) struct UpstreamUpsertBody {
     pub(crate) label: Option<String>,
     #[serde(default = "default_true_hub")]
     pub(crate) enabled: bool,
+    /// Absent: an existing server keeps its saved scope, a new one gets `all`.
     #[serde(default)]
-    pub(crate) scope: UpstreamScope,
+    pub(crate) scope: Option<UpstreamScope>,
     #[serde(default)]
     pub(crate) isolation: UpstreamIsolation,
     #[serde(default)]
@@ -382,13 +391,15 @@ impl reqwest::dns::Resolve for SafeUpstreamResolver {
 impl McpHub {
     #[cfg(test)]
     pub(crate) fn new(upstreams: Vec<UpstreamMcpConfig>, config_path: Option<PathBuf>) -> Self {
-        Self::with_self_ports(upstreams, config_path, Vec::new())
+        Self::with_self_ports(upstreams, config_path, Vec::new(), None)
     }
 
+    /// `db`: where sign-in records are kept; without one they live in memory.
     pub(crate) fn with_self_ports(
         upstreams: Vec<UpstreamMcpConfig>,
         config_path: Option<PathBuf>,
         mut self_ports: Vec<u16>,
+        db: Option<Arc<crate::platform::store::sqlite::SqliteStore>>,
     ) -> Self {
         self_ports.sort_unstable();
         self_ports.dedup();
@@ -407,6 +418,7 @@ impl McpHub {
             runtime: RwLock::new(HashMap::new()),
             workers: RwLock::new(HashMap::new()),
             http,
+            auth: auth::HubAuth::new(db),
         }
     }
 
@@ -440,7 +452,8 @@ impl McpHub {
             .into_iter()
             .map(|cfg| {
                 let st = states.get(&cfg.id).cloned().unwrap_or_default();
-                upstream_view(cfg, st)
+                let auth = self.auth_view(&cfg);
+                upstream_view(cfg, st, auth)
             })
             .collect()
     }
@@ -483,7 +496,10 @@ impl McpHub {
             id: id.clone(),
             label,
             enabled: body.enabled,
-            scope: body.scope,
+            scope: body
+                .scope
+                .or(existing.as_ref().map(|prev| prev.scope))
+                .unwrap_or_default(),
             isolation: body.isolation,
             timeout_s,
             allowed_tools,
@@ -530,8 +546,10 @@ impl McpHub {
         if let Ok(mut runtime) = self.runtime.write() {
             runtime.remove(&id);
         }
+        self.auth.reset_memory(&id);
 
-        Ok(upstream_view(next, UpstreamRuntimeState::default()))
+        let auth = self.auth_view(&next);
+        Ok(upstream_view(next, UpstreamRuntimeState::default(), auth))
     }
 
     pub(crate) fn delete(&self, id: &str) -> Result<bool, String> {
@@ -562,6 +580,7 @@ impl McpHub {
         if let Ok(mut runtime) = self.runtime.write() {
             runtime.remove(id);
         }
+        self.auth.reset_memory(id);
         Ok(true)
     }
 
@@ -603,7 +622,8 @@ impl McpHub {
             .get_config(id)
             .ok_or_else(|| HubCallError::NotFound(id.to_owned()))?;
         let state = self.probe_config(&cfg, None).await;
-        Ok(upstream_view(cfg, state))
+        let auth = self.auth_view(&cfg);
+        Ok(upstream_view(cfg, state, auth))
     }
 
     async fn probe_config(
@@ -1034,18 +1054,9 @@ impl McpHub {
         timeout: Duration,
     ) -> Result<Value, String> {
         match &cfg.transport {
-            UpstreamTransport::Http { url, headers } => {
-                self.http_rpc(
-                    url,
-                    headers,
-                    cfg.isolation,
-                    worker,
-                    method,
-                    params,
-                    mcp_name,
-                    timeout,
-                )
-                .await
+            UpstreamTransport::Http { .. } => {
+                self.signed_http_rpc(cfg, worker, method, params, mcp_name, timeout)
+                    .await
             }
             UpstreamTransport::Stdio { command, args, env } => tokio::time::timeout(
                 timeout,
@@ -1073,7 +1084,7 @@ impl McpHub {
         params: Value,
         mcp_name: Option<&str>,
         timeout: Duration,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, HttpRpcErr> {
         let mut session_id = if isolation == UpstreamIsolation::Shared {
             worker.http_session_id.lock().await.clone()
         } else {
@@ -1125,11 +1136,10 @@ impl McpHub {
                         mcp_name,
                         timeout,
                     )
-                    .await
-                    .map_err(|e| e.into_message())?;
+                    .await?;
                 Ok(val)
             }
-            Err(err) => Err(err.into_message()),
+            Err(err) => Err(err),
         }
     }
 
@@ -1138,7 +1148,7 @@ impl McpHub {
         url: &str,
         headers: &BTreeMap<String, String>,
         timeout: Duration,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, HttpRpcErr> {
         let (_, session_id) = self
             .http_post_jsonrpc(
                 url,
@@ -1157,8 +1167,7 @@ impl McpHub {
                 None,
                 timeout,
             )
-            .await
-            .map_err(|e| e.into_message())?;
+            .await?;
 
         // Best-effort notifications/initialized (some servers expect it, stateless servers ignore it).
         let mut req = self
@@ -1234,6 +1243,15 @@ impl McpHub {
                 "upstream HTTP redirect ({status}) refused for security"
             )));
         }
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            let bearer = resp
+                .headers()
+                .get_all(reqwest::header::WWW_AUTHENTICATE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .any(auth::is_bearer_challenge);
+            return Err(HttpRpcErr::Unauthorized { bearer });
+        }
         let next_sid = resp
             .headers()
             .get("mcp-session-id")
@@ -1281,6 +1299,10 @@ impl McpHub {
 
 enum HttpRpcErr {
     SessionExpired,
+    /// HTTP 401; `bearer`: it carried a Bearer challenge.
+    Unauthorized {
+        bearer: bool,
+    },
     Other(String),
 }
 
@@ -1288,6 +1310,7 @@ impl HttpRpcErr {
     fn into_message(self) -> String {
         match self {
             Self::SessionExpired => "upstream MCP session expired".into(),
+            Self::Unauthorized { .. } => "upstream HTTP 401 Unauthorized".into(),
             Self::Other(msg) => msg,
         }
     }
@@ -2002,7 +2025,11 @@ pub(crate) fn parse_hub_skill_ref(input: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn upstream_view(cfg: UpstreamMcpConfig, st: UpstreamRuntimeState) -> UpstreamView {
+fn upstream_view(
+    cfg: UpstreamMcpConfig,
+    st: UpstreamRuntimeState,
+    auth: Option<auth::UpstreamAuthView>,
+) -> UpstreamView {
     let tools = st
         .tools
         .iter()
@@ -2013,6 +2040,12 @@ fn upstream_view(cfg: UpstreamMcpConfig, st: UpstreamRuntimeState) -> UpstreamVi
             input_schema: preview_input_schema(t.input_schema.clone()),
         })
         .collect();
+    // A server that only needs sign-in is not broken: its `auth` says so,
+    // and the agent-facing message is not repeated as an error.
+    let asks_sign_in = auth.as_ref().is_some_and(|a| a.status != "signed_in");
+    let last_error = st
+        .last_error
+        .filter(|e| !(asks_sign_in && *e == auth::needs_sign_in_message(&cfg)));
     UpstreamView {
         id: cfg.id,
         label: cfg.label,
@@ -2031,7 +2064,8 @@ fn upstream_view(cfg: UpstreamMcpConfig, st: UpstreamRuntimeState) -> UpstreamVi
         skill_count: st.skills.len(),
         tools,
         last_probed_ms: st.last_probed_ms,
-        last_error: st.last_error,
+        last_error,
+        auth,
     }
 }
 
@@ -2073,6 +2107,10 @@ pub(crate) fn mount(router: Router<AppState>) -> Router<AppState> {
         )
         .route("/api/mcp/upstreams/{id}/probe", post(probe_upstream))
         .route("/api/mcp/upstreams/{id}/call", post(call_upstream_tool))
+        .route("/api/mcp/upstreams/{id}/login", post(start_sign_in))
+        .route("/api/mcp/upstreams/{id}/login/finish", post(finish_sign_in))
+        .route("/api/mcp/upstreams/{id}/logout", post(sign_out))
+        .route(auth::CALLBACK_PATH, get(sign_in_callback))
 }
 
 async fn list_upstreams(
@@ -2112,6 +2150,7 @@ async fn list_upstreams(
     };
     Ok(Json(json!({
         "capability": CAPABILITY,
+        "capabilities": [CAPABILITY, OAUTH_CAPABILITY],
         "builtin": builtin,
         "upstreams": upstreams,
     })))
@@ -2162,8 +2201,12 @@ async fn upsert_upstream(
     }
     let view = state
         .mcp_hub
-        .upsert(id, payload)
+        .upsert(id.clone(), payload)
         .map_err(|msg| api_error(StatusCode::BAD_REQUEST, "invalid_upstream", &msg))?;
+    // A sign-in made for another URL (or a server that no longer takes one)
+    // goes; the view is read again when it did.
+    state.mcp_hub.drop_stale_auth(&id).await;
+    let view = view_of(&state, &id).unwrap_or(view);
     Ok(Json(json!({ "upstream": view })))
 }
 
@@ -2174,7 +2217,10 @@ async fn delete_upstream(
 ) -> ApiResult<StatusCode> {
     require_device(&state, &headers)?;
     match state.mcp_hub.delete(&id) {
-        Ok(true) => Ok(StatusCode::NO_CONTENT),
+        Ok(true) => {
+            state.mcp_hub.sign_out(&id, true).await;
+            Ok(StatusCode::NO_CONTENT)
+        }
         Ok(false) => Err(api_error(
             StatusCode::NOT_FOUND,
             "upstream_not_found",
@@ -2299,6 +2345,140 @@ async fn call_upstream_tool(
             Err(api_error(status, code, &msg))
         }
     }
+}
+
+fn upstream_not_found() -> (StatusCode, Json<Value>) {
+    api_error(
+        StatusCode::NOT_FOUND,
+        "upstream_not_found",
+        "Upstream MCP server not found",
+    )
+}
+
+fn sign_in_error(err: auth::SignInError) -> (StatusCode, Json<Value>) {
+    match err {
+        auth::SignInError::NotFound => upstream_not_found(),
+        auth::SignInError::Unsupported => api_error(
+            StatusCode::BAD_REQUEST,
+            "sign_in_unsupported",
+            "Browser sign-in is only for HTTP servers without a fixed Authorization header",
+        ),
+        auth::SignInError::NotPending => api_error(
+            StatusCode::BAD_REQUEST,
+            "sign_in_not_pending",
+            "This sign-in is unknown, already used or expired; start it again",
+        ),
+        auth::SignInError::Failed(msg) => {
+            let (clean, _) = redact_secrets(&msg);
+            api_error(StatusCode::BAD_GATEWAY, "sign_in_failed", &clean)
+        }
+    }
+}
+
+fn view_of(state: &AppState, id: &str) -> Option<UpstreamView> {
+    state.mcp_hub.list_views().into_iter().find(|v| v.id == id)
+}
+
+async fn start_sign_in(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    require_device(&state, &headers)?;
+    let redirect_uri = auth::callback_url(&state.config.listen)
+        .map_err(|msg| api_error(StatusCode::CONFLICT, "sign_in_no_loopback", &msg))?;
+    let started = state
+        .mcp_hub
+        .start_sign_in(&id, &redirect_uri)
+        .await
+        .map_err(sign_in_error)?;
+    Ok(Json(json!(started)))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FinishSignInBody {
+    callback_url: String,
+}
+
+async fn finish_sign_in(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<FinishSignInBody>, axum::extract::rejection::JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    require_device(&state, &headers)?;
+    let Json(payload) = body.map_err(|_| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Expected { callback_url }",
+        )
+    })?;
+    let url = reqwest::Url::parse(payload.callback_url.trim()).map_err(|_| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_callback_url",
+            "Paste the whole address the browser ended on",
+        )
+    })?;
+    let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
+    let get = |k: &str| query.get(k).map(String::as_str);
+    state
+        .mcp_hub
+        .finish_sign_in(Some(&id), get("code"), get("state"), get("error"))
+        .await
+        .map_err(sign_in_error)?;
+    let view = state
+        .mcp_hub
+        .probe_after_sign_in(&id)
+        .await
+        .ok_or_else(upstream_not_found)?;
+    Ok(Json(json!({ "upstream": view })))
+}
+
+/// The browser's return from the authorization server. Carries no device
+/// credential: only a pending sign-in's one-time `state` admits it.
+async fn sign_in_callback(
+    State(state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let get = |k: &str| query.get(k).map(String::as_str);
+    let outcome = state
+        .mcp_hub
+        .finish_sign_in(None, get("code"), get("state"), get("error"))
+        .await;
+    match outcome {
+        Ok(id) => {
+            state.mcp_hub.probe_after_sign_in(&id).await;
+            auth::callback_page(true, "Muqun agents can use this server now.").into_response()
+        }
+        Err(auth::SignInError::NotPending) => auth::callback_page(
+            false,
+            "This sign-in is unknown, already used or expired. Start it again in Muqun settings.",
+        )
+        .into_response(),
+        Err(auth::SignInError::Failed(msg)) => {
+            let (clean, _) = redact_secrets(&msg);
+            auth::callback_page(false, &clean).into_response()
+        }
+        Err(_) => auth::callback_page(false, "The server is no longer configured.").into_response(),
+    }
+}
+
+async fn sign_out(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    require_device(&state, &headers)?;
+    if state.mcp_hub.get_config(&id).is_none() {
+        return Err(upstream_not_found());
+    }
+    state.mcp_hub.sign_out(&id, false).await;
+    let view = view_of(&state, &id).ok_or_else(upstream_not_found)?;
+    Ok(Json(json!({ "upstream": view })))
 }
 
 #[cfg(test)]
@@ -2474,7 +2654,7 @@ mod tests {
                 UpstreamUpsertBody {
                     label: Some("GitHub".into()),
                     enabled: true,
-                    scope: UpstreamScope::LocalOnly,
+                    scope: Some(UpstreamScope::LocalOnly),
                     isolation: UpstreamIsolation::Shared,
                     timeout_s: Some(15),
                     allowed_tools: Vec::new(),
@@ -2500,7 +2680,7 @@ mod tests {
             UpstreamUpsertBody {
                 label: None,
                 enabled: true,
-                scope: UpstreamScope::All,
+                scope: Some(UpstreamScope::All),
                 isolation: UpstreamIsolation::Shared,
                 timeout_s: Some(2),
                 allowed_tools: Vec::new(),
@@ -2626,7 +2806,7 @@ done
             UpstreamUpsertBody {
                 label: Some("Local Stdio".into()),
                 enabled: true,
-                scope: UpstreamScope::Tasks,
+                scope: Some(UpstreamScope::Tasks),
                 isolation: UpstreamIsolation::Shared,
                 timeout_s: Some(10),
                 allowed_tools: Vec::new(),
@@ -2791,6 +2971,53 @@ done
     }
 
     #[tokio::test]
+    async fn scope_is_all_for_a_new_server_and_kept_when_an_update_omits_it() {
+        let state = test_state("admin", vec![test_device("d1", "device-tok")]);
+        let app = mount(Router::new()).with_state(state.clone());
+        let put = |body: Value| {
+            Request::builder()
+                .method("PUT")
+                .uri("/api/mcp/upstreams/scoped")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer device-tok")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let transport = json!({ "kind": "http", "url": "https://example.com/mcp" });
+        let scope_of = |resp: axum::response::Response| async move {
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            body["upstream"]["scope"].as_str().unwrap().to_owned()
+        };
+
+        let created = app
+            .clone()
+            .oneshot(put(json!({ "transport": transport })))
+            .await
+            .unwrap();
+        assert_eq!(scope_of(created).await, "all");
+
+        let narrowed = app
+            .clone()
+            .oneshot(put(
+                json!({ "scope": "local_only", "transport": transport }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(scope_of(narrowed).await, "local_only");
+
+        let edited = app
+            .clone()
+            .oneshot(put(json!({ "label": "Renamed", "transport": transport })))
+            .await
+            .unwrap();
+        assert_eq!(scope_of(edited).await, "local_only");
+    }
+
+    #[tokio::test]
     async fn security_blocks_redirects_secret_replay_oversized_bodies_and_metadata_urls() {
         // 1. Metadata IP, embedded credentials, and reserved headers are rejected.
         let hub = McpHub::new(Vec::new(), None);
@@ -2805,7 +3032,7 @@ done
                     UpstreamUpsertBody {
                         label: None,
                         enabled: true,
-                        scope: UpstreamScope::LocalOnly,
+                        scope: Some(UpstreamScope::LocalOnly),
                         isolation: UpstreamIsolation::Shared,
                         timeout_s: Some(5),
                         allowed_tools: Vec::new(),
@@ -2828,7 +3055,7 @@ done
                 UpstreamUpsertBody {
                     label: None,
                     enabled: true,
-                    scope: UpstreamScope::LocalOnly,
+                    scope: Some(UpstreamScope::LocalOnly),
                     isolation: UpstreamIsolation::Shared,
                     timeout_s: Some(5),
                     allowed_tools: Vec::new(),
@@ -2849,7 +3076,7 @@ done
             UpstreamUpsertBody {
                 label: None,
                 enabled: true,
-                scope: UpstreamScope::LocalOnly,
+                scope: Some(UpstreamScope::LocalOnly),
                 isolation: UpstreamIsolation::Shared,
                 timeout_s: Some(5),
                 allowed_tools: Vec::new(),
@@ -2869,7 +3096,7 @@ done
                 UpstreamUpsertBody {
                     label: None,
                     enabled: true,
-                    scope: UpstreamScope::LocalOnly,
+                    scope: Some(UpstreamScope::LocalOnly),
                     isolation: UpstreamIsolation::Shared,
                     timeout_s: Some(5),
                     allowed_tools: Vec::new(),
@@ -2922,7 +3149,7 @@ done
             UpstreamUpsertBody {
                 label: None,
                 enabled: true,
-                scope: UpstreamScope::LocalOnly,
+                scope: Some(UpstreamScope::LocalOnly),
                 isolation: UpstreamIsolation::Shared,
                 timeout_s: Some(5),
                 allowed_tools: Vec::new(),
@@ -2965,7 +3192,7 @@ done
             UpstreamUpsertBody {
                 label: None,
                 enabled: true,
-                scope: UpstreamScope::LocalOnly,
+                scope: Some(UpstreamScope::LocalOnly),
                 isolation: UpstreamIsolation::Shared,
                 timeout_s: Some(5),
                 allowed_tools: Vec::new(),
@@ -3058,7 +3285,7 @@ done
             UpstreamUpsertBody {
                 label: Some("GitHub ACL".into()),
                 enabled: true,
-                scope: UpstreamScope::LocalOnly,
+                scope: Some(UpstreamScope::LocalOnly),
                 isolation: UpstreamIsolation::Shared,
                 timeout_s: Some(10),
                 allowed_tools: vec!["create_*".into(), "leak_*".into()],

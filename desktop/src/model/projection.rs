@@ -2220,6 +2220,30 @@ impl Core {
                     .map_err(|err| err.to_string());
                 self.inbox.push(Update::McpUpstreamProbed { id, result });
             }
+            Command::StartMcpSignIn { id } => {
+                let result = self
+                    .hub
+                    .start_mcp_sign_in(&id)
+                    .await
+                    .map_err(|err| err.to_string());
+                self.inbox.push(Update::McpSignInStarted { id, result });
+            }
+            Command::FinishMcpSignIn { id, callback_url } => {
+                let result = self
+                    .hub
+                    .finish_mcp_sign_in(&id, &callback_url)
+                    .await
+                    .map_err(|err| err.to_string());
+                self.inbox.push(Update::McpUpstreamProbed { id, result });
+            }
+            Command::SignOutMcpUpstream { id } => {
+                let result = self
+                    .hub
+                    .sign_out_mcp_upstream(&id)
+                    .await
+                    .map_err(|err| err.to_string());
+                self.inbox.push(Update::McpUpstreamProbed { id, result });
+            }
             Command::CallMcpUpstreamTool {
                 id,
                 tool,

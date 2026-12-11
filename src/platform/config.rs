@@ -176,11 +176,11 @@ impl AgentRuntimeConfig {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum UpstreamScope {
     /// Only local interactive owner sessions (never delegated sub-tasks or remote peer tasks).
-    #[default]
     LocalOnly,
     /// Local owner sessions and local delegated sub-tasks (never remote peer-originated tasks).
     Tasks,
-    /// Any authenticated `/mcp` caller (still loopback-only).
+    /// Any authenticated `/mcp` caller (still loopback-only). The default.
+    #[default]
     All,
 }
 

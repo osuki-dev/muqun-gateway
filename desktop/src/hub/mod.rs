@@ -272,6 +272,29 @@ pub struct McpHubSnapshot {
     pub builtin: Option<McpBuiltinView>,
     #[serde(default)]
     pub upstreams: Vec<McpUpstreamView>,
+    /// The Hub capabilities the gateway lists (`mcp_hub_oauth_v1` for browser
+    /// sign-in).
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+/// The capability that brings browser sign-in for Hub servers.
+pub const MCP_HUB_OAUTH_CAPABILITY: &str = "mcp_hub_oauth_v1";
+
+/// A server's browser sign-in state, present only when it needs or has one.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct McpUpstreamAuth {
+    /// `needs_sign_in`, `signing_in` or `signed_in`.
+    pub status: String,
+    pub scopes: Vec<String>,
+}
+
+/// Answer of `POST /api/mcp/upstreams/{id}/login`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct McpSignInStart {
+    pub authorize_url: String,
+    pub expires_in_s: u64,
+    pub redirect_uri: String,
 }
 
 /// One upstream MCP server as returned by `GET /api/mcp/upstreams`.
@@ -305,6 +328,8 @@ pub struct McpUpstreamView {
     pub last_probed_ms: Option<u64>,
     #[serde(default)]
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub auth: Option<McpUpstreamAuth>,
 }
 
 fn default_true_desktop() -> bool {
@@ -1434,6 +1459,34 @@ pub trait SessionHub: Send + Sync {
             Err(HubError::Agent(AgentError::Unsupported(
                 "Connect to a Gateway service with mcp_hub_v1 to manage unified MCP servers."
                     .into(),
+            )))
+        })
+    }
+    /// Start a browser sign-in for one Hub server; open the address it gives.
+    fn start_mcp_sign_in<'a>(&'a self, _id: &'a str) -> HubFuture<'a, McpSignInStart> {
+        Box::pin(async {
+            Err(HubError::Agent(AgentError::Unsupported(
+                "This Gateway needs the MCP Hub sign-in update (mcp_hub_oauth_v1).".into(),
+            )))
+        })
+    }
+    /// Finish a pending sign-in with the address the browser ended on.
+    fn finish_mcp_sign_in<'a>(
+        &'a self,
+        _id: &'a str,
+        _callback_url: &'a str,
+    ) -> HubFuture<'a, McpUpstreamView> {
+        Box::pin(async {
+            Err(HubError::Agent(AgentError::Unsupported(
+                "This Gateway needs the MCP Hub sign-in update (mcp_hub_oauth_v1).".into(),
+            )))
+        })
+    }
+    /// Forget one Hub server's sign-in.
+    fn sign_out_mcp_upstream<'a>(&'a self, _id: &'a str) -> HubFuture<'a, McpUpstreamView> {
+        Box::pin(async {
+            Err(HubError::Agent(AgentError::Unsupported(
+                "This Gateway needs the MCP Hub sign-in update (mcp_hub_oauth_v1).".into(),
             )))
         })
     }

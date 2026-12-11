@@ -1269,7 +1269,6 @@
   "Environment variables": "Environment variables",
   "Optional KEY=VALUE pairs separated by ';' (sensitive values stay masked on edit).": "Optional KEY=VALUE pairs separated by ';' (sensitive values stay masked on edit).",
   "Access scope": "Access scope",
-  "Default Local only blocks delegated sub-tasks and remote peer tasks from calling this server.": "Default Local only blocks delegated sub-tasks and remote peer tasks from calling this server.",
   "Controls which Muqun sessions and tasks may call this MCP server.": "Controls which Muqun sessions and tasks may call this MCP server.",
   "Local only": "Local only",
   "Local + tasks": "Local + tasks",
@@ -1613,5 +1612,18 @@
   "Changed on another device; showing the latest": "Alterado noutro dispositivo; a mostrar a versão mais recente",
   "Could not delete": "Não foi possível eliminar",
   "This Bot was deleted on another device; saving creates it again": "Este Bot foi eliminado noutro dispositivo; guardar cria-o de novo",
-  "Could not send the message": "Não foi possível enviar a mensagem"
+  "Could not send the message": "Não foi possível enviar a mensagem",
+  "All sessions is the normal choice. Narrow it to keep delegated sub-tasks or remote peer tasks from calling this server.": "\"Todas as sessões\" é a escolha habitual. Restrinja para impedir que subtarefas delegadas ou tarefas remotas chamem este servidor.",
+  "Finish": "Concluir",
+  "Sign in": "Entrar",
+  "Sign out": "Sair",
+  "Signed in": "Sessão iniciada",
+  "Needs sign-in": "Requer início de sessão",
+  "This server asks for a browser sign-in before agents can use it.": "Este servidor pede início de sessão no navegador antes que os agentes possam usá-lo.",
+  "Waiting for the browser sign-in…": "Aguardando o início de sessão no navegador…",
+  "If the browser runs on another computer, paste the address it ended on.": "Se o navegador estiver noutro computador, cole o endereço em que ele terminou.",
+  "Address the browser ended on": "Endereço em que o navegador terminou",
+  "Start again": "Recomeçar",
+  "Closed the browser tab, or it never opened? Start the sign-in again.": "Fechou o separador do navegador ou ele não abriu? Recomece o início de sessão.",
+  "Signing in": "Entrando"
 }

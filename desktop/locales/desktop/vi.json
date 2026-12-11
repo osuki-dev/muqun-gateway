@@ -1269,7 +1269,6 @@
   "Environment variables": "Environment variables",
   "Optional KEY=VALUE pairs separated by ';' (sensitive values stay masked on edit).": "Optional KEY=VALUE pairs separated by ';' (sensitive values stay masked on edit).",
   "Access scope": "Access scope",
-  "Default Local only blocks delegated sub-tasks and remote peer tasks from calling this server.": "Default Local only blocks delegated sub-tasks and remote peer tasks from calling this server.",
   "Controls which Muqun sessions and tasks may call this MCP server.": "Controls which Muqun sessions and tasks may call this MCP server.",
   "Local only": "Local only",
   "Local + tasks": "Local + tasks",
@@ -1613,5 +1612,18 @@
   "Changed on another device; showing the latest": "Đã thay đổi trên thiết bị khác; đang hiển thị bản mới nhất",
   "Could not delete": "Không thể xóa",
   "This Bot was deleted on another device; saving creates it again": "Bot này đã bị xóa trên thiết bị khác; lưu sẽ tạo lại nó",
-  "Could not send the message": "Không thể gửi tin nhắn"
+  "Could not send the message": "Không thể gửi tin nhắn",
+  "All sessions is the normal choice. Narrow it to keep delegated sub-tasks or remote peer tasks from calling this server.": "\"Mọi phiên\" là lựa chọn thông thường. Thu hẹp để ngăn tác vụ con được ủy quyền hoặc tác vụ từ xa gọi máy chủ này.",
+  "Finish": "Hoàn tất",
+  "Sign in": "Đăng nhập",
+  "Sign out": "Đăng xuất",
+  "Signed in": "Đã đăng nhập",
+  "Needs sign-in": "Cần đăng nhập",
+  "This server asks for a browser sign-in before agents can use it.": "Máy chủ này yêu cầu đăng nhập trong trình duyệt trước khi tác tử có thể dùng.",
+  "Waiting for the browser sign-in…": "Đang chờ đăng nhập trong trình duyệt…",
+  "If the browser runs on another computer, paste the address it ended on.": "Nếu trình duyệt chạy trên máy khác, hãy dán địa chỉ cuối cùng nó hiển thị.",
+  "Address the browser ended on": "Địa chỉ cuối cùng của trình duyệt",
+  "Start again": "Bắt đầu lại",
+  "Closed the browser tab, or it never opened? Start the sign-in again.": "Đã đóng thẻ trình duyệt hoặc nó không mở? Hãy bắt đầu đăng nhập lại.",
+  "Signing in": "Đang đăng nhập"
 }

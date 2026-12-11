@@ -944,6 +944,25 @@ impl SessionHub for DynamicHub {
         Box::pin(async move { active.call_mcp_upstream_tool(id, tool, arguments).await })
     }
 
+    fn start_mcp_sign_in<'a>(&'a self, id: &'a str) -> HubFuture<'a, super::McpSignInStart> {
+        let active = self.active();
+        Box::pin(async move { active.start_mcp_sign_in(id).await })
+    }
+
+    fn finish_mcp_sign_in<'a>(
+        &'a self,
+        id: &'a str,
+        callback_url: &'a str,
+    ) -> HubFuture<'a, super::McpUpstreamView> {
+        let active = self.active();
+        Box::pin(async move { active.finish_mcp_sign_in(id, callback_url).await })
+    }
+
+    fn sign_out_mcp_upstream<'a>(&'a self, id: &'a str) -> HubFuture<'a, super::McpUpstreamView> {
+        let active = self.active();
+        Box::pin(async move { active.sign_out_mcp_upstream(id).await })
+    }
+
     fn events(&self) -> broadcast::Receiver<AgentDomainEvent> {
         if let Ok(events) = CONNECTION.try_with(|c| c.hub.events()) {
             return events;

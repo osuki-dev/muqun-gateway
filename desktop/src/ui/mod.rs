@@ -1221,6 +1221,7 @@ impl UiState {
         let term = self.poll_terminal(t, tx);
         let search = self.poll_search(tx);
         let echoes = self.poll_echoes(tx);
+        let sign_in = settings::mcp_hub::poll_sign_in(self, tx);
         orchestration::poll_unanswered(self, tx);
         self.poll_local_invite(tx)
             | self.poll_splash(t, tx)
@@ -1230,6 +1231,7 @@ impl UiState {
             | term
             | search
             | echoes
+            | sign_in
             | plugins
     }
 
@@ -5285,8 +5287,24 @@ impl UiState {
                 Update::AgentConfigWritten { kind, result } => {
                     self.agent_config_written(kind, result)
                 }
-                Update::McpUpstreamsLoaded { result } => self.mcp_hub.apply_loaded(result),
-                Update::McpUpstreamSaved { id, result } => self.mcp_hub.apply_saved(id, result),
+                Update::McpUpstreamsLoaded { result } => {
+                    self.mcp_hub.apply_loaded(result);
+                    if let Some(id) = self.mcp_hub.probe_after_sign_in.take() {
+                        self.mcp_hub.busy_ids.insert(id.clone());
+                        self.send(Command::ProbeMcpUpstream { id });
+                    }
+                }
+                Update::McpUpstreamSaved { id, result } => {
+                    if self.mcp_hub.apply_saved(id.clone(), result) {
+                        self.mcp_hub.busy_ids.insert(id.clone());
+                        self.send(Command::ProbeMcpUpstream { id });
+                    }
+                }
+                Update::McpSignInStarted { id, result } => {
+                    if let Some(url) = self.mcp_hub.apply_sign_in_started(id, result) {
+                        crate::platform::shell::open_url(&url);
+                    }
+                }
                 Update::McpUpstreamDeleted { id, result } => self.mcp_hub.apply_deleted(id, result),
                 Update::McpUpstreamProbed { id, result } => self.mcp_hub.apply_probed(id, result),
                 Update::McpUpstreamToolCalled { id, tool, result } => {

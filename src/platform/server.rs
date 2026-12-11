@@ -243,7 +243,9 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
         config.mcp.upstreams.clone(),
         Some(config_file),
         self_ports,
+        Some(db.clone()),
     ));
+    mcp_hub.load_auth().await;
     peers.load_names().await;
     let history =
         terminal::history_sqlite::repository(&config, db.clone(), scrollback.clone()).await;
