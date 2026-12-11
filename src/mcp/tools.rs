@@ -254,6 +254,7 @@ fn task_error(error: TaskError) -> CallToolResult {
         TaskError::InvalidRequest(why) => invalid(&why),
         TaskError::ChildrenOpen(which) => fail("children_open", &which),
         error @ TaskError::BetweenAttempts => fail("between_attempts", &error.to_string()),
+        TaskError::RunClosed => admission_refusal(admission::RUN_CLOSED),
         TaskError::NoTerminal => fail(
             "no_terminal",
             "No terminal session is reachable on this computer.",
@@ -261,7 +262,7 @@ fn task_error(error: TaskError) -> CallToolResult {
         TaskError::TerminalUnknown(id) => invalid(&format!(
             "No terminal session '{id}' on this computer; leave terminal out to use the first that answers."
         )),
-        TaskError::Agent(error) => agent_error(None, &error),
+        TaskError::Agent(error) | TaskError::SessionRefused(error) => agent_error(None, &error),
         error => {
             tracing::warn!("MCP task call failed: {error}");
             fail("internal", "The call failed.")
@@ -319,7 +320,9 @@ fn first_line(text: &str) -> String {
 /// agent that was asked (`agent`, when the request named one).
 fn delegate_error(agent: Option<&str>, error: TaskError) -> CallToolResult {
     match error {
-        TaskError::Agent(error) => agent_error(Some(agent.unwrap_or("The agent")), &error),
+        TaskError::Agent(error) | TaskError::SessionRefused(error) => {
+            agent_error(Some(agent.unwrap_or("The agent")), &error)
+        }
         error => task_error(error),
     }
 }
@@ -741,6 +744,15 @@ impl DelegateArgs {
             MAX_VERIFY,
             MAX_VERIFY_BYTES,
         )?;
+        // Each runs as one shell command line in the run's workspace.
+        if verify
+            .iter()
+            .any(|command| command.chars().any(char::is_control))
+        {
+            return Err(invalid(
+                "each verify command must be one line without control characters",
+            ));
+        }
         let acceptance = match self.acceptance.take() {
             Some(text) => Some(bounded_text("acceptance", text, MAX_TEXT_BYTES)?),
             None => None,
@@ -802,6 +814,7 @@ impl DelegateArgs {
         Ok(DelegateRequest {
             computer_ids: Vec::new(),
             delivery: None,
+            spec: None,
             goal: self.goal,
             cwd,
             agent_id: self.agent_id,
@@ -1363,19 +1376,42 @@ impl MuqunMcp {
         }
     }
 
-    /// File the new task `id` under run `run_id` with the work spec it was
-    /// given. The task has started by now, so a failure here is logged, not
-    /// answered.
-    async fn file_under_run(&self, id: &TaskId, run_id: Option<&str>, spec: &WorkSpec) {
-        let tasks = &self.state.tasks;
-        if let Some(run_id) = run_id {
-            if let Err(error) = tasks.assign_run(id, run_id).await {
-                tracing::warn!(task = %id.0, "could not file a delegation under its run: {error}");
-            }
+    /// A delegation admitted to run `run_id` from its Lead's session `asid`
+    /// that names neither a parent nor where to tell the end: the session
+    /// still holds the credential it had before this run took it over (an
+    /// earlier run's Lead keeps it until its next load). It is the run's
+    /// Lead, as in the run's first prompt: the child's parent is the run's
+    /// Lead task, and its end is told to that session.
+    async fn as_run_lead(
+        &self,
+        run_id: Option<&str>,
+        asid: Option<&str>,
+        by: &mut crate::tasks::domain::Requested,
+        caller: &mut Option<crate::tasks::domain::NoticeTarget>,
+    ) {
+        let (Some(run_id), Some(asid)) = (run_id, asid) else {
+            return;
+        };
+        if by.parent.is_some() || caller.is_some() {
+            return;
         }
-        if run_id.is_some() || *spec != WorkSpec::default() {
-            if let Err(error) = tasks.set_spec(id, spec).await {
-                tracing::warn!(task = %id.0, "could not record a delegation's work spec: {error}");
+        let Some((lead, agent_id)) = admission::lead_in_session(&self.state, run_id, asid).await
+        else {
+            return;
+        };
+        by.parent = Some(lead);
+        *caller = Some(crate::tasks::domain::NoticeTarget::Session {
+            agent_id,
+            asid: asid.to_owned(),
+        });
+    }
+
+    /// File the new task `id` under run `run_id`. The task has started by
+    /// now, so a failure here is logged, not answered.
+    async fn file_under_run(&self, id: &TaskId, run_id: Option<&str>) {
+        if let Some(run_id) = run_id {
+            if let Err(error) = self.state.tasks.assign_run(id, run_id).await {
+                tracing::warn!(task = %id.0, "could not file a delegation under its run: {error}");
             }
         }
     }
@@ -1721,6 +1757,7 @@ impl MuqunMcp {
                 wait_slice(args.timeout_s),
                 args.name,
                 args.ready,
+                None,
             )
             .await;
         let run = match run {
@@ -1826,7 +1863,8 @@ impl MuqunMcp {
         } else {
             lineage::requested(&self.state, &self.session, &call).await
         };
-        let caller = lineage::caller_session(&self.state, &self.session, &call).await;
+        let mut by = by;
+        let mut caller = lineage::caller_session(&self.state, &self.session, &call).await;
         let caller_parent_asid = lineage::caller_asid(&self.state, &self.session, &call).await;
         let run_caller = super::run_tokens::run_caller(&self.state, &self.session, &call).await;
         let parent_task_id = by.parent.as_ref().map(|t| t.0.clone());
@@ -1921,12 +1959,27 @@ impl MuqunMcp {
                 }
                 Err(refusal) => return Ok(admission_refusal(&refusal.into_text())),
             };
+            self.as_run_lead(
+                run_id.as_deref(),
+                caller_parent_asid.as_deref(),
+                &mut by,
+                &mut caller,
+            )
+            .await;
+            // Only the run's Lead declares how a Bot's work is checked: the
+            // spec is part of the task from its first write, which files it
+            // under the run, and is kept only for a delegation admitted to one.
+            request.spec = run_id
+                .is_some()
+                .then(|| spec.clone())
+                .filter(|spec| *spec != WorkSpec::default());
             let agent = request.agent_id.clone();
-            let auto_approve = self.state.config.allow_remote_auto_approve;
+            let auto_approve = crate::orchestration::bot_auto_approve(&self.state);
+            let seat = bot_seat(run_id.as_deref());
             match self
                 .state
                 .tasks
-                .delegate_in_session(
+                .delegate_with(
                     &self.state,
                     by,
                     request,
@@ -1934,6 +1987,7 @@ impl MuqunMcp {
                     None,
                     auto_approve,
                     None,
+                    seat.as_ref(),
                 )
                 .await
             {
@@ -1955,12 +2009,36 @@ impl MuqunMcp {
                 Ok(run_id) => run_id,
                 Err(refusal) => return Ok(admission_refusal(&refusal)),
             };
+            self.as_run_lead(
+                run_id.as_deref(),
+                caller_parent_asid.as_deref(),
+                &mut by,
+                &mut caller,
+            )
+            .await;
+            // Only the run's Lead declares how a Bot's work is checked: the
+            // spec is part of the task from its first write, which files it
+            // under the run, and is kept only for a delegation admitted to one.
+            request.spec = run_id
+                .is_some()
+                .then(|| spec.clone())
+                .filter(|spec| *spec != WorkSpec::default());
             let agent = request.agent_id.clone();
-            let auto_approve = self.state.config.allow_remote_auto_approve;
+            let auto_approve = crate::orchestration::bot_auto_approve(&self.state);
+            let seat = bot_seat(run_id.as_deref());
             match self
                 .state
                 .tasks
-                .delegate_in_session(&self.state, by, request, None, None, auto_approve, None)
+                .delegate_with(
+                    &self.state,
+                    by,
+                    request,
+                    None,
+                    None,
+                    auto_approve,
+                    None,
+                    seat.as_ref(),
+                )
                 .await
             {
                 Ok(view) => (view, run_id),
@@ -2004,7 +2082,7 @@ impl MuqunMcp {
             }
         }
         let id = TaskId(view.task_id.clone());
-        self.file_under_run(&id, run_id.as_deref(), &spec).await;
+        self.file_under_run(&id, run_id.as_deref()).await;
         if let Some(caller) = caller {
             self.state
                 .tasks
@@ -4687,13 +4765,26 @@ for line in sys.stdin:
         #[tokio::test]
         async fn a_delegation_to_a_stopped_run_is_refused_and_creates_nothing() {
             let state = test_state("admin", Vec::new());
+            let mut lead_agent = FakeAgent::new("claude").with_sessions(&[("lead-asid", 1)]);
+            lead_agent.sessions[0].status = AgentSessionStatus::Busy;
+            state
+                .agent_runtime
+                .attach_for_test(lead_agent.manager())
+                .await;
             attach(&state, &["opencode"]).await;
-            let lead = pane_task(&state, "%7").await;
+            let lead = working_task(
+                &state,
+                TaskBinding::AgentSession {
+                    agent_id: "claude".into(),
+                    asid: "lead-asid".into(),
+                },
+            )
+            .await;
             let run = store_run(
                 &state,
                 Setup {
                     lead_task: Some(&lead.0),
-                    lead_asid: None,
+                    lead_asid: Some("lead-asid"),
                     agent_pool: vec![spec("opencode")],
                     shepherd_pool: Vec::new(),
                     reviewer: None,
@@ -4702,8 +4793,24 @@ for line in sys.stdin:
                 },
             )
             .await;
+            // What a Stop leaves: the Lead's task cancelled with the run, its
+            // turn still running.
+            state
+                .tasks
+                .move_for_test(&lead, TaskState::Cancelled, None)
+                .await;
             let before = state.tasks.list_for(None, None, 50).await.unwrap().len();
-            let mcp = MuqunMcp::new(state.clone(), session("%7"));
+            let mcp = MuqunMcp::new(
+                state.clone(),
+                AssistantSession {
+                    token_id: "tok-claude".into(),
+                    binding: TokenBinding::Runtime {
+                        agent_id: "claude".into(),
+                    },
+                    label: "claude (native sessions)".into(),
+                    expires_ms: None,
+                },
+            );
             let (error, _, body) = answer(mcp.tasks_delegate(Parameters(goal("more"))).await);
             assert!(error, "{body}");
             assert_eq!(body["error"], "run_closed", "{body}");
@@ -5281,7 +5388,8 @@ for line in sys.stdin:
             let mcp = MuqunMcp::new(state.clone(), shared);
             let (error, _, first) = answer(mcp.tasks_delegate(Parameters(goal("part one"))).await);
             assert!(!error, "{first}");
-            assert!(first["parent_task_id"].is_null(), "{first}");
+            // The run's Lead session: its Bot's parent is the Lead's task.
+            assert_eq!(first["parent_task_id"], lead.0.as_str(), "{first}");
             let first = TaskId(first["task_id"].as_str().unwrap().into());
             state
                 .tasks
@@ -5304,12 +5412,16 @@ for line in sys.stdin:
         }
 
         /// Once a run has ended and its Lead's task with it, the Lead's
-        /// session is an ordinary session again: it delegates as before.
+        /// session starts no Bot until it is prompted again; then it is an
+        /// ordinary session and delegates as before.
         #[tokio::test]
-        async fn a_session_whose_run_and_task_have_ended_delegates_as_before() {
-            let state = test_state("admin", Vec::new());
-            let mut lead_agent = FakeAgent::new("claude").with_sessions(&[("lead-asid", 1)]);
-            lead_agent.sessions[0].status = AgentSessionStatus::Busy;
+        async fn a_stopped_runs_lead_session_delegates_again_once_the_person_prompts_it() {
+            let state = test_state(
+                "admin",
+                vec![crate::test_support::test_device("owner", "token")],
+            );
+            let lead_agent = busy_lead_agent();
+            let gateway = lead_agent.prompts.clone();
             state
                 .agent_runtime
                 .attach_for_test(lead_agent.manager())
@@ -5336,71 +5448,187 @@ for line in sys.stdin:
                 },
             )
             .await;
-            let shared = AssistantSession {
-                token_id: "tok-claude".into(),
-                binding: TokenBinding::Runtime {
-                    agent_id: "claude".into(),
-                },
-                label: "claude (native sessions)".into(),
-                expires_ms: None,
-            };
-            let mcp = MuqunMcp::new(state.clone(), shared);
-            let args = || DelegateArgs {
-                agent_id: Some("opencode".into()),
-                ..goal("a new idea")
-            };
-            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(args())).await);
+            let mcp = MuqunMcp::new(state.clone(), shared_claude());
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(new_idea())).await);
             assert_eq!(body["error"], "run_closed", "{body}");
             assert!(error);
 
+            // Its task ended, but the turn live at the end still runs.
             state
                 .tasks
                 .complete(&lead, "stopped", Outcome::Done)
                 .await
                 .unwrap();
-            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(args())).await);
+            let before = state.tasks.list_for(None, None, 50).await.unwrap().len();
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(new_idea())).await);
+            assert_eq!(body["error"], "run_closed", "{body}");
+            assert!(error);
+            assert_eq!(
+                state.tasks.list_for(None, None, 50).await.unwrap().len(),
+                before
+            );
+
+            // A line the gateway sends that session lifts nothing.
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            gateway_says(&state, "A Bot ended as cancelled").await;
+            assert_eq!(gateway.lock().unwrap().len(), 1);
+            let (_, _, body) = answer(mcp.tasks_delegate(Parameters(new_idea())).await);
+            assert_eq!(body["error"], "run_closed", "{body}");
+
+            // The person's prompt makes it an ordinary session in that turn.
+            person_prompts(&state, "Try another idea").await;
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(new_idea())).await);
             assert!(!error, "{body}");
             let id = TaskId(body["task_id"].as_str().unwrap().into());
             assert_eq!(state.tasks.run_of(&id).await.unwrap(), None);
             assert_eq!(run_task_ids(&state, &run).await, vec![lead.0]);
         }
 
-        /// What a delegation was given to do is kept with its task.
+        /// An approved run keeps its Lead's task open: the person's next
+        /// prompt in that session still makes it an ordinary session.
         #[tokio::test]
-        async fn delegate_records_the_work_spec() {
+        async fn an_approved_runs_lead_session_delegates_again_once_the_person_prompts_it() {
+            let state = test_state(
+                "admin",
+                vec![crate::test_support::test_device("owner", "token")],
+            );
+            state
+                .agent_runtime
+                .attach_for_test(busy_lead_agent().manager())
+                .await;
+            attach(&state, &["opencode"]).await;
+            let lead = working_task(
+                &state,
+                TaskBinding::AgentSession {
+                    agent_id: "claude".into(),
+                    asid: "lead-asid".into(),
+                },
+            )
+            .await;
+            let run = store_run(
+                &state,
+                Setup {
+                    lead_task: Some(&lead.0),
+                    lead_asid: Some("lead-asid"),
+                    agent_pool: vec![spec("opencode")],
+                    shepherd_pool: Vec::new(),
+                    reviewer: None,
+                    phase: "approved",
+                    frozen: false,
+                },
+            )
+            .await;
+            let mcp = MuqunMcp::new(state.clone(), shared_claude());
+            let (_, _, body) = answer(mcp.tasks_delegate(Parameters(new_idea())).await);
+            assert_eq!(body["error"], "run_closed", "{body}");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            person_prompts(&state, "Try another idea").await;
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(new_idea())).await);
+            assert!(!error, "{body}");
+            let id = TaskId(body["task_id"].as_str().unwrap().into());
+            assert_eq!(state.tasks.run_of(&id).await.unwrap(), None);
+            assert_eq!(run_task_ids(&state, &run).await, vec![lead.0]);
+        }
+
+        /// The Lead's session `lead-asid` of fake `claude`, mid-turn.
+        fn busy_lead_agent() -> FakeAgent {
+            let mut agent = FakeAgent::new("claude").with_sessions(&[("lead-asid", 1)]);
+            agent.sessions[0].status = AgentSessionStatus::Busy;
+            agent
+        }
+
+        /// The credential every `claude` session shares.
+        fn shared_claude() -> AssistantSession {
+            AssistantSession {
+                token_id: "tok-claude".into(),
+                binding: TokenBinding::Runtime {
+                    agent_id: "claude".into(),
+                },
+                label: "claude (native sessions)".into(),
+                expires_ms: None,
+            }
+        }
+
+        fn new_idea() -> DelegateArgs {
+            DelegateArgs {
+                agent_id: Some("opencode".into()),
+                ..goal("a new idea")
+            }
+        }
+
+        /// The gateway's own line into `lead-asid`, as a notice sends it.
+        async fn gateway_says(state: &AppState, text: &str) {
+            let manager = state
+                .agent_runtime
+                .manager_for_agent("claude")
+                .await
+                .unwrap();
+            manager
+                .prompts()
+                .send_prompt(
+                    &crate::agents::domain::AgentSessionId("lead-asid".into()),
+                    text,
+                    &[],
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        /// The person types `text` into `lead-asid` through the prompt route.
+        async fn person_prompts(state: &AppState, text: &str) {
+            use tower::ServiceExt as _;
+            let request = axum::extract::Request::post("/api/agent-sessions/lead-asid/prompt")
+                .header("authorization", "Bearer token")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(json!({ "text": text }).to_string()))
+                .unwrap();
+            let response = crate::agents::routes::mount(axum::Router::new())
+                .with_state(state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert!(response.status().is_success(), "{}", response.status());
+        }
+
+        /// Only a run's Lead declares how a delegation is checked: a session
+        /// in no run keeps no work spec, and a check that is not one plain
+        /// command line is refused.
+        #[tokio::test]
+        async fn a_delegation_in_no_run_keeps_no_work_spec() {
             let state = test_state("admin", Vec::new());
             attach(&state, &["opencode"]).await;
             let mcp = MuqunMcp::new(state.clone(), session("%1"));
             let args: DelegateArgs = serde_json::from_value(json!({
                 "goal": "fix the parser",
-                "scope": ["src/parser.rs", " tests/parser.rs "],
+                "scope": ["src/parser.rs"],
                 "verify": "cargo test parser",
-                "tier": "strong",
-                "acceptance": "every parser test passes",
-                "isolation": "shared",
             }))
             .unwrap();
             let (error, _, body) = answer(mcp.tasks_delegate(Parameters(args)).await);
             assert!(!error, "{body}");
             let id = TaskId(body["task_id"].as_str().unwrap().into());
-            let stored = state.tasks.spec_of(&id).await.unwrap();
-            assert_eq!(
-                stored,
-                Some(WorkSpec {
-                    depends_on: Vec::new(),
-                    scope: Some(vec!["src/parser.rs".into(), "tests/parser.rs".into()]),
-                    verify: vec!["cargo test parser".into()],
-                    tier: Some(Tier::Strong),
-                    acceptance: Some("every parser test passes".into()),
-                    isolation: Isolation::Shared,
-                })
-            );
+            assert_eq!(state.tasks.spec_of(&id).await.unwrap(), None);
 
-            // A plain delegation records no spec.
-            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(goal("plain"))).await);
-            assert!(!error, "{body}");
-            let plain = TaskId(body["task_id"].as_str().unwrap().into());
-            assert_eq!(state.tasks.spec_of(&plain).await.unwrap(), None);
+            let before = state.tasks.list_for(None, None, 50).await.unwrap().len();
+            for command in [
+                "cargo test\0; echo x",
+                "cargo test\necho x",
+                "true\u{1b}[2J",
+            ] {
+                let args: DelegateArgs = serde_json::from_value(json!({
+                    "goal": "fix the parser",
+                    "verify": command,
+                }))
+                .unwrap();
+                let (error, _, body) = answer(mcp.tasks_delegate(Parameters(args)).await);
+                assert!(error, "{body}");
+                assert_eq!(body["error"], "invalid_arguments", "{body}");
+            }
+            assert_eq!(
+                state.tasks.list_for(None, None, 50).await.unwrap().len(),
+                before
+            );
         }
 
         #[tokio::test]
@@ -5630,4 +5858,12 @@ for line in sys.stdin:
                 .is_empty());
         }
     }
+}
+
+/// The seat of a Bot a run's session delegates: in that run, as a Bot.
+fn bot_seat(run_id: Option<&str>) -> Option<crate::tasks::attempts::RunSeat> {
+    run_id.map(|run_id| crate::tasks::attempts::RunSeat {
+        run_id: run_id.to_owned(),
+        role: crate::orchestration::kernel::types::Role::Bot,
+    })
 }

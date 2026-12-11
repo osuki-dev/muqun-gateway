@@ -30,7 +30,6 @@
 //!
 //! The cap: at most `ACTION_CAP` non-urgent actions run at once over all runs;
 //! a free slot goes to the action that has been due longest.
-#![allow(dead_code)]
 
 use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
@@ -81,7 +80,10 @@ fn deadline(wiring: &Wiring, action: &Action) -> Duration {
         }
     }
     match action {
-        Action::PickCandidate { .. } | Action::Interrupt { .. } => 2 * MINUTE,
+        Action::PickCandidate { .. } => 2 * MINUTE,
+        // Above one `request_interrupt`'s worst case (about 6 min): it is
+        // given no shorter outer timeout.
+        Action::Interrupt { .. } => 7 * MINUTE,
         Action::Send { .. } | Action::PrepareWorktree { .. } | Action::RemoveWorktree { .. } => {
             5 * MINUTE
         }
@@ -92,6 +94,7 @@ fn deadline(wiring: &Wiring, action: &Action) -> Duration {
         Action::RunVerify { .. } => 60 * MINUTE,
         // Bounded per task by `CANCEL_TIMEOUT`.
         Action::CancelTasks { .. } => CANCEL_TIMEOUT,
+        Action::CloseRun { .. } => SWEEP_TIMEOUT,
     }
 }
 
@@ -106,6 +109,7 @@ fn retried(action: &Action) -> bool {
         | Action::Send { .. }
         | Action::StartReview { .. }
         | Action::CancelTasks { .. }
+        | Action::CloseRun { .. }
         | Action::StartHeld { .. }
         | Action::PrepareWorktree { .. }
         | Action::Merge { .. }
@@ -116,7 +120,7 @@ fn retried(action: &Action) -> bool {
 /// Stopping actions: they wait for nothing.
 fn urgent(action: &Action) -> bool {
     match action {
-        Action::CancelTasks { .. } | Action::Interrupt { .. } => true,
+        Action::CancelTasks { .. } | Action::Interrupt { .. } | Action::CloseRun { .. } => true,
         Action::PickCandidate { .. }
         | Action::StartAttempt { .. }
         | Action::Send { .. }
@@ -155,7 +159,7 @@ fn lane(action: &Action) -> Lane {
             [task_id] => Lane::Task(task_id.clone()),
             _ => Lane::Barrier,
         },
-        Action::StartReview { .. } => Lane::Barrier,
+        Action::StartReview { .. } | Action::CloseRun { .. } => Lane::Barrier,
     }
 }
 
@@ -544,13 +548,14 @@ pub(super) async fn execute(
     }
     let tries = pending.tries + 1;
     let ended = match &action {
-        Action::CancelTasks { task_ids } => cancel_all(state, wiring, &run, key, task_ids).await,
+        Action::CancelTasks { task_ids } => {
+            cancel_all(state, wiring, &run, key, task_ids, pending.stopped).await
+        }
         _ => {
-            guarded(
-                wiring.effects.run(state, &run, key, &action),
-                deadline(wiring, &action),
-            )
-            .await
+            // Built inside the guard: a panic while making the future is
+            // caught as one while running it.
+            let effect = async { wiring.effects.run(state, &run, key, &action).await }.boxed();
+            guarded(effect, deadline(wiring, &action)).await
         }
     };
     let outcome = match ended {
@@ -622,6 +627,7 @@ async fn cancel_all(
     run: &Run,
     key: &str,
     task_ids: &[String],
+    stopped: bool,
 ) -> Try {
     let timeout = wiring.urgent_deadline.unwrap_or(CANCEL_TIMEOUT);
     let sweep_timeout = wiring.urgent_deadline.unwrap_or(SWEEP_TIMEOUT);
@@ -632,7 +638,8 @@ async fn cancel_all(
             let action = Action::CancelTasks {
                 task_ids: vec![task_id.clone()],
             };
-            let ended = guarded(wiring.effects.run(state, run, key, &action), timeout).await;
+            let effect = async { wiring.effects.run(state, run, key, &action).await }.boxed();
+            let ended = guarded(effect, timeout).await;
             (task_id, ended)
         })
         .buffer_unordered(CANCEL_CONCURRENCY)
@@ -642,10 +649,13 @@ async fn cancel_all(
     // cancels: both only stop things, neither needs the other first, and a
     // slow sweep must not hold up the listed tasks.
     let sweep = async {
-        if run.state.mao_phase != "cancelled" {
+        // Only a stopped run is swept, as the action table says it is.
+        if !stopped {
             return None;
         }
-        let swept = AssertUnwindSafe(wiring.effects.stop_run(state, run)).catch_unwind();
+        // Built inside the guard, as an effect is.
+        let swept =
+            AssertUnwindSafe(async { wiring.effects.stop_run(state, run).await }).catch_unwind();
         Some(match tokio::time::timeout(sweep_timeout, swept).await {
             Ok(Ok(Ok(count))) => Ok(count),
             Ok(Ok(Err(reason))) => Err(reason),

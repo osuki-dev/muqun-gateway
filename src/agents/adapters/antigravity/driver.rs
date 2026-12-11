@@ -62,19 +62,22 @@ impl AcpProvider for AntigravityProvider {
         Some(rewritten)
     }
     fn observe_rpc_error(store: &ObservedLimitsStore, error: &Value) {
-        let now = crate::tasks::domain::now_ms();
-        for text in [
-            error.get("message").and_then(Value::as_str),
-            error.pointer("/data/message").and_then(Value::as_str),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if let Some(delta_ms) = parse_quota_reset_duration_ms(text) {
-                record_exhausted_reset(store, now, delta_ms);
-                break;
-            }
+        if let Some(delta_ms) = quota_reset_of(error) {
+            record_exhausted_reset(store, crate::tasks::domain::now_ms(), delta_ms);
         }
+    }
+    /// Antigravity has no typed out-of-quota field: its refusal's own
+    /// message format ("... quota reached / rate limit ..., resets in ...")
+    /// is its signal, read only here. A short burst read as out of quota
+    /// costs a takeover by another model.
+    fn quota_of_rpc_error(
+        error: &Value,
+    ) -> Option<crate::agents::adapters::acp::session::QuotaSignal> {
+        quota_reset_of(error).map(
+            |delta_ms| crate::agents::adapters::acp::session::QuotaSignal {
+                retry_after_ms: Some(delta_ms),
+            },
+        )
     }
     fn observe_turn_end(store: &ObservedLimitsStore) {
         let now = crate::tasks::domain::now_ms();
@@ -225,6 +228,18 @@ fn extract_missing_placeholder_model_key(update: &Value) -> Option<String> {
         }
     }
     Some("MODEL_PLACEHOLDER".to_owned())
+}
+
+/// The reset of the quota a refusal says Antigravity ran out of, from its
+/// message or its data's.
+fn quota_reset_of(error: &Value) -> Option<u64> {
+    [
+        error.get("message").and_then(Value::as_str),
+        error.pointer("/data/message").and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(parse_quota_reset_duration_ms)
 }
 
 pub(crate) fn parse_quota_reset_duration_ms(text: &str) -> Option<u64> {
@@ -386,6 +401,28 @@ pub(crate) fn account_limits_at(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_prompt_refused_as_out_of_quota_ends_as_quota_with_its_reset() {
+        let refused = |error: Value| crate::agents::adapters::acp::client::Rejected {
+            text: "Antigravity ACP request rejected (code -32603)".into(),
+            error: Some(error),
+        };
+        let info = crate::agents::adapters::acp::session::prompt_failed::<AntigravityProvider>(
+            &refused(json!({
+                "code": -32603,
+                "message": "Individual quota reached. Resets in 1h.",
+            })),
+        );
+        assert_eq!(info.status, Some(429));
+        assert_eq!(info.retry_after_ms, Some(3_600_000));
+        assert!(info.message.contains("out of quota"), "{}", info.message);
+        assert!(!info.message.contains("Individual"), "{}", info.message);
+        let info = crate::agents::adapters::acp::session::prompt_failed::<AntigravityProvider>(
+            &refused(json!({"code": -32603, "message": "Internal error"})),
+        );
+        assert_eq!((info.status, info.retry_after_ms), (None, None));
+    }
 
     #[test]
     fn parses_quota_reset_durations_from_antigravity_messages() {

@@ -123,11 +123,8 @@ pub fn session_banner_for(s: &UiState, k: &Kit, asid: &str, compact: bool) -> Op
 
     if !compact && !run.subtasks.is_empty() {
         for (w_idx, sub) in run.subtasks.iter().take(3).enumerate() {
-            let w_agent = sub.agent_id.as_deref().unwrap_or("codex");
-            let w_name = match sub.machine.as_deref().filter(|m| !m.is_empty()) {
-                Some(m) => format!("@{}", s.computer_short_name(m)),
-                None => s.agent_name(w_agent),
-            };
+            let w_agent = sub.agent().unwrap_or_default();
+            let w_name = bot_name(s, sub);
             let w_working = matches!(sub.state.as_str(), "working" | "dispatching" | "queued");
             let w_failed = matches!(sub.state.as_str(), "failed" | "cancelled");
             let dot_color = if w_working {

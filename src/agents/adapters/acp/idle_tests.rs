@@ -1349,3 +1349,210 @@ async fn an_idle_child_of_a_replaced_login_is_retired() {
     assert_eq!(driver.retained(&id).unwrap().account, Some(2));
     driver.shutdown().await;
 }
+
+/// The fixture as an agent whose child starts processes of its own: a
+/// `spawn` prompt starts a long-lived process under the child before it
+/// answers, a `silent` prompt starts one and ends its turn with no output.
+/// Their pids are listed in `spawned`, in order.
+#[cfg(target_os = "linux")]
+struct Spawning(Fixture);
+#[cfg(target_os = "linux")]
+impl Spawning {
+    async fn new() -> Self {
+        let fixture = Fixture::new().await;
+        let binary = fixture.directory.join("mock-fx");
+        let script = std::fs::read_to_string(&binary)
+            .unwrap()
+            // Exited processes are reaped at once, so none lingers as a zombie.
+            .replace(
+                "import json, os, sys, time",
+                "import json, os, sys, time, subprocess, signal\nsignal.signal(signal.SIGCHLD,signal.SIG_IGN)",
+            )
+            .replace(
+                "        content=params['prompt'][0]['text']\n",
+                r#"        content=params['prompt'][0]['text']
+        if content in ('spawn','silent'):
+            child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(600)'])
+            with open('spawned','a') as f:f.write(str(child.pid)+'\n')
+        if content=='silent':reply(message['id'],{'stopReason':'end_turn'});continue
+"#,
+            );
+        std::fs::write(&binary, script).unwrap();
+        Self(fixture)
+    }
+    fn spawned(&self) -> Vec<i32> {
+        std::fs::read_to_string(self.0.directory.join("spawned"))
+            .unwrap_or_default()
+            .lines()
+            .map(|pid| pid.parse().unwrap())
+            .collect()
+    }
+    fn kill(pid: i32) {
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+        let gone = std::path::PathBuf::from(format!("/proc/{pid}"));
+        for _ in 0..500 {
+            if !gone.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("process {pid} did not exit");
+    }
+}
+#[cfg(target_os = "linux")]
+impl Drop for Spawning {
+    fn drop(&mut self) {
+        for pid in self.spawned() {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// The sweep ran and found work: it re-armed the idle window (the stamp
+/// expiry set back by two seconds is recent again) and parked nothing.
+#[cfg(target_os = "linux")]
+async fn kept<P: AcpProvider>(driver: &AcpDriver<P>, id: &str) {
+    expire(driver, id).await;
+    let session = driver.retained(id).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while session.state.lock().await.last_activity.elapsed() > Duration::from_secs(1) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the sweep did not re-arm the idle window");
+    assert!(session.client.is_running());
+    assert!(!driver.dormant.lock().unwrap().contains_key(id));
+}
+
+#[cfg(target_os = "linux")]
+async fn released<P: AcpProvider>(driver: &AcpDriver<P>, id: &str) {
+    expire(driver, id).await;
+    dormant(driver, id).await;
+    assert_eq!(driver.dormant.lock().unwrap()[id].kind, DormantKind::Parked);
+}
+
+// A session prompted at once: the agent's own servers come up after the
+// first prompt was sent, before it answers. They are its start-up, not work.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_process_started_before_the_first_output_does_not_keep_an_idle_child() {
+    let fixture = Spawning::new().await;
+    let driver = driver(&fixture.0);
+    let id = driver
+        .create_session(None, None, None)
+        .await
+        .unwrap()
+        .asid
+        .0;
+    driver.send_prompt(&id, "spawn", &[], None).await.unwrap();
+    idle(&driver, &id).await.unwrap();
+    assert_eq!(fixture.spawned().len(), 1);
+    released(&driver, &id).await;
+    driver.shutdown().await;
+}
+
+// After the child's first output, a process it starts is work: the idle
+// window starts again until it is gone.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_process_started_after_the_first_output_keeps_the_child_until_it_exits() {
+    let fixture = Spawning::new().await;
+    let driver = driver(&fixture.0);
+    let id = driver
+        .create_session(None, None, None)
+        .await
+        .unwrap()
+        .asid
+        .0;
+    driver.send_prompt(&id, "first", &[], None).await.unwrap();
+    idle(&driver, &id).await.unwrap();
+    driver.send_prompt(&id, "spawn", &[], None).await.unwrap();
+    idle(&driver, &id).await.unwrap();
+    let [work] = fixture.spawned()[..] else {
+        panic!("one process started");
+    };
+    kept(&driver, &id).await;
+    Spawning::kill(work);
+    released(&driver, &id).await;
+    driver.shutdown().await;
+}
+
+// A first turn with no output leaves the start-up open: what started then,
+// and what starts in the next turn before its first output, is start-up;
+// that output closes it, and what a later turn starts is work.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_turn_without_output_leaves_the_start_up_open_until_a_later_output() {
+    let fixture = Spawning::new().await;
+    let driver = driver(&fixture.0);
+    let id = driver
+        .create_session(None, None, None)
+        .await
+        .unwrap()
+        .asid
+        .0;
+    driver.send_prompt(&id, "silent", &[], None).await.unwrap();
+    idle(&driver, &id).await.unwrap();
+    driver.send_prompt(&id, "spawn", &[], None).await.unwrap();
+    idle(&driver, &id).await.unwrap();
+    driver.send_prompt(&id, "spawn", &[], None).await.unwrap();
+    idle(&driver, &id).await.unwrap();
+    let [silent, late_start_up, work] = fixture.spawned()[..] else {
+        panic!("three processes started");
+    };
+    kept(&driver, &id).await;
+    Spawning::kill(work);
+    for start_up in [silent, late_start_up] {
+        assert!(std::path::Path::new(&format!("/proc/{start_up}")).exists());
+    }
+    released(&driver, &id).await;
+    driver.shutdown().await;
+}
+
+// A session that was only loaded (nothing was prompted in this process) has
+// no work of its own: a helper its agent starts after the session state was
+// built is start-up, not work, so the idle child is released.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_loaded_session_that_was_never_prompted_is_released_when_idle() {
+    let fixture = Spawning::new().await;
+    let binary = fixture.0.directory.join("mock-fx");
+    let script = std::fs::read_to_string(&binary).unwrap().replace(
+        "signal.signal(signal.SIGCHLD,signal.SIG_IGN)",
+        r#"signal.signal(signal.SIGCHLD,signal.SIG_IGN)
+import threading
+def late_helper():
+    while not os.path.exists('go'):time.sleep(0.002)
+    child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(600)'])
+    with open('spawned','a') as f:f.write(str(child.pid)+'\n')
+threading.Thread(target=late_helper,daemon=True).start()"#,
+    );
+    std::fs::write(&binary, script).unwrap();
+    let driver = driver(&fixture.0);
+    let id = driver
+        .create_session(None, None, None)
+        .await
+        .unwrap()
+        .asid
+        .0;
+    driver.send_prompt(&id, "first", &[], None).await.unwrap();
+    idle(&driver, &id).await.unwrap();
+    released(&driver, &id).await;
+    // Loaded again, with no prompt; only now does the agent start a helper.
+    driver.prepare_selected_session(&id).await.unwrap();
+    std::fs::write(fixture.0.directory.join("go"), "go").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture.spawned().is_empty() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the helper was started");
+    released(&driver, &id).await;
+    driver.shutdown().await;
+}

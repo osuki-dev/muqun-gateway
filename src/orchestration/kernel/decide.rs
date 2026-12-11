@@ -11,17 +11,17 @@
 //!
 //! Inputs from the task layer may arrive twice; a repeat plans nothing new
 //! and uses up no round or cap.
-#![allow(dead_code)]
 
 use super::super::attention::{self, BOT_QUESTION, MAX_REVIEW_ROUNDS};
 use super::super::candidates::{mark_candidate_exhausted, CandidateStatus};
 use super::super::{candidate_key, quality, ReviewerSpec, RunState};
 use super::types::{
-    Action, ActionOutcome, AttemptEnd, Decision, FailedAgent, GateStatus, Hold, Input, Item,
-    ItemStatus, Outgoing, PauseMode, PendingRun, Planned, QuotaWait, Requirement, ReviewOutcome,
-    ReviewSettle, ReviewVerdict, ReviewerPick, Role, SeenTurn, SendMode, SettleNote, Tier,
-    VerifyClaim, VerifyRun, WorkResult, WorkSpec,
+    Action, ActionOutcome, AttemptEnd, Decision, FailedAgent, FailingClaim, GateStatus, Hold,
+    Input, Item, ItemStatus, Outgoing, PauseMode, PendingRun, Planned, QuotaWait, Requirement,
+    ReviewOutcome, ReviewSettle, ReviewVerdict, ReviewerPick, Role, SeenTurn, SendMode, SettleNote,
+    Tier, Told, VerifyRun, WorkResult, WorkSpec,
 };
+use crate::orchestration::Phase;
 
 /// Takeovers one item may have before the person decides (row 13).
 pub(crate) const MAX_TAKEOVERS: u8 = 3;
@@ -42,9 +42,13 @@ pub(crate) const REFUSED: &str = "action_unavailable";
 /// What a retry naming a model answers while the Lead only has Bot results
 /// to read: the Lead is not replaced.
 pub(crate) const LEAD_KEPT: &str = "lead_not_replaced";
+/// What an approval answers while a Lead works on another computer.
+pub(crate) const LEAD_ELSEWHERE: &str = "lead_working_elsewhere";
 /// Bounds on the verification commands kept from results.
 const MAX_REPORTED: usize = 32;
 const MAX_REPORTED_CHARS: usize = 300;
+/// How much of a Bot's summary a list of unread results quotes.
+const MAX_NOTE_SUMMARY: usize = 300;
 /// Review settles kept until they can be placed.
 const MAX_UNPLACED: usize = 4;
 /// Turn identities kept for the whole run, and the longest one taken.
@@ -64,6 +68,8 @@ pub(crate) fn decide(state: &RunState, input: &Input, now_ms: u64) -> Decision {
     if let Some(action) = command_action(input) {
         let refused = if lead_kept(state, input) {
             Some(LEAD_KEPT)
+        } else if lead_working_elsewhere(state, input) {
+            Some(LEAD_ELSEWHERE)
         } else {
             (!offered(state, input, action)).then_some(REFUSED)
         };
@@ -81,6 +87,8 @@ pub(crate) fn decide(state: &RunState, input: &Input, now_ms: u64) -> Decision {
         actions: Vec::new(),
         now: now_ms,
         turn: None,
+        fingerprint: None,
+        listed: Vec::new(),
     };
     let cause = step.apply(input);
     step.sync_hold();
@@ -106,7 +114,7 @@ fn command_action(input: &Input) -> Option<&'static str> {
         } => "freeze",
         Input::Resume { .. } => "resume",
         Input::Requirement { .. } => "requirement",
-        Input::Approve => "approve",
+        Input::Approve { .. } => "approve",
         Input::Rework { .. } => "rework",
         Input::Cancel => "cancel",
         Input::RetryItem { .. } => "retry_item",
@@ -164,6 +172,20 @@ fn lead_kept(state: &RunState, input: &Input) -> bool {
     };
     let shown = attention::of_state(state, false, 0);
     shown.code == "waiting_lead" && shown.params.item.as_ref() == Some(task_id)
+}
+
+/// An approval while a Lead of the run is in a turn (or has one sent) on
+/// another computer: nothing here can stop that turn, which would go on
+/// editing a finished run's workspace. Judged under the run's lock.
+fn lead_working_elsewhere(state: &RunState, input: &Input) -> bool {
+    let Input::Approve { leads_elsewhere } = input else {
+        return false;
+    };
+    state.items.iter().any(|item| {
+        item.role == Role::Lead
+            && item.status == ItemStatus::Running
+            && leads_elsewhere.contains(&item.task_id)
+    })
 }
 
 fn key(kind: &str, target: &str, tag: impl std::fmt::Display) -> String {
@@ -242,64 +264,26 @@ fn new_item(
 // The only place `decide` asks it anything, so its API can change here alone.
 
 /// What the final gate runs: every item's `spec.verify` (a skipped or failed
-/// item's checks do not count), then every command a Lead or a Bot reported.
-/// Reported commands can fail the gate but never pass it alone, and a gate
-/// whose commands were cut by the cap never passes. A command known to fail
-/// (`failing`) takes a place in the plan before any other.
-fn final_plan(
-    items: &[Item],
-    reported: &[String],
-    skipped: &[String],
-    failing: &[String],
-) -> quality::FinalCommands {
-    let items: Vec<Item> = items
-        .iter()
-        .filter(|item| !matches!(item.status, ItemStatus::Skipped | ItemStatus::Failed { .. }))
-        .cloned()
-        .collect();
-    let reported = WorkResult {
-        verification: reported
-            .iter()
-            .map(|command| VerifyClaim {
-                command: command.clone(),
-                passed: None,
-            })
-            .collect(),
-        ..Default::default()
-    };
-    let mut plan = quality::final_plan(&items, std::slice::from_ref(&reported));
-    // The cap is full when it cut something: a known failure cut by it
-    // takes the place of the last command that is not one.
-    if !plan.dropped.is_empty() {
-        let declared: Vec<&str> = items
-            .iter()
-            .flat_map(|item| item.spec.verify.iter().map(|c| c.trim()))
-            .collect();
-        for command in failing {
-            let Some(at) = plan.dropped.iter().position(|c| c.trim() == command) else {
-                continue;
-            };
-            let evict = |list: &[String]| {
-                list.iter()
-                    .rposition(|c| !failing.iter().any(|f| f == c.trim()))
-            };
-            let evicted = if let Some(at) = evict(&plan.reported) {
-                plan.reported.remove(at)
-            } else if let Some(at) = evict(&plan.declared) {
-                plan.declared.remove(at)
-            } else {
-                // More known failures than the plan holds: it stays cut.
-                break;
-            };
-            let command = plan.dropped.remove(at);
-            plan.dropped.push(evicted);
-            if declared.contains(&command.trim()) {
-                plan.declared.insert(0, command);
-            } else {
-                plan.reported.insert(0, command);
-            }
-        }
+/// item's checks do not count), and every command of the gate that failed
+/// before (`failing`) and can run again. What a Lead or a Bot reported is a
+/// claim and is never run. A gate whose commands were cut by the cap never
+/// passes. A command known to fail takes a place in the plan before any
+/// other.
+fn final_plan(items: &[Item], skipped: &[String], failing: &[String]) -> quality::FinalCommands {
+    let mut kept: Vec<Item> = Vec::with_capacity(items.len() + 1);
+    // Known failures first: the cap never cuts them before another.
+    if !failing.is_empty() {
+        let mut known = new_item("", Role::Verify, "", WorkSpec::default(), None);
+        known.spec.verify = failing.to_vec();
+        kept.push(known);
     }
+    kept.extend(
+        items
+            .iter()
+            .filter(|item| !matches!(item.status, ItemStatus::Skipped | ItemStatus::Failed { .. }))
+            .cloned(),
+    );
+    let mut plan = quality::final_plan(&kept, &[]);
     // What decide could not carry is cut too: the gate cannot pass.
     for command in skipped {
         if !plan.dropped.contains(command) {
@@ -333,16 +317,22 @@ fn reviewer_for(
     quality::pick_reviewer(pool, authors, health)
 }
 
-/// A reviewer's verdict, read and bounded by the quality module. Only
-/// `result.review` counts; anything else, or nothing, is a rejection that
-/// could not be read.
-fn verdict_of(result: Option<&WorkResult>, summary: Option<&str>) -> ReviewVerdict {
-    quality::parse_review(result, summary.unwrap_or_default())
-}
-
-/// The review's findings for the author, bounded and quoted as data.
-fn fix_text(verdict: &ReviewVerdict) -> String {
-    quality::fix_request(verdict)
+/// The review's issues as the findings the person reads and picks from
+/// for a rework, in the verdict's order.
+fn findings_of(verdict: &ReviewVerdict) -> Vec<crate::orchestration::ReviewFinding> {
+    verdict
+        .issues
+        .iter()
+        .map(|issue| crate::orchestration::ReviewFinding {
+            severity: issue.severity.clone(),
+            location: match (&issue.file, issue.line) {
+                (Some(file), Some(line)) => format!("{file}:{line}"),
+                (Some(file), None) => file.clone(),
+                _ => String::new(),
+            },
+            message: issue.note.clone(),
+        })
+        .collect()
 }
 
 struct Step {
@@ -351,6 +341,11 @@ struct Step {
     now: u64,
     /// The turn identity of the `TaskSettled` being applied.
     turn: Option<String>,
+    /// The workspace version the `TaskSettled` being applied carries.
+    fingerprint: Option<String>,
+    /// The Bot results the Lead's next message lists, for its effect to
+    /// mark told.
+    listed: Vec<Told>,
 }
 
 impl Step {
@@ -363,15 +358,16 @@ impl Step {
                 workspace_changed,
             } => self.resume(note.as_deref(), agent.as_ref(), *workspace_changed),
             Input::Requirement { text, lead_busy } => self.requirement(text, *lead_busy),
-            Input::Approve => {
+            Input::Approve { .. } => {
                 self.state.gates.rejection = None;
-                self.state.mao_phase = "approved".into();
+                self.state.mao_phase = Phase::Approved;
                 self.state.accepted = true;
                 self.state.verdict = Some("approved".into());
                 self.state.hold = Hold::None;
+                self.close();
                 "approved"
             }
-            Input::Rework { feedback } => self.rework(feedback.as_deref()),
+            Input::Rework { feedback, chosen } => self.rework(feedback.as_deref(), *chosen),
             Input::Cancel => self.cancel(),
             Input::RetryItem { task_id, agent } => self.retry(task_id, agent.as_ref()),
             Input::SkipItem { task_id } => self.skip(task_id),
@@ -388,11 +384,13 @@ impl Step {
                 summary,
                 result,
                 turn,
+                fingerprint,
             } => {
                 if self.seen_turn(task_id, state, turn.as_deref()) {
                     return "recorded";
                 }
                 self.turn = turn.clone();
+                self.fingerprint = fingerprint.clone();
                 self.task_settled(task_id, state, summary.as_deref(), result.as_ref())
             }
             Input::AttemptEnded { task_id, n, end } => self.attempt_ended(task_id, *n, end),
@@ -404,6 +402,19 @@ impl Step {
                 turn,
                 state,
             } => self.heard(task_id, turn.as_deref(), state),
+            Input::LeadLost {} => {
+                // A Lead the run has an item for drives it; a stored id
+                // whose task is gone does not.
+                if self.finished()
+                    || self
+                        .lead_id()
+                        .is_some_and(|lead| self.item(&lead).is_some())
+                {
+                    return "ignored";
+                }
+                self.state.lead_lost = true;
+                "lead_lost"
+            }
             Input::Tick => "noop",
         }
     }
@@ -482,19 +493,24 @@ impl Step {
         self.checking(task_id, &["reverify"])
     }
 
-    /// Every final-gate command that ever failed. A later pass does not
-    /// take one off: the gate judges whether it was disproved.
+    /// Every final-gate command that ever failed and may run again. A later
+    /// pass does not take one off: the gate judges whether it was
+    /// disproved. One that was only ever claimed (a run stored before
+    /// claims stopped being run) is never run again.
     fn known_failures(&self) -> Vec<String> {
+        let gates = &self.state.gates;
+        let declared = |command: &str| {
+            self.state
+                .items
+                .iter()
+                .any(|item| item.spec.verify.iter().any(|c| c.trim() == command))
+        };
         let mut failing: Vec<String> = Vec::new();
-        for run in self
-            .state
-            .gates
-            .runs
-            .iter()
-            .filter(|run| run.item.is_none())
-        {
+        for run in gates.runs.iter().filter(|run| run.item.is_none()) {
             let command = run.command.trim().to_owned();
-            if run.exit_code != Some(0) && !failing.contains(&command) {
+            let claimed_only =
+                gates.reported.iter().any(|c| c.trim() == command) && !declared(&command);
+            if run.exit_code != Some(0) && !claimed_only && !failing.contains(&command) {
                 failing.push(command);
             }
         }
@@ -503,13 +519,40 @@ impl Step {
 
     /// The final plan as the gate runs it now.
     fn current_plan(&self) -> quality::FinalCommands {
-        let gates = &self.state.gates;
         final_plan(
             &self.state.items,
-            &gates.reported,
-            &gates.skipped,
+            &self.state.gates.skipped,
             &self.known_failures(),
         )
+    }
+
+    /// What the failing claims of working items say, if any stand: checks
+    /// their latest results reported failing. A skipped or failed item's
+    /// claims do not count.
+    fn claimed_failure(&self) -> Option<String> {
+        let quoted: Vec<String> = self
+            .state
+            .gates
+            .failing_claims
+            .iter()
+            .filter(|claim| self.claim_counts(claim))
+            .filter_map(|claim| {
+                let item = self.item(&claim.task_id)?;
+                Some(format!(
+                    "Verification failed: {} reported that `{}` did not pass.",
+                    item.title.trim(),
+                    claim.command.trim()
+                ))
+            })
+            .collect();
+        (!quoted.is_empty()).then(|| quoted.join(" "))
+    }
+
+    /// Whether `claim` counts: its item works on (is not skipped or failed).
+    fn claim_counts(&self, claim: &FailingClaim) -> bool {
+        self.item(&claim.task_id).is_some_and(|item| {
+            !matches!(item.status, ItemStatus::Skipped | ItemStatus::Failed { .. })
+        })
     }
 
     /// Whether `task_id` waits frozen for its "continue".
@@ -545,32 +588,40 @@ impl Step {
             .is_some_and(|lead| settled_as(lead, &["done", "idle_unconfirmed"]))
     }
 
-    /// Keep the verification commands a result reports, bounded.
-    fn record_reported(&mut self, result: Option<&WorkResult>) {
-        for claim in result.into_iter().flat_map(|r| r.verification.iter()) {
-            self.carry(claim.command.trim(), false);
-        }
-    }
-
-    /// Keep `command` for the final gate; what cannot be kept is listed as
-    /// skipped, so the gate cannot pass and the person sees it. A command
-    /// that failed is kept whatever its length.
-    fn carry(&mut self, command: &str, failed: bool) {
+    /// Keep the checks result of `task_id` reports, bounded: claims, never
+    /// run. A new result replaces the task's failing claims.
+    fn record_reported(&mut self, task_id: &str, result: Option<&WorkResult>) {
+        let Some(result) = result else {
+            return;
+        };
         let gates = &mut self.state.gates;
-        if command.is_empty() || gates.reported.iter().any(|seen| seen == command) {
-            return;
+        gates
+            .failing_claims
+            .retain(|claim| claim.task_id != task_id);
+        for claim in &result.verification {
+            let command = claim.command.trim();
+            if command.is_empty() {
+                continue;
+            }
+            // A failure counts whatever its length: it is kept shortened.
+            if claim.passed == Some(false) && gates.failing_claims.len() < MAX_REPORTED {
+                let shown = match command.char_indices().nth(MAX_REPORTED_CHARS) {
+                    Some((at, _)) => format!("{}...", &command[..at]),
+                    None => command.to_owned(),
+                };
+                gates.failing_claims.push(FailingClaim {
+                    task_id: task_id.into(),
+                    command: shown,
+                    answered: false,
+                });
+            }
+            if command.chars().count() <= MAX_REPORTED_CHARS
+                && !gates.reported.iter().any(|seen| seen == command)
+                && gates.reported.len() < MAX_REPORTED
+            {
+                gates.reported.push(command.to_owned());
+            }
         }
-        let too_long = !failed && command.chars().count() > MAX_REPORTED_CHARS;
-        if too_long || gates.reported.len() >= MAX_REPORTED {
-            let shown = if command.chars().count() > 80 {
-                format!("{}...", command.chars().take(80).collect::<String>())
-            } else {
-                command.to_owned()
-            };
-            self.skip_command(shown);
-            return;
-        }
-        gates.reported.push(command.to_owned());
     }
 
     fn skip_command(&mut self, command: String) {
@@ -619,8 +670,23 @@ impl Step {
         false
     }
 
+    /// The Lead's agent the start recorded without a model runs `spec`'s:
+    /// the run's current Lead, an author, is that model.
+    fn learn_lead_model(&mut self, role: Role, spec: &ReviewerSpec) {
+        if role != Role::Lead || spec.model.is_none() {
+            return;
+        }
+        if let Some(coder) = self.state.active_coder.as_mut() {
+            if coder.agent == spec.agent && coder.model.is_none() {
+                coder.model = spec.model.clone();
+            }
+        }
+    }
+
     /// Remember a model that held a coding attempt: it never reviews the run.
-    /// One that cannot be kept makes the authors unknown for good.
+    /// One that cannot be kept (past the most it remembers, or one whose
+    /// attempt ended with its model never known) makes the authors unknown
+    /// for good.
     fn add_author(&mut self, spec: &ReviewerSpec) {
         let gates = &mut self.state.gates;
         if gates.authors.contains(spec) {
@@ -635,7 +701,14 @@ impl Step {
     }
 
     /// A Bot turn ended: the Lead has one more result to hear of.
-    fn note_settle(&mut self, task_id: &str, task_state: &str) {
+    fn note_settle(&mut self, task_id: &str, task_state: &str, summary: Option<&str>) {
+        let summary = summary
+            .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|text| !text.is_empty())
+            .map(|text| match text.char_indices().nth(MAX_NOTE_SUMMARY) {
+                Some((at, _)) => format!("{}...", &text[..at]),
+                None => text,
+            });
         let gates = &mut self.state.gates;
         gates.settles = gates.settles.saturating_add(1);
         if gates.notes.len() >= MAX_NOTES {
@@ -647,6 +720,7 @@ impl Step {
             state: task_state.into(),
             read: false,
             turn: self.turn.clone(),
+            summary,
         });
     }
 
@@ -669,13 +743,21 @@ impl Step {
                 && !note.read
                 && turn.is_none_or(|turn| note.turn.as_deref() == Some(turn))
         });
-        match note {
-            Some(note) => {
-                note.read = true;
-                "heard"
-            }
-            None => "recorded",
+        let Some(note) = note else {
+            return "recorded";
+        };
+        note.read = true;
+        // A Bot's newer result supersedes its older ones: those are heard
+        // with it.
+        let seq = note.seq;
+        for older in gates
+            .notes
+            .iter_mut()
+            .filter(|older| older.task_id == task_id && older.seq < seq)
+        {
+            older.read = true;
         }
+        "heard"
     }
 
     /// A Lead turn begins now: its end hears of every Bot turn end so far.
@@ -683,6 +765,8 @@ impl Step {
         let gates = &mut self.state.gates;
         gates.turn_from = gates.settles;
         gates.lead_turns = gates.lead_turns.saturating_add(1);
+        // A failing claim is answered once: by the fix turn it was quoted to.
+        gates.failing_claims.retain(|claim| !claim.answered);
     }
 
     /// Mark the requirements carried by `key` as going in Lead turn
@@ -828,6 +912,7 @@ impl Step {
         if let Some(task_id) = gates.review_task_id.take() {
             self.stop_stale_review(task_id);
         }
+        self.state.findings.clear();
         true
     }
 
@@ -854,10 +939,20 @@ impl Step {
     }
 
     fn fail_run(&mut self, reason: String) -> &'static str {
-        self.state.mao_phase = "failed".into();
+        self.state.mao_phase = Phase::Failed;
         self.state.review_summary = Some(reason);
         self.state.hold = Hold::None;
+        self.close();
         "failed"
+    }
+
+    /// The run is over for now (finished, approved or failed): close it.
+    /// A rework opens the Lead again with a new attempt.
+    fn close(&mut self) {
+        let tag = format!("{}.{}", self.state.round, self.now);
+        let ended_ms = Some(self.now);
+        self.state.ended_ms = ended_ms;
+        self.plan(key("close", "run", tag), Action::CloseRun { ended_ms });
     }
 
     /// Send `text` to `task_id`, or keep it in the outbox while paused. A
@@ -907,12 +1002,14 @@ impl Step {
             turns + 1
         };
         self.carried_by(&key, carrier, into_turn);
+        let told = std::mem::take(&mut self.listed);
         self.plan(
             key.clone(),
             Action::Send {
                 task_id: task_id.into(),
                 text,
                 mode,
+                told,
             },
         );
         if let Some(item) = self.item_mut(task_id) {
@@ -924,13 +1021,14 @@ impl Step {
     }
 
     /// Append the Bot results the Lead has not heard of to `text`.
-    fn with_unheard(&self, text: &mut String) {
+    fn with_unheard(&mut self, text: &mut String) {
         let gates = &self.state.gates;
         let unheard = gates.unheard();
         if unheard == 0 {
             return;
         }
         let mut listed = 0;
+        let mut told = Vec::new();
         let mut list = String::from("Bot results you have not read yet:");
         for note in gates
             .notes
@@ -942,8 +1040,17 @@ impl Step {
                 .map(|item| item.title.clone())
                 .unwrap_or_else(|| note.task_id.clone());
             list.push_str(&format!("\n- \"{title}\" ended as {}", note.state));
+            if let Some(summary) = &note.summary {
+                list.push_str(&format!(": {summary}"));
+            }
             listed += 1;
+            told.push(Told {
+                task_id: note.task_id.clone(),
+                state: note.state.clone(),
+                turn: note.turn.clone(),
+            });
         }
+        self.listed.extend(told);
         if unheard > listed {
             list.push_str(&format!(
                 "\n- and {} earlier result(s) not listed here; read them with tasks.read",
@@ -1039,7 +1146,8 @@ impl Step {
         item.attempt += 1;
         item.status = ItemStatus::Running;
         let attempt = item.attempt;
-        if writes {
+        // Its model unknown yet, the item says so until it is learned.
+        if writes && spec.model.is_some() {
             self.add_author(spec);
         }
         let key = key("start", task_id, attempt);
@@ -1061,6 +1169,7 @@ impl Step {
             let turns = self.state.gates.lead_turns;
             self.carried_by(&key, turns, false);
         }
+        let told = std::mem::take(&mut self.listed);
         self.plan(
             key,
             Action::StartAttempt {
@@ -1068,6 +1177,7 @@ impl Step {
                 spec: spec.clone(),
                 takeover,
                 note,
+                told,
             },
         );
     }
@@ -1121,7 +1231,10 @@ impl Step {
             } else {
                 turns >= req.carrier
             };
-            if !matches!(outcome, ActionOutcome::Failed { .. }) {
+            if !matches!(
+                outcome,
+                ActionOutcome::Failed { .. } | ActionOutcome::BetweenAttempts {}
+            ) {
                 req.delivered = begun;
                 answered = true;
             }
@@ -1172,8 +1285,9 @@ impl Step {
     }
 
     fn finish(&mut self) -> &'static str {
-        self.state.mao_phase = "approved".into();
+        self.state.mao_phase = Phase::Approved;
         self.state.hold = Hold::None;
+        self.close();
         "completed"
     }
 
@@ -1521,21 +1635,29 @@ impl Step {
         "requirement"
     }
 
-    fn rework(&mut self, feedback: Option<&str>) -> &'static str {
+    fn rework(&mut self, feedback: Option<&str>, chosen: bool) -> &'static str {
         let mut text = String::from("The person asked for rework.");
         if let Some(feedback) = feedback.map(str::trim).filter(|f| !f.is_empty()) {
             text.push_str("\n\n");
             text.push_str(feedback);
         }
+        // A failed run was closed: its Lead's attempt ended with it.
+        let closed = self.state.mao_phase == Phase::Failed;
         let gates = &mut self.state.gates;
         if gates.verification == GateStatus::Failed {
             if let Some(command) = attention::failing_command(&gates.runs) {
                 text.push_str(&format!("\n\nVerification failed: `{command}`."));
             }
         }
-        if let Some(verdict) = gates.verdict.take().or_else(|| gates.rejection.clone()) {
+        let verdict = gates.verdict.take().or_else(|| gates.rejection.clone());
+        self.state.findings.clear();
+        // Only a request for changes is quoted: a pass the person reworks
+        // (its version unread) asked for nothing.
+        if let Some(verdict) =
+            verdict.filter(|verdict| !chosen && verdict.outcome != ReviewOutcome::Pass)
+        {
             text.push_str("\n\n");
-            text.push_str(&fix_text(&verdict));
+            text.push_str(&quality::fix_request(&verdict));
         }
         gates.stale = 0;
         gates.verification = GateStatus::Pending;
@@ -1545,7 +1667,7 @@ impl Step {
         // The person decided on the rejection.
         gates.rejection = None;
         self.state.round = self.state.round.saturating_add(1);
-        self.state.mao_phase = "coding".into();
+        self.state.mao_phase = Phase::Coding;
         self.state.accepted = false;
         self.state.verdict = None;
         let (round, now) = (self.state.round, self.now);
@@ -1553,14 +1675,19 @@ impl Step {
             return self.fail_run("There is no Lead session to send the rework to".into());
         };
         lead.fix_rounds = 0;
-        let lead = lead.task_id.clone();
+        let (lead, agent) = (lead.task_id.clone(), lead.agent.clone());
+        if let Some(spec) = agent.filter(|_| closed) {
+            self.start_attempt(&lead, &spec, true, Some(text));
+            return "rework";
+        }
         // `round` stops at 255; the time keeps the key new.
         self.send(&lead, format!("w{round}.{now}"), text, SendMode::Turn);
         "rework"
     }
 
     fn cancel(&mut self) -> &'static str {
-        if self.finished() {
+        // A failed run may still have open work: it can be stopped.
+        if self.finished() && self.state.mao_phase != Phase::Failed {
             return "already_finished";
         }
         let mut task_ids: Vec<String> = self.lead_id().into_iter().collect();
@@ -1574,10 +1701,11 @@ impl Step {
                 task_ids.push(review.clone());
             }
         }
-        self.state.mao_phase = "cancelled".into();
+        self.state.mao_phase = Phase::Cancelled;
         self.state.hold = Hold::None;
         self.state.outbox.clear();
         let now = self.now;
+        self.state.ended_ms = Some(now);
         self.plan(key("cancel", "run", now), Action::CancelTasks { task_ids });
         "cancelled"
     }
@@ -1654,9 +1782,31 @@ impl Step {
         spec: &WorkSpec,
         agent: Option<&ReviewerSpec>,
     ) -> &'static str {
-        // A repeat (or a late copy) changes nothing.
-        if self.item(task_id).is_some() {
+        // A repeat (or a late copy) changes nothing, but the agent and
+        // model of an author that have become known, or that its session
+        // now reports another model: it is an author from then on. Until
+        // then the item itself says its author is unknown (see
+        // `review_step`).
+        if let Some(item) = self.item_mut(task_id) {
+            let learned = agent.filter(|spec| {
+                spec.model.is_some()
+                    && item
+                        .agent
+                        .as_ref()
+                        .is_none_or(|had| had.agent == spec.agent && had.model != spec.model)
+            });
+            if let Some(spec) = learned {
+                item.agent = Some(spec.clone());
+                if matches!(role, Role::Lead | Role::Bot) {
+                    self.add_author(spec);
+                }
+                self.learn_lead_model(role, spec);
+                return "item_updated";
+            }
             return "recorded";
+        }
+        if let Some(spec) = agent {
+            self.learn_lead_model(role, spec);
         }
         if role == Role::Lead && self.state.lead_task_id.is_none() {
             self.state.lead_task_id = Some(task_id.into());
@@ -1665,15 +1815,27 @@ impl Step {
             // New work during the gate: the version it checks is not the last.
             self.invalidate_gate();
         }
-        match (agent, role) {
-            (Some(spec), Role::Lead | Role::Bot) => self.add_author(spec),
-            // Its model may be anyone's: nobody is independent of it.
-            (None, Role::Lead | Role::Bot) => self.state.gates.authors_unknown = true,
-            _ => {}
+        // One whose model is not known yet is no author yet: its item says
+        // so for as long as it is unknown.
+        if let (Some(spec @ ReviewerSpec { model: Some(_), .. }), Role::Lead | Role::Bot) =
+            (agent, role)
+        {
+            self.add_author(spec);
         }
-        self.state
-            .items
-            .push(new_item(task_id, role, title, spec.clone(), agent.cloned()));
+        let mut item = new_item(task_id, role, title, spec.clone(), agent.cloned());
+        // A review whose end came before its item reads that end.
+        if let Some(kept) = self
+            .state
+            .gates
+            .unplaced
+            .iter()
+            .find(|kept| kept.task_id == task_id)
+        {
+            item.status = ItemStatus::Settled {
+                state: kept.state.clone(),
+            };
+        }
+        self.state.items.push(item);
         "item_created"
     }
 
@@ -1686,7 +1848,13 @@ impl Step {
     ) -> &'static str {
         // Only the review of the current gate counts.
         if self.state.gates.review_task_id.as_deref() == Some(task_id) {
-            return self.review_settled(task_id, task_state, summary, result);
+            // Its item reads what its task did, whatever the gate makes of it.
+            if let Some(item) = self.item_mut(task_id).filter(|_| is_turn_end(task_state)) {
+                item.status = ItemStatus::Settled {
+                    state: task_state.into(),
+                };
+            }
+            return self.review_settled(task_id, task_state, result);
         }
         let is_lead = self.lead_id().as_deref() == Some(task_id);
         let review_item = self
@@ -1698,7 +1866,7 @@ impl Step {
             && self.state.gates.review == GateStatus::Running
             && self.state.gates.review_task_id.is_none();
         if review_item || unplaced {
-            self.keep_review_settle(task_id, task_state, summary, result);
+            self.keep_review_settle(task_id, task_state, result);
             if let Some(item) = self.item_mut(task_id).filter(|_| is_turn_end(task_state)) {
                 item.status = ItemStatus::Settled {
                     state: task_state.into(),
@@ -1710,7 +1878,7 @@ impl Step {
             return self.lead_settled(task_state, summary, result);
         }
         match self.item(task_id).map(|item| item.role) {
-            Some(Role::Bot) => self.bot_settled(task_id, task_state, result),
+            Some(Role::Bot) => self.bot_settled(task_id, task_state, summary, result),
             // A task of the gate: not work, so its turn never changes what
             // the gate checks. Its answer comes through the gate's actions.
             Some(_) => {
@@ -1757,11 +1925,11 @@ impl Step {
             lead.status = ItemStatus::Settled {
                 state: task_state.into(),
             };
-            let gates = &self.state.gates;
-            let before = gates.reported.len() + gates.skipped.len();
-            self.record_reported(result);
-            let gates = &self.state.gates;
-            if gates.reported.len() + gates.skipped.len() == before {
+            let lead = lead.task_id.clone();
+            // Only a failure it reports changes what the gate decides.
+            let before = self.state.gates.failing_claims.clone();
+            self.record_reported(&lead, result);
+            if self.state.gates.failing_claims == before {
                 return "recorded";
             }
             // Dropped while paused too: resume must not go on to a held
@@ -1783,7 +1951,9 @@ impl Step {
         let heard = gates.heard;
         gates.notes.retain(|note| note.seq > heard);
         self.invalidate_gate();
-        self.record_reported(result);
+        if let Some(lead) = self.lead_id() {
+            self.record_reported(&lead, result);
+        }
         if task_state == "failed" {
             self.state.review_summary = Some(
                 summary
@@ -1808,7 +1978,8 @@ impl Step {
         match task_state {
             "done" | "idle_unconfirmed" => self.lead_turn_ended(),
             "failed" => {
-                self.state.mao_phase = "failed".into();
+                self.state.mao_phase = Phase::Failed;
+                self.close();
                 "lead_failed"
             }
             "cancelled" => self.cancel(),
@@ -1879,9 +2050,8 @@ impl Step {
         self.start_gate()
     }
 
-    /// Step 1 of the gate (design 6.7): the final verification commands.
-    /// Every command reported once stays in `reported`, so a failed
-    /// verification never turns into none.
+    /// Step 1 of the gate (design 6.7): the final verification commands,
+    /// the declared ones and those that failed before.
     fn start_gate(&mut self) -> &'static str {
         let stale = self.state.gates.stale;
         if stale > MAX_STALE_RESTARTS {
@@ -1891,9 +2061,6 @@ impl Step {
         }
         // A command that ever failed in the final gate stays in the plan,
         // whatever happens to the item that declared it.
-        for command in self.known_failures() {
-            self.carry(&command, true);
-        }
         let plan = self.current_plan();
         for command in plan.dropped.clone() {
             self.skip_command(command);
@@ -1903,8 +2070,12 @@ impl Step {
         gates.generation = gates.generation.saturating_add(1);
         gates.review = GateStatus::Pending;
         gates.verdict = None;
+        gates.verified = None;
         if commands.is_empty() {
-            gates.verification = GateStatus::Unverified;
+            if let Some(what) = self.claimed_failure() {
+                return self.verification_failed(what, true);
+            }
+            self.state.gates.verification = GateStatus::Unverified;
             return self.review_step();
         }
         gates.verification = GateStatus::Running;
@@ -1952,11 +2123,13 @@ impl Step {
         // An author whose model is unknown may be anyone: nobody is
         // independent of it.
         if self.state.gates.authors_unknown
-            || self
-                .state
-                .items
-                .iter()
-                .any(|item| matches!(item.role, Role::Lead | Role::Bot) && item.agent.is_none())
+            || self.state.items.iter().any(|item| {
+                matches!(item.role, Role::Lead | Role::Bot)
+                    && item
+                        .agent
+                        .as_ref()
+                        .is_none_or(|agent| agent.model.is_none())
+            })
         {
             authors.push(ReviewerSpec {
                 agent: String::new(),
@@ -1970,6 +2143,7 @@ impl Step {
                 // A rejection no review has approved since stays: the
                 // person decides, and sees the fix was not reviewed.
                 if let Some(rejection) = self.state.gates.rejection.clone() {
+                    self.state.findings = findings_of(&rejection);
                     let gates = &mut self.state.gates;
                     gates.review = GateStatus::ChangesRequested;
                     gates.reviewer = None;
@@ -2007,7 +2181,6 @@ impl Step {
         &mut self,
         task_id: &str,
         task_state: &str,
-        summary: Option<&str>,
         result: Option<&WorkResult>,
     ) -> &'static str {
         if self.state.gates.review != GateStatus::Running || self.finished() {
@@ -2020,29 +2193,23 @@ impl Step {
             return "recorded";
         }
         if self.paused() {
-            self.keep_review_settle(task_id, task_state, summary, result);
+            self.keep_review_settle(task_id, task_state, result);
             return "recorded";
         }
-        let verdict = verdict_of(result, summary);
+        let verdict = quality::parse_review(result);
         self.apply_review(task_state, verdict)
     }
 
     /// Keep a review settle that cannot be placed now (bounded; the oldest
     /// goes first). One nobody claims changes nothing.
-    fn keep_review_settle(
-        &mut self,
-        task_id: &str,
-        task_state: &str,
-        summary: Option<&str>,
-        result: Option<&WorkResult>,
-    ) {
+    fn keep_review_settle(&mut self, task_id: &str, task_state: &str, result: Option<&WorkResult>) {
         if !matches!(
             task_state,
             "done" | "idle_unconfirmed" | "failed" | "cancelled"
         ) {
             return;
         }
-        let verdict = verdict_of(result, summary);
+        let verdict = quality::parse_review(result);
         let unplaced = &mut self.state.gates.unplaced;
         unplaced.retain(|kept| kept.task_id != task_id);
         if unplaced.len() >= MAX_UNPLACED {
@@ -2052,6 +2219,7 @@ impl Step {
             task_id: task_id.into(),
             state: task_state.into(),
             verdict: Some(verdict),
+            fingerprint: self.fingerprint.clone(),
         });
     }
 
@@ -2073,8 +2241,14 @@ impl Step {
             return false;
         };
         let kept = gates.unplaced.remove(at);
+        if let Some(item) = self.item_mut(&kept.task_id) {
+            item.status = ItemStatus::Settled {
+                state: kept.state.clone(),
+            };
+        }
+        self.fingerprint = kept.fingerprint.clone();
         // A kept verdict was read when it came; none means unreadable.
-        let verdict = kept.verdict.unwrap_or_else(|| verdict_of(None, None));
+        let verdict = kept.verdict.unwrap_or_else(|| quality::parse_review(None));
         self.apply_review(&kept.state, verdict);
         true
     }
@@ -2083,6 +2257,31 @@ impl Step {
         if matches!(task_state, "failed" | "cancelled") {
             return self.review_failed(&format!("the review task was {task_state}"));
         }
+        if verdict.outcome == ReviewOutcome::Pass {
+            // A pass counts for one known version: the one the review
+            // started on, ended on and, when it passed, the final
+            // verification passed on. A version that could not be read is
+            // not a change: the person checks. A known change (whoever made
+            // it) runs the gate again.
+            let gates = &self.state.gates;
+            let (started, settled) = (gates.review_fingerprint.clone(), self.fingerprint.clone());
+            let (Some(started), Some(settled)) = (started, settled) else {
+                self.state.findings = findings_of(&verdict);
+                let gates = &mut self.state.gates;
+                gates.verdict = Some(verdict);
+                gates.review = GateStatus::Unconfirmed;
+                gates.review_task_id = None;
+                return "review_unconfirmed";
+            };
+            let verified = gates.verified.as_deref();
+            if started != settled
+                || (gates.verification == GateStatus::Passed && verified != Some(started.as_str()))
+            {
+                self.drop_gate(true);
+                return self.start_gate();
+            }
+        }
+        self.state.findings = findings_of(&verdict);
         self.state.gates.verdict = Some(verdict.clone());
         if verdict.outcome == ReviewOutcome::Pass {
             self.state.gates.review = GateStatus::Passed;
@@ -2099,7 +2298,10 @@ impl Step {
                 gates.review = GateStatus::Pending;
                 gates.verification = GateStatus::Pending;
                 let tag = format!("r{}", review_tag(gates));
-                let text = format!("{}The gate runs again when you finish.", fix_text(&verdict));
+                let text = format!(
+                    "{}The gate runs again when you finish.",
+                    quality::fix_request(&verdict)
+                );
                 self.send(&lead, tag, text, SendMode::Turn);
                 "review_changes"
             }
@@ -2114,6 +2316,7 @@ impl Step {
         &mut self,
         task_id: &str,
         task_state: &str,
+        summary: Option<&str>,
         result: Option<&WorkResult>,
     ) -> &'static str {
         let quiet = self.paused() || self.finished();
@@ -2151,8 +2354,8 @@ impl Step {
                 } else {
                     ItemStatus::Running
                 };
-                self.note_settle(task_id, task_state);
-                self.record_reported(result);
+                self.note_settle(task_id, task_state, summary);
+                self.record_reported(task_id, result);
                 self.invalidate_gate();
                 if settles {
                     self.work_settled();
@@ -2179,7 +2382,7 @@ impl Step {
                 item.status = ItemStatus::Settled {
                     state: state.into(),
                 };
-                self.note_settle(task_id, other);
+                self.note_settle(task_id, other, summary);
                 self.invalidate_gate();
                 if other != "waiting" {
                     self.work_settled();
@@ -2283,12 +2486,23 @@ impl Step {
                 Err(_) => "recorded",
             },
             ("review", outcome) => self.review_started(tag, outcome),
+            // The Lead's new attempt runs in a new session: the run's Lead
+            // session is that one.
+            ("start", ActionOutcome::Done { detail }) => {
+                let asid = detail.get("asid").and_then(|v| v.as_str());
+                if let Some(asid) = asid.filter(|_| self.lead_id().as_deref() == Some(target)) {
+                    self.state.coder_asid = Some(asid.to_owned());
+                }
+                "recorded"
+            }
             ("start", ActionOutcome::Failed { reason }) => {
                 if let Some(spec) = self.item(target).and_then(|item| item.agent.clone()) {
                     self.add_failed(target, &spec);
                 }
                 self.unreachable(target, format!("Could not start: {reason}"))
             }
+            // Not taken: what it carried goes with the next attempt.
+            ("send", ActionOutcome::BetweenAttempts {}) => "recorded",
             ("send", ActionOutcome::Failed { reason }) => {
                 self.unreachable(target, format!("Could not reach its session: {reason}"))
             }
@@ -2316,7 +2530,26 @@ impl Step {
         }
         match (outcome, task_id) {
             (_, Some(task_id)) => {
+                // What a client shows of the review under way, each round.
+                self.state.reviewer_task_id = Some(task_id.clone());
+                self.state.reviewer_asid = match outcome {
+                    ActionOutcome::Done { detail } => detail
+                        .get("asid")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned),
+                    _ => None,
+                };
+                if let Some(reviewer) = self.state.gates.reviewer.clone() {
+                    self.state.active_reviewer = Some(reviewer);
+                }
                 self.state.gates.review_task_id = Some(task_id);
+                self.state.gates.review_fingerprint = match outcome {
+                    ActionOutcome::Done { detail } => detail
+                        .get("fingerprint")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned),
+                    _ => None,
+                };
                 // Its settle may have come first; while paused it waits.
                 if !self.paused() && self.claim_review() {
                     return "review_settled";
@@ -2392,6 +2625,11 @@ impl Step {
                 spec: None,
                 resets_at_ms,
             } => self.wait_quota(task_id, tag, *resets_at_ms),
+            // Nobody here may take it: the person decides at once.
+            ActionOutcome::Elsewhere {} => {
+                self.set_quota(task_id, None, waits_in(tag));
+                "quota_exhausted"
+            }
             _ => self.wait_quota(task_id, tag, None),
         }
     }
@@ -2463,6 +2701,7 @@ impl Step {
             exit_code,
             fingerprint,
             task_id,
+            ..
         } = outcome
         {
             run.exit_code = Some(*exit_code);
@@ -2470,6 +2709,17 @@ impl Step {
             run.task_id = Some(task_id.clone());
         }
         gates.runs.push(run.clone());
+        // The final check ran while the work changed under it: what it
+        // found belongs to no version, and the gate checks again.
+        if matches!(outcome, ActionOutcome::Verified { changed: true, .. })
+            && kind == "verify"
+            && run.item.is_none()
+            && gates.verification == GateStatus::Running
+            && pending.batch == gates.final_batch
+        {
+            self.drop_gate(true);
+            return self.start_gate();
+        }
         let index = gates.runs.len() - 1;
         let failure = pending
             .failed
@@ -2652,13 +2902,31 @@ impl Step {
             (None, GateStatus::Passed) => GateStatus::Passed,
             _ => GateStatus::Unverified,
         };
-        if status != GateStatus::Failed {
+        let claimed = self.claimed_failure();
+        if status != GateStatus::Failed && claimed.is_none() {
+            self.state.gates.verified = (status == GateStatus::Passed)
+                .then(|| current.map(str::to_owned))
+                .flatten();
             self.state.gates.verification = status;
             return self.review_step();
         }
-        let what = failed
-            .map(failure_text)
+        let quotes_claims = claimed.is_some();
+        let what = [failed.map(failure_text), claimed]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let what = Some(what)
+            .filter(|what| !what.is_empty())
             .unwrap_or_else(|| "The verification did not pass on the current files.".into());
+        self.verification_failed(what, quotes_claims)
+    }
+
+    /// The final verification failed for `what`: the Lead is asked to fix
+    /// it, at most `MAX_FIX_ROUNDS` times, then the person decides. With
+    /// `quotes_claims`, `what` quotes the failing claims that stand: each is
+    /// answered by that fix turn, and a later one counts again.
+    fn verification_failed(&mut self, what: String, quotes_claims: bool) -> &'static str {
         let Some(lead) = self.lead_item() else {
             self.state.gates.verification = GateStatus::Failed;
             return "verify_failed";
@@ -2669,6 +2937,19 @@ impl Step {
         }
         lead.fix_rounds += 1;
         let (lead, rounds) = (lead.task_id.clone(), lead.fix_rounds);
+        if quotes_claims {
+            let quoted: Vec<bool> = self
+                .state
+                .gates
+                .failing_claims
+                .iter()
+                .map(|claim| self.claim_counts(claim))
+                .collect();
+            let claims = self.state.gates.failing_claims.iter_mut();
+            for (claim, quoted) in claims.zip(quoted) {
+                claim.answered |= quoted;
+            }
+        }
         self.state.gates.verification = GateStatus::Pending;
         let tag = format!("g{}.{rounds}", self.state.gates.generation);
         let text = format!("{what} Fix it; the gate runs again when you finish.");
@@ -2688,6 +2969,12 @@ fn requirement_text(text: &str) -> String {
 }
 
 fn failure_text(run: &VerifyRun) -> String {
+    if run.exit_code == Some(super::effects::TIMED_OUT) {
+        return format!(
+            "Verification failed: `{}` timed out and was stopped.",
+            run.command
+        );
+    }
     let code = run
         .exit_code
         .map(|code| code.to_string())

@@ -1,6 +1,5 @@
 //! The run kernel's shared types: what a run holds beyond step 1, what goes
 //! into `decide`, and what comes out of it.
-#![allow(dead_code)]
 
 use serde::{Deserialize, Serialize};
 
@@ -122,6 +121,9 @@ pub(crate) enum GateStatus {
     Unverified,
     NotIndependent,
     ChangesRequested,
+    /// The review passed, but the workspace's version could not be read
+    /// when it started or ended: the person checks and decides.
+    Unconfirmed,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,13 +134,24 @@ pub(crate) struct Gates {
     pub review: GateStatus,
     pub reviewer: Option<ReviewerSpec>,
     pub review_task_id: Option<String>,
+    /// The workspace's version when the current review started; its pass
+    /// counts only for that version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_fingerprint: Option<String>,
+    /// The version the final verification passed on; a review pass counts
+    /// only for that version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<String>,
     pub verdict: Option<ReviewVerdict>,
     pub review_rounds: u8,
     /// Verification commands the Lead and the Bots reported in their
-    /// results; the final gate passes them to the quality module as extra
-    /// checks. Bounded in `decide`.
+    /// results: claims, kept as evidence and never run. Bounded in `decide`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub reported: Vec<String>,
+    /// The checks each item's latest result reported failing (bounded): while
+    /// one stands the final verification cannot pass.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failing_claims: Vec<FailingClaim>,
     /// Verification runs planned but not answered yet. `runs` holds finished
     /// runs only: a run without an exit code reads as a failure there.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -210,10 +223,18 @@ impl Gates {
     /// its that began after them, nor through its own wait. A note dropped
     /// by the bound counts as not heard.
     pub(crate) fn unheard(&self) -> u32 {
+        // Read, or followed by a read result of the same task (a newer
+        // result supersedes it).
         let read = self
             .notes
             .iter()
-            .filter(|note| note.seq > self.heard && note.read)
+            .filter(|note| note.seq > self.heard)
+            .filter(|note| {
+                note.read
+                    || self.notes.iter().any(|later| {
+                        later.task_id == note.task_id && later.seq > note.seq && later.read
+                    })
+            })
             .count() as u32;
         self.settles.saturating_sub(self.heard).saturating_sub(read)
     }
@@ -238,6 +259,9 @@ pub(crate) struct ReviewSettle {
     pub state: String,
     #[serde(default)]
     pub verdict: Option<ReviewVerdict>,
+    /// The workspace's version when it settled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
 }
 
 /// One item's quota wait. `until_ms: None`: it used up its waits and needs
@@ -258,6 +282,18 @@ pub(crate) struct SeenTurn {
     pub state: String,
 }
 
+/// A Bot result a message to the Lead lists: that Bot's own notice of it is
+/// not sent again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Told {
+    pub task_id: String,
+    pub state: String,
+    /// The turn of that result, as in `SettleNote.turn`: a later turn in the
+    /// same state is not this result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
+}
+
 /// A Bot turn end the Lead has not had a turn since: `seq` is its place in
 /// `Gates.settles`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,6 +307,20 @@ pub(crate) struct SettleNote {
     /// The identity of the turn that ended, as in `TaskSettled.turn`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<String>,
+    /// The start of the Bot's summary, for a list of unread results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+/// A check task `task_id`'s latest result reported failing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FailingClaim {
+    pub task_id: String,
+    pub command: String,
+    /// The Lead was sent back with it quoted; it is dropped when that fix
+    /// turn begins.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub answered: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -414,9 +464,20 @@ pub(crate) enum Input {
         text: String,
         lead_busy: bool,
     },
-    Approve,
+    Approve {
+        /// The Lead tasks of the run that work on another computer, where
+        /// nothing here can stop their turn: bound to one, or pinned to a
+        /// computer that is not this one. Judged by the route, which knows
+        /// this computer's names.
+        #[serde(default)]
+        leads_elsewhere: Vec<String>,
+    },
     Rework {
         feedback: Option<String>,
+        /// The person picked which of the review's findings go (they are in
+        /// `feedback`): the review's whole list is not added again.
+        #[serde(default)]
+        chosen: bool,
     },
     Cancel,
     RetryItem {
@@ -443,6 +504,10 @@ pub(crate) enum Input {
         /// task is a no-op; without one, nothing is dropped.
         #[serde(default)]
         turn: Option<String>,
+        /// The workspace's version when a review's turn ended (`None` for
+        /// any other task, or when it cannot be read).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<String>,
     },
     AttemptEnded {
         task_id: String,
@@ -462,6 +527,9 @@ pub(crate) enum Input {
         turn: Option<String>,
         state: String,
     },
+    /// The start-up found no Lead task for this run, stored before runs
+    /// filed their tasks.
+    LeadLost {},
     Tick,
 }
 
@@ -476,7 +544,12 @@ pub(crate) enum ActionOutcome {
     },
     Verified {
         exit_code: i32,
+        /// The version it ran on: read the same before and after it, else
+        /// none.
         fingerprint: Option<String>,
+        /// The two readings differed: the result belongs to no version.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        changed: bool,
         task_id: String,
     },
     Picked {
@@ -489,6 +562,12 @@ pub(crate) enum ActionOutcome {
     Conflict {
         files: Vec<String>,
     },
+    /// A message found its task between two attempts: it was not taken, and
+    /// goes with the next attempt.
+    BetweenAttempts {},
+    /// The run's Lead works on another computer: no agent on this one may
+    /// take its work over (until worktrees exist there).
+    Elsewhere {},
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -512,6 +591,9 @@ pub(crate) enum Action {
         spec: ReviewerSpec,
         takeover: bool,
         note: Option<String>,
+        /// The Bot results `note` lists: told once it is delivered.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        told: Vec<Told>,
     },
     /// `end: None` = freeze: the attempt stays live.
     Interrupt {
@@ -522,6 +604,9 @@ pub(crate) enum Action {
         task_id: String,
         text: String,
         mode: SendMode,
+        /// The Bot results `text` lists: told once it is delivered.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        told: Vec<Told>,
     },
     RunVerify {
         item: Option<String>,
@@ -532,6 +617,15 @@ pub(crate) enum Action {
     },
     CancelTasks {
         task_ids: Vec<String>,
+    },
+    /// A finished, approved or failed run is closed: its Bots, review and
+    /// checks are stopped, its attempts ended, its credentials revoked; the
+    /// Lead's own named commands are left running, and a Lead turn begun by
+    /// `ended_ms` (when the run ended) is interrupted. Planned before that
+    /// was kept: none, and no Lead turn is stopped.
+    CloseRun {
+        #[serde(default)]
+        ended_ms: Option<u64>,
     },
     StartHeld {
         task_id: String,
@@ -549,6 +643,10 @@ pub(crate) enum Action {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Planned {
+    /// The action's name within its run, unique there and stable across
+    /// tries: the executor's row is keyed by it, everything the effect
+    /// creates carries it (`store::effect_ref`), and its answer is matched
+    /// to its plan by it.
     pub key: String,
     pub action: Action,
     pub not_before_ms: u64,

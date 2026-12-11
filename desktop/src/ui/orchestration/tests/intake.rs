@@ -926,3 +926,142 @@ fn a_switch_change_from_another_device_applies() {
     assert!(orchestration_requests(&commands).is_empty());
     assert_eq!(submits(&commands).len(), 1);
 }
+
+// Send stays disabled while `pending_submit` is set: every answer the gateway
+// gives a message it routes must clear the marker of that message.
+
+#[test]
+fn a_home_start_taken_with_its_session_frees_the_composer() {
+    let (mut s, _rx, ticket, _) = home_start("Fix the flaky upload test");
+    assert!(s.pending_submit.is_some());
+
+    on_gateway_orchestration(&mut s, "local", ticket, started_as_s9());
+
+    assert!(s.pending_submit.is_none());
+}
+
+#[test]
+fn a_home_start_taken_before_its_session_is_bound_frees_the_composer() {
+    let (mut s, mut rx, ticket, _) = home_start("Fix the flaky upload test");
+    let mut run = gateway_run_json("o_9", 1, "coding");
+    run["state"]["coder_asid"] = serde_json::json!("");
+
+    on_gateway_orchestration(&mut s, "local", ticket, Ok(serde_json::json!({"run": run})));
+    assert!(s.pending_submit.is_none());
+
+    // The run is read and arrives bound: its session is adopted, and both
+    // composers can send.
+    let reads: Vec<u64> = sent(&mut rx)
+        .into_iter()
+        .filter_map(|c| match c {
+            Command::Orchestration {
+                ticket,
+                request: OrchestrationRequest::Read(id),
+                ..
+            } if id == "o_9" => Some(ticket),
+            _ => None,
+        })
+        .collect();
+    let [read] = reads.as_slice() else {
+        panic!("expected one read of the run, got {reads:?}");
+    };
+    let mut run = gateway_run_json("o_9", 2, "coding");
+    run["state"]["coder_asid"] = serde_json::json!("s9");
+    on_gateway_orchestration(&mut s, "local", *read, Ok(serde_json::json!({"run": run})));
+    assert!(s.sessions.iter().any(|i| i.asid.0 == "s9"));
+    assert!(s.pending_submit.is_none());
+    assert!(s.pending_start.is_none());
+}
+
+#[test]
+fn a_message_in_a_shepherd_session_taken_as_new_work_or_a_requirement_frees_the_composer() {
+    let (mut s, mut rx) = shepherd_session("idle");
+    report(&mut s, "local", &[INTAKE]);
+
+    // New work: the gateway starts a run in this session.
+    type_and_send(&mut s, "add a retry to the upload");
+    let (ticket, _) = start_body(&sent(&mut rx));
+    on_gateway_orchestration(
+        &mut s,
+        "local",
+        ticket,
+        Ok(serde_json::json!({"run": unfinished_run(4), "coder": {"asid": "s1"}})),
+    );
+    assert!(s.pending_submit.is_none());
+
+    // The next message becomes a requirement of that run.
+    type_and_send(&mut s, "also handle the empty case");
+    let [(ticket, _, _)] = requirement_calls(&sent(&mut rx)).try_into().unwrap();
+    on_gateway_orchestration(
+        &mut s,
+        "local",
+        ticket,
+        Ok(serde_json::json!({"run": unfinished_run(5), "rev": 5})),
+    );
+    assert!(s.pending_submit.is_none());
+}
+
+#[test]
+fn a_refused_or_failed_start_frees_the_composer() {
+    // Refused from Home: the text goes back and can be started again.
+    let (mut s, _rx, ticket, _) = home_start("Fix the flaky upload test");
+    on_gateway_orchestration(
+        &mut s,
+        "local",
+        ticket,
+        Ok(serde_json::json!({"conflict": {"code": "run_active"}})),
+    );
+    assert_eq!(s.start_draft.text, "Fix the flaky upload test");
+    assert!(s.pending_submit.is_none());
+
+    // Failed in a session: the message shows as failed, for Retry.
+    let (mut s, mut rx) = shepherd_session("idle");
+    report(&mut s, "local", &[INTAKE]);
+    type_and_send(&mut s, "add a retry to the upload");
+    let token = last_token(&s);
+    let (ticket, _) = start_body(&sent(&mut rx));
+    on_gateway_orchestration(&mut s, "local", ticket, lost());
+    assert_eq!(
+        echo_state(&s, "s1", token),
+        Some(crate::ui::echo::EchoState::Failed)
+    );
+    assert!(s.pending_submit.is_none());
+}
+
+#[test]
+fn a_late_answer_to_an_older_message_keeps_the_newer_send_pending() {
+    let (mut s, mut rx) = shepherd_session("idle");
+    report(&mut s, "local", &[INTAKE]);
+    type_and_send(&mut s, "add a retry to the upload");
+    let (late, _) = start_body(&sent(&mut rx));
+    expire_unanswered(
+        &mut s,
+        std::time::Instant::now() + std::time::Duration::from_secs(31),
+    );
+    assert!(s.pending_submit.is_none());
+
+    type_and_send(&mut s, "add a retry to the download");
+    let newer = last_token(&s);
+    sent(&mut rx);
+
+    // The first one's answer arrives now: it was taken.
+    on_gateway_orchestration(
+        &mut s,
+        "local",
+        late,
+        Ok(serde_json::json!({"run": unfinished_run(4), "coder": {"asid": "s1"}})),
+    );
+    assert_eq!(s.pending_submit.map(|(token, _)| token), Some(newer));
+}
+
+#[test]
+fn an_answer_for_a_computer_not_shown_frees_that_computers_composer() {
+    let (mut s, mut rx, ticket, _) = home_start("Fix the flaky upload test");
+    s.switch_computer("mini".into());
+    sent(&mut rx);
+
+    on_gateway_orchestration(&mut s, "local", ticket, started_as_s9());
+
+    s.switch_computer("local".into());
+    assert!(s.pending_submit.is_none());
+}

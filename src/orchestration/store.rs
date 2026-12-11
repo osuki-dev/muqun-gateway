@@ -19,6 +19,9 @@ pub(crate) const MIGRATION: Migration = Migration {
         "ALTER TABLE orchestration_runs ADD COLUMN rev INTEGER NOT NULL DEFAULT 0;",
         "CREATE TABLE run_events(run_id TEXT NOT NULL, rev INTEGER NOT NULL, at_ms INTEGER NOT NULL, cause TEXT NOT NULL, PRIMARY KEY(run_id, rev));",
         "CREATE TABLE orchestration_settings(id INTEGER PRIMARY KEY CHECK(id = 1), rev INTEGER NOT NULL, enabled INTEGER NOT NULL, shepherd_pool TEXT NOT NULL, agent_pool TEXT NOT NULL, updated_ms INTEGER NOT NULL, updated_by TEXT NOT NULL);",
+        // The Lead sessions of paused runs, which hold their wake-ups
+        // (`kernel::holds_wakes`, read on every notice delivery).
+        "CREATE INDEX orchestration_runs_paused_lead ON orchestration_runs(json_extract(state_json, '$.coder_asid')) WHERE json_extract(state_json, '$.hold.kind') = 'paused';",
     ],
 };
 
@@ -39,7 +42,7 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
                 Box::new(error),
             )
         })?,
-        _ => super::RunState::for_request(&request),
+        _ => super::RunState::for_request(&request, super::Base::default()),
     };
     Ok(Run {
         id: row.get(0)?,
@@ -59,10 +62,13 @@ pub(super) async fn reserve(
     owner: String,
     request: Start,
 ) -> anyhow::Result<(Run, bool)> {
+    // Read before the write: the store's one thread never waits on a
+    // workspace.
+    let base = super::base_of(&request.cwd, &request.goal).await;
     db.call(move |db| {
         let id = format!("o_{}", uuid::Uuid::new_v4());
         let now = crate::tasks::domain::now_ms() as i64;
-        let initial_state = super::RunState::for_request(&request);
+        let initial_state = super::RunState::for_request(&request, base);
         let state_json = serde_json::to_string(&initial_state)?;
         let fresh = db.execute(
             "INSERT INTO orchestration_runs(id,owner,client_ref,request,created_ms,state_json)
@@ -171,6 +177,17 @@ fn bind_root(tx: &rusqlite::Transaction<'_>, run_id: &str, task_id: &str) -> rus
         params![run_id, task_id],
     )?;
     Ok(())
+}
+
+/// File run `id`'s root task `task_id`, and the tasks under it, under it.
+pub(super) async fn file_root(db: &SqliteStore, id: String, task_id: String) -> anyhow::Result<()> {
+    db.call(move |db| {
+        let tx = db.transaction()?;
+        bind_root(&tx, &id, &task_id)?;
+        tx.commit()?;
+        Ok(())
+    })
+    .await
 }
 
 /// Bind the run to its root task. Returns the revision this assigned.

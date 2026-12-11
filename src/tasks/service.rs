@@ -139,7 +139,22 @@ pub(crate) struct TaskService {
     /// What each open task is doing now (see [`TaskService::note_progress`]).
     /// Kept in memory: it is live state, gone with the task's end or a restart.
     live: Mutex<Live>,
+    /// Stops that answered an error, tried again (see
+    /// [`TaskService::retry_owed_stops`]): the task's `seq` when it was owed,
+    /// and since when. Kept in memory: a restart forgets them.
+    stops_owed: Mutex<HashMap<TaskId, (u64, Instant)>>,
+    /// Cancelled mirrors whose task over there was found ended or was
+    /// cancelled, at the change (`seq`) they were then: the driver's pass
+    /// reads them no more until they change. Kept in memory: after a restart
+    /// each is read there once again.
+    stopped_there: Mutex<HashSet<(TaskId, u64)>>,
 }
+
+/// How many mirrors stopped over there are remembered.
+const MAX_STOPPED_THERE: usize = 4096;
+
+/// How many sessions' last prompt by the person are kept.
+const MAX_PERSON_PROMPTS: usize = 4096;
 
 #[derive(Default)]
 struct Live {
@@ -169,6 +184,10 @@ struct Live {
     /// The child each open parent last delegated and has not been told the
     /// end of yet: its `progress` while it waits ([`TaskService::progress_of`]).
     waiting_on: HashMap<TaskId, WaitingOn>,
+    /// When the person last sent each agent session a prompt through the
+    /// prompt route ([`TaskService::person_prompted`]); the gateway's own
+    /// messages are never stamped here.
+    person_prompts: HashMap<String, u64>,
 }
 
 /// A running sweep of the attempts ledger ([`TaskService::sweep_turn`]).
@@ -234,6 +253,9 @@ pub(crate) struct DelegateRequest {
     /// a terminal pane. `None`: as the agent kind decides (a session agent's
     /// session, a terminal agent's pane).
     pub delivery: Option<Delivery>,
+    /// The work spec a run's Bot was given (`tasks.delegate`): stored with
+    /// the task from its first write.
+    pub spec: Option<crate::orchestration::kernel::types::WorkSpec>,
 }
 
 /// How a delegation is delivered to its agent (`POST /api/tasks` `delivery`).
@@ -431,8 +453,14 @@ pub(crate) enum TaskError {
     /// no session takes work for it until its next attempt starts (code
     /// `between_attempts`).
     BetweenAttempts,
+    /// A delegation into a run that ended after it was admitted (code
+    /// `run_closed`): nothing runs for it.
+    RunClosed,
     Store(anyhow::Error),
     Agent(AgentError),
+    /// The agent said it is not available when asked to open the session
+    /// (signed out, say): nothing was sent to it.
+    SessionRefused(AgentError),
     Backend(String),
 }
 
@@ -494,8 +522,13 @@ impl std::fmt::Display for TaskError {
                  so the message was not sent. The run starts the next attempt; send it then, \
                  or include it in what the next attempt is told"
             ),
+            Self::RunClosed => write!(
+                f,
+                "the orchestration run ended (stopped or finished) while this was being \
+                 handed out, so it takes no new work; nothing was started"
+            ),
             Self::Store(error) => write!(f, "task store: {error:#}"),
-            Self::Agent(error) => write!(f, "agent: {error}"),
+            Self::Agent(error) | Self::SessionRefused(error) => write!(f, "agent: {error}"),
             Self::Backend(message) => write!(f, "{message}"),
         }
     }
@@ -567,8 +600,16 @@ impl TaskStore for Publishing<'_> {
     }
 
     fn insert<'a>(&'a self, task: &'a Task) -> TaskFuture<'a, Task> {
+        self.insert_with_spec(task, None)
+    }
+
+    fn insert_with_spec<'a>(
+        &'a self,
+        task: &'a Task,
+        spec: Option<&'a str>,
+    ) -> TaskFuture<'a, Task> {
         Box::pin(async move {
-            let task = self.0.store.insert(task).await?;
+            let task = self.0.store.insert_with_spec(task, spec).await?;
             // One line per task the host can answer "where did my task go"
             // from: ids, kinds and names, never the goal, a body or a token.
             tracing::info!(
@@ -741,6 +782,42 @@ fn step(event: &AgentDomainEvent, asid: &str) -> Step {
     }
 }
 
+/// How long a cancel waits for the work it cancelled to take the interrupt.
+const CANCEL_INTERRUPT_BOUND: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long a stop runs on, detached, once its caller stopped waiting.
+const STOP_LIMIT: Duration = Duration::from_secs(120);
+/// How long a stop that answered an error is tried again.
+const STOP_OWED_FOR: Duration = Duration::from_secs(10 * 60);
+
+/// Ask what runs for `task` to stop, once: Ctrl-C into a command's pane, an
+/// interrupt to an agent session, a cancel to the computer a mirror's task
+/// runs on. Nothing to stop, or nothing there any more, is no failure.
+async fn work_stopped(state: &AppState, task: &Task) -> Result<(), String> {
+    match &task.binding {
+        // A pane agent's delegation from an older gateway: nothing is typed
+        // into its pane.
+        TaskBinding::Pane { .. } if task.kind == TaskKind::Delegation => Ok(()),
+        TaskBinding::Pane { .. } => run_command::interrupt(state, task).await,
+        TaskBinding::AgentSession { agent_id, asid } => {
+            // No agent to ask here: nothing of it runs here either.
+            let Ok(manager) = session_manager(state, agent_id, asid).await else {
+                return Ok(());
+            };
+            match manager
+                .prompts()
+                .interrupt(&AgentSessionId(asid.clone()))
+                .await
+            {
+                Ok(()) | Err(AgentError::NothingToInterrupt(_)) => Ok(()),
+                Err(error) if super::driver::session_gone(&error) => Ok(()),
+                Err(error) => Err(format!("the agent session did not stop ({error})")),
+            }
+        }
+        TaskBinding::Peer { .. } => crate::fleet::mirror::forward_cancel(state, task).await,
+        TaskBinding::None => Ok(()),
+    }
+}
+
 impl TaskService {
     /// Resume the same assignment only after its observer verified a new turn.
     /// The sequence check prevents a delayed observer from reviving a cancelled
@@ -864,6 +941,8 @@ impl TaskService {
             started_ms: now_ms(),
             following: Mutex::new(HashSet::new()),
             live: Mutex::default(),
+            stops_owed: Mutex::default(),
+            stopped_there: Mutex::default(),
         }
     }
 
@@ -1074,13 +1153,19 @@ impl TaskService {
         }
     }
 
+    /// Whether `child`, as it is now, has been told already (read again just
+    /// before a notice goes: another sender may have listed it meanwhile).
+    pub(crate) async fn is_told(&self, child: &Task) -> bool {
+        self.store.is_told(child).await.unwrap_or(false)
+    }
+
     /// Where task `id`'s end is told, if anywhere.
     pub(crate) async fn notice_of(&self, id: &TaskId) -> Option<NoticeTarget> {
         self.store.notice_of(id).await.ok().flatten()
     }
 
     /// Untold reported states of tasks with a notice target (`tasks::notices`).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) async fn pending_notices(
         &self,
         since_ms: u64,
@@ -1150,6 +1235,43 @@ impl TaskService {
                 self.store().publish(&parent).await;
             }
         }
+    }
+
+    /// The person sends session `asid` a prompt now: answers the stamp, for
+    /// [`TaskService::person_prompt_failed`].
+    pub(crate) fn person_prompted(&self, asid: &str) -> u64 {
+        let at = now_ms();
+        if let Ok(mut live) = self.live.lock() {
+            if live.person_prompts.len() >= MAX_PERSON_PROMPTS {
+                let oldest = live
+                    .person_prompts
+                    .iter()
+                    .min_by_key(|(_, at)| **at)
+                    .map(|(asid, _)| asid.clone());
+                if let Some(oldest) = oldest {
+                    live.person_prompts.remove(&oldest);
+                }
+            }
+            live.person_prompts.insert(asid.to_owned(), at);
+        }
+        at
+    }
+
+    /// The prompt stamped `at` never reached session `asid`.
+    pub(crate) fn person_prompt_failed(&self, asid: &str, at: u64) {
+        if let Ok(mut live) = self.live.lock() {
+            if live.person_prompts.get(asid) == Some(&at) {
+                live.person_prompts.remove(asid);
+            }
+        }
+    }
+
+    /// When the person last prompted session `asid` (since this start).
+    pub(crate) fn person_prompt_ms(&self, asid: &str) -> Option<u64> {
+        self.live
+            .lock()
+            .ok()
+            .and_then(|live| live.person_prompts.get(asid).copied())
     }
 
     /// The agent sessions running a turn now, as the follower last saw them.
@@ -1353,6 +1475,64 @@ impl TaskService {
         self.store.get(id).await
     }
 
+    /// The state history of task `id`, oldest first.
+    pub(crate) async fn events_of(&self, id: &TaskId) -> anyhow::Result<Vec<TaskEvent>> {
+        self.store.events(id).await
+    }
+
+    /// The task the run kernel created for its action under `client_ref`:
+    /// filed under run `run_id` (or not filed yet: the kernel files it right
+    /// after creating it), of `kind`, opened by the run's owner `by` as a
+    /// device. A task anyone else made under that reference is never taken
+    /// for the kernel's own; no device route accepts a reserved reference.
+    pub(crate) async fn kernel_created(
+        &self,
+        client_ref: &str,
+        run_id: &str,
+        kind: TaskKind,
+        by: &TaskPrincipal,
+    ) -> anyhow::Result<Option<Task>> {
+        let Some(db) = self.store.sqlite() else {
+            return Ok(None);
+        };
+        let (client_ref, run_id) = (client_ref.to_owned(), run_id.to_owned());
+        let ids: Vec<String> = db
+            .call(move |c| {
+                let mut query = c.prepare(
+                    "SELECT id FROM tasks WHERE client_ref = ?1 \
+                     AND (run_id = ?2 OR run_id IS NULL) ORDER BY created_ms ASC",
+                )?;
+                let ids = query
+                    .query_map(rusqlite::params![client_ref, run_id], |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()?;
+                Ok(ids)
+            })
+            .await?;
+        for id in ids {
+            if let Some(task) = self.store.get(&TaskId(id)).await? {
+                if task.kind == kind && task.created_by == *by && task.origin == TaskOrigin::Device
+                {
+                    return Ok(Some(task));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Move task `id` as its agent would (a turn began or ended), through
+    /// the publishing store.
+    #[cfg(test)]
+    pub(crate) async fn move_for_test(
+        &self,
+        id: &TaskId,
+        to: TaskState,
+        summary: Option<&str>,
+    ) -> Task {
+        let mut moved = change(to);
+        moved.summary = summary.map(str::to_owned);
+        self.store().transition(id, moved).await.unwrap()
+    }
+
     pub(crate) async fn latest_device_cwd(
         &self,
         device: &TaskPrincipal,
@@ -1390,6 +1570,38 @@ impl TaskService {
         display_goal: Option<&str>,
         auto_approve: bool,
         extra_instruction: Option<&str>,
+    ) -> Result<TaskView, TaskError> {
+        self.delegate_with(
+            state,
+            by,
+            request,
+            existing,
+            display_goal,
+            auto_approve,
+            extra_instruction,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::delegate_in_session`], for run `seat.run_id` as `seat.role`
+    /// when `seat` is given: the task is filed under the run before its
+    /// session exists, and its first attempt gets a run credential of its
+    /// own, minted before the session is opened and recorded for it before
+    /// its first prompt (a person's session the run takes over is recorded
+    /// without one: its next load gives it one). Work for another computer
+    /// is not seated: that computer's own credentials apply to it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn delegate_with(
+        &self,
+        state: &AppState,
+        by: Requested,
+        request: DelegateRequest,
+        existing: Option<&str>,
+        display_goal: Option<&str>,
+        auto_approve: bool,
+        extra_instruction: Option<&str>,
+        seat: Option<&super::attempts::RunSeat>,
     ) -> Result<TaskView, TaskError> {
         if !is_self(
             request.machine.as_deref(),
@@ -1534,31 +1746,33 @@ impl TaskService {
         };
         let now = now_ms();
         let task = self
-            .store()
-            .insert(&Task {
-                id: TaskId::new(),
-                kind: TaskKind::Delegation,
-                goal: request.goal.clone(),
-                cwd: request.cwd.clone(),
-                binding: TaskBinding::None,
-                state: TaskState::Queued,
-                summary: None,
-                exit_code: None,
-                created_by: by.by,
-                created_ms: now,
-                updated_ms: now,
-                seq: 0,
-                parent: by.parent,
-                origin: by.origin,
-                label: request.label.clone(),
-                requester_name: by.name,
-                session_title: None,
-                mentions: request.mentions.clone(),
-                client_ref: request.client_ref.clone(),
-                requester_server_id: by.server_id.clone(),
-                reopened_ms: None,
-                reopen_count: 0,
-            })
+            .record_with_spec(
+                &Task {
+                    id: TaskId::new(),
+                    kind: TaskKind::Delegation,
+                    goal: request.goal.clone(),
+                    cwd: request.cwd.clone(),
+                    binding: TaskBinding::None,
+                    state: TaskState::Queued,
+                    summary: None,
+                    exit_code: None,
+                    created_by: by.by,
+                    created_ms: now,
+                    updated_ms: now,
+                    seq: 0,
+                    parent: by.parent,
+                    origin: by.origin,
+                    label: request.label.clone(),
+                    requester_name: by.name,
+                    session_title: None,
+                    mentions: request.mentions.clone(),
+                    client_ref: request.client_ref.clone(),
+                    requester_server_id: by.server_id.clone(),
+                    reopened_ms: None,
+                    reopen_count: 0,
+                },
+                request.spec.as_ref(),
+            )
             .await?;
         // Configure the shared provider before starting a native thread so its
         // initial tool catalog includes Muqun. No extra MCP process is started.
@@ -1583,10 +1797,46 @@ impl TaskService {
                 tracing::debug!("Codex computer tools unavailable; continuing ordinary task");
             }
         }
-        let credential = if scoped {
-            super::attempts::SessionCredential::Task
-        } else {
-            super::attempts::SessionCredential::Shared
+        let first_attempt = super::attempts::AttemptSpec {
+            agent: agent_id.to_owned(),
+            model: request.model.clone(),
+            variant: variant.map(str::to_owned),
+            cwd: request.cwd.clone(),
+            ..Default::default()
+        };
+        // A run's session: filed, its attempt claimed and its credential
+        // minted before the session exists.
+        let run_credential = match seat {
+            Some(seat) => match self
+                .seat_first_attempt(
+                    state,
+                    &task,
+                    seat,
+                    agent_id,
+                    manager.agent().scoped_session_credentials(),
+                    &first_attempt,
+                    existing,
+                )
+                .await
+            {
+                Ok(minted) => minted,
+                Err(error) => {
+                    let ended = match error {
+                        TaskError::RunClosed => TaskState::Cancelled,
+                        _ => TaskState::Failed,
+                    };
+                    self.record_failure(&task, noted(ended, error.to_string()))
+                        .await;
+                    self.unseat(state, &task.id).await;
+                    return Err(error);
+                }
+            },
+            None => None,
+        };
+        let credential = match &run_credential {
+            Some(minted) => super::attempts::SessionCredential::Run(&minted.servers),
+            None if scoped => super::attempts::SessionCredential::Task,
+            None => super::attempts::SessionCredential::Shared,
         };
         let opening = super::attempts::Opening {
             existing: existing_session,
@@ -1608,15 +1858,16 @@ impl TaskService {
             Err(error) => {
                 self.record_failure(&task, noted(TaskState::Failed, error.to_string()))
                     .await;
-                return Err(error);
+                if seat.is_some() {
+                    self.unseat(state, &task.id).await;
+                }
+                return Err(match error {
+                    TaskError::Agent(error @ AgentError::NotAvailable(_)) => {
+                        TaskError::SessionRefused(error)
+                    }
+                    error => error,
+                });
             }
-        };
-        let first_attempt = super::attempts::AttemptSpec {
-            agent: agent_id.to_owned(),
-            model: request.model.clone(),
-            variant: variant.map(str::to_owned),
-            cwd: request.cwd.clone(),
-            ..Default::default()
         };
         let dispatched = async {
             let dispatching = TaskChange {
@@ -1628,6 +1879,18 @@ impl TaskService {
             self.store().transition(&task.id, dispatching).await?;
             self.record_first_attempt(&task.id, &binding, &first_attempt)
                 .await;
+            if let Some(seat) = seat {
+                self.seat_session(
+                    state,
+                    &task.id,
+                    seat,
+                    agent_id,
+                    manager.agent().scoped_session_credentials(),
+                    &asid.0,
+                    run_credential.as_ref(),
+                )
+                .await?;
+            }
             if existing.is_some() {
                 self.supersede_older_session_tasks(&asid.0, &task.id).await;
             }
@@ -1701,6 +1964,9 @@ impl TaskService {
                     ..noted(TaskState::Failed, error.to_string())
                 };
                 self.record_failure(&task, failed).await;
+                if seat.is_some() {
+                    self.unseat(state, &task.id).await;
+                }
                 Err(error)
             }
         }
@@ -1763,7 +2029,21 @@ impl TaskService {
 
     /// Store a new task as it is given, and publish it.
     pub(crate) async fn record(&self, task: &Task) -> Result<Task, TaskError> {
-        Ok(self.store().insert(task).await?)
+        self.record_with_spec(task, None).await
+    }
+
+    /// [`record`](Self::record) with the task's work spec, stored in the
+    /// write that creates the task: whoever sees the task sees its spec.
+    pub(crate) async fn record_with_spec(
+        &self,
+        task: &Task,
+        spec: Option<&crate::orchestration::kernel::types::WorkSpec>,
+    ) -> Result<Task, TaskError> {
+        let spec = spec
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| TaskError::Store(error.into()))?;
+        Ok(self.store().insert_with_spec(task, spec.as_deref()).await?)
     }
 
     /// One `task.updated` with `task`'s current view, though nothing about
@@ -1875,6 +2155,8 @@ impl TaskService {
             }
             _ => None,
         };
+        // A Lead's own wait handed it a Bot's result: its run hears of it.
+        crate::orchestration::kernel::feed::waited(state, by, &view).await;
         Ok(Waited {
             task: view,
             stdout_tail: None,
@@ -2092,47 +2374,174 @@ impl TaskService {
         by: &TaskPrincipal,
         id: &TaskId,
     ) -> Result<TaskView, TaskError> {
+        Ok(self.cancel_stopping(state, by, id).await?.0)
+    }
+
+    /// [`Self::cancel`], with what asking its work to stop came to.
+    pub(crate) async fn cancel_stopping(
+        &self,
+        state: &AppState,
+        by: &TaskPrincipal,
+        id: &TaskId,
+    ) -> Result<(TaskView, Result<(), String>), TaskError> {
         let task = self.owned(by, id).await?;
         if task.state.is_terminal() {
-            return Ok(self.present(&task).await);
+            return Ok((self.ended_as_seen(state, by, &task).await, Ok(())));
         }
-        match &task.binding {
-            // A pane agent's delegation from an older gateway: nothing is
-            // typed into its pane; it is only marked cancelled.
-            TaskBinding::Pane { .. } if task.kind == TaskKind::Delegation => {}
-            TaskBinding::Pane { .. } => run_command::interrupt(state, &task).await,
-            TaskBinding::AgentSession { agent_id, asid } => {
-                let interrupted = match session_manager(state, agent_id, asid).await {
-                    Ok(manager) => manager
-                        .prompts()
-                        .interrupt(&AgentSessionId(asid.clone()))
-                        .await
-                        .map_err(TaskError::from),
-                    Err(error) => Err(error),
-                };
-                if let Err(error) = interrupted {
-                    tracing::warn!(task = %task.id.0, %error, "could not interrupt the agent session");
-                }
-            }
-            TaskBinding::Peer { .. } => crate::fleet::mirror::forward_cancel(state, &task).await,
-            TaskBinding::None => {}
-        }
-        let task = match self
+        // The stored state is the truth: marked first, so an agent that
+        // never answers the interrupt cannot keep the task open.
+        let cancelled = match self
             .store()
             .transition(&task.id, change(TaskState::Cancelled))
             .await
         {
-            Ok(task) => {
+            Ok(cancelled) => {
                 self.pay_revocations(state).await;
-                task
+                cancelled
             }
-            // It ended meanwhile (the interrupt finished it): that is the answer.
-            Err(error) => match self.store.get(&task.id).await? {
-                Some(ended) if ended.state.is_terminal() => ended,
-                _ => return Err(error.into()),
-            },
+            // It ended meanwhile: that is the answer, nothing to interrupt.
+            Err(error) => {
+                return match self.store.get(&task.id).await? {
+                    Some(ended) if ended.state.is_terminal() => {
+                        Ok((self.ended_as_seen(state, by, &ended).await, Ok(())))
+                    }
+                    _ => Err(error.into()),
+                }
+            }
         };
-        Ok(self.present(&task).await)
+        // Then what runs is asked to stop, bounded; a failure is owed.
+        let stopped = self.stop_work(state, &cancelled).await;
+        if let Err(error) = &stopped {
+            tracing::warn!(task = %task.id.0, %error, "a cancelled task's work was not stopped");
+        }
+        let view = self.present(&cancelled).await;
+        // A Lead that cancelled its own Bot knows how it ended: its run
+        // hears of it, as of a wait that returned it.
+        crate::orchestration::kernel::feed::waited(state, by, &view).await;
+        Ok((view, stopped))
+    }
+
+    /// A cancel that found `task` ended answers it as it ended; a Lead that
+    /// asked has read that end, as from a wait.
+    async fn ended_as_seen(&self, state: &AppState, by: &TaskPrincipal, task: &Task) -> TaskView {
+        let view = self.present(task).await;
+        crate::orchestration::kernel::feed::waited(state, by, &view).await;
+        view
+    }
+
+    /// Ask what runs for `task` to stop. An answer within
+    /// [`CANCEL_INTERRUPT_BOUND`] is the answer: an error (not "nothing to
+    /// stop", not "gone") is returned and the stop is owed. No answer by
+    /// then is no failure: the stop goes on, detached, up to [`STOP_LIMIT`],
+    /// and is owed if it fails there.
+    pub(crate) async fn stop_work(&self, state: &AppState, task: &Task) -> Result<(), String> {
+        let work = tokio::spawn({
+            let (state, task) = (state.clone(), task.clone());
+            async move {
+                let stopped = tokio::time::timeout(STOP_LIMIT, work_stopped(&state, &task))
+                    .await
+                    .unwrap_or_else(|_| Err("the stop had no answer".into()));
+                match &stopped {
+                    Ok(()) => state.tasks.stop_paid(&task.id),
+                    Err(_) => state.tasks.owe_stop(&task),
+                }
+                stopped
+            }
+        });
+        match tokio::time::timeout(CANCEL_INTERRUPT_BOUND, work).await {
+            Ok(Ok(stopped)) => stopped,
+            Ok(Err(error)) => {
+                self.owe_stop(task);
+                Err(format!("the stop did not run ({error})"))
+            }
+            Err(_) => {
+                tracing::warn!(task = %task.id.0, "a stop had no answer in time; it goes on");
+                Ok(())
+            }
+        }
+    }
+
+    fn owe_stop(&self, task: &Task) {
+        let mut owed = self.stops_owed.lock().unwrap_or_else(|e| e.into_inner());
+        owed.entry(task.id.clone())
+            .or_insert((task.seq, Instant::now()));
+    }
+
+    pub(crate) fn stop_paid(&self, id: &TaskId) {
+        let mut owed = self.stops_owed.lock().unwrap_or_else(|e| e.into_inner());
+        owed.remove(id);
+    }
+
+    /// Mirror `mirror`'s task over there is known stopped.
+    pub(crate) fn mark_stopped_there(&self, mirror: &Task) {
+        let mut stopped = self.stopped_there.lock().unwrap_or_else(|e| e.into_inner());
+        if stopped.len() >= MAX_STOPPED_THERE {
+            stopped.clear();
+        }
+        stopped.insert((mirror.id.clone(), mirror.seq));
+    }
+
+    pub(crate) fn stopped_there(&self, mirror: &Task) -> bool {
+        let stopped = self.stopped_there.lock().unwrap_or_else(|e| e.into_inner());
+        stopped.contains(&(mirror.id.clone(), mirror.seq))
+    }
+
+    /// Whether a stop of `id` is still owed.
+    pub(crate) fn stop_owed(&self, id: &TaskId) -> bool {
+        let owed = self.stops_owed.lock().unwrap_or_else(|e| e.into_inner());
+        owed.contains_key(id)
+    }
+
+    /// Try each owed stop `of` picks again, once: a task that ended is
+    /// stopped whatever happened since; an open one only while it is as it
+    /// was when the stop was owed (a turn since is not the one to stop). A
+    /// mirror is read from its computer first, and cancelled there only
+    /// while its task there is open. Given up after [`STOP_OWED_FOR`].
+    /// What still failed.
+    pub(crate) async fn retry_owed_stops(
+        &self,
+        state: &AppState,
+        of: impl Fn(&TaskId) -> bool,
+    ) -> Vec<String> {
+        let owed: Vec<(TaskId, u64, Instant)> = {
+            let owed = self.stops_owed.lock().unwrap_or_else(|e| e.into_inner());
+            owed.iter()
+                .filter(|(id, _)| of(id))
+                .map(|(id, (seq, since))| (id.clone(), *seq, *since))
+                .collect()
+        };
+        let mut failures = Vec::new();
+        for (id, seq, since) in owed {
+            let task = match self.store.get(&id).await {
+                Ok(Some(task)) => task,
+                Ok(None) => {
+                    self.stop_paid(&id);
+                    continue;
+                }
+                Err(error) => {
+                    failures.push(format!("{} ({error})", id.0));
+                    continue;
+                }
+            };
+            if since.elapsed() > STOP_OWED_FOR || (!task.state.is_terminal() && task.seq != seq) {
+                self.stop_paid(&id);
+                continue;
+            }
+            let stopped = match &task.binding {
+                TaskBinding::Peer { .. } => {
+                    crate::fleet::mirror::converge(state, &task).await;
+                    match self.stop_owed(&id) {
+                        true => Err("the computer it runs on did not take the cancel".to_owned()),
+                        false => Ok(()),
+                    }
+                }
+                _ => self.stop_work(state, &task).await,
+            };
+            if let Err(error) = stopped {
+                failures.push(format!("{} ({error})", id.0));
+            }
+        }
+        failures
     }
 
     /// Tasks `by` may see, newest first: all of them for a device or no one
@@ -2310,9 +2719,7 @@ impl TaskService {
                     .await;
                     Ok(self.present(&updated).await)
                 } else {
-                    if state.config.allow_remote_auto_approve && task.origin != TaskOrigin::Peer {
-                        let _ = manager.agent().set_auto_approve(asid, true).await;
-                    }
+                    // The session keeps the permission it was started with.
                     let reopened = if task.state.is_terminal() {
                         self.reopen_with_note(
                             &task,
@@ -2400,6 +2807,7 @@ impl TaskService {
         timeout: Duration,
         name: Option<String>,
         ready: Option<String>,
+        client_ref: Option<String>,
     ) -> Result<crate::fleet::mirror::RemoteRun, TaskError> {
         let Some(peer) = state.peers.resolve(machine).await else {
             let known = state.peers.names();
@@ -2412,9 +2820,10 @@ impl TaskService {
         let owner = by.by.clone();
         let wait_for_ready = ready.is_some();
         let started = Instant::now();
-        let mut run =
-            crate::fleet::mirror::run_command(state, by, peer, command, cwd, timeout, name, ready)
-                .await?;
+        let mut run = crate::fleet::mirror::run_command(
+            state, by, peer, command, cwd, timeout, name, ready, client_ref,
+        )
+        .await?;
         if wait_for_ready {
             if run.task.state.is_terminal() && run.exit_code.is_none() {
                 run.exit_code = run.task.exit_code;
@@ -2500,7 +2909,84 @@ impl TaskService {
                 ChildCounts::default()
             }
         };
-        self.presented(task, counts)
+        let mut view = self.presented(task, counts);
+        // The model its session runs, as far as this computer knows: the
+        // one it started the session's attempt with, or the one the
+        // computer over there reported for a mirror.
+        if view.model.is_none() {
+            view.model = match &task.binding {
+                TaskBinding::AgentSession { .. } => self
+                    .attempts(&task.id)
+                    .await
+                    .ok()
+                    .and_then(|rows| rows.into_iter().max_by_key(|row| row.n))
+                    .and_then(|row| row.model),
+                TaskBinding::Peer { model, .. } => model.clone(),
+                _ => None,
+            };
+        }
+        view
+    }
+
+    /// Mirror `id` is bound as `binding` now (what its computer reported),
+    /// republished when that changed it. An ended mirror stays as it is.
+    pub(crate) async fn mirror_rebound(&self, id: &TaskId, binding: &TaskBinding) {
+        let Ok(db) = self.sql() else {
+            return;
+        };
+        let Ok(text) = serde_json::to_string(binding) else {
+            return;
+        };
+        let task = id.0.clone();
+        let changed = db
+            .call(move |c| {
+                let tx = c.transaction()?;
+                let seq: i64 = tx.query_row(
+                    "UPDATE tasks_seq SET value = value + 1 RETURNING value",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let changed = tx.execute(
+                    "UPDATE tasks SET binding = ?2, updated_ms = ?3, seq = ?4 \
+                     WHERE id = ?1 AND binding != ?2 \
+                     AND state NOT IN ('done', 'failed', 'cancelled')",
+                    rusqlite::params![task, text, now_ms() as i64, seq],
+                )?;
+                if changed == 1 {
+                    tx.commit()?;
+                }
+                Ok(changed == 1)
+            })
+            .await;
+        if matches!(changed, Ok(true)) {
+            if let Ok(Some(task)) = self.store.get(id).await {
+                self.store().publish(&task).await;
+            }
+        }
+    }
+
+    /// Mirror `id`, which ended before its bind was written, is bound as
+    /// `binding` after all: what stops its task over there later (an owed
+    /// stop, the driver's pass) needs that task's id. Only a mirror still
+    /// unbound; its state, seq and time stay as they are.
+    pub(crate) async fn bind_ended_mirror(&self, id: &TaskId, binding: &TaskBinding) {
+        let (Ok(db), Ok(text)) = (self.sql(), serde_json::to_string(binding)) else {
+            return;
+        };
+        let task = id.0.clone();
+        let written = db
+            .call(move |c| {
+                Ok(c.execute(
+                    "UPDATE tasks SET binding = ?2 WHERE id = ?1 \
+                     AND json_extract(binding, '$.kind') = 'none' \
+                     AND state IN ('done', 'failed', 'cancelled')",
+                    rusqlite::params![task, text],
+                )?)
+            })
+            .await;
+        if let Err(error) = written {
+            tracing::warn!(task = %id.0, %error, "an ended mirror's binding was not written");
+        }
     }
 
     /// [`Self::view`] with what only the service knows: the live progress
@@ -2910,7 +3396,7 @@ impl TaskService {
     /// caller has checked the agent owns the task): done, or blocked
     /// (`waiting`), with `summary`. A task that has already ended, or is
     /// already where it would move, is answered as it stands.
-    #[allow(dead_code)] // Tests call it; `tasks.complete` calls `complete_with`.
+    #[cfg(test)] // `tasks.complete` calls `complete_with`.
     pub(crate) async fn complete(
         &self,
         id: &TaskId,
@@ -3970,6 +4456,7 @@ mod tests {
         DelegateRequest {
             computer_ids: Vec::new(),
             delivery: None,
+            spec: None,
             goal: "fix the build".into(),
             cwd: Some("/work".into()),
             agent_id: None,

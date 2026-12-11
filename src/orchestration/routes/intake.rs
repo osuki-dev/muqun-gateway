@@ -36,7 +36,10 @@ pub(super) async fn requirement(
     let body = match body {
         Ok(Json(body))
             if valid_requirement(&body.text)
-                && body.client_ref.as_deref().is_none_or(valid_name) =>
+                && body
+                    .client_ref
+                    .as_deref()
+                    .is_none_or(|r| valid_name(r) && !kernel::store::is_reserved_ref(r)) =>
         {
             body
         }
@@ -76,7 +79,7 @@ pub(super) async fn submit_requirement(
     )
     .await
     {
-        Ok(submitted) => view(state, &submitted.run.id).await,
+        Ok(run) => view(state, &run.id).await,
         Err(KernelError::NotFound) => Err(run_not_found()),
         Err(KernelError::Refused(code)) => {
             let Json(run) = view(state, &run.id).await?;
@@ -98,9 +101,33 @@ pub(super) async fn submit_requirement(
     }
 }
 
-/// Whether the Lead's session is in a turn now, so a requirement waits for
-/// the turn's end or steers it. Unknown counts as idle.
+/// Whether the Lead is in a turn now, so a requirement steers it: its task
+/// is working (whichever attempt's session runs it), or its session says it
+/// is busy. Unknown counts as idle.
 async fn lead_busy(state: &AppState, run: &Run) -> bool {
+    let lead = run
+        .state
+        .lead_task_id
+        .clone()
+        .or_else(|| run.task_id.clone());
+    if let Some(lead) = lead {
+        let task = state
+            .tasks
+            .task(&crate::tasks::domain::TaskId(lead))
+            .await
+            .ok()
+            .flatten();
+        if task.is_some_and(|task| {
+            matches!(
+                task.state,
+                crate::tasks::domain::TaskState::Queued
+                    | crate::tasks::domain::TaskState::Dispatching
+                    | crate::tasks::domain::TaskState::Working
+            )
+        }) {
+            return true;
+        }
+    }
     let Some(asid) = run.state.coder_asid.as_deref() else {
         return false;
     };

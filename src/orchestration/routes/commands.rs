@@ -45,33 +45,39 @@ struct RetryBody {
     client_ref: Option<String>,
 }
 
+/// A body that carries only a `client_ref`.
 #[derive(Deserialize, Default)]
-struct SkipBody {
+pub(super) struct RefBody {
     #[serde(default)]
-    client_ref: Option<String>,
+    pub(super) client_ref: Option<String>,
 }
 
 fn invalid(message: &str) -> (StatusCode, Json<Value>) {
     api_error(StatusCode::BAD_REQUEST, "invalid_request", message)
 }
 
-/// A JSON body; an empty one is the default.
-fn body<T: DeserializeOwned + Default>(bytes: &Bytes) -> ApiResult<T> {
+/// A JSON body; an empty one, or `null`, is the default.
+pub(super) fn body<T: DeserializeOwned + Default>(bytes: &Bytes) -> ApiResult<T> {
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok(T::default());
     }
-    serde_json::from_slice(bytes).map_err(|_| invalid("The request body is not valid"))
+    serde_json::from_slice::<Option<T>>(bytes)
+        .map(Option::unwrap_or_default)
+        .map_err(|_| invalid("The request body is not valid"))
 }
 
 /// A device's `client_ref`. The kernel's own references are refused, so a
 /// device can never take the place of an action's outcome.
-fn client_ref(value: Option<String>) -> ApiResult<Option<String>> {
+pub(super) fn client_ref(value: Option<String>) -> ApiResult<Option<String>> {
     let value = value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    if value.as_deref().is_some_and(kernel::store::is_reserved_ref) {
+        return Err(invalid("client_ref may not start with action: or start:"));
+    }
     if value
         .as_deref()
-        .is_some_and(|s| s.starts_with(kernel::store::RESERVED_REF))
+        .is_some_and(|r| !crate::tasks::service::valid_name(r))
     {
-        return Err(invalid("client_ref may not start with action:"));
+        return Err(invalid("client_ref is too long"));
     }
     Ok(value)
 }
@@ -83,44 +89,15 @@ async fn read_run(state: &AppState, id: &str) -> ApiResult<Run> {
         .ok_or_else(run_not_found)
 }
 
-/// One fingerprint over every repository of the run's workspace, or `None`
-/// when it has none.
-async fn workspace_fingerprint(run: &Run) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    let (cwd, goal) = (run.request.cwd.clone(), run.request.goal.clone());
-    let prints = tokio::task::spawn_blocking(move || {
-        crate::orchestration::capture_worktree_fingerprints(&cwd, &goal)
-    })
-    .await
-    .ok()?;
-    if prints.is_empty() {
-        return None;
-    }
-    let mut hasher = Sha256::new();
-    for (repo, print) in &prints {
-        hasher.update(repo.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(print.as_bytes());
-        hasher.update(b"\n");
-    }
-    Some(
-        hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect(),
-    )
-}
-
 /// Submit `input` and answer the run view, or the C4 refusal.
-async fn command(
+pub(super) async fn command(
     state: &AppState,
     id: &str,
     input: Input,
     client_ref: Option<String>,
 ) -> ApiResult<Json<Value>> {
     match kernel::submit(state, id, input, client_ref).await {
-        Ok(submitted) => Ok(Json(observe(state, &submitted.run).await)),
+        Ok(run) => Ok(Json(observe(state, &run).await)),
         Err(KernelError::Refused(code)) => {
             let run = read_run(state, id).await?;
             let view = observe(state, &run).await;
@@ -156,7 +133,7 @@ pub(super) async fn pause(
         .mode
         .ok_or_else(|| invalid("mode is after_turn or freeze"))?;
     let run = read_run(&state, &id).await?;
-    let fingerprint = workspace_fingerprint(&run).await;
+    let fingerprint = kernel::feed::fingerprint_of(&state, &run).await;
     let input = Input::Pause { mode, fingerprint };
     command(&state, &id, input, client_ref(request.client_ref)?).await
 }
@@ -171,11 +148,12 @@ pub(super) async fn resume(
     require_device(&state, &headers)?;
     let request: ResumeBody = body(&bytes)?;
     let run = read_run(&state, &id).await?;
+    // A version unknown at the pause or now counts as changed.
     let workspace_changed = match &run.state.hold {
-        Hold::Paused {
-            fingerprint: Some(then),
-            ..
-        } => workspace_fingerprint(&run).await.as_deref() != Some(then.as_str()),
+        Hold::Paused { fingerprint, .. } => {
+            let now = kernel::feed::fingerprint_of(&state, &run).await;
+            fingerprint.is_none() || now.is_none() || now != *fingerprint
+        }
         _ => false,
     };
     let input = Input::Resume {
@@ -210,7 +188,7 @@ pub(super) async fn skip_item(
     bytes: Bytes,
 ) -> ApiResult<Json<Value>> {
     require_device(&state, &headers)?;
-    let request: SkipBody = body(&bytes)?;
+    let request: RefBody = body(&bytes)?;
     command(
         &state,
         &id,

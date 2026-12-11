@@ -79,8 +79,9 @@ impl Standing {
 /// - a run credential (`caller`) names its run and role;
 /// - else the caller's own task (`parent_task_id`, else the task most
 ///   recently bound to the calling session `caller_asid`) filed under a run.
-///   A finished run whose caller task has ended too no longer claims it: the
-///   session is someone's ordinary session again (or a newer run's Lead);
+///   A finished run no longer claims a caller whose task has ended, nor its
+///   Lead's session once the person prompted it after the end: the session
+///   is someone's ordinary session again (or a newer run's Lead);
 /// - else a run not finished whose Lead session is `caller_asid` (or whose
 ///   root task is `parent_task_id`).
 pub(crate) async fn standing(
@@ -105,8 +106,14 @@ pub(crate) async fn standing(
         if let Ok(Some(run_id)) = state.tasks.run_of(&task.id).await {
             if let Ok(Some(run)) = store::read(&state.db, run_id).await {
                 let open = OPEN_STATES.contains(&task.state);
-                if !attention::finished(&run) || open {
-                    let lead = is_lead(&run, &task.id.0, caller_asid);
+                let lead = is_lead(&run, &task.id.0, caller_asid);
+                // A finished run's Lead session is held to it until the
+                // person prompts it again: a turn live at the end, or one
+                // the gateway started since, never starts a Bot.
+                if !attention::finished(&run)
+                    || (open && !lead)
+                    || (lead && !person_prompted_since(state, &run, &task))
+                {
                     return Some(Standing { run, lead });
                 }
             }
@@ -118,6 +125,39 @@ pub(crate) async fn standing(
         .flatten()
         .filter(|run| !attention::finished(run))?;
     Some(Standing { run, lead: true })
+}
+
+/// The Lead task of run `run_id` and its agent, when that task works in
+/// session `asid`.
+pub(crate) async fn lead_in_session(
+    state: &AppState,
+    run_id: &str,
+    asid: &str,
+) -> Option<(TaskId, String)> {
+    let run = store::read(&state.db, run_id.to_owned()).await.ok()??;
+    let lead = TaskId(run.task_id?);
+    let task = state.tasks.task(&lead).await.ok()??;
+    match task.binding {
+        crate::tasks::domain::TaskBinding::AgentSession {
+            agent_id,
+            asid: bound,
+        } if bound == asid => Some((lead, agent_id)),
+        _ => None,
+    }
+}
+
+/// Whether the person sent the session of task `task` a prompt after run
+/// `run` ended (a run stored before its end was recorded: after the task's
+/// last change). `false` when that cannot be told.
+fn person_prompted_since(state: &AppState, run: &Run, task: &crate::tasks::domain::Task) -> bool {
+    let crate::tasks::domain::TaskBinding::AgentSession { asid, .. } = &task.binding else {
+        return false;
+    };
+    let ended = run.state.ended_ms.unwrap_or(task.updated_ms);
+    state
+        .tasks
+        .person_prompt_ms(asid)
+        .is_some_and(|at| at > ended)
 }
 
 /// The task the caller works on: `parent_task_id`, else the task most
@@ -776,7 +816,8 @@ pub(crate) mod test_runs {
             .await
             .unwrap();
         let mut run_state: RunState = run.state.clone();
-        run_state.mao_phase = setup.phase.into();
+        run_state.mao_phase =
+            crate::orchestration::Phase::named(setup.phase).expect("a known phase");
         run_state.coder_asid = setup.lead_asid.map(str::to_owned);
         if setup.frozen {
             run_state.hold = Hold::Paused {
@@ -838,7 +879,7 @@ mod worker_pool_defaults_tests {
             auto_failover: None,
             auto_review: Some(false),
         };
-        let state = RunState::for_request(&req);
+        let state = RunState::for_request(&req, Default::default());
         Run {
             id: "run-1".into(),
             owner: "owner".into(),

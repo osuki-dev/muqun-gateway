@@ -245,8 +245,14 @@ impl UiState {
         self.echo_rev += 1;
     }
 
-    /// The gateway answered submit `token`. `false` when no echo waits on it.
+    /// The gateway answered submit `token`: the composer that sent it (on
+    /// whichever computer) may send again, and its echo says how it went.
+    /// `false` when no echo waits on it.
     pub fn echo_submitted(&mut self, token: u64, ok: bool) -> bool {
+        self.pending_submit.take_if(|(p, _)| *p == token);
+        for data in self.computer_data.values_mut() {
+            data.pending_submit.take_if(|(p, _)| *p == token);
+        }
         if !self.echo_tokens.remove(&token) {
             return false;
         }

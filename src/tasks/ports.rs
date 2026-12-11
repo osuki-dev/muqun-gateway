@@ -18,6 +18,15 @@ pub(crate) trait TaskStore: Send + Sync {
     }
     /// Assigns `seq` and appends the creation event.
     fn insert<'a>(&'a self, task: &'a Task) -> TaskFuture<'a, Task>;
+    /// [`insert`](Self::insert), with the task's work spec (JSON) stored in
+    /// the same write. A store without a spec column keeps none.
+    fn insert_with_spec<'a>(
+        &'a self,
+        task: &'a Task,
+        _spec: Option<&'a str>,
+    ) -> TaskFuture<'a, Task> {
+        self.insert(task)
+    }
     fn get<'a>(&'a self, id: &'a TaskId) -> TaskFuture<'a, Option<Task>>;
     /// The cwd of the most recently created device task, if it has one.
     fn latest_device_cwd<'a>(&'a self, device: &'a TaskPrincipal)
@@ -99,6 +108,10 @@ pub(crate) trait TaskStore: Send + Sync {
     /// move into a reported state, even the same one again, is told anew.
     fn mark_told<'a>(&'a self, _task: &'a Task, _at_ms: u64) -> TaskFuture<'a, ()> {
         Box::pin(async { Ok(()) })
+    }
+    /// Whether `task` as it is now (at its `seq`) has been told.
+    fn is_told<'a>(&'a self, _task: &'a Task) -> TaskFuture<'a, bool> {
+        Box::pin(async { Ok(false) })
     }
 }
 

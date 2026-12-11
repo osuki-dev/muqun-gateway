@@ -198,6 +198,27 @@ pub struct MaoSubtaskView {
     pub updated_ms: u64,
 }
 
+impl MaoSubtaskView {
+    /// The agent this Bot item names; `None` when it names none (its
+    /// delegation failed before a session existed).
+    pub fn agent(&self) -> Option<&str> {
+        self.agent_id.as_deref().filter(|a| !a.is_empty())
+    }
+}
+
+/// What a run's Bot is called on its chip: its computer, else the agent it
+/// names, else just a Bot -- never an agent it does not name.
+pub fn bot_name(s: &UiState, sub: &MaoSubtaskView) -> String {
+    match (
+        sub.machine.as_deref().filter(|m| !m.is_empty()),
+        sub.agent(),
+    ) {
+        (Some(m), _) => format!("@{}", s.computer_short_name(m)),
+        (None, Some(agent)) => s.agent_name(agent),
+        (None, None) => tr(s.cfg.general.language, "Bot"),
+    }
+}
+
 /// The gateway's one-line account of a run (`attention` in its view): what is
 /// happening, whether it needs the user, and what the user may do now.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -663,7 +684,10 @@ impl View {
                 }
             }
         };
-        for run in &self.runs {
+        // A run that is not working (finished, failed, cancelled, waiting
+        // for the person) streams nothing: watching it would only make the
+        // re-reads load its sessions on the gateway.
+        for run in self.runs.iter().filter(|run| run.is_active()) {
             push_id(&run.coder_asid);
             if let Some(ref rev) = run.reviewer_asid {
                 push_id(rev);

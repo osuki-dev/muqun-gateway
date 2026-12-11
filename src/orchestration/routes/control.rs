@@ -1,22 +1,23 @@
+use crate::orchestration::Phase;
 use axum::{
+    body::Bytes,
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     Json,
 };
-use futures::future::FutureExt;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
+use super::commands::{body, client_ref, command, RefBody};
 use super::tasks_view::{load_orchestration_tasks, run_tasks_to_stop};
-use super::write::{spawn_write, write_run};
-use super::{agent_asid, internal, render, run_not_found, view};
-use crate::orchestration::{concise_excerpt, store, PipelineStep, Run};
-use crate::tasks::{
-    domain::{
-        now_ms, ForwardingContext, PrincipalKind, Requested, TaskId, TaskOrigin, TaskPrincipal,
-    },
-    service::{DelegateRequest, Delivery},
+use super::{internal, present, run_not_found};
+use crate::orchestration::kernel::{
+    self, decide,
+    types::{Input, ItemStatus, Role},
+    KernelError,
 };
+use crate::orchestration::{store, Run};
+use crate::tasks::domain::{PrincipalKind, TaskBinding, TaskId, TaskPrincipal};
 use crate::{require_device, ApiResult, AppState};
 
 #[derive(Deserialize, Default)]
@@ -25,6 +26,8 @@ pub(super) struct ReworkBody {
     feedback: Option<String>,
     #[serde(default)]
     selected_findings: Option<Vec<usize>>,
+    #[serde(default)]
+    client_ref: Option<String>,
 }
 
 pub(super) fn format_findings_for_rework(findings: &[super::ReviewFinding]) -> String {
@@ -47,175 +50,111 @@ pub(super) fn format_findings_for_rework(findings: &[super::ReviewFinding]) -> S
     format!("\n\nStructured findings to fix:\n{items}")
 }
 
+/// `POST /api/orchestrations/{id}/approve`: through the kernel.
 pub(super) async fn approve(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    bytes: Bytes,
 ) -> ApiResult<Json<Value>> {
     require_device(&state, &headers)?;
-    let (run, _) = write_run(
-        &state,
-        &id,
-        "approved",
-        Box::new(move |run: &mut Run| {
-            async move {
-                run.state.accepted = true;
-                run.state.mao_phase = "approved".into();
-                run.state.verdict = Some("approved".into());
-                run.state.steps.push(PipelineStep {
-                    kind: "verdict".into(),
-                    round: run.state.round,
-                    title: "Accepted manually".into(),
-                    detail: "Approved via control API".into(),
-                    status: "completed".into(),
-                    asid: None,
-                    task_id: None,
-                    time_ms: now_ms(),
-                });
-                Ok(())
-            }
-            .boxed()
-        }),
-    )
-    .await?;
-    view(&state, &run.id).await
+    let request: RefBody = body(&bytes)?;
+    let client_ref = client_ref(request.client_ref)?;
+    let run = store::read(&state.db, id.clone())
+        .await
+        .map_err(internal)?
+        .ok_or_else(run_not_found)?;
+    // Nothing here can stop a Lead's turn on another computer: approving
+    // would leave it editing a finished run's workspace. Answered early
+    // here; the kernel judges it again under the run's lock.
+    let leads_elsewhere = leads_elsewhere(&state, &run).await;
+    let working_elsewhere =
+        run.state.items.iter().any(|item| {
+            item.status == ItemStatus::Running && leads_elsewhere.contains(&item.task_id)
+        });
+    if working_elsewhere {
+        let view = observe(&state, &run).await;
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "code": decide::LEAD_ELSEWHERE,
+                "error": {
+                    "code": decide::LEAD_ELSEWHERE,
+                    "message": "The Lead is still working on another computer. Stop the run, or wait for the Lead to finish and approve then",
+                },
+                "run": view,
+            })),
+        ));
+    }
+    command(&state, &id, Input::Approve { leads_elsewhere }, client_ref).await
 }
 
+/// The Lead tasks of `run` on another computer: bound to one, or pinned to
+/// a computer that is not this one (`"self"`, this computer's id or its
+/// label name this one).
+async fn leads_elsewhere(state: &AppState, run: &Run) -> Vec<String> {
+    let mut elsewhere = Vec::new();
+    for item in &run.state.items {
+        if item.role != Role::Lead {
+            continue;
+        }
+        let machine = item
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.machine.as_deref());
+        let bound_there = matches!(
+            state.tasks.task(&TaskId(item.task_id.clone())).await,
+            Ok(Some(task)) if matches!(task.binding, TaskBinding::Peer { .. })
+        );
+        if bound_there || !crate::orchestration::candidates::is_self_machine(state, machine) {
+            elsewhere.push(item.task_id.clone());
+        }
+    }
+    elsewhere
+}
+
+/// `POST /api/orchestrations/{id}/rework`: through the kernel, which sends
+/// the feedback (and the findings chosen) to the Lead.
 pub(super) async fn rework(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    body: Option<Json<Option<ReworkBody>>>,
+    bytes: Bytes,
 ) -> ApiResult<Json<Value>> {
-    let owner = require_device(&state, &headers)?;
-    let body_state = state.clone();
-    let (run, _) = write_run(
-        &state,
-        &id,
-        "rework_started",
-        Box::new(move |run: &mut Run| {
-            async move {
-                let state = body_state;
-        let next_round = run.state.round.saturating_add(1);
-        if next_round > run.state.max_rounds {
-            run.state.max_rounds = next_round;
-        }
-        run.state.round = next_round;
-        run.state.mao_phase = "coding".into();
-        run.state.accepted = false;
-
-        let rework_body = body.and_then(|Json(b)| b).unwrap_or_default();
-        let feedback = rework_body
-            .feedback
-            .or_else(|| run.state.review_summary.clone())
-            .unwrap_or_else(|| "Continue improving based on review findings.".into());
-        let chosen_findings: Vec<super::ReviewFinding> = match rework_body.selected_findings {
-            Some(indices) => indices
+    require_device(&state, &headers)?;
+    let body: ReworkBody = body(&bytes)?;
+    let client_ref = client_ref(body.client_ref)?;
+    let run = store::read(&state.db, id.clone())
+        .await
+        .map_err(internal)?
+        .ok_or_else(run_not_found)?;
+    // A pick, even of none, replaces the review's own list; the whole list
+    // is sent only when every finding picked is gone (the list changed).
+    let (chosen, picked): (Vec<super::ReviewFinding>, bool) = match body.selected_findings {
+        Some(indices) => {
+            let asked = !indices.is_empty();
+            let chosen: Vec<_> = indices
                 .into_iter()
                 .filter_map(|i| run.state.findings.get(i).cloned())
-                .collect(),
-            None => run.state.findings.clone(),
-        };
-        let issues_block = format_findings_for_rework(&chosen_findings);
-        let rework_goal = format!(
-            "[Shepherd Manual Rework · Round {next_round}/{}]\n\nGoal:\n{}\n\nFeedback:\n{feedback}{issues_block}",
-            run.state.max_rounds, run.request.goal
-        );
-        let by = Requested {
-            forwarding: ForwardingContext::Unknown,
-            by: TaskPrincipal {
-                kind: PrincipalKind::Device,
-                id: owner,
-            },
-            origin: TaskOrigin::Device,
-            parent: run.task_id.clone().map(TaskId),
-            name: None,
-            server_id: None,
-        };
-        let active_coder = run.effective_coder();
-        let make_rework_req = |suffix: &str| DelegateRequest {
-            goal: rework_goal.clone(),
-            cwd: Some(run.request.cwd.clone()),
-            agent_id: Some(active_coder.agent.clone()),
-            model: active_coder.model.clone(),
-            variant: active_coder.variant.clone(),
-            client_ref: Some(format!("{}:rework:{next_round}{suffix}", run.task_ref())),
-            label: Some(format!("Rework #{next_round}")),
-            delivery: Some(Delivery::Session),
-            computer_ids: run.request.computer_ids.clone(),
-            mode: run.request.mode.clone(),
-            machine: active_coder
-                .machine
-                .clone()
-                .or_else(|| run.request.machine.clone()),
-            mentions: run.request.mentions.clone(),
-            session_id: None,
-            attachments: vec![],
-        };
-        let mut delegated = state
-            .tasks
-            .delegate_in_session(
-                &state,
-                by.clone(),
-                make_rework_req(""),
-                run.state.coder_asid.as_deref(),
-                Some(&format!("Shepherd Rework #{next_round}")),
-                run.request.auto_approve.unwrap_or(true),
-                None,
-            )
-            .await;
-        if delegated.is_err() && run.state.coder_asid.is_some() {
-            // Previous lead session may have disappeared across a restart; retry cleanly in a fresh session.
-            delegated = state
-                .tasks
-                .delegate_in_session(
-                    &state,
-                    by,
-                    make_rework_req(":fresh"),
-                    None,
-                    Some(&format!("Shepherd Rework #{next_round}")),
-                    run.request.auto_approve.unwrap_or(true),
-                    None,
-                )
-                .await;
+                .collect();
+            let picked = !asked || !chosen.is_empty();
+            (chosen, picked)
         }
-        let rework_tid = match &delegated {
-            Ok(task) => {
-                if let Some((_, asid)) = agent_asid(&task.binding) {
-                    run.state.coder_asid = Some(asid);
-                }
-                Some(task.task_id.clone())
-            }
-            Err(error) => {
-                run.state.mao_phase = "failed".into();
-                run.state.review_summary = Some(format!("Rework dispatch failed: {error}"));
-                None
-            }
-        };
-        run.state.steps.push(PipelineStep {
-            kind: "rework".into(),
-            round: next_round,
-            title: format!("Rework #{next_round} · {}", active_coder.agent),
-            detail: match &delegated {
-                Ok(_) => concise_excerpt(&feedback, 220),
-                Err(error) => error.to_string(),
-            },
-            status: if delegated.is_ok() {
-                "running".into()
-            } else {
-                "failed".into()
-            },
-            asid: run.state.coder_asid.clone(),
-            task_id: rework_tid,
-            time_ms: now_ms(),
-        });
-        Ok(())
-            }
-            .boxed()
-        }),
+        None => (Vec::new(), false),
+    };
+    let mut feedback = body.feedback.unwrap_or_default();
+    feedback.push_str(&format_findings_for_rework(&chosen));
+    let feedback = Some(feedback.trim().to_owned()).filter(|f| !f.is_empty());
+    command(
+        &state,
+        &id,
+        Input::Rework {
+            feedback,
+            chosen: picked,
+        },
+        client_ref,
     )
-    .await?;
-    view(&state, &run.id).await
+    .await
 }
 
 /// How long `cancel` waits for its state change before answering 202.
@@ -225,15 +164,14 @@ const CANCEL_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 #[cfg(test)]
 const CANCEL_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// How long `stop_run_tasks` waits for the run's task tree before stopping
-/// only the tasks the run record names.
+/// How long `stop_run_tasks` waits for the run's tasks before stopping only
+/// the tasks the run record names.
 const STOP_TREE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Stop the run's root, reviewer and advisor tasks, every task a step
-/// recorded (a coder rework task is tracked only there), and every unsettled
-/// task of the run (`run_tasks_to_stop`: the root's tree and the tasks the
-/// Lead started). A tree that cannot be read in time leaves the named
-/// tasks. Stopping a task that has already settled, or is unknown, is a no-op.
+/// recorded, and every unsettled task filed under the run. Tasks that cannot
+/// be read in time leave the named ones. Stopping a task that has already
+/// settled, or is unknown, is a no-op.
 async fn stop_run_tasks(state: &AppState, by: &TaskPrincipal, run: &Run) {
     let mut ids: Vec<String> = [
         run.task_id.as_ref(),
@@ -250,24 +188,34 @@ async fn stop_run_tasks(state: &AppState, by: &TaskPrincipal, run: &Run) {
     )
     .cloned()
     .collect();
-    if let Some(root) = run.task_id.as_deref() {
-        let tree = tokio::time::timeout(STOP_TREE_WAIT, run_tasks_to_stop(state, run, root)).await;
-        match tree {
-            Ok(Ok(found)) => ids.extend(found),
-            Ok(Err(error)) => {
-                tracing::warn!(run = %run.id, %error, "run task tree unreadable; stopping the named tasks")
-            }
-            Err(_) => {
-                tracing::warn!(run = %run.id, "run task tree read timed out; stopping the named tasks")
-            }
+    match tokio::time::timeout(STOP_TREE_WAIT, run_tasks_to_stop(state, run)).await {
+        Ok(Ok(found)) => ids.extend(found),
+        Ok(Err(error)) => {
+            tracing::warn!(run = %run.id, %error, "run tasks unreadable; stopping the named tasks")
         }
+        Err(_) => {
+            tracing::warn!(run = %run.id, "run tasks read timed out; stopping the named tasks")
+        }
+    }
+    // The Lead first, alone: once it reads Cancelled, no Bot's end is told
+    // to it as a new turn.
+    if let Some(lead) = run.task_id.clone() {
+        ids.retain(|id| *id != lead);
+        let _ = state.tasks.cancel(state, by, &TaskId(lead)).await;
     }
     ids.sort();
     ids.dedup();
-    for id in ids {
-        let _ = state.tasks.cancel(state, by, &TaskId(id)).await;
-    }
+    // Several at once, as the close does: a hung agent holds up only its own.
+    use futures::stream::{self, StreamExt};
+    stream::iter(ids)
+        .map(|id| async move { state.tasks.cancel(state, by, &TaskId(id)).await })
+        .buffer_unordered(STOP_CONCURRENCY)
+        .for_each(|_| async {})
+        .await;
 }
+
+/// How many of a run's tasks the route's own stop cancels at once.
+const STOP_CONCURRENCY: usize = 8;
 
 /// The run as stored, with its task tree, without the lock and without a pass.
 pub(in crate::orchestration) async fn observe(state: &AppState, run: &Run) -> Value {
@@ -277,7 +225,7 @@ pub(in crate::orchestration) async fn observe(state: &AppState, run: &Run) -> Va
             .unwrap_or_default(),
         None => Vec::new(),
     };
-    render(run, &tasks)
+    present(state, run, &tasks).await
 }
 
 /// Cancel stays the way out of a run that is stuck: it stops the run's tasks
@@ -288,8 +236,11 @@ pub(super) async fn cancel(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    bytes: Bytes,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let caller = require_device(&state, &headers)?;
+    let request: RefBody = body(&bytes)?;
+    let client_ref = client_ref(request.client_ref)?;
     let seen = store::read(&state.db, id.clone())
         .await
         .map_err(internal)?
@@ -299,61 +250,39 @@ pub(super) async fn cancel(
         id: caller,
     };
     // A run that has finished stays as it ended: a cancel from an older
-    // screen changes nothing and stops nothing.
-    if super::attention::finished(&seen) {
+    // screen changes nothing and stops nothing. A failed one may still have
+    // work open, and is stopped.
+    if super::attention::finished(&seen) && seen.state.mao_phase != Phase::Failed {
         return Ok((StatusCode::OK, Json(observe(&state, &seen).await)));
     }
     stop_run_tasks(&state, &principal, &seen).await;
-    let body_state = state.clone();
-    let queued = spawn_write(
-        &state,
-        &id,
-        None,
-        "cancelled",
-        Box::new(move |run: &mut Run| {
-            async move {
-                let state = body_state;
-                // Nor does one that finished between this request and its
-                // turn (an approval landing first stands).
-                if super::attention::finished(run) {
-                    return Ok(());
-                }
-                run.state.mao_phase = "cancelled".into();
-                run.state.accepted = false;
-                for step in &mut run.state.steps {
-                    if step.status == "running" {
-                        step.status = "cancelled".into();
-                    }
-                }
-                run.state.steps.push(PipelineStep {
-                    kind: "system".into(),
-                    round: run.state.round,
-                    title: "Stopped".into(),
-                    detail: "Cancelled via control API".into(),
-                    status: "cancelled".into(),
-                    asid: None,
-                    task_id: None,
-                    time_ms: now_ms(),
-                });
-                // Tasks a pass started since the first stop.
-                stop_run_tasks(&state, &principal, run).await;
-                run.state.advisor_task_id = None;
-                Ok(())
-            }
-            .boxed()
-        }),
-    );
-    match tokio::time::timeout(CANCEL_WAIT, queued).await {
-        Ok(written) => {
-            let (run, _) = written.map_err(internal)??;
+    // The kernel stops the run, and its `CancelTasks` stops every task
+    // filed under it, read when it runs (what started since).
+    let submitted = tokio::time::timeout(
+        CANCEL_WAIT,
+        kernel::submit(&state, &id, Input::Cancel, client_ref),
+    )
+    .await;
+    match submitted {
+        Ok(Ok(run)) => Ok((StatusCode::OK, Json(observe(&state, &run).await))),
+        Ok(Err(KernelError::NotFound)) => Err(run_not_found()),
+        Ok(Err(KernelError::Store(error))) => Err(internal(error)),
+        // Refused: it finished meanwhile (an approval landing first
+        // stands); or not taken in time: it still lands.
+        Ok(Err(KernelError::Refused(_))) => {
+            let run = read(&state, &id).await?;
             Ok((StatusCode::OK, Json(observe(&state, &run).await)))
         }
-        Err(_) => {
-            let run = store::read(&state.db, id)
-                .await
-                .map_err(internal)?
-                .ok_or_else(run_not_found)?;
+        Ok(Err(KernelError::Unavailable)) | Err(_) => {
+            let run = read(&state, &id).await?;
             Ok((StatusCode::ACCEPTED, Json(observe(&state, &run).await)))
         }
     }
+}
+
+async fn read(state: &AppState, id: &str) -> ApiResult<Run> {
+    store::read(&state.db, id.to_owned())
+        .await
+        .map_err(internal)?
+        .ok_or_else(run_not_found)
 }

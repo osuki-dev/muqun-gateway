@@ -13,6 +13,7 @@ use super::super::kernel::types::{
 };
 use super::super::{ReviewerSpec, Run, RunState};
 use super::{failed_step, request, task_view};
+use crate::orchestration::Phase;
 use crate::tasks::domain::TaskState;
 
 fn spec(agent: &str) -> ReviewerSpec {
@@ -68,6 +69,7 @@ fn settled(task_id: &str, state: &str) -> Input {
         summary: None,
         result: None,
         turn: None,
+        fingerprint: None,
     }
 }
 
@@ -82,6 +84,7 @@ fn verified(exit_code: i32) -> ActionOutcome {
     ActionOutcome::Verified {
         exit_code,
         fingerprint: Some("fp".into()),
+        changed: false,
         task_id: "t_cmd".into(),
     }
 }
@@ -118,6 +121,7 @@ fn sends_to(decision: &Decision, task_id: &str) -> Vec<(String, SendMode)> {
                 task_id: to,
                 text,
                 mode,
+                ..
             } if to == task_id => Some((text, mode)),
             _ => None,
         })
@@ -197,7 +201,7 @@ fn freeze_interrupts_every_running_item_and_keeps_them_open() {
         &next.hold,
         Hold::Paused { mode: PauseMode::Freeze, at_ms: 100, fingerprint: Some(fp), .. } if fp == "fp"
     ));
-    assert_eq!(next.mao_phase, "coding");
+    assert_eq!(next.mao_phase, Phase::Coding);
     assert_eq!(code_of(next), "frozen");
 }
 
@@ -428,6 +432,7 @@ fn a_takeover_reverifies_before_the_next_attempt() {
             spec: spec("next"),
             takeover: true,
             note: None,
+            told: vec![],
         }]
     );
     let bot = find(&started.state, "bot");
@@ -483,6 +488,23 @@ fn the_strong_tier_waits_for_quota_instead_of_using_a_fast_model() {
     let shown = attention(&as_run(waiting.state.clone()), &[]);
     assert_eq!(shown.code, "waiting_quota");
     assert_eq!(shown.params.resets_at_ms, Some(5_000));
+}
+
+#[test]
+fn a_lead_working_on_another_computer_is_not_taken_over_here_and_the_person_is_asked() {
+    let ended = decide(
+        &running_run(),
+        &Input::AttemptEnded {
+            task_id: "lead".into(),
+            n: 1,
+            end: AttemptEnd::Quota { resets_at_ms: None },
+        },
+        10,
+    );
+    let pick = key_of(&ended, |a| matches!(a, Action::PickCandidate { .. }));
+    let answered = decide(&ended.state, &done(&pick, ActionOutcome::Elsewhere {}), 20);
+    assert!(answered.actions.is_empty(), "{:?}", answered.actions);
+    assert_eq!(code_of(&answered.state), "quota_exhausted");
 }
 
 #[test]
@@ -788,12 +810,12 @@ fn verification_failure_never_reaches_done() {
     let mut key = "verify/final/0".to_owned();
     for round in 0..3u64 {
         let failed = decide(&state, &done(&key, verified(101)), 100 + round * 10);
-        assert_ne!(failed.state.mao_phase, "approved");
+        assert_ne!(failed.state.mao_phase, Phase::Approved);
         if round < 2 {
             assert_eq!(sends_to(&failed, "lead").len(), 1, "{:?}", failed.actions);
             // The Lead's next turn ends: the failed command runs again.
             let again = decide(&failed.state, &settled("lead", "done"), 105 + round * 10);
-            assert_ne!(again.state.mao_phase, "approved");
+            assert_ne!(again.state.mao_phase, Phase::Approved);
             assert_eq!(again.state.gates.verification, GateStatus::Running);
             key = key_of(
                 &again,
@@ -820,7 +842,7 @@ fn no_verify_command_finishes_unverified() {
         .iter()
         .all(|p| !matches!(p.action, Action::RunVerify { .. })));
     assert_eq!(decision.state.gates.verification, GateStatus::Unverified);
-    assert_eq!(decision.state.mao_phase, "approved");
+    assert_eq!(decision.state.mao_phase, Phase::Approved);
     let shown = attention(&as_run(decision.state), &[]);
     assert_eq!((shown.state, shown.code), ("done", "completed_unverified"));
 }
@@ -864,12 +886,13 @@ fn review_changes_go_back_to_the_author_then_to_the_person() {
             ..Default::default()
         }),
         turn: None,
+        fingerprint: None,
     };
     let first = decide(&state, &changes, 10);
     let to_lead = sends_to(&first, "lead");
     assert_eq!(to_lead.len(), 1, "{:?}", first.actions);
     assert_eq!(first.state.gates.review, GateStatus::Pending);
-    assert_ne!(first.state.mao_phase, "approved");
+    assert_ne!(first.state.mao_phase, Phase::Approved);
 
     state.gates.review_rounds = 2;
     let second = decide(&state, &changes, 20);
@@ -886,6 +909,7 @@ fn review_changes_go_back_to_the_author_then_to_the_person() {
         &second.state,
         &Input::Rework {
             feedback: Some("Handle it in the parser".into()),
+            chosen: false,
         },
         30,
     );
@@ -905,14 +929,14 @@ fn a_run_without_auto_review_or_reviewer_finishes_after_its_lead() {
         ..Default::default()
     };
     let decision = decide(&state, &settled("lead", "idle_unconfirmed"), 10);
-    assert_eq!(decision.state.mao_phase, "approved");
+    assert_eq!(decision.state.mao_phase, Phase::Approved);
     assert_eq!(attention(&as_run(decision.state), &[]).state, "done");
 }
 
 #[test]
 fn cancel_stops_every_task_of_the_run_once() {
     let decision = decide(&running_run(), &Input::Cancel, 10);
-    assert_eq!(decision.state.mao_phase, "cancelled");
+    assert_eq!(decision.state.mao_phase, Phase::Cancelled);
     assert_eq!(
         actions(&decision),
         vec![Action::CancelTasks {
@@ -950,12 +974,12 @@ fn commands_outside_the_offered_actions_are_refused() {
         agent: None,
     };
     let done_run = RunState {
-        mao_phase: "approved".into(),
+        mao_phase: Phase::Approved,
         accepted: true,
         ..running_run()
     };
     let failed_run = RunState {
-        mao_phase: "failed".into(),
+        mao_phase: Phase::Failed,
         ..running_run()
     };
     let pausing = RunState {
@@ -1002,7 +1026,13 @@ fn commands_outside_the_offered_actions_are_refused() {
             },
         ),
         ("working: resume", running_run(), resume),
-        ("working: approve", running_run(), Input::Approve),
+        (
+            "working: approve",
+            running_run(),
+            Input::Approve {
+                leads_elsewhere: Vec::new(),
+            },
+        ),
         (
             "working: skip",
             running_run(),
@@ -1071,7 +1101,7 @@ fn attention_follows_the_v2_table() {
     let cases: Vec<Case> = vec![
         (
             "1 cancelled, even with a session waiting",
-            with(&|s| s.mao_phase = "cancelled".into()),
+            with(&|s| s.mao_phase = Phase::Cancelled),
             lead_waiting.clone(),
             "cancelled",
             "cancelled",
@@ -1081,7 +1111,7 @@ fn attention_follows_the_v2_table() {
         (
             "2 approved by a person",
             with(&|s| {
-                s.mao_phase = "approved".into();
+                s.mao_phase = Phase::Approved;
                 s.accepted = true;
             }),
             vec![],
@@ -1093,7 +1123,7 @@ fn attention_follows_the_v2_table() {
         (
             "3 both gates passed",
             with(&|s| {
-                s.mao_phase = "approved".into();
+                s.mao_phase = Phase::Approved;
                 s.gates.verification = GateStatus::Passed;
                 s.gates.review = GateStatus::Passed;
             }),
@@ -1106,7 +1136,7 @@ fn attention_follows_the_v2_table() {
         (
             "4 unverified",
             with(&|s| {
-                s.mao_phase = "approved".into();
+                s.mao_phase = Phase::Approved;
                 s.gates.verification = GateStatus::Unverified;
                 s.gates.review = GateStatus::Passed;
             }),
@@ -1119,7 +1149,7 @@ fn attention_follows_the_v2_table() {
         (
             "5 not independently reviewed",
             with(&|s| {
-                s.mao_phase = "approved".into();
+                s.mao_phase = Phase::Approved;
                 s.gates.verification = GateStatus::Passed;
                 s.gates.review = GateStatus::NotIndependent;
             }),
@@ -1132,7 +1162,7 @@ fn attention_follows_the_v2_table() {
         (
             "6 a stored model-led run",
             with(&|s| {
-                s.mao_phase = "approved".into();
+                s.mao_phase = Phase::Approved;
                 s.accepted = true;
                 s.verdict = Some("model_led".into());
             }),
@@ -1144,11 +1174,11 @@ fn attention_follows_the_v2_table() {
         ),
         (
             "7 failed",
-            with(&|s| s.mao_phase = "failed".into()),
+            with(&|s| s.mao_phase = Phase::Failed),
             vec![],
             "failed",
             "failed",
-            vec!["rework", "approve"],
+            vec!["rework", "approve", "cancel"],
             none(),
         ),
         (
@@ -1377,7 +1407,7 @@ fn attention_follows_the_v2_table() {
         ),
         (
             "15 over 14: changes requested while the root waits",
-            with(&|s| s.mao_phase = "changes_requested".into()),
+            with(&|s| s.mao_phase = Phase::ChangesRequested),
             vec![task_view("root", None, TaskState::Waiting)],
             "needs_you",
             "changes_requested",
@@ -1416,7 +1446,7 @@ fn attention_follows_the_v2_table() {
 fn a_failed_run_says_why() {
     let failed = |edit: &dyn Fn(&mut RunState)| {
         let mut state = RunState {
-            mao_phase: "failed".into(),
+            mao_phase: Phase::Failed,
             ..Default::default()
         };
         edit(&mut state);
@@ -1456,6 +1486,8 @@ fn reviewing() -> RunState {
     state.gates.reviews = 1;
     state.gates.generation = 1;
     state.gates.review_task_id = Some("review".into());
+    state.gates.verified = Some("fp".into());
+    state.gates.review_fingerprint = Some("fp".into());
     state
 }
 
@@ -1504,6 +1536,7 @@ fn review_passes_by(task_id: &str) -> Input {
             ..Default::default()
         }),
         turn: None,
+        fingerprint: Some("fp".into()),
     }
 }
 
@@ -1523,7 +1556,7 @@ fn a_turn_during_the_review_makes_the_gate_run_again() {
     // The review of the older version passes: it counts for nothing.
     let late = decide(&asked.state, &review_passes(), 20);
     assert!(late.actions.is_empty(), "{:?}", late.actions);
-    assert_ne!(late.state.mao_phase, "approved");
+    assert_ne!(late.state.mao_phase, Phase::Approved);
     // The Lead's next turn ends: the gate runs again on the new version.
 
     // A turn end of the Lead while the review runs is not dropped either.
@@ -1537,12 +1570,12 @@ fn a_turn_during_verification_discards_the_old_results() {
     let working = decide(&verifying(), &settled("lead", "working"), 10);
     let late = decide(&working.state, &done("verify/final/0", verified(0)), 20);
     assert!(late.actions.is_empty(), "{:?}", late.actions);
-    assert_ne!(late.state.mao_phase, "approved");
+    assert_ne!(late.state.mao_phase, Phase::Approved);
     assert_ne!(late.state.gates.verification, GateStatus::Passed);
     // A Bot's turn during the gate makes it stale too.
     let bot = decide(&verifying(), &settled("bot", "working"), 10);
     let late = decide(&bot.state, &done("verify/final/0", verified(0)), 20);
-    assert_ne!(late.state.mao_phase, "approved");
+    assert_ne!(late.state.mao_phase, Phase::Approved);
 }
 
 #[test]
@@ -1568,7 +1601,7 @@ fn resume_runs_the_gate_only_after_the_leads_turn_ended() {
     );
     let paused = decide(&ended.state, &pause, 20);
     let resumed = decide(&paused.state, &resume, 30);
-    assert_eq!(resumed.state.mao_phase, "coding");
+    assert_eq!(resumed.state.mao_phase, Phase::Coding);
     assert!(actions(&resumed)
         .iter()
         .any(|a| matches!(a, Action::PickCandidate { task_id, .. } if task_id == "lead")));
@@ -1579,7 +1612,7 @@ fn resume_runs_the_gate_only_after_the_leads_turn_ended() {
     };
     let paused = decide(&asking, &pause, 20);
     let resumed = decide(&paused.state, &resume, 30);
-    assert_eq!(resumed.state.mao_phase, "coding");
+    assert_eq!(resumed.state.mao_phase, Phase::Coding);
     assert!(resumed.actions.is_empty(), "{:?}", resumed.actions);
 }
 
@@ -1595,7 +1628,7 @@ fn freezing_during_the_final_verification_resumes_into_the_review() {
     );
     let checked = decide(&frozen.state, &done("verify/final/0", verified(0)), 20);
     assert!(checked.actions.is_empty(), "{:?}", checked.actions);
-    assert_eq!(checked.state.mao_phase, "coding");
+    assert_eq!(checked.state.mao_phase, Phase::Coding);
     let resumed = decide(
         &checked.state,
         &Input::Resume {
@@ -1606,7 +1639,7 @@ fn freezing_during_the_final_verification_resumes_into_the_review() {
         30,
     );
     // The gate goes on: with no independent reviewer known, it finishes.
-    assert_eq!(resumed.state.mao_phase, "approved");
+    assert_eq!(resumed.state.mao_phase, Phase::Approved);
 }
 
 #[test]
@@ -1630,7 +1663,7 @@ fn a_lead_that_fails_or_is_cancelled_while_paused_ends_the_run_at_resume() {
 
     let cancelled = decide(&frozen(), &settled("lead", "cancelled"), 200);
     let resumed = decide(&cancelled.state, &resume, 300);
-    assert_eq!(resumed.state.mao_phase, "cancelled");
+    assert_eq!(resumed.state.mao_phase, Phase::Cancelled);
     assert!(actions(&resumed)
         .iter()
         .any(|a| matches!(a, Action::CancelTasks { .. })));
@@ -1810,16 +1843,16 @@ fn the_gate_waits_for_the_leads_turn_after_the_last_bot() {
     let working = decide(&reviewing(), &settled("bot", "working"), 10);
     let finished = decide(&working.state, &settled("bot", "done"), 20);
     assert_ne!(finished.state.gates.review, GateStatus::Running);
-    assert_ne!(finished.state.mao_phase, "approved");
+    assert_ne!(finished.state.mao_phase, Phase::Approved);
     let lead = lead_turn(&finished.state, 30);
-    assert_eq!(lead.state.mao_phase, "approved");
+    assert_eq!(lead.state.mao_phase, Phase::Approved);
     // The Lead finished first and waited for its Bot.
     let lead_done = decide(&running_run(), &settled("lead", "done"), 10);
     assert_eq!(lead_done.cause, "waiting_children");
     let bot_done = decide(&lead_done.state, &settled("bot", "done"), 20);
-    assert_ne!(bot_done.state.mao_phase, "approved");
+    assert_ne!(bot_done.state.mao_phase, Phase::Approved);
     let heard = lead_turn(&bot_done.state, 30);
-    assert_eq!(heard.state.mao_phase, "approved");
+    assert_eq!(heard.state.mao_phase, Phase::Approved);
 }
 
 #[test]
@@ -1847,7 +1880,7 @@ fn work_finished_without_a_lead_fails_visibly() {
     let mut state = run_state(vec![item("bot", Role::Bot, ItemStatus::Running)]);
     state.lead_task_id = None;
     let finished = decide(&state, &settled("bot", "done"), 10);
-    assert_eq!(finished.state.mao_phase, "failed");
+    assert_eq!(finished.state.mao_phase, Phase::Failed);
     assert_eq!(code_of(&finished.state), "failed");
 }
 
@@ -1903,6 +1936,7 @@ fn through_verification(state: &RunState, fp: Option<&str>) -> Decision {
                 ActionOutcome::Verified {
                     exit_code: 0,
                     fingerprint: fp.map(str::to_owned),
+                    changed: false,
                     task_id: "t_cmd".into(),
                 },
             ),
@@ -1914,15 +1948,29 @@ fn through_verification(state: &RunState, fp: Option<&str>) -> Decision {
 }
 
 /// The review planned in `decision` starts as task `review` and answers
-/// with `result`.
+/// with `result`, the workspace unchanged since the final verification.
 fn reviewed(decision: &Decision, result: Option<WorkResult>, at: u64) -> Decision {
+    let fp = decision.state.gates.verified.clone();
+    let fp = fp.as_deref().unwrap_or("ws");
+    reviewed_between(decision, result, at, Some(fp), Some(fp))
+}
+
+/// [`reviewed`], the workspace read as `started` when the review began and
+/// as `settled` when it answered.
+fn reviewed_between(
+    decision: &Decision,
+    result: Option<WorkResult>,
+    at: u64,
+    started: Option<&str>,
+    settled: Option<&str>,
+) -> Decision {
     let key = key_of(decision, |a| matches!(a, Action::StartReview { .. }));
     let started = decide(
         &decision.state,
         &done(
             &key,
             ActionOutcome::Done {
-                detail: serde_json::json!({ "task_id": "review" }),
+                detail: serde_json::json!({ "task_id": "review", "fingerprint": started }),
             },
         ),
         at,
@@ -1935,9 +1983,280 @@ fn reviewed(decision: &Decision, result: Option<WorkResult>, at: u64) -> Decisio
             summary: Some("MAO_VERDICT: APPROVED".into()),
             result,
             turn: None,
+            fingerprint: settled.map(str::to_owned),
         },
         at + 1,
     )
+}
+
+#[test]
+fn a_pass_on_another_version_than_the_one_reviewed_runs_the_gate_again() {
+    let verified = through_verification(&gate_run(true, Some(spec("reviewer"))), Some("fp1"));
+    // Changed during the review; or the review read the same version
+    // throughout, but not the one the verification passed on.
+    for (started, settled) in [("fp1", "changed"), ("ws", "ws")] {
+        let passed = reviewed_between(
+            &verified,
+            verdict(ReviewOutcome::Pass),
+            30,
+            Some(started),
+            Some(settled),
+        );
+        assert_ne!(
+            passed.state.mao_phase,
+            Phase::Approved,
+            "{started} {settled}"
+        );
+        assert_eq!(passed.state.gates.stale, verified.state.gates.stale + 1);
+        assert!(
+            actions(&passed)
+                .iter()
+                .any(|a| matches!(a, Action::RunVerify { .. })),
+            "the gate checks again: {:?}",
+            passed.actions
+        );
+    }
+    // Without verification commands the review's own two readings decide.
+    let unverified = through_verification(&gate_run(false, Some(spec("reviewer"))), Some("fp1"));
+    assert_eq!(unverified.state.gates.verification, GateStatus::Unverified);
+    let passed = reviewed_between(
+        &unverified,
+        verdict(ReviewOutcome::Pass),
+        30,
+        Some("ws"),
+        Some("ws"),
+    );
+    assert_eq!(passed.state.mao_phase, Phase::Approved);
+}
+
+#[test]
+fn a_review_of_a_workspace_whose_version_cannot_be_read_ends_at_the_person() {
+    let verified = through_verification(&gate_run(true, Some(spec("reviewer"))), Some("fp1"));
+    for (started, settled) in [(None, Some("fp1")), (Some("fp1"), None), (None, None)] {
+        let passed = reviewed_between(
+            &verified,
+            verdict(ReviewOutcome::Pass),
+            30,
+            started,
+            settled,
+        );
+        // One review, its pass shown, and nothing more started or finished.
+        assert_ne!(
+            passed.state.mao_phase,
+            Phase::Approved,
+            "{started:?} {settled:?}"
+        );
+        assert_eq!(passed.state.gates.stale, verified.state.gates.stale);
+        assert_eq!(passed.state.gates.review, GateStatus::Unconfirmed);
+        assert!(passed.state.gates.verdict.is_some());
+        assert!(!actions(&passed)
+            .iter()
+            .any(|a| matches!(a, Action::RunVerify { .. } | Action::StartReview { .. })));
+        let shown = crate::orchestration::attention::of_state(&passed.state, false, 0);
+        assert_eq!((shown.state, shown.code), ("needs_you", "version_unknown"));
+        assert!(shown.line.contains("could not be read"), "{}", shown.line);
+        assert!(["rework", "approve", "cancel"]
+            .iter()
+            .all(|action| shown.actions.contains(action)));
+        // The person decides.
+        let approved = decide(
+            &passed.state,
+            &Input::Approve {
+                leads_elsewhere: Vec::new(),
+            },
+            40,
+        );
+        assert_eq!(approved.state.mao_phase, Phase::Approved);
+        // A rework is the person's: the pass is no request for changes.
+        let reworked = decide(
+            &passed.state,
+            &Input::Rework {
+                feedback: Some("Also the short flag".into()),
+                chosen: false,
+            },
+            40,
+        );
+        let sent: Vec<String> = actions(&reworked)
+            .into_iter()
+            .filter_map(|action| match action {
+                Action::Send { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent.len(), 1, "{:?}", reworked.actions);
+        assert!(!sent[0].contains("Looked at it"), "{}", sent[0]);
+    }
+    // Changes requested on an unreadable workspace go the normal way.
+    let rejected = reviewed_between(
+        &verified,
+        verdict(ReviewOutcome::ChangesRequested),
+        30,
+        None,
+        None,
+    );
+    assert_eq!(rejected.cause, "review_changes");
+}
+
+#[test]
+fn a_final_check_the_workspace_changed_under_runs_the_gate_again() {
+    let mut ended = decide(
+        &gate_run(true, Some(spec("reviewer"))),
+        &settled("lead", "done"),
+        10,
+    );
+    if ended.cause == "waiting_lead" {
+        ended = lead_turn(&ended.state, 11);
+    }
+    let key = key_of(&ended, |a| {
+        matches!(a, Action::RunVerify { item: None, .. })
+    });
+    let answered = decide(
+        &ended.state,
+        &done(
+            &key,
+            ActionOutcome::Verified {
+                exit_code: 0,
+                fingerprint: None,
+                changed: true,
+                task_id: "t_cmd".into(),
+            },
+        ),
+        20,
+    );
+    assert_eq!(answered.state.gates.stale, ended.state.gates.stale + 1);
+    let again = key_of(&answered, |a| {
+        matches!(a, Action::RunVerify { item: None, .. })
+    });
+    assert_ne!(again, key, "the gate checks again");
+    assert_eq!(answered.state.gates.review, GateStatus::Pending);
+}
+
+#[test]
+fn an_author_whose_model_is_unreported_at_the_gate_leaves_nobody_independent() {
+    let mut state = gate_run(true, Some(spec("reviewer")));
+    // A Bot on another computer that has not reported its model.
+    state.items[1].agent = None;
+    let gated = through_verification(&state, Some("fp"));
+    assert_eq!(gated.state.gates.review, GateStatus::NotIndependent);
+    assert!(!actions(&gated)
+        .iter()
+        .any(|a| matches!(a, Action::StartReview { .. })));
+}
+
+#[test]
+fn an_author_whose_model_is_reported_before_the_gate_gets_a_review() {
+    let mut state = gate_run(true, Some(spec("reviewer")));
+    state.items[1].agent = None;
+    let reported = decide(
+        &state,
+        &Input::ItemCreated {
+            task_id: "bot".into(),
+            role: Role::Bot,
+            title: "bot".into(),
+            spec: WorkSpec::default(),
+            agent: Some(spec("remote")),
+        },
+        5,
+    );
+    assert!(reported.state.gates.authors.contains(&spec("remote")));
+    let gated = through_verification(&reported.state, Some("fp"));
+    assert!(
+        actions(&gated)
+            .iter()
+            .any(|a| matches!(a, Action::StartReview { .. })),
+        "{:?}",
+        gated.actions
+    );
+}
+
+#[test]
+fn every_end_of_a_run_closes_it() {
+    let closes = |decision: &Decision| {
+        actions(decision)
+            .iter()
+            .any(|a| matches!(a, Action::CloseRun { .. }))
+    };
+    let failed = decide(&running_run(), &settled("lead", "failed"), 10);
+    assert_eq!(failed.state.mao_phase, Phase::Failed);
+    assert!(closes(&failed), "a failed Lead: {:?}", failed.actions);
+    let approved = decide(
+        &failed.state,
+        &Input::Approve {
+            leads_elsewhere: Vec::new(),
+        },
+        20,
+    );
+    assert!(closes(&approved), "approved: {:?}", approved.actions);
+    let verified = through_verification(&gate_run(true, Some(spec("reviewer"))), Some("fp"));
+    let finished = reviewed(&verified, verdict(ReviewOutcome::Pass), 30);
+    assert_eq!(finished.state.mao_phase, Phase::Approved);
+    assert!(closes(&finished), "finished: {:?}", finished.actions);
+    // A failed run can still be stopped: everything goes.
+    let stopped = decide(&failed.state, &Input::Cancel, 40);
+    assert_eq!(stopped.state.mao_phase, Phase::Cancelled);
+    assert!(actions(&stopped)
+        .iter()
+        .any(|a| matches!(a, Action::CancelTasks { .. })));
+}
+
+#[test]
+fn rework_of_a_failed_run_starts_the_lead_again() {
+    let failed = decide(&running_run(), &settled("lead", "failed"), 10);
+    let rework = decide(
+        &failed.state,
+        &Input::Rework {
+            feedback: Some("Use the other flag".into()),
+            chosen: false,
+        },
+        20,
+    );
+    let started = actions(&rework).into_iter().find_map(|a| match a {
+        Action::StartAttempt { task_id, note, .. } => Some((task_id, note)),
+        _ => None,
+    });
+    let (task_id, note) = started.expect("a new attempt of the Lead");
+    assert_eq!(task_id, "lead");
+    assert!(note.unwrap_or_default().contains("Use the other flag"));
+}
+
+#[test]
+fn a_send_refused_between_attempts_goes_with_the_next_attempt() {
+    let asked = decide(
+        &running_run(),
+        &Input::Requirement {
+            text: "Also add docs".into(),
+            lead_busy: true,
+        },
+        5,
+    );
+    let send = key_of(&asked, |a| matches!(a, Action::Send { .. }));
+    let ended = decide(
+        &asked.state,
+        &Input::AttemptEnded {
+            task_id: "lead".into(),
+            n: 1,
+            end: AttemptEnd::Quota { resets_at_ms: None },
+        },
+        6,
+    );
+    let refused = decide(
+        &ended.state,
+        &done(&send, ActionOutcome::BetweenAttempts {}),
+        7,
+    );
+    assert_eq!(find(&refused.state, "lead").status, ItemStatus::Between);
+    assert!(!refused.state.requirements[0].delivered);
+    let pick = key_of(&ended, |a| matches!(a, Action::PickCandidate { .. }));
+    let next = decide(&refused.state, &done(&pick, picked(Some("y"))), 8);
+    let note = actions(&next).into_iter().find_map(|a| match a {
+        Action::StartAttempt { task_id, note, .. } if task_id == "lead" => note,
+        _ => None,
+    });
+    assert!(
+        note.as_deref().is_some_and(|n| n.contains("Also add docs")),
+        "{:?}",
+        next.actions
+    );
 }
 
 fn verdict(outcome: ReviewOutcome) -> Option<WorkResult> {
@@ -1990,7 +2309,7 @@ fn an_approved_review_without_a_verified_version_completes_unverified() {
 }
 
 #[test]
-fn commands_only_a_bot_reported_cannot_pass_the_gate() {
+fn commands_only_a_bot_reported_are_never_run() {
     let mut state = gate_run(false, None);
     state.items[1].status = ItemStatus::Running;
     let reported = Some(WorkResult {
@@ -2008,20 +2327,65 @@ fn commands_only_a_bot_reported_cannot_pass_the_gate() {
             summary: None,
             result: reported,
             turn: None,
+            fingerprint: None,
         },
         5,
     );
-    // The reported command runs and passes on the current version, and the
-    // gate is still not passed.
+    // A claim is evidence: the gate runs nothing and is not passed.
     let done = through_verification(&bot.state, Some("fp1"));
-    assert!(done
+    assert!(done.state.gates.runs.is_empty());
+    assert_eq!(done.state.gates.verification, GateStatus::Unverified);
+    assert_eq!(code_of(&done.state), "completed_unverified");
+}
+
+#[test]
+fn a_check_a_bot_reported_failing_fails_the_verification_until_it_reports_otherwise() {
+    let mut state = gate_run(true, None);
+    state.items[1].status = ItemStatus::Running;
+    let claims = |passed: bool| {
+        Some(WorkResult {
+            verification: vec![VerifyClaim {
+                command: "cargo clippy".into(),
+                passed: Some(passed),
+            }],
+            ..Default::default()
+        })
+    };
+    let settle = |passed: bool| Input::TaskSettled {
+        task_id: "bot".into(),
+        state: "done".into(),
+        summary: None,
+        result: claims(passed),
+        turn: None,
+        fingerprint: None,
+    };
+    let bot = decide(&state, &settle(false), 5);
+    let bot_check = key_of(&bot, |a| matches!(a, Action::RunVerify { .. }));
+    let bot = decide(&bot.state, &done(&bot_check, verified(0)), 6);
+    // The declared check passes; the claim still fails the verification,
+    // and the Lead is asked to fix it. The claim itself never runs.
+    let failed = through_verification(&bot.state, Some("fp1"));
+    assert_ne!(failed.state.gates.verification, GateStatus::Passed);
+    assert_eq!(sends_to(&failed, "lead").len(), 1, "{:?}", failed.actions);
+    assert!(!failed
         .state
         .gates
         .runs
         .iter()
-        .any(|run| run.command == "cargo test"));
-    assert_eq!(done.state.gates.verification, GateStatus::Unverified);
-    assert_eq!(code_of(&done.state), "completed_unverified");
+        .any(|run| run.command == "cargo clippy"));
+    // The Bot's next result no longer reports it failing: the gate passes.
+    let mut state = gate_run(true, None);
+    state.items[1].status = ItemStatus::Running;
+    let first = decide(&state, &settle(false), 5);
+    let check = key_of(&first, |a| matches!(a, Action::RunVerify { .. }));
+    let first = decide(&first.state, &done(&check, verified(0)), 6);
+    let mut again = first.state.clone();
+    again.items[1].status = ItemStatus::Running;
+    let second = decide(&again, &settle(true), 7);
+    let check = key_of(&second, |a| matches!(a, Action::RunVerify { .. }));
+    let second = decide(&second.state, &done(&check, verified(0)), 8);
+    let passed = through_verification(&second.state, Some("fp1"));
+    assert_eq!(passed.state.gates.verification, GateStatus::Passed);
 }
 
 #[test]
@@ -2029,7 +2393,7 @@ fn a_review_that_cannot_be_read_is_a_rejection() {
     // Approval only in the reply text, nothing in `result.review`.
     let verified = through_verification(&gate_run(true, Some(spec("reviewer"))), Some("fp1"));
     let unread = reviewed(&verified, None, 30);
-    assert_ne!(unread.state.mao_phase, "approved");
+    assert_ne!(unread.state.mao_phase, Phase::Approved);
     assert_eq!(sends_to(&unread, "lead").len(), 1, "{:?}", unread.actions);
     // An oversized rejection reaches the state and the Lead bounded.
     let flood = Some(WorkResult {
@@ -2065,7 +2429,7 @@ fn a_rejected_review_gets_fix_rounds_then_needs_the_person() {
             verdict(ReviewOutcome::ChangesRequested),
             30 + round * 10,
         );
-        assert_ne!(rejected.state.mao_phase, "approved");
+        assert_ne!(rejected.state.mao_phase, Phase::Approved);
         if round == 0 {
             assert_eq!(sends_to(&rejected, "lead").len(), 1);
             assert_eq!(code_of(&rejected.state), "working");
@@ -2102,6 +2466,7 @@ fn settled_turn(task_id: &str, state: &str, turn: &str) -> Input {
         summary: None,
         result: None,
         turn: Some(turn.into()),
+        fingerprint: None,
     }
 }
 
@@ -2121,10 +2486,10 @@ fn only_the_current_review_counts() {
         .items
         .push(item("r_old", Role::Review, ItemStatus::Running));
     let passed = decide(&state, &review_passes_by("r_old"), 10);
-    assert_ne!(passed.state.mao_phase, "approved");
+    assert_ne!(passed.state.mao_phase, Phase::Approved);
     assert_eq!(passed.state.gates.review, GateStatus::Running);
     let cancelled = decide(&state, &settled("r_old", "cancelled"), 10);
-    assert_ne!(cancelled.state.mao_phase, "failed");
+    assert_ne!(cancelled.state.mao_phase, Phase::Failed);
     assert_eq!(cancelled.state.gates.review, GateStatus::Running);
 }
 
@@ -2140,26 +2505,27 @@ fn a_bot_that_is_not_finished_holds_the_gate() {
             ..Default::default()
         }),
         turn: None,
+        fingerprint: None,
     };
     for waiting in [settled("bot", "waiting"), question] {
         let bot = decide(&running_run(), &waiting, 5);
         let lead = decide(&bot.state, &settled("lead", "done"), 10);
-        assert_ne!(lead.state.mao_phase, "approved");
+        assert_ne!(lead.state.mao_phase, Phase::Approved);
         assert_eq!(lead.state.gates.verification, GateStatus::Pending);
         // Its turn end comes with no `working` before it: taken, and the
         // Lead's next turn opens the gate.
         let done = decide(&lead.state, &settled("bot", "done"), 20);
-        assert_ne!(done.state.mao_phase, "approved");
+        assert_ne!(done.state.mao_phase, Phase::Approved);
         let heard = lead_turn(&done.state, 30);
-        assert_eq!(heard.state.mao_phase, "approved");
+        assert_eq!(heard.state.mao_phase, Phase::Approved);
     }
     // A Bot that fails while the Lead waits: the Lead hears first.
     for end in ["failed", "cancelled"] {
         let lead = decide(&running_run(), &settled("lead", "done"), 10);
         let bot = decide(&lead.state, &settled("bot", end), 20);
-        assert_ne!(bot.state.mao_phase, "approved", "{end}");
+        assert_ne!(bot.state.mao_phase, Phase::Approved, "{end}");
         let heard = lead_turn(&bot.state, 30);
-        assert_eq!(heard.state.mao_phase, "approved", "{end}");
+        assert_eq!(heard.state.mao_phase, Phase::Approved, "{end}");
     }
 }
 
@@ -2244,16 +2610,16 @@ fn nothing_finishes_while_paused() {
         20,
     );
     let passed = decide(&asked.state, &review_passes(), 30);
-    assert_ne!(passed.state.mao_phase, "approved");
+    assert_ne!(passed.state.mao_phase, Phase::Approved);
     let resumed = decide(&passed.state, &resume(), 40);
-    assert_ne!(resumed.state.mao_phase, "approved");
+    assert_ne!(resumed.state.mao_phase, Phase::Approved);
     assert_eq!(sends_to(&resumed, "lead").len(), 1);
     assert_ne!(resumed.state.gates.review, GateStatus::Running);
     // With nothing queued, the verdict is applied at resume.
     let passed = decide(&paused.state, &review_passes(), 30);
-    assert_ne!(passed.state.mao_phase, "approved");
+    assert_ne!(passed.state.mao_phase, Phase::Approved);
     let resumed = decide(&passed.state, &resume(), 40);
-    assert_eq!(resumed.state.mao_phase, "approved");
+    assert_eq!(resumed.state.mao_phase, Phase::Approved);
 }
 
 #[test]
@@ -2329,18 +2695,33 @@ fn a_review_settled_before_its_start_is_not_lost() {
     state.gates.review_task_id = None;
     let early = review_passes_by("rv");
     let settled = decide(&state, &early, 10);
-    assert_ne!(settled.state.mao_phase, "approved");
+    assert_ne!(settled.state.mao_phase, Phase::Approved);
+    let review = Input::ItemCreated {
+        task_id: "rv".into(),
+        role: Role::Review,
+        title: "Review".into(),
+        spec: WorkSpec::default(),
+        agent: None,
+    };
+    let settled = decide(&settled.state, &review, 15);
     let started = decide(
         &settled.state,
         &done(
             "review/run/1.1",
             ActionOutcome::Done {
-                detail: serde_json::json!({ "task_id": "rv" }),
+                detail: serde_json::json!({ "task_id": "rv", "fingerprint": "fp" }),
             },
         ),
         20,
     );
-    assert_eq!(started.state.mao_phase, "approved");
+    assert_eq!(started.state.mao_phase, Phase::Approved);
+    let review = started.state.items.iter().find(|item| item.task_id == "rv");
+    assert_eq!(
+        review.map(|item| &item.status),
+        Some(&ItemStatus::Settled {
+            state: "done".into()
+        })
+    );
     // An entry nobody claims changes nothing.
     let mut stale = state.clone();
     stale.gates.review = GateStatus::Pending;
@@ -2417,6 +2798,7 @@ fn commands_passed_on_different_versions_do_not_pass_the_gate() {
         let answer = ActionOutcome::Verified {
             exit_code: 0,
             fingerprint: Some(format!("fp{n}")),
+            changed: false,
             task_id: "t_cmd".into(),
         };
         state = decide(&state, &done(key, answer), 20).state;
@@ -2433,6 +2815,7 @@ fn final_answer(id: usize, exit_code: i32, fp: Option<&str>) -> Input {
         ActionOutcome::Verified {
             exit_code,
             fingerprint: fp.map(str::to_owned),
+            changed: false,
             task_id: "t_cmd".into(),
         },
     )
@@ -2476,7 +2859,7 @@ fn a_pass_does_not_survive_a_change_while_paused() {
         },
         30,
     );
-    assert_ne!(resumed.state.mao_phase, "approved");
+    assert_ne!(resumed.state.mao_phase, Phase::Approved);
     assert!(actions(&resumed)
         .iter()
         .any(|a| matches!(a, Action::RunVerify { item: None, .. })));
@@ -2523,7 +2906,7 @@ fn declared_commands_only_accumulate() {
 
 #[test]
 fn nothing_is_dropped_silently() {
-    // A reported command too long to carry: the plan counts as cut.
+    // A failure reported with a command too long to carry still counts.
     let mut state = gate_run(true, None);
     state.items[1].status = ItemStatus::Running;
     let long = format!("cargo test -- {}", "x".repeat(400));
@@ -2541,14 +2924,15 @@ fn nothing_is_dropped_silently() {
                 ..Default::default()
             }),
             turn: None,
+            fingerprint: None,
         },
         5,
     );
     let bot_check = key_of(&bot, |a| matches!(a, Action::RunVerify { .. }));
     let bot = decide(&bot.state, &done(&bot_check, verified(0)), 6);
     let done = through_verification(&bot.state, Some("fp1"));
-    assert_eq!(done.state.gates.verification, GateStatus::Unverified);
-    assert!(!done.state.gates.skipped.is_empty());
+    assert_ne!(done.state.gates.verification, GateStatus::Passed);
+    assert_eq!(sends_to(&done, "lead").len(), 1, "{:?}", done.actions);
     // More declared commands than the cap runs.
     let mut state = gate_run(true, None);
     state.items[1].spec.verify = (0..9).map(|n| format!("check-{n}")).collect();
@@ -2568,7 +2952,7 @@ fn a_failure_stays_until_disproved_on_a_known_version() {
     let id: usize = verify.rsplit('/').next().unwrap().parse().unwrap();
     // The pass carries no fingerprint: the failure is not disproved.
     let unknown = decide(&ended.state, &final_answer(id, 0, None), 30);
-    assert_ne!(unknown.state.mao_phase, "approved");
+    assert_ne!(unknown.state.mao_phase, Phase::Approved);
     assert_ne!(unknown.state.gates.verification, GateStatus::Unverified);
     assert_eq!(sends_to(&unknown, "lead").len(), 1, "{:?}", unknown.actions);
 }
@@ -2606,11 +2990,11 @@ fn the_gate_waits_for_a_lead_turn_that_began_after_the_last_bot_result() {
     // The Bot fails while the Lead's turn is still running.
     let bot = decide(&running_run(), &settled("bot", "failed"), 10);
     let lead = decide(&bot.state, &settled("lead", "done"), 20);
-    assert_ne!(lead.state.mao_phase, "approved");
+    assert_ne!(lead.state.mao_phase, Phase::Approved);
     // The notice turn starts after the failure; its end opens the gate.
     let notice = decide(&lead.state, &settled("lead", "working"), 30);
     let heard = decide(&notice.state, &settled("lead", "done"), 40);
-    assert_eq!(heard.state.mao_phase, "approved");
+    assert_eq!(heard.state.mao_phase, Phase::Approved);
 }
 
 #[test]
@@ -2636,7 +3020,7 @@ fn waiting_for_the_lead_to_read_bot_results_is_shown_and_has_a_way_out() {
         .all(|p| !matches!(p.action, Action::StartAttempt { .. })));
     // That turn's end opens the gate.
     let heard = decide(&told.state, &settled("lead", "done"), 40);
-    assert_eq!(heard.state.mao_phase, "approved");
+    assert_eq!(heard.state.mao_phase, Phase::Approved);
 }
 
 #[test]
@@ -2748,7 +3132,7 @@ fn a_requirement_for_a_lead_between_attempts_is_never_lost() {
         20,
     );
     let passed = decide(&asked.state, &final_answer(0, 0, Some("fp1")), 30);
-    assert_ne!(passed.state.mao_phase, "approved");
+    assert_ne!(passed.state.mao_phase, Phase::Approved);
     // The Lead's next attempt gets it.
     let started = decide(&passed.state, &done(&pick, picked(Some("next"))), 40);
     assert!(
@@ -2877,10 +3261,14 @@ fn a_state_stored_before_these_fields_still_loads_and_runs() {
                 ..Default::default()
             }),
             turn: None,
+            fingerprint: None,
         },
         1,
     );
-    let ended = decide(&bot.state, &settled("lead", "done"), 2);
+    // The final gate has a check to run: the Lead declared it for the Bot.
+    let mut bot_state = bot.state.clone();
+    bot_state.items[1].spec.verify = vec!["cargo test".into()];
+    let ended = decide(&bot_state, &settled("lead", "done"), 2);
     let check = lead_turn(&ended.state, 3);
     let final_check = key_of(&check, |a| {
         matches!(a, Action::RunVerify { item: None, .. })
@@ -2929,7 +3317,7 @@ fn a_lead_turn_that_waited_through_a_bot_result_has_not_heard_it() {
     // The same turn goes on after its prompt and ends.
     let resumed = decide(&bot.state, &settled("lead", "working"), 20);
     let ended = decide(&resumed.state, &settled("lead", "done"), 30);
-    assert_ne!(ended.state.mao_phase, "approved");
+    assert_ne!(ended.state.mao_phase, Phase::Approved);
     assert_eq!(ended.cause, "waiting_lead");
 }
 
@@ -3023,11 +3411,11 @@ fn a_requirement_travels_in_the_message_that_begins_the_leads_turn() {
     );
     // The handoff turn ends before its start is answered: not yet.
     let turn = decide(&started.state, &settled("lead", "done"), 40);
-    assert_ne!(turn.state.mao_phase, "approved");
+    assert_ne!(turn.state.mao_phase, Phase::Approved);
     // The start was delivered: the turn that ended carried it.
     let start = key_of(&started, |a| matches!(a, Action::StartAttempt { .. }));
     let delivered = decide(&turn.state, &answered_done(&start), 50);
-    assert_eq!(delivered.state.mao_phase, "approved");
+    assert_eq!(delivered.state.mao_phase, Phase::Approved);
 
     // Sequence B: frozen, a requirement, resume: one turn carries both.
     let frozen = decide(
@@ -3046,9 +3434,9 @@ fn a_requirement_travels_in_the_message_that_begins_the_leads_turn() {
     assert!(sends[0].0.contains("Also log it"));
     let send = key_of(&resumed, |a| matches!(a, Action::Send { .. }));
     let turn = decide(&resumed.state, &settled("lead", "done"), 40);
-    assert_ne!(turn.state.mao_phase, "approved");
+    assert_ne!(turn.state.mao_phase, Phase::Approved);
     let delivered = decide(&turn.state, &answered_done(&send), 50);
-    assert_eq!(delivered.state.mao_phase, "approved");
+    assert_eq!(delivered.state.mao_phase, Phase::Approved);
 }
 
 #[test]
@@ -3138,7 +3526,7 @@ fn a_failed_requirement_send_is_tried_again_under_a_new_key() {
     assert_eq!(again.len(), 1, "{:?}", turn.actions);
     assert_ne!(again[0].key, first);
     assert!(!turn.state.requirements[0].delivered);
-    assert_ne!(turn.state.mao_phase, "approved");
+    assert_ne!(turn.state.mao_phase, Phase::Approved);
 }
 
 #[test]
@@ -3146,9 +3534,9 @@ fn a_result_the_leads_wait_returned_is_heard() {
     let bot = decide(&running_run(), &settled("bot", "done"), 10);
     let marked = decide(&bot.state, &heard("bot", None, "done"), 20);
     // Heard alone opens nothing; the Lead's turn end does.
-    assert_ne!(marked.state.mao_phase, "approved");
+    assert_ne!(marked.state.mao_phase, Phase::Approved);
     let lead = decide(&marked.state, &settled("lead", "done"), 30);
-    assert_eq!(lead.state.mao_phase, "approved");
+    assert_eq!(lead.state.mao_phase, Phase::Approved);
     // One result not reported still waits.
     let mut state = running_run();
     state.items.push(item("b2", Role::Bot, ItemStatus::Running));
@@ -3289,51 +3677,43 @@ fn a_requirement_asked_while_paused_goes_with_the_leads_next_attempt() {
 
 #[test]
 fn a_confirmation_that_brings_something_new_runs_the_gate_again() {
-    let reports = |command: String| Input::TaskSettled {
+    let reports = |passed: bool| Input::TaskSettled {
         task_id: "lead".into(),
         state: "done".into(),
         summary: None,
         result: Some(WorkResult {
             verification: vec![VerifyClaim {
-                command,
-                passed: Some(true),
+                command: "cargo test".into(),
+                passed: Some(passed),
             }],
             ..Default::default()
         }),
         turn: None,
+        fingerprint: None,
     };
-    // A command too long to carry: the gate starts again.
-    let idle = decide(
-        &gate_run(false, Some(spec("reviewer"))),
-        &settled("lead", "idle_unconfirmed"),
-        10,
-    );
-    assert_eq!(idle.state.gates.review, GateStatus::Running);
-    let long = format!("cargo test -- {}", "x".repeat(400));
-    let confirmed = decide(&idle.state, &reports(long), 20);
-    assert!(actions(&confirmed)
-        .iter()
-        .any(|a| matches!(a, Action::StartReview { .. })));
-    assert_eq!(confirmed.state.gates.stale, 0);
-    // Something new while paused: resume verifies it.
-    let idle = decide(
-        &gate_run(true, Some(spec("reviewer"))),
-        &settled("lead", "idle_unconfirmed"),
-        10,
-    );
-    let check = key_of(&idle, |a| matches!(a, Action::RunVerify { .. }));
-    let paused = decide(&idle.state, &pause_after_turn(), 15);
-    let passed = decide(&paused.state, &done(&check, verified(0)), 16);
-    assert_eq!(passed.state.gates.verification, GateStatus::Passed);
-    let confirmed = decide(&passed.state, &reports("cargo clippy".into()), 20);
-    let resumed = decide(&confirmed.state, &resume(), 30);
-    assert!(
-        actions(&resumed)
-            .iter()
-            .any(|a| matches!(a, Action::RunVerify { command, .. } if command == "cargo clippy")),
+    let idle = || {
+        decide(
+            &gate_run(false, Some(spec("reviewer"))),
+            &settled("lead", "idle_unconfirmed"),
+            10,
+        )
+    };
+    assert_eq!(idle().state.gates.review, GateStatus::Running);
+    // A check reported failing is new: the gate starts again and fails.
+    let confirmed = decide(&idle().state, &reports(false), 20);
+    assert_eq!(
+        sends_to(&confirmed, "lead").len(),
+        1,
         "{:?}",
-        resumed.actions
+        confirmed.actions
     );
+    assert!(!actions(&confirmed)
+        .iter()
+        .any(|a| matches!(a, Action::RunVerify { .. })));
+    // A claimed pass proves nothing new: the review goes on.
+    let confirmed = decide(&idle().state, &reports(true), 20);
+    assert!(actions(&confirmed).is_empty(), "{:?}", confirmed.actions);
+    assert_eq!(confirmed.state.gates.review, GateStatus::Running);
 }
 
 #[test]
@@ -3378,6 +3758,24 @@ fn a_heard_marks_only_the_result_it_names() {
 }
 
 #[test]
+fn a_bots_newer_result_heard_supersedes_its_older_one() {
+    let mut state = running_run();
+    for (input, at) in [
+        (settled_turn("bot", "idle_unconfirmed", "1.1"), 10),
+        (settled_turn("bot", "working", "1.2"), 11),
+        (settled_turn("bot", "idle_unconfirmed", "1.2"), 12),
+        // The Lead's wait returned the newer result only.
+        (heard("bot", Some("1.2"), "idle_unconfirmed"), 13),
+    ] {
+        state = decide(&state, &input, at).state;
+    }
+    assert_eq!(state.gates.unheard(), 0);
+    let lead = decide(&state, &settled("lead", "done"), 20);
+    assert_ne!(lead.cause, "waiting_lead");
+    assert_eq!(lead.state.mao_phase, Phase::Approved);
+}
+
+#[test]
 fn a_requirement_answered_before_the_turn_that_carries_it_is_not_delivered() {
     // Sent as a Turn to a Lead decide holds as busy: the turn that carries
     // it comes after the current one.
@@ -3388,7 +3786,7 @@ fn a_requirement_answered_before_the_turn_that_carries_it_is_not_delivered() {
     let early = decide(&asked.state, &answered_done(&send), 20);
     assert!(!early.state.requirements[0].delivered);
     let ended = decide(&early.state, &settled("lead", "done"), 30);
-    assert_ne!(ended.state.mao_phase, "approved");
+    assert_ne!(ended.state.mao_phase, Phase::Approved);
     // Answered after the carrying turn began: delivered.
     let working = decide(&asked.state, &settled("lead", "working"), 20);
     let ended = decide(&working.state, &settled("lead", "done"), 25);
@@ -3406,7 +3804,7 @@ fn a_requirement_for_a_lead_between_attempts_stops_a_gate_held_by_a_pause() {
     let asked = decide(&ended.state, &requirement("Also log it", false), 30);
     let passed = decide(&asked.state, &final_answer(0, 0, Some("fp1")), 40);
     let resumed = decide(&passed.state, &resume(), 50);
-    assert_ne!(resumed.state.mao_phase, "approved");
+    assert_ne!(resumed.state.mao_phase, Phase::Approved);
     let pick = key_of(&resumed, |a| matches!(a, Action::PickCandidate { .. }));
     let started = decide(&resumed.state, &done(&pick, picked(Some("next"))), 60);
     assert!(start_note(&started, "lead").is_some_and(|note| note.contains("Also log it")));

@@ -13,13 +13,18 @@ use crate::orchestration::candidates::{
     select_fallback_candidate,
 };
 use crate::orchestration::intake::{self, classify, Intake, Routed};
+use crate::orchestration::kernel::types::FailedAgent;
+use crate::orchestration::Phase;
 use crate::orchestration::{
     attention, candidate_display, candidate_key, concise_excerpt, is_quota_or_capacity_error,
     settings, store, PipelineStep, ReviewerSpec, Run, Start,
 };
 use crate::tasks::{
-    domain::{now_ms, ForwardingContext, PrincipalKind, Requested, TaskOrigin, TaskPrincipal},
-    service::{DelegateRequest, Delivery},
+    domain::TaskKind,
+    domain::{
+        now_ms, ForwardingContext, PrincipalKind, Requested, TaskId, TaskOrigin, TaskPrincipal,
+    },
+    service::{DelegateRequest, Delivery, TaskError},
 };
 use crate::{api_error, require_device, ApiResult, AppState};
 
@@ -88,6 +93,7 @@ pub(super) async fn start(
     if !valid_goal(&request.goal)
         || request.goal.len() > 24 * 1024
         || !valid_name(&request.client_ref)
+        || crate::orchestration::kernel::store::is_reserved_ref(&request.client_ref)
         || (!picks_lead && !valid_name(&request.coordinator))
         || request.model.as_deref().is_some_and(|v| !valid_name(v))
         || request.variant.as_deref().is_some_and(|v| !valid_name(v))
@@ -229,7 +235,11 @@ async fn answer_recorded(
                 state,
                 &run,
                 request.goal.clone(),
-                Some(format!("start:{}", request.client_ref)),
+                Some(format!(
+                    "{}{}",
+                    crate::orchestration::kernel::store::START_REF,
+                    request.client_ref
+                )),
             )
             .await;
             Some(routed(answer, "requirement"))
@@ -608,12 +618,16 @@ async fn start_run(
         } else {
             None
         };
-        let start_auto_approve = request.auto_approve.unwrap_or(true);
+        let start_auto_approve = crate::orchestration::run_auto_approve(&request);
+        let lead_seat = crate::tasks::attempts::RunSeat {
+            run_id: run.id.clone(),
+            role: crate::orchestration::kernel::types::Role::Lead,
+        };
         let dispatch_cwd =
             dispatch_cwd_for_machine(&state, &cwd, coder_target_machine.as_deref(), false);
         let mut delegated = state
             .tasks
-            .delegate_in_session(
+            .delegate_with(
                 &state,
                 by.clone(),
                 DelegateRequest {
@@ -625,6 +639,7 @@ async fn start_run(
                     client_ref: Some(run.task_ref()),
                     label: None,
                     delivery: Some(Delivery::Session),
+                    spec: None,
                     computer_ids: request.computer_ids.clone(),
                     mode: request.mode.clone(),
                     machine: coder_target_machine,
@@ -636,14 +651,33 @@ async fn start_run(
                 Some(&request.goal),
                 start_auto_approve,
                 extra_pool_inst.as_deref(),
+                Some(&lead_seat),
             )
             .await;
-        if let Err(ref error) = delegated {
+        // The reference of the Lead task the last dispatch made, and the
+        // agents that could not take the Lead's first prompt.
+        let mut lead_ref = run.task_ref();
+        let mut unavailable: Vec<ReviewerSpec> = Vec::new();
+        while let Err(ref error) = delegated {
             let err_msg = error.to_string();
-            if auto_failover
+            // Typed: the agent is not there, or said it is not available
+            // when its session was opened, so nothing was taken and another
+            // agent may lead. A not-available error later (an attachment, a
+            // full queue) is no reason to give the Lead away.
+            let not_available = matches!(
+                error,
+                TaskError::AgentUnavailable(_) | TaskError::SessionRefused(_)
+            );
+            if !(auto_failover
                 && (run.state.failover_count as usize) < start_max_failovers
-                && is_quota_or_capacity_error(&err_msg)
+                && (not_available || is_quota_or_capacity_error(&err_msg)))
             {
+                break;
+            }
+            {
+                if not_available {
+                    unavailable.push(effective_coder.clone());
+                }
                 mark_candidate_exhausted(&mut run.state.exhausted_candidates, &effective_coder, true);
                 let fallback = select_fallback_candidate(
                     &state,
@@ -669,7 +703,10 @@ async fn start_run(
                     },
                     None => None,
                 };
-                if let Some(fallback) = fallback {
+                let Some(fallback) = fallback else {
+                    break;
+                };
+                {
                     let prev_label = candidate_display(&effective_coder);
                     let next_label = candidate_display(&fallback);
                     run.state.failover_count = run.state.failover_count.saturating_add(1);
@@ -699,31 +736,34 @@ async fn start_run(
                         .clone()
                         .or_else(|| request.machine.clone());
                     let fo_cwd = dispatch_cwd_for_machine(&state, &cwd, fo_machine.as_deref(), false);
+                    lead_ref = format!("{}:failover:{fo_num}", run.task_ref());
                     delegated = state
                         .tasks
-                        .delegate_in_session(
+                        .delegate_with(
                             &state,
-                            by,
+                            by.clone(),
                             DelegateRequest {
-                                goal: dispatch_goal,
+                                goal: dispatch_goal.clone(),
                                 cwd: fo_cwd,
                                 agent_id: Some(effective_coder.agent.clone()),
                                 model: effective_coder.model.clone(),
                                 variant: effective_coder.variant.clone(),
-                                client_ref: Some(format!("{}:failover:{fo_num}", run.task_ref())),
+                                client_ref: Some(lead_ref.clone()),
                                 label: None,
                                 delivery: Some(Delivery::Session),
-                                computer_ids: request.computer_ids,
-                                mode: request.mode,
+                                spec: None,
+                                computer_ids: request.computer_ids.clone(),
+                                mode: request.mode.clone(),
                                 machine: fo_machine,
-                                mentions: resolved_mentions,
+                                mentions: resolved_mentions.clone(),
                                 session_id: None,
-                                attachments: request.attachments,
+                                attachments: request.attachments.clone(),
                             },
                             None,
                             Some(&request.goal),
                             start_auto_approve,
                             extra_pool_inst.as_deref(),
+                            Some(&lead_seat),
                         )
                         .await;
                 }
@@ -737,6 +777,10 @@ async fn start_run(
                 {
                     run.rev = rev;
                 }
+                // The Lead's task is filed under the run with its tree
+                // (`set_task_id`); the kernel is told of it.
+                let lead = TaskId(task.task_id.clone());
+                crate::orchestration::kernel::feed::feed(&state, &lead).await;
                 if let Some((_, asid)) = agent_asid(&task.binding) {
                     run.state.coder_asid = Some(asid.clone());
                     if let Some(coding_step) = run
@@ -763,6 +807,41 @@ async fn start_run(
                 // Persisted reservation is deliberately not removed: a failed reply
                 // cannot establish that no side effect happened in the agent runtime.
                 tracing::warn!(run_id = %run.id, %error, "coordinator dispatch did not acknowledge success");
+                // Nobody leads: the run fails with the agent's own reason. The
+                // Lead task the dispatch recorded is filed as the run's Lead,
+                // so the run shows it with that failure.
+                let recorded = state
+                    .tasks
+                    .kernel_created(&lead_ref, &run.id, TaskKind::Delegation, &by.by)
+                    .await
+                    .ok()
+                    .flatten();
+                match recorded {
+                    Some(task) => {
+                        run.task_id = Some(task.id.0.clone());
+                        if let Ok(rev) =
+                            store::set_task_id(&state.db, run.id.clone(), task.id.0.clone()).await
+                        {
+                            run.rev = rev;
+                        }
+                        crate::orchestration::kernel::feed::feed(&state, &task.id).await;
+                    }
+                    // Refused before any task was recorded.
+                    None => {
+                        run.state.mao_phase = Phase::Failed;
+                        run.state.review_summary =
+                            Some(format!("The Lead could not start: {error}"));
+                    }
+                }
+            }
+        }
+        // An agent that was not available is not picked for this Lead again.
+        if let Ok(task) = &delegated {
+            for spec in &unavailable {
+                run.state.gates.failed_agents.push(FailedAgent {
+                    task_id: task.task_id.clone(),
+                    agent: candidate_key(spec),
+                });
             }
         }
         Ok(())

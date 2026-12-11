@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use super::domain::{
     now_ms, ChildCounts, NoticeTarget, PendingNotice, Task, TaskBinding, TaskChange, TaskEvent,
-    TaskFilter, TaskId, TaskPrincipal, TaskState, REPORTED_STATES,
+    TaskFilter, TaskId, TaskOrigin, TaskPrincipal, TaskState, REPORTED_STATES,
 };
 use super::ports::{TaskFuture, TaskStore, TaskStoreError};
 use crate::platform::store::sqlite::{Migration, SqliteStore};
@@ -71,6 +71,8 @@ ALTER TABLE tasks ADD COLUMN run_id TEXT;
 ALTER TABLE tasks ADD COLUMN spec_json TEXT;
 ALTER TABLE tasks ADD COLUMN result_json TEXT;
 CREATE INDEX tasks_by_run ON tasks(run_id) WHERE run_id IS NOT NULL;
+", "
+CREATE INDEX tasks_by_client_ref ON tasks(client_ref) WHERE client_ref IS NOT NULL;
 "],
 };
 
@@ -93,16 +95,30 @@ impl TaskStore for SqliteTaskStore {
     }
 
     fn insert<'a>(&'a self, task: &'a Task) -> TaskFuture<'a, Task> {
+        self.insert_with_spec(task, None)
+    }
+
+    fn insert_with_spec<'a>(
+        &'a self,
+        task: &'a Task,
+        spec: Option<&'a str>,
+    ) -> TaskFuture<'a, Task> {
         let task = task.clone();
+        let spec = spec.map(str::to_owned);
         Box::pin(self.db.call(move |c| {
             let tx = c.transaction()?;
             let seq = next_seq(&tx)?;
             let mut task = task;
             task.seq = seq;
             // A task started from another inherits its parent's run (`run_id`):
-            // the only place run ids are inherited.
+            // the only place run ids are inherited. One the kernel opens for
+            // a run's action is that run's from this same write.
+            let kernels = (task.origin == TaskOrigin::Device)
+                .then_some(task.client_ref.as_deref())
+                .flatten()
+                .and_then(crate::orchestration::kernel::store::run_of_ref);
             tx.execute(
-                &format!("INSERT INTO tasks({TASK_COLUMNS}, run_id) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, (SELECT parent.run_id FROM tasks parent WHERE parent.id = ?13))"),
+                &format!("INSERT INTO tasks({TASK_COLUMNS}, run_id, spec_json) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, COALESCE((SELECT parent.run_id FROM tasks parent WHERE parent.id = ?13), ?23), ?24)"),
                 params![
                     task.id.0,
                     enum_text(&task.kind)?,
@@ -126,6 +142,8 @@ impl TaskStore for SqliteTaskStore {
                     task.requester_server_id,
                     task.reopened_ms.map(|at| at as i64),
                     task.reopen_count as i64,
+                    kernels,
+                    spec,
                 ],
             )?;
             append_event(&tx, &task.id, seq, None, task.state, "created", None)?;
@@ -221,6 +239,16 @@ impl TaskStore for SqliteTaskStore {
                 sql.push_str(&format!(
                     " AND json_extract(binding, '$.kind') = 'peer' \
                      AND json_extract(binding, '$.peer_id') = ?{}",
+                    args.len()
+                ));
+            }
+            if filter.any_peer {
+                sql.push_str(" AND json_extract(binding, '$.kind') = 'peer'");
+            }
+            if let Some(since) = filter.updated_since {
+                args.push(since.to_string());
+                sql.push_str(&format!(
+                    " AND updated_ms >= CAST(?{} AS INTEGER)",
                     args.len()
                 ));
             }
@@ -539,6 +567,20 @@ impl TaskStore for SqliteTaskStore {
                 params![id, enum_text(&state)?, seq as i64, at_ms as i64],
             )?;
             Ok(())
+        }))
+    }
+
+    fn is_told<'a>(&'a self, task: &'a Task) -> TaskFuture<'a, bool> {
+        let (id, seq) = (task.id.0.clone(), task.seq);
+        Box::pin(self.db.call(move |c| {
+            let told: Option<Option<i64>> = c
+                .query_row(
+                    "SELECT told_seq FROM task_notices WHERE task_id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(told.flatten() == Some(seq as i64))
         }))
     }
 

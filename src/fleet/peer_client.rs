@@ -836,13 +836,33 @@ pub(crate) struct RemoteTask {
     /// name once it has one, else its goal's first sentence.
     #[serde(default)]
     pub title: Option<String>,
+    /// The model its session runs over there, as that computer reports it.
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub binding: Option<RemoteBinding>,
+}
+
+/// What a task over there reports of its binding: its agent, if it has a
+/// session.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct RemoteBinding {
+    #[serde(default)]
+    pub agent_id: Option<String>,
+}
+
+impl RemoteTask {
+    /// The agent of its session over there, if it reports one.
+    pub(crate) fn agent_id(&self) -> Option<String> {
+        self.binding.as_ref()?.agent_id.clone()
+    }
 }
 
 /// What a peer's task socket says.
 #[derive(Debug)]
 pub(crate) enum FeedItem {
     /// One of B's tasks changed; this is it now.
-    Task(RemoteTask),
+    Task(Box<RemoteTask>),
     /// B dropped task frames for this socket: read the mirrored tasks again.
     Resync,
 }
@@ -902,7 +922,7 @@ impl TaskFeed {
             let frame = self.next_plaintext().await?;
             match frame["t"].as_str() {
                 Some("task") => match remote(frame["data"].clone()) {
-                    Ok(task) => return Some(FeedItem::Task(task)),
+                    Ok(task) => return Some(FeedItem::Task(Box::new(task))),
                     // A view this side cannot read: the follower's poll
                     // fetches it.
                     Err(_) => return Some(FeedItem::Resync),

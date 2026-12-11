@@ -28,7 +28,7 @@ use crate::agents::domain::{
 };
 use crate::agents::manager::AgentManager;
 use crate::agents::ports::agent::AgentError;
-use crate::orchestration::kernel::types::{AttemptEnd, Input, WorkResult, WorkSpec};
+use crate::orchestration::kernel::types::{AttemptEnd, Input, Role, WorkResult, WorkSpec};
 use crate::platform::store::sqlite::{Migration, SqliteStore};
 use crate::AppState;
 
@@ -41,6 +41,8 @@ CREATE TABLE task_attempts(task_id TEXT NOT NULL, n INTEGER NOT NULL, agent TEXT
 ", "
 CREATE INDEX task_attempts_by_asid ON task_attempts(asid);
 CREATE INDEX task_attempts_by_request ON task_attempts(end_requested);
+", "
+ALTER TABLE task_attempts ADD COLUMN end_asked_ms INTEGER;
 "],
 };
 
@@ -61,12 +63,10 @@ pub(crate) struct AttemptRow {
     pub end_requested: Option<String>,
 }
 
-/// What a new attempt runs. Its `Debug` leaves out the MCP server entry,
-/// which carries the attempt's bearer token.
+/// What a new attempt runs. Its `Debug` leaves out the prompt's text.
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct AttemptSpec {
-    /// The attempt's number, the one the caller minted its credential for
-    /// ([`TaskService::next_attempt_number`]).
+    /// The attempt's number ([`TaskService::next_attempt_number`]).
     pub n: u32,
     pub agent: String,
     pub model: Option<String>,
@@ -74,7 +74,14 @@ pub(crate) struct AttemptSpec {
     pub machine: Option<String>,
     pub cwd: Option<String>,
     pub prompt: String,
-    pub mcp_servers: Option<Value>,
+    /// The attempt works for its task's run as `role`: it gets a run
+    /// credential of its own, minted once the number is claimed and
+    /// recorded for its session before its first prompt. `None`: not a run
+    /// session.
+    pub role: Option<Role>,
+    /// Whether the attempt's session stops asking for permission: what the
+    /// task's first session was opened with.
+    pub auto_approve: bool,
 }
 
 impl std::fmt::Debug for AttemptSpec {
@@ -86,11 +93,9 @@ impl std::fmt::Debug for AttemptSpec {
             .field("variant", &self.variant)
             .field("machine", &self.machine)
             .field("cwd", &self.cwd)
+            .field("auto_approve", &self.auto_approve)
             .field("prompt_chars", &self.prompt.chars().count())
-            .field(
-                "mcp_servers",
-                &self.mcp_servers.as_ref().map(|_| "<redacted>"),
-            )
+            .field("role", &self.role)
             .finish()
     }
 }
@@ -121,7 +126,7 @@ impl JsonColumn {
 }
 
 impl TaskService {
-    fn sql(&self) -> Result<Arc<SqliteStore>, TaskError> {
+    pub(super) fn sql(&self) -> Result<Arc<SqliteStore>, TaskError> {
         self.store
             .sqlite()
             .ok_or_else(|| TaskError::Store(anyhow::anyhow!("the task store keeps no runs")))
@@ -162,6 +167,27 @@ impl TaskService {
         row.ok_or(TaskError::NotFound)
     }
 
+    /// Whether task `task` is filed under a run that is over, or whose state
+    /// cannot be told: nothing of such a run may start any more.
+    pub(crate) async fn in_closed_run(&self, task: &TaskId) -> Result<bool, TaskError> {
+        let task = task.0.clone();
+        self.sql()?
+            .call(move |c| {
+                let run: Option<String> = c
+                    .query_row("SELECT run_id FROM tasks WHERE id = ?1", [task], |row| {
+                        row.get(0)
+                    })
+                    .optional()?
+                    .flatten();
+                Ok(run.is_some_and(|run| {
+                    crate::mcp::run_tokens::run_liveness(c, &run)
+                        != crate::mcp::run_tokens::Liveness::Live
+                }))
+            })
+            .await
+            .map_err(Into::into)
+    }
+
     /// Every task of run `run_id`, in all states, oldest first.
     pub(crate) async fn tasks_of_run(&self, run_id: &str) -> Result<Vec<TaskView>, TaskError> {
         let run_id = run_id.to_owned();
@@ -184,11 +210,6 @@ impl TaskService {
             }
         }
         Ok(self.present_all(&tasks).await?)
-    }
-
-    pub(crate) async fn set_spec(&self, task: &TaskId, spec: &WorkSpec) -> Result<(), TaskError> {
-        self.set_json(task, JsonColumn::Spec, serde_json::to_string(spec))
-            .await
     }
 
     pub(crate) async fn spec_of(&self, task: &TaskId) -> Result<Option<WorkSpec>, TaskError> {
@@ -259,13 +280,15 @@ impl TaskService {
     /// Start attempt `spec.n` at open task `task`: a new session of
     /// `spec.agent`, the task rebound to it, and `spec.prompt` sent.
     ///
-    /// `spec.n` is the number the caller minted `spec.mcp_servers` for
-    /// ([`Self::next_attempt_number`]). A number not past every number the
-    /// task has used is refused and touches nothing. Otherwise the number
-    /// is claimed in one transaction that also checks the task is open and
-    /// no other attempt is starting; from then on any refusal spends the
-    /// number (a failed start, not shown as an attempt) and revokes its
-    /// credential, and so does dropping this future.
+    /// `spec.n` is the number [`Self::next_attempt_number`] gave. A number
+    /// not past every number the task has used is refused and touches
+    /// nothing. Otherwise the number is claimed in one transaction that also
+    /// checks the task is open and no other attempt is starting; from then
+    /// on any refusal spends the number (a failed start, not shown as an
+    /// attempt) and revokes its credential, and so does dropping this
+    /// future. With `spec.role`, the claimed attempt's run credential is
+    /// minted for the task's run, handed to the new session and recorded for
+    /// it before the first prompt.
     ///
     /// The live attempt is ended as taken over, the new session opened and
     /// bound (the attempt is `starting` until its first prompt was
@@ -282,13 +305,12 @@ impl TaskService {
         spec: AttemptSpec,
     ) -> Result<AttemptRow, TaskError> {
         let n = spec.n;
-        let minted = spec.mcp_servers.is_some();
         let Some(stored) = self.store.get(task).await? else {
-            return refused(state, task, n, minted, TaskError::NotFound).await;
+            return Err(TaskError::NotFound);
         };
         if stored.kind != TaskKind::Delegation {
             let error = TaskError::InvalidRequest("an attempt needs an open delegation".into());
-            return refused(state, task, n, minted, error).await;
+            return Err(error);
         }
         if !stored.state.is_terminal() {
             self.ensure_first_attempt(&stored).await;
@@ -320,12 +342,12 @@ impl TaskService {
             }
             Claim::Ended => {
                 let error = TaskError::InvalidRequest("the task has ended".into());
-                return refused(state, task, n, minted, error).await;
+                return Err(error);
             }
             Claim::Busy => {
                 let error =
                     TaskError::InvalidRequest("another attempt at this task is starting".into());
-                return refused(state, task, n, minted, error).await;
+                return Err(error);
             }
         }
         // From here attempt `n` is this caller's: every way out that is not
@@ -334,7 +356,8 @@ impl TaskService {
         let mut start = StartGuard {
             state: state.clone(),
             row: claim.clone(),
-            minted,
+            // Revoking what was never minted revokes nothing.
+            minted: spec.role.is_some(),
             session: None,
             armed: true,
         };
@@ -354,11 +377,18 @@ impl TaskService {
         };
         let agent_id = manager.agent().kind();
         let cwd = claim.cwd.as_deref();
-        let credential = match &spec.mcp_servers {
-            Some(_) if !manager.agent().scoped_session_credentials() => {
-                return start.fail(TaskError::DelegationScopeUnsupported).await;
-            }
-            Some(servers) => SessionCredential::Run(servers),
+        // An agent that cannot give one session its own credential keeps
+        // its shared one for a run session, as before run credentials.
+        let run_credential = match spec.role {
+            Some(_) if !manager.agent().scoped_session_credentials() => None,
+            Some(role) => match mint_run_credential(state, task, n, role, agent_id).await {
+                Ok(minted) => Some(minted),
+                Err(error) => return start.fail(error).await,
+            },
+            None => None,
+        };
+        let credential = match &run_credential {
+            Some(minted) => SessionCredential::Run(&minted.servers),
             None if self.forwarded(&stored).await => {
                 if !manager.agent().scoped_session_credentials() {
                     return start.fail(TaskError::DelegationScopeUnsupported).await;
@@ -430,7 +460,14 @@ impl TaskService {
             let ran_again = old.end_requested.as_deref() == Some(RAN_AGAIN);
             let ended = old.ended_ms.is_none()
                 && self
-                    .end_attempt_as(state, None, old, &AttemptEnd::TakenOver, Some(UNSTOPPED))
+                    .end_attempt_as(
+                        state,
+                        None,
+                        old,
+                        &AttemptEnd::TakenOver,
+                        Some(UNSTOPPED),
+                        false,
+                    )
                     .await;
             if ran_again {
                 self.write_quietly(
@@ -454,7 +491,7 @@ impl TaskService {
             cwd,
             model: model.as_ref(),
             mode: None,
-            auto_approve: true,
+            auto_approve: spec.auto_approve,
             credential,
             extra_instruction: None,
         };
@@ -466,6 +503,11 @@ impl TaskService {
         start.session = Some(opened.asid.clone());
         if let Some(why) = &opened.unannounced {
             tracing::debug!(task = %task.0, why, "attempt session");
+        }
+        if let Some(minted) = &run_credential {
+            if let Err(error) = minted.record(state, &opened.asid.0).await {
+                return start.fail(error).await;
+            }
         }
         let row = AttemptRow {
             agent: agent_id.to_owned(),
@@ -535,22 +577,27 @@ impl TaskService {
     /// The interrupt is always sent, a retry of a request already asked
     /// included. An agent's answer means it took the interrupt, not that
     /// the turn stopped, so:
-    /// - a session that is gone, or has nothing to interrupt, is ended (or
-    ///   suspended) at once;
+    /// - a session that is gone, or has nothing to interrupt (an interrupt
+    ///   that says gone of a session that still reads included), is ended
+    ///   (or suspended) at once;
     /// - an answered end of a session not seen running is made at once,
     ///   the row marked to be stopped ([`UNSTOPPED`]) so the sweep stops a
     ///   turn that went on after all;
-    /// - an answered end of a running turn waits up to [`STOP_WAIT`] for
-    ///   its stop ([`Self::on_session_end`]), then is made anyway, marked to
-    ///   be stopped (dropping the wait leaves the request asked);
+    /// - an answered end of a running turn waits for its stop
+    ///   ([`Self::on_session_end`]) until [`STOP_WAIT`] after the end was
+    ///   first asked, then is made anyway, marked to be stopped (dropping
+    ///   the wait leaves the request asked; a retry waits only what is
+    ///   left);
     /// - an answered freeze of a running turn waits for its stop.
     ///
-    /// An end already asked stands: nothing asked later replaces it. An
+    /// An end already asked stands: nothing asked later replaces it, and a
+    /// call that loses to a concurrent one carries on as its retry. An
     /// attempt still starting cannot be asked yet. Only an agent's refusal
-    /// withdraws the request, and is the error; an agent that does not
-    /// answer, fails on the way or is not attached is the error too, but
-    /// the request stands: the stop may still come. Either way, a request
-    /// seen through meanwhile is success.
+    /// of a first ask withdraws the request, and is the error; a refused
+    /// retry, an agent that does not answer, fails on the way or is not
+    /// attached is the error too, but the request stands: the stop may
+    /// still come. Either way, a request seen through meanwhile is success.
+    /// An end is made only under the mark it was asked with.
     pub(crate) async fn request_interrupt(
         &self,
         state: &AppState,
@@ -563,32 +610,60 @@ impl TaskService {
         let Some(live) = self.live_attempt(task).await? else {
             return Ok(false);
         };
-        let (marked, withdrawn_to, end) = match Mark::of(&live) {
-            Mark::Starting => {
-                return Err(TaskError::InvalidRequest(
-                    "the task's attempt is still starting".into(),
-                ))
-            }
-            // Asked before: asked again, as it was.
-            Mark::End(asked) => (live.clone(), None, Some(asked)),
-            _ => {
-                let mark = match end {
-                    None => SUSPEND.to_owned(),
-                    Some(end) => mark_text(end)?,
-                };
-                if !self.set_mark(&live, Some(&mark)).await? {
-                    // Asked or ended meanwhile, by a caller that interrupts.
-                    return Ok(true);
+        self.interrupt_attempt(state, task, live, end).await
+    }
+
+    /// [`Self::request_interrupt`] of `live`, the live attempt as read.
+    pub(super) async fn interrupt_attempt(
+        &self,
+        state: &AppState,
+        task: &TaskId,
+        mut live: AttemptRow,
+        end: Option<&AttemptEnd>,
+    ) -> Result<bool, TaskError> {
+        // The mark a refusal withdraws the request to; none for a retry,
+        // whose request stands whatever the agent answers.
+        let mut lost = 0;
+        let (marked, withdrawn_to, end) = loop {
+            match Mark::of(&live) {
+                Mark::Starting => {
+                    return Err(TaskError::InvalidRequest(
+                        "the task's attempt is still starting".into(),
+                    ))
                 }
-                let marked = AttemptRow {
-                    end_requested: Some(mark),
-                    ..live.clone()
-                };
-                (marked, live.end_requested.clone(), end.cloned())
+                // Asked before: asked again, as it was.
+                Mark::End(asked) => break (live, None, Some(asked)),
+                _ => {
+                    let mark = match end {
+                        None => SUSPEND.to_owned(),
+                        Some(end) => mark_text(end)?,
+                    };
+                    let asked_ms = end.is_some().then(now_ms);
+                    if self.set_mark_asked(&live, Some(&mark), asked_ms).await? {
+                        let withdrawn_to = live.end_requested.clone();
+                        let marked = AttemptRow {
+                            end_requested: Some(mark),
+                            ..live
+                        };
+                        break (marked, Some(withdrawn_to), end.cloned());
+                    }
+                    // Lost to a concurrent request: carry on as its retry,
+                    // a few times; past that, asked but not confirmed.
+                    lost += 1;
+                    if lost >= MAX_LOST_MARKS {
+                        return Err(TaskError::Backend(
+                            "the stop request kept changing under it; try again".into(),
+                        ));
+                    }
+                    match self.read_row(&live.task_id, live.n).await? {
+                        Some(now) if now.ended_ms.is_none() => live = now,
+                        _ => return Ok(true),
+                    }
+                }
             }
         };
-        let asid = live.asid.clone().unwrap_or_default();
-        let Some(manager) = state.agent_runtime.manager_for_agent(&live.agent).await else {
+        let asid = marked.asid.clone().unwrap_or_default();
+        let Some(manager) = state.agent_runtime.manager_for_agent(&marked.agent).await else {
             // Nobody to stop it: the request stands, as for a timeout.
             return Err(TaskError::Backend("the agent is not attached".into()));
         };
@@ -601,22 +676,24 @@ impl TaskService {
         let gone = matches!(answer, Stop::Gone);
         let at_rest = gone || matches!(answer, Stop::Idle) || !running;
         let (error, withdraw) = match answer {
-            Stop::Taken | Stop::Idle | Stop::Gone => (None, false),
-            Stop::Refused(error) => (Some(error), true),
-            Stop::Unsure(error) => (Some(error), false),
+            Stop::Taken | Stop::Idle | Stop::Gone => (None, None),
+            Stop::Refused(error) => (Some(error), withdrawn_to),
+            Stop::Unsure(error) => (Some(error), None),
             Stop::Slow => (
                 Some(TaskError::Backend(
                     "the agent did not answer in time".into(),
                 )),
-                false,
+                None,
             ),
         };
         if let Some(error) = error {
             if self.seen_through(&marked).await {
                 return Ok(true);
             }
-            if withdraw && !self.set_mark(&marked, withdrawn_to.as_deref()).await? {
-                return Ok(true);
+            if let Some(to) = withdraw {
+                if !self.set_mark(&marked, to.as_deref()).await? {
+                    return Ok(true);
+                }
             }
             return Err(error);
         }
@@ -629,9 +706,23 @@ impl TaskService {
             return Ok(true);
         };
         if !at_rest {
+            // Counted from the first ask, so a caller that keeps cutting
+            // the call short still gets the end made at the bound.
+            // A first ask in the future (a clock set back, a wrong stored
+            // time) counts as asked now: the wait is never longer than
+            // the stop wait.
+            let now = now_ms();
+            let asked = self
+                .end_asked_ms(&marked)
+                .await
+                .filter(|&at| at <= now)
+                .unwrap_or(now);
             let wait = stop_wait();
+            let left = asked
+                .saturating_add(wait.as_millis() as u64)
+                .saturating_sub(now_ms());
             let step = (wait / 4).min(std::time::Duration::from_millis(250));
-            let until = tokio::time::Instant::now() + wait;
+            let until = tokio::time::Instant::now() + std::time::Duration::from_millis(left);
             while tokio::time::Instant::now() < until {
                 tokio::time::sleep(step).await;
                 if self.seen_through(&marked).await {
@@ -639,22 +730,44 @@ impl TaskService {
                 }
             }
         }
-        // A turn that went on after all is stopped again by the sweep. (Not
-        // ended here: seen through meanwhile.)
+        // A turn that went on after all is stopped again by the sweep. Made
+        // only under the mark it was asked with: not once seen through, nor
+        // once Done dropped the request.
         let run = self.run_of(task).await.ok().flatten();
         let mark = (!gone).then_some(UNSTOPPED);
-        self.end_attempt_as(state, run.as_deref(), &marked, &end, mark)
+        self.end_attempt_as(state, run.as_deref(), &marked, &end, mark, true)
             .await;
         Ok(true)
     }
 
     /// Whether the request on `marked` is no longer pending: its attempt
-    /// ended, or its mark moved on.
+    /// ended or is gone, or its mark moved on. A failed read is not.
     async fn seen_through(&self, marked: &AttemptRow) -> bool {
-        match self.row_at(&marked.task_id, marked.n).await {
-            Some(now) => now.ended_ms.is_some() || now.end_requested != marked.end_requested,
-            None => true,
+        match self.read_row(&marked.task_id, marked.n).await {
+            Ok(Some(now)) => now.ended_ms.is_some() || now.end_requested != marked.end_requested,
+            Ok(None) => true,
+            Err(_) => false,
         }
+    }
+
+    /// When the end pending on `row` was first asked, if recorded.
+    async fn end_asked_ms(&self, row: &AttemptRow) -> Option<u64> {
+        let (task, n) = (row.task_id.clone(), row.n);
+        self.sql()
+            .ok()?
+            .call(move |c| {
+                Ok(c.query_row(
+                    "SELECT end_asked_ms FROM task_attempts WHERE task_id = ?1 AND n = ?2",
+                    params![task, n],
+                    |r| r.get::<_, Option<i64>>(0),
+                )
+                .optional()?)
+            })
+            .await
+            .ok()
+            .flatten()
+            .flatten()
+            .map(|ms| ms as u64)
     }
 
     /// The attempts at `task`, in order. A start that failed keeps its
@@ -691,19 +804,22 @@ impl TaskService {
     /// started (no row) has ended; a failed start has; an attempt of a task
     /// that is done has not, until its run ends.
     pub(crate) async fn attempt_ended(&self, task: &TaskId, n: u32) -> Result<bool, TaskError> {
+        let task = task.0.clone();
         Ok(self
-            .all_attempts(task)
-            .await?
-            .iter()
-            .find(|row| row.n == n)
-            .is_none_or(|row| row.ended_ms.is_some()))
+            .sql()?
+            .call(move |c| Ok(attempt_ended_in(c, &task, n)?))
+            .await?)
     }
 
     /// End every attempt still open in run `run` (the run finished or was
     /// stopped), and revoke their credentials. How many ended.
-    pub(crate) async fn end_run_attempts(&self, state: &AppState, run: &str) -> usize {
+    pub(crate) async fn end_run_attempts(
+        &self,
+        state: &AppState,
+        run: &str,
+    ) -> anyhow::Result<usize> {
         let Ok(db) = self.sql() else {
-            return 0;
+            return Ok(0);
         };
         let run = run.to_owned();
         let ended = db
@@ -740,15 +856,9 @@ impl TaskService {
                 Ok(ended)
             })
             .await;
-        let ended = match ended {
-            Ok(ended) => ended,
-            Err(error) => {
-                tracing::warn!(%error, "the run's attempts were not ended");
-                return 0;
-            }
-        };
+        let ended = ended?;
         self.pay_revocations(state).await;
-        ended
+        Ok(ended)
     }
 
     /// Whether a notice told to session `asid` waits: the session of a run
@@ -1393,7 +1503,7 @@ impl TaskService {
             // is stopped with the agent work below.
             for row in rows.iter().filter(|row| row.ended_ms.is_none()) {
                 if let Mark::End(asked) = Mark::of(row) {
-                    self.end_attempt_as(state, None, row, &asked, Some(UNSTOPPED))
+                    self.end_attempt_as(state, None, row, &asked, Some(UNSTOPPED), false)
                         .await;
                 }
             }
@@ -1494,7 +1604,12 @@ impl TaskService {
                 continue;
             };
             let asid = row.asid.clone().unwrap_or_default();
+            // Every stop goes only to a row read again right before it: what
+            // changed since the pass began (a resume) is left to the next.
             if row.ended_ms.is_some() {
+                if !self.unchanged(&row).await {
+                    continue;
+                }
                 // Gone, or the limit passed whatever the answer -- unless the
                 // answer is merely slow.
                 let done = match stop(&manager, &asid, limit).await {
@@ -1518,14 +1633,21 @@ impl TaskService {
                 continue;
             }
             let mark = Mark::of(&row);
+            let key = (row.task_id.clone(), row.n, "at_rest".to_owned());
             // A freeze or an end asked is asked again; a resume is never
             // interrupted (it would stop the resumed turn), only read.
             let rest = match mark {
-                Mark::Suspend | Mark::End(_) => match stop(&manager, &asid, limit).await {
-                    Stop::Gone | Stop::Idle => Some(true),
-                    Stop::Slow => None,
-                    _ => Some(false),
-                },
+                Mark::Suspend | Mark::End(_) => {
+                    if !self.unchanged(&row).await {
+                        sweep_seen().remove(&key);
+                        continue;
+                    }
+                    match stop(&manager, &asid, limit).await {
+                        Stop::Gone | Stop::Idle => Some(true),
+                        Stop::Slow => None,
+                        _ => Some(false),
+                    }
+                }
                 Mark::ResumedPending | Mark::Resumed => {
                     match probe(limit, manager.sessions().get_session(&asid)).await {
                         Probe::Gone => Some(true),
@@ -1535,7 +1657,6 @@ impl TaskService {
                 }
                 _ => continue,
             };
-            let key = (row.task_id.clone(), row.n, "at_rest".to_owned());
             match rest {
                 Some(true) => {}
                 Some(false) => {
@@ -1553,13 +1674,14 @@ impl TaskService {
             }
             sweep_seen().remove(&key);
             if let Mark::End(asked) = mark {
-                // Made as by a stop, the row marked to be stopped.
+                // Made as by a stop, the row marked to be stopped; only if
+                // still asked (Done drops the request).
                 let run = self
                     .run_of(&TaskId(row.task_id.clone()))
                     .await
                     .ok()
                     .flatten();
-                self.end_attempt_as(state, run.as_deref(), &row, &asked, Some(UNSTOPPED))
+                self.end_attempt_as(state, run.as_deref(), &row, &asked, Some(UNSTOPPED), true)
                     .await;
                 continue;
             }
@@ -2005,11 +2127,21 @@ impl TaskService {
         }
     }
 
+    /// Whether `row` reads now as it was read.
+    async fn unchanged(&self, row: &AttemptRow) -> bool {
+        self.row_at(&row.task_id, row.n).await.as_ref() == Some(row)
+    }
+
     /// Row `n` of `task`'s ledger.
     async fn row_at(&self, task: &str, n: u32) -> Option<AttemptRow> {
+        self.read_row(task, n).await.ok().flatten()
+    }
+
+    /// [`Self::row_at`], telling a failed read from a missing row.
+    async fn read_row(&self, task: &str, n: u32) -> Result<Option<AttemptRow>, TaskError> {
         let task = task.to_owned();
-        self.sql()
-            .ok()?
+        Ok(self
+            .sql()?
             .call(move |c| {
                 Ok(c.query_row(
                     &format!(
@@ -2020,9 +2152,7 @@ impl TaskService {
                 )
                 .optional()?)
             })
-            .await
-            .ok()
-            .flatten()
+            .await?)
     }
 
     /// The newest attempt at `task` running a session.
@@ -2211,7 +2341,7 @@ impl TaskService {
     }
 
     /// Point the notices told to session `from` (any agent's) at `to`.
-    async fn retarget_session_notices(&self, from: &str, to: &NoticeTarget) {
+    pub(crate) async fn retarget_session_notices(&self, from: &str, to: &NoticeTarget) {
         let Ok(to) = serde_json::to_string(to) else {
             return;
         };
@@ -2261,19 +2391,31 @@ impl TaskService {
     /// Set live attempt `row`'s mark to `mark`, if it still holds the mark
     /// `row` was read with (nothing written since replaces). Whether it did.
     async fn set_mark(&self, row: &AttemptRow, mark: Option<&str>) -> Result<bool, TaskError> {
+        self.set_mark_asked(row, mark, None).await
+    }
+
+    /// [`Self::set_mark`], recording an end's first ask at `asked_ms`.
+    async fn set_mark_asked(
+        &self,
+        row: &AttemptRow,
+        mark: Option<&str>,
+        asked_ms: Option<u64>,
+    ) -> Result<bool, TaskError> {
         let (task, n, was, mark) = (
             row.task_id.clone(),
             row.n,
             row.end_requested.clone(),
             mark.map(str::to_owned),
         );
+        let asked_ms = asked_ms.map(|ms| ms as i64);
         Ok(self
             .sql()?
             .call(move |c| {
                 Ok(c.execute(
-                    "UPDATE task_attempts SET end_requested = ?3 \
+                    "UPDATE task_attempts SET end_requested = ?3, \
+                       end_asked_ms = COALESCE(?5, end_asked_ms) \
                      WHERE task_id = ?1 AND n = ?2 AND ended_ms IS NULL AND end_requested IS ?4",
-                    params![task, n, mark, was],
+                    params![task, n, mark, was, asked_ms],
                 )? == 1)
             })
             .await?)
@@ -2310,10 +2452,11 @@ impl TaskService {
         row: &AttemptRow,
         end: &AttemptEnd,
     ) -> bool {
-        self.end_attempt_as(state, run, row, end, None).await
+        self.end_attempt_as(state, run, row, end, None, false).await
     }
 
-    /// [`Self::end_attempt`], leaving `mark` on the ended row.
+    /// [`Self::end_attempt`], leaving `mark` on the ended row; with
+    /// `as_asked`, only while the row still has the mark it was read with.
     async fn end_attempt_as(
         &self,
         state: &AppState,
@@ -2321,18 +2464,21 @@ impl TaskService {
         row: &AttemptRow,
         end: &AttemptEnd,
         mark: Option<&str>,
+        as_asked: bool,
     ) -> bool {
         let Ok(db) = self.sql() else {
             return false;
         };
         let (task, n, reason) = (row.task_id.clone(), row.n, end_reason(end));
         let mark = mark.map(str::to_owned);
+        let asked = row.end_requested.clone();
         let ended = db
             .call(move |c| {
                 Ok(c.execute(
                     "UPDATE task_attempts SET ended_ms = ?3, end_reason = ?4, end_requested = ?5 \
-                     WHERE task_id = ?1 AND n = ?2 AND ended_ms IS NULL",
-                    params![task, n, now_ms() as i64, reason, mark],
+                     WHERE task_id = ?1 AND n = ?2 AND ended_ms IS NULL \
+                       AND (NOT ?6 OR end_requested IS ?7)",
+                    params![task, n, now_ms() as i64, reason, mark, as_asked, asked],
                 )?)
             })
             .await;
@@ -2481,6 +2627,218 @@ impl Drop for StartGuard {
                 .await;
         });
     }
+}
+
+/// Where a run's delegation sits: the run, and the role its session plays.
+#[derive(Clone, Debug)]
+pub(crate) struct RunSeat {
+    pub run_id: String,
+    pub role: Role,
+}
+
+impl TaskService {
+    /// Seat new task `task` in run `seat`: file it under the run, and, for a
+    /// new session of an agent that can give one session its own
+    /// credential (`scoped`), claim its attempt 1 (no session yet) and mint
+    /// that attempt's run credential. `existing`: a person's session the run
+    /// takes over, which gets no credential now (its next load gives it one).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn seat_first_attempt(
+        &self,
+        state: &AppState,
+        task: &Task,
+        seat: &RunSeat,
+        agent: &str,
+        scoped: bool,
+        spec: &AttemptSpec,
+        existing: Option<&str>,
+    ) -> Result<Option<RunCredential>, TaskError> {
+        if self.run_of(&task.id).await?.as_deref() != Some(seat.run_id.as_str()) {
+            self.assign_run(&task.id, &seat.run_id).await?;
+        }
+        // Read after the filing: a Stop that read the run's tasks before
+        // this one was filed had already ended the run, so the run's end is
+        // seen here. A run whose state cannot be told takes nothing either.
+        let run_id = seat.run_id.clone();
+        let live = self
+            .sql()?
+            .call(move |c| {
+                Ok(crate::mcp::run_tokens::run_liveness(c, &run_id)
+                    == crate::mcp::run_tokens::Liveness::Live)
+            })
+            .await?;
+        if !live {
+            return Err(TaskError::RunClosed);
+        }
+        if existing.is_some() || !scoped {
+            return Ok(None);
+        }
+        let row = AttemptRow {
+            task_id: task.id.0.clone(),
+            n: 1,
+            agent: agent.to_owned(),
+            model: trimmed(spec.model.as_deref()),
+            variant: trimmed(spec.variant.as_deref()),
+            machine: None,
+            asid: None,
+            cwd: spec.cwd.clone(),
+            started_ms: now_ms(),
+            ended_ms: None,
+            end_reason: None,
+            end_requested: None,
+        };
+        let db = self.sql()?;
+        db.call(move |c| {
+            c.execute(
+                &format!(
+                    "INSERT INTO task_attempts({ATTEMPT_COLUMNS}) \
+                     VALUES(?1, 1, ?2, ?3, ?4, NULL, NULL, ?5, ?6, NULL, NULL, NULL)"
+                ),
+                params![
+                    row.task_id,
+                    row.agent,
+                    row.model,
+                    row.variant,
+                    row.cwd,
+                    row.started_ms as i64
+                ],
+            )?;
+            Ok(())
+        })
+        .await?;
+        mint_run_credential(state, &task.id, 1, seat.role, agent)
+            .await
+            .map(Some)
+    }
+
+    /// Session `asid` of `agent` opened for seated task `task`: its attempt 1
+    /// names it, and the run records it before its first prompt, with
+    /// `minted`, or, for a person's session of an agent that can be given a
+    /// credential of its own (`scoped`), without a token.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn seat_session(
+        &self,
+        state: &AppState,
+        task: &TaskId,
+        seat: &RunSeat,
+        agent: &str,
+        scoped: bool,
+        asid: &str,
+        minted: Option<&RunCredential>,
+    ) -> Result<(), TaskError> {
+        let (task_key, session) = (task.0.clone(), asid.to_owned());
+        self.sql()?
+            .call(move |c| {
+                c.execute(
+                    "UPDATE task_attempts SET asid = ?2 WHERE task_id = ?1 AND n = 1 \
+                     AND asid IS NULL",
+                    params![task_key, session],
+                )?;
+                Ok(())
+            })
+            .await?;
+        let refused =
+            || TaskError::InvalidRequest("the run session's credential was refused".into());
+        match minted {
+            Some(minted) => minted.record(state, asid).await,
+            None if !scoped => Ok(()),
+            None => {
+                let binding = crate::mcp::tokens::TokenBinding::Run {
+                    run_id: seat.run_id.clone(),
+                    task_id: task.0.clone(),
+                    attempt: 1,
+                    role: crate::mcp::run_tokens::role_text(seat.role),
+                    agent_id: agent.to_owned(),
+                };
+                crate::mcp::run_tokens::record(state, asid, &binding, None)
+                    .await
+                    .map_err(|_| refused())
+            }
+        }
+    }
+
+    /// A seated delegation failed: its attempt 1 ends as a failed start and
+    /// its credential is revoked.
+    pub(crate) async fn unseat(&self, state: &AppState, task: &TaskId) {
+        self.write_quietly(
+            "UPDATE task_attempts SET ended_ms = COALESCE(ended_ms, ?3), \
+             end_reason = COALESCE(end_reason, ?4), end_requested = ?5 \
+             WHERE task_id = ?1 AND n = ?2",
+            vec![
+                task.0.clone(),
+                "1".to_owned(),
+                now_ms().to_string(),
+                START_FAILED.to_owned(),
+                SETTLED.to_owned(),
+            ],
+        )
+        .await;
+        revoke(state, &task.0, 1).await;
+    }
+}
+
+/// [`TaskService::attempt_ended`], read inside `c`: the credential layer
+/// asks the same question in its own transactions.
+pub(crate) fn attempt_ended_in(
+    c: &rusqlite::Connection,
+    task: &str,
+    n: u32,
+) -> rusqlite::Result<bool> {
+    let live: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_attempts WHERE task_id = ?1 AND n = ?2 \
+         AND ended_ms IS NULL)",
+        params![task, n],
+        |row| row.get(0),
+    )?;
+    Ok(!live)
+}
+
+/// A run credential minted for one attempt: the MCP server entry its
+/// session is opened with, and what [`Self::record`] needs. No `Debug`: the
+/// entry carries the token.
+pub(crate) struct RunCredential {
+    pub servers: Value,
+    binding: crate::mcp::tokens::TokenBinding,
+    token_id: String,
+}
+
+impl RunCredential {
+    /// Record that session `asid` holds this credential: before its first
+    /// prompt.
+    pub(crate) async fn record(&self, state: &AppState, asid: &str) -> Result<(), TaskError> {
+        crate::mcp::run_tokens::record(state, asid, &self.binding, Some(&self.token_id))
+            .await
+            .map_err(|_| {
+                TaskError::InvalidRequest("the run session's credential was refused".into())
+            })
+    }
+}
+
+/// Mint attempt `n` of `task` its run credential as `role`, for the run the
+/// task is filed under (refused when it is filed under none). `agent` is
+/// the provider kind the session runs.
+pub(crate) async fn mint_run_credential(
+    state: &AppState,
+    task: &TaskId,
+    n: u32,
+    role: Role,
+    agent: &str,
+) -> Result<RunCredential, TaskError> {
+    let run = state
+        .tasks
+        .run_of(task)
+        .await?
+        .ok_or_else(|| TaskError::InvalidRequest("the task is filed under no run".into()))?;
+    let (issued, servers) = crate::mcp::run_tokens::mint(state, &run, &task.0, n, role, agent)
+        .await
+        .map_err(|_| {
+            TaskError::InvalidRequest("the run is not live or the attempt has ended".into())
+        })?;
+    Ok(RunCredential {
+        servers,
+        binding: issued.session.binding,
+        token_id: issued.session.token_id,
+    })
 }
 
 /// The credential a new session gets.
@@ -2771,19 +3129,6 @@ async fn session_gone(state: &AppState, agent: &str, asid: &str) -> bool {
 
 /// A new attempt that did not start: its credential, if the caller minted
 /// one, goes again.
-async fn refused(
-    state: &AppState,
-    task: &TaskId,
-    n: u32,
-    minted: bool,
-    error: TaskError,
-) -> Result<AttemptRow, TaskError> {
-    if minted {
-        revoke(state, &task.0, n).await;
-    }
-    Err(error)
-}
-
 async fn revoke(state: &AppState, task: &str, n: u32) {
     if let Err(error) = crate::mcp::run_tokens::revoke_attempt(state, task, n).await {
         tracing::warn!(task, attempt = n, %error, "an attempt's credential was not revoked");
@@ -2800,7 +3145,7 @@ enum Stop {
     Gone,
     /// The agent refused it.
     Refused(TaskError),
-    /// A failure on the way, or a "gone" a read does not confirm.
+    /// A failure on the way, or a "gone" whose confirming read failed.
     Unsure(TaskError),
     /// No answer in time.
     Slow,
@@ -2815,8 +3160,11 @@ async fn stop(manager: &AgentManager, asid: &str, limit: std::time::Duration) ->
         Ok(Err(error)) if super::driver::session_gone(&error) => {
             match probe(limit, manager.sessions().get_session(asid)).await {
                 Probe::Gone => Stop::Gone,
+                // The interrupt reached nothing running (an ACP session the
+                // adapter no longer holds still reads).
+                Probe::Answered(_) => Stop::Idle,
                 Probe::Slow => Stop::Slow,
-                _ => Stop::Unsure(error.into()),
+                Probe::Failed => Stop::Unsure(error.into()),
             }
         }
         Ok(Err(error)) if refusal(&error) => Stop::Refused(error.into()),
@@ -2825,18 +3173,35 @@ async fn stop(manager: &AgentManager, asid: &str, limit: std::time::Duration) ->
     }
 }
 
-/// Whether `error` says the agent will not do it, rather than that it
-/// could not be reached or did not answer (its own timeouts included).
+/// Whether `error` says the request will never work: a 400, 405 or 501.
+/// Any other status (401, 403, 408, 409, 425, 429, a 5xx), one that cannot
+/// be read, or none keeps the request: it may work later.
 fn refusal(error: &AgentError) -> bool {
+    matches!(status_of(error), Some(400 | 405 | 501))
+}
+
+/// The HTTP status `error` stands for: the one its kind is answered with,
+/// or, for an adapter that gives only text, the one its text starts with
+/// ("HTTP 400 ...").
+fn status_of(error: &AgentError) -> Option<u16> {
     match error {
-        AgentError::InvalidRequest(_)
-        | AgentError::Unsupported(_)
-        | AgentError::TerminalInteraction(_)
-        | AgentError::OpenRequired(_) => true,
-        AgentError::RequestFailed(message) => message.starts_with("HTTP 4"),
-        _ => false,
+        AgentError::InvalidRequest(_) => Some(400),
+        AgentError::Unsupported(_) => Some(501),
+        AgentError::TerminalInteraction(_) | AgentError::OpenRequired(_) => Some(409),
+        AgentError::RequestFailed(message) => {
+            let rest = message.strip_prefix("HTTP ")?;
+            let digits = rest.get(..3)?;
+            let exact = digits.bytes().all(|b| b.is_ascii_digit())
+                && !rest[3..].starts_with(|c: char| c.is_ascii_digit());
+            exact.then(|| digits.parse().ok()).flatten()
+        }
+        _ => None,
     }
 }
+
+/// How many times `interrupt_attempt` carries on after losing its mark to
+/// a concurrent request before it answers "try again".
+const MAX_LOST_MARKS: u32 = 4;
 
 /// How long an answered end waits for a running turn's stop now.
 fn stop_wait() -> std::time::Duration {

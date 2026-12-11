@@ -141,6 +141,16 @@ async fn deliver_one(state: &AppState, child: Task, target: &NoticeTarget) -> us
         Ready::Now => {}
     }
     let line = message(state, &child).await;
+    // The run's own message may have listed it since it was read.
+    if state.tasks.is_told(&child).await {
+        return 0;
+    }
+    // Its parent may have been stopped since it was read.
+    if let Some(why) = parent_ended(state, &child).await {
+        tracing::info!(task = %child.id.0, why, "notices: the parent is not told");
+        state.tasks.told_task(&child).await;
+        return 0;
+    }
     match send(state, target, &line).await {
         Ok(()) => {
             state.tasks.told_task(&child).await;
@@ -204,6 +214,14 @@ async fn deliver_barrier_group(
         .await
     };
     let any_recent = active_children.iter().any(recent);
+    // Its parent may have been stopped since it was read.
+    if let Some(why) = parent_ended(state, &active_children[0]).await {
+        for child in &active_children {
+            tracing::info!(task = %child.id.0, barrier_group = %group, why, "notices: the parent is not told");
+            state.tasks.told_task(child).await;
+        }
+        return 0;
+    }
     match send(state, target, &line).await {
         Ok(()) => {
             let count = active_children.len();
@@ -252,9 +270,23 @@ pub(crate) async fn batch_message(
 
 /// Why a child's parent task will never take its result: it ended (the
 /// owner cancelled it, say) -- telling it would start a turn nobody wants.
+/// The Lead of a run under way that nobody stopped has not: its run waits
+/// for it to hear its Bots, and its attempt is kept open for that. A Lead
+/// whose run has finished takes no more of that run's results, even while
+/// its task stays open.
 async fn parent_ended(state: &AppState, child: &Task) -> Option<&'static str> {
     let parent = child.parent.as_ref()?;
     let parent = state.tasks.task(parent).await.ok()??;
+    match crate::orchestration::run_led_by(state, &parent.id).await {
+        Some((run, true)) => {
+            let childs = state.tasks.run_of(&child.id).await.ok().flatten();
+            if childs.as_deref() == Some(run.as_str()) {
+                return Some("the run has ended");
+            }
+        }
+        Some((_, false)) if parent.state != TaskState::Cancelled => return None,
+        _ => {}
+    }
     parent
         .state
         .is_terminal()
@@ -442,6 +474,8 @@ mod tests {
                 peer_server_id: "srv-mini".into(),
                 remote_task_id: "t_r".into(),
                 peer_name: "mini".into(),
+                agent_id: None,
+                model: None,
             },
             state,
             summary: summary.map(Into::into),
@@ -716,6 +750,8 @@ mod tests {
                 peer_server_id: "srv-x".into(),
                 remote_task_id: "t_r".into(),
                 peer_name: "/evil".into(),
+                agent_id: None,
+                model: None,
             },
             ..child(
                 TaskState::Done,

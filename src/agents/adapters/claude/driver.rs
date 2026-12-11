@@ -16,6 +16,11 @@ impl AcpProvider for ClaudeProvider {
     fn observe_rpc_error(store: &ObservedLimitsStore, error: &Value) {
         super::account_limits::observe_rpc_error(store, error);
     }
+    fn quota_of_rpc_error(
+        error: &Value,
+    ) -> Option<crate::agents::adapters::acp::session::QuotaSignal> {
+        super::account_limits::quota_of_rpc_error(error)
+    }
     fn account_limits_with_state<'a>(
         _binary: &'a str,
         _directory: &'a str,

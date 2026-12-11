@@ -1,18 +1,12 @@
 use futures::future::{BoxFuture, FutureExt};
 use tokio::sync::OwnedMutexGuard;
 
-use super::pipeline::reconcile_pipeline;
 use super::tasks_view::load_orchestration_tasks;
 use super::{internal, run_not_found};
 use crate::orchestration::locks::reconcile_lock;
 use crate::orchestration::{store, Run};
-use crate::tasks::{domain::TaskState, service::TaskView};
+use crate::tasks::service::TaskView;
 use crate::{ApiResult, AppState};
-
-fn run_needs_reconcile(run: &Run) -> bool {
-    matches!(run.state.mao_phase.as_str(), "coding" | "reviewing")
-        || run.state.advisor_task_id.is_some()
-}
 
 /// A `write_run` body: runs once on the run as stored, under its lock. It owns
 /// what it captures, because it runs on a task of its own.
@@ -50,13 +44,9 @@ pub(super) fn spawn_write<T: Send + 'static>(
 ) -> tokio::task::JoinHandle<Written<T>> {
     let (state, id) = (state.clone(), id.to_owned());
     tokio::spawn(async move {
-        let guard = Held {
-            guard: Some(match held {
-                Some(guard) => guard,
-                None => reconcile_lock(&id).lock_owned().await,
-            }),
-            id: id.clone(),
-            state: state.clone(),
+        let guard = match held {
+            Some(guard) => guard,
+            None => reconcile_lock(&id).lock_owned().await,
         };
         let read = store::read(&state.db, id.clone())
             .await
@@ -68,14 +58,7 @@ pub(super) fn spawn_write<T: Send + 'static>(
         // writer but a reconcile pass, which records from the tree it
         // observed) records it here, so the stored value never lags a commit.
         if run.state != read.state && run.state.attention == read.state.attention {
-            let tasks = match run.task_id.as_deref() {
-                Some(root) if super::attention::reads_tasks(&run) => {
-                    load_orchestration_tasks(&state, &run, root)
-                        .await
-                        .unwrap_or_default()
-                }
-                _ => Vec::new(),
-            };
+            let tasks = observed(&state, &run).await.unwrap_or_default();
             super::attention::record(&mut run, &tasks);
         }
         // `set_task_id` and `recover` assign revisions of their own and leave
@@ -115,117 +98,127 @@ pub(super) fn spawn_write<T: Send + 'static>(
     })
 }
 
-/// Runs the background loop skipped because their lock was held.
-fn skipped() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
-    static SKIPPED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-        std::sync::OnceLock::new();
-    SKIPPED.get_or_init(Default::default)
+/// `run`'s tasks as they stand: none before it has a Lead task.
+async fn tree(state: &AppState, run: &Run) -> ApiResult<Vec<TaskView>> {
+    match run.task_id.as_deref() {
+        Some(root) => load_orchestration_tasks(state, run, root)
+            .await
+            .map_err(internal),
+        None => Ok(Vec::new()),
+    }
 }
 
-/// Record (`true`) or clear (`false`) that the background loop skipped `id`;
-/// returns whether it was recorded before.
-fn mark_skipped(id: &str, skipped_now: bool) -> bool {
-    let mut set = skipped().lock().unwrap_or_else(|e| e.into_inner());
-    if skipped_now {
-        !set.insert(id.to_owned())
+/// The task tree `run`'s attention reads, as observed now: none when its
+/// state alone decides it.
+async fn observed(state: &AppState, run: &Run) -> ApiResult<Vec<TaskView>> {
+    if super::attention::reads_tasks(run) {
+        tree(state, run).await
     } else {
-        set.remove(id)
+        Ok(Vec::new())
     }
 }
 
-#[cfg(test)]
-pub(in crate::orchestration) fn is_marked_skipped(id: &str) -> bool {
-    skipped()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(id)
-}
-
-/// A run's lock held by a write. Releasing it runs one more pass if the
-/// background loop skipped the run meanwhile: the holder may have looked at a
-/// task before it finished, and nothing else would look again.
-struct Held {
-    guard: Option<OwnedMutexGuard<()>>,
-    id: String,
-    state: AppState,
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        drop(self.guard.take());
-        if mark_skipped(&self.id, false) {
-            let (state, id) = (self.state.clone(), self.id.clone());
-            tokio::spawn(async move {
-                let _ = write_run(&state, &id, "reconcile", reconcile_if_moving(&state)).await;
-            });
-        }
-    }
-}
-
-/// A pass for the background loop: only a run that is still moving.
-fn reconcile_if_moving(state: &AppState) -> Box<Body<()>> {
-    let state = state.clone();
-    Box::new(move |run: &mut Run| {
-        async move {
-            if run_needs_reconcile(run) {
-                reconcile(&state, run).await?;
-            }
-            Ok(())
-        }
-        .boxed()
-    })
+/// Whether what `tasks` say of `run`'s attention is not what it recorded.
+fn moved(run: &Run, tasks: &[TaskView]) -> bool {
+    let now = super::attention::attention(run, tasks);
+    run.state
+        .attention
+        .as_ref()
+        .is_none_or(|mark| mark.state != now.state || mark.line != now.line)
 }
 
 /// One pass over a run held by `write_run`: bind a dispatch whose
-/// acknowledgement was lost, then advance the pipeline from the task tree.
-/// Returns the tree it observed.
+/// acknowledgement was lost, and record the attention its task tree gives
+/// (a commit, so subscribers hear of a task that moved it). Returns the tree
+/// it observed.
 pub(super) async fn reconcile(state: &AppState, run: &mut Run) -> ApiResult<Vec<TaskView>> {
     *run = store::recover(&state.db, run.clone())
         .await
         .map_err(internal)?;
-    let Some(root) = run.task_id.clone() else {
-        super::attention::record(run, &[]);
-        return Ok(Vec::new());
-    };
-    let mut tasks = load_orchestration_tasks(state, run, &root)
-        .await
-        .map_err(internal)?;
-    reconcile_pipeline(state, run, &mut tasks, &root).await?;
-    // A task changing alone moves no other state; recording what it does
-    // to `attention` commits a revision, so subscribers hear of it.
+    // A dispatch whose acknowledgement was lost named no Lead session.
+    if run.state.coder_asid.is_none() {
+        if let Some(root) = run.task_id.clone() {
+            if let Ok(Some(task)) = state.tasks.task(&crate::tasks::domain::TaskId(root)).await {
+                if let crate::tasks::domain::TaskBinding::AgentSession { asid, .. } = task.binding {
+                    run.state.coder_asid = Some(asid);
+                }
+            }
+        }
+    }
+    let tasks = observed(state, run).await?;
     super::attention::record(run, &tasks);
     Ok(tasks)
 }
 
-/// Reconcile each run that is still moving. A run whose lock is held is
-/// skipped and marked; the write holding it runs one more pass on release.
-pub(super) async fn reconcile_active_runs(state: &AppState, runs: &mut [Run]) {
-    for run in runs {
-        if !run_needs_reconcile(run) {
+/// `run` as it stands, with its tasks. The run is written only when there
+/// is something to write (a dispatch to bind, or an attention the tree
+/// moved) and its lock is free: a view never waits for a writer, and what
+/// it leaves is the background pass's to write.
+pub(super) async fn refreshed(state: &AppState, run: Run) -> ApiResult<(Run, Vec<TaskView>)> {
+    let tasks = tree(state, &run).await?;
+    let unbound = run.task_id.is_none() && !super::attention::finished(&run);
+    if !unbound && !moved(&run, &tasks) {
+        return Ok((run, tasks));
+    }
+    let Ok(guard) = reconcile_lock(&run.id).try_lock_owned() else {
+        return Ok((run, tasks));
+    };
+    let body_state = state.clone();
+    let (run, observed) = spawn_write(
+        state,
+        &run.id,
+        Some(guard),
+        "reconcile",
+        Box::new(move |run: &mut Run| async move { reconcile(&body_state, run).await }.boxed()),
+    )
+    .await
+    .map_err(internal)??;
+    let observed = observed?;
+    // The pass reads no tree for a run its state alone decides.
+    let tasks = if super::attention::reads_tasks(&run) {
+        observed
+    } else {
+        tree(state, &run).await?
+    };
+    Ok((run, tasks))
+}
+
+/// Record what the task tree moved of each unfinished run's attention. A
+/// run whose lock is held is left for the next pass.
+async fn record_moved(state: &AppState) {
+    let Ok(runs) = store::list(&state.db).await else {
+        return;
+    };
+    for run in runs
+        .into_iter()
+        .filter(|run| !super::attention::finished(run))
+    {
+        let Ok(tasks) = observed(state, &run).await else {
+            continue;
+        };
+        if !moved(&run, &tasks) {
             continue;
         }
-        // Mark before trying, so a holder releasing in between still sees it.
-        mark_skipped(&run.id, true);
         let Ok(guard) = reconcile_lock(&run.id).try_lock_owned() else {
             continue;
         };
-        mark_skipped(&run.id, false);
-        let pass = spawn_write(
+        let body_state = state.clone();
+        let _ = spawn_write(
             state,
             &run.id,
             Some(guard),
             "reconcile",
-            reconcile_if_moving(state),
+            Box::new(move |run: &mut Run| {
+                async move { reconcile(&body_state, run).await.map(|_| ()) }.boxed()
+            }),
         )
         .await;
-        if let Ok(Ok((fresh, _))) = pass {
-            *run = fresh;
-        }
     }
 }
 
-/// Event-driven + periodic background reconciler so Gateway-managed Coder ⇄ Reviewer
-/// runs advance immediately when tasks settle, even when Desktop/Apps are disconnected.
+/// Keep each unfinished run's recorded attention current as its tasks
+/// move, even when no client is connected: on every task change that can
+/// move it, and every 4 s.
 pub(crate) fn spawn_reconciler(state: AppState) {
     let mut events = state.task_events.subscribe();
     tokio::spawn(async move {
@@ -237,17 +230,8 @@ pub(crate) fn spawn_reconciler(state: AppState) {
             let should_check = tokio::select! {
                 _ = interval.tick() => true,
                 ev = events.recv() => match ev {
-                    Ok(TaskDomainEvent::Updated { task, .. }) => matches!(
-                        task.state,
-                        TaskState::Done
-                            | TaskState::IdleUnconfirmed
-                            | TaskState::Failed
-                            | TaskState::Cancelled
-                            // A session asking the user moves `attention`.
-                            | TaskState::Waiting
-                    ),
+                    Ok(TaskDomainEvent::Updated { .. }) | Err(RecvError::Lagged(_)) => true,
                     Ok(_) => false,
-                    Err(RecvError::Lagged(_)) => true,
                     Err(RecvError::Closed) => return,
                 },
             };
@@ -257,12 +241,37 @@ pub(crate) fn spawn_reconciler(state: AppState) {
             // Coalesce burst task transitions before reading the store.
             tokio::time::sleep(std::time::Duration::from_millis(60)).await;
             while let Ok(_) | Err(TryRecvError::Lagged(_)) = events.try_recv() {}
-            let Ok(mut runs) = store::list(&state.db).await else {
-                continue;
-            };
-            if runs.iter().any(run_needs_reconcile) {
-                reconcile_active_runs(&state, &mut runs).await;
-            }
+            record_moved(&state).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_change_made_before_a_body_fails_is_still_committed() {
+        let state = crate::orchestration::tests::state();
+        let request = crate::orchestration::tests::request();
+        let (run, _) = store::reserve(&state.db, "owner".into(), request)
+            .await
+            .unwrap();
+        let written = write_run::<()>(
+            &state,
+            &run.id,
+            "test",
+            Box::new(|run: &mut Run| {
+                Box::pin(async move {
+                    run.state.coder_summary = Some("Dispatched".into());
+                    Err(super::super::run_not_found())
+                })
+            }),
+        )
+        .await;
+        let (_, result) = written.unwrap();
+        assert!(result.is_err());
+        let stored = store::read(&state.db, run.id).await.unwrap().unwrap();
+        assert_eq!(stored.state.coder_summary.as_deref(), Some("Dispatched"));
+    }
 }

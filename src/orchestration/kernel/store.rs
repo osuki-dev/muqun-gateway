@@ -1,6 +1,5 @@
 //! The kernel's durable queues: planned actions and the inputs already taken
 //! by `client_ref`.
-#![allow(dead_code)]
 
 use rusqlite::{params, OptionalExtension};
 use serde_json::Value;
@@ -17,6 +16,8 @@ CREATE TABLE run_actions(run_id TEXT NOT NULL, key TEXT NOT NULL, kind TEXT NOT 
 CREATE INDEX run_actions_due ON run_actions(not_before_ms) WHERE done_ms IS NULL;
 CREATE TABLE run_inputs(run_id TEXT NOT NULL, client_ref TEXT NOT NULL, at_ms INTEGER NOT NULL,
   answer TEXT NOT NULL, PRIMARY KEY(run_id, client_ref));
+", "
+CREATE TABLE run_sends(ref TEXT PRIMARY KEY, at_ms INTEGER NOT NULL);
 "],
 };
 
@@ -24,11 +25,28 @@ CREATE TABLE run_inputs(run_id TEXT NOT NULL, client_ref TEXT NOT NULL, at_ms IN
 /// use them.
 pub(crate) const RESERVED_REF: &str = "action:";
 
+/// The start route's own references for what it submits to a run.
+pub(crate) const START_REF: &str = "start:";
+
+/// Whether a reference a caller gave is one of the gateway's own (the
+/// kernel's, or the start route's): every entry that takes a `client_ref`
+/// from outside refuses it.
+pub(crate) fn is_reserved_ref(value: &str) -> bool {
+    let value = value.trim_start();
+    value.starts_with(RESERVED_REF) || value.starts_with(START_REF)
+}
+
 /// The reference everything an effect creates for action `key` of run
 /// `run_id` carries (as its `client_ref`), so a try repeated after a restart
 /// finds the earlier creation. Unique across runs.
 pub(crate) fn effect_ref(run_id: &str, key: &str) -> String {
     format!("{RESERVED_REF}{run_id}:{key}")
+}
+
+/// The run an action reference (`effect_ref`) names, if it is one.
+pub(crate) fn run_of_ref(reference: &str) -> Option<&str> {
+    let (run_id, key) = reference.strip_prefix(RESERVED_REF)?.split_once(':')?;
+    (run_id != "done" && !run_id.is_empty() && !key.is_empty()).then_some(run_id)
 }
 
 /// The `client_ref` under which the executor reports an action's outcome to

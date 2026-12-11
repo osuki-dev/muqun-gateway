@@ -28,6 +28,7 @@ fn request() -> DelegateRequest {
     DelegateRequest {
         computer_ids: Vec::new(),
         delivery: None,
+        spec: None,
         goal: "fix the build".into(),
         cwd: Some("/work".into()),
         agent_id: None,
@@ -788,7 +789,10 @@ async fn a_done_run_task_keeps_its_attempt_for_rework() {
         .any(|p| p == "fix the review notes"));
 
     // The run's end ends it.
-    assert_eq!(state.tasks.end_run_attempts(&state, "run-1").await, 1);
+    assert_eq!(
+        state.tasks.end_run_attempts(&state, "run-1").await.unwrap(),
+        1
+    );
     assert!(state.tasks.attempt_ended(&id, 1).await.unwrap());
 }
 
@@ -1631,52 +1635,248 @@ async fn a_retry_of_a_kept_request_sends_the_interrupt_again() {
 }
 
 #[tokio::test]
-async fn a_late_stop_after_an_adapter_timeout_is_the_end_asked() {
+async fn a_first_ask_recorded_in_the_future_waits_no_longer_than_the_stop_wait() {
     let mut agent = FakeAgent::new("opencode").with_sessions(&[(ASID, 1)]);
-    agent.interrupt_error = Some(AgentError::Network("the request timed out".into()));
+    agent.interrupt_gate = Some(CallGate::new("interrupt"));
     let (state, id) = bound(agent).await;
     busy(&state, ASID).await;
+    let first = super::attempts::ATTEMPT_CALL_LIMIT
+        .scope(
+            Duration::from_millis(200),
+            state
+                .tasks
+                .request_interrupt(&state, &id, Some(&AttemptEnd::TakenOver)),
+        )
+        .await;
+    assert!(first.is_err());
+    // A clock that went back since, or a stored time that is wrong.
+    let later = (now_ms() + 24 * 60 * 60 * 1000).to_string();
+    sql(
+        &state,
+        "UPDATE task_attempts SET end_asked_ms = CAST(?1 AS INTEGER)",
+        vec![Some(later)],
+    )
+    .await;
 
-    let asked = state
+    let retry = tokio::time::timeout(
+        Duration::from_secs(5),
+        super::attempts::STOP_WAIT_LIMIT.scope(
+            Duration::from_millis(300),
+            state
+                .tasks
+                .request_interrupt(&state, &id, Some(&AttemptEnd::TakenOver)),
+        ),
+    )
+    .await
+    .expect("waited past the stop wait");
+
+    assert!(matches!(retry, Ok(true)), "{retry:?}");
+    assert!(state.tasks.attempt_ended(&id, 1).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_late_stop_after_an_adapter_timeout_is_the_end_asked() {
+    // A timeout, and every answer that may work later: none is a refusal.
+    let errors = [
+        AgentError::Network("the request timed out".into()),
+        AgentError::RequestFailed("HTTP 429 Too Many Requests: slow down".into()),
+        AgentError::RequestFailed("HTTP 403 Forbidden: not now".into()),
+        AgentError::RequestFailed("HTTP 409 Conflict: busy".into()),
+        AgentError::RequestFailed("HTTP 503 Service Unavailable: restarting".into()),
+        AgentError::RequestFailed("HTTP 4xx: unreadable".into()),
+        AgentError::OpenRequired("open the session first".into()),
+    ];
+    for error in errors {
+        let mut agent = FakeAgent::new("opencode").with_sessions(&[(ASID, 1)]);
+        agent.interrupt_error = Some(error.clone());
+        let (state, id) = bound(agent).await;
+        busy(&state, ASID).await;
+
+        let asked = state
+            .tasks
+            .request_interrupt(&state, &id, Some(&AttemptEnd::TakenOver))
+            .await;
+        assert!(asked.is_err(), "{error}");
+        let attempts = state.tasks.attempts(&id).await.unwrap();
+        assert!(
+            attempts[0].end_requested.is_some(),
+            "{error}: the request was withdrawn"
+        );
+
+        interrupted(&state, ASID).await;
+
+        assert_eq!(state_of(&state, &id).await, TaskState::Working, "{error}");
+        let attempts = state.tasks.attempts(&id).await.unwrap();
+        assert_eq!(attempts[0].end_reason.as_deref(), Some("taken_over"));
+    }
+}
+
+#[tokio::test]
+async fn a_refused_retry_keeps_the_end_asked() {
+    let mut agent = FakeAgent::new("opencode").with_sessions(&[(ASID, 1)]);
+    agent.interrupt_error = Some(AgentError::InvalidRequest("refused".into()));
+    let (state, id) = bound(agent).await;
+    busy(&state, ASID).await;
+    asked_end(&state, &id).await;
+
+    let retry = state
         .tasks
         .request_interrupt(&state, &id, Some(&AttemptEnd::TakenOver))
         .await;
-    assert!(asked.is_err());
+
+    assert!(retry.is_err());
     let attempts = state.tasks.attempts(&id).await.unwrap();
     assert!(
         attempts[0].end_requested.is_some(),
         "the request was withdrawn"
     );
+    assert_eq!(attempts[0].ended_ms, None);
+}
+
+#[tokio::test]
+async fn a_call_that_loses_to_a_concurrent_end_waits_for_its_stop() {
+    let (state, id, _) = delegated(true).await;
+    busy(&state, ASID).await;
+    state.tasks.next_attempt_number(&id).await.unwrap();
+    let read_before = state.tasks.attempts(&id).await.unwrap().remove(0);
+    // The concurrent call marked it first, and waits for the stop.
+    asked_end(&state, &id).await;
+
+    let losing = super::attempts::STOP_WAIT_LIMIT.scope(
+        Duration::from_secs(3600),
+        state
+            .tasks
+            .interrupt_attempt(&state, &id, read_before, Some(&AttemptEnd::TakenOver)),
+    );
+    tokio::pin!(losing);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut losing)
+            .await
+            .is_err(),
+        "answered while the turn was still running"
+    );
 
     interrupted(&state, ASID).await;
+    let asked = tokio::time::timeout(Duration::from_secs(2), losing)
+        .await
+        .expect("the stop was not taken");
+    assert!(matches!(asked, Ok(true)), "{asked:?}");
+    assert!(state.tasks.attempt_ended(&id, 1).await.unwrap());
+}
 
-    assert_eq!(state_of(&state, &id).await, TaskState::Working);
-    let attempts = state.tasks.attempts(&id).await.unwrap();
-    assert_eq!(attempts[0].end_reason.as_deref(), Some("taken_over"));
+#[tokio::test]
+async fn a_retry_after_the_bound_makes_the_end_at_once() {
+    let (state, id, _) = delegated(true).await;
+    busy(&state, ASID).await;
+    let wait = Duration::from_millis(400);
+    // The caller's own timeout is shorter than the wait.
+    let first = tokio::time::timeout(
+        Duration::from_millis(100),
+        super::attempts::STOP_WAIT_LIMIT.scope(
+            wait,
+            state
+                .tasks
+                .request_interrupt(&state, &id, Some(&AttemptEnd::TakenOver)),
+        ),
+    )
+    .await;
+    assert!(first.is_err());
+    tokio::time::sleep(wait).await;
+
+    let retry = tokio::time::timeout(
+        Duration::from_millis(200),
+        super::attempts::STOP_WAIT_LIMIT.scope(
+            wait,
+            state
+                .tasks
+                .request_interrupt(&state, &id, Some(&AttemptEnd::TakenOver)),
+        ),
+    )
+    .await
+    .expect("the retry waited from zero again");
+
+    assert!(matches!(retry, Ok(true)), "{retry:?}");
+    assert!(state.tasks.attempt_ended(&id, 1).await.unwrap());
 }
 
 #[tokio::test]
 async fn an_idle_session_with_nothing_to_interrupt_is_frozen_and_can_be_ended() {
-    // As Codex and T3 answer an interrupt of an idle session.
+    let errors = [
+        // As Codex and T3 answer an interrupt of an idle session.
+        AgentError::NothingToInterrupt("no active turn".into()),
+        // As ACP answers for a session it no longer holds, which it still reads.
+        AgentError::SessionNotFound("not retained".into()),
+    ];
+    for error in errors {
+        let mut agent = FakeAgent::new("opencode").with_sessions(&[(ASID, 1)]);
+        agent.interrupt_error = Some(error.clone());
+        let (state, id) = bound(agent).await;
+        // Seen busy last: the agent's answer is what counts.
+        busy(&state, ASID).await;
+
+        let frozen = state.tasks.request_interrupt(&state, &id, None).await;
+        assert!(matches!(frozen, Ok(true)), "{error}: {frozen:?}");
+        let attempts = state.tasks.attempts(&id).await.unwrap();
+        assert_eq!(attempts[0].end_requested.as_deref(), Some("suspended"));
+
+        let ended = state
+            .tasks
+            .request_interrupt(&state, &id, Some(&AttemptEnd::TakenOver))
+            .await;
+        assert!(matches!(ended, Ok(true)), "{error}: {ended:?}");
+        assert!(state.tasks.attempt_ended(&id, 1).await.unwrap());
+    }
+}
+
+#[tokio::test]
+async fn a_resume_while_the_sweep_runs_is_not_interrupted() {
     let mut agent = FakeAgent::new("opencode").with_sessions(&[(ASID, 1)]);
-    agent.interrupt_error = Some(AgentError::NothingToInterrupt("no active turn".into()));
+    agent.interrupt_gate = Some(CallGate::new("interrupt"));
+    let gate = agent.interrupt_gate.clone().unwrap();
+    let calls = agent.calls.clone();
     let (state, id) = bound(agent).await;
     state.tasks.next_attempt_number(&id).await.unwrap();
+    // A freeze whose stop is not seen yet.
+    sql(
+        &state,
+        "UPDATE task_attempts SET end_requested = 'suspend' WHERE task_id = ?1",
+        vec![Some(id.0.clone())],
+    )
+    .await;
+    // A row the pass reaches first, whose stop the gate holds.
+    sql(
+        &state,
+        "INSERT INTO task_attempts(task_id, n, agent, asid, started_ms, ended_ms, end_reason, \
+         end_requested) VALUES('0', 1, 'opencode', 'earlier', 1, 1, 'taken_over', 'unstopped')",
+        Vec::new(),
+    )
+    .await;
 
+    let sweeping = {
+        let state = state.clone();
+        tokio::spawn(async move { state.tasks.sweep_attempts_at(&state, now_ms()).await })
+    };
+    gate.waiting().await;
     state
         .tasks
-        .request_interrupt(&state, &id, None)
+        .send_to_task(&state, &assistant(), false, &id, "carry on", None)
         .await
         .unwrap();
+    gate.release();
+    sweeping.await.unwrap();
+
+    let interrupts = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| *c == "interrupt")
+        .count();
+    assert_eq!(interrupts, 1, "the resumed turn was interrupted");
     let attempts = state.tasks.attempts(&id).await.unwrap();
-    assert_eq!(attempts[0].end_requested.as_deref(), Some("suspended"));
-
-    state
-        .tasks
-        .request_interrupt(&state, &id, Some(&AttemptEnd::TakenOver))
-        .await
-        .unwrap();
-    assert!(state.tasks.attempt_ended(&id, 1).await.unwrap());
+    assert_eq!(
+        attempts[0].end_requested.as_deref(),
+        Some("resumed_pending")
+    );
 }
 
 #[tokio::test]
@@ -1698,22 +1898,26 @@ async fn an_end_asked_while_the_agent_is_not_attached_waits() {
 
 #[tokio::test]
 async fn an_interrupt_the_agent_refuses_is_withdrawn() {
-    let mut agent = FakeAgent::new("opencode").with_sessions(&[(ASID, 1)]);
-    agent.interrupt_error = Some(AgentError::InvalidRequest(
-        "the agent refused the stop".into(),
-    ));
-    let (state, id) = bound(agent).await;
-    busy(&state, ASID).await;
+    let errors = [
+        AgentError::InvalidRequest("the agent refused the stop".into()),
+        AgentError::RequestFailed("HTTP 400 Bad Request: no such route".into()),
+    ];
+    for error in errors {
+        let mut agent = FakeAgent::new("opencode").with_sessions(&[(ASID, 1)]);
+        agent.interrupt_error = Some(error.clone());
+        let (state, id) = bound(agent).await;
+        busy(&state, ASID).await;
 
-    let asked = state
-        .tasks
-        .request_interrupt(&state, &id, Some(&AttemptEnd::TakenOver))
-        .await;
+        let asked = state
+            .tasks
+            .request_interrupt(&state, &id, Some(&AttemptEnd::TakenOver))
+            .await;
 
-    assert!(asked.is_err());
-    let attempts = state.tasks.attempts(&id).await.unwrap();
-    assert_eq!(attempts[0].end_requested, None);
-    assert_eq!(attempts[0].ended_ms, None);
+        assert!(asked.is_err(), "{error}");
+        let attempts = state.tasks.attempts(&id).await.unwrap();
+        assert_eq!(attempts[0].end_requested, None, "{error}");
+        assert_eq!(attempts[0].ended_ms, None);
+    }
 }
 
 #[tokio::test]

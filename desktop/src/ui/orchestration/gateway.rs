@@ -1966,9 +1966,9 @@ fn adopt_gateway_coder_session(
 }
 
 /// The gateway took start `token` of `computer`, which is not shown: its
-/// echo there shows as sent.
+/// echo there shows as sent, and its composer may send again.
 fn mark_sent_elsewhere(s: &mut UiState, computer: &str, pending_asid: &str, token: u64) {
-    s.echo_tokens.remove(&token);
+    s.echo_submitted(token, true);
     if let Some(echo) = stored_computer(s, computer)
         .and_then(|data| data.echoes.get_mut(pending_asid))
         .and_then(|echoes| echoes.iter_mut().find(|e| e.token == token))

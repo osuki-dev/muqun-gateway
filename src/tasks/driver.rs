@@ -79,6 +79,9 @@ const ENDED_UNSEEN_AFTER: Duration = Duration::from_secs(60);
 const SOURCE: &str = "task_driver";
 /// The store caps a page at 1000.
 const PAGE: usize = 1000;
+/// How long a mirror cancelled here is still looked at over there each pass:
+/// its task there may have missed the cancel (a peer away, a restart here).
+const CANCELLED_MIRROR_LOOKBACK: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Reconcile at once, then every [`INTERVAL`].
 pub(crate) fn spawn(state: AppState) {
@@ -209,8 +212,11 @@ pub(crate) fn spawn_follower(state: AppState) {
 /// One pass over the open tasks. Returns how many moved.
 pub(crate) async fn reconcile(state: &AppState) -> usize {
     let moved = pass(state).await;
-    // After the pass: the sweep's agent calls never hold it up.
+    // After the pass: the sweep's agent calls never hold it up. A stop that
+    // failed is asked again (a cancelled mirror whose task there is still
+    // open is cancelled there).
     state.tasks.sweep_attempts(state).await;
+    state.tasks.retry_owed_stops(state, |_| true).await;
     moved
 }
 
@@ -239,6 +245,26 @@ async fn pass(state: &AppState) -> usize {
         .await
     {
         tasks.extend(ended);
+    }
+    // Cancelled here: its task over there is cancelled once found open.
+    if let Ok(cancelled) = state
+        .tasks
+        .open_tasks(TaskFilter {
+            states: Some(vec![TaskState::Cancelled]),
+            any_peer: true,
+            updated_since: Some(
+                now_ms().saturating_sub(CANCELLED_MIRROR_LOOKBACK.as_millis() as u64),
+            ),
+            limit: PAGE,
+            ..Default::default()
+        })
+        .await
+    {
+        tasks.extend(
+            cancelled
+                .into_iter()
+                .filter(|task| !state.tasks.stopped_there(task)),
+        );
     }
     // Track the newest dispatched delegation task bound to each agent session so
     // older turns are never revived or reopened when a newer turn runs on it.

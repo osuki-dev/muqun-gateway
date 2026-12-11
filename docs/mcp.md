@@ -263,6 +263,36 @@ observer has already closed its successful tab. Commands do not need to end
 stdout with a newline: the output tail preserves the last line and the task
 still receives its exit code.
 
+In an orchestration run (the caller's session is the run's Lead or one of
+its Bots), the run tools take more:
+
+- `tasks.delegate` takes `depends_on?` (task ids, at most 32), `scope?`
+  (paths the work may touch, at most 64), `verify?` (one command or a list,
+  at most 8, each at most 4 KiB), `tier?` (`fast` or `strong`: which of the
+  run's pools fills a missing `agent_id` and `model`), `acceptance?` (what
+  done means, at most 8 KiB) and `isolation?` (`auto`, `shared` or
+  `worktree`). A non-empty `depends_on`, or `isolation: "worktree"`, is
+  `invalid_arguments` ("not available yet"), and so is a `verify` command
+  with a control character (each is one shell command line). The work spec
+  is kept only for a delegation the run's Lead makes: it is stored with the
+  task from its first write, and the run's final gate runs its `verify`
+  commands in the Lead's workspace. Given anywhere else it is not kept. The
+  gate runs only these declared commands, each with no terminal input
+  (`/dev/null`) and at most 10 minutes; one still running then is stopped
+  and counts as failed ("timed out"). With nothing declared the run is
+  `unverified`.
+- `tasks.complete` takes `result?`: `{files?, verification?: [{command,
+  passed?}], open_issues?, review?: {outcome: "pass" | "changes_requested",
+  summary, issues?: [{severity, file?, line?, note}]}}`, and `question?`, only
+  with `outcome: "blocked"`. A Bot's blocked question goes to its Lead first.
+  `verification` is what the agent says it ran: it is shown with the result
+  and given to the reviewer as evidence, and it is never run. An entry with
+  `passed: false` fails the run's verification (the Lead is asked to fix it)
+  until a later result of the same task no longer reports it failing;
+  `passed: true` proves nothing.
+- `tasks.read` takes `what: "run"` (no `task_id`): the run the caller works
+  in, summed up -- goal, requirements, who is doing what, verification.
+
 Error codes:
 
 | Code | When |
@@ -282,6 +312,10 @@ Error codes:
 | *the computer's own code* | `tasks.delegate`: the linked computer refused the task (for example `directory_not_found`, `agent_unavailable`); an argument it refused (`invalid_request`, `unknown_model`, `unknown_variant`) is `invalid_arguments`. The message names the computer. |
 | `manifest_unavailable` | `fleet.describe` named a linked computer that answers but gave no manifest, and none is cached (for example an older gateway). |
 | `agent_unavailable` | The requested agent is not available on this computer. |
+| `run_closed` | `tasks.delegate` from a session of an orchestration run that has ended (stopped or finished), also when it ended while the delegation was being handed out; nothing runs for it. The run's Lead session is an ordinary session again once the person sends it a prompt after the end; a message the gateway sends it does not count. |
+| `run_paused` | `tasks.delegate` from a session of a frozen orchestration run; nothing was started. |
+| `bots_cannot_delegate` | `tasks.delegate` from a Bot of an orchestration run: only its Lead hands out work. |
+| `between_attempts` | `tasks.send` to a run's task whose last attempt ended or is ending: no session takes work for it until its next attempt starts. |
 | `no_terminal` | `exec.run` found no reachable terminal session. |
 | `internal` | Anything else; the details are in the gateway log. |
 

@@ -71,37 +71,58 @@ pub(crate) async fn delegate_with_auto_approve(
         return Err(TaskError::MachineUnreachable(name));
     }
     let now = now_ms();
-    // Sent with the create and kept on the mirror: how the task over there is
-    // found when the create gets no answer.
-    let client_ref = uuid::Uuid::new_v4().simple().to_string();
+    // Kept on the mirror (the kernel's own reference, else a new one) and
+    // sent with the create (see `sent_ref`): how the task over there is found
+    // when the create gets no answer.
+    let client_ref = mirror_ref(request.client_ref.as_deref());
     let mirror = state
         .tasks
-        .record(&Task {
-            id: TaskId::new(),
-            kind: TaskKind::Delegation,
-            goal: request.goal.clone(),
-            cwd: request.cwd.clone(),
-            binding: TaskBinding::None,
-            state: TaskState::Queued,
-            summary: None,
-            exit_code: None,
-            created_by: by.by,
-            created_ms: now,
-            updated_ms: now,
-            seq: 0,
-            parent: by.parent,
-            origin: by.origin,
-            label: request.label.clone(),
-            requester_name: by.name,
-            session_title: None,
-            mentions: request.mentions.clone(),
-            client_ref: Some(client_ref.clone()),
-            requester_server_id: None,
-            reopened_ms: None,
-            reopen_count: 0,
-        })
+        .record_with_spec(
+            &Task {
+                id: TaskId::new(),
+                kind: TaskKind::Delegation,
+                goal: request.goal.clone(),
+                cwd: request.cwd.clone(),
+                binding: TaskBinding::None,
+                state: TaskState::Queued,
+                summary: None,
+                exit_code: None,
+                created_by: by.by,
+                created_ms: now,
+                updated_ms: now,
+                seq: 0,
+                parent: by.parent,
+                origin: by.origin,
+                label: request.label.clone(),
+                requester_name: by.name,
+                session_title: None,
+                mentions: request.mentions.clone(),
+                client_ref: Some(client_ref.clone()),
+                requester_server_id: None,
+                reopened_ms: None,
+                reopen_count: 0,
+            },
+            request.spec.as_ref(),
+        )
         .await?;
-    let mut body = json!({ "goal": request.goal, "client_ref": client_ref });
+    // Filed under the run in that write: a Stop that read the run's tasks
+    // before it is seen here, and nothing is asked of the peer.
+    if state.tasks.in_closed_run(&mirror.id).await? {
+        let _ = state
+            .tasks
+            .move_to(
+                &mirror.id,
+                TaskChange {
+                    to: TaskState::Cancelled,
+                    note: Some("The run was stopped".into()),
+                    source: SOURCE.into(),
+                    ..Default::default()
+                },
+            )
+            .await;
+        return Err(TaskError::RunClosed);
+    }
+    let mut body = json!({ "goal": request.goal, "client_ref": sent_ref(&client_ref) });
     for (key, value) in [
         ("label", &request.label),
         ("cwd", &request.cwd),
@@ -141,18 +162,43 @@ pub(crate) async fn delegate_with_auto_approve(
         .as_ref()
         .map(|remote| remote.task_id.clone())
         .unwrap_or_default();
-    let mirror = state
+    let bound = binding(&peer, remote_task_id);
+    let moved = state
         .tasks
         .move_to(
             &mirror.id,
             TaskChange {
-                binding: Some(binding(&peer, remote_task_id)),
+                binding: Some(bound.clone()),
                 to: TaskState::Dispatching,
                 source: SOURCE.into(),
                 ..Default::default()
             },
         )
-        .await?;
+        .await;
+    let mirror = match moved {
+        Ok(mirror) => mirror,
+        Err(error) => {
+            // Ended (a Stop) while the peer was asked: the task there is
+            // stopped too before anyone is answered.
+            let ended = state.tasks.task(&mirror.id).await.ok().flatten();
+            if let Some(ended) = ended.filter(|task| task.state.is_terminal()) {
+                // Kept with the remote id: a stop that fails now is asked
+                // again from the stored mirror.
+                state.tasks.bind_ended_mirror(&ended.id, &bound).await;
+                let ended = Task {
+                    binding: bound,
+                    ..ended
+                };
+                if let Err(error) = state.tasks.stop_work(state, &ended).await {
+                    tracing::warn!(task = %ended.id.0, %error, "a mirror stopped here is not stopped there yet");
+                }
+                if state.tasks.in_closed_run(&mirror.id).await.unwrap_or(true) {
+                    return Err(TaskError::RunClosed);
+                }
+            }
+            return Err(error);
+        }
+    };
     if let Some(remote) = &remote {
         apply(state, &mirror, remote).await;
         // A frame sent before the binding above found no mirror: read once.
@@ -201,6 +247,7 @@ pub(crate) async fn run_command(
     timeout: Duration,
     command_name: Option<String>,
     ready: Option<String>,
+    client_ref: Option<String>,
 ) -> Result<RemoteRun, TaskError> {
     let name = peer.name.clone();
     let Some(peer) = state.peers.checked(state, peer).await else {
@@ -230,7 +277,7 @@ pub(crate) async fn run_command(
         }
     }
     let now = now_ms();
-    let client_ref = uuid::Uuid::new_v4().simple().to_string();
+    let client_ref = mirror_ref(client_ref.as_deref());
     let mirror = state
         .tasks
         .record(&Task {
@@ -266,7 +313,7 @@ pub(crate) async fn run_command(
     let mut body = json!({
         "kind": "command",
         "command": command,
-        "client_ref": client_ref,
+        "client_ref": sent_ref(&client_ref),
         "timeout_s": timeout.as_secs().clamp(1, max_peer_wait),
     });
     if let Some(cwd) = &cwd {
@@ -369,12 +416,71 @@ pub(crate) async fn command_result(state: &AppState, task: &Task) -> Option<(Opt
     Some((there.exit_code, tail))
 }
 
+/// The reference a new mirror keeps: the kernel's own, which finds it again
+/// after a restart, else a new one.
+fn mirror_ref(asked: Option<&str>) -> String {
+    asked
+        .filter(|asked| crate::orchestration::kernel::store::is_reserved_ref(asked))
+        .map(str::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string())
+}
+
+/// The reference a mirror sends with its create: its own, but for one of the
+/// kernel's (which another computer refuses, and which names this
+/// computer's run) a digest of it, the same every time.
+fn sent_ref(kept: &str) -> String {
+    use sha2::{Digest, Sha256};
+    if !crate::orchestration::kernel::store::is_reserved_ref(kept) {
+        return kept.to_owned();
+    }
+    let digest = Sha256::digest(kept.as_bytes());
+    digest.iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether `theirs` is the task `mirror`'s create opened over there.
+fn sent_for(mirror: &Task, theirs: &RemoteTask) -> bool {
+    mirror
+        .client_ref
+        .as_deref()
+        .is_some_and(|kept| theirs.client_ref.as_deref() == Some(sent_ref(kept).as_str()))
+}
+
 fn binding(peer: &Peer, remote_task_id: String) -> TaskBinding {
     TaskBinding::Peer {
         peer_id: peer.peer_id.clone(),
         peer_server_id: peer.server_id.clone(),
         remote_task_id,
         peer_name: peer.name.clone(),
+        agent_id: None,
+        model: None,
+    }
+}
+
+/// `binding` with the agent and model the computer over there reported.
+fn with_agent(
+    mut binding: TaskBinding,
+    agent: Option<String>,
+    model: Option<String>,
+) -> TaskBinding {
+    if let TaskBinding::Peer {
+        agent_id: bound_agent,
+        model: bound_model,
+        ..
+    } = &mut binding
+    {
+        *bound_agent = agent;
+        *bound_model = model;
+    }
+    binding
+}
+
+/// The agent and model the computer over there reported for mirror `task`.
+fn reported_agent(task: &Task) -> (Option<String>, Option<String>) {
+    match &task.binding {
+        TaskBinding::Peer {
+            agent_id, model, ..
+        } => (agent_id.clone(), model.clone()),
+        _ => (None, None),
     }
 }
 
@@ -468,6 +574,12 @@ pub(crate) async fn apply(state: &AppState, mirror: &Task, remote: &RemoteTask) 
     // Before any move: an ending mirror keeps the title it had.
     if let (Some(title), false) = (&remote.title, mirror.state.is_terminal()) {
         state.tasks.mirror_titled(&mirror.id, title).await;
+    }
+    // Who works on it is what the computer over there reports, once it does.
+    let reported = (remote.agent_id(), remote.model.clone());
+    if reported.1.is_some() && reported != reported_agent(mirror) {
+        let binding = with_agent(mirror.binding.clone(), reported.0, reported.1);
+        state.tasks.mirror_rebound(&mirror.id, &binding).await;
     }
     let Some(change) = mirror_change(mirror, remote) else {
         return reopened.is_some();
@@ -697,9 +809,7 @@ async fn adopt(
     mirror: &Task,
 ) -> Result<bool, PeerError> {
     let theirs = client.own_tasks().await?;
-    let found = theirs
-        .into_iter()
-        .find(|task| task.client_ref.is_some() && task.client_ref == mirror.client_ref);
+    let found = theirs.into_iter().find(|task| sent_for(mirror, task));
     let Some(remote) = found else {
         if now_ms().saturating_sub(mirror.created_ms) < ADOPT_WITHIN.as_millis() as u64 {
             return Ok(false);
@@ -714,7 +824,12 @@ async fn adopt(
     let Some(mut change) = mirror_change(mirror, &remote) else {
         return Ok(false);
     };
-    change.binding = Some(binding(peer, remote.task_id.clone()));
+    let (agent, model) = reported_agent(mirror);
+    change.binding = Some(with_agent(
+        binding(peer, remote.task_id.clone()),
+        agent,
+        model,
+    ));
     Ok(moved(state, mirror, change).await)
 }
 
@@ -787,6 +902,21 @@ pub(crate) async fn converge(state: &AppState, mirror: &Task) -> bool {
     else {
         return false;
     };
+    // Cancelled here while its task there may still run: that task is
+    // cancelled once it is found open; the stop is paid once nothing there
+    // runs any more.
+    if mirror.state == TaskState::Cancelled {
+        match cancel_there(state, mirror, true).await {
+            Ok(()) => {
+                state.tasks.stop_paid(&mirror.id);
+                state.tasks.mark_stopped_there(mirror);
+            }
+            Err(error) => {
+                tracing::warn!(task = %mirror.id.0, %error, "a cancelled mirror's task there is not stopped yet");
+            }
+        }
+        return false;
+    }
     // A live socket follows a bound mirror; one whose create got no answer
     // is looked for here as well, so its deadline holds whatever the socket does.
     let live = state.peers.sockets.is_live(peer_id);
@@ -817,39 +947,58 @@ pub(crate) async fn converge(state: &AppState, mirror: &Task) -> bool {
     moved
 }
 
-/// Ask the peer to cancel the task `mirror` mirrors, best effort: the mirror
-/// is cancelled here either way. One whose create got no answer is looked
-/// up by its `client_ref` first, so a task that did start there stops too.
-pub(crate) async fn forward_cancel(state: &AppState, mirror: &Task) {
+/// Ask the peer to cancel the task `mirror` mirrors: the mirror is
+/// cancelled here either way. One whose create got no answer is looked up by
+/// its `client_ref` first, so a task that did start there stops too. With
+/// `if_open`, the task there is read first and left alone once it ended.
+/// A peer no longer linked, or no task there, is nothing to stop.
+async fn cancel_there(state: &AppState, mirror: &Task, if_open: bool) -> Result<(), String> {
     let TaskBinding::Peer {
         peer_id,
         remote_task_id,
         ..
     } = &mirror.binding
     else {
-        return;
+        return Ok(());
     };
     let Some(peer) = state.peers.get(peer_id).await else {
-        return;
+        return Ok(());
     };
-    if let Ok(client) = PeerClient::for_peer(&peer) {
-        let remote_task_id = match remote_task_id.as_str() {
-            "" => {
-                let theirs = client.own_tasks().await.unwrap_or_default();
-                let started = theirs
-                    .into_iter()
-                    .find(|task| task.client_ref.is_some() && task.client_ref == mirror.client_ref);
-                match started {
-                    Some(task) => task.task_id,
-                    None => return,
-                }
+    let refused = |error: PeerError| format!("the cancel did not reach {} ({error})", peer.name);
+    let client =
+        PeerClient::for_peer(&peer).map_err(|_| format!("{} cannot be asked", peer.name))?;
+    let theirs = match remote_task_id.as_str() {
+        "" => {
+            let theirs = client.own_tasks().await.map_err(refused)?;
+            match theirs.into_iter().find(|task| sent_for(mirror, task)) {
+                Some(task) => task,
+                None => return Ok(()),
             }
-            known => known.to_owned(),
-        };
-        if let Err(error) = client.cancel_task(&remote_task_id).await {
-            tracing::warn!(task = %mirror.id.0, peer = %peer.peer_id, %error, "the cancel did not reach the peer");
         }
+        known if if_open => match client.read_task(known).await {
+            Ok(task) => task,
+            Err(PeerError::Refused { status: 404, .. }) => return Ok(()),
+            Err(error) => return Err(refused(error)),
+        },
+        known => {
+            return match client.cancel_task(known).await {
+                Ok(_) | Err(PeerError::Refused { status: 404, .. }) => Ok(()),
+                Err(error) => Err(refused(error)),
+            }
+        }
+    };
+    if theirs.state.is_terminal() {
+        return Ok(());
     }
+    match client.cancel_task(&theirs.task_id).await {
+        Ok(_) | Err(PeerError::Refused { status: 404, .. }) => Ok(()),
+        Err(error) => Err(refused(error)),
+    }
+}
+
+/// Ask the peer to cancel the task `mirror` mirrors (see [`cancel_there`]).
+pub(crate) async fn forward_cancel(state: &AppState, mirror: &Task) -> Result<(), String> {
+    cancel_there(state, mirror, false).await
 }
 
 pub(crate) async fn forward_send(
@@ -883,7 +1032,7 @@ pub(crate) async fn forward_send(
                 .map_err(|_| TaskError::MachineUnreachable(peer_name.clone()))?;
             theirs
                 .into_iter()
-                .find(|task| task.client_ref.is_some() && task.client_ref == mirror.client_ref)
+                .find(|task| sent_for(mirror, task))
                 .map(|task| task.task_id)
                 .ok_or(TaskError::NotFound)?
         }
@@ -972,6 +1121,8 @@ mod tests {
                 peer_server_id: "srv-mini".into(),
                 remote_task_id: "t_r".into(),
                 peer_name: "mini".into(),
+                agent_id: None,
+                model: None,
             },
             state,
             summary: summary.map(Into::into),
@@ -1007,7 +1158,42 @@ mod tests {
             exit_code: None,
             progress: None,
             title: None,
+            model: None,
+            binding: None,
         }
+    }
+
+    /// Who works on a task over there is what that computer reports.
+    #[tokio::test]
+    async fn a_mirror_takes_the_agent_and_model_its_computer_reports() {
+        let state = output_state(&FakeHerdr::start(vec!["$ "]));
+        let task = state
+            .tasks
+            .record(&mirror(TaskState::Working, None))
+            .await
+            .unwrap();
+        let reported = |task: &Task| match &task.binding {
+            TaskBinding::Peer {
+                agent_id, model, ..
+            } => (agent_id.clone(), model.clone()),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(reported(&task), (None, None));
+        let mut there = remote(TaskState::Working, None);
+        there.model = Some("model-x".into());
+        there.binding = Some(crate::fleet::peer_client::RemoteBinding {
+            agent_id: Some("codex".into()),
+        });
+        apply(&state, &task, &there).await;
+        let now = state.tasks.get_for_test(&task.id).await;
+        assert_eq!(
+            reported(&now),
+            (Some("codex".into()), Some("model-x".into()))
+        );
+        assert_eq!(
+            state.tasks.present(&now).await.model.as_deref(),
+            Some("model-x")
+        );
     }
 
     #[tokio::test]
@@ -1370,6 +1556,8 @@ mod tests {
                     peer_server_id: "srv-old".into(),
                     remote_task_id: "task-there".into(),
                     peer_name: "old".into(),
+                    agent_id: None,
+                    model: None,
                 },
                 ..mirror(TaskState::Working, None)
             })
@@ -1768,6 +1956,8 @@ mod tests {
                         peer_server_id: "srv-mini".into(),
                         remote_task_id: String::new(),
                         peer_name: "mini".into(),
+                        agent_id: None,
+                        model: None,
                     },
                     ..mirror(TaskState::Dispatching, None)
                 })
@@ -1808,15 +1998,164 @@ mod tests {
                 peer_server_id: "srv-mini".into(),
                 remote_task_id: String::new(),
                 peer_name: "mini".into(),
+                agent_id: None,
+                model: None,
             },
             ..mirror(TaskState::Dispatching, None)
         };
-        forward_cancel(&coding, &unresolved).await;
+        forward_cancel(&coding, &unresolved).await.unwrap();
         assert_eq!(
             mini.tasks
                 .get_for_test(&TaskId(there[2].clone()))
                 .await
                 .state,
+            TaskState::Cancelled
+        );
+    }
+
+    /// A task of `mini`'s own ledger, as a create from `coding` leaves it.
+    fn sent_from_coding(goal: &str) -> Task {
+        Task {
+            origin: TaskOrigin::Peer,
+            created_by: TaskPrincipal {
+                kind: PrincipalKind::Gateway,
+                id: "coding-1".into(),
+            },
+            binding: TaskBinding::None,
+            goal: goal.into(),
+            ..mirror(TaskState::Working, None)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forward_that_fails_right_after_the_peers_create_answered_is_retried_with_the_remote_id(
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, OnceLock};
+        let herdr = FakeHerdr::start(vec!["$ "]);
+        let mini = named(output_state(&herdr), "srv-mini", "mini");
+        mini.devices
+            .lock()
+            .unwrap()
+            .push(test_peer_device("coding-1", "peer-token"));
+        let coding_slot: Arc<OnceLock<AppState>> = Arc::default();
+        let cancels = Arc::new(AtomicUsize::new(0));
+        let (receiver, slot, refused) = (mini.clone(), coding_slot.clone(), cancels.clone());
+        // mini records the task, the person stops the mirror here before the
+        // create's answer arrives, and mini's first cancel fails.
+        let router = peer_router(mini.clone()).layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let (receiver, slot, refused) = (receiver.clone(), slot.clone(), refused.clone());
+                async move {
+                    use axum::response::IntoResponse as _;
+                    let path = request.uri().path().to_owned();
+                    if request.method() != axum::http::Method::POST {
+                        return next.run(request).await;
+                    }
+                    if path.ends_with("/cancel") {
+                        if refused.fetch_add(1, Ordering::SeqCst) == 0 {
+                            return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        return next.run(request).await;
+                    }
+                    if path != "/api/tasks" {
+                        return next.run(request).await;
+                    }
+                    let body = axum::body::to_bytes(request.into_body(), 32768)
+                        .await
+                        .unwrap();
+                    let body: Value = serde_json::from_slice(&body).unwrap();
+                    let mut task = sent_from_coding(body["goal"].as_str().unwrap());
+                    task.client_ref = body["client_ref"].as_str().map(str::to_owned);
+                    let task = receiver.tasks.record(&task).await.unwrap();
+                    let coding = slot.get().unwrap();
+                    let open = coding
+                        .tasks
+                        .open_tasks(TaskFilter {
+                            states: Some(OPEN_STATES.to_vec()),
+                            ..Default::default()
+                        })
+                        .await
+                        .unwrap();
+                    let mirror = open.iter().find(|t| t.goal == task.goal).unwrap();
+                    coding
+                        .tasks
+                        .cancel(coding, &mirror.created_by, &mirror.id)
+                        .await
+                        .unwrap();
+                    axum::Json(receiver.tasks.present(&task).await).into_response()
+                }
+            },
+        ));
+        let url = serve(router).await;
+        let coding = named(output_state(&herdr), "srv-coding", "coding");
+        coding
+            .peers
+            .store_for_test(peer("srv-mini", "mini", &url, Some(now_ms())))
+            .await;
+        coding_slot.set(coding.clone()).ok().unwrap();
+
+        delegate_as(&coding, "mini", "build the release")
+            .await
+            .unwrap_err();
+        let there = mini
+            .tasks
+            .open_tasks(TaskFilter::default())
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|task| task.goal == "build the release")
+            .unwrap();
+        assert_eq!(there.state, TaskState::Working, "the first cancel failed");
+
+        crate::tasks::driver::reconcile(&coding).await;
+        assert_eq!(
+            mini.tasks.get_for_test(&there.id).await.state,
+            TaskState::Cancelled
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_mirror_whose_owed_stop_is_gone_is_still_cancelled_there_at_the_next_pass()
+    {
+        let herdr = FakeHerdr::start(vec!["$ "]);
+        let mini = named(output_state(&herdr), "srv-mini", "mini");
+        mini.devices
+            .lock()
+            .unwrap()
+            .push(test_peer_device("coding-1", "peer-token"));
+        let there = mini
+            .tasks
+            .record(&sent_from_coding("watch the build"))
+            .await
+            .unwrap();
+        let url = serve(peer_router(mini.clone())).await;
+        let coding = named(output_state(&herdr), "srv-coding", "coding");
+        coding
+            .peers
+            .store_for_test(peer("srv-mini", "mini", &url, Some(now_ms())))
+            .await;
+        // Stopped here before a restart: nothing here owes its stop any more.
+        let stopped = coding
+            .tasks
+            .insert_for_test(&Task {
+                binding: TaskBinding::Peer {
+                    peer_id: "srv-mini".into(),
+                    peer_server_id: "srv-mini".into(),
+                    remote_task_id: there.id.0.clone(),
+                    peer_name: "mini".into(),
+                    agent_id: None,
+                    model: None,
+                },
+                updated_ms: now_ms(),
+                ..mirror(TaskState::Cancelled, None)
+            })
+            .await;
+        assert!(!coding.tasks.stop_owed(&stopped));
+
+        crate::tasks::driver::reconcile(&coding).await;
+        assert_eq!(
+            mini.tasks.get_for_test(&there.id).await.state,
             TaskState::Cancelled
         );
     }

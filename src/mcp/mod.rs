@@ -1249,6 +1249,7 @@ mod tests {
         let request = |goal: &str| crate::tasks::service::DelegateRequest {
             computer_ids: Vec::new(),
             delivery: None,
+            spec: None,
             goal: goal.into(),
             cwd: Some("/work".into()),
             agent_id: None,

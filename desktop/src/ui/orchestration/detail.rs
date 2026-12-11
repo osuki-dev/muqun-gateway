@@ -205,8 +205,7 @@ fn pipeline_rail(
                 "failed" => k.c.danger.icon,
                 _ => k.c.text_faint,
             };
-            let agent_id = sub.agent_id.as_deref().unwrap_or(&run.coder.agent);
-            let sub_agent_name = s.agent_name(agent_id);
+            let agent_id = sub.agent().unwrap_or_default();
             let sub_detail = sub
                 .progress
                 .as_deref()
@@ -250,11 +249,17 @@ fn pipeline_rail(
                                     },
                                 ))
                                 .child(
-                                    text(format!(
-                                        "{} · {sub_agent_name} · {}",
-                                        tr_ref(language, "Bot"),
-                                        sub.title
-                                    ))
+                                    text(match sub.agent() {
+                                        Some(agent) => format!(
+                                            "{} · {} · {}",
+                                            tr_ref(language, "Bot"),
+                                            s.agent_name(agent),
+                                            sub.title
+                                        ),
+                                        None => {
+                                            format!("{} · {}", tr_ref(language, "Bot"), sub.title)
+                                        }
+                                    })
                                     .font(k.ty.small_medium)
                                     .color(k.c.text_base)
                                     .single_line()
@@ -275,7 +280,7 @@ fn pipeline_rail(
                 if !sub_asid.is_empty() && !sub_asid.starts_with("new-") {
                     let target = sub_asid.clone();
                     let parent = coder_parent.map(str::to_string);
-                    let agent_owned = agent_id.to_string();
+                    let agent_owned = sub.agent().map(str::to_string);
                     sub_row = sub_row.child(
                         Button::new(tr_ref(language, "Open"))
                             .variant(ButtonVariant::GhostMuted)
@@ -284,7 +289,7 @@ fn pipeline_rail(
                                 s.remember_subagent_context_with_agent(
                                     &target,
                                     parent.as_deref(),
-                                    Some(agent_owned.as_str()),
+                                    agent_owned.as_deref(),
                                 );
                                 if let Some(ref p) = parent {
                                     s.open_detail(p, &target);

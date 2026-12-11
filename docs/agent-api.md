@@ -2580,7 +2580,9 @@ gets one `orchestration` frame per committed change, with the run as
 revisions of a run may arrive out of order: keep the view with the highest
 `rev` per `run_id`. `rev` also advances when the run's `attention` (state or
 line) changes because of the run's tasks, such as a sub-task starting to wait
-for an answer. Reading a run that did not change sends nothing. The
+for an answer. Reading a run that did not change sends nothing; a read that
+finds the run busy answers what it read and leaves that change to the run's
+own next write. The
 acknowledgement and a lag both arrive as
 `{"t":"resync","asid":"","orchestrations":true}`: refetch
 `GET /api/orchestrations`, and do so after a reconnect as well.
@@ -2588,15 +2590,34 @@ acknowledgement and a lag both arrive as
 With `agent_orchestration_attention_v1`, a run (single or listed) carries
 `attention`: `{"state": …, "line": …, "actions": […], "code": …, "params": {…}}`,
 the gateway's one-line status for it. `state` is `working`, `waiting_children`,
-`needs_you`, `done`, `failed` or `cancelled`; `line` is English display text;
-`actions` lists the controls to offer now, from `approve`, `rework` and
-`cancel` (possibly none). `code` names the situation the line describes:
-`approved`, `completed_model_led`, `cancelled`, `failed`, `changes_requested`,
-`waiting_answer`, `waiting_children`, `reviewing` or `working`. `params` holds
-the numbers the line uses (`round`, `max_rounds`, `count`); a key is present
-only when the line uses it. A client shows its own localized text chosen by
-`code` and filled from `params`, and falls back to `line` for a `code` it does
-not know.
+`needs_you`, `paused`, `waiting_quota`, `done`, `failed` or `cancelled`; `line`
+is English display text; `actions` lists the controls to offer now, from
+`approve`, `rework`, `cancel`, `pause`, `freeze`, `resume`, `retry_item`,
+`skip_item` and `requirement` (possibly none; `requirement` whenever the run
+has not finished). `code` names the situation the line describes:
+
+- finished: `approved` (a person accepted it), `completed` (verification and
+  an independent review both passed), `completed_unverified` (no verification
+  could run), `completed_self_reviewed` (no reviewer independent of the
+  run's authors was available), `completed_model_led` (a run stored before the
+  gates existed), `failed`, `cancelled`;
+- held: `pausing`, `paused`, `frozen`, `waiting_quota`, `quota_exhausted`
+  (also at once when the run's Lead works on another computer: no agent on
+  this one takes its work over);
+- the person decides: `item_failed`, `waiting_answer`, `changes_requested`,
+  `verify_failed`, `version_unknown` (the review passed, but the workspace's
+  version could not be read when it started or ended, so the pass does not
+  finish the run: `rework`, `approve` and `cancel` are offered), `lead_lost` (a run stored before runs filed their tasks
+  whose Lead the gateway could not find after a restart, or whose stored Lead
+  task is gone: nothing drives it, and only `cancel` is offered);
+- under way: `verifying`, `reviewing`, `taking_over`, `waiting_children`,
+  `waiting_lead` (a Bot's result waits for the Lead to read it), `working`.
+
+`params` holds the values the line uses (`round`, `max_rounds`, `count`,
+`item`, `title`, `resets_at_ms`, `command`, `agent`); a key is present only
+when the line uses it. A client shows its own localized text chosen by `code`
+and filled from `params`, and falls back to `line` for a `code` it does not
+know.
 
 With `agent_orchestration_shared_control_v1`, any paired device may approve,
 rework or cancel any run, whoever started it, and change the Shepherd
@@ -2607,7 +2628,74 @@ announced by an `orchestration.updated` frame. A cancel for a run whose
 `attention.state` is already `done`, `failed` or `cancelled` changes nothing:
 `200` with the run as stored, `rev` unchanged, no frame, and no task stopped;
 a run that finishes before the cancel's turn (an approval that landed first)
-keeps its ending too.
+keeps its ending too. A failed run is stopped. Stopping a run cancels every
+task filed under it, ends every attempt of those tasks and revokes every
+credential the run handed out.
+
+With `agent_orchestration_control_v2`:
+
+- An action not in the run's `attention.actions` is refused with `409` and
+  `{"code": "action_unavailable", "error": {…}, "run": <view>}`; `cancel` on a
+  finished run is the one exception (`200`, unchanged, as above).
+- `POST /api/orchestrations/{id}/approve`, `/rework`, `/cancel`, `/pause`,
+  `/resume`, `/requirement`, `/items/{task_id}/retry` and
+  `/items/{task_id}/skip` each take an optional `client_ref`: a repeat with
+  the same one answers the first result and does nothing twice. A
+  `client_ref` starting with `action:` or `start:`, or longer than 256 bytes,
+  is `400 invalid_request`. Each answers the run view.
+- `rework` takes `{"feedback"?, "selected_findings"?}`. The view's
+  `deliverables.findings` lists the last review's findings; with
+  `selected_findings` (indexes into that list) only the ones picked reach the
+  Lead, without it the review's whole list does.
+- `pause` takes `{"mode": "after_turn" | "freeze"}`: `after_turn` lets the
+  turns under way end and starts nothing new, `freeze` also stops them.
+  `resume` takes `{"note"?, "agent"?}`; a workspace that changed while the run
+  was paused is told to the Lead. `retry` takes `{"agent"?}` and starts a
+  failed item again; a retry that names another agent for the Lead while the
+  Lead still has Bot results to read is refused with `409 lead_not_replaced`.
+  `skip` leaves a failed item out.
+- `approve` while the Lead is in a turn on another computer is refused with
+  `409 lead_working_elsewhere` (same body as above, the run unchanged): the
+  gateway cannot stop that turn, so the person stops the run or waits for the
+  turn to end.
+- `/api/orchestrations/{id}/audit`, `/review` and `/advisor` are gone: the
+  run's own gates verify and review its work. The view's step-1 keys
+  (`phase`, `round`, `reviewer`, `advisor`, `deliverables`, `steps`, …) stay,
+  but nothing moves the advisor any more. For a run with items, `steps` (and
+  `run.state.steps`) are read from its items as they stand: one `coding` step
+  per attempt of the Lead, a `failover` step where another agent took over,
+  and one `review` step per review (its session in `asid`, its verdict's
+  summary in `detail`). `run.state.reviewer_asid` / `reviewer_task_id` name
+  the latest review's session and task. `deliverables.coder_summary` is the
+  Lead's summary; `deliverables.files` (with its totals) lists the files the
+  Lead's sessions changed, read only by `GET /api/orchestrations/{id}`.
+
+With `agent_orchestration_items_v1`, `GET /api/orchestrations/{id}` and the
+`orchestration.updated` frame (not the items of `GET /api/orchestrations`)
+also carry:
+
+- `hold`: `{"kind": "none"}`, `{"kind": "paused", "mode": "after_turn" |
+  "freeze", "at_ms", "settled"}` or `{"kind": "waiting_quota", "until_ms"}`
+  (`null` when the reset time is unknown).
+- `items`: the run's work, one per task: `{task_id, role, title, state,
+  status, asid, agent, attempt, attempts, spec, result, worktree, merge,
+  changes}`. `role` is `lead`, `bot`, `review` or `verify`; `state` is the
+  task's; `status.kind` is `held`, `running`, `between` (between attempts),
+  `settled` (with the task's `state`), `failed` (with `reason`) or
+  `skipped`. `asid` is the session of the live attempt, else of the last
+  one. `attempts` is `[{n, agent, model, asid, started_ms, ended_ms,
+  end_reason}]`, `end_reason` being `completed`, `quota`, `failed`,
+  `taken_over`, `interrupted` or `null` while the attempt is live (an open
+  attempt of a task that is done reads `completed`). `spec` and `result` are
+  what the Lead's `tasks.delegate` and the item's `tasks.complete` gave (see
+  `docs/mcp.md`); `worktree`, `merge` and `changes` are `null` for now.
+- `gates`: `{"verification": "pending" | "running" | "passed" | "failed" |
+  "unverified", "runs": [{command, task_id, exit_code, fingerprint, at_ms,
+  item}], "review": "pending" | "running" | "passed" | "changes_requested" |
+  "not_independent" | "unconfirmed", "reviewer", "verdict"}`; a run's `item` is the task it
+  verified, `null` for the final gate.
+- `requirements`: `[{text, at_ms, delivered}]`, what the person added while
+  the run worked; `delivered` turns true once the Lead was given it.
 
 **Shepherd settings** (capability `agent_orchestration_settings_v1`). The
 gateway keeps one settings object for every paired device:

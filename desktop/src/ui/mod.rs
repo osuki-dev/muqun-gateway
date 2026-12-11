@@ -6737,22 +6737,20 @@ impl UiState {
                 {
                     self.cleanup_pending_start();
                 }
+                // Read before `echo_submitted`, which clears it.
+                let pending = self.pending_submit;
                 // An echoed prompt left the draft when it was sent; its
                 // bubble says how the send went.
                 if self.echo_submitted(token, ok) {
-                    if self.pending_submit.is_some_and(|(p, _)| p == token) {
-                        self.pending_submit = None;
-                    }
                     self.status = if ok { "Sent" } else { "Send failed" }.into();
                     return;
                 }
-                let Some((pending, slot)) = self.pending_submit else {
+                let Some((pending, slot)) = pending else {
                     return;
                 };
                 if pending != token {
                     return;
                 }
-                self.pending_submit = None;
                 if ok {
                     let submitted = detail.as_ref().map(|(_, text, _)| text.as_str());
                     let should_clear = |draft: &TextEdit| {

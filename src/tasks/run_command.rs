@@ -497,20 +497,45 @@ async fn observe(
     }
 }
 
-/// Interrupt the command: Ctrl-C into its pane, best effort -- a pane that
-/// is gone, or no longer the task's, is left alone, and the caller records
-/// the cancel either way.
-pub(crate) async fn interrupt(state: &AppState, task: &Task) {
-    let sent = match pane_of(state, task).await {
-        Ok((backend, pane_id, _)) => backend
-            .send_keys(&pane_id, &["ctrl+c".to_owned()])
-            .await
-            .map_err(anyhow::Error::from),
-        Err(error) => Err(error),
+/// Interrupt the command: Ctrl-C into its pane. A pane that is gone, or no
+/// longer the task's, is left alone: nothing of the task runs there. A
+/// terminal that does not answer, or a pane that cannot be told to be the
+/// task's, still owes the stop. The caller records the cancel either way.
+pub(crate) async fn interrupt(state: &AppState, task: &Task) -> Result<(), String> {
+    let TaskBinding::Pane {
+        session_id,
+        pane_id,
+        shell_pid,
+        ..
+    } = &task.binding
+    else {
+        return Ok(());
     };
-    if let Err(error) = sent {
-        tracing::warn!(task = %task.id.0, "exec.run: could not interrupt the command: {error:#}");
+    let Some(session) = state
+        .config
+        .sessions
+        .iter()
+        .find(|session| &session.id == session_id)
+    else {
+        return Ok(());
+    };
+    let backend = terminal_backend(session);
+    let pane_id = PaneId::new(pane_id);
+    match backend.get_pane(&pane_id).await {
+        Ok(pane) => {
+            match super::same_pane(std::slice::from_ref(&pane), pane_id.as_str(), *shell_pid) {
+                Some(true) => {}
+                Some(false) => return Ok(()),
+                None => return Err(PANE_UNVERIFIED.to_owned()),
+            }
+        }
+        Err(crate::backend::BackendError::InvalidTarget(_)) => return Ok(()),
+        Err(error) => return Err(format!("the command's terminal did not answer ({error})")),
     }
+    backend
+        .send_keys(&pane_id, &["ctrl+c".to_owned()])
+        .await
+        .map_err(|error| format!("the command's pane did not take Ctrl-C ({error})"))
 }
 
 pub(crate) async fn reachable_session(
@@ -749,7 +774,7 @@ mod tests {
         assert_eq!(long.exit_code, None);
         assert_eq!(long.task.state, TaskState::Working);
         assert_eq!(shell_in_front(&state, &long.task).await, Some(false));
-        interrupt(&state, &long.task).await;
+        interrupt(&state, &long.task).await.unwrap();
         // Ctrl-C ends the command and its wrapper, so no exit marker: the
         // shell back in front is what ends the task.
         tokio::time::timeout(Duration::from_secs(20), async {
@@ -921,12 +946,9 @@ mod tests {
             "unknown proof never grants a read"
         );
         let keys = herdr.enters().len();
-        interrupt(&state, &handle.task).await;
-        assert_eq!(
-            herdr.enters().len(),
-            keys,
-            "unknown proof never grants an interrupt"
-        );
+        // Unknown proof never grants an interrupt, and the stop stays owed.
+        assert!(interrupt(&state, &handle.task).await.is_err());
+        assert_eq!(herdr.enters().len(), keys);
         follow_peer_command(&state, &handle.task);
         tokio::time::timeout(Duration::from_secs(4), async {
             loop {
@@ -1127,7 +1149,7 @@ mod tests {
             }
         ));
 
-        interrupt(&output_state(&herdr), &task).await;
+        interrupt(&output_state(&herdr), &task).await.unwrap();
         let keys = methods(&herdr, "pane.send_keys");
         assert_eq!(keys.last().unwrap()["params"]["keys"], json!(["ctrl+c"]));
     }
@@ -1200,7 +1222,7 @@ mod tests {
         };
         assert_eq!(error.to_string(), PANE_UNVERIFIED);
         let reads = methods(&herdr, "pane.read").len();
-        interrupt(&state, &task).await;
+        assert_eq!(interrupt(&state, &task).await, Ok(()));
         assert!(methods(&herdr, "pane.send_keys")
             .iter()
             .all(|call| call["params"]["keys"] != json!(["ctrl+c"])));

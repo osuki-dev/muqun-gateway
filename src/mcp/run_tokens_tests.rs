@@ -199,7 +199,26 @@ async fn run_task(
     live_run(state, RUN).await;
     let id = state.tasks.insert_for_test(&task).await;
     state.tasks.assign_run(&id, RUN).await.unwrap();
+    claimed(state, &id, 1, asid).await;
     id
+}
+
+/// Attempt `n` of `task`, in session `asid`, stands in the attempts
+/// ledger, live: what the credential layer asks before it mints for it.
+async fn claimed(state: &AppState, task: &TaskId, n: u32, asid: &str) {
+    let (task, asid) = (task.0.clone(), asid.to_owned());
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "INSERT OR IGNORE INTO task_attempts(task_id, n, agent, asid, started_ms) \
+                 VALUES(?1, ?2, ?3, ?4, 1)",
+                rusqlite::params![task, n, AGENT, asid],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
 }
 
 /// Move `task` to `to`, as its run would.
@@ -247,6 +266,7 @@ async fn handed(
     role: Role,
     asid: &str,
 ) -> (String, String) {
+    claimed(state, task, attempt, asid).await;
     let (issued, _) = mint(state, RUN, &task.0, attempt, role, AGENT)
         .await
         .unwrap();
@@ -545,6 +565,7 @@ async fn a_run_session_gets_a_fresh_credential_after_restart() {
     let (earlier, earlier_id) = handed(&state, &lead, 1, Role::Lead, "lead-asid").await;
     let bot = run_task(&state, "bot-asid", TaskState::Working, 0).await;
     let (bot_token, _) = handed(&state, &bot, 1, Role::Bot, "bot-asid").await;
+    claimed(&state, &bot, 2, "bot-asid-2").await;
     let (orphan, _) = mint(&state, RUN, &bot.0, 2, Role::Bot, AGENT)
         .await
         .unwrap();
@@ -638,8 +659,8 @@ async fn the_sweep_revokes_run_tokens_whose_task_is_over() {
         .db
         .call(move |c| {
             c.execute(
-                "INSERT INTO task_attempts(task_id, n, agent, started_ms, ended_ms, end_reason) \
-                 VALUES(?1, 1, 'claude', 0, 1, 'takeover')",
+                "UPDATE task_attempts SET ended_ms = 1, end_reason = 'takeover' \
+                 WHERE task_id = ?1 AND n = 1",
                 [id],
             )?;
             Ok(())
@@ -816,6 +837,7 @@ async fn an_ended_attempt_never_gets_a_live_token_again() {
     );
 
     // The ledger ends attempt 2 between its mint and its record.
+    claimed(&state, &lead, 2, "lead-asid-2").await;
     let (issued, _) = mint(&state, RUN, &lead.0, 2, Role::Lead, AGENT)
         .await
         .unwrap();
@@ -824,8 +846,8 @@ async fn an_ended_attempt_never_gets_a_live_token_again() {
         .db
         .call(move |c| {
             c.execute(
-                "INSERT INTO task_attempts(task_id, n, agent, started_ms, ended_ms, end_reason) \
-                 VALUES(?1, 2, 'claude', 0, 1, 'takeover')",
+                "UPDATE task_attempts SET ended_ms = 1, end_reason = 'takeover' \
+                 WHERE task_id = ?1 AND n = 2",
                 [id],
             )?;
             Ok(())
@@ -848,6 +870,7 @@ async fn an_ended_attempt_never_gets_a_live_token_again() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 
     // A token recorded against another attempt's binding is refused too.
+    claimed(&state, &lead, 3, "lead-asid-3").await;
     let (third, _) = mint(&state, RUN, &lead.0, 3, Role::Lead, AGENT)
         .await
         .unwrap();

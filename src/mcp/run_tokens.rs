@@ -38,7 +38,6 @@
 //!   `agent_id` marks an attempt that ended before any session was recorded;
 //! - `"released"`: its run let go of it ([`revoke_run`]); decided by
 //!   liveness alone, so a run that comes back to life takes it back.
-#![allow(dead_code)]
 
 use std::sync::RwLock;
 
@@ -143,7 +142,7 @@ impl ToolScope {
 }
 
 /// `role` in the spelling a `TokenBinding::Run` stores.
-fn role_text(role: Role) -> String {
+pub(crate) fn role_text(role: Role) -> String {
     serde_json::to_value(role)
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
@@ -191,14 +190,9 @@ pub(crate) enum Liveness {
     Unknown,
 }
 
-/// The phases on this branch that mean a run is in progress.
-const LIVE_PHASES: &[&str] = &["coding", "reviewing", "changes_requested"];
-/// The phases on this branch that mean a run is over (those
-/// `orchestration::attention::finished` reads as done, failed or cancelled).
-const OVER_PHASES: &[&str] = &["approved", "cancelled", "failed"];
-
-/// Whether run `run_id` is live, over, or cannot be told. The integration
-/// replaces this body with the shared predicate on `orchestration`.
+/// Whether run `run_id` is live, over, or cannot be told: its phase by
+/// [`crate::orchestration::Phase::is_over`]; a phase this build does not
+/// know cannot be told.
 pub(crate) fn run_liveness(c: &Connection, run_id: &str) -> Liveness {
     let stored = c
         .query_row(
@@ -213,20 +207,26 @@ pub(crate) fn run_liveness(c: &Connection, run_id: &str) -> Liveness {
         Ok(Some(None)) | Err(_) => return Liveness::Unknown,
     };
     let state = serde_json::from_str::<Value>(&json).ok();
-    match state.as_ref().and_then(|state| state["mao_phase"].as_str()) {
-        Some(phase) if LIVE_PHASES.contains(&phase) => Liveness::Live,
-        Some(phase) if OVER_PHASES.contains(&phase) => Liveness::Over,
-        _ => Liveness::Unknown,
+    match state
+        .as_ref()
+        .and_then(|state| state["mao_phase"].as_str())
+        .and_then(crate::orchestration::Phase::named)
+    {
+        Some(phase) if phase.is_over() => Liveness::Over,
+        Some(_) => Liveness::Live,
+        None => Liveness::Unknown,
     }
 }
 
 /// Whether attempt `attempt` of task `task_id` has ended: the attempts
-/// ledger says so (or a later attempt began), or [`revoke_attempt`] marked it.
+/// ledger's own answer ([`crate::tasks::attempts::attempt_ended_in`]: an
+/// attempt with no row, or whose row ended), or [`revoke_attempt`] marked it.
 fn attempt_ended(c: &Connection, task_id: &str, attempt: u32) -> anyhow::Result<bool> {
+    if crate::tasks::attempts::attempt_ended_in(c, task_id, attempt)? {
+        return Ok(true);
+    }
     Ok(c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM task_attempts WHERE task_id = ?1 \
-           AND ((n = ?2 AND ended_ms IS NOT NULL) OR n > ?2)) \
-         OR EXISTS(SELECT 1 FROM run_session_credentials WHERE task_id = ?1 \
+        "SELECT EXISTS(SELECT 1 FROM run_session_credentials WHERE task_id = ?1 \
            AND attempt = ?2 AND token_id = ?3)",
         params![task_id, attempt, ENDED],
         |row| row.get(0),
@@ -700,6 +700,7 @@ pub(crate) async fn session_servers(db: &SqliteStore, agent: &str, asid: &str) -
 /// recorded attempt and the MCP server entry that carries it, revoking the
 /// token it held before. `None` when it is not a session of a live run or
 /// may not have tools ([`session_servers`] tells which).
+#[cfg(test)]
 pub(crate) async fn servers_for_session(
     db: &SqliteStore,
     agent: &str,

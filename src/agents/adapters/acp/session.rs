@@ -54,6 +54,33 @@ pub struct ConfigBypass {
     pub disabled: &'static str,
 }
 
+/// An agent's out-of-quota signal: how long until it takes work again, when
+/// it said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct QuotaSignal {
+    pub retry_after_ms: Option<u64>,
+}
+
+/// How a prompt the agent refused ends its turn: out of quota (HTTP 429,
+/// with the agent's reset) when the agent typed it so, else failed with the
+/// Gateway's own sentence.
+pub(crate) fn prompt_failed<P: AcpProvider>(rejected: &super::client::Rejected) -> AgentErrorInfo {
+    if let Some(quota) = rejected.error.as_ref().and_then(P::quota_of_rpc_error) {
+        return AgentErrorInfo {
+            name: "AcpPromptFailed".into(),
+            message: format!("{} is out of quota; delivery was not retried", P::LABEL),
+            status: Some(429),
+            retry_after_ms: quota.retry_after_ms,
+        };
+    }
+    AgentErrorInfo {
+        name: "AcpPromptFailed".into(),
+        message: format!("{}; delivery was not retried", rejected.text),
+        status: None,
+        retry_after_ms: None,
+    }
+}
+
 pub trait AcpProvider: Send + Sync + 'static {
     const KIND: &'static str;
     const LABEL: &'static str;
@@ -204,6 +231,12 @@ pub trait AcpProvider: Send + Sync + 'static {
         None
     }
     fn observe_turn_end(_store: &ObservedLimitsStore) {}
+    /// The agent's own out-of-quota signal in the JSON-RPC `error` it
+    /// refused a prompt with, typed by the agent (never the Gateway reading
+    /// its prose): `None` for any other refusal.
+    fn quota_of_rpc_error(_error: &Value) -> Option<QuotaSignal> {
+        None
+    }
     fn observe_rpc_error(_store: &ObservedLimitsStore, _error: &Value) {}
     fn account_limits<'a>(
         _binary: &'a str,
@@ -429,10 +462,14 @@ struct SessionState {
     hidden_command: bool,
     /// This generation started work that outlives its tool call.
     background_work: bool,
-    /// The child's process tree before any work: read at the start and
-    /// again just before the first prompt (`None` when unreadable).
+    /// The child's process tree before any work: read at the start, again
+    /// just before the first prompt, and once more at its first output
+    /// (`None` when unreadable).
     process_baseline: Option<HashSet<ProcessKey>>,
     prompted: bool,
+    /// The child has shown output: its start-up is over and the baseline
+    /// no longer grows.
+    baseline_closed: bool,
     /// The permission mode the session ran in before auto-approve put it
     /// into a bypass mode, so switching auto-approve off restores it.
     restore_mode: Option<String>,
@@ -646,7 +683,7 @@ struct Session {
     busy: AtomicBool,
     connected: AtomicBool,
     catalog_poisoned: AtomicBool,
-    completions: mpsc::UnboundedSender<Result<Value, String>>,
+    completions: mpsc::UnboundedSender<Result<Value, super::client::Rejected>>,
     native_capabilities: Value,
     commands_observed: Arc<AtomicBool>,
     limits_store: Arc<ObservedLimitsStore>,
@@ -3335,6 +3372,7 @@ impl<P: AcpProvider> AcpDriver<P> {
                 .process_id()
                 .and_then(crate::agents::adapters::codex::process_tree::descendants),
             prompted: false,
+            baseline_closed: false,
             restore_mode: None,
         };
         for params in deferred {
@@ -3696,6 +3734,25 @@ impl<P: AcpProvider> AcpDriver<P> {
                 },
             );
             return;
+        }
+        // What descends from the child before its first output is its own
+        // start-up (MCP servers still coming up after a prompt sent at once):
+        // it cannot have run a tool yet. Read before this update's effects,
+        // as a tool's process may follow a tool call within milliseconds.
+        if P::IDLE_RETIREMENT
+            && state.prompted
+            && !state.baseline_closed
+            && matches!(
+                params["update"]["sessionUpdate"].as_str(),
+                Some("agent_message_chunk" | "agent_thought_chunk" | "tool_call")
+            )
+        {
+            state.baseline_closed = true;
+            let now = session
+                .client
+                .process_id()
+                .and_then(crate::agents::adapters::codex::process_tree::descendants);
+            state.process_baseline = state.process_baseline.take().zip(now).map(|(a, b)| &a | &b);
         }
         if P::starts_background_work(&params["update"]) {
             state.background_work = true;
@@ -4827,7 +4884,7 @@ impl<P: AcpProvider> AcpDriver<P> {
         } else {
             Duration::from_secs(context.idle_timeout_secs.load(Ordering::Acquire))
         };
-        let (id, acp_id, directory, evidence, baseline) = {
+        let (id, acp_id, directory, evidence, baseline, prompted) = {
             let state = session.state.lock().await;
             let warm = Warm {
                 in_turn: state.info.status != AgentSessionStatus::Idle,
@@ -4844,6 +4901,7 @@ impl<P: AcpProvider> AcpDriver<P> {
                 state.info.directory.clone()?,
                 state.recovery.clone(),
                 state.process_baseline.clone(),
+                state.prompted,
             )
         };
         // Taken before the signals are read: work that arrives after is not
@@ -4854,10 +4912,16 @@ impl<P: AcpProvider> AcpDriver<P> {
             let (directory, id) = (directory.clone(), acp_id.clone());
             tokio::task::spawn_blocking(move || IdleSignals {
                 registry: P::registry_work(&directory, &id, process),
-                processes: super::idle::process_work(
-                    crate::agents::adapters::codex::process_tree::descendants(process).as_ref(),
-                    baseline.as_ref(),
-                ),
+                // A child never prompted in this process has no work of its
+                // own: whatever it runs is start-up, read at any moment of it.
+                processes: if prompted {
+                    super::idle::process_work(
+                        crate::agents::adapters::codex::process_tree::descendants(process).as_ref(),
+                        baseline.as_ref(),
+                    )
+                } else {
+                    super::idle::Work::Quiet
+                },
                 store: P::STORE_ACTIVITY.then(|| {
                     super::idle::store_work(
                         P::transcript_modified(&directory, &id),
@@ -4869,7 +4933,19 @@ impl<P: AcpProvider> AcpDriver<P> {
             .await
             .ok()?
         };
-        match super::idle::idle_verdict(&signals) {
+        let verdict = super::idle::idle_verdict(&signals);
+        if verdict != IdleVerdict::Retire {
+            tracing::debug!(
+                target: "muqun_gateway::idle_retirement",
+                session = %id,
+                registry = ?signals.registry,
+                processes = ?signals.processes,
+                store = ?signals.store,
+                ?verdict,
+                "idle ACP session kept"
+            );
+        }
+        match verdict {
             IdleVerdict::Retire => {}
             IdleVerdict::Wait => return None,
             IdleVerdict::Rearm => {
@@ -4989,7 +5065,7 @@ impl<P: AcpProvider> AcpDriver<P> {
         session: Arc<Session>,
         context: ListenerContext,
         mut events: broadcast::Receiver<AcpEvent>,
-        mut completed: mpsc::UnboundedReceiver<Result<Value, String>>,
+        mut completed: mpsc::UnboundedReceiver<Result<Value, super::client::Rejected>>,
         mirror: Arc<MemoryMirror>,
         tx: broadcast::Sender<AgentDomainEvent>,
         stop: CancellationToken,
@@ -5054,7 +5130,7 @@ impl<P: AcpProvider> AcpDriver<P> {
                                 },
                                 _ => (AgentSessionStatus::Unknown, Some(AgentErrorInfo { name: "AcpUnknownStop".into(), message: "ACP returned no recognized stop reason".into(), status: None, retry_after_ms: None })),
                             },
-                            Err(error) => (AgentSessionStatus::Failed, Some(AgentErrorInfo { name: "AcpPromptFailed".into(), message: format!("{error}; delivery was not retried"), status: None, retry_after_ms: None })),
+                            Err(rejected) => (AgentSessionStatus::Failed, Some(prompt_failed::<P>(&rejected))),
                         };
                         Self::clear_permissions(&session, &mirror, &tx).await;
                         // Held from the turn's end until what waits behind it
@@ -7864,6 +7940,20 @@ mod isolation_tests {
         };
         let task = state.tasks.insert_for_test(&task).await;
         state.tasks.assign_run(&task, "o_r").await.unwrap();
+        // Attempt 1 stands in the attempts ledger.
+        let key = task.0.clone();
+        state
+            .db
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO task_attempts(task_id, n, agent, started_ms) \
+                     VALUES(?1, 1, 'qoder', 1)",
+                    [key],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
         let binding = TokenBinding::Run {
             run_id: "o_r".into(),
             task_id: task.0.clone(),

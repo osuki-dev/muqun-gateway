@@ -2062,6 +2062,8 @@ async fn do_send_agent_prompt(
         .mirror()
         .held_prompt_boundary(&session_id, body.delivery.as_deref())
         .await;
+    // Stamped before it goes: the turn it starts may delegate at once.
+    let prompted = state.tasks.person_prompted(asid);
     let native_message_id = manager
         .prompts()
         .send_with_receipt(
@@ -2072,6 +2074,7 @@ async fn do_send_agent_prompt(
             body.delivery.as_deref(),
         )
         .await
+        .inspect_err(|_| state.tasks.person_prompt_failed(asid, prompted))
         .map_err(|e| match e {
             super::ports::agent::AgentError::InvalidRequest(_)
             | super::ports::agent::AgentError::TerminalInteraction(_)

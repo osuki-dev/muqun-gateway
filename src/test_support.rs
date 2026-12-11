@@ -1245,6 +1245,11 @@ pub(crate) struct FakeAgent {
     pub catalog_gate: Option<Arc<tokio::sync::Notify>>,
     /// Hold `get_session` probes, as a slow agent asked about a foreign id does.
     pub session_gate: Option<Arc<tokio::sync::Notify>>,
+    /// While set, `get_session` panics (a reading that dies midway).
+    pub sessions_panic: Arc<std::sync::atomic::AtomicBool>,
+    /// Once set, every `get_session` hangs for good. Shared, so a test can
+    /// set it after the agent moved.
+    pub sessions_hang: Arc<std::sync::atomic::AtomicBool>,
     /// Hold one named call until the test releases it.
     pub call_gate: Option<CallGate>,
     /// Hold the first `interrupt` until the test releases it (an agent
@@ -1253,6 +1258,9 @@ pub(crate) struct FakeAgent {
     /// What every `interrupt` answers instead of success (after it is
     /// recorded).
     pub interrupt_error: Option<agents::ports::agent::AgentError>,
+    /// What the next `interrupt`s answer, one each, before
+    /// `interrupt_error`. Shared, so a test can fill it after the agent moved.
+    pub interrupt_errors: Arc<Mutex<std::collections::VecDeque<agents::ports::agent::AgentError>>>,
     pub timeline: Vec<agents::domain::TimelineItem>,
     /// A session's own timeline, in place of `timeline`, by asid.
     pub session_timelines: HashMap<String, Vec<agents::domain::TimelineItem>>,
@@ -1288,6 +1296,19 @@ pub(crate) struct FakeAgent {
     pub scoped: Option<Arc<Mutex<Vec<serde_json::Value>>>>,
     /// Refuse every prompt the way a real agent does at dispatch.
     pub dispatch_error: Option<DispatchError>,
+    /// Refuse every session it is asked to open, as an agent that is not
+    /// signed in does.
+    pub open_error: Option<DispatchError>,
+    /// The ids the next created sessions take, in order; then `{kind}_new`.
+    pub next_asids: Arc<Mutex<std::collections::VecDeque<String>>>,
+    /// Sessions whose `get_session` hangs for good.
+    pub hung_sessions: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// The model each of these sessions reports now (shared: a test changes it).
+    pub reported_models: Arc<Mutex<HashMap<String, String>>>,
+    /// How many times a session was asked about (`get_session`).
+    pub sessions_asked: Arc<std::sync::atomic::AtomicUsize>,
+    /// Every `interrupt` hangs for good.
+    pub interrupts_hang: Arc<std::sync::atomic::AtomicBool>,
     /// Takes MCP servers but keeps no per-session instruction.
     pub no_session_instructions: bool,
 }
@@ -1373,9 +1394,12 @@ impl FakeAgent {
             catalog: Default::default(),
             catalog_gate: None,
             session_gate: None,
+            sessions_hang: Arc::default(),
+            sessions_panic: Arc::default(),
             call_gate: None,
             interrupt_gate: None,
             interrupt_error: None,
+            interrupt_errors: Arc::default(),
             timeline: Vec::new(),
             session_timelines: HashMap::new(),
             permissions: Arc::default(),
@@ -1394,6 +1418,12 @@ impl FakeAgent {
             account_limits: None,
             unsupported_find_files: false,
             dispatch_error: None,
+            open_error: None,
+            next_asids: Arc::default(),
+            hung_sessions: Arc::default(),
+            reported_models: Arc::default(),
+            sessions_asked: Arc::default(),
+            interrupts_hang: Arc::default(),
             no_session_instructions: false,
         }
     }
@@ -1401,6 +1431,12 @@ impl FakeAgent {
     /// An agent that keeps no per-session instruction.
     pub fn without_session_instructions(mut self) -> Self {
         self.no_session_instructions = true;
+        self
+    }
+
+    /// An agent that refuses to open any session, with `error`.
+    pub fn refusing_open(mut self, error: DispatchError) -> Self {
+        self.open_error = Some(error);
         self
     }
 
@@ -1492,6 +1528,21 @@ impl agents::ports::agent::AgentPort for FakeAgent {
 
     fn scoped_session_credentials(&self) -> bool {
         self.scoped.is_some()
+    }
+
+    /// Recorded as `set_auto_approve:{session}:{enabled}`, then refused as
+    /// the trait's default does.
+    fn set_auto_approve<'a>(
+        &'a self,
+        session_id: &'a str,
+        enabled: bool,
+    ) -> agents::ports::agent::AgentFuture<'a, ()> {
+        self.record(&format!("set_auto_approve:{session_id}:{enabled}"));
+        Box::pin(async {
+            Err(agents::ports::agent::AgentError::Unsupported(
+                "session auto-approve".into(),
+            ))
+        })
     }
 
     fn create_scoped_session<'a>(
@@ -1612,8 +1663,13 @@ impl agents::ports::agent::AgentPort for FakeAgent {
                 return self.fail();
             }
             self.record("create_session");
+            if let Some(error) = &self.open_error {
+                return Err(error.error());
+            }
             self.created_with.lock().unwrap().push(model.cloned());
-            let mut session = fake_session(&format!("{}_new", self.kind), 1);
+            let asid = self.next_asids.lock().unwrap().pop_front();
+            let asid = asid.unwrap_or_else(|| format!("{}_new", self.kind));
+            let mut session = fake_session(&asid, 1);
             session.directory = directory.map(str::to_string);
             Ok(session)
         })
@@ -1641,8 +1697,35 @@ impl agents::ports::agent::AgentPort for FakeAgent {
         session_id: &'a str,
     ) -> agents::ports::agent::AgentFuture<'a, agents::domain::AgentSessionInfo> {
         Box::pin(async move {
+            self.sessions_asked
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if let Some(gate) = &self.session_gate {
                 gate.notified().await;
+            }
+            if self
+                .sessions_panic
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                panic!("get_session panicked");
+            }
+            let hung = self.hung_sessions.lock().unwrap().contains(session_id);
+            if hung || self.sessions_hang.load(std::sync::atomic::Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            let reported = self
+                .reported_models
+                .lock()
+                .unwrap()
+                .get(session_id)
+                .cloned();
+            if let Some(model) = reported {
+                let mut session = fake_session(session_id, 1);
+                session.model = Some(agents::domain::ModelRef {
+                    provider_id: "p".into(),
+                    model_id: model,
+                    variant: None,
+                });
+                return Ok(session);
             }
             if self.http_404.iter().any(|asid| asid == session_id) {
                 return Err(agents::ports::agent::AgentError::RequestFailed(
@@ -1730,12 +1813,19 @@ impl agents::ports::agent::AgentPort for FakeAgent {
             if let Some(gate) = &self.interrupt_gate {
                 gate.pass("interrupt").await;
             }
+            if self
+                .interrupts_hang
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                std::future::pending::<()>().await;
+            }
             if self.http_404.iter().any(|asid| asid == session_id) {
                 return Err(agents::ports::agent::AgentError::RequestFailed(
                     "HTTP 404 Not Found: no such session".into(),
                 ));
             }
-            match &self.interrupt_error {
+            let next = self.interrupt_errors.lock().unwrap().pop_front();
+            match next.as_ref().or(self.interrupt_error.as_ref()) {
                 Some(error) => Err(error.clone()),
                 None => Ok(()),
             }

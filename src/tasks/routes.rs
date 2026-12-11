@@ -313,11 +313,10 @@ impl CreateBody {
             ));
         }
         let mentions = known_mentions(self.mentions, linked)?;
-        if self
-            .client_ref
-            .as_deref()
-            .is_some_and(|reference| !crate::valid_install_id(reference))
-        {
+        if self.client_ref.as_deref().is_some_and(|reference| {
+            !crate::valid_install_id(reference)
+                || crate::orchestration::kernel::store::is_reserved_ref(reference)
+        }) {
             return Err(refused(
                 "invalid_request",
                 "client_ref must be 1 to 128 of A-Z, a-z, 0-9, - and _",
@@ -348,6 +347,7 @@ impl CreateBody {
             client_ref: self.client_ref,
             session_id: self.session_id,
             attachments: self.attachments,
+            spec: None,
         })
     }
 }
@@ -578,11 +578,10 @@ async fn create_command(
             "ready must be non-empty text of at most 256 bytes",
         ));
     }
-    if body
-        .client_ref
-        .as_deref()
-        .is_some_and(|reference| !crate::valid_install_id(reference))
-    {
+    if body.client_ref.as_deref().is_some_and(|reference| {
+        !crate::valid_install_id(reference)
+            || crate::orchestration::kernel::store::is_reserved_ref(reference)
+    }) {
         return Err(invalid_request());
     }
     let cwd = requested_directory(Some(body.cwd.as_deref().unwrap_or("~")))?
@@ -674,6 +673,9 @@ fn create_failed(error: TaskError) -> (StatusCode, Json<Value>) {
         error @ TaskError::BetweenAttempts => {
             api_error(StatusCode::CONFLICT, "between_attempts", &error.to_string())
         }
+        error @ TaskError::RunClosed => {
+            api_error(StatusCode::CONFLICT, "run_closed", &error.to_string())
+        }
         TaskError::AgentUnavailable(_) => api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "agent_unavailable",
@@ -696,7 +698,7 @@ fn create_failed(error: TaskError) -> (StatusCode, Json<Value>) {
             "unknown_model",
             "Unknown model for that agent. Use a model id from its catalog, or <provider_id>/<model_id>.",
         ),
-        TaskError::Agent(_) | TaskError::Backend(_) => {
+        TaskError::Agent(_) | TaskError::SessionRefused(_) | TaskError::Backend(_) => {
             tracing::warn!(%error, "device task: the agent refused");
             api_error(
                 StatusCode::BAD_GATEWAY,

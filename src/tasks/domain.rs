@@ -133,6 +133,12 @@ pub(crate) enum TaskBinding {
         peer_server_id: String,
         remote_task_id: String,
         peer_name: String,
+        /// The agent and model the delegation asked for there, when it
+        /// named them: how this computer knows who works on it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
 }
 
@@ -348,6 +354,10 @@ pub(crate) struct TaskFilter {
     pub pane: Option<(String, String)>,
     /// Only mirrors of tasks on this peer (`TaskBinding::Peer`).
     pub peer: Option<String>,
+    /// Only mirrors of tasks on any peer.
+    pub any_peer: bool,
+    /// Only tasks updated at or after this time (ms).
+    pub updated_since: Option<u64>,
 }
 
 /// `text` cut to at most `max` bytes on a char boundary, keeping the end.

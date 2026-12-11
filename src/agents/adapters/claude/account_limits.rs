@@ -71,12 +71,47 @@ pub(crate) fn observe_usage_update(store: &ObservedLimitsStore, update: &Value) 
     }
 }
 
+/// The refusals Claude Code types (`data.errorKind`) as out of quota.
+const QUOTA_KINDS: &[&str] = &["rate_limit", "billing_error", "account_on_hold"];
+
+fn quota_kind(error: &Value) -> Option<&str> {
+    error
+        .pointer("/data/errorKind")
+        .and_then(Value::as_str)
+        .filter(|kind| QUOTA_KINDS.contains(kind))
+}
+
+/// A refusal Claude Code typed as out of quota leaves the account rejected
+/// (with its rate limit, when it sent one) until it says otherwise.
 pub(crate) fn observe_rpc_error(store: &ObservedLimitsStore, error: &Value) {
-    if error.pointer("/data/errorKind").and_then(Value::as_str) == Some("rate_limit") {
-        if let Some(info) = error.pointer("/data/rateLimit") {
-            observe_rate_limit_at(store, info, crate::tasks::domain::now_ms());
-        }
+    let Some(kind) = quota_kind(error) else {
+        return;
+    };
+    let mut info = error
+        .pointer("/data/rateLimit")
+        .filter(|info| info.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    info["status"] = json!("rejected");
+    if info.get("rateLimitType").is_none_or(Value::is_null) {
+        info["rateLimitType"] = json!(kind);
     }
+    observe_rate_limit_at(store, &info, crate::tasks::domain::now_ms());
+}
+
+/// Claude Code's typed out-of-quota refusal, with the time its rate limit
+/// resets when it sent one.
+pub(crate) fn quota_of_rpc_error(
+    error: &Value,
+) -> Option<crate::agents::adapters::acp::session::QuotaSignal> {
+    quota_kind(error)?;
+    let now = crate::tasks::domain::now_ms();
+    let retry_after_ms = error
+        .pointer("/data/rateLimit/resetsAt")
+        .and_then(epoch_to_ms)
+        .filter(|at| *at > now)
+        .map(|at| at - now);
+    Some(crate::agents::adapters::acp::session::QuotaSignal { retry_after_ms })
 }
 
 fn bounded_str(v: &Value, max: usize) -> Option<String> {
@@ -797,6 +832,78 @@ fn project(state: &Value, signin_failure: Option<u64>) -> AccountLimits {
 mod tests {
     use super::*;
     use axum::{http::HeaderMap, routing::get, Json, Router};
+
+    /// A prompt Claude Code refused with `error`, as the ACP client hands it
+    /// to the session.
+    fn refused(error: Value) -> crate::agents::adapters::acp::client::Rejected {
+        crate::agents::adapters::acp::client::Rejected {
+            text: "Claude ACP request rejected (code -32603)".into(),
+            error: Some(error),
+        }
+    }
+
+    fn ended(error: Value) -> crate::agents::domain::AgentErrorInfo {
+        crate::agents::adapters::acp::session::prompt_failed::<super::super::driver::ClaudeProvider>(
+            &refused(error),
+        )
+    }
+
+    #[test]
+    fn a_prompt_refused_as_out_of_quota_ends_as_quota_with_its_reset() {
+        let resets_s = crate::tasks::domain::now_ms() / 1000 + 3600;
+        for kind in ["rate_limit", "billing_error", "account_on_hold"] {
+            let info = ended(json!({
+                "code": -32603,
+                "message": "native words the Gateway never shows",
+                "data": {
+                    "errorKind": kind,
+                    "rateLimit": {"status": "rejected", "resetsAt": resets_s},
+                },
+            }));
+            assert_eq!(info.status, Some(429), "{kind}");
+            let after = info.retry_after_ms.expect(kind);
+            assert!((3_500_000..=3_600_000).contains(&after), "{kind}: {after}");
+            assert!(info.message.contains("out of quota"), "{}", info.message);
+            assert!(!info.message.contains("native"), "{}", info.message);
+        }
+        // Without a reset: still quota, no time.
+        let info = ended(json!({"code": -32603, "data": {"errorKind": "billing_error"}}));
+        assert_eq!((info.status, info.retry_after_ms), (Some(429), None));
+        // Any other refusal fails with the Gateway's own sentence, even when
+        // its prose speaks of quota.
+        let info = ended(json!({
+            "code": -32603,
+            "message": "quota exceeded",
+            "data": {"errorKind": "invalid_request"},
+        }));
+        assert_eq!(info.status, None);
+        assert_eq!(
+            info.message,
+            "Claude ACP request rejected (code -32603); delivery was not retried"
+        );
+    }
+
+    #[test]
+    fn a_prompt_refused_as_out_of_quota_leaves_the_account_exhausted() {
+        for kind in ["rate_limit", "billing_error", "account_on_hold"] {
+            let store = ObservedLimitsStore::default();
+            observe_rpc_error(
+                &store,
+                &json!({"code": -32603, "data": {"errorKind": kind}}),
+            );
+            let limits = account_limits(&store, None);
+            assert!(
+                crate::orchestration::is_account_limits_exhausted(&limits, None).is_some(),
+                "{kind}: {limits:?}"
+            );
+        }
+        let store = ObservedLimitsStore::default();
+        observe_rpc_error(
+            &store,
+            &json!({"code": -32603, "data": {"errorKind": "invalid_request"}}),
+        );
+        assert_eq!(store.epoch(), 0);
+    }
 
     #[test]
     fn maps_windows_fraction_scaling_and_seconds_resets_cleanly() {

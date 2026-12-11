@@ -468,7 +468,22 @@ async fn a_repeated_requirement_start_never_becomes_a_run() {
     assert_eq!(status, first_status, "{again}");
     assert_ne!(again["routed"], "run", "{again}");
     assert_eq!(run_count(&state).await, 1);
-    assert_eq!(prompts.lock().unwrap().len(), 1);
+    // The Lead's dispatch, and the requirement exactly once.
+    let told = || {
+        prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.contains("Log every retry as well"))
+            .count()
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while told() == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let prompts_now = prompts.lock().unwrap().clone();
+    assert_eq!(told(), 1, "{prompts_now:?}");
+    assert!(prompts_now.len() <= 2, "{prompts_now:?}");
 
     let mut changed = more;
     changed["goal"] = json!("Log only failed retries");
@@ -607,6 +622,10 @@ async fn a_lead_taken_over_at_dispatch_is_the_one_the_request_names() {
     assert_eq!(view["request"]["coordinator"], "opencode", "{view}");
     assert_eq!(view["request"]["model"], "deepseek/deepseek-pro");
     assert_eq!(view["request"]["variant"], "high");
+    // The revision carries the attention it gives, as every commit does.
+    let now = crate::orchestration::attention::attention(&stored, &[]);
+    let mark = stored.state.attention.as_ref().expect("attention recorded");
+    assert_eq!((mark.state.as_str(), &mark.line), (now.state, &now.line));
 }
 
 /// The Lead the gateway picked runs out of quota at its first prompt: the
@@ -767,4 +786,52 @@ async fn a_recorded_run_that_never_started_is_routed_afresh() {
     let now = recorded(&state.db, "owner", "stale-1").await.unwrap();
     assert_eq!(now.map(|recorded| recorded.routed), Some(Routed::Plain));
     assert_eq!(run_count(&state).await, 0);
+}
+
+#[tokio::test]
+async fn a_message_in_a_session_with_an_active_run_becomes_a_requirement() {
+    let state = state();
+    crate::orchestration::kernel::spawn(state.clone());
+    let mut lead = with_a_message(FakeAgent::new("opencode").with_sessions(&[("s1", 1)]), "s1");
+    lead.mcp = Some(Arc::new(Mutex::new(FakeMcp::default())));
+    let prompts = lead.prompts.clone();
+    state.agent_runtime.attach_for_test(lead.manager()).await;
+    let mut first = routed_body("run-msg-1", "Add a retry to the upload and verify it");
+    first["asid"] = json!("s1");
+    let (status, run) = call(&state, "token", "POST", "/api/orchestrations", first).await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    let run_id = run["run"]["id"].as_str().unwrap().to_owned();
+
+    let mut more = routed_body("more-msg-1", "Log every retry as well");
+    more["asid"] = json!("s1");
+    let (status, answer) = call(&state, "token", "POST", "/api/orchestrations", more).await;
+    assert!(status.is_success(), "{answer}");
+    assert_eq!(run_count(&state).await, 1);
+    // The run's Lead gets it, and the run counts it delivered.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let stored = crate::orchestration::store::read(&state.db, run_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let delivered = stored
+            .state
+            .requirements
+            .iter()
+            .any(|req| req.text == "Log every retry as well" && req.delivered);
+        let sent = prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.contains("Log every retry as well"));
+        if delivered && sent {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{:?}",
+            stored.state.requirements
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 }

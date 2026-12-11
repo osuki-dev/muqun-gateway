@@ -2,6 +2,7 @@
 //! actions that survive a restart, `client_ref`, refusals, and the
 //! executor's timing, order, cap and failure handling. Every test drives the
 //! loop with a `decide` of its own.
+use crate::orchestration::Phase;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -230,6 +231,7 @@ fn send(task_id: &str) -> Action {
         task_id: task_id.into(),
         text: "continue".into(),
         mode: SendMode::Turn,
+        told: vec![],
     }
 }
 
@@ -244,6 +246,7 @@ fn start(task_id: &str) -> Action {
         },
         takeover: false,
         note: None,
+        told: vec![],
     }
 }
 
@@ -563,7 +566,7 @@ async fn a_repeated_client_ref_returns_the_first_answer() {
 
     let (status, first) = call(&state, "token", "POST", &path, body.clone()).await;
     assert_eq!(status, StatusCode::OK, "{first}");
-    assert_eq!(first["run"]["state"]["hold"]["kind"], "paused", "{first}");
+    assert_eq!(first["hold"]["kind"], "paused", "{first}");
     tokio::time::sleep(Duration::from_millis(5)).await;
     let (status, second) = call(&state, "token", "POST", &path, body).await;
     assert_eq!(status, StatusCode::OK, "{second}");
@@ -593,6 +596,22 @@ async fn a_device_cannot_use_the_kernels_references() {
     let (status, answer) = call(&state, "token", "POST", &path, body).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
     assert_eq!(run_event_count(&state, &run.id).await, 0);
+    // Nor the start's own space.
+    let body = json!({"mode": "freeze", "client_ref": format!("start:{}", run.request.client_ref)});
+    let (status, answer) = call(&state, "token", "POST", &path, body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert_eq!(run_event_count(&state, &run.id).await, 0);
+
+    // The requirement and the start take a caller's reference too.
+    let path = format!("/api/orchestrations/{}/requirement", run.id);
+    let body = json!({"text": "Also this", "client_ref": format!("action:{}:send/t-1", run.id)});
+    let (status, answer) = call(&state, "token", "POST", &path, body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert_eq!(run_event_count(&state, &run.id).await, 0);
+    let mut start = request();
+    start.client_ref = format!("action:{}:review/run/1.1", run.id);
+    let (status, answer) = call(&state, "token", "POST", "/api/orchestrations", json!(start)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
 }
 
 #[tokio::test]
@@ -832,7 +851,7 @@ async fn a_barrier_waits_for_a_start_in_backoff_and_holds_later_starts() {
                 };
                 plan(state, vec![planned("review", review, now)])
             }
-            Input::Approve => plan(state, vec![planned("start/t-2", start("t-2"), now)]),
+            Input::Approve { .. } => plan(state, vec![planned("start/t-2", start("t-2"), now)]),
             _ => unchanged(state),
         }
     }
@@ -855,9 +874,16 @@ async fn a_barrier_waits_for_a_start_in_backoff_and_holds_later_starts() {
     kernel::submit(&state, &run.id, Input::Cancel, None)
         .await
         .unwrap();
-    kernel::submit(&state, &run.id, Input::Approve, None)
-        .await
-        .unwrap();
+    kernel::submit(
+        &state,
+        &run.id,
+        Input::Approve {
+            leads_elsewhere: Vec::new(),
+        },
+        None,
+    )
+    .await
+    .unwrap();
     wait_until("all three outcomes", Duration::from_secs(10), || {
         HEARD.lock().unwrap().len() == 3
     })
@@ -918,7 +944,7 @@ async fn only_the_lead_of_an_unfinished_paused_run_holds_its_wakes() {
     assert!(!kernel::holds_wakes(&state, "another-asid").await);
 
     // Cancelled while paused: the Lead is not held any more.
-    run.state.mao_phase = "cancelled".into();
+    run.state.mao_phase = Phase::Cancelled;
     store::commit(&state.db, run.id.clone(), run.state.clone(), "test")
         .await
         .unwrap();
@@ -1050,7 +1076,7 @@ async fn a_stopped_runs_actions_never_start_and_running_ones_are_dropped() {
             ),
             Input::Cancel => {
                 let mut next = state.clone();
-                next.mao_phase = "cancelled".into();
+                next.mao_phase = Phase::Cancelled;
                 let task_ids = vec!["t-1".into(), "t-2".into()];
                 let cancel = Action::CancelTasks { task_ids };
                 plan(&next, vec![planned("cancel", cancel, now)])
@@ -1207,7 +1233,7 @@ async fn pruning_forgets_only_old_closed_runs() {
         ("new-cancelled", "cancelled", day),
     ] {
         let mut run = new_run(&state, name).await;
-        run.state.mao_phase = phase.into();
+        run.state.mao_phase = Phase::named(phase).unwrap();
         store::commit(&state.db, run.id.clone(), run.state.clone(), "test")
             .await
             .unwrap();
@@ -1312,7 +1338,7 @@ async fn a_stop_without_actions_or_outside_the_kernel_drops_running_tries_at_onc
             // A stop that plans nothing.
             Input::Cancel => {
                 let mut next = state.clone();
-                next.mao_phase = "cancelled".into();
+                next.mao_phase = Phase::Cancelled;
                 unchanged(&next)
             }
             _ => unchanged(state),
@@ -1420,7 +1446,7 @@ async fn a_stopped_runs_sweep_finds_what_an_aborted_try_created() {
             // The stop knows only the Lead, not the review task.
             Input::Cancel => {
                 let mut next = state.clone();
-                next.mao_phase = "cancelled".into();
+                next.mao_phase = Phase::Cancelled;
                 let cancel = Action::CancelTasks {
                     task_ids: vec!["lead".into()],
                 };
@@ -1509,7 +1535,7 @@ async fn a_stop_with_no_task_listed_still_sweeps_and_a_slow_sweep_is_tried_again
         match input {
             Input::Cancel => {
                 let mut next = state.clone();
-                next.mao_phase = "cancelled".into();
+                next.mao_phase = Phase::Cancelled;
                 let cancel = Action::CancelTasks { task_ids: vec![] };
                 plan(&next, vec![planned("cancel", cancel, now)])
             }
@@ -1631,7 +1657,7 @@ async fn after_a_stop_only_a_stop_can_be_claimed() {
         .unwrap();
     // Read before the stop commits.
     let read = kernel_store::pending(&state.db).await.unwrap();
-    run.state.mao_phase = "cancelled".into();
+    run.state.mao_phase = Phase::Cancelled;
     store::commit(&state.db, run.id.clone(), run.state.clone(), "test")
         .await
         .unwrap();
@@ -1643,4 +1669,69 @@ async fn after_a_stop_only_a_stop_can_be_claimed() {
     }
     let keys: Vec<_> = effects.calls().into_iter().map(|(k, _)| k).collect();
     assert_eq!(keys, vec!["interrupt/t-1"]);
+}
+
+#[tokio::test]
+async fn concurrent_commands_with_the_real_decide_are_each_taken_once() {
+    let state = state();
+    let effects = Arc::new(Recorder::default());
+    Kernel::with(kernel::decide::decide, effects.clone()).start(&state);
+    let run = new_run(&state, "real-decide").await;
+    store::set_task_id(&state.db, run.id.clone(), "lead-task".into())
+        .await
+        .unwrap();
+    // The Lead is in a turn: every requirement steers it.
+    let submits = (0..30).map(|n| {
+        let (state, id) = (state.clone(), run.id.clone());
+        tokio::spawn(async move {
+            let input = Input::Requirement {
+                text: format!("requirement {n}"),
+                lead_busy: true,
+            };
+            kernel::submit(&state, &id, input, Some(format!("req-{n}")))
+                .await
+                .map(|_| ())
+        })
+    });
+    let cancel = {
+        let (state, id) = (state.clone(), run.id.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            kernel::submit(&state, &id, Input::Cancel, Some("stop".into()))
+                .await
+                .map(|_| ())
+        })
+    };
+    let answers = futures::future::join_all(submits).await;
+    cancel.await.unwrap().unwrap();
+    let after = stored(&state, &run).await;
+    assert_eq!(after.state.mao_phase, Phase::Cancelled);
+    // Taken before the stop: stored and sent once each; refused after it.
+    let taken = answers.iter().filter(|a| matches!(a, Ok(Ok(())))).count();
+    assert_eq!(after.state.requirements.len(), taken);
+    for answer in &answers {
+        assert!(matches!(
+            answer,
+            Ok(Ok(())) | Ok(Err(KernelError::Refused(_)))
+        ));
+    }
+    let keys: Vec<String> = sql_keys(&state, &run.id).await;
+    let sends = keys.iter().filter(|k| k.starts_with("send/")).count();
+    assert_eq!(sends, taken, "{keys:?}");
+    assert_eq!(keys.iter().filter(|k| k.starts_with("cancel/")).count(), 1);
+}
+
+async fn sql_keys(state: &AppState, run_id: &str) -> Vec<String> {
+    let run_id = run_id.to_owned();
+    state
+        .db
+        .call(move |db| {
+            let mut query = db.prepare("SELECT key FROM run_actions WHERE run_id=?1")?;
+            let keys = query
+                .query_map([run_id], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok(keys)
+        })
+        .await
+        .unwrap()
 }

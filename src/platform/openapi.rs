@@ -1264,9 +1264,9 @@ fn tasks_fleet_mcp_paths() -> Vec<(&'static str, Value)> {
         (
             "/api/orchestrations/{id}",
             json!({"get": {
-                "summary":"Read a run, reconcile MAO pipeline state, and return universal deliverables, quality gates, steps, and current task tree; idle runs require explicit acceptance",
+                "summary":"Read a run with its deliverables, quality gates, steps and current task tree",
                 "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
-                "responses":{"200":{"description":"Run, rev, attention, phase, mao_phase, round, max_review_rounds, coder, reviewer, deliverables, quality_gates, steps, tasks, truncation flag and accepted flag. A truncated tree is incomplete_observation. rev is the run's revision, bumped by every committed change; a client keeps the view with the highest rev. attention (capability agent_orchestration_attention_v1) is the gateway's one-line status: state is working, waiting_children, needs_you, done, failed or cancelled; line is English display text; actions lists the controls to offer now, drawn from approve, rework and cancel; code names the situation the line describes (approved, completed_model_led, cancelled, failed, changes_requested, waiting_answer, waiting_children, reviewing or working) so a client can show its own localized text, falling back to line for a code it does not know; params holds the numbers the line uses (round, max_rounds, count), each key present only when the line uses it. With agent_orchestration_events_v1, a socket that sent subscribe_orchestrations on /api/ws receives this same object in an orchestration frame for every committed change. Follow task IDs through the existing task API for history and cancellation."},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"Unknown run"}}
+                "responses":{"200":{"description":"Run, rev, attention, phase, mao_phase, round, max_review_rounds, coder, reviewer, deliverables, quality_gates, steps, tasks, truncation flag and accepted flag. A truncated tree is incomplete_observation. rev is the run's revision, bumped by every committed change; a client keeps the view with the highest rev. attention (capability agent_orchestration_attention_v1) is the gateway's one-line status: state is working, waiting_children, needs_you, paused, waiting_quota, done, failed or cancelled; line is English display text; actions lists the controls to offer now, drawn from approve, rework, cancel, pause, freeze, resume, retry_item, skip_item and requirement (requirement whenever the run has not finished); code names the situation the line describes so a client can show its own localized text, falling back to line for a code it does not know: approved (a person accepted it), completed (both gates passed), completed_unverified (no verification could run), completed_self_reviewed (no independent reviewer), completed_model_led (a run stored before the gates), failed, cancelled, pausing, paused, frozen, waiting_quota, quota_exhausted, item_failed, waiting_answer, waiting_lead (a Bot's result waits for the Lead), changes_requested, verify_failed, verifying, reviewing, taking_over, waiting_children, working, or lead_lost (a run stored before runs filed their tasks whose Lead could not be found: only cancel and requirement are offered); params holds the values the line uses (round, max_rounds, count, item, title, resets_at_ms, command, agent), each key present only when the line uses it. With agent_orchestration_items_v1 the view also carries hold ({kind: none} | {kind: paused, mode: after_turn|freeze, at_ms, settled} | {kind: waiting_quota, until_ms}), items ([{task_id, role: lead|bot|review|verify, title, state (the task's), status {kind: held|running|between|settled|failed|skipped, state?, reason?}, asid (the live attempt's session, else the last one's), agent, attempt, attempts [{n, agent, model, asid, started_ms, ended_ms, end_reason: completed|quota|failed|taken_over|interrupted|null}], spec, result, worktree, merge, changes}]), gates ({verification: pending|running|passed|failed|unverified, runs [{command, task_id, exit_code, fingerprint, at_ms, item}], review: pending|running|passed|changes_requested|not_independent, reviewer, verdict}) and requirements ([{text, at_ms, delivered}]); GET /api/orchestrations does not list them. With agent_orchestration_events_v1, a socket that sent subscribe_orchestrations on /api/ws receives this same object in an orchestration frame for every committed change. Follow task IDs through the existing task API for history and cancellation."},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"Unknown run"}}
             }}),
         ),
         (
@@ -1287,69 +1287,67 @@ fn tasks_fleet_mcp_paths() -> Vec<(&'static str, Value)> {
             }}),
         ),
         (
-            "/api/orchestrations/audit",
-            json!({"post": {
-                "summary":"Start a run that audits existing work (a session or a directory) with a reviewer; requires agent_orchestration_audit_v1",
-                "requestBody": json_body(json!({"type":"object",
-                    "required":["client_ref","cwd","coordinator"],
-                    "properties":{
-                        "client_ref":{"type":"string","description":"Required idempotency key, scoped to this device"},
-                        "cwd":{"type":"string","description":"Existing absolute project directory"},
-                        "coordinator":{"type":"string"},
-                        "model":{"type":"string"},
-                        "variant":{"type":"string"},
-                        "asid":{"type":"string","description":"Session whose work is audited"},
-                        "goal":{"type":"string"},
-                        "reviewer":{"type":"object","required":["agent"],"properties":{"agent":{"type":"string"},"model":{"type":"string"},"variant":{"type":"string"},"machine":{"type":"string"}}},
-                        "scope":{"type":"string"},
-                        "focus":{"type":"string"},
-                        "max_review_rounds":{"type":"integer","minimum":1,"maximum":5}
-                    }})),
-                "responses":{"200":{"description":"The run as GET /api/orchestrations/{id} shows it"},"400":{"description":"Invalid request or directory"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"409":{"description":"Reviewer dispatch failed"}}
-            }}),
-        ),
-        (
-            "/api/orchestrations/{id}/review",
-            json!({"post": {
-                "summary":"Dispatch a review of the run's current work now",
-                "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
-                "requestBody":{"required":false,"content":{"application/json":{"schema":{"type":"object","properties":{"reviewer":{"type":"object","required":["agent"],"properties":{"agent":{"type":"string"},"model":{"type":"string"},"variant":{"type":"string"},"machine":{"type":"string"}}},"scope":{"type":"string"},"focus":{"type":"string"}}}}}},
-                "responses":{"200":{"description":"The run as GET /api/orchestrations/{id} shows it"},"400":{"description":"Invalid reviewer"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"Unknown run"},"409":{"description":"review_busy: a review is already running, or the reviewer could not be dispatched"}}
-            }}),
-        ),
-        (
-            "/api/orchestrations/{id}/advisor",
-            json!({"post": {
-                "summary":"Ask a different healthy agent for read-only advice on the run, without interrupting its coder",
-                "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
-                "requestBody":{"required":false,"content":{"application/json":{"schema":{"type":"object","properties":{"question":{"type":"string"},"agent":{"type":"string"}}}}}},
-                "responses":{"200":{"description":"The run as GET /api/orchestrations/{id} shows it; the reply lands in advisor.summary"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"Unknown run"},"409":{"description":"advisor_busy or advisor_unavailable"}}
-            }}),
-        ),
-        (
             "/api/orchestrations/{id}/approve",
             json!({"post": {
-                "summary":"Accept and close a MAO orchestration run after reviewing deliverables and quality gates",
+                "summary":"Accept and close an orchestration run after reviewing deliverables and quality gates",
                 "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
-                "responses":{"200":{"description":"Updated orchestration run state with mao_phase=done and accepted=true"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"Unknown run"}}
+                "requestBody": json_body_optional(json!({"type":"object","additionalProperties":false,"properties":{"client_ref":{"type":"string","description":"Idempotency key: a repeat answers the first result and does nothing twice; may not start with action:"}}})),
+                "responses":{"200":{"description":"The run as GET /api/orchestrations/{id} shows it, approved and accepted"},"400":{"description":"invalid_request: the body is not valid, or client_ref starts with action:"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"Unknown run"},"409":{"description":"action_unavailable: the action is not in the run's attention.actions now; the body carries a top-level code and the run as it stands"}}
             }}),
         ),
         (
             "/api/orchestrations/{id}/rework",
             json!({"post": {
-                "summary":"Send feedback to the coder agent and start a new rework round in the orchestration run",
+                "summary":"Send the person's feedback (and the review findings chosen) to the run's Lead, which works on it in the same session",
                 "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
-                "requestBody":{"required":false,"content":{"application/json":{"schema":{"type":"object","properties":{"feedback":{"type":"string"}}}}}},
-                "responses":{"200":{"description":"Updated orchestration run state with mao_phase=reworking"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"Unknown run"}}
+                "requestBody":{"required":false,"content":{"application/json":{"schema":{"type":"object","properties":{"feedback":{"type":"string"},"selected_findings":{"type":"array","items":{"type":"integer","minimum":0},"description":"Indices into deliverables.findings"},"client_ref":{"type":"string","description":"Idempotency key: a repeat answers the first result and does nothing twice; may not start with action:"}}}}}},
+                "responses":{"200":{"description":"The run as GET /api/orchestrations/{id} shows it, back to coding"},"400":{"description":"invalid_request: the body is not valid, or client_ref starts with action:"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"Unknown run"},"409":{"description":"action_unavailable: the action is not in the run's attention.actions now; the body carries a top-level code and the run as it stands"}}
             }}),
         ),
         (
             "/api/orchestrations/{id}/cancel",
             json!({"post": {
-                "summary":"Cancel active coder/reviewer tasks and mark the orchestration run cancelled",
-                "description":"A run whose attention.state is already done, failed or cancelled is left as it ended: 200 with the run as stored, rev unchanged, no event, and no task stopped.",
+                "summary":"Stop every task filed under the orchestration run and mark it cancelled",
+                "description":"A run whose attention.state is already done or cancelled is left as it ended: 200 with the run as stored, rev unchanged, no event, and no task stopped. A failed run is stopped. Every attempt of the run's tasks is ended and every credential it handed out revoked.",
                 "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+                "requestBody": json_body_optional(json!({"type":"object","additionalProperties":false,"properties":{"client_ref":{"type":"string","description":"Idempotency key: a repeat answers the first result and does nothing twice; may not start with action:"}}})),
                 "responses":{"200":{"description":"Updated orchestration run state with mao_phase=cancelled and accepted=false, or the finished run unchanged"},"202":{"description":"Accepted: the cancel is still queued behind another write after a bounded wait. Body is the run as stored, before the cancel lands; the change still lands and is announced by an orchestration.updated event"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"Unknown run"}}
+            }}),
+        ),
+        (
+            "/api/orchestrations/{id}/pause",
+            json!({"post": {
+                "summary":"Pause a run; requires agent_orchestration_control_v2. after_turn lets the turns under way end and starts nothing new; freeze also stops the turns under way",
+                "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+                "requestBody": json_body(json!({"type":"object","additionalProperties":false,"required":["mode"],"properties":{"mode":{"type":"string","enum":["after_turn","freeze"]},"client_ref":{"type":"string","description":"Idempotency key: a repeat answers the first result and does nothing twice; may not start with action:"}}})),
+                "responses":{"200":{"description":"The run as GET /api/orchestrations/{id} shows it; hold is paused"},"400":{"description":"invalid_request: the body is not valid, or client_ref starts with action:"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"Unknown run"},"409":{"description":"action_unavailable: the action is not in the run's attention.actions now; the body carries a top-level code and the run as it stands"},"503":{"description":"orchestration_busy: the run did not take the command in time; read it again"}}
+            }}),
+        ),
+        (
+            "/api/orchestrations/{id}/resume",
+            json!({"post": {
+                "summary":"Resume a paused run, or one waiting for quota; requires agent_orchestration_control_v2. A workspace changed while paused is told to the Lead",
+                "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+                "requestBody": json_body_optional(json!({"type":"object","additionalProperties":false,"properties":{"note":{"type":"string","description":"Told to the Lead with the resume"},"agent":{"type":"object","required":["agent"],"properties":{"agent":{"type":"string"},"model":{"type":"string"},"variant":{"type":"string"},"machine":{"type":"string"}}},"client_ref":{"type":"string","description":"Idempotency key: a repeat answers the first result and does nothing twice; may not start with action:"}}})),
+                "responses":{"200":{"description":"The run as GET /api/orchestrations/{id} shows it"},"400":{"description":"invalid_request: the body is not valid, or client_ref starts with action:"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"Unknown run"},"409":{"description":"action_unavailable: the action is not in the run's attention.actions now; the body carries a top-level code and the run as it stands"},"503":{"description":"orchestration_busy: the run did not take the command in time; read it again"}}
+            }}),
+        ),
+        (
+            "/api/orchestrations/{id}/items/{task_id}/retry",
+            json!({"post": {
+                "summary":"Start a failed item again, on the agent named or its own; requires agent_orchestration_control_v2. A retry naming another agent for the Lead while the Lead only has Bot results to read is refused with lead_not_replaced",
+                "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}},{"name":"task_id","in":"path","required":true,"schema":{"type":"string"}}],
+                "requestBody": json_body_optional(json!({"type":"object","additionalProperties":false,"properties":{"agent":{"type":"object","required":["agent"],"properties":{"agent":{"type":"string"},"model":{"type":"string"},"variant":{"type":"string"},"machine":{"type":"string"}}},"client_ref":{"type":"string","description":"Idempotency key: a repeat answers the first result and does nothing twice; may not start with action:"}}})),
+                "responses":{"200":{"description":"The run as GET /api/orchestrations/{id} shows it"},"400":{"description":"invalid_request: the body is not valid, or client_ref starts with action:"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"Unknown run"},"409":{"description":"action_unavailable: the action is not in the run's attention.actions now; the body carries a top-level code and the run as it stands"},"503":{"description":"orchestration_busy: the run did not take the command in time; read it again"}}
+            }}),
+        ),
+        (
+            "/api/orchestrations/{id}/items/{task_id}/skip",
+            json!({"post": {
+                "summary":"Leave a failed item out and go on without it; requires agent_orchestration_control_v2",
+                "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}},{"name":"task_id","in":"path","required":true,"schema":{"type":"string"}}],
+                "requestBody": json_body_optional(json!({"type":"object","additionalProperties":false,"properties":{"client_ref":{"type":"string","description":"Idempotency key: a repeat answers the first result and does nothing twice; may not start with action:"}}})),
+                "responses":{"200":{"description":"The run as GET /api/orchestrations/{id} shows it"},"400":{"description":"invalid_request: the body is not valid, or client_ref starts with action:"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"Unknown run"},"409":{"description":"action_unavailable: the action is not in the run's attention.actions now; the body carries a top-level code and the run as it stands"},"503":{"description":"orchestration_busy: the run did not take the command in time; read it again"}}
             }}),
         ),
         (
@@ -2808,6 +2806,14 @@ fn asset_content_responses() -> Value {
 fn json_body(schema: Value) -> Value {
     json!({
         "required": true,
+        "content": { "application/json": { "schema": schema } }
+    })
+}
+
+/// A JSON body that may be left out (an empty body is the default).
+fn json_body_optional(schema: Value) -> Value {
+    json!({
+        "required": false,
         "content": { "application/json": { "schema": schema } }
     })
 }

@@ -308,16 +308,22 @@ pub(crate) async fn take_over(
         request.variant = to.variant.clone();
         request.machine = to.machine.clone().or(request.machine.take());
     }
+    // Its attention as of this revision, as every commit records it: the
+    // run has no task tree before its dispatch.
+    let mut next = super::Run {
+        state,
+        request,
+        ..run.clone()
+    };
+    super::attention::record(&mut next, &[]);
     let rev = super::store::commit_lead(
         db,
         run.id.clone(),
-        request.clone(),
-        state.clone(),
+        next.request.clone(),
+        next.state.clone(),
         "lead_taken_over",
     )
     .await?;
-    run.state = state;
-    run.request = request;
-    run.rev = rev;
+    *run = super::Run { rev, ..next };
     Ok(())
 }

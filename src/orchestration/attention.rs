@@ -3,6 +3,7 @@
 //! names the buttons a client may show (`actions`). Every command a client
 //! sends is checked against the same list (`kernel::decide`).
 
+use crate::orchestration::Phase;
 use serde::Serialize;
 
 use super::kernel::types::{GateStatus, Hold, ItemStatus, PauseMode, Role, VerifyRun};
@@ -112,8 +113,17 @@ pub(crate) fn of_state(state: &RunState, waiting: bool, open: usize) -> Attentio
         return attention;
     }
     let running = &["pause", "freeze", "cancel"];
+    if state.lead_lost {
+        return make(
+            "needs_you",
+            "This run lost its Lead in a restart: stop it and start it again".into(),
+            &["cancel"],
+            "lead_lost",
+            AttentionParams::default(),
+        );
+    }
     let gates = &state.gates;
-    if gates.review == GateStatus::ChangesRequested || state.mao_phase == "changes_requested" {
+    if gates.review == GateStatus::ChangesRequested || state.mao_phase == Phase::ChangesRequested {
         let (round, max) = review_round(state);
         // The fix for a rejection could not be reviewed: no independent
         // reviewer was left.
@@ -132,6 +142,16 @@ pub(crate) fn of_state(state: &RunState, waiting: bool, open: usize) -> Attentio
                 max_rounds: Some(max),
                 ..Default::default()
             },
+        );
+    }
+    if gates.review == GateStatus::Unconfirmed {
+        return make(
+            "needs_you",
+            "The review passed, but the workspace's version could not be read: check the work"
+                .into(),
+            &["rework", "approve", "cancel"],
+            "version_unknown",
+            AttentionParams::default(),
         );
     }
     if gates.verification == GateStatus::Failed {
@@ -177,7 +197,7 @@ pub(crate) fn of_state(state: &RunState, waiting: bool, open: usize) -> Attentio
             AttentionParams::default(),
         );
     }
-    if gates.review == GateStatus::Running || state.mao_phase == "reviewing" {
+    if gates.review == GateStatus::Running || state.mao_phase == Phase::Reviewing {
         let (round, max) = review_round(state);
         return make(
             "working",
@@ -241,8 +261,8 @@ pub(crate) fn of_state(state: &RunState, waiting: bool, open: usize) -> Attentio
 /// Rows 1-13 of the table: the ones the state alone decides.
 fn decided_by_state(state: &RunState) -> Option<Attention> {
     let none = AttentionParams::default;
-    match state.mao_phase.as_str() {
-        "cancelled" => {
+    match state.mao_phase {
+        Phase::Cancelled => {
             return Some(make(
                 "cancelled",
                 "Stopped".into(),
@@ -251,7 +271,7 @@ fn decided_by_state(state: &RunState) -> Option<Attention> {
                 none(),
             ))
         }
-        "approved" => {
+        Phase::Approved => {
             let gates = &state.gates;
             let (code, line) = if state.verdict.as_deref() == Some("model_led") {
                 ("completed_model_led", "Completed (model-led)")
@@ -272,7 +292,7 @@ fn decided_by_state(state: &RunState) -> Option<Attention> {
             };
             return Some(make("done", line.into(), &[], code, none()));
         }
-        "failed" => {
+        Phase::Failed => {
             // The failure paths put the reason in `review_summary`; a failed
             // step keeps the detail it was started with.
             let line = state
@@ -287,7 +307,7 @@ fn decided_by_state(state: &RunState) -> Option<Attention> {
             return Some(make(
                 "failed",
                 line,
-                &["rework", "approve"],
+                &["rework", "approve", "cancel"],
                 "failed",
                 none(),
             ));
@@ -375,12 +395,14 @@ fn decided_by_state(state: &RunState) -> Option<Attention> {
 /// (rows 13, 14, 15, 16).
 fn needs_person(state: &RunState) -> bool {
     let gates = &state.gates;
-    state
-        .items
-        .iter()
-        .any(|item| matches!(item.status, ItemStatus::Failed { .. }))
+    state.lead_lost
+        || state
+            .items
+            .iter()
+            .any(|item| matches!(item.status, ItemStatus::Failed { .. }))
         || gates.review == GateStatus::ChangesRequested
-        || state.mao_phase == "changes_requested"
+        || gates.review == GateStatus::Unconfirmed
+        || state.mao_phase == Phase::ChangesRequested
         || gates.verification == GateStatus::Failed
         || waiting_bot(state).is_some()
         || waiting_lead_prompt(state).is_some()
@@ -482,7 +504,8 @@ fn make(
     params: AttentionParams,
 ) -> Attention {
     let mut actions = actions.to_vec();
-    if !matches!(state, "done" | "failed" | "cancelled") {
+    // A run with no Lead has nobody to read one.
+    if !matches!(state, "done" | "failed" | "cancelled") && code != "lead_lost" {
         actions.push("requirement");
     }
     Attention {

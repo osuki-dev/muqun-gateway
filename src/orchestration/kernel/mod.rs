@@ -8,11 +8,12 @@
 //! its `client_ref` (`store::commit_decision`), and published after. The
 //! executor (`executor`) runs due actions from the table, so a restart loses
 //! none, and an action once finished never runs again.
-#![allow(dead_code)]
 
 pub(crate) mod decide;
 
+pub(crate) mod effects;
 mod executor;
+pub(crate) mod feed;
 mod run_loop;
 pub(crate) mod store;
 pub(crate) mod types;
@@ -21,12 +22,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use futures::future::{BoxFuture, FutureExt};
+use futures::future::BoxFuture;
 use tokio::sync::{mpsc, Notify, Semaphore};
-
-/// `kernel::decide(state, input, now_ms)`, as the contract names it.
-#[allow(unused_imports)]
-pub(crate) use decide::decide;
 
 use types::{Action, ActionOutcome, Decision, Input};
 
@@ -73,6 +70,26 @@ struct Inner {
     resending: Mutex<std::collections::HashSet<String>>,
     /// Told whenever a run's re-sending ends.
     resent: Notify,
+    /// The latest change of each run task its run was told of (the feed).
+    fed: Mutex<HashMap<String, u64>>,
+    /// Told whenever `fed` moves.
+    fed_moved: Notify,
+    /// Whether the feed follows the task changes.
+    feed_listening: std::sync::atomic::AtomicBool,
+    /// Review tasks whose settle reading runs off the listener, with the
+    /// changes of theirs that came meanwhile, in order (see `feed`).
+    reading: Mutex<HashMap<String, feed::Backlog>>,
+    /// Tasks whose changes the feed let go (a reading that ended early, a
+    /// backlog over its cap): the next re-check reads them from the store.
+    reread: Mutex<std::collections::HashSet<String>>,
+    /// Each review task's last settle read (its change, state and turn),
+    /// with the version read: a republish of that same change is not read
+    /// again.
+    review_reads: Mutex<HashMap<String, (String, Option<String>)>>,
+    /// Each session's last answer to which model it runs (`agent|asid`),
+    /// and each agent that last did not answer in time (`agent`), with
+    /// when: kept for one re-check period.
+    session_models: Mutex<HashMap<String, (Option<String>, std::time::Instant)>>,
 }
 
 impl Default for Inner {
@@ -87,6 +104,13 @@ impl Default for Inner {
             stopping: Mutex::default(),
             resending: Mutex::default(),
             resent: Notify::new(),
+            fed: Mutex::default(),
+            fed_moved: Notify::new(),
+            feed_listening: std::sync::atomic::AtomicBool::new(false),
+            reading: Mutex::default(),
+            reread: Mutex::default(),
+            review_reads: Mutex::default(),
+            session_models: Mutex::default(),
         }
     }
 }
@@ -110,8 +134,8 @@ pub(crate) struct Wiring {
 
 pub(crate) type DecideFn = fn(&RunState, &Input, u64) -> Decision;
 
-/// A kernel to start on an `AppState`. Production uses `decide::decide` and,
-/// until the real effects exist, `NoEffects`; tests bring their own.
+/// A kernel to start on an `AppState`. Production uses `decide::decide` and
+/// the real effects (`effects::RunEffects`); tests may bring their own.
 pub(crate) struct Kernel {
     wiring: Wiring,
 }
@@ -157,7 +181,7 @@ fn wiring(state: &AppState) -> Wiring {
     if let Some(wiring) = inner.wiring.get() {
         return wiring.clone();
     }
-    Kernel::with(decide::decide, Arc::new(NoEffects)).start(state);
+    Kernel::with(decide::decide, Arc::new(effects::RunEffects)).start(state);
     inner
         .wiring
         .get()
@@ -173,14 +197,9 @@ pub(crate) enum KernelError {
     Store(anyhow::Error),
 }
 
-/// A committed input: the run as committed, and whether `client_ref` had
-/// been taken before (the earlier answer is repeated).
-pub(crate) struct Submitted {
-    pub run: Run,
-    pub repeated: bool,
-}
-
-/// Submit `input` to run `run_id` and wait (at most 10 s) for its commit.
+/// Submit `input` to run `run_id` and wait (at most 10 s) for its commit:
+/// the run as committed (for a `client_ref` taken before, the earlier
+/// answer).
 ///
 /// Never call it while holding the run's lock (`write_run` bodies): the run's
 /// loop takes that lock. `submit_later` is safe there.
@@ -189,7 +208,7 @@ pub(crate) async fn submit(
     run_id: &str,
     input: Input,
     client_ref: Option<String>,
-) -> Result<Submitted, KernelError> {
+) -> Result<Run, KernelError> {
     let wiring = wiring(state);
     submit_with(state, &wiring, run_id, input, client_ref).await
 }
@@ -200,7 +219,7 @@ async fn submit_with(
     run_id: &str,
     input: Input,
     client_ref: Option<String>,
-) -> Result<Submitted, KernelError> {
+) -> Result<Run, KernelError> {
     let (reply, answer) = tokio::sync::oneshot::channel();
     run_loop::enqueue(
         state,
@@ -247,9 +266,39 @@ pub(crate) async fn holds_wakes(state: &AppState, lead_asid: &str) -> bool {
         })
 }
 
-/// Start the run loops and the executor.
+/// How long the start-up pass over the attempts ledger may take.
+const RESTART_PASS: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Start the run loops, the executor (which re-sends the outcomes a restart
+/// left unreported), the feed from the task layer, and one pass over the
+/// attempts ledger, none of them blocking start-up.
 pub(crate) fn spawn(state: AppState) {
     wiring(&state);
+    feed::spawn(state.clone());
+    tokio::spawn(after_restart(state));
+}
+
+/// The start-up pass, bounded: the attempts ledger's repairs, and every
+/// attempt end a crash kept from the kernel submitted to its run, so `decide`
+/// hears it.
+pub(crate) async fn after_restart(state: AppState) {
+    let pass = async {
+        for ended in state.tasks.reconcile_after_restart(&state).await {
+            submit_later(
+                &state,
+                &ended.run_id,
+                Input::AttemptEnded {
+                    task_id: ended.task_id,
+                    n: ended.n,
+                    end: ended.end,
+                },
+            );
+        }
+        state.tasks.finish_restart_repairs(&state).await;
+    };
+    if tokio::time::timeout(RESTART_PASS, pass).await.is_err() {
+        tracing::warn!("the attempts were not all repaired within the start-up pass");
+    }
 }
 
 /// What running an action does to the world. `run` is the run as stored when
@@ -289,34 +338,6 @@ pub(crate) trait Effects: Send + Sync {
         state: &'a AppState,
         run: &'a Run,
     ) -> BoxFuture<'a, Result<usize, String>>;
-}
-
-/// The effects until the real ones exist: every action fails.
-pub(crate) struct NoEffects;
-
-impl Effects for NoEffects {
-    fn run<'a>(
-        &'a self,
-        _state: &'a AppState,
-        _run: &'a Run,
-        _key: &'a str,
-        _action: &'a Action,
-    ) -> BoxFuture<'a, ActionOutcome> {
-        async {
-            ActionOutcome::Failed {
-                reason: "actions are not available in this build".into(),
-            }
-        }
-        .boxed()
-    }
-
-    fn stop_run<'a>(
-        &'a self,
-        _state: &'a AppState,
-        _run: &'a Run,
-    ) -> BoxFuture<'a, Result<usize, String>> {
-        async { Err("stopping a run is not available in this build".into()) }.boxed()
-    }
 }
 
 #[cfg(test)]

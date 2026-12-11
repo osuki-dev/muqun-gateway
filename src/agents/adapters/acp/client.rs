@@ -41,8 +41,31 @@ pub enum AcpRetirement {
     NotIdle,
 }
 
+/// A request that got no result: the Gateway's own sentence for it, and the
+/// agent's JSON-RPC `error` when the agent refused it. The error is read by
+/// the adapter for typed signals only: it is never shown, logged or printed
+/// (`Debug` shows the sentence alone).
+pub struct Rejected {
+    pub text: String,
+    pub error: Option<Value>,
+}
+
+impl std::fmt::Debug for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Rejected")
+            .field("text", &self.text)
+            .finish()
+    }
+}
+
+impl From<String> for Rejected {
+    fn from(text: String) -> Self {
+        Self { text, error: None }
+    }
+}
+
 struct Reply {
-    sender: oneshot::Sender<Result<Value, String>>,
+    sender: oneshot::Sender<Result<Value, Rejected>>,
     arm_work_guard: bool,
 }
 
@@ -99,7 +122,7 @@ impl State {
         }
         self.cancel.cancel();
         for (_, reply) in pending.drain() {
-            let _ = reply.sender.send(Err(self.disconnected()));
+            let _ = reply.sender.send(Err(self.disconnected().into()));
         }
         locked(&self.server_requests).clear();
         let _ = self.events.send(AcpEvent::Disconnected {
@@ -155,7 +178,7 @@ pub struct AcpClient {
 pub struct AcpRequest {
     state: Arc<State>,
     id: u64,
-    reply: Option<oneshot::Receiver<Result<Value, String>>>,
+    reply: Option<oneshot::Receiver<Result<Value, Rejected>>>,
 }
 
 impl AcpRequest {
@@ -166,17 +189,17 @@ impl AcpRequest {
     /// A prompt's turn lasts as long as the agent works: it ends with the
     /// agent's answer, a cancel or the process exiting, never with a timeout
     /// that would kill the agent in the middle of a long turn.
-    pub async fn wait_for_turn(mut self) -> Result<Value, String> {
+    pub async fn wait_for_turn(mut self) -> Result<Value, Rejected> {
         let reply = self.reply.take().expect("request waited once");
         reply
             .await
-            .unwrap_or_else(|_| Err(self.state.disconnected()))
+            .unwrap_or_else(|_| Err(self.state.disconnected().into()))
     }
 
     pub async fn wait_with_timeout(mut self, timeout: Duration) -> Result<Value, String> {
         let reply = self.reply.take().expect("request waited once");
         match tokio::time::timeout(timeout, reply).await {
-            Ok(Ok(result)) => result,
+            Ok(Ok(result)) => result.map_err(|rejected| rejected.text),
             Ok(Err(_)) => Err(self.state.disconnected()),
             Err(_) => {
                 self.state.stop("request_timeout");
@@ -946,7 +969,10 @@ async fn dispatch(
                 if let Some(ref hook) = state.on_rpc_error {
                     hook(error);
                 }
-                Err(rpc_error(state, error))
+                Err(Rejected {
+                    text: rpc_error(state, error),
+                    error: Some(error.clone()),
+                })
             }
             _ => {
                 state.stop("invalid_jsonrpc_response");
@@ -1425,6 +1451,33 @@ mod tests {
         let error = client.request("initialize", json!({})).await.unwrap_err();
         assert!(error.starts_with("FX ACP request rejected (code -32000)"));
         assert!(!error.contains("secret"));
+        client.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_turn_carries_the_agents_typed_error_beside_the_redacted_sentence() {
+        let client = fake(
+            r#"
+            IFS= read -r request
+            printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"secret-native-token","data":{"errorKind":"rate_limit"}}}'
+            IFS= read -r hold
+        "#,
+        );
+        let request = client
+            .start_request("session/prompt", json!({}))
+            .await
+            .unwrap();
+        let rejected = request.wait_for_turn().await.unwrap_err();
+        assert!(rejected
+            .text
+            .starts_with("FX ACP request rejected (code -32603)"));
+        assert!(!rejected.text.contains("secret"));
+        assert_eq!(
+            rejected.error.as_ref().unwrap()["data"]["errorKind"],
+            "rate_limit"
+        );
+        assert!(!format!("{rejected:?}").contains("secret"));
         client.shutdown().await;
     }
 

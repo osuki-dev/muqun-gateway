@@ -6,7 +6,7 @@
 //! section is scrubbed of credentials before it is cut to size, and none of it
 //! is ever logged.
 
-use super::candidates::{earliest_reset, status_of, usable_in_order, CandidateStatus};
+use super::candidates::{earliest_reset, usable_in_order, CandidateStatus};
 use super::kernel::types::{Choice, Item, ItemStatus, Requirement, Role, Tier, VerifyRun};
 use super::{ReviewerSpec, Run};
 use crate::tasks::domain::{TaskBinding, TaskId};
@@ -893,7 +893,6 @@ pub(crate) async fn run_summary(state: &AppState, run_id: &str) -> anyhow::Resul
 ///   A strong tier never falls back to a fast entry.
 /// - Nobody left: wait for the earliest known quota reset of the pools the
 ///   tier may use, else a person has to decide.
-#[allow(dead_code)] // Called once the kernel is wired (I2: PickCandidate, StartAttempt).
 pub(crate) fn next_candidate(
     pools: &Pools,
     health: &[CandidateStatus],
@@ -936,37 +935,9 @@ pub(crate) fn next_candidate(
     }
 }
 
-/// The entries of the pools `tier` may use that choice skipped because their
-/// agent is not signed in on this computer. When [`next_candidate`] asks for a
-/// person, this says what the person can do: sign in, then re-check. Pure.
-#[allow(dead_code)] // Called once the kernel is wired (I2: PickCandidate, StartAttempt).
-pub(crate) fn skipped_for_signin<'p>(
-    pools: &'p Pools,
-    health: &[CandidateStatus],
-    tier: Tier,
-) -> Vec<&'p ReviewerSpec> {
-    let pools: &[&'p [ReviewerSpec]] = match tier {
-        Tier::Fast => &[&pools.fast, &pools.strong],
-        Tier::Strong => &[&pools.strong],
-    };
-    let mut seen: Vec<String> = Vec::new();
-    pools
-        .iter()
-        .flat_map(|pool| pool.iter())
-        .filter(|spec| status_of(spec, health).is_some_and(CandidateStatus::needs_signin))
-        .filter(|spec| {
-            let key = super::candidate_key(spec);
-            let first = !seen.contains(&key);
-            seen.push(key);
-            first
-        })
-        .collect()
-}
-
 /// How many characters of handoff text fit an agent's context: 15% of the
 /// window at four characters a token, within 8 000..=60 000; 24 000 when the
 /// window is unknown.
-#[allow(dead_code)] // Called once the kernel is wired (I2: PickCandidate, StartAttempt).
 pub(crate) fn budget_for(context_tokens: Option<u64>) -> usize {
     match context_tokens {
         None => 24_000,

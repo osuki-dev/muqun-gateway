@@ -1,14 +1,13 @@
 //! Each run's input loop: inputs to one run are taken one at a time, in the
 //! order they arrived. Each is decided, committed in one transaction with its
 //! actions, then published.
-#![allow(dead_code)]
 
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 
 use super::types::Input;
-use super::{store as kernel_store, KernelError, Submitted, Wiring};
+use super::{store as kernel_store, KernelError, Wiring};
 use crate::orchestration::locks::reconcile_lock;
 use crate::orchestration::{store, Run};
 use crate::AppState;
@@ -17,7 +16,7 @@ use crate::AppState;
 pub(super) struct Job {
     pub input: Input,
     pub client_ref: Option<String>,
-    pub reply: Option<oneshot::Sender<Result<Submitted, KernelError>>>,
+    pub reply: Option<oneshot::Sender<Result<Run, KernelError>>>,
 }
 
 /// How long a run's loop waits for another input before it ends.
@@ -82,7 +81,7 @@ async fn apply(
     run_id: &str,
     input: Input,
     client_ref: Option<String>,
-) -> Result<Submitted, KernelError> {
+) -> Result<Run, KernelError> {
     let guard = reconcile_lock(run_id).lock_owned().await;
     if let Some(client_ref) = client_ref.as_deref() {
         if let Some(answer) = kernel_store::answer_of(&state.db, run_id, client_ref)
@@ -91,22 +90,31 @@ async fn apply(
         {
             let run: Run =
                 serde_json::from_value(answer).map_err(|error| KernelError::Store(error.into()))?;
-            return Ok(Submitted {
-                run,
-                repeated: true,
-            });
+            return Ok(run);
         }
     }
     let read = store::read(&state.db, run_id.to_owned())
         .await
         .map_err(KernelError::Store)?
         .ok_or(KernelError::NotFound)?;
-    let decision = (wiring.decide)(&read.state, &input, crate::tasks::domain::now_ms());
+    // The Lead is the run's root task: a run bound before the kernel knew
+    // of it (or whose announcement was lost) still has one.
+    let mut current = read.state.clone();
+    if current.lead_task_id.is_none() {
+        current.lead_task_id = read.task_id.clone();
+    }
+    let mut decision = (wiring.decide)(&current, &input, crate::tasks::domain::now_ms());
     if let Some(code) = decision.refused {
         return Err(KernelError::Refused(code));
     }
     let mut next = read.clone();
     next.state = decision.state.clone();
+    // A finished run's attention follows from its state alone: recorded
+    // with the decision, so reading it later writes nothing.
+    if crate::orchestration::attention::finished_state(&next.state) {
+        crate::orchestration::attention::record(&mut next, &[]);
+        decision.state = next.state.clone();
+    }
     // `commit_decision` stores the answer with the revision it assigned.
     let answer = serde_json::to_value(&next).map_err(|error| KernelError::Store(error.into()))?;
     let committed =
@@ -120,8 +128,5 @@ async fn apply(
         // Every revision: it may have planned actions or stopped the run.
         state.orchestration_kernel.inner.wake.notify_one();
     }
-    Ok(Submitted {
-        run: next,
-        repeated: false,
-    })
+    Ok(next)
 }

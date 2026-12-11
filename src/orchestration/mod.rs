@@ -27,7 +27,6 @@ pub(crate) const CAPABILITY: &str = "agent_orchestration_preview_v1";
 pub(crate) const POOL_CAPABILITY: &str = "agent_orchestration_pool_v1";
 pub(crate) const ROUTER_CAPABILITY: &str = "agent_orchestration_router_v1";
 pub(crate) const MODEL_LED_CAPABILITY: &str = "agent_orchestration_model_led_v1";
-pub(crate) const AUDIT_CAPABILITY: &str = "agent_orchestration_audit_v1";
 pub(crate) const SHEPHERD_V2_CAPABILITY: &str = "shepherd_orchestration_v2";
 /// Any paired device may act on any run, and each committed change carries a
 /// revision (`rev`).
@@ -46,6 +45,11 @@ pub(crate) const INTAKE_CAPABILITY: &str = "agent_orchestration_intake_v1";
 /// `GET`/`PUT /api/orchestrations/sessions/{asid}` and the
 /// `orchestration.settings` frame that names a session.
 pub(crate) const SESSION_SWITCH_CAPABILITY: &str = "agent_orchestration_session_switch_v1";
+/// Pause, resume and the items' retry and skip; every command route honours
+/// `client_ref`; `attention.actions` offers the step-2 actions.
+pub(crate) const CONTROL_V2_CAPABILITY: &str = "agent_orchestration_control_v2";
+/// The run view carries `hold`, `items`, `gates` and `requirements`.
+pub(crate) const ITEMS_CAPABILITY: &str = "agent_orchestration_items_v1";
 
 use serde::{Deserialize, Serialize};
 
@@ -137,23 +141,57 @@ pub struct ReviewFinding {
     pub message: String,
 }
 
+/// Where a run stands, as `RunState.mao_phase` names it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Phase {
+    #[default]
+    Coding,
+    Reviewing,
+    ChangesRequested,
+    Approved,
+    Failed,
+    Cancelled,
+}
+
+impl Phase {
+    /// The phase named `name`; `None` for a name this build does not know.
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        serde_json::from_value(serde_json::Value::String(name.to_owned())).ok()
+    }
+
+    /// A stored phase, read leniently: one this build does not know reads as
+    /// `Failed` -- over, so its sessions get no tools and the person decides
+    /// -- rather than making the whole run unreadable.
+    fn stored<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(d)?;
+        Ok(Self::named(&name).unwrap_or(Self::Failed))
+    }
+
+    /// Whether a run in this phase is over: finished, failed or stopped.
+    /// The one answer for the credentials of its sessions and for whether
+    /// it is finished; every other phase is in progress.
+    pub(crate) fn is_over(self) -> bool {
+        match self {
+            Self::Approved | Self::Failed | Self::Cancelled => true,
+            Self::Coding | Self::Reviewing | Self::ChangesRequested => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RunState {
     pub round: u8,
     pub max_rounds: u8,
-    pub mao_phase: String,
+    #[serde(deserialize_with = "Phase::stored")]
+    pub(crate) mao_phase: Phase,
     pub accepted: bool,
     pub coder_asid: Option<String>,
     pub reviewer_asid: Option<String>,
     pub reviewer_task_id: Option<String>,
-    pub reviewed_round: u8,
     pub base_commit: Option<String>,
     pub base_commits: std::collections::BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub base_worktree_fingerprints: std::collections::BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_diff_fingerprint: Option<String>,
     pub files: Vec<ChangedFile>,
     pub coder_summary: Option<String>,
     pub review_summary: Option<String>,
@@ -202,6 +240,13 @@ pub struct RunState {
     pub(crate) outbox: Vec<Outgoing>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) lead_task_id: Option<String>,
+    /// A run stored before runs filed their tasks, whose Lead task the
+    /// start-up could not find: nothing drives it, the person stops it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) lead_lost: bool,
+    /// When the run last ended (finished, approved, failed or stopped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ended_ms: Option<u64>,
 }
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
@@ -221,16 +266,13 @@ impl Default for RunState {
         Self {
             round: 1,
             max_rounds: 2,
-            mao_phase: "coding".into(),
+            mao_phase: Phase::Coding,
             accepted: false,
             coder_asid: None,
             reviewer_asid: None,
             reviewer_task_id: None,
-            reviewed_round: 0,
             base_commit: None,
             base_commits: std::collections::BTreeMap::new(),
-            base_worktree_fingerprints: std::collections::BTreeMap::new(),
-            last_diff_fingerprint: None,
             files: Vec::new(),
             coder_summary: None,
             review_summary: None,
@@ -256,6 +298,8 @@ impl Default for RunState {
             requirements: Vec::new(),
             outbox: Vec::new(),
             lead_task_id: None,
+            lead_lost: false,
+            ended_ms: None,
         }
     }
 }
@@ -650,61 +694,17 @@ pub fn is_account_limits_exhausted(
     None
 }
 
-pub fn format_agent_pool_instruction(pool: &[ReviewerSpec]) -> String {
-    if pool.is_empty() {
-        return String::new();
-    }
-    let mut lines = Vec::with_capacity(pool.len() + 2);
-    lines.push(
-        "User-configured agent & model pool for dynamic task orchestration (no fixed frontend/backend/architect role labels — decide based on the task itself whether to execute directly or delegate bounded subtasks via Muqun MCP `tasks.delegate`, picking the best suited agent/model below; if any candidate hits a quota or rate limit, switch to another candidate from this pool):"
-            .to_string(),
-    );
-    for (idx, item) in pool.iter().take(12).enumerate() {
-        let mut parts = vec![format!("agent=`{}`", item.agent)];
-        if let Some(model) = item.model.as_deref().filter(|m| !m.trim().is_empty()) {
-            parts.push(format!("model=`{}`", model.trim()));
-        }
-        if let Some(variant) = item.variant.as_deref().filter(|v| !v.trim().is_empty()) {
-            parts.push(format!("variant=`{}`", variant.trim()));
-        }
-        if let Some(machine) = item.machine.as_deref().filter(|m| !m.trim().is_empty()) {
-            parts.push(format!("machine=`{}`", machine.trim()));
-        }
-        lines.push(format!("{}. {}", idx + 1, parts.join(", ")));
-    }
-    lines.join("\n")
-}
-
-pub fn diff_fingerprint(files: &[ChangedFile], diff_summary: &str) -> String {
-    let mut out = String::new();
-    for f in files {
-        out.push_str(&format!("{}:{}:{};", f.path, f.additions, f.deletions));
-    }
-    out.push_str(&format!("len={}", diff_summary.trim().len()));
-    out
-}
-
-fn run_git_cmd(dir: &std::path::Path, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .arg("--no-optional-locks")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-fn resolve_repo_root(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+fn resolve_repo_root(
+    dir: &std::path::Path,
+    deadline: std::time::Instant,
+) -> Option<std::path::PathBuf> {
     if !dir.is_dir() {
         return None;
     }
     if dir.join(".git").exists() {
         return dir.canonicalize().ok().or_else(|| Some(dir.to_path_buf()));
     }
-    let root = run_git_cmd(dir, &["rev-parse", "--show-toplevel"])?;
+    let root = run_git_until(dir, &["rev-parse", "--show-toplevel"], deadline)?;
     let p = std::path::PathBuf::from(root.trim());
     p.is_dir().then(|| p.canonicalize().ok().unwrap_or(p))
 }
@@ -715,12 +715,18 @@ fn push_unique_repo(repos: &mut Vec<std::path::PathBuf>, candidate: std::path::P
     }
 }
 
-pub fn discover_git_repos(cwd: &str, goal: &str) -> Vec<std::path::PathBuf> {
+/// The repositories `cwd` and the paths `goal` names are in, as `git` finds
+/// them by `deadline`.
+fn discover_git_repos(
+    cwd: &str,
+    goal: &str,
+    deadline: std::time::Instant,
+) -> Vec<std::path::PathBuf> {
     let mut repos = Vec::new();
     let trimmed = cwd.trim();
     if !trimmed.is_empty() {
         let base_dir = std::path::Path::new(trimmed);
-        if let Some(root) = resolve_repo_root(base_dir) {
+        if let Some(root) = resolve_repo_root(base_dir, deadline) {
             push_unique_repo(&mut repos, root);
         }
         if base_dir.is_dir() {
@@ -739,7 +745,7 @@ pub fn discover_git_repos(cwd: &str, goal: &str) -> Vec<std::path::PathBuf> {
                     .collect();
                 subdirs.sort();
                 for sub in subdirs.into_iter().take(24) {
-                    if let Some(root) = resolve_repo_root(&sub) {
+                    if let Some(root) = resolve_repo_root(&sub, deadline) {
                         push_unique_repo(&mut repos, root);
                     }
                 }
@@ -763,7 +769,7 @@ pub fn discover_git_repos(cwd: &str, goal: &str) -> Vec<std::path::PathBuf> {
                 } else {
                     p
                 };
-                if let Some(root) = resolve_repo_root(target_dir) {
+                if let Some(root) = resolve_repo_root(target_dir, deadline) {
                     push_unique_repo(&mut repos, root);
                 }
             }
@@ -773,12 +779,154 @@ pub fn discover_git_repos(cwd: &str, goal: &str) -> Vec<std::path::PathBuf> {
     repos
 }
 
-pub fn repo_worktree_fingerprint(repo_dir: &std::path::Path) -> Option<String> {
+/// The run task `task` leads (its root task) and whether that run has
+/// finished; `None` when it leads no run.
+pub(crate) async fn run_led_by(
+    state: &crate::AppState,
+    task: &crate::tasks::domain::TaskId,
+) -> Option<(String, bool)> {
+    let run_id = state.tasks.run_of(task).await.ok()??;
+    let run = store::read(&state.db, run_id).await.ok()??;
+    (run.task_id.as_deref() == Some(task.0.as_str()))
+        .then(|| (run.id.clone(), attention::finished(&run)))
+}
+
+/// How long one reading of a workspace's version may take before it counts
+/// as unknown.
+pub(crate) const FINGERPRINT_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `git` in `dir` with `args`, its output if it succeeded by `deadline`; at
+/// the deadline the child is killed and waited for, and the answer is none.
+/// Neither the workspace's configuration nor the environment can run a
+/// command through it or change what it prints: no hooks, no fsmonitor, no
+/// system configuration, no inherited `GIT_*` setting (callers pass
+/// `--no-ext-diff --no-textconv` to a diff). Its output is never waited for
+/// past `deadline`, even when something it started keeps it open.
+fn run_git_until(
+    dir: &std::path::Path,
+    args: &[&str],
+    deadline: std::time::Instant,
+) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    if std::time::Instant::now() >= deadline {
+        return None;
+    }
+    let mut command = std::process::Command::new("git");
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_") {
+            command.env_remove(name);
+        }
+    }
+    let mut child = command
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-C",
+        ])
+        .arg(dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let (sent, output) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = sent.send(stdout.read_to_end(&mut out).map(|_| out));
+    });
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    let out = output.recv_timeout(left).ok()?.ok()?;
+    status?
+        .success()
+        .then(|| String::from_utf8_lossy(&out).into_owned())
+}
+
+/// How many nested repositories (submodules and repositories inside the
+/// work) one fingerprint reads.
+const FINGERPRINT_NESTED: usize = 32;
+
+/// The version of the work in `repo_dir`: its commit, its staged and
+/// unstaged changes, the content of its untracked files, and the same of
+/// each repository nested in it one level deep (a submodule or a repository
+/// inside the work). `None` (unknown, which equals nothing) when `repo_dir`
+/// is not in a repository, any git call fails, a nested repository cannot
+/// be read or has one nested in it again, or the reading is not done by
+/// `deadline` (checked between files and between read chunks; the git
+/// children are killed at it). A repository with no commit yet reads as
+/// unborn.
+pub fn repo_worktree_fingerprint(
+    repo_dir: &std::path::Path,
+    deadline: std::time::Instant,
+) -> Option<String> {
+    worktree_fingerprint(repo_dir, deadline, true)
+}
+
+fn worktree_fingerprint(
+    repo_dir: &std::path::Path,
+    deadline: std::time::Instant,
+    outer: bool,
+) -> Option<String> {
     use sha2::{Digest, Sha256};
-    let head = run_git_cmd(repo_dir, &["rev-parse", "--verify", "HEAD"]).unwrap_or_default();
-    let status = run_git_cmd(repo_dir, &["status", "--porcelain"]).unwrap_or_default();
-    let diff = run_git_cmd(repo_dir, &["diff", "--no-color"]).unwrap_or_default();
-    let cached = run_git_cmd(repo_dir, &["diff", "--cached", "--no-color"]).unwrap_or_default();
+    let git = |args: &[&str]| run_git_until(repo_dir, args, deadline);
+    let root = git(&["rev-parse", "--show-toplevel"])?;
+    let root = std::path::PathBuf::from(root.trim());
+    let head = match git(&["rev-parse", "--verify", "-q", "HEAD"]) {
+        Some(head) => head,
+        None if git(&["rev-list", "-n", "1", "--all"])?.trim().is_empty() => "unborn".into(),
+        None => return None,
+    };
+    let status = git(&["status", "--porcelain"])?;
+    let diff = git(&["diff", "--no-color", "--no-ext-diff", "--no-textconv"])?;
+    let cached = git(&[
+        "diff",
+        "--cached",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+    ])?;
+    let untracked = git(&[
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "-z",
+        "--full-name",
+    ])?;
+    let index = git(&["ls-files", "-s", "-z", "--full-name"])?;
+    // Submodules, and repositories inside the work (listed as `dir/`).
+    let mut nested: Vec<&str> = index
+        .split('\0')
+        .filter_map(|entry| entry.strip_prefix("160000 "))
+        .filter_map(|entry| entry.split_once('\t').map(|(_, path)| path))
+        .collect();
+    nested.extend(
+        untracked
+            .split('\0')
+            .filter(|name| name.ends_with('/'))
+            .map(|name| name.trim_end_matches('/')),
+    );
+    if !nested.is_empty() && (!outer || nested.len() > FINGERPRINT_NESTED) {
+        return None;
+    }
     let mut hasher = Sha256::new();
     hasher.update(head.trim().as_bytes());
     hasher.update(b"\n--status--\n");
@@ -787,245 +935,266 @@ pub fn repo_worktree_fingerprint(repo_dir: &std::path::Path) -> Option<String> {
     hasher.update(diff.as_bytes());
     hasher.update(b"\n--cached--\n");
     hasher.update(cached.as_bytes());
+    hasher.update(b"\n--untracked--\n");
+    let mut budget = FINGERPRINT_TOTAL_BYTES;
+    for name in untracked
+        .split('\0')
+        .filter(|name| !name.is_empty() && !name.ends_with('/'))
+    {
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        hasher.update(name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(untracked_entry(&root.join(name), &mut budget, deadline)?);
+    }
+    hasher.update(b"\n--nested--\n");
+    for path in nested {
+        let dir = root.join(path);
+        hasher.update(path.as_bytes());
+        hasher.update(b"\0");
+        // A submodule never checked out has nothing to read; reading it
+        // would read the outer repository instead.
+        match std::fs::symlink_metadata(dir.join(".git")) {
+            Err(_) => hasher.update(b"absent"),
+            Ok(_) => hasher.update(worktree_fingerprint(&dir, deadline, false)?.as_bytes()),
+        }
+        hasher.update(b"\0");
+    }
     let digest = hasher.finalize();
     Some(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-pub fn capture_worktree_fingerprints(
-    cwd: &str,
-    goal: &str,
-) -> std::collections::BTreeMap<String, String> {
-    let mut map = std::collections::BTreeMap::new();
-    for repo in discover_git_repos(cwd, goal) {
-        if let Some(fp) = repo_worktree_fingerprint(&repo) {
-            map.insert(repo.to_string_lossy().into_owned(), fp);
-        }
+/// The most of one untracked file's content a fingerprint reads.
+const FINGERPRINT_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// The most untracked content one fingerprint reads in all.
+const FINGERPRINT_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+/// How much of a stamped file's head and of its tail is read.
+const FINGERPRINT_STAMP_EDGE: u64 = 64 * 1024;
+/// The least a stamped file uses of the budget, whatever was read of it.
+const FINGERPRINT_STAMP_COST: u64 = 2 * FINGERPRINT_STAMP_EDGE;
+/// The size of one read.
+const FINGERPRINT_CHUNK: usize = 64 * 1024;
+
+/// What an untracked path adds to a fingerprint, never following it nor
+/// blocking on it: a regular file's content while it fits the budget,
+/// else a stamp of it (see [`file_stamp`]); a symlink's link text; anything
+/// else (a FIFO, a socket, a device, a directory) its type. `budget`
+/// shrinks by what was read, and by at least a fixed amount per stamp.
+/// `None` (unknown) past `deadline`, or where no stamp can be taken.
+fn untracked_entry(
+    path: &std::path::Path,
+    budget: &mut u64,
+    deadline: std::time::Instant,
+) -> Option<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Some(b"gone".to_vec());
+    };
+    let kind = meta.file_type();
+    if kind.is_symlink() {
+        let target = std::fs::read_link(path).unwrap_or_default();
+        return Some([b"link:".as_slice(), target.as_os_str().as_encoded_bytes()].concat());
     }
-    map
+    if !kind.is_file() {
+        return Some(format!("special:{}", type_name(&kind)).into_bytes());
+    }
+    let Some(mut file) = open_untracked(path) else {
+        return file_stamp("unreadable", &meta, None, budget, deadline);
+    };
+    let meta = match file.metadata() {
+        Ok(opened) if opened.is_file() => opened,
+        // Replaced by something else since it was looked at.
+        Ok(opened) => {
+            return Some(format!("special:{}", type_name(&opened.file_type())).into_bytes())
+        }
+        Err(_) => return file_stamp("unreadable", &meta, None, budget, deadline),
+    };
+    if meta.len() > FINGERPRINT_FILE_BYTES || meta.len() > *budget {
+        // With the budget spent nothing more is read: the stamp alone.
+        let file = (*budget >= FINGERPRINT_STAMP_COST).then_some(&mut file);
+        return file_stamp("large", &meta, file, budget, deadline);
+    }
+    let mut hasher = Sha256::new();
+    match read_hashed(&mut file, FINGERPRINT_FILE_BYTES, &mut hasher, deadline)? {
+        Ok(read) => {
+            *budget = budget.saturating_sub(read);
+            Some(hasher.finalize().to_vec())
+        }
+        Err(()) => file_stamp("unreadable", &meta, None, budget, deadline),
+    }
 }
 
-pub fn capture_base_commits(cwd: &str, goal: &str) -> std::collections::BTreeMap<String, String> {
-    let mut map = std::collections::BTreeMap::new();
-    for repo in discover_git_repos(cwd, goal) {
-        if let Some(sha) = run_git_cmd(&repo, &["rev-parse", "--verify", "HEAD"]) {
+/// The name of a type of file that is neither a regular file nor a
+/// symlink.
+fn type_name(kind: &std::fs::FileType) -> &'static str {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if kind.is_fifo() {
+            return "fifo";
+        }
+        if kind.is_socket() {
+            return "socket";
+        }
+        if kind.is_block_device() || kind.is_char_device() {
+            return "device";
+        }
+    }
+    if kind.is_dir() {
+        "dir"
+    } else {
+        "other"
+    }
+}
+
+/// The untracked file at `path` opened for reading without following a
+/// symlink and without blocking on a FIFO put there meanwhile.
+fn open_untracked(path: &std::path::Path) -> Option<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    options.open(path).ok()
+}
+
+/// Up to `limit` bytes of `file` from where it stands into `hasher`, in
+/// chunks; how many were read, or `Err` on a read error. `None` past
+/// `deadline`.
+fn read_hashed(
+    file: &mut std::fs::File,
+    limit: u64,
+    hasher: &mut sha2::Sha256,
+    deadline: std::time::Instant,
+) -> Option<Result<u64, ()>> {
+    use sha2::Digest;
+    use std::io::Read;
+    let mut chunk = vec![0u8; FINGERPRINT_CHUNK];
+    let mut read = 0u64;
+    while read < limit {
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        let want = (limit - read).min(FINGERPRINT_CHUNK as u64) as usize;
+        match file.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&chunk[..n]);
+                read += n as u64;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return Some(Err(())),
+        }
+    }
+    Some(Ok(read))
+}
+
+/// A file a fingerprint does not read whole, in a form its writer cannot
+/// put back: its inode and change time (which moves on every content or
+/// metadata change and cannot be set), its length and modification time,
+/// and the hash of its first and last [`FINGERPRINT_STAMP_EDGE`] bytes
+/// where it can be read. Uses up what it read of the budget, at least
+/// [`FINGERPRINT_STAMP_COST`]. Without a change time (not unix) it is
+/// unknown.
+#[cfg(unix)]
+fn file_stamp(
+    marker: &str,
+    meta: &std::fs::Metadata,
+    file: Option<&mut std::fs::File>,
+    budget: &mut u64,
+    deadline: std::time::Instant,
+) -> Option<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Seek, SeekFrom};
+    use std::os::unix::fs::MetadataExt;
+    let mut stamp = format!(
+        "{marker}:{}:{}:{}.{}:{}.{}",
+        meta.ino(),
+        meta.len(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+        meta.mtime(),
+        meta.mtime_nsec()
+    )
+    .into_bytes();
+    let mut hashed = 0;
+    if let Some(file) = file {
+        let mut hasher = Sha256::new();
+        let tail = meta.len().saturating_sub(FINGERPRINT_STAMP_EDGE);
+        let head = read_hashed(file, FINGERPRINT_STAMP_EDGE, &mut hasher, deadline)?;
+        let tail = match file.seek(SeekFrom::Start(tail)) {
+            Ok(_) => read_hashed(file, FINGERPRINT_STAMP_EDGE, &mut hasher, deadline)?,
+            Err(_) => Err(()),
+        };
+        if let (Ok(head), Ok(tail)) = (head, tail) {
+            hashed = head + tail;
+            stamp.extend_from_slice(b":");
+            stamp.extend_from_slice(&hasher.finalize());
+        }
+    }
+    *budget = budget.saturating_sub(hashed.max(FINGERPRINT_STAMP_COST));
+    Some(stamp)
+}
+
+#[cfg(not(unix))]
+fn file_stamp(
+    _marker: &str,
+    _meta: &std::fs::Metadata,
+    _file: Option<&mut std::fs::File>,
+    _budget: &mut u64,
+    _deadline: std::time::Instant,
+) -> Option<Vec<u8>> {
+    None
+}
+
+/// The commits a run's work starts from: each repository's `HEAD`, and the
+/// one of the repository `cwd` is in (else the first found).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Base {
+    pub commits: std::collections::BTreeMap<String, String>,
+    pub commit: Option<String>,
+}
+
+/// How long a start reads its workspace's base before it is left unknown.
+#[cfg(not(test))]
+const BASE_BOUND: std::time::Duration = FINGERPRINT_BOUND;
+#[cfg(test)]
+const BASE_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// [`Base`] of a start in `cwd`, read off the store's thread as a
+/// fingerprint is (one reading per workspace, bounded): a reading that runs
+/// out leaves the base unknown, and the run still starts.
+pub(crate) async fn base_of(cwd: &str, goal: &str) -> Base {
+    let Some(turn) = kernel::feed::workspace_turn(cwd, BASE_BOUND).await else {
+        return Base::default();
+    };
+    let (cwd, goal) = (cwd.to_owned(), goal.to_owned());
+    let deadline = std::time::Instant::now() + BASE_BOUND;
+    tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        read_base(&cwd, &goal, deadline)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+fn read_base(cwd: &str, goal: &str, deadline: std::time::Instant) -> Base {
+    let mut commits = std::collections::BTreeMap::new();
+    for repo in discover_git_repos(cwd, goal, deadline) {
+        if let Some(sha) = run_git_until(&repo, &["rev-parse", "--verify", "HEAD"], deadline) {
             let sha = sha.trim().to_string();
             if !sha.is_empty() {
-                map.insert(repo.to_string_lossy().into_owned(), sha);
+                commits.insert(repo.to_string_lossy().into_owned(), sha);
             }
         }
     }
-    map
-}
-
-pub fn capture_branch_base_commits(
-    cwd: &str,
-    goal: &str,
-) -> std::collections::BTreeMap<String, String> {
-    let mut map = std::collections::BTreeMap::new();
-    for repo in discover_git_repos(cwd, goal) {
-        let mut chosen: Option<String> = None;
-        for candidate in [
-            "origin/HEAD",
-            "origin/main",
-            "origin/master",
-            "main",
-            "master",
-        ] {
-            if let Some(mb) = run_git_cmd(&repo, &["merge-base", "HEAD", candidate]) {
-                let sha = mb.trim().to_string();
-                if !sha.is_empty() {
-                    chosen = Some(sha);
-                    break;
-                }
-            }
-        }
-        if chosen.is_none() {
-            if let Some(sha) = run_git_cmd(&repo, &["rev-parse", "--verify", "HEAD"]) {
-                let sha = sha.trim().to_string();
-                if !sha.is_empty() {
-                    chosen = Some(sha);
-                }
-            }
-        }
-        if let Some(sha) = chosen {
-            map.insert(repo.to_string_lossy().into_owned(), sha);
-        }
-    }
-    map
-}
-
-pub fn collect_local_repos_diff_since(
-    cwd: &str,
-    goal: &str,
-    base_commits: &std::collections::BTreeMap<String, String>,
-    base_worktree_fingerprints: &std::collections::BTreeMap<String, String>,
-    legacy_base: Option<&str>,
-) -> (Vec<ChangedFile>, String) {
-    let mut repos: Vec<std::path::PathBuf> = Vec::new();
-    for path_str in base_commits.keys() {
-        if let Some(root) = resolve_repo_root(std::path::Path::new(path_str)) {
-            push_unique_repo(&mut repos, root);
-        }
-    }
-    for discovered in discover_git_repos(cwd, goal) {
-        push_unique_repo(&mut repos, discovered);
-    }
-    if repos.is_empty() {
-        return (Vec::new(), String::new());
-    }
-
-    let trimmed_cwd = cwd.trim();
-    let canonical_cwd = (!trimmed_cwd.is_empty()).then(|| {
-        std::path::Path::new(trimmed_cwd)
-            .canonicalize()
-            .ok()
-            .unwrap_or_else(|| std::path::PathBuf::from(trimmed_cwd))
-    });
-    let multi_repo = repos.len() > 1
-        || repos
-            .first()
-            .is_some_and(|first| canonical_cwd.as_ref().is_none_or(|c| c != first));
-
-    let mut all_files: Vec<ChangedFile> = Vec::new();
-    let mut combined = String::new();
-    let total_budget = 24_000usize;
-
-    for (idx, repo_dir) in repos.iter().enumerate() {
-        let key = repo_dir.to_string_lossy();
-        if let Some(before_fp) = base_worktree_fingerprints.get(key.as_ref()) {
-            if repo_worktree_fingerprint(repo_dir).as_deref() == Some(before_fp.as_str()) {
-                // Repository working tree & HEAD are byte-for-byte identical to pre-turn
-                // snapshot: do not misattribute pre-existing uncommitted files to this turn.
-                continue;
-            }
-        }
-        let base = base_commits
-            .get(key.as_ref())
-            .map(String::as_str)
-            .or(if idx == 0 { legacy_base } else { None });
-        let mut numstat_args = vec!["diff", "--numstat"];
-        let mut stat_args = vec!["diff", "--stat"];
-        let mut raw_args = vec!["diff", "--no-color"];
-        if let Some(rev) = base {
-            numstat_args.push(rev);
-            stat_args.push(rev);
-            raw_args.push(rev);
-        }
-        let numstat = run_git_cmd(repo_dir, &numstat_args).unwrap_or_default();
-        let status = run_git_cmd(repo_dir, &["status", "--porcelain"]).unwrap_or_default();
-        let stat = run_git_cmd(repo_dir, &stat_args).unwrap_or_default();
-        let raw = run_git_cmd(repo_dir, &raw_args).unwrap_or_default();
-
-        let mut parsed: Vec<ChangedFile> = Vec::new();
-        for line in numstat.lines().take(32) {
-            let mut parts = line.split('\t');
-            if let (Some(a), Some(d), Some(path)) = (parts.next(), parts.next(), parts.next()) {
-                parsed.push(ChangedFile {
-                    path: path.trim().to_string(),
-                    additions: a.trim().parse().unwrap_or(0),
-                    deletions: d.trim().parse().unwrap_or(0),
-                });
-            }
-        }
-        let mut untracked_notes = Vec::new();
-        for line in status.lines().take(32) {
-            if let Some(rest) = line.strip_prefix("?? ") {
-                let clean = rest.trim().trim_matches('"');
-                if !clean.is_empty() && !parsed.iter().any(|f| f.path == clean) {
-                    let full = repo_dir.join(clean);
-                    let lines = std::fs::metadata(&full)
-                        .ok()
-                        .filter(|m| m.is_file() && m.len() <= 131_072)
-                        .and_then(|_| std::fs::read_to_string(&full).ok())
-                        .map(|body| body.lines().count())
-                        .unwrap_or(0);
-                    parsed.push(ChangedFile {
-                        path: clean.to_string(),
-                        additions: lines,
-                        deletions: 0,
-                    });
-                    untracked_notes.push(format!("- {clean} (new file, +{lines} lines)"));
-                }
-            }
-        }
-        if parsed.is_empty() {
-            for line in status.lines().take(32) {
-                if line.len() >= 4 {
-                    let clean = line[3..].trim().trim_matches('"');
-                    if !clean.is_empty() {
-                        parsed.push(ChangedFile {
-                            path: clean.to_string(),
-                            additions: 0,
-                            deletions: 0,
-                        });
-                    }
-                }
-            }
-        }
-
-        if parsed.is_empty() && status.trim().is_empty() && raw.trim().is_empty() {
-            continue;
-        }
-
-        let repo_name = repo_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("repo");
-        for mut file in parsed {
-            if multi_repo {
-                file.path = format!("{repo_name}/{}", file.path);
-            }
-            all_files.push(file);
-            if all_files.len() >= 48 {
-                break;
-            }
-        }
-
-        if multi_repo {
-            if !combined.is_empty() {
-                combined.push('\n');
-            }
-            combined.push_str(&format!(
-                "=== Repository: {repo_name} ({}) ===\n",
-                repo_dir.display()
-            ));
-        }
-        if !status.trim().is_empty() {
-            combined.push_str("Git status:\n");
-            combined.push_str(status.trim());
-            combined.push('\n');
-        }
-        if !stat.trim().is_empty() {
-            combined.push_str("\nGit diff --stat:\n");
-            combined.push_str(stat.trim());
-            combined.push('\n');
-        }
-        if !untracked_notes.is_empty() {
-            combined.push_str("\nNew untracked files:\n");
-            combined.push_str(&untracked_notes.join("\n"));
-            combined.push('\n');
-        }
-        if !raw.trim().is_empty() && combined.len() < total_budget {
-            let remaining = total_budget.saturating_sub(combined.len());
-            let mut cut = raw.len().min(remaining);
-            while cut > 0 && !raw.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            if cut > 0 {
-                combined.push_str("\nGit diff excerpt:\n");
-                combined.push_str(&raw[..cut]);
-                combined.push('\n');
-                if cut < raw.len() {
-                    combined.push_str(&format!(
-                        "\n[Diff excerpt truncated at {cut}/{} bytes — read full changed files directly in the workspace before issuing a verdict.]\n",
-                        raw.len()
-                    ));
-                }
-            }
-        }
-    }
-
-    (all_files, combined)
+    let commit = resolve_repo_root(std::path::Path::new(cwd), deadline)
+        .and_then(|root| commits.get(&root.display().to_string()).cloned())
+        .or_else(|| commits.values().next().cloned());
+    Base { commits, commit }
 }
 
 pub fn extract_timeline_evidence<'a, I>(parts: I) -> (Vec<ChangedFile>, String)
@@ -1288,13 +1457,12 @@ pub fn merge_changed_files(cwd: &str, target: &mut Vec<ChangedFile>, incoming: V
 }
 
 impl RunState {
-    fn for_request(request: &Start) -> Self {
+    fn for_request(request: &Start, base: Base) -> Self {
         let now = crate::tasks::domain::now_ms();
-        let base_commits = capture_base_commits(&request.cwd, &request.goal);
-        let base_worktree_fingerprints = capture_worktree_fingerprints(&request.cwd, &request.goal);
-        let base_commit = resolve_repo_root(std::path::Path::new(&request.cwd))
-            .and_then(|root| base_commits.get(&root.display().to_string()).cloned())
-            .or_else(|| base_commits.values().next().cloned());
+        let Base {
+            commits: base_commits,
+            commit: base_commit,
+        } = base;
         let active_coder = Some(ReviewerSpec {
             agent: request.coordinator.clone(),
             model: request.model.clone(),
@@ -1315,16 +1483,13 @@ impl RunState {
         Self {
             round: 1,
             max_rounds: request.max_review_rounds.unwrap_or(2).clamp(1, 5),
-            mao_phase: "coding".into(),
+            mao_phase: Phase::Coding,
             accepted: false,
             coder_asid: request.asid.clone(),
             reviewer_asid: None,
             reviewer_task_id: None,
-            reviewed_round: 0,
             base_commit,
             base_commits,
-            base_worktree_fingerprints,
-            last_diff_fingerprint: None,
             files: Vec::new(),
             coder_summary: None,
             review_summary: None,
@@ -1344,18 +1509,18 @@ impl RunState {
         let total_add: usize = self.files.iter().map(|f| f.additions).sum();
         let total_del: usize = self.files.iter().map(|f| f.deletions).sum();
 
-        let coding = match self.mao_phase.as_str() {
-            "coding" => QualityGateView {
+        let coding = match self.mao_phase {
+            Phase::Coding => QualityGateView {
                 id: "coding".into(),
                 status: "running".into(),
                 detail: format!("Round #{}", self.round),
             },
-            "failed" => QualityGateView {
+            Phase::Failed => QualityGateView {
                 id: "coding".into(),
                 status: "failed".into(),
                 detail: "Failed".into(),
             },
-            "cancelled" => QualityGateView {
+            Phase::Cancelled => QualityGateView {
                 id: "coding".into(),
                 status: "idle".into(),
                 detail: "Cancelled".into(),
@@ -1378,7 +1543,7 @@ impl RunState {
                     total_del
                 ),
             }
-        } else if matches!(self.mao_phase.as_str(), "reviewing" | "approved") {
+        } else if matches!(self.mao_phase, Phase::Reviewing | Phase::Approved) {
             QualityGateView {
                 id: "changeset".into(),
                 status: "completed".into(),
@@ -1392,13 +1557,13 @@ impl RunState {
             }
         };
 
-        let review = match self.mao_phase.as_str() {
-            "reviewing" => QualityGateView {
+        let review = match self.mao_phase {
+            Phase::Reviewing => QualityGateView {
                 id: "review".into(),
                 status: "running".into(),
                 detail: format!("Round {}/{}", self.round, self.max_rounds),
             },
-            "approved" => QualityGateView {
+            Phase::Approved => QualityGateView {
                 id: "review".into(),
                 status: "completed".into(),
                 detail: if self.verdict.as_deref() == Some("model_led") {
@@ -1407,12 +1572,12 @@ impl RunState {
                     format!("Approved #{}", self.round)
                 },
             },
-            "changes_requested" => QualityGateView {
+            Phase::ChangesRequested => QualityGateView {
                 id: "review".into(),
                 status: "warning".into(),
                 detail: format!("Changes requested #{}", self.round),
             },
-            "coding" if self.round > 1 => QualityGateView {
+            Phase::Coding if self.round > 1 => QualityGateView {
                 id: "review".into(),
                 status: "warning".into(),
                 detail: format!("Rework #{}", self.round),
@@ -1424,23 +1589,23 @@ impl RunState {
             },
         };
 
-        let quality = match self.mao_phase.as_str() {
-            "approved" => QualityGateView {
+        let quality = match self.mao_phase {
+            Phase::Approved => QualityGateView {
                 id: "quality".into(),
                 status: "completed".into(),
                 detail: "Passed".into(),
             },
-            "changes_requested" => QualityGateView {
+            Phase::ChangesRequested => QualityGateView {
                 id: "quality".into(),
                 status: "warning".into(),
                 detail: "Needs rework".into(),
             },
-            "failed" => QualityGateView {
+            Phase::Failed => QualityGateView {
                 id: "quality".into(),
                 status: "failed".into(),
                 detail: "Failed".into(),
             },
-            "cancelled" => QualityGateView {
+            Phase::Cancelled => QualityGateView {
                 id: "quality".into(),
                 status: "idle".into(),
                 detail: "Cancelled".into(),
@@ -1461,126 +1626,6 @@ pub(crate) fn concise_excerpt(text: &str, max_chars: usize) -> String {
     match clean.char_indices().nth(max_chars) {
         Some((idx, _)) => format!("{}…", clean[..idx].trim_end()),
         None => clean.to_string(),
-    }
-}
-
-pub(crate) fn parse_findings(reply: &str) -> Vec<ReviewFinding> {
-    let mut findings = Vec::new();
-    for raw in reply.lines() {
-        let trimmed = raw
-            .trim()
-            .trim_start_matches('-')
-            .trim_start_matches('*')
-            .trim();
-        let upper = trimmed.to_ascii_uppercase();
-        let Some(pos) = upper.find("MAO_ISSUE:") else {
-            continue;
-        };
-        let mut rest = trimmed[pos + "MAO_ISSUE:".len()..].trim();
-        let mut severity = "medium".to_string();
-        if let Some(after_open) = rest.strip_prefix('[') {
-            if let Some(close) = after_open.find(']') {
-                let tag = after_open[..close].trim().to_ascii_uppercase();
-                severity = match tag.as_str() {
-                    "HIGH" | "CRITICAL" | "BLOCKER" => "high",
-                    "LOW" | "NIT" | "INFO" => "low",
-                    _ => "medium",
-                }
-                .to_string();
-                rest = after_open[close + 1..].trim();
-            }
-        }
-        let (location, message) = if let Some((loc, msg)) = rest.split_once('|') {
-            (loc.trim(), msg.trim())
-        } else if let Some((loc, msg)) = rest.split_once('—') {
-            (loc.trim(), msg.trim())
-        } else if let Some((loc, msg)) = rest.split_once(" - ") {
-            (loc.trim(), msg.trim())
-        } else {
-            ("workspace", rest)
-        };
-        if !message.is_empty() {
-            findings.push(ReviewFinding {
-                severity,
-                location: if location.is_empty() {
-                    "workspace".into()
-                } else {
-                    location.to_string()
-                },
-                message: concise_excerpt(message, 220),
-            });
-        }
-        if findings.len() >= 16 {
-            break;
-        }
-    }
-    findings
-}
-
-pub(crate) fn clean_review_summary(reply: &str, max_chars: usize) -> String {
-    let lines: Vec<&str> = reply
-        .lines()
-        .filter(|line| {
-            let upper = line.trim().to_ascii_uppercase();
-            !upper.contains("MAO_VERDICT:") && !upper.contains("MAO_ISSUE:")
-        })
-        .collect();
-    let cleaned = lines.join("\n");
-    concise_excerpt(&cleaned, max_chars)
-}
-
-pub(crate) fn parse_verdict(reply: &str) -> (&'static str, String) {
-    let trimmed = reply.trim();
-    if trimmed.is_empty() {
-        return ("approved", String::new());
-    }
-    let mut explicit: Option<bool> = None;
-    for raw in trimmed.lines() {
-        let upper = raw.trim().to_ascii_uppercase();
-        if let Some(pos) = upper.find("MAO_VERDICT:") {
-            let tail = upper[pos + "MAO_VERDICT:".len()..].trim();
-            if tail.starts_with("CHANGES_REQUESTED")
-                || tail.starts_with("REQUEST_CHANGES")
-                || tail.starts_with("REJECTED")
-            {
-                explicit = Some(false);
-            } else if tail.starts_with("APPROVED") || tail.starts_with("PASS") {
-                explicit = Some(true);
-            }
-        }
-    }
-    let excerpt = clean_review_summary(trimmed, 800);
-    let findings = parse_findings(trimmed);
-    let low_only = !findings.is_empty() && findings.iter().all(|f| f.severity == "low");
-    match explicit {
-        Some(true) => ("approved", excerpt),
-        Some(false) if low_only => ("approved", excerpt),
-        Some(false) => ("changes_requested", excerpt),
-        None => {
-            let lower = trimmed.to_ascii_lowercase();
-            let negative = [
-                "changes requested",
-                "changes_requested",
-                "must fix",
-                "blocking issue",
-                "blocker:",
-                "need to fix",
-                "issues found",
-                "需要修改",
-                "存在问题",
-                "不通过",
-                "打回修改",
-            ];
-            if !low_only
-                && negative
-                    .iter()
-                    .any(|needle| lower.contains(needle) || trimmed.contains(needle))
-            {
-                ("changes_requested", excerpt)
-            } else {
-                ("approved", excerpt)
-            }
-        }
     }
 }
 
@@ -1615,6 +1660,21 @@ async fn changed(state: &crate::AppState, run: &Run) {
                 view,
             },
         ));
+}
+
+/// Whether a session the run opens for itself (its Lead, every attempt of
+/// its Lead, its review) stops asking for permission: the start's choice,
+/// yes when it made none. With [`bot_auto_approve`], the one place the
+/// sessions of a run take their permission from.
+fn run_auto_approve(request: &Start) -> bool {
+    request.auto_approve.unwrap_or(true)
+}
+
+/// Whether a Bot's session (one an agent delegates, every attempt of it
+/// included) stops asking for permission: the gateway's setting for
+/// sessions agents open.
+pub(crate) fn bot_auto_approve(state: &crate::AppState) -> bool {
+    state.config.allow_remote_auto_approve
 }
 
 impl Run {
@@ -1664,125 +1724,5 @@ impl Run {
 
     fn coding_prompt(&self) -> String {
         self.request.goal.trim().to_string()
-    }
-
-    fn review_prompt(
-        &self,
-        round: u8,
-        max_rounds: u8,
-        coder_summary: &str,
-        diff_summary: &str,
-    ) -> String {
-        self.review_prompt_with_focus(round, max_rounds, coder_summary, diff_summary, None)
-    }
-
-    fn review_prompt_with_focus(
-        &self,
-        round: u8,
-        max_rounds: u8,
-        coder_summary: &str,
-        diff_summary: &str,
-        focus: Option<&str>,
-    ) -> String {
-        self.build_review_prompt(
-            round,
-            max_rounds,
-            coder_summary,
-            diff_summary,
-            focus,
-            false,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn build_review_prompt(
-        &self,
-        round: u8,
-        max_rounds: u8,
-        coder_summary: &str,
-        diff_summary: &str,
-        focus: Option<&str>,
-        on_demand_audit: bool,
-        session_goals: Option<&str>,
-    ) -> String {
-        let diff_block = if diff_summary.trim().is_empty() {
-            "(No local git diff returned directly; check remote/MCP task evidence, session tool logs, or workspace files before concluding.)"
-        } else {
-            diff_summary.trim()
-        };
-        let cross_repo_rule = if self.state.base_commits.len() > 1 {
-            "- Cross-repo consistency: verify API contracts, shared types, imports, and configuration changes match across every affected repository.\n"
-        } else {
-            ""
-        };
-        let audit_scope_rule = if on_demand_audit {
-            "- Multi-turn developer audit: The developer may have added features across multiple turns or edited files directly after the initial prompt. Audit ALL changed code thoroughly for correctness, security vulnerabilities, race conditions, edge cases, and regressions; NEVER ask to delete legitimate new code solely because it goes beyond the very first prompt.\n"
-        } else {
-            ""
-        };
-        let focus_block = focus
-            .map(str::trim)
-            .filter(|f| !f.is_empty())
-            .map(|f| format!("Audit focus requested by user:\n{f}\n\n"))
-            .unwrap_or_default();
-        let goal_block = match session_goals.map(str::trim).filter(|g| !g.is_empty()) {
-            Some(goals) => goals.to_string(),
-            None => self.request.goal.clone(),
-        };
-        format!(
-            "You are the designated **Read-Only Code Reviewer & Security/Quality Auditor** in a Coder ⇄ Strong Reviewer workflow (Review Round {round}/{max_rounds}).\n\n\
-             STRICT RULES:\n\
-             - Read-only verifier: NEVER edit, write, delete, or commit workspace source files. Only inspect diffs/files/task outputs and run read-only verification checks or tests.\n\
-             - Full-context inspection: Whenever a diff hunk is truncated or touches public APIs, state transitions, concurrency, or security boundaries, read the full modified source files and callers in the workspace before concluding.\n\
-             - Tasks in Muqun may modify single/multiple local git repos, external filesystem paths, OR remote linked computers via Muqun MCP (`tasks.delegate`, `exec.run`). NEVER assume no work happened just because local `git diff` is empty when MCP/remote execution evidence or tool logs show real changes or test results.\n\
-             - NEVER ask interactive questions or wait for user confirmation; make a decisive verdict from the evidence and read-only checks.\n\
-             {cross_repo_rule}\
-             {audit_scope_rule}\
-             - Focus on correctness bugs, edge cases, regressions, security flaws, missing tests, or rule violations.\n\n\
-             Session / Task context:\n{goal_block}\n\n\
-             {focus_block}\
-             Coder summary:\n{coder_summary}\n\n\
-             Changed files / Execution evidence:\n{diff_block}\n\n\
-             Output format:\n\
-             - Give a concise review summary first.\n\
-             - For each concrete issue found, add one line formatted as:\n\
-               `MAO_ISSUE: [HIGH|MEDIUM|LOW] path:line | clear issue description and expected fix`\n\
-             - Your final line MUST start with exactly one of:\n\
-               - `MAO_VERDICT: APPROVED` — if clean and ready.\n\
-               - `MAO_VERDICT: CHANGES_REQUESTED` — if issues must be fixed."
-        )
-    }
-
-    fn prompt(&self) -> String {
-        let pool_section = if !self.request.agent_pool.is_empty() {
-            format!(
-                "\n\n{}",
-                format_agent_pool_instruction(&self.request.agent_pool)
-            )
-        } else {
-            String::new()
-        };
-
-        format!(
-            "You coordinate this software task through the Muqun task tools.\n\
-             Investigate before deciding whether to delegate. Dynamically choose the work, agents,\n\
-             models and dependencies from actual findings; no fixed team or task template.\n\
-             Use fleet.describe to discover available agents. Delegate bounded tasks through\n\
-             tasks.delegate, retaining each returned task_id. Give each Bot the goal, allowed\n\
-             scope, constraints, required deliverables and observable acceptance criteria.\n\
-             Use tasks.read/tasks.wait to inspect actual results before scheduling dependent work.\n\
-             Use exec.run for verification so exit status and output are recorded as tasks.\n\
-             A Bot being idle or saying done is not proof. Inspect changes and verification\n\
-             evidence. Review and test the same revision; revalidate after integration.\n\
-             Keep writes serial unless Bots have isolated worktrees. Preserve existing changes.\n\
-             Do not expand the user's permissions, answer trust prompts, publish, merge to main,\n\
-             or repeat a submission whose delivery is uncertain. Honor repository instructions.\n\
-             Stop repetitive failed approaches and explain the blocker instead of looping.\n\
-             Finish with the changed files/revisions, verification task IDs, results, and remaining\n\
-             gaps. The host presents your result for review, not as automatically accepted.{pool_section}\n\n\
-             User goal:\n{}",
-            self.request.goal
-        )
     }
 }
