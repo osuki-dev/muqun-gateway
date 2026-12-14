@@ -1113,6 +1113,38 @@ impl SessionHub for RemoteHub {
         })
     }
 
+    fn gateway_meta_probe(&self) -> HubFuture<'_, Option<(Option<String>, Option<String>)>> {
+        Box::pin(async move {
+            let json = self.call(Method::GET, &["api", "meta"], &[], None).await?;
+            let version = extract_gateway_version(&json);
+            let generation = json
+                .get("generation")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            Ok(Some((version, generation)))
+        })
+    }
+
+    fn trigger_self_update<'a>(
+        &'a self,
+        channel: Option<&'a str>,
+        confirm_busy: bool,
+    ) -> HubFuture<'a, Option<super::RemoteGatewayOpResult>> {
+        Box::pin(async move {
+            if !self
+                .has_capability(super::REMOTE_GATEWAY_UPDATE_CAPABILITY)
+                .await?
+            {
+                return Ok(None);
+            }
+            self.update_remote_gateway(channel, confirm_busy)
+                .await
+                .map(Some)
+        })
+    }
+
     fn agents(&self) -> HubFuture<'_, Vec<AgentDiscoveryInfo>> {
         Box::pin(async move {
             let json = self

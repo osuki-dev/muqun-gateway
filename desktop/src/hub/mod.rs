@@ -859,6 +859,19 @@ pub trait SessionHub: Send + Sync {
     fn gateway_version(&self) -> HubFuture<'_, Option<String>> {
         Box::pin(async { Ok(None) })
     }
+    /// Current `(gateway_version, generation)` from `GET /api/meta`, when connected.
+    fn gateway_meta_probe(&self) -> HubFuture<'_, Option<(Option<String>, Option<String>)>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// Trigger `POST /api/system/update` when the connected Gateway advertises
+    /// [`REMOTE_GATEWAY_UPDATE_CAPABILITY`]; returns `Ok(None)` when unsupported.
+    fn trigger_self_update<'a>(
+        &'a self,
+        _channel: Option<&'a str>,
+        _confirm_busy: bool,
+    ) -> HubFuture<'a, Option<RemoteGatewayOpResult>> {
+        Box::pin(async { Ok(None) })
+    }
     /// Every agent this hub knows, with the gateway's availability words.
     /// Never waits on a probe: the answer is what is known now (attached
     /// agents, the last probe), and asking again later picks up the result

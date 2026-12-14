@@ -389,7 +389,7 @@ fn gateway_installer_path_env() -> Option<std::ffi::OsString> {
     std::env::join_paths(entries).ok()
 }
 
-fn validate_gateway_install_args(version: &str, channel: &str) -> Result<(), String> {
+pub(crate) fn validate_gateway_install_args(version: &str, channel: &str) -> Result<(), String> {
     if !matches!(channel, "stable" | "preview") {
         return Err("Invalid Gateway release channel".into());
     }
@@ -401,13 +401,142 @@ fn validate_gateway_install_args(version: &str, channel: &str) -> Result<(), Str
     Ok(())
 }
 
+fn truncate_error_line(line: &str) -> String {
+    line.chars().take(240).collect()
+}
+
 fn last_error_line(output: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(output);
-    text.lines()
-        .rev()
+    let lines: Vec<&str> = text
+        .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(|line| line.chars().take(240).collect())
+        .filter(|line| !line.is_empty())
+        .collect();
+    let last = *lines.last()?;
+    let error_line = lines.iter().rev().copied().find(|line| {
+        line.starts_with("Error:") || line.starts_with("error:") || line.starts_with("ERROR:")
+    });
+    if let Some(error_line) = error_line {
+        if let Some(summary) = last
+            .strip_prefix("Summary:")
+            .map(str::trim)
+            .map(|s| s.trim_end_matches('.').trim())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(truncate_error_line(&format!("{error_line} ({summary})")));
+        }
+        return Some(truncate_error_line(error_line));
+    }
+    Some(truncate_error_line(last))
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn format_proxy_host(raw: &str) -> Option<String> {
+    let host = raw.trim();
+    if host.is_empty()
+        || host.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '/' | '@' | '?' | '#' | '\'' | '"')
+        })
+    {
+        return None;
+    }
+    if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+        Some(format!("[{host}]"))
+    } else {
+        Some(host.to_owned())
+    }
+}
+
+/// Parses `scutil --proxy` dictionary output into curl-compatible environment
+/// variables (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and lowercase peers).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_macos_scutil_proxy(output: &str) -> Vec<(&'static str, String)> {
+    let mut top_level: HashMap<&str, &str> = HashMap::new();
+    let mut depth = 0usize;
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.ends_with('{') {
+            depth += 1;
+            continue;
+        }
+        if line == "}" {
+            depth = depth.saturating_sub(1);
+            continue;
+        }
+        if depth == 1 {
+            if let Some((key, value)) = line.split_once(':') {
+                top_level.insert(key.trim(), value.trim());
+            }
+        }
+    }
+
+    let endpoint = |enable_key: &str, host_key: &str, port_key: &str, scheme: &str| {
+        if top_level.get(enable_key).copied() != Some("1") {
+            return None;
+        }
+        let host = format_proxy_host(top_level.get(host_key).copied()?)?;
+        let port: u16 = top_level.get(port_key)?.parse().ok()?;
+        if port == 0 {
+            return None;
+        }
+        Some(format!("{scheme}://{host}:{port}"))
+    };
+
+    let mut envs = Vec::new();
+    if let Some(url) = endpoint("HTTPSEnable", "HTTPSProxy", "HTTPSPort", "http") {
+        envs.push(("HTTPS_PROXY", url.clone()));
+        envs.push(("https_proxy", url));
+    }
+    if let Some(url) = endpoint("HTTPEnable", "HTTPProxy", "HTTPPort", "http") {
+        envs.push(("HTTP_PROXY", url.clone()));
+        envs.push(("http_proxy", url));
+    }
+    if let Some(url) = endpoint("SOCKSEnable", "SOCKSProxy", "SOCKSPort", "socks5h") {
+        envs.push(("ALL_PROXY", url.clone()));
+        envs.push(("all_proxy", url));
+    }
+    envs
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_system_proxy_env(command: &mut Command) {
+    let has_explicit_proxy = [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .into_iter()
+    .any(|key| std::env::var_os(key).is_some_and(|val| !val.is_empty()));
+    if has_explicit_proxy {
+        return;
+    }
+    let Ok(output) = Command::new("/usr/sbin/scutil")
+        .arg("--proxy")
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+    let parsed = parse_macos_scutil_proxy(&String::from_utf8_lossy(&output.stdout));
+    if parsed.is_empty() {
+        return;
+    }
+    for (key, value) in parsed {
+        command.env(key, value);
+    }
+    let has_no_proxy = ["NO_PROXY", "no_proxy"]
+        .into_iter()
+        .any(|key| std::env::var_os(key).is_some_and(|val| !val.is_empty()));
+    if !has_no_proxy {
+        command.env("NO_PROXY", "127.0.0.1,localhost,::1");
+        command.env("no_proxy", "127.0.0.1,localhost,::1");
+    }
 }
 
 fn install_gateway_with_script(
@@ -461,6 +590,8 @@ fn install_gateway_with_script(
     if let Some(path) = gateway_installer_path_env() {
         command.env("PATH", path);
     }
+    #[cfg(target_os = "macos")]
+    apply_macos_system_proxy_env(&mut command);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -1125,6 +1256,68 @@ exit 1
                 error: "Error: simulated download failure".into(),
             }
         );
+    }
+
+    #[test]
+    fn last_error_line_preserves_install_sh_die_reason_ahead_of_stage_summary() {
+        let output = b"\
+[1/6] Detect system
+[2/6] Prepare upgrade
+[3/6] Check protected updater
+Error: Protected self-updater could not reach https://muqun.dev/api/releases/gateway/preview
+Help: Check your network or proxy configuration and rerun.
+Summary: stopped at stage 3.
+";
+        assert_eq!(
+            last_error_line(output),
+            Some(
+                "Error: Protected self-updater could not reach https://muqun.dev/api/releases/gateway/preview (stopped at stage 3)"
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn parse_macos_scutil_proxy_extracts_active_http_https_and_socks_proxies() {
+        let sample = "\
+<dictionary> {
+  ExceptionsList : <array> {
+    0 : *.local
+    1 : 169.254/16
+  }
+  FTPPassive : 1
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7890
+  HTTPSProxy : 127.0.0.1
+  SOCKSEnable : 1
+  SOCKSPort : 7891
+  SOCKSProxy : ::1
+}
+";
+        assert_eq!(
+            parse_macos_scutil_proxy(sample),
+            vec![
+                ("HTTPS_PROXY", "http://127.0.0.1:7890".into()),
+                ("https_proxy", "http://127.0.0.1:7890".into()),
+                ("HTTP_PROXY", "http://127.0.0.1:7890".into()),
+                ("http_proxy", "http://127.0.0.1:7890".into()),
+                ("ALL_PROXY", "socks5h://[::1]:7891".into()),
+                ("all_proxy", "socks5h://[::1]:7891".into()),
+            ]
+        );
+
+        let disabled = "\
+<dictionary> {
+  HTTPEnable : 0
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 0
+}
+";
+        assert!(parse_macos_scutil_proxy(disabled).is_empty());
     }
 
     #[test]

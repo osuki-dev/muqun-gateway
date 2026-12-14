@@ -2355,19 +2355,26 @@ impl Core {
                     ));
                     return;
                 }
-                let target_version = version.clone();
-                let target_channel = channel.clone();
-                let status = tokio::task::spawn_blocking(move || {
-                    crate::platform::update::install_gateway(version, channel)
-                })
-                .await
-                .unwrap_or_else(|err| {
-                    crate::platform::update::GatewayStatus::InstallFailed {
-                        version: target_version,
-                        channel: target_channel,
-                        error: err.to_string(),
-                    }
-                });
+                let status = if let Some(status) = self
+                    .install_local_gateway_via_hub(version.clone(), channel.clone())
+                    .await
+                {
+                    status
+                } else {
+                    let target_version = version.clone();
+                    let target_channel = channel.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::platform::update::install_gateway(version, channel)
+                    })
+                    .await
+                    .unwrap_or_else(|err| {
+                        crate::platform::update::GatewayStatus::InstallFailed {
+                            version: target_version,
+                            channel: target_channel,
+                            error: err.to_string(),
+                        }
+                    })
+                };
                 let updated = matches!(
                     status,
                     crate::platform::update::GatewayStatus::Updated { .. }
@@ -4963,6 +4970,168 @@ impl Core {
         }
     }
 
+    async fn install_local_gateway_via_hub(
+        &self,
+        version: String,
+        channel: String,
+    ) -> Option<crate::platform::update::GatewayStatus> {
+        const LOCAL_UPDATE_POLL_DELAYS: [Duration; 24] = [
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(3),
+            Duration::from_secs(3),
+            Duration::from_secs(3),
+            Duration::from_secs(3),
+            Duration::from_secs(4),
+            Duration::from_secs(4),
+            Duration::from_secs(4),
+            Duration::from_secs(4),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        ];
+        self.install_local_gateway_via_hub_with_delays(version, channel, &LOCAL_UPDATE_POLL_DELAYS)
+            .await
+    }
+
+    async fn install_local_gateway_via_hub_with_delays(
+        &self,
+        version: String,
+        channel: String,
+        delays: &[Duration],
+    ) -> Option<crate::platform::update::GatewayStatus> {
+        use crate::hub::RemoteGatewayOpResult;
+        use crate::platform::update::{validate_gateway_install_args, GatewayStatus};
+
+        if let Err(error) = validate_gateway_install_args(&version, &channel) {
+            return Some(GatewayStatus::InstallFailed {
+                version,
+                channel,
+                error,
+            });
+        }
+
+        let pre_generation = self
+            .hub
+            .gateway_meta_probe()
+            .await
+            .ok()
+            .flatten()
+            .and_then(|(_, generation)| generation);
+
+        let outcome = match self.hub.trigger_self_update(Some(&channel), true).await {
+            Ok(Some(outcome)) => outcome,
+            Ok(None) => return None,
+            Err(err) => {
+                tracing::debug!(
+                    %err,
+                    "local Gateway /api/system/update unreachable; falling back to packaged installer"
+                );
+                return None;
+            }
+        };
+
+        match outcome {
+            RemoteGatewayOpResult::UpToDate {
+                current_version,
+                latest_version,
+                ..
+            } => {
+                let resolved = latest_version
+                    .or(current_version)
+                    .unwrap_or(version)
+                    .trim()
+                    .trim_start_matches('v')
+                    .to_owned();
+                Some(GatewayStatus::Updated { version: resolved })
+            }
+            RemoteGatewayOpResult::Busy(conflict) => Some(GatewayStatus::InstallFailed {
+                version,
+                channel,
+                error: conflict.message,
+            }),
+            RemoteGatewayOpResult::Blocked { reason } => Some(GatewayStatus::InstallFailed {
+                version,
+                channel,
+                error: reason,
+            }),
+            RemoteGatewayOpResult::Accepted { target_version, .. } => {
+                let expected = target_version
+                    .as_deref()
+                    .unwrap_or(&version)
+                    .trim()
+                    .trim_start_matches('v')
+                    .to_owned();
+                let expected_parsed = muqun_gateway::ReleaseVersion::parse(&expected).ok();
+                let mut saw_disconnect = false;
+
+                for (idx, delay) in delays.iter().enumerate() {
+                    tokio::time::sleep(*delay).await;
+                    match self.hub.gateway_meta_probe().await {
+                        Ok(Some((cur_ver, cur_gen))) => {
+                            let cleaned_cur = cur_ver
+                                .as_deref()
+                                .map(|v| v.trim().trim_start_matches('v'))
+                                .filter(|v| !v.is_empty());
+                            let version_reached = match (
+                                cleaned_cur
+                                    .and_then(|v| muqun_gateway::ReleaseVersion::parse(v).ok()),
+                                &expected_parsed,
+                            ) {
+                                (Some(cur), Some(exp)) => cur >= *exp,
+                                _ => cleaned_cur == Some(expected.as_str()),
+                            };
+                            let gen_changed = match (&pre_generation, &cur_gen) {
+                                (Some(pre), Some(cur)) => pre != cur,
+                                _ => false,
+                            };
+                            if version_reached
+                                && (gen_changed
+                                    || pre_generation.is_none()
+                                    || saw_disconnect
+                                    || idx >= 2)
+                            {
+                                return Some(GatewayStatus::Updated {
+                                    version: cleaned_cur.unwrap_or(&expected).to_owned(),
+                                });
+                            }
+                            if gen_changed && !version_reached {
+                                return Some(GatewayStatus::InstallFailed {
+                                    version,
+                                    channel,
+                                    error: format!(
+                                        "Gateway restarted on {} instead of {expected}; check gateway.log",
+                                        cleaned_cur.unwrap_or("previous version")
+                                    ),
+                                });
+                            }
+                        }
+                        Ok(None) | Err(_) => {
+                            saw_disconnect = true;
+                        }
+                    }
+                }
+
+                Some(GatewayStatus::InstallFailed {
+                    version,
+                    channel,
+                    error: "Timed out waiting for local Gateway to restart after update".into(),
+                })
+            }
+        }
+    }
+
     /// Write the configuration once edits have stood still for
     /// [`SAVE_DEBOUNCE`]: dragging the sidebar or typing in a setting is
     /// many edits and one write.
@@ -6328,6 +6497,7 @@ mod tests {
             fork: None,
             time_idle: None,
             time_viewed: None,
+            prompt_suggestion: None,
             deleted: false,
             updated_ms: 1,
         }
@@ -8073,5 +8243,120 @@ mod tests {
 
         core_loop.abort();
         primary_events.abort();
+    }
+
+    #[tokio::test]
+    async fn local_gateway_install_prefers_self_update_endpoint_and_waits_for_restart() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let restarted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let post_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarted_srv = restarted.clone();
+        let post_hits_srv = post_hits.clone();
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let restarted_flag = restarted_srv.clone();
+                let post_counter = post_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_owned();
+                    let path = parts.next().unwrap_or("").to_owned();
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body = vec![0u8; len];
+                    if len > 0 {
+                        let _ = reader.read_exact(&mut body).await;
+                    }
+                    let (status, json_body) = match (method.as_str(), path.as_str()) {
+                        ("GET", "/api/meta") => {
+                            let (ver, gen) = if restarted_flag.load(Ordering::SeqCst) {
+                                ("0.14.1-preview.56", "gen-2")
+                            } else {
+                                ("0.14.1-preview.55", "gen-1")
+                            };
+                            (
+                                200,
+                                format!(
+                                    r#"{{"gatewayVersion":"{ver}","generation":"{gen}","capabilities":["remote_gateway_update_v1"]}}"#
+                                ),
+                            )
+                        }
+                        ("POST", "/api/system/update") => {
+                            post_counter.fetch_add(1, Ordering::SeqCst);
+                            let parsed: serde_json::Value =
+                                serde_json::from_slice(&body).unwrap_or_default();
+                            assert_eq!(parsed["channel"], "preview");
+                            assert_eq!(parsed["confirm_busy"], true);
+                            (
+                                202,
+                                r#"{"accepted":true,"status":"updating","current_version":"0.14.1-preview.55","target_version":"0.14.1-preview.56","channel":"preview"}"#
+                                    .to_owned(),
+                            )
+                        }
+                        _ => (404, "{}".to_owned()),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+                        json_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let remote_hub = crate::hub::RemoteHub::for_gateway(crate::hub::LocalGateway {
+            url: format!("http://{addr}"),
+            token: "tok".into(),
+            device_id: None,
+            transport_key: None,
+        })
+        .unwrap();
+        let core = test_core();
+        core.hub.switch(remote_hub);
+
+        let flip = restarted.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            flip.store(true, Ordering::SeqCst);
+        });
+
+        let status = core
+            .install_local_gateway_via_hub_with_delays(
+                "0.14.1-preview.56".into(),
+                "preview".into(),
+                &[
+                    Duration::from_millis(10),
+                    Duration::from_millis(20),
+                    Duration::from_millis(20),
+                ],
+            )
+            .await;
+
+        assert_eq!(post_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            status,
+            Some(crate::platform::update::GatewayStatus::Updated {
+                version: "0.14.1-preview.56".into(),
+            })
+        );
+        srv.abort();
     }
 }

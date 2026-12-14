@@ -287,6 +287,20 @@ impl SessionHub for DynamicHub {
         Box::pin(async move { active.gateway_version().await })
     }
 
+    fn gateway_meta_probe(&self) -> HubFuture<'_, Option<(Option<String>, Option<String>)>> {
+        let active = self.active();
+        Box::pin(async move { active.gateway_meta_probe().await })
+    }
+
+    fn trigger_self_update<'a>(
+        &'a self,
+        channel: Option<&'a str>,
+        confirm_busy: bool,
+    ) -> HubFuture<'a, Option<super::RemoteGatewayOpResult>> {
+        let active = self.active();
+        Box::pin(async move { active.trigger_self_update(channel, confirm_busy).await })
+    }
+
     fn agents(&self) -> HubFuture<'_, Vec<AgentDiscoveryInfo>> {
         let active = self.active();
         Box::pin(async move { active.agents().await })
