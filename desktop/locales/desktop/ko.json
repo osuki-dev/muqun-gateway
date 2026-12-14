@@ -1626,5 +1626,19 @@
   "Start again": "다시 시작",
   "Closed the browser tab, or it never opened? Start the sign-in again.": "브라우저 탭을 닫았거나 열리지 않았나요? 로그인을 다시 시작하세요.",
   "Signing in": "로그인 중",
-  "Accept suggestion": "제안 채우기"
+  "Accept suggestion": "제안 채우기",
+  "Switch agent with context": "컨텍스트를 유지한 채 에이전트 전환",
+  "Session handoff": "세션 인계",
+  "Handing off…": "인계 중…",
+  "Handoff failed": "세션 인계 실패",
+  "Search files": "파일 검색",
+  "No matching files": "일치하는 파일 없음",
+  "Previous page": "이전",
+  "Next page": "다음",
+  "Handoff context": "인계 컨텍스트",
+  "File changes": "파일 변경",
+  "Referenced files": "참조 파일",
+  "Conversation context": "대화 컨텍스트",
+  "Open source session": "원본 세션 열기",
+  "Modified": "수정됨"
 }

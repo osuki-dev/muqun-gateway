@@ -31,6 +31,7 @@ pub(super) fn request() -> Start {
         goal: "Investigate terminal delay and verify the fix".into(),
         cwd: std::env::temp_dir().to_string_lossy().into_owned(),
         coordinator: "opencode".into(),
+        preferred_coordinator: None,
         model: None,
         variant: None,
         asid: None,

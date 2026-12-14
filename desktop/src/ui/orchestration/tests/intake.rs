@@ -1065,3 +1065,79 @@ fn an_answer_for_a_computer_not_shown_frees_that_computers_composer() {
     s.switch_computer("local".into());
     assert!(s.pending_submit.is_none());
 }
+
+#[test]
+fn explicit_home_agent_model_and_effort_survive_shepherd_pool_and_plain_routing() {
+    let (tx, mut rx) = crate::model::commands::channel();
+    let mut s = UiState::new(tx);
+    s.hub_label = "This computer".into();
+    s.cfg.ui.mao.enabled = true;
+    s.cfg.ui.mao.shepherd_pool = vec![shepherd_entry("claude", "sonnet", Some("medium"))];
+    report(&mut s, "local", &[INTAKE]);
+
+    // User explicitly picks `codex` + `gpt-5.4` + `high` on Home even though
+    // `shepherd_pool` defaults to `claude/sonnet/medium`.
+    crate::ui::home::pick_agent(&mut s, "codex".into());
+    s.start_model = Some(ModelRef {
+        provider_id: "openai".into(),
+        model_id: "gpt-5.4".into(),
+        variant: Some("high".into()),
+    });
+    s.start_model_explicit = true;
+
+    // Background Gateway Shepherd settings sync must not overwrite the explicit Home choice.
+    let incoming_prefs = s.cfg.ui.mao.clone();
+    store_mao_prefs(&mut s, incoming_prefs);
+    assert_eq!(s.start_agent, "codex");
+    assert_eq!(
+        s.start_model.as_ref().map(|m| (
+            m.provider_id.as_str(),
+            m.model_id.as_str(),
+            m.variant.as_deref()
+        )),
+        Some(("openai", "gpt-5.4", Some("high")))
+    );
+
+    s.start_cwd = rune::TextEdit::new("/tmp/repo");
+    sent(&mut rx);
+    s.start_draft = rune::TextEdit::new("Implement the handoff API");
+    crate::ui::home::submit_start(&mut s);
+
+    let (ticket, body) = start_body(&sent(&mut rx));
+    assert!(
+        body.get("coordinator").is_none(),
+        "coordinator stays omitted so Gateway still classifies conversational vs run: {body}"
+    );
+    assert_eq!(body["preferred_coordinator"], "codex");
+    assert_eq!(body["model"], "openai/gpt-5.4");
+    assert_eq!(body["variant"], "high");
+
+    // If Gateway classifies the prompt as `routed: "plain"`, fallback `Target::New`
+    // also preserves the exact user-selected agent, model, and effort.
+    on_gateway_orchestration(
+        &mut s,
+        "local",
+        ticket,
+        Ok(serde_json::json!({"routed": "plain"})),
+    );
+    let commands = sent(&mut rx);
+    let submitted = submits(&commands);
+    assert_eq!(submitted.len(), 1);
+    match submitted[0] {
+        Command::Compose(ComposeCommand::Submit {
+            target: Target::New { agent, model, .. },
+            ..
+        }) => {
+            assert_eq!(agent, "codex");
+            assert_eq!(
+                model.as_ref().map(|m| (
+                    m.provider_id.as_str(),
+                    m.model_id.as_str(),
+                    m.variant.as_deref()
+                )),
+                Some(("openai", "gpt-5.4", Some("high")))
+            );
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+}

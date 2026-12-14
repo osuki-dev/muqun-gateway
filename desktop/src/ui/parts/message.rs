@@ -4,7 +4,7 @@
 use muqun_gateway::agents::ports::agent::prompt_display_body;
 use muqun_gateway::agents::{AgentPart, CompactionStatus, TimelineItem};
 use rune::{col, icon, row, text, Cursor, El};
-use rune_kit::Note;
+use rune_kit::{Button, ButtonVariant, ControlSize, Note};
 
 use super::{caption, code, flip, glyphs, images, plate, prose, Tcx};
 
@@ -602,7 +602,14 @@ pub fn part(cx: &Tcx, item: &TimelineItem) -> El {
             let (body, gallery) = text_parts(cx, item);
             let mut block = col().key(format!("text-{id}")).gap(8.0).w_full();
             if item.role == muqun_gateway::agents::TimelineRole::User && !body.is_empty() {
-                block = block.child(person(cx, id, &body));
+                if let Some(split) = muqun_gateway::agents::handoff::split_handoff_context(&body) {
+                    if !split.user_text.is_empty() {
+                        block = block.child(person(cx, id, &split.user_text));
+                    }
+                    block = block.child(handoff_context_card(cx, id, &split.context));
+                } else {
+                    block = block.child(person(cx, id, &body));
+                }
             } else if !body.is_empty() {
                 block = block.child(rich(cx, id, &body));
             }
@@ -691,6 +698,66 @@ pub fn part(cx: &Tcx, item: &TimelineItem) -> El {
             format!("{} {directory}", cx.t("Moved to")),
         ),
         AgentPart::Synthetic { text, description } | AgentPart::System { text, description } => {
+            if let Some((summary, target_asid)) =
+                muqun_gateway::agents::handoff::parse_handoff_link(description.as_deref(), text)
+            {
+                let open_asid = target_asid.clone();
+                let agent_mark = handoff_target_agent(cx.s, &target_asid, &summary)
+                    .map(|agent_id| crate::ui::agents::mark(agent_id, 15.0, k.dark))
+                    .unwrap_or_else(|| icon(&glyphs::WORKFLOW, 14.0).color(k.c.icon_accent));
+                let badge = row()
+                    .key(format!("sys-handoff-icon-{id}"))
+                    .w(28.0)
+                    .h(28.0)
+                    .radius(k.radius.sm)
+                    .fill(k.c.bg_accent.alpha(if k.dark { 0.14 } else { 0.09 }))
+                    .center()
+                    .child(agent_mark);
+                let summary_md = rune_kit::Markdown::new(&summary)
+                    .selectable(true)
+                    .highlights(super::prose_accents(&summary, k))
+                    .style(
+                        super::message_style(k)
+                            .body_font(k.ty.ui_compact.lh(k.ty.ui_compact.size * 1.45)),
+                    )
+                    .build(k);
+                let body = row()
+                    .key(format!("sys-handoff-row-{id}"))
+                    .w_full()
+                    .px(14.0)
+                    .py(11.0)
+                    .gap(12.0)
+                    .center_y()
+                    .child(badge)
+                    .child(
+                        col()
+                            .key(format!("sys-handoff-copy-{id}"))
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(3.0)
+                            .child(
+                                rune::text(cx.t("Session handoff"))
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_muted),
+                            )
+                            .child(summary_md),
+                    )
+                    .child(
+                        Button::new(cx.t("Open session"))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut crate::ui::UiState| {
+                                s.open_session(&open_asid);
+                            })
+                            .build(k)
+                            .key(format!("sys-handoff-open-{id}")),
+                    );
+                return plate(k, format!("sys-handoff-{id}"))
+                    .mt(4.0)
+                    .mb(4.0)
+                    .child(body);
+            }
             let mut block = col().key(format!("sys-{id}")).w_full().gap(4.0);
             if let Some(d) = description.as_ref().filter(|d| !d.is_empty()) {
                 block = block.child(caption(k, d.clone()));
@@ -706,6 +773,532 @@ pub fn part(cx: &Tcx, item: &TimelineItem) -> El {
         | AgentPart::Todo { .. }
         | AgentPart::Shell { .. } => col(),
     }
+}
+
+fn handoff_target_agent<'a>(
+    s: &'a crate::ui::UiState,
+    target_asid: &str,
+    summary: &'a str,
+) -> Option<&'a str> {
+    if let Some(agent_id) = s
+        .session_by_id(target_asid)
+        .map(|info| info.agent_id.as_str())
+        .filter(|id| !id.is_empty())
+    {
+        return Some(agent_id);
+    }
+    if let Some(at) = summary.rfind("(@") {
+        let after = &summary[at + 2..];
+        if let Some(end) = after.find(')') {
+            let candidate = after[..end].trim();
+            if !candidate.is_empty() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(at) = summary.find("**@") {
+        let after = &summary[at + 3..];
+        if let Some(end) = after.find("**") {
+            let candidate = after[..end].trim();
+            if !candidate.is_empty() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn handoff_context_card(
+    cx: &Tcx,
+    id: &str,
+    ctx: &muqun_gateway::agents::handoff::ParsedHandoffContext,
+) -> El {
+    use muqun_gateway::agents::handoff::shorten_handoff_path;
+
+    let k = cx.k;
+    let fold_id = format!("handoff-ctx-{id}");
+    let open = cx.is_open(&fold_id, false);
+    let source_agent = ctx.source_agent_id.as_deref().unwrap_or("");
+    let lead_icon = if !source_agent.is_empty() {
+        crate::ui::agents::mark(source_agent, 15.0, k.dark)
+    } else {
+        icon(&glyphs::WORKFLOW, 14.0).color(k.c.icon_accent)
+    };
+    let source_label = if ctx.source_title.is_empty() {
+        cx.t("Handoff context").to_owned()
+    } else {
+        ctx.source_title.clone()
+    };
+
+    let mut summary_chips = row().gap(6.0).center_y().wrap();
+    if let Some(branch) = ctx.git_branch.as_deref().filter(|b| !b.is_empty()) {
+        summary_chips = summary_chips.child(
+            row()
+                .h(20.0)
+                .px(7.0)
+                .gap(4.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .fill(k.c.layer_01)
+                .child(icon(&glyphs::FOLDER, 11.0).color(k.c.icon_muted))
+                .child(
+                    text(branch.to_owned())
+                        .font(k.ty.caption())
+                        .color(k.c.text_muted),
+                ),
+        );
+    } else if let Some(wd) = ctx.working_directory.as_deref().filter(|d| !d.is_empty()) {
+        let folder = wd.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or(wd);
+        summary_chips = summary_chips.child(
+            row()
+                .h(20.0)
+                .px(7.0)
+                .gap(4.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .fill(k.c.layer_01)
+                .child(icon(&glyphs::FOLDER, 11.0).color(k.c.icon_muted))
+                .child(
+                    text(folder.to_owned())
+                        .font(k.ty.caption())
+                        .color(k.c.text_muted),
+                ),
+        );
+    }
+
+    if !ctx.changed_files.is_empty() {
+        let total_add: u32 = ctx.changed_files.iter().filter_map(|f| f.additions).sum();
+        let total_del: u32 = ctx.changed_files.iter().filter_map(|f| f.deletions).sum();
+        let mut chip = row()
+            .h(20.0)
+            .px(7.0)
+            .gap(5.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .fill(k.c.bg_accent.alpha(if k.dark { 0.14 } else { 0.09 }))
+            .child(icon(&glyphs::DIFF, 11.0).color(k.c.icon_accent))
+            .child(
+                text(format!(
+                    "{} {}",
+                    ctx.changed_files.len(),
+                    cx.t("File changes")
+                ))
+                .font(k.ty.caption())
+                .color(k.c.text_accent),
+            );
+        if total_add > 0 {
+            chip = chip.child(
+                text(format!("+{total_add}"))
+                    .font(k.ty.caption())
+                    .color(k.c.success.fg),
+            );
+        }
+        if total_del > 0 {
+            chip = chip.child(
+                text(format!("-{total_del}"))
+                    .font(k.ty.caption())
+                    .color(k.c.danger.fg),
+            );
+        }
+        summary_chips = summary_chips.child(chip);
+    }
+
+    if !ctx.referenced_files.is_empty() {
+        summary_chips = summary_chips.child(
+            row()
+                .h(20.0)
+                .px(7.0)
+                .gap(5.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .fill(k.c.layer_01)
+                .child(icon(&glyphs::DOCUMENT, 11.0).color(k.c.icon_muted))
+                .child(
+                    text(format!(
+                        "{} {}",
+                        ctx.referenced_files.len(),
+                        cx.t("Referenced files")
+                    ))
+                    .font(k.ty.caption())
+                    .color(k.c.text_muted),
+                ),
+        );
+    }
+
+    if !ctx.turns.is_empty() {
+        summary_chips = summary_chips.child(
+            row()
+                .h(20.0)
+                .px(7.0)
+                .gap(5.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .fill(k.c.layer_01)
+                .child(icon(&glyphs::AGENT, 11.0).color(k.c.icon_muted))
+                .child(
+                    text(format!(
+                        "{} {}",
+                        ctx.turns.len(),
+                        cx.t("Conversation context")
+                    ))
+                    .font(k.ty.caption())
+                    .color(k.c.text_muted),
+                ),
+        );
+    }
+
+    let chevron = if open {
+        &rune_kit::glyphs::CHEVRON_UP
+    } else {
+        &rune_kit::glyphs::CHEVRON_DOWN
+    };
+
+    let head = k
+        .interactive(
+            row()
+                .key(format!("handoff-ctx-head-{id}"))
+                .w_full()
+                .px(13.0)
+                .py(10.0)
+                .gap(10.0)
+                .center_y()
+                .child(
+                    row()
+                        .w(28.0)
+                        .h(28.0)
+                        .radius(k.radius.sm)
+                        .fill(k.c.bg_accent.alpha(if k.dark { 0.14 } else { 0.09 }))
+                        .center()
+                        .child(lead_icon),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .center_y()
+                                .child(
+                                    text(cx.t("Handoff context"))
+                                        .font(k.ty.small_medium)
+                                        .color(k.c.text_muted),
+                                )
+                                .child(text("·").font(k.ty.small).color(k.c.text_faint))
+                                .child(
+                                    text(source_label)
+                                        .font(k.ty.small_medium)
+                                        .color(k.c.text_base)
+                                        .single_line()
+                                        .truncate()
+                                        .shrink(),
+                                ),
+                        )
+                        .child(summary_chips),
+                )
+                .child(icon(chevron, 13.0).color(k.c.icon_muted)),
+        )
+        .cursor(Cursor::Pointer)
+        .on_press(flip(cx.asid, &fold_id));
+
+    let mut card = plate(k, format!("user-handoff-ctx-{id}"))
+        .mt(2.0)
+        .child(head);
+    if !open {
+        return card;
+    }
+
+    let mut details = col()
+        .key(format!("handoff-ctx-body-{id}"))
+        .w_full()
+        .px(13.0)
+        .pb(12.0)
+        .pt(8.0)
+        .gap(10.0);
+
+    // 1. Source session jump bar
+    if let Some(source_asid) = ctx.source_asid.as_deref().filter(|s| !s.is_empty()) {
+        let jump_asid = source_asid.to_owned();
+        let mut meta_row = row()
+            .w_full()
+            .px(10.0)
+            .py(7.0)
+            .gap(8.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .fill(k.c.layer_01);
+        if !source_agent.is_empty() {
+            meta_row = meta_row.child(crate::ui::agents::mark(source_agent, 13.0, k.dark));
+        }
+        meta_row = meta_row
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(1.0)
+                    .child(
+                        text(if ctx.source_title.is_empty() {
+                            source_asid.to_owned()
+                        } else {
+                            ctx.source_title.clone()
+                        })
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .single_line()
+                        .truncate(),
+                    )
+                    .child(
+                        text(
+                            ctx.working_directory
+                                .as_deref()
+                                .unwrap_or(source_asid)
+                                .to_owned(),
+                        )
+                        .font(k.ty.caption())
+                        .color(k.c.text_faint)
+                        .single_line()
+                        .truncate(),
+                    ),
+            )
+            .child(
+                Button::new(cx.t("Open source session"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut crate::ui::UiState| {
+                        s.open_session(&jump_asid);
+                    })
+                    .build(k),
+            );
+        details = details.child(meta_row);
+    }
+
+    // 2. Changed files (File diffs)
+    if !ctx.changed_files.is_empty() {
+        let mut section = col().w_full().gap(4.0).child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(icon(&glyphs::DIFF, 12.0).color(k.c.icon_accent))
+                .child(
+                    text(format!(
+                        "{} ({})",
+                        cx.t("File changes"),
+                        ctx.changed_files.len()
+                    ))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted),
+                ),
+        );
+        for (idx, file) in ctx.changed_files.iter().enumerate() {
+            let (base, dir) = shorten_handoff_path(&file.path, ctx.working_directory.as_deref());
+            let open_path = file.path.clone();
+            let mut stat_row = row().gap(5.0).center_y();
+            match (file.additions, file.deletions) {
+                (Some(add), Some(del)) if add > 0 || del > 0 => {
+                    if add > 0 {
+                        stat_row = stat_row.child(
+                            text(format!("+{add}"))
+                                .font(k.ty.caption())
+                                .color(k.c.success.fg),
+                        );
+                    }
+                    if del > 0 {
+                        stat_row = stat_row.child(
+                            text(format!("-{del}"))
+                                .font(k.ty.caption())
+                                .color(k.c.danger.fg),
+                        );
+                    }
+                }
+                _ => {
+                    stat_row = stat_row.child(
+                        text(cx.t("Modified"))
+                            .font(k.ty.caption())
+                            .color(k.c.text_accent),
+                    );
+                }
+            }
+            let mut file_label = row()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(base)
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .single_line(),
+                );
+            if let Some(d) = dir {
+                file_label = file_label.child(
+                    text(d)
+                        .font(k.ty.caption())
+                        .color(k.c.text_faint)
+                        .single_line()
+                        .truncate()
+                        .shrink(),
+                );
+            }
+            section = section.child(
+                k.interactive(
+                    row()
+                        .key(format!("handoff-chg-{id}-{idx}"))
+                        .w_full()
+                        .px(8.0)
+                        .py(5.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(k.radius.sm)
+                        .fill(k.c.layer_01)
+                        .child(icon(&glyphs::EDIT_FILE, 12.0).color(k.c.icon_accent))
+                        .child(file_label)
+                        .child(stat_row),
+                )
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut crate::ui::UiState| {
+                    s.open_timeline_file(&open_path);
+                }),
+            );
+        }
+        details = details.child(section);
+    }
+
+    // 3. Referenced files
+    if !ctx.referenced_files.is_empty() {
+        let mut section = col().w_full().gap(4.0).child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(icon(&glyphs::DOCUMENT, 12.0).color(k.c.icon_muted))
+                .child(
+                    text(format!(
+                        "{} ({})",
+                        cx.t("Referenced files"),
+                        ctx.referenced_files.len()
+                    ))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted),
+                ),
+        );
+        for (idx, path) in ctx.referenced_files.iter().enumerate() {
+            let (base, dir) = shorten_handoff_path(path, ctx.working_directory.as_deref());
+            let open_path = path.clone();
+            let mut file_label = row()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(base)
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .single_line(),
+                );
+            if let Some(d) = dir {
+                file_label = file_label.child(
+                    text(d)
+                        .font(k.ty.caption())
+                        .color(k.c.text_faint)
+                        .single_line()
+                        .truncate()
+                        .shrink(),
+                );
+            }
+            section = section.child(
+                k.interactive(
+                    row()
+                        .key(format!("handoff-ref-{id}-{idx}"))
+                        .w_full()
+                        .px(8.0)
+                        .py(5.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(k.radius.sm)
+                        .fill(k.c.layer_01)
+                        .child(icon(&glyphs::DOCUMENT, 12.0).color(k.c.icon_muted))
+                        .child(file_label),
+                )
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut crate::ui::UiState| {
+                    s.open_timeline_file(&open_path);
+                }),
+            );
+        }
+        details = details.child(section);
+    }
+
+    // 4. Recent conversation turns
+    if !ctx.turns.is_empty() {
+        let mut section = col().w_full().gap(5.0).child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(icon(&glyphs::AGENT, 12.0).color(k.c.icon_muted))
+                .child(
+                    text(format!(
+                        "{} ({})",
+                        cx.t("Conversation context"),
+                        ctx.turns.len()
+                    ))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted),
+                ),
+        );
+        for (idx, turn) in ctx.turns.iter().enumerate() {
+            let is_user = turn.role == "user";
+            let role_label = if is_user {
+                cx.t("You")
+            } else {
+                cx.t("Assistant")
+            };
+            let bar_color = if is_user {
+                k.c.bg_accent
+            } else {
+                k.c.border_muted
+            };
+            section = section.child(
+                row()
+                    .key(format!("handoff-turn-{id}-{idx}"))
+                    .w_full()
+                    .px(9.0)
+                    .py(6.0)
+                    .gap(8.0)
+                    .radius(k.radius.sm)
+                    .fill(k.c.layer_01)
+                    .child(rune::el().w(2.0).h_full().radius(1.0).fill(bar_color))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(text(role_label).font(k.ty.caption()).color(if is_user {
+                                k.c.text_accent
+                            } else {
+                                k.c.text_muted
+                            }))
+                            .child(
+                                text(turn.text.clone())
+                                    .font(k.ty.small)
+                                    .color(k.c.text_base)
+                                    .selectable(true)
+                                    .selection_color(k.selection()),
+                            ),
+                    ),
+            );
+        }
+        details = details.child(section);
+    }
+
+    card = card
+        .child(rune::el().w_full().h(1.0).fill(k.c.border_weak))
+        .child(details);
+    card
 }
 
 #[cfg(test)]
@@ -890,5 +1483,82 @@ mod tests {
         assert!(looks_like_note("```callout\nwarning\n```"));
         assert!(looks_like_note(":::facts\ncontent\n:::"));
         assert!(!looks_like_note("```rust\nfn main() {}\n```"));
+    }
+
+    #[test]
+    fn session_handoff_card_keeps_padded_insets_and_trailing_button_gap() {
+        use muqun_gateway::agents::{AgentPart, TimelineItem, TimelineRole};
+        use rune::{Env, Runtime};
+        use rune_kit::Kit;
+
+        let (tx, _rx) = crate::model::commands::channel();
+        let state = crate::ui::UiState::new(tx);
+        let mut rt = Runtime::new(
+            state,
+            |s: &crate::ui::UiState, _: &mut rune::Cx<crate::ui::UiState>| {
+                let k = Kit::neutral(true);
+                let cx = super::Tcx::new(s, &k, "ses-src");
+                let item = TimelineItem {
+                    id: "h1".into(),
+                    message_id: "m-h1".into(),
+                    role: TimelineRole::System,
+                    part: AgentPart::System {
+                        description: Some("Session handoff".into()),
+                        text: "Handed off to **万里牛售后对比主流电商平台 (@opencode)**: 去验证一下这个最新的改动？ 只是验证\n\n[Open session](muqun-session://ses-target)".into(),
+                    },
+                    seq: 1,
+                    updated_ms: 0,
+                    ordinal: 0,
+                    attachments: None,
+                    image_assets: None,
+                    generation: None,
+                    origin: None,
+                };
+                super::part(&cx, &item)
+            },
+            (760.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let nodes = rt.elements();
+        let card = nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("sys-handoff-h1"))
+            .expect("handoff card");
+        let icon_badge = nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("sys-handoff-icon-h1"))
+            .expect("handoff agent badge");
+        let copy_col = nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("sys-handoff-copy-h1"))
+            .expect("handoff copy col");
+        let open_btn = nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("sys-handoff-open-h1"))
+            .expect("open session button");
+
+        let left_inset = icon_badge.rect[0] - card.rect[0];
+        let top_inset = copy_col.rect[1] - card.rect[1];
+        let bottom_inset = (card.rect[1] + card.rect[3]) - (copy_col.rect[1] + copy_col.rect[3]);
+        let right_inset = (card.rect[0] + card.rect[2]) - (open_btn.rect[0] + open_btn.rect[2]);
+        let col_btn_gap = open_btn.rect[0] - (copy_col.rect[0] + copy_col.rect[2]);
+
+        assert!(
+            left_inset >= 13.5,
+            "expected >=14px left padding inside handoff card, got {left_inset}"
+        );
+        assert!(
+            top_inset >= 10.5 && bottom_inset >= 10.5,
+            "expected >=11px vertical padding inside handoff card, got top={top_inset}, bottom={bottom_inset}"
+        );
+        assert!(
+            right_inset >= 13.5,
+            "expected >=14px right padding after Open session button, got {right_inset}"
+        );
+        assert!(
+            col_btn_gap >= 11.5,
+            "expected >=12px gap between copy and Open session button, got {col_btn_gap}"
+        );
     }
 }

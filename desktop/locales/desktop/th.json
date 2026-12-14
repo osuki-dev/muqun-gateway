@@ -1626,5 +1626,19 @@
   "Start again": "เริ่มใหม่",
   "Closed the browser tab, or it never opened? Start the sign-in again.": "ปิดแท็บเบราว์เซอร์ไปแล้ว หรือแท็บไม่เปิดขึ้นมา? เริ่มการลงชื่อเข้าใช้ใหม่",
   "Signing in": "กำลังลงชื่อเข้าใช้",
-  "Accept suggestion": "ใช้คำแนะนำ"
+  "Accept suggestion": "ใช้คำแนะนำ",
+  "Switch agent with context": "สลับเอเจนต์พร้อมบริบท",
+  "Session handoff": "ส่งต่อเซสชัน",
+  "Handing off…": "กำลังส่งต่อ…",
+  "Handoff failed": "ส่งต่อเซสชันไม่สำเร็จ",
+  "Search files": "ค้นหาไฟล์",
+  "No matching files": "ไม่พบไฟล์ที่ตรงกัน",
+  "Previous page": "ก่อนหน้า",
+  "Next page": "ถัดไป",
+  "Handoff context": "บริบทการส่งต่อ",
+  "File changes": "ไฟล์ที่เปลี่ยนแปลง",
+  "Referenced files": "ไฟล์อ้างอิง",
+  "Conversation context": "บริบทการสนทนา",
+  "Open source session": "เปิดเซสชันต้นทาง",
+  "Modified": "แก้ไขแล้ว"
 }

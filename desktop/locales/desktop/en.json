@@ -1626,5 +1626,19 @@
   "Start again": "Start again",
   "Closed the browser tab, or it never opened? Start the sign-in again.": "Closed the browser tab, or it never opened? Start the sign-in again.",
   "Signing in": "Signing in",
-  "Accept suggestion": "Accept suggestion"
+  "Accept suggestion": "Accept suggestion",
+  "Switch agent with context": "Switch agent with context",
+  "Session handoff": "Session handoff",
+  "Handing off…": "Handing off…",
+  "Handoff failed": "Handoff failed",
+  "Search files": "Search files",
+  "No matching files": "No matching files",
+  "Previous page": "Prev",
+  "Next page": "Next",
+  "Handoff context": "Handoff context",
+  "File changes": "File changes",
+  "Referenced files": "Referenced files",
+  "Conversation context": "Conversation context",
+  "Open source session": "Open source session",
+  "Modified": "Modified"
 }

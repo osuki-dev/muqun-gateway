@@ -95,6 +95,10 @@ pub(super) async fn start(
         || !valid_name(&request.client_ref)
         || crate::orchestration::kernel::store::is_reserved_ref(&request.client_ref)
         || (!picks_lead && !valid_name(&request.coordinator))
+        || request
+            .preferred_coordinator
+            .as_deref()
+            .is_some_and(|v| !valid_name(v))
         || request.model.as_deref().is_some_and(|v| !valid_name(v))
         || request.variant.as_deref().is_some_and(|v| !valid_name(v))
         || request.asid.as_deref().is_some_and(|v| !valid_name(v))
@@ -954,6 +958,43 @@ async fn pick_lead(state: &AppState, request: &Start) -> ApiResult<(ReviewerSpec
         // No attached agent owns the session: it may well have messages, so
         // it is not moved to another agent.
         return Err(lead_unavailable());
+    }
+    if let Some(preferred_agent) = request
+        .preferred_coordinator
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+    {
+        let pool_match = request
+            .shepherd_pool
+            .iter()
+            .find(|spec| spec.agent.eq_ignore_ascii_case(preferred_agent));
+        let preferred = if request.model.is_some() || request.variant.is_some() {
+            ReviewerSpec {
+                agent: preferred_agent.to_owned(),
+                model: request
+                    .model
+                    .clone()
+                    .or_else(|| pool_match.and_then(|spec| spec.model.clone())),
+                variant: request.variant.clone(),
+                machine: request
+                    .machine
+                    .clone()
+                    .or_else(|| pool_match.and_then(|spec| spec.machine.clone())),
+            }
+        } else if let Some(spec) = pool_match {
+            spec.clone()
+        } else {
+            ReviewerSpec {
+                agent: preferred_agent.to_owned(),
+                model: None,
+                variant: None,
+                machine: request.machine.clone(),
+            }
+        };
+        if check_candidate_quota(state, &preferred, true).await.is_ok() {
+            return Ok((preferred, false));
+        }
     }
     for spec in &request.shepherd_pool {
         if check_candidate_quota(state, spec, true).await.is_ok() {

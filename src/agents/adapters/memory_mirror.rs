@@ -756,6 +756,60 @@ impl MemoryMirror {
         Some(event)
     }
 
+    /// Append a Gateway-authored system notice row at the tail of `asid`'s
+    /// live timeline and broadcast it immediately to active subscribers.
+    pub(crate) async fn present_system_notice(
+        &self,
+        asid: &AgentSessionId,
+        description: &str,
+        text: &str,
+    ) -> AgentDomainEvent {
+        let now = now_ms();
+        let mut sessions = self.sessions.write().await;
+        let state = Self::entry(
+            &self.agent_id,
+            &mut sessions,
+            asid,
+            AgentSessionStatus::Idle,
+        );
+        let anchor = state
+            .timeline
+            .ordered()
+            .rev()
+            .find(|row| !row.id.starts_with("presented:") && !row.id.starts_with("notice:"))
+            .map(|row| row.message_id.clone())
+            .unwrap_or_default();
+        let seq = state.next_seq();
+        let id = format!("notice:{}", uuid::Uuid::new_v4());
+        let message_id = format!("{anchor}~notice:{seq:020}");
+        let item = TimelineItem {
+            id,
+            message_id,
+            role: TimelineRole::System,
+            part: AgentPart::System {
+                text: text.into(),
+                description: (!description.is_empty()).then(|| description.into()),
+            },
+            seq,
+            updated_ms: now,
+            ordinal: 0,
+            attachments: None,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        };
+        state.insert_item(item.clone());
+        let event = AgentDomainEvent::TimelineUpsert {
+            asid: asid.clone(),
+            items: vec![item],
+            groups: Vec::new(),
+            seq,
+        };
+        state.push_event(event.clone());
+        self.publish_presented(&event);
+        event
+    }
+
     /// Fence previously visible rows out of attribution for a busy submit.
     pub(crate) async fn held_prompt_boundary(
         &self,

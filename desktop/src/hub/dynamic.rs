@@ -485,6 +485,23 @@ impl SessionHub for DynamicHub {
         Box::pin(async move { active.send(asid, text, attachments, delivery).await })
     }
 
+    fn handoff_session<'a>(
+        &'a self,
+        source: &'a AgentSessionId,
+        target: super::HandoffTarget,
+        text: &'a str,
+        attachments: &'a [String],
+        delivery: Option<&'a str>,
+        computer_ids: &'a [String],
+    ) -> HubFuture<'a, super::HandoffReceipt> {
+        let active = self.active();
+        Box::pin(async move {
+            active
+                .handoff_session(source, target, text, attachments, delivery, computer_ids)
+                .await
+        })
+    }
+
     fn send_with_computers<'a>(
         &'a self,
         asid: &'a AgentSessionId,
@@ -510,6 +527,22 @@ impl SessionHub for DynamicHub {
     ) -> HubFuture<'a, Vec<serde_json::Value>> {
         let active = self.active();
         Box::pin(async move { active.find_files(agent, directory, query, limit).await })
+    }
+
+    fn find_files_page<'a>(
+        &'a self,
+        agent: &'a str,
+        directory: &'a str,
+        query: &'a str,
+        offset: usize,
+        limit: usize,
+    ) -> HubFuture<'a, Vec<serde_json::Value>> {
+        let active = self.active();
+        Box::pin(async move {
+            active
+                .find_files_page(agent, directory, query, offset, limit)
+                .await
+        })
     }
 
     fn catalog<'a>(

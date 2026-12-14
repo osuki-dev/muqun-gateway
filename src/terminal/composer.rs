@@ -1029,6 +1029,7 @@ pub fn descriptor(agent: Option<&str>, _root: Option<&Path>) -> Option<Value> {
 
 pub const FILE_SEARCH_DEFAULT_LIMIT: usize = 20;
 pub const FILE_SEARCH_MAX_LIMIT: usize = 50;
+pub const FILE_SEARCH_MAX_OFFSET: usize = 1000;
 /// Deeper than the asset scan -- a mention names a source file, which lives
 /// further down than an artifact -- but still bounded, and still budgeted by
 /// entries so a monorepo cannot turn one request into a full crawl.
@@ -1054,6 +1055,12 @@ pub struct FileHit {
 /// An empty query is not an error: it answers with the shallowest files in the
 /// root, which is what an `@` with nothing typed after it should show.
 pub fn search_files(root: &Path, query: &str, limit: usize) -> Vec<FileHit> {
+    search_files_page(root, query, 0, limit)
+}
+
+/// Paginated fuzzy path search inside one workspace root.
+pub fn search_files_page(root: &Path, query: &str, offset: usize, limit: usize) -> Vec<FileHit> {
+    let offset = offset.min(FILE_SEARCH_MAX_OFFSET);
     let limit = limit.clamp(1, FILE_SEARCH_MAX_LIMIT);
     let needle = query.trim().to_ascii_lowercase();
     let mut scored: Vec<(i32, String, String)> = Vec::new();
@@ -1113,6 +1120,7 @@ pub fn search_files(root: &Path, query: &str, limit: usize) -> Vec<FileHit> {
     });
     scored
         .into_iter()
+        .skip(offset)
         .take(limit)
         .map(|(_, path, name)| FileHit {
             kind: kind_for_name(&name),

@@ -263,6 +263,8 @@ pub struct AgentVcsDiffQuery {
 pub struct AgentFilesQuery {
     pub agent_id: Option<String>,
     pub query: Option<String>,
+    #[serde(default)]
+    pub offset: Option<usize>,
     pub limit: Option<usize>,
     pub directory: Option<String>,
 }
@@ -616,6 +618,10 @@ pub fn mount(router: Router<AppState>) -> Router<AppState> {
             post(send_agent_prompt_global).layer(large_body()),
         )
         .route(
+            "/api/agent-sessions/{asid}/handoff",
+            post(handoff_agent_session_global).layer(large_body()),
+        )
+        .route(
             "/api/agent-sessions/{asid}/interrupt",
             post(interrupt_agent_session_global),
         )
@@ -728,6 +734,10 @@ pub fn mount(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/sessions/{session_id}/agent-sessions/{asid}/prompt",
             post(send_agent_prompt_legacy).layer(large_body()),
+        )
+        .route(
+            "/api/sessions/{session_id}/agent-sessions/{asid}/handoff",
+            post(handoff_agent_session_legacy).layer(large_body()),
         )
         .route(
             "/api/sessions/{session_id}/agent-sessions/{asid}/interrupt",
@@ -1904,11 +1914,14 @@ async fn do_find_agent_files(
     state: &AppState,
     scope: FileSearchScope<'_>,
     query: &str,
+    offset: usize,
     limit: usize,
     directory: Option<&str>,
     headers: &HeaderMap,
 ) -> ApiResult<Json<Value>> {
     require_device(state, headers)?;
+    let offset = offset.min(crate::composer::FILE_SEARCH_MAX_OFFSET);
+    let limit = limit.clamp(1, crate::composer::FILE_SEARCH_MAX_LIMIT);
 
     let (manager, directory) = match scope {
         FileSearchScope::Session(asid) => {
@@ -1947,7 +1960,12 @@ async fn do_find_agent_files(
     let directory = directory.as_deref();
     require_directory(directory)?;
 
-    let agent_files = match manager.agent().find_files(query, limit, directory).await {
+    let fetch_total = offset.saturating_add(limit);
+    let agent_files = match manager
+        .agent()
+        .find_files(query, fetch_total, directory)
+        .await
+    {
         Ok(files) => Some(files),
         Err(crate::agents::ports::AgentError::Unsupported(_)) => None,
         Err(err) => return Err(agent_error(err)),
@@ -1956,6 +1974,8 @@ async fn do_find_agent_files(
     let hits: Vec<Value> = if let Some(files) = agent_files {
         files
             .iter()
+            .skip(offset)
+            .take(limit)
             .filter_map(|f| {
                 let path = f.get("path").and_then(Value::as_str)?;
                 let name = std::path::Path::new(path)
@@ -1980,7 +2000,7 @@ async fn do_find_agent_files(
             let root = canonical.unwrap_or(root);
             let needle = query.to_string();
             tokio::task::spawn_blocking(move || {
-                crate::composer::search_files(&root, &needle, limit)
+                crate::composer::search_files_page(&root, &needle, offset, limit)
             })
             .await
             .unwrap_or_default()
@@ -2100,6 +2120,237 @@ async fn do_send_agent_prompt(
         .await;
 
     let mut accepted = json!({ "submitted": true });
+    if let Some(client_ref) = body.client_ref {
+        accepted["client_ref"] = json!(client_ref);
+    }
+    Ok(Json(content_envelope(accepted)))
+}
+
+async fn do_handoff_agent_session(
+    state: &AppState,
+    asid: &str,
+    body: super::handoff::HandoffSessionBody,
+    headers: &HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let caller = crate::platform::http::require_device_or_peer(state, headers)?;
+    if caller.kind == crate::DeviceKind::Gateway {
+        return Err(crate::platform::http::peer_forbidden());
+    }
+
+    let has_attachments = body
+        .attachments
+        .as_ref()
+        .is_some_and(|items| !items.is_empty());
+    if !has_attachments || !body.text.is_empty() {
+        validate_text(&body.text)?;
+    }
+
+    if body.client_ref.as_ref().is_some_and(|value| {
+        value.is_empty()
+            || value.len() > 128
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    }) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {
+                "code": "invalid_client_ref",
+                "message": "client_ref must be 1 to 128 of A-Z, a-z, 0-9, - and _",
+                "delivery": "not_sent"
+            }})),
+        ));
+    }
+
+    let target_asid = body
+        .target_asid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let target_agent_id = body
+        .target_agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if target_asid.is_some() == target_agent_id.is_some() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_handoff_target",
+            "Specify exactly one of target_asid or target_agent_id",
+        ));
+    }
+    if target_asid == Some(asid) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_handoff_target",
+            "Cannot hand off a session to itself",
+        ));
+    }
+
+    let source_manager = session_manager_or_err(state, asid).await?;
+    let source_sid = AgentSessionId(asid.to_owned());
+    let (source_info, source_timeline) =
+        match source_manager.sessions().get_snapshot(&source_sid).await {
+            Ok(snap) => (snap.info, snap.timeline),
+            Err(_) => (
+                source_manager
+                    .sessions()
+                    .get_session(asid)
+                    .await
+                    .map_err(agent_error)?,
+                Vec::new(),
+            ),
+        };
+    let handoff_context = super::handoff::build_handoff_context(&source_info, &source_timeline);
+
+    let (target_manager, mut target_info, created) = if let Some(dst_asid) = target_asid {
+        let mgr = session_manager_or_err(state, dst_asid).await?;
+        let info = mgr
+            .sessions()
+            .get_session(dst_asid)
+            .await
+            .map_err(agent_error)?;
+        (mgr, info, false)
+    } else {
+        let dst_agent = target_agent_id.expect("checked above");
+        let mgr = agent_manager_or_err(state, dst_agent).await?;
+        let inherited_auto_approve = match body.auto_approve {
+            Some(flag) => flag,
+            None => source_manager
+                .agent()
+                .auto_approve(asid)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(false),
+        };
+        refuse_remote_elevation(
+            state,
+            headers,
+            inherited_auto_approve
+                || body.mode.as_deref().is_some_and(|mode| {
+                    crate::agents::auto_approve::is_elevating(mgr.agent().kind(), mode)
+                }),
+        )?;
+        let dir_raw = body
+            .directory
+            .as_deref()
+            .or(source_info.directory.as_deref());
+        let validated_dir = validate_session_directory(dir_raw)?;
+        let info = mgr
+            .sessions()
+            .create_session_with_auto_approve(
+                validated_dir.as_deref(),
+                body.model.as_ref(),
+                body.mode.as_deref(),
+                inherited_auto_approve,
+            )
+            .await
+            .map_err(|e| api_error(StatusCode::BAD_GATEWAY, "agent_error", &e.to_string()))?;
+        state
+            .agent_runtime
+            .record_session_route(&info.asid.0, mgr.agent().kind())
+            .await;
+        super::session_defaults::after_create(
+            &state.db,
+            &mgr,
+            &info.asid.0,
+            validated_dir.as_deref(),
+            body.model.as_ref(),
+            body.mode.as_deref(),
+        )
+        .await;
+        (mgr, info, true)
+    };
+
+    let comp_context = super::computer_context::context(state, &body.computer_ids)
+        .await
+        .map_err(super::computer_context::ComputerContextError::before_dispatch)?;
+    if comp_context.is_some() {
+        super::computer_context::prepare(
+            state,
+            target_manager.agent().as_ref(),
+            &target_info.asid.0,
+            target_info.directory.as_deref(),
+        )
+        .await
+        .map_err(super::computer_context::ComputerContextError::before_dispatch)?;
+    }
+
+    let wire_text = super::handoff::format_handoff_wire_prompt(
+        &body.text,
+        handoff_context.as_deref(),
+        comp_context.as_deref(),
+    );
+    let display_text = if body.text.trim().is_empty() {
+        format!("Continue from {}", source_info.title.trim())
+    } else {
+        body.text.clone()
+    };
+    let attachments = body.attachments.as_deref().unwrap_or(&[]);
+    let target_sid = target_info.asid.clone();
+    let held_since = target_manager
+        .mirror()
+        .held_prompt_boundary(&target_sid, body.delivery.as_deref())
+        .await;
+    let prompted = state.tasks.person_prompted(&target_sid.0);
+    let native_message_id = target_manager
+        .prompts()
+        .send_with_receipt(
+            &target_sid,
+            &wire_text,
+            &display_text,
+            attachments,
+            body.delivery.as_deref(),
+        )
+        .await
+        .inspect_err(|_| state.tasks.person_prompt_failed(&target_sid.0, prompted))
+        .map_err(|e| match e {
+            super::ports::agent::AgentError::InvalidRequest(_)
+            | super::ports::agent::AgentError::TerminalInteraction(_)
+            | super::ports::agent::AgentError::OpenRequired(_) => agent_error(e),
+            _ => api_error(StatusCode::BAD_GATEWAY, "agent_error", &e.to_string()),
+        })?;
+
+    let origin = super::domain::MessageOrigin {
+        device_id: caller.device_id,
+        name: caller.name,
+    };
+    target_manager
+        .mirror()
+        .present_user_prompt(
+            &target_sid,
+            &display_text,
+            origin,
+            native_message_id.as_deref(),
+            held_since,
+        )
+        .await;
+
+    if let Ok(refreshed) = target_manager.sessions().get_session(&target_sid.0).await {
+        target_info = refreshed;
+    }
+
+    let notice =
+        super::handoff::format_outgoing_handoff_notice(&target_info, created, &display_text);
+    source_manager
+        .mirror()
+        .present_system_notice(
+            &source_sid,
+            super::handoff::HANDOFF_NOTICE_DESCRIPTION,
+            &notice,
+        )
+        .await;
+
+    let mut accepted = json!({
+        "submitted": true,
+        "created": created,
+        "source_asid": asid,
+        "target_asid": target_info.asid.0,
+        "target_agent_id": target_info.agent_id,
+        "target_session": target_info,
+    });
     if let Some(client_ref) = body.client_ref {
         accepted["client_ref"] = json!(client_ref);
     }
@@ -3015,6 +3266,7 @@ async fn find_agent_files_root_global(
         &state,
         FileSearchScope::Agent(query.agent_id.as_deref()),
         query.query.as_deref().unwrap_or(""),
+        query.offset.unwrap_or(0),
         query.limit.unwrap_or(20),
         query.directory.as_deref(),
         &headers,
@@ -3032,6 +3284,7 @@ async fn find_agent_files_global(
         &state,
         FileSearchScope::Session(&asid),
         query.query.as_deref().unwrap_or(""),
+        query.offset.unwrap_or(0),
         query.limit.unwrap_or(20),
         query.directory.as_deref(),
         &headers,
@@ -3046,6 +3299,15 @@ async fn send_agent_prompt_global(
     Json(body): Json<SendAgentPromptBody>,
 ) -> ApiResult<Json<Value>> {
     do_send_agent_prompt(&state, &asid, body, &headers).await
+}
+
+async fn handoff_agent_session_global(
+    State(state): State<AppState>,
+    Path(asid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<super::handoff::HandoffSessionBody>,
+) -> ApiResult<Json<Value>> {
+    do_handoff_agent_session(&state, &asid, body, &headers).await
 }
 
 async fn interrupt_agent_session_global(
@@ -3182,6 +3444,7 @@ async fn find_agent_files_root_legacy(
         &state,
         FileSearchScope::Agent(query.agent_id.as_deref()),
         query.query.as_deref().unwrap_or(""),
+        query.offset.unwrap_or(0),
         query.limit.unwrap_or(20),
         query.directory.as_deref(),
         &headers,
@@ -3199,6 +3462,7 @@ async fn find_agent_files_legacy(
         &state,
         FileSearchScope::Session(&asid),
         query.query.as_deref().unwrap_or(""),
+        query.offset.unwrap_or(0),
         query.limit.unwrap_or(20),
         query.directory.as_deref(),
         &headers,
@@ -3213,6 +3477,15 @@ async fn send_agent_prompt_legacy(
     Json(body): Json<SendAgentPromptBody>,
 ) -> ApiResult<Json<Value>> {
     do_send_agent_prompt(&state, &asid, body, &headers).await
+}
+
+async fn handoff_agent_session_legacy(
+    State(state): State<AppState>,
+    Path((_session_id, asid)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<super::handoff::HandoffSessionBody>,
+) -> ApiResult<Json<Value>> {
+    do_handoff_agent_session(&state, &asid, body, &headers).await
 }
 
 async fn interrupt_agent_session_legacy(
@@ -6920,6 +7193,7 @@ mod tests {
             &state,
             FileSearchScope::Session("selected"),
             "name",
+            0,
             10,
             Some("/wrong-project"),
             &device_headers(),
@@ -6939,6 +7213,7 @@ mod tests {
             &state,
             FileSearchScope::Agent(Some("codex")),
             "name",
+            0,
             10,
             Some(directory.as_path().to_str().unwrap()),
             &device_headers(),
@@ -6966,6 +7241,7 @@ mod tests {
             &state,
             FileSearchScope::Agent(None),
             "x",
+            0,
             10,
             Some("~/muqun-no-such-dir-for-tests"),
             &device_headers(),
@@ -6988,6 +7264,7 @@ mod tests {
             &state,
             FileSearchScope::Agent(None),
             "x",
+            0,
             10,
             Some("~"),
             &device_headers(),
@@ -7000,6 +7277,7 @@ mod tests {
     async fn find_files_falls_back_to_workspace_scan_when_agent_unsupported() {
         let directory = crate::test_support::asset_test_dir("agent-file-fallback");
         std::fs::write(directory.join("hello_remote.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(directory.join("alpha_remote.rs"), "fn alpha() {}\n").unwrap();
         let mut agent = FakeAgent::new("claude");
         agent.unsupported_find_files = true;
         let state = state_with(vec![agent]).await;
@@ -7007,6 +7285,7 @@ mod tests {
             &state,
             FileSearchScope::Agent(Some("claude")),
             "",
+            0,
             20,
             Some(directory.as_path().to_str().unwrap()),
             &device_headers(),
@@ -7020,11 +7299,26 @@ mod tests {
                 .any(|f| f.get("path").and_then(Value::as_str) == Some("hello_remote.rs")),
             "expected workspace fallback to return hello_remote.rs, got {files:?}"
         );
+        let Json(page2) = do_find_agent_files(
+            &state,
+            FileSearchScope::Agent(Some("claude")),
+            "",
+            1,
+            1,
+            Some(directory.as_path().to_str().unwrap()),
+            &device_headers(),
+        )
+        .await
+        .expect("paginated workspace fallback should return second hit");
+        let page2_files = page2["data"].as_array().unwrap();
+        assert_eq!(page2_files.len(), 1);
+        assert_ne!(page2_files[0]["path"], files[0]["path"]);
         // Non-scannable roots like `/` must never fall back to walking the host filesystem.
         let Json(root_body) = do_find_agent_files(
             &state,
             FileSearchScope::Agent(Some("claude")),
             "",
+            0,
             20,
             Some("/"),
             &device_headers(),

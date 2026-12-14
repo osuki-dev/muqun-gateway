@@ -46,7 +46,8 @@ pub use platform::manage::{
 /// Desktop falls back here when the agent has no `find_files` (ACP/Cursor).
 pub mod filesearch {
     pub use crate::terminal::composer::{
-        kind_for_name, search_files, FileHit, FILE_SEARCH_DEFAULT_LIMIT, FILE_SEARCH_MAX_LIMIT,
+        kind_for_name, search_files, search_files_page, FileHit, FILE_SEARCH_DEFAULT_LIMIT,
+        FILE_SEARCH_MAX_LIMIT, FILE_SEARCH_MAX_OFFSET,
     };
 }
 pub(crate) use platform::setup::*;

@@ -56,6 +56,7 @@ pub fn submit_start(s: &mut UiState) {
         s.start_agent.clone(),
         s.start_worktree && s.current_computer() == "local",
     );
+    let explicit_lead = s.start_agent_explicit || s.start_model_explicit || s.start_model.is_some();
     let (mut model, mode) = (
         s.start_model.clone().or_else(|| {
             mao_active
@@ -92,7 +93,11 @@ pub fn submit_start(s: &mut UiState) {
         Vec::new()
     };
     let is_prompt = matches!(&deliver, crate::model::compose::Deliver::Prompt(_));
-    if mao_active && is_prompt {
+    if mao_active
+        && is_prompt
+        && (!explicit_lead
+            || super::orchestration::is_start_candidate_exhausted(s, &agent, model.as_ref()))
+    {
         if let Some(promoted) =
             super::orchestration::resolve_shepherd_lead_for_new_start(s, &agent, model.as_ref())
         {
@@ -143,7 +148,7 @@ pub fn submit_start(s: &mut UiState) {
     let gateway_mao = mao_active
         && !worktree
         && is_prompt
-        && super::orchestration::dispatch_gateway_start_with_computers(
+        && super::orchestration::dispatch_gateway_start_from_home(
             s,
             &pending_asid,
             token,
@@ -152,9 +157,9 @@ pub fn submit_start(s: &mut UiState) {
             &agent,
             model.as_ref(),
             mode.as_deref(),
-            None,
             &attachments,
             &computer_ids,
+            explicit_lead,
         );
     s.pending_start = Some((pending_asid.clone(), token));
     s.tiles_restored = true;
@@ -206,7 +211,9 @@ pub(super) fn pick_agent(s: &mut UiState, id: String) {
     s.completions.clear();
     s.send(Command::LoadProjects { agent: id.clone() });
     s.start_agent = id;
+    s.start_agent_explicit = true;
     s.start_model = None;
+    s.start_model_explicit = false;
     s.start_mode = None;
     s.start_catalog = None;
     s.menu = None;
@@ -224,6 +231,7 @@ pub(super) fn pick_folder_path(s: &mut UiState, path: String) {
     s.start_cwd = rune::TextEdit::new(resolved);
     s.completions.clear();
     s.start_model = None;
+    s.start_model_explicit = false;
     s.start_mode = None;
     s.start_catalog = None;
     s.refresh_start_catalog();
@@ -722,21 +730,39 @@ fn start_branch(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
     })
 }
 
+/// Effective model currently displayed on Home (`Slot::Start`), matching
+/// `start_pills`, inline effort chips, and `StartEffort`.
+pub(super) fn effective_start_model(
+    s: &UiState,
+) -> Option<muqun_gateway::agents::domain::ModelRef> {
+    if let Some(explicit) = s.start_model.as_ref() {
+        return Some(explicit.clone());
+    }
+    if super::orchestration::is_start_enabled(s) {
+        if let Some(shepherd) = super::orchestration::shepherd_model_for_agent(s, &s.start_agent) {
+            return Some(shepherd.clone());
+        }
+    }
+    let view = s.start_catalog.as_deref()?;
+    view.catalog.defaults.model.clone().or_else(|| {
+        view.catalog.models.iter().find(|m| m.enabled).map(|m| {
+            muqun_gateway::agents::domain::ModelRef {
+                provider_id: m.provider_id.clone(),
+                model_id: m.id.clone(),
+                variant: None,
+            }
+        })
+    })
+}
+
 /// Model and mode for the session about to start.
 fn start_pills(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
     let language = s.cfg.general.language;
     let view = s.start_catalog.as_deref();
     let models = view.map(catalog_models).unwrap_or_default();
     let defaults = view.map(|v| &v.catalog.defaults);
-    let picked = s
-        .start_model
-        .as_ref()
-        .or_else(|| {
-            super::orchestration::is_start_enabled(s)
-                .then(|| super::orchestration::shepherd_model_for_agent(s, &s.start_agent))
-                .flatten()
-        })
-        .or_else(|| defaults.and_then(|d| d.model.as_ref()));
+    let picked_owned = effective_start_model(s);
+    let picked = picked_owned.as_ref();
     let mut line = row().key("start-pills").gap(8.0).center_y();
     let mut any = false;
     if view.is_none() && s.start_catalog_failed {
@@ -782,13 +808,10 @@ fn start_pills(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
             picked,
             |s: &mut UiState, provider_id: String, model_id: String| {
                 s.menu = None;
-                let current = s
-                    .start_model
-                    .as_ref()
-                    .or_else(|| s.start_catalog.as_ref()?.catalog.defaults.model.as_ref());
+                let current = effective_start_model(s);
                 let chosen = composer::choose_model(
                     s.start_catalog.as_deref(),
-                    current,
+                    current.as_ref(),
                     provider_id,
                     model_id,
                 );
@@ -799,6 +822,7 @@ fn start_pills(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
                     });
                 }
                 s.start_model = Some(chosen);
+                s.start_model_explicit = true;
             },
         ));
         if let Some(variants) = selected

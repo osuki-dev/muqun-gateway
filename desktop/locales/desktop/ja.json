@@ -1626,5 +1626,19 @@
   "Start again": "やり直す",
   "Closed the browser tab, or it never opened? Start the sign-in again.": "ブラウザのタブを閉じた、または開かなかった場合は、サインインをやり直してください。",
   "Signing in": "サインイン中",
-  "Accept suggestion": "提案を入力"
+  "Accept suggestion": "提案を入力",
+  "Switch agent with context": "文脈を引き継いでエージェントを切り替え",
+  "Session handoff": "セッション引き継ぎ",
+  "Handing off…": "引き継ぎ中…",
+  "Handoff failed": "セッションの引き継ぎに失敗しました",
+  "Search files": "ファイルを検索",
+  "No matching files": "一致するファイルがありません",
+  "Previous page": "前へ",
+  "Next page": "次へ",
+  "Handoff context": "引き継ぎコンテキスト",
+  "File changes": "変更ファイル",
+  "Referenced files": "参照ファイル",
+  "Conversation context": "会話コンテキスト",
+  "Open source session": "元のセッションを開く",
+  "Modified": "変更済み"
 }

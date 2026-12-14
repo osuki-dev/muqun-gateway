@@ -95,6 +95,9 @@ fn words(text: &str) -> &str {
     let body = body
         .split_once("\n\nAvailable agents in your pool:")
         .map_or(body, |(head, _)| head.trim());
+    let body = body
+        .split_once("<handoff_context>")
+        .map_or(body, |(head, _)| head.trim());
     if body.starts_with("Implement and verify the user goal carefully.") {
         if let Some((_, goal)) = body.rsplit_once("\nUser goal:\n") {
             return goal.trim();
@@ -270,6 +273,24 @@ impl UiState {
             }
         }
         true
+    }
+
+    /// Drop a provisional outgoing echo once a cross-session/cross-agent handoff
+    /// succeeds (the source session renders the authoritative handoff card, and
+    /// the prompt belongs to the target session).
+    pub fn drop_handoff_echo(&mut self, token: u64) {
+        self.pending_submit.take_if(|(p, _)| *p == token);
+        for data in self.computer_data.values_mut() {
+            data.pending_submit.take_if(|(p, _)| *p == token);
+        }
+        self.echo_tokens.remove(&token);
+        for echoes in self.echoes.values_mut() {
+            if let Some(index) = echoes.iter().position(|e| e.token == token) {
+                echoes.remove(index);
+                self.echo_rev += 1;
+                break;
+            }
+        }
     }
 
     /// Hand the preview to the editable queue item as soon as it appears.

@@ -71,6 +71,8 @@ struct Start {
     goal: String,
     cwd: String,
     coordinator: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preferred_coordinator: Option<String>,
     model: Option<String>,
     variant: Option<String>,
     #[serde(default)]

@@ -1718,6 +1718,61 @@ impl SessionHub for RemoteHub {
         })
     }
 
+    fn handoff_session<'a>(
+        &'a self,
+        source: &'a AgentSessionId,
+        target: super::HandoffTarget,
+        text: &'a str,
+        attachments: &'a [String],
+        delivery: Option<&'a str>,
+        computer_ids: &'a [String],
+    ) -> HubFuture<'a, super::HandoffReceipt> {
+        Box::pin(async move {
+            if !self
+                .has_capability(muqun_gateway::agents::handoff::CAPABILITY)
+                .await?
+            {
+                return Err(HubError::Agent(AgentError::Unsupported(
+                    "Update Gateway to hand off work across sessions or agents.".into(),
+                )));
+            }
+            let mut body = json!({ "text": text });
+            match target {
+                super::HandoffTarget::Session(dst) => {
+                    body["target_asid"] = json!(dst.0);
+                }
+                super::HandoffTarget::Agent {
+                    agent_id,
+                    directory,
+                } => {
+                    body["target_agent_id"] = json!(agent_id);
+                    if let Some(dir) = directory {
+                        body["directory"] = json!(dir);
+                    }
+                }
+            }
+            if !attachments.is_empty() {
+                body["attachments"] = json!(attachments);
+            }
+            if let Some(delivery) = delivery {
+                body["delivery"] = json!(delivery);
+            }
+            if !computer_ids.is_empty() {
+                if !self.has_capability(COMPUTER_CONTEXT_CAPABILITY).await? {
+                    return Err(HubError::Agent(AgentError::Unsupported(
+                        "Update Gateway to use computer references in this conversation.".into(),
+                    )));
+                }
+                body["computer_ids"] = json!(computer_ids);
+            }
+            let mut json = self
+                .session_call(Method::POST, source, &["handoff"], &[], Some(body))
+                .await?;
+            let data = json.get_mut("data").map(Value::take).unwrap_or(json);
+            decode(data)
+        })
+    }
+
     fn find_files<'a>(
         &'a self,
         agent: &'a str,
@@ -1725,11 +1780,23 @@ impl SessionHub for RemoteHub {
         query: &'a str,
         limit: usize,
     ) -> HubFuture<'a, Vec<Value>> {
+        self.find_files_page(agent, directory, query, 0, limit)
+    }
+
+    fn find_files_page<'a>(
+        &'a self,
+        agent: &'a str,
+        directory: &'a str,
+        query: &'a str,
+        offset: usize,
+        limit: usize,
+    ) -> HubFuture<'a, Vec<Value>> {
         Box::pin(async move {
             let trimmed = directory.trim();
             if trimmed.is_empty() || !is_remote_or_local_absolute(trimmed) {
                 return Ok(Vec::new());
             }
+            let offset_str = offset.to_string();
             let limit_str = limit.to_string();
             let mut found: Result<Vec<Value>, HubError> = self
                 .data(
@@ -1739,6 +1806,7 @@ impl SessionHub for RemoteHub {
                         ("agent_id", agent),
                         ("directory", trimmed),
                         ("query", query),
+                        ("offset", &offset_str),
                         ("limit", &limit_str),
                     ],
                     None,
@@ -1752,6 +1820,7 @@ impl SessionHub for RemoteHub {
                         &[
                             ("directory", trimmed),
                             ("query", query),
+                            ("offset", &offset_str),
                             ("limit", &limit_str),
                         ],
                         None,
@@ -1770,8 +1839,11 @@ impl SessionHub for RemoteHub {
                     })
                     .collect()),
                 Ok(_) => {
-                    if self.targets_local_machine() && Path::new(trimmed).is_dir() {
-                        Ok(crate::platform::filesearch::find_files(trimmed, query, limit).await)
+                    if offset == 0 && self.targets_local_machine() && Path::new(trimmed).is_dir() {
+                        Ok(
+                            crate::platform::filesearch::find_files_page(trimmed, query, 0, limit)
+                                .await,
+                        )
                     } else {
                         Ok(Vec::new())
                     }
@@ -1779,7 +1851,10 @@ impl SessionHub for RemoteHub {
                 Err(err) => {
                     if self.targets_local_machine() && Path::new(trimmed).is_dir() {
                         tracing::debug!(agent, %err, "gateway find_files; local fallback");
-                        Ok(crate::platform::filesearch::find_files(trimmed, query, limit).await)
+                        Ok(crate::platform::filesearch::find_files_page(
+                            trimmed, query, offset, limit,
+                        )
+                        .await)
                     } else {
                         tracing::debug!(agent, %err, "remote gateway find_files failed");
                         Ok(Vec::new())

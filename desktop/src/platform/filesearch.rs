@@ -8,15 +8,27 @@ use serde_json::{json, Value};
 
 /// Hits shaped like the agent's `{path, type}` objects, paths relative to
 /// `directory`. Runs on a blocking pool: the walk is sync and IO-bound.
+#[cfg(test)]
 pub async fn find_files(directory: &str, query: &str, limit: usize) -> Vec<Value> {
+    find_files_page(directory, query, 0, limit).await
+}
+
+pub async fn find_files_page(
+    directory: &str,
+    query: &str,
+    offset: usize,
+    limit: usize,
+) -> Vec<Value> {
     let root = PathBuf::from(directory);
     if !root.is_absolute() || !root.is_dir() {
         return Vec::new();
     }
     let needle = query.to_string();
-    let hits = tokio::task::spawn_blocking(move || filesearch::search_files(&root, &needle, limit))
-        .await
-        .unwrap_or_default();
+    let hits = tokio::task::spawn_blocking(move || {
+        filesearch::search_files_page(&root, &needle, offset, limit)
+    })
+    .await
+    .unwrap_or_default();
     hits.into_iter()
         .map(|hit| {
             json!({

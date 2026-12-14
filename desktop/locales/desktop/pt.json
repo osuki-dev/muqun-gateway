@@ -1626,5 +1626,19 @@
   "Start again": "Recomeçar",
   "Closed the browser tab, or it never opened? Start the sign-in again.": "Fechou o separador do navegador ou ele não abriu? Recomece o início de sessão.",
   "Signing in": "Entrando",
-  "Accept suggestion": "Inserir sugestão"
+  "Accept suggestion": "Inserir sugestão",
+  "Switch agent with context": "Trocar de agente com contexto",
+  "Session handoff": "Transferência de sessão",
+  "Handing off…": "Transferindo…",
+  "Handoff failed": "Falha na transferência de sessão",
+  "Search files": "Pesquisar arquivos",
+  "No matching files": "Nenhum arquivo correspondente",
+  "Previous page": "Ant.",
+  "Next page": "Próx.",
+  "Handoff context": "Contexto de transferência",
+  "File changes": "Alterações de arquivos",
+  "Referenced files": "Arquivos referenciados",
+  "Conversation context": "Contexto da conversa",
+  "Open source session": "Abrir sessão de origem",
+  "Modified": "Modificado"
 }

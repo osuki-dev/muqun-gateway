@@ -20,8 +20,6 @@ use crate::hub::{CatalogView, HubError, PeerMention, SessionHub};
 
 /// The quiet period before a typed `@word` is searched (the App's 200 ms).
 pub const FILE_DEBOUNCE: Duration = Duration::from_millis(200);
-/// The gateway's own default page.
-pub const FILE_LIMIT: usize = 20;
 /// An attachment is read whole before it is sniffed and stored; the gateway's
 /// ceiling for video, the largest it accepts.
 const MAX_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
@@ -360,6 +358,9 @@ pub enum ComposeCommand {
         agent: String,
         directory: String,
         query: String,
+        offset: usize,
+        limit: usize,
+        immediate: bool,
     },
     Catalog {
         request: u64,
@@ -430,6 +431,16 @@ pub enum ComposeCommand {
     },
     /// Computers `@` may name (this machine + linked peers when available).
     ListPeers,
+    /// `@session` or `@agent` handoff from `source` (`agent_session_handoff_v1`).
+    Handoff {
+        token: u64,
+        source: AgentSessionId,
+        target: crate::hub::HandoffTarget,
+        text: String,
+        attachments: Vec<String>,
+        computer_ids: Vec<String>,
+        delivery: Option<String>,
+    },
 }
 
 /// Detected Git hosting provider for a repository's `origin` remote.
@@ -561,6 +572,12 @@ pub enum ComposerUpdate {
         token: u64,
         ok: bool,
     },
+    /// A `@session` or `@agent` handoff completed; UI switches to `target_asid`.
+    HandedOff {
+        token: u64,
+        source_asid: String,
+        result: Result<Box<crate::hub::HandoffReceipt>, String>,
+    },
     Branch {
         cwd: String,
         info: BranchInfo,
@@ -642,16 +659,21 @@ pub async fn run(
             agent,
             directory,
             query,
+            offset,
+            limit,
+            immediate,
         } => {
             LATEST_FILES.fetch_max(generation, Ordering::SeqCst);
-            tokio::time::sleep(FILE_DEBOUNCE).await;
+            if !immediate {
+                tokio::time::sleep(FILE_DEBOUNCE).await;
+            }
             if LATEST_FILES.load(Ordering::SeqCst) != generation {
                 return None;
             }
             // A search that fails is silence: the composer is still a
             // composer without this.
             let found = hub
-                .find_files(&agent, &directory, &query, FILE_LIMIT)
+                .find_files_page(&agent, &directory, &query, offset, limit)
                 .await
                 .unwrap_or_default();
             if LATEST_FILES.load(Ordering::SeqCst) != generation {
@@ -819,7 +841,9 @@ pub async fn run(
             push(&inbox, ComposerUpdate::Peers { peers });
             None
         }
-        ComposeCommand::Submit { .. } => unreachable!("handled by the core"),
+        ComposeCommand::Submit { .. } | ComposeCommand::Handoff { .. } => {
+            unreachable!("handled by the core")
+        }
     }
 }
 

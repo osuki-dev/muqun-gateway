@@ -2958,6 +2958,60 @@ impl Core {
             }
             return;
         }
+        if let ComposeCommand::Handoff {
+            token,
+            source,
+            target,
+            text,
+            attachments,
+            computer_ids,
+            delivery,
+        } = command
+        {
+            match self
+                .hub
+                .handoff_session(
+                    &source,
+                    target,
+                    &text,
+                    &attachments,
+                    delivery.as_deref(),
+                    &computer_ids,
+                )
+                .await
+            {
+                Ok(receipt) => {
+                    let target_asid = receipt.target_session.asid.clone();
+                    self.resolve_dirs(
+                        receipt.target_session.directory.iter().cloned().collect(),
+                        false,
+                    );
+                    *self.state().active.lock().unwrap() = Some(target_asid.clone());
+                    self.watch_viewed(&target_asid);
+                    if let Ok(mut snap) = self.hub.snapshot(&source).await {
+                        self.ready_rows(&mut snap.timeline);
+                        self.inbox.push(Update::Snapshot(Box::new(snap)));
+                    }
+                    self.inbox
+                        .push(Update::Composer(Box::new(ComposerUpdate::HandedOff {
+                            token,
+                            source_asid: source.0,
+                            result: Ok(Box::new(receipt)),
+                        })));
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.fail(err);
+                    self.inbox
+                        .push(Update::Composer(Box::new(ComposerUpdate::HandedOff {
+                            token,
+                            source_asid: source.0,
+                            result: Err(msg),
+                        })));
+                }
+            }
+            return;
+        }
         let ComposeCommand::Submit {
             token,
             target,

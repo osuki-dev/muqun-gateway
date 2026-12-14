@@ -1644,7 +1644,7 @@ pub fn run(s: &mut UiState, action: Action, ev: &KeyEvent, tx: &mut Tx) -> bool 
         A::Palette => s.toggle_palette(false),
         A::QuickOpen => s.toggle_palette(true),
         A::NewSession => {
-            s.go(Mode::Home);
+            s.new_session_from_sidebar();
             s.start_draft.focused = true;
         }
         A::Home => s.go(Mode::Home),

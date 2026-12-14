@@ -279,6 +279,14 @@ pub(in crate::ui) fn shepherd_model_for_agent<'a>(
         .and_then(|entry| entry.model.as_ref())
 }
 
+pub(in crate::ui) fn is_start_candidate_exhausted(
+    s: &UiState,
+    coder_agent: &str,
+    coder_model: Option<&ModelRef>,
+) -> bool {
+    agent_limits_exhausted(s, coder_agent, coder_model).is_some()
+}
+
 pub(in crate::ui) fn resolve_shepherd_lead_for_new_start(
     s: &UiState,
     coder_agent: &str,
@@ -365,6 +373,44 @@ pub fn dispatch_gateway_start_with_computers(
             mode: coder_mode.map(str::to_string),
             asid: existing_asid.map(str::to_string),
             computer: None,
+            explicit_lead: existing_asid.is_none() && coder_model.is_some(),
+        },
+        message,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_gateway_start_from_home(
+    s: &mut UiState,
+    pending_asid: &str,
+    token: u64,
+    prompt: &str,
+    cwd: &str,
+    coder_agent: &str,
+    coder_model: Option<&ModelRef>,
+    coder_mode: Option<&str>,
+    attachments: &[String],
+    computer_ids: &[String],
+    explicit_lead: bool,
+) -> bool {
+    let message = ShepherdMessage::new(
+        token,
+        prompt.to_string(),
+        attachments.to_vec(),
+        computer_ids.to_vec(),
+        None,
+    );
+    send_start(
+        s,
+        StartTarget {
+            pending: pending_asid.to_string(),
+            cwd: cwd.to_string(),
+            agent: coder_agent.to_string(),
+            model: coder_model.cloned(),
+            mode: coder_mode.map(str::to_string),
+            asid: None,
+            computer: None,
+            explicit_lead,
         },
         message,
     )
@@ -428,6 +474,8 @@ struct StartTarget {
     /// The computer a held start was typed for; else that of `asid`, or
     /// the one shown.
     computer: Option<String>,
+    /// True when the user explicitly chose the agent, model, or effort on Home.
+    explicit_lead: bool,
 }
 
 /// How a message request was routed, so that it can go again exactly as it
@@ -1162,6 +1210,7 @@ fn start_in_session(s: &mut UiState, asid: &str, message: ShepherdMessage) -> bo
         mode: info.as_ref().and_then(|i| i.mode.clone()),
         asid: Some(asid.to_string()),
         computer: None,
+        explicit_lead: false,
     };
     send_start(s, start, message)
 }
@@ -1285,6 +1334,16 @@ fn send_start(s: &mut UiState, start: StartTarget, mut message: ShepherdMessage)
         body["max_review_rounds"] = serde_json::json!(effective_max_rounds(s, asid));
         body["auto_failover"] = serde_json::json!(effective_auto_failover(s, asid));
         body["auto_review"] = serde_json::json!(effective_auto_review(s, asid));
+    } else if start.asid.is_none() && (start.explicit_lead || start.model.is_some()) {
+        if !start.agent.trim().is_empty() {
+            body["preferred_coordinator"] = serde_json::json!(start.agent);
+        }
+        if let Some(m) = start.model.as_ref() {
+            body["model"] = serde_json::json!(format_gateway_model_id(m));
+            if let Some(v) = m.variant.as_deref() {
+                body["variant"] = serde_json::json!(v);
+            }
+        }
     }
     if !message.computer_ids.is_empty() {
         body["computer_ids"] = serde_json::json!(message.computer_ids);

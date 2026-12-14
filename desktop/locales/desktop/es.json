@@ -1626,5 +1626,19 @@
   "Start again": "Empezar de nuevo",
   "Closed the browser tab, or it never opened? Start the sign-in again.": "¿Cerraste la pestaña del navegador o nunca se abrió? Vuelve a iniciar el inicio de sesión.",
   "Signing in": "Iniciando sesión",
-  "Accept suggestion": "Aceptar sugerencia"
+  "Accept suggestion": "Aceptar sugerencia",
+  "Switch agent with context": "Cambiar de agente con contexto",
+  "Session handoff": "Traspaso de sesión",
+  "Handing off…": "Traspasando…",
+  "Handoff failed": "Error al traspasar la sesión",
+  "Search files": "Buscar archivos",
+  "No matching files": "No hay archivos coincidentes",
+  "Previous page": "Ant.",
+  "Next page": "Sig.",
+  "Handoff context": "Contexto de traspaso",
+  "File changes": "Cambios de archivos",
+  "Referenced files": "Archivos referenciados",
+  "Conversation context": "Contexto de conversación",
+  "Open source session": "Abrir sesión de origen",
+  "Modified": "Modificado"
 }

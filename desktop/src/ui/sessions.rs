@@ -8,12 +8,10 @@ use rune::El;
 use rune::{el, TextEdit, Tx};
 use rune_kit::glyphs::{FOLDER, FOLDER_OPEN, SEARCH};
 use rune_kit::shell::{Sidebar, SidebarRow};
-use rune_kit::{
-    ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem, TextInput,
-};
+use rune_kit::{ButtonVariant, ControlSize, Kit, Menu, MenuItem, TextInput};
 
 use super::icons::{INBOX, SETTINGS, TASK};
-use super::{ago, now_ms, title_of, Activity, Mode, OpenMenu, UiState};
+use super::{now_ms, title_of, Activity, Mode, OpenMenu, UiState};
 use crate::config::ConfigEdit;
 use crate::model::commands::Command;
 use crate::model::projects::{
@@ -23,8 +21,8 @@ use crate::model::types::ListedSession;
 
 const DEFAULT_OPEN: usize = 3;
 const PER_PROJECT: usize = 8;
-const RECENT_LIMIT: usize = 16;
-const RECENT_AGE_MS: u64 = 3 * 24 * 60 * 60 * 1000;
+const RECENT_LIMIT: usize = 100;
+pub(super) const RECENT_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 /// Whether a session is grouped (a subagent, or a session a run gave work
 /// to) rather than a main session. Reads the runs once: build it once per
@@ -321,77 +319,63 @@ fn scope<'a>(s: &'a UiState, pass: &SidebarPass<'a>, k: &Kit, layer: &mut Vec<El
     } else {
         "Recent sessions"
     });
-    let count = session_count(s, pass);
-    let trigger = k
-        .interactive(
-            rune::row()
-                .key("sidebar-scope")
-                .h(28.0)
-                .px(10.0)
-                .gap(6.0)
-                .center_y()
-                .radius(k.radius.md)
-                .fill(if open {
-                    k.c.layer_01.alpha(0.55)
-                } else {
-                    k.c.bg_base.alpha(0.0)
-                })
-                .role("button")
-                .label(title.clone())
-                .child(
-                    rune::text(title)
-                        .font(k.ty.small)
-                        .color(if open { k.c.text_base } else { k.c.text_muted })
-                        .truncate(),
-                )
-                .child(
-                    rune::row()
-                        .h(16.0)
-                        .px(5.5)
-                        .center()
-                        .radius(k.radius.sm)
-                        .fill(k.c.text_base.alpha(0.08))
-                        .child(
-                            rune::text(count.to_string())
-                                .font(k.ty.caption())
-                                .color(k.c.text_faint),
-                        ),
-                )
-                .child(super::art::directional_arrow(
-                    s,
-                    k,
-                    10.0,
-                    if open {
-                        -std::f32::consts::FRAC_PI_2
-                    } else {
-                        std::f32::consts::FRAC_PI_2
-                    },
-                    k.c.text_faint,
-                )),
-        )
-        .on_press(move |s: &mut UiState| {
-            s.menu = (!open).then_some(OpenMenu::SidebarScope);
-        });
+    let recent_count = pass.recent(s).len();
+    let all_count = pass.all_sessions.len();
+    let count = if s.sidebar_all_sessions {
+        all_count
+    } else {
+        recent_count
+    };
+    let tip = format!("{title} ({count})");
+    let icon_color = if open {
+        k.c.text_base
+    } else if s.sidebar_all_sessions {
+        k.c.text_accent
+    } else {
+        k.c.icon_muted
+    };
+    let mut trigger = rune::row()
+        .key("sidebar-scope")
+        .size(32.0, 32.0)
+        .center()
+        .radius(k.radius.md)
+        .role("button")
+        .label(tip.clone())
+        .help(tip)
+        .child(rune::icon(&super::icons::catalog::SIDEBAR_FILTER, 15.0).color(icon_color));
+    if open {
+        trigger = trigger.fill(k.c.layer_01.alpha(0.55));
+    } else {
+        trigger = trigger.fill(k.c.bg_base.alpha(0.0)).hover(k.c.hover);
+    }
+    let trigger = k.interactive(trigger).on_press(move |s: &mut UiState| {
+        s.menu = (!open).then_some(OpenMenu::SidebarScope);
+    });
     let mut menu = Menu::new("sidebar-scope-menu")
         .trigger(trigger)
         .open(open)
         .min_width(210.0)
-        .placement(rune_kit::Placement::BottomStart)
+        .placement(rune_kit::Placement::BottomEnd)
         .on_close(|s: &mut UiState| s.menu = None);
-    for (all, word) in [(false, "Recent sessions"), (true, "All sessions")] {
+    for (all, word, n) in [
+        (false, "Recent sessions", recent_count),
+        (true, "All sessions", all_count),
+    ] {
         menu = menu.item(
-            MenuItem::new(t(word))
+            MenuItem::new(format!("{} ({n})", t(word)))
                 .checked(s.sidebar_all_sessions == all)
                 .on_select(move |s: &mut UiState| {
                     s.sidebar_all_sessions = all;
+                    s.edit(ConfigEdit::SidebarAllSessions(all));
                     s.menu = None;
                 }),
         );
     }
-    rune::row().w_full().center_y().child(menu.build(k, layer))
+    menu.build(k, layer)
 }
 
 /// The number beside "Recent sessions"/"All sessions": main sessions only.
+#[cfg(test)]
 fn session_count(s: &UiState, pass: &SidebarPass<'_>) -> usize {
     if s.sidebar_all_sessions {
         pass.all_sessions.len()
@@ -866,13 +850,19 @@ fn child_role_label(
     if let Some(role) = child
         .agent_role
         .as_deref()
-        .or(child.agent_name.as_deref())
         .map(str::trim)
         .filter(|v| !v.is_empty())
     {
-        return role.to_string();
+        let agent_display = s.agent_name(&child.agent_id);
+        let fallback = super::agents::fallback_name(&child.agent_id);
+        if !role.eq_ignore_ascii_case(&child.agent_id)
+            && !role.eq_ignore_ascii_case(&agent_display)
+            && !role.eq_ignore_ascii_case(fallback)
+        {
+            return role.to_string();
+        }
     }
-    s.agent_name(&child.agent_id)
+    String::new()
 }
 
 /// The key a group keeps its expand/collapse choice under.
@@ -1276,7 +1266,6 @@ fn session_children_block(
     let language = s.cfg.general.language;
     let look = s.look();
     let [accent, _, _] = look.highlight_colors(k);
-    let now = pass.now;
     let all_scope = s.sidebar_computer() == "all";
     let mut list = rune::col()
         .key(format!("session-children-list-{key}"))
@@ -1292,18 +1281,18 @@ fn session_children_block(
         let selected = *child_comp == s.active_session_computer()
             && s.mode == Mode::Session
             && s.selected.as_deref() == Some(cid.as_str());
-        let mut role = child_role_label(s, pass, child, language);
-        if computer.map_or(all_scope, |c| c != child_comp) {
-            role = format!("{role} · {}", s.computer_short_name(child_comp));
+        let mut meta_parts = Vec::with_capacity(3);
+        let role = child_role_label(s, pass, child, language);
+        if !role.is_empty() {
+            meta_parts.push(role);
         }
-        let right_meta = if matches!(activity, Activity::Working | Activity::NeedsYou) {
-            role
-        } else {
-            format!("{role} · {}", ago(child.updated_ms, now, language))
-        };
+        if computer.map_or(all_scope, |c| c != child_comp) {
+            meta_parts.push(s.computer_short_name(child_comp));
+        }
+        let right_meta = meta_parts.join(" · ");
         let comp = child_comp.clone();
         let cid_click = cid.clone();
-        let item = rune::row()
+        let mut item = rune::row()
             .key(if *child_comp == s.current_computer() {
                 format!("session-child-{cid}")
             } else {
@@ -1331,8 +1320,9 @@ fn session_children_block(
                     .truncate()
                     .grow(1.0)
                     .min_w(0.0),
-            )
-            .child(
+            );
+        if !right_meta.is_empty() {
+            item = item.child(
                 rune::text(right_meta)
                     .font(k.ty.caption())
                     .color(if matches!(activity, Activity::Working) {
@@ -1342,6 +1332,7 @@ fn session_children_block(
                     })
                     .truncate(),
             );
+        }
         let item = k.interactive(item).control_click_presses();
         list = list.child(item.on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
             let mods = tx.mods();
@@ -1423,7 +1414,6 @@ fn session_row(
         activity = super::Activity::Working;
     }
     let pinned = s.cfg.general.pinned.iter().any(|p| p == asid);
-    let when = ago(info.updated_ms, pass.now, s.cfg.general.language);
     let flat = !s.sidebar_all_sessions && s.search.text.trim().is_empty();
     let directory = info
         .directory
@@ -1460,7 +1450,6 @@ fn session_row(
     .avatar(avatar_with_state(s, k, &look, info, activity))
     .subtitle(subtitle)
     .subtitle_color(k.c.text_muted.alpha(0.72))
-    .detail(when)
     .selected(row_is_selected);
     let id = asid.to_string();
     let comp = computer.to_string();
@@ -1643,7 +1632,6 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             (&super::parts::glyphs::COMPUTER, label, color)
         }
     };
-    let [c0, c1, _] = crate::theme::look::highlight_colors_for(k, k.dark);
     let mut trigger = rune::row()
         .key("computer-switcher-trigger")
         .w_full()
@@ -1686,14 +1674,9 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             s.menu = (!open).then_some(OpenMenu::ComputerPicker);
         });
     if open {
-        trigger = trigger.border(1.0, c0.alpha(0.45)).linear_gradient(
-            std::f32::consts::FRAC_PI_2,
-            [(0.0, c0.alpha(0.18)), (1.0, c1.alpha(0.12))],
-        );
+        trigger = trigger.fill(k.c.layer_01.alpha(0.55));
     } else {
-        trigger = trigger
-            .border(1.0, k.c.border_weak.alpha(0.65))
-            .fill(k.c.layer_01.alpha(0.32));
+        trigger = trigger.fill(rune::Color::TRANSPARENT).hover(k.c.hover);
     }
 
     let mut menu = Menu::new("computer-switcher-menu")
@@ -1782,29 +1765,7 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     let header_box = rune::col()
         .key("sidebar-header-box")
         .w_full()
-        .gap(6.0)
         .pb(4.0)
-        .child(
-            rune::row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(computer_switcher(s, k, layer).grow(1.0).min_w(0.0))
-                .child(
-                    IconButton::new(&super::icons::PLUS)
-                        .control_size(ControlSize::Regular)
-                        .variant(IconButtonVariant::Ghost)
-                        .label(super::copy::tr_ref(language, "New session"))
-                        .help(super::copy::tr_ref(language, "New session"))
-                        .on_press(|s: &mut UiState| s.new_session_from_sidebar())
-                        .build(k)
-                        .key("sidebar-new-session")
-                        .size(32.0, 32.0)
-                        .radius(k.radius.lg)
-                        .border(1.0, k.c.bg_accent.alpha(0.22))
-                        .fill(k.c.bg_accent.alpha(0.12)),
-                ),
-        )
         .child(search_toolbar(s, &pass, k, layer));
 
     let mut sidebar = Sidebar::new()
@@ -1914,7 +1875,8 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     })
 }
 
-/// Keep the scope and search on one row; retain the input while a query exists.
+/// Keep the computer switcher, session filter, and search on one merged row;
+/// retain the full-width search input while focused or while a query exists.
 fn search_toolbar<'a>(s: &'a UiState, pass: &SidebarPass<'a>, k: &Kit, layer: &mut Vec<El>) -> El {
     let expanded = s.search.focused || !s.search.text.is_empty();
     let motion = if s.cfg.appearance.reduced_motion {
@@ -1926,15 +1888,19 @@ fn search_toolbar<'a>(s: &'a UiState, pass: &SidebarPass<'a>, k: &Kit, layer: &m
         .key("sidebar-search-toolbar")
         .w_full()
         .center_y()
+        .gap(if expanded { 0.0 } else { 2.0 })
         .child(
             rune::row()
                 .key("scope-slot")
                 .w(0.0)
                 .min_w(0.0)
                 .grow(if expanded { 0.0 } else { 1.0 })
+                .gap(2.0)
+                .center_y()
                 .clip_soft(0.0)
                 .opacity(if expanded { 0.0 } else { 1.0 })
                 .motion(motion)
+                .child(computer_switcher(s, k, layer).grow(1.0).min_w(0.0))
                 .child(scope(s, pass, k, layer)),
         )
         .child(
@@ -1955,14 +1921,15 @@ fn search(s: &UiState, k: &Kit) -> El {
             .interactive(
                 rune::row()
                     .key("search")
-                    .h(28.0)
+                    .size(32.0, 32.0)
                     .center()
                     .radius(k.radius.md)
                     .fill(k.c.bg_base.alpha(0.0))
+                    .hover(k.c.hover)
                     .role("button")
                     .label(super::copy::tr_ref(language, "Search sessions"))
                     .help(super::copy::tr_ref(language, "Search sessions"))
-                    .child(rune::icon(&SEARCH, 14.0).color(k.c.icon_muted)),
+                    .child(rune::icon(&SEARCH, 15.0).color(k.c.icon_muted)),
             )
             .on_press(|s: &mut UiState| {
                 s.menu = None;
@@ -2173,7 +2140,8 @@ mod tests {
     fn recent_scope_bounds_idle_history_but_preserves_pinned_open_and_working_sessions() {
         let (tx, _) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
-        s.sessions = (0..20)
+        let overflow_id = format!("recent-{}", RECENT_LIMIT + 3);
+        s.sessions = (0..(RECENT_LIMIT as u64 + 4))
             .map(|n| session(&format!("recent-{n}"), now_ms() - n))
             .collect();
         let old = now_ms() - RECENT_AGE_MS - 1;
@@ -2201,7 +2169,7 @@ mod tests {
             assert!(ids.contains(&id));
         }
         assert!(!ids.contains(&"old"));
-        assert!(!ids.contains(&"recent-19"));
+        assert!(!ids.contains(&overflow_id.as_str()));
     }
 
     #[test]
@@ -2922,6 +2890,93 @@ mod tests {
         assert!(
             approx_color(c_color, accent),
             "focused child title must use accent: got {c_color:?}, expected {accent:?}"
+        );
+    }
+
+    #[test]
+    fn sidebar_header_merges_computer_filter_and_search_on_one_row_and_omits_row_age() {
+        use rune::{Env, Runtime};
+
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.cfg.appearance.reduced_motion = true;
+        let now = now_ms();
+        let mut three_days_old = session("ses-3d", now.saturating_sub(3 * 24 * 60 * 60 * 1000));
+        three_days_old.title = "Audit billing pipeline".into();
+        s.sessions = vec![three_days_old];
+
+        let mut rt = Runtime::new(
+            s,
+            |state: &UiState, _: &mut rune::Cx<UiState>| {
+                let k = Kit::neutral(true);
+                let mut layer = Vec::new();
+                let mut root = rune::col()
+                    .w(280.0)
+                    .h(600.0)
+                    .child(view(state, &k, &mut layer));
+                for item in layer {
+                    root = root.child(item);
+                }
+                root
+            },
+            (300.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let nodes = rt.elements();
+
+        assert!(
+            !nodes
+                .iter()
+                .any(|n| n.key.as_deref() == Some("sidebar-new-session")),
+            "removed redundant + New session button from sidebar header"
+        );
+        let switcher = nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("computer-switcher-trigger"))
+            .expect("computer switcher");
+        let filter_btn = nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("sidebar-scope"))
+            .expect("filter icon button");
+        let search_btn = nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("search"))
+            .expect("search icon button");
+
+        // All three controls share one single horizontal header line.
+        assert!(
+            (switcher.rect[1] - filter_btn.rect[1]).abs() < 2.0
+                && (filter_btn.rect[1] - search_btn.rect[1]).abs() < 2.0,
+            "computer switcher ({:?}), filter ({:?}), and search ({:?}) must share one row",
+            switcher.rect,
+            filter_btn.rect,
+            search_btn.rect
+        );
+        assert!(
+            switcher.rect[0] < filter_btn.rect[0] && filter_btn.rect[0] < search_btn.rect[0],
+            "order must be computer switcher -> filter -> search"
+        );
+
+        // Session row must not render trailing "3d" age badge.
+        assert!(
+            !nodes.iter().any(|n| n.text.as_deref() == Some("3d")),
+            "session rows must omit trailing relative-age text like 3d"
+        );
+
+        // Activating search expands the search input across the header row just as before.
+        rt.state.focus_search(false);
+        rt.invalidate();
+        rt.frame(0.0);
+        let expanded_nodes = rt.elements();
+        let expanded_search = expanded_nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("search"))
+            .expect("expanded search well");
+        assert!(
+            expanded_search.rect[2] > 240.0,
+            "expanded search well should span the header row, got width {}",
+            expanded_search.rect[2]
         );
     }
 }

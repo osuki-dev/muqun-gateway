@@ -1626,5 +1626,19 @@
   "Start again": "重新開始",
   "Closed the browser tab, or it never opened? Start the sign-in again.": "關閉了瀏覽器分頁，或它沒有開啟？請重新開始登入。",
   "Signing in": "正在登入",
-  "Accept suggestion": "採納建議"
+  "Accept suggestion": "採納建議",
+  "Switch agent with context": "帶上下文切換智慧體繼續開發",
+  "Session handoff": "工作階段接力",
+  "Handing off…": "正在接力…",
+  "Handoff failed": "工作階段接力失敗",
+  "Search files": "搜尋檔案",
+  "No matching files": "沒有相符的檔案",
+  "Previous page": "上一頁",
+  "Next page": "下一頁",
+  "Handoff context": "接力上下文",
+  "File changes": "檔案變更",
+  "Referenced files": "引用檔案",
+  "Conversation context": "對話上下文",
+  "Open source session": "開啟來源工作階段",
+  "Modified": "已修改"
 }

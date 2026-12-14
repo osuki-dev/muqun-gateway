@@ -1626,5 +1626,19 @@
   "Start again": "Начать заново",
   "Closed the browser tab, or it never opened? Start the sign-in again.": "Закрыли вкладку браузера или она не открылась? Начните вход заново.",
   "Signing in": "Выполняется вход",
-  "Accept suggestion": "Принять подсказку"
+  "Accept suggestion": "Принять подсказку",
+  "Switch agent with context": "Сменить агента с сохранением контекста",
+  "Session handoff": "Передача сессии",
+  "Handing off…": "Передача…",
+  "Handoff failed": "Не удалось передать сессию",
+  "Search files": "Поиск файлов",
+  "No matching files": "Нет подходящих файлов",
+  "Previous page": "Назад",
+  "Next page": "Далее",
+  "Handoff context": "Контекст передачи",
+  "File changes": "Изменения файлов",
+  "Referenced files": "Связанные файлы",
+  "Conversation context": "Контекст диалога",
+  "Open source session": "Открыть исходную сессию",
+  "Modified": "Изменён"
 }

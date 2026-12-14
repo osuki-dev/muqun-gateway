@@ -1626,5 +1626,19 @@
   "Start again": "Bắt đầu lại",
   "Closed the browser tab, or it never opened? Start the sign-in again.": "Đã đóng thẻ trình duyệt hoặc nó không mở? Hãy bắt đầu đăng nhập lại.",
   "Signing in": "Đang đăng nhập",
-  "Accept suggestion": "Chấp nhận gợi ý"
+  "Accept suggestion": "Chấp nhận gợi ý",
+  "Switch agent with context": "Chuyển tác nhân kèm ngữ cảnh",
+  "Session handoff": "Chuyển tiếp phiên",
+  "Handing off…": "Đang chuyển tiếp…",
+  "Handoff failed": "Chuyển tiếp phiên thất bại",
+  "Search files": "Tìm kiếm tệp",
+  "No matching files": "Không có tệp phù hợp",
+  "Previous page": "Trước",
+  "Next page": "Tiếp",
+  "Handoff context": "Ngữ cảnh bàn giao",
+  "File changes": "Tệp thay đổi",
+  "Referenced files": "Tệp tham chiếu",
+  "Conversation context": "Ngữ cảnh hội thoại",
+  "Open source session": "Mở phiên nguồn",
+  "Modified": "Đã sửa"
 }

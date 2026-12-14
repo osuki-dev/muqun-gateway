@@ -1626,5 +1626,19 @@
   "Start again": "重新开始",
   "Closed the browser tab, or it never opened? Start the sign-in again.": "关闭了浏览器标签页，或者它没有打开？请重新开始登录。",
   "Signing in": "正在登录",
-  "Accept suggestion": "采纳建议"
+  "Accept suggestion": "采纳建议",
+  "Switch agent with context": "带上下文切换智能体继续开发",
+  "Session handoff": "会话接力",
+  "Handing off…": "正在接力…",
+  "Handoff failed": "会话接力失败",
+  "Search files": "搜索文件",
+  "No matching files": "没有匹配的文件",
+  "Previous page": "上一页",
+  "Next page": "下一页",
+  "Handoff context": "接力上下文",
+  "File changes": "文件变更",
+  "Referenced files": "引用文件",
+  "Conversation context": "对话上下文",
+  "Open source session": "打开源会话",
+  "Modified": "已修改"
 }

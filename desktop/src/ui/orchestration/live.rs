@@ -564,7 +564,7 @@ fn bucket_json_exhausted_reason(
     None
 }
 
-pub(super) fn agent_min_remaining_pct(
+pub(crate) fn agent_min_remaining_pct(
     s: &UiState,
     agent_id: &str,
     model: Option<&ModelRef>,
@@ -628,7 +628,7 @@ pub(super) fn agent_min_remaining_pct(
     min_pct
 }
 
-pub(super) fn agent_limits_exhausted(
+pub(crate) fn agent_limits_exhausted(
     s: &UiState,
     agent_id: &str,
     model: Option<&ModelRef>,

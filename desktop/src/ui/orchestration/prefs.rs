@@ -266,6 +266,11 @@ pub(super) fn save_mao_prefs(s: &mut UiState, prefs: MaoPrefs) {
     let shown = settings_body(&s.cfg.ui.mao);
     let mut changed = settings_body(&prefs);
     changed.retain(|key, value| shown.get(key) != Some(value));
+    if s.cfg.ui.mao.shepherd_pool != prefs.shepherd_pool || (!s.cfg.ui.mao.enabled && prefs.enabled)
+    {
+        s.start_agent_explicit = false;
+        s.start_model_explicit = false;
+    }
     store_mao_prefs(s, prefs);
     if changed.is_empty() {
         return;
@@ -342,7 +347,7 @@ pub(super) fn store_mao_prefs(s: &mut UiState, prefs: MaoPrefs) {
     let sync_start = s.cfg.ui.mao.shepherd_pool != prefs.shepherd_pool
         || (!s.cfg.ui.mao.enabled && prefs.enabled);
     s.edit(ConfigEdit::Mao(prefs));
-    if sync_start && is_start_enabled(s) {
+    if sync_start && is_start_enabled(s) && !s.start_agent_explicit && !s.start_model_explicit {
         if let Some(lead) = first_healthy_shepherd_entry(s) {
             let agent_changed = !s.start_agent.eq_ignore_ascii_case(&lead.agent);
             if agent_changed {

@@ -794,6 +794,9 @@ pub struct UiPrefs {
     /// The sidebar's Running list is open (`ui/running.rs`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub running_open: bool,
+    /// The sidebar shows "All sessions" rather than "Recent sessions".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sidebar_all_sessions: bool,
     /// Multi-Agent Orchestration (`ui/orchestration.rs`) reviewer & round preferences.
     #[serde(default)]
     pub mao: MaoPrefs,
@@ -940,6 +943,7 @@ impl Default for UiPrefs {
             tile_layout: None,
             tile_mode: TileLayoutMode::Dwindle,
             running_open: false,
+            sidebar_all_sessions: false,
             mao: MaoPrefs::default(),
         }
     }
@@ -1011,6 +1015,8 @@ pub enum ConfigEdit {
     TogglePin(String),
     /// Open or close the sidebar's Running list.
     RunningOpen(bool),
+    /// Switch the sidebar between "Recent sessions" (`false`) and "All sessions" (`true`).
+    SidebarAllSessions(bool),
     /// The unsent text under a draft key; empty removes it.
     Draft {
         key: String,
@@ -1123,6 +1129,7 @@ impl ConfigEdit {
             | Self::RememberRecentModel { .. }
             | Self::TogglePin(_)
             | Self::RunningOpen(_)
+            | Self::SidebarAllSessions(_)
             | Self::Draft { .. }
             | Self::CurrentComputer(_)
             | Self::SidebarComputer(_) => SaveTargets::UI_STATE,
@@ -1273,6 +1280,7 @@ impl DesktopConfig {
                 self.general.record_recent_model(&agent, &model);
             }
             ConfigEdit::RunningOpen(open) => self.ui.running_open = open,
+            ConfigEdit::SidebarAllSessions(all) => self.ui.sidebar_all_sessions = all,
             ConfigEdit::TogglePin(asid) => {
                 let pinned = &mut self.general.pinned;
                 match pinned.iter().position(|p| *p == asid) {
@@ -1594,6 +1602,8 @@ pub struct UiStatePrefs {
     pub tile_mode: TileLayoutMode,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub running_open: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sidebar_all_sessions: bool,
 }
 
 impl Default for UiStatePrefs {
@@ -1610,6 +1620,7 @@ impl Default for UiStatePrefs {
             tile_layout: None,
             tile_mode: TileLayoutMode::Dwindle,
             running_open: false,
+            sidebar_all_sessions: false,
         }
     }
 }
@@ -2043,6 +2054,7 @@ impl DesktopConfig {
                 tile_layout: ui_state.ui.tile_layout,
                 tile_mode: ui_state.ui.tile_mode,
                 running_open: ui_state.ui.running_open,
+                sidebar_all_sessions: ui_state.ui.sidebar_all_sessions,
                 mao: user.mao,
             },
             window: ui_state.window,
@@ -2118,6 +2130,7 @@ impl DesktopConfig {
                 tile_layout: self.ui.tile_layout.clone(),
                 tile_mode: self.ui.tile_mode,
                 running_open: self.ui.running_open,
+                sidebar_all_sessions: self.ui.sidebar_all_sessions,
             },
             window: self.window,
             current_computer: normalize_active_computer(&self.current_computer),

@@ -1409,7 +1409,7 @@ mod tests {
         let now = super::super::now_ms();
         // The Lead itself is older than the recent window; its Bot is the
         // newest activity of all.
-        let old = now - 3 * 24 * 60 * 60 * 1000 - 1;
+        let old = now - sessions::RECENT_AGE_MS - 1;
         let mut state = fresh(vec![
             at("lead", old),
             at("other", now - 500),
@@ -1476,7 +1476,7 @@ mod tests {
     #[test]
     fn a_failed_item_of_a_running_run_opens_its_group_and_keeps_its_lead_in_recent() {
         let now = super::super::now_ms();
-        let old = now - 3 * 24 * 60 * 60 * 1000 - 1;
+        let old = now - sessions::RECENT_AGE_MS - 1;
         let mut state = fresh(vec![at("lead", old), at("bot", old), at("other", now)]);
         let failed = json!([{"task_id": "t1", "role": "bot", "asid": "bot", "attempt": 1,
                              "status": {"kind": "failed", "reason": "exit 1"}}]);
@@ -1492,7 +1492,7 @@ mod tests {
     #[test]
     fn an_open_bot_on_another_computer_keeps_its_group_open_and_its_lead_listed() {
         let now = super::super::now_ms();
-        let old = now - 3 * 24 * 60 * 60 * 1000 - 1;
+        let old = now - sessions::RECENT_AGE_MS - 1;
         let mut state = fresh(vec![at("lead", old), at("other", now)]);
         state
             .computer_data

@@ -590,11 +590,13 @@ pub struct UiState {
     pub draft: TextEdit,
     pub start_draft: TextEdit,
     pub start_agent: String,
+    pub start_agent_explicit: bool,
     pub start_cwd: TextEdit,
     start_cwd_explicit: bool,
     pub start_worktree: bool,
     /// The start page's model and mode picks; `None` leaves the agent's own.
     pub start_model: Option<ModelRef>,
+    pub start_model_explicit: bool,
     pub start_mode: Option<String>,
     pub start_catalog: Option<Arc<CatalogView>>,
     start_catalog_request: u64,
@@ -623,6 +625,14 @@ pub struct UiState {
     pub popup_dismissed_at: Option<usize>,
     /// The composer popup's keyboard row: (query start, term, row).
     pub popup_active: Option<(usize, String, usize)>,
+    /// Active tab inside the `@` mention popup.
+    pub mention_tab: composer::MentionTab,
+    /// Dedicated search input and page for the `@` popup's Sessions tab.
+    pub mention_session_search: TextEdit,
+    pub mention_session_page: usize,
+    /// Dedicated search input and page for the `@` popup's Files tab.
+    pub mention_file_search: TextEdit,
+    pub mention_file_page: usize,
     /// File paths inserted as `@` mentions (App `fileTokens`), for highlight /
     /// atomic delete of typed paths still standing in the draft.
     pub mention_file_tokens: Vec<String>,
@@ -958,10 +968,12 @@ impl UiState {
             draft,
             start_draft,
             start_agent,
+            start_agent_explicit: false,
             start_cwd: TextEdit::new(start_cwd_text),
             start_cwd_explicit: false,
             start_worktree: false,
             start_model: None,
+            start_model_explicit: false,
             start_mode: None,
             start_catalog: None,
             start_catalog_request: 0,
@@ -980,6 +992,11 @@ impl UiState {
             session_computers: HashMap::new(),
             popup_dismissed_at: None,
             popup_active: None,
+            mention_tab: composer::MentionTab::default(),
+            mention_session_search: TextEdit::new(""),
+            mention_session_page: 0,
+            mention_file_search: TextEdit::new(""),
+            mention_file_page: 0,
             mention_file_tokens: Vec::new(),
             drop_hover: false,
             draft_snap: String::new(),
@@ -1015,7 +1032,7 @@ impl UiState {
             inspector_shells_expect: true,
             inspector_worktrees_expect: true,
             search: TextEdit::new(""),
-            sidebar_all_sessions: false,
+            sidebar_all_sessions: cfg.ui.sidebar_all_sessions,
             sidebar_opened: HashMap::new(),
             sidebar_expanded_groups: HashSet::new(),
             sidebar_collapsed_groups: HashSet::new(),
@@ -2670,7 +2687,6 @@ impl UiState {
                     .insert(asid.to_string(), computer.clone());
             }
             self.bump_sidebar_opened(&computer, asid);
-            self.sidebar_all_sessions = false;
             self.release_plugin_page();
             crate::platform::notify::withdraw(&crate::model::fleet_attention::notice_key(
                 &computer, asid,
@@ -2740,7 +2756,6 @@ impl UiState {
         let curr = self.current_computer().to_string();
         self.session_open_errors.remove(asid);
         self.bump_sidebar_opened(&curr, asid);
-        self.sidebar_all_sessions = false;
         self.release_plugin_page();
         if self.in_split() && self.tile_of_on(&curr, asid).is_none() {
             crate::platform::notify::withdraw(&crate::model::fleet_attention::notice_key(
@@ -4237,7 +4252,6 @@ impl UiState {
             &computer, asid,
         ));
         self.bump_sidebar_opened(&computer, asid);
-        self.sidebar_all_sessions = false;
         self.release_plugin_page();
         if let Some(i) = self.tile_of_on(&computer, asid) {
             self.focus_tile(i);
@@ -4937,8 +4951,15 @@ impl UiState {
                     let active = self.current_computer() == computer;
                     for update in updates {
                         let receipt = matches!(&update, Update::SessionCreated(..))
-                            || matches!(&update, Update::Composer(composer)
-                                if matches!(**composer, ComposerUpdate::Submitted { .. }));
+                            || matches!(
+                                &update,
+                                Update::Composer(composer)
+                                    if matches!(
+                                        **composer,
+                                        ComposerUpdate::Submitted { .. }
+                                            | ComposerUpdate::HandedOff { .. }
+                                    )
+                            );
                         if receipt {
                             if active {
                                 self.apply_updates(vec![update]);
@@ -5724,7 +5745,9 @@ impl UiState {
         let usable = |a: &AgentDiscoveryInfo| a.enabled;
         let known = agents.iter().any(|a| a.id == self.start_agent);
         if !known {
+            self.start_agent_explicit = false;
             self.start_model = None;
+            self.start_model_explicit = false;
             self.start_mode = None;
             self.start_catalog = None;
             self.start_catalog_request = 0;
@@ -5759,6 +5782,10 @@ impl UiState {
         {
             self.refresh_start_catalog();
         }
+        if !self.agent_settings.loading && self.agent_settings.loaded.is_none() {
+            self.refresh_agent_settings();
+        }
+        self.refresh_account_limits(false);
         orchestration::ensure_gateway_synced(self);
     }
 
@@ -6212,7 +6239,9 @@ impl UiState {
         let computer = crate::config::normalize_active_computer(computer);
         match update {
             Update::Composer(composer) => {
-                if let ComposerUpdate::Submitted { token, .. } = *composer {
+                if let ComposerUpdate::Submitted { token, .. }
+                | ComposerUpdate::HandedOff { token, .. } = *composer
+                {
                     let matches_live = self.echoes.values().flatten().any(|e| e.token == token)
                         || self.pending_submit.is_some_and(|(p, _)| p == token)
                         || self
@@ -6828,6 +6857,29 @@ impl UiState {
                     self.status = "Send failed".into();
                 }
             }
+            ComposerUpdate::HandedOff {
+                token,
+                source_asid: _,
+                result,
+            } => match result {
+                Ok(receipt) => {
+                    self.drop_handoff_echo(token);
+                    let target_asid = receipt.target_asid.clone();
+                    self.merge_sessions_on(&computer, vec![receipt.target_session]);
+                    if is_current_computer {
+                        self.open_session_current(&target_asid);
+                    }
+                    self.status = "Handed off".into();
+                }
+                Err(reason) => {
+                    self.echo_submitted(token, false);
+                    self.status = "Send failed".into();
+                    self.toast_error(
+                        copy::tr_ref(self.cfg.general.language, "Handoff failed"),
+                        Some(reason),
+                    );
+                }
+            },
             ComposerUpdate::Branch { cwd, info } => {
                 if is_current_computer || self.has_any_open_session_on(&computer) {
                     self.branches.insert(cwd, info);

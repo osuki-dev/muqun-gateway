@@ -845,6 +845,27 @@ pub struct TimelineCatchUp {
     pub resync: bool,
 }
 
+/// Destination of a composer `@session` or `@agent` handoff (`agent_session_handoff_v1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandoffTarget {
+    Session(AgentSessionId),
+    Agent {
+        agent_id: String,
+        directory: Option<String>,
+    },
+}
+
+/// Receipt returned by `POST /api/agent-sessions/{asid}/handoff`.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct HandoffReceipt {
+    #[serde(default)]
+    pub created: bool,
+    pub source_asid: String,
+    pub target_asid: String,
+    pub target_agent_id: String,
+    pub target_session: AgentSessionInfo,
+}
+
 pub trait SessionHub: Send + Sync {
     fn orchestration(&self, _request: OrchestrationRequest) -> HubFuture<'_, serde_json::Value> {
         Box::pin(async {
@@ -1071,6 +1092,23 @@ pub trait SessionHub: Send + Sync {
         let _ = computer_ids;
         self.send(asid, text, attachments, delivery)
     }
+    /// Hand off conversation continuity from `source` to another existing session
+    /// or to a newly created session on another agent (`POST /api/agent-sessions/{asid}/handoff`).
+    fn handoff_session<'a>(
+        &'a self,
+        _source: &'a AgentSessionId,
+        _target: HandoffTarget,
+        _text: &'a str,
+        _attachments: &'a [String],
+        _delivery: Option<&'a str>,
+        _computer_ids: &'a [String],
+    ) -> HubFuture<'a, HandoffReceipt> {
+        Box::pin(async {
+            Err(HubError::Agent(AgentError::Unsupported(
+                "Update Gateway to hand off work across sessions or agents.".into(),
+            )))
+        })
+    }
     /// Files under `directory` matching `query`, as the agent finds them
     /// (`@` mentions). Each hit is the gateway's `{path, type}` object.
     fn find_files<'a>(
@@ -1080,6 +1118,23 @@ pub trait SessionHub: Send + Sync {
         query: &'a str,
         limit: usize,
     ) -> HubFuture<'a, Vec<serde_json::Value>>;
+
+    /// Paginated files under `directory` matching `query`.
+    fn find_files_page<'a>(
+        &'a self,
+        agent: &'a str,
+        directory: &'a str,
+        query: &'a str,
+        offset: usize,
+        limit: usize,
+    ) -> HubFuture<'a, Vec<serde_json::Value>> {
+        Box::pin(async move {
+            let all = self
+                .find_files(agent, directory, query, offset.saturating_add(limit))
+                .await?;
+            Ok(all.into_iter().skip(offset).take(limit).collect())
+        })
+    }
     /// Models, modes, skills and slash commands for the agent in `directory`
     /// (or for the exact session when one is given).
     fn catalog<'a>(

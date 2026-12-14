@@ -7,7 +7,7 @@ use muqun_gateway::agents::{AgentSessionId, ModelRef};
 use rune::{col, el, row, text, Cursor, El, ImageCache, PillStyle, SurfaceFit, TextEdit, Tx};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Menu, MenuItem, ScrollBar,
-    TextArea,
+    TextArea, TextInput,
 };
 
 use super::copy::tr_ref;
@@ -22,9 +22,8 @@ const CHIP_THUMB_H: f32 = 22.0;
 /// Unified height for queued/steer composer chips and their adjacent action buttons.
 const QUEUED_CHIP_H: f32 = 34.0;
 
-/// The most file hits the `@` popup lists (App `FILE_MENTION_LIMIT`); the
-/// list scrolls, as `/` and `$` (uncapped, as the App) do.
-const MAX_FILE_ROWS: usize = 20;
+/// Rows shown per page in paginated `@` mention tabs (Sessions & Files).
+const MENTION_PAGE_SIZE: usize = 10;
 
 pub(crate) fn fresh(text: impl Into<String>) -> TextEdit {
     let mut edit = TextEdit::new(text).rich();
@@ -534,11 +533,18 @@ fn send_session(s: &mut UiState, queue: bool) {
         Deliver::Skill { args, .. } if !args.is_empty() => Some(args.clone()),
         _ => None,
     };
+    let handoff = matches!(&deliver, Deliver::Prompt(_))
+        .then(|| extract_handoff_target(s, &asid))
+        .flatten();
     let token = s.token(Slot::Session);
     if !matches!(&deliver, Deliver::Prompt(_)) {
         s.pending_submit_detail = Some((token, text.clone(), skill_args));
     }
-    s.status = "Sending…".into();
+    s.status = if handoff.is_some() {
+        tr_ref(s.cfg.general.language, "Handing off…").into()
+    } else {
+        "Sending…".into()
+    };
     s.clear_session_prompt_suggestion(&asid);
     // A prompt shows in the timeline at once and leaves the draft; a queued
     // one is its inbox item in the queue strip, as before.
@@ -548,6 +554,18 @@ fn send_session(s: &mut UiState, queue: bool) {
         s.draft = fresh("");
         s.mention_file_tokens.clear();
         s.persist_draft(Slot::Session);
+    }
+    if let Some((target, handoff_text)) = handoff {
+        s.send(Command::Compose(ComposeCommand::Handoff {
+            token,
+            source: AgentSessionId(asid),
+            target,
+            text: handoff_text,
+            attachments,
+            computer_ids,
+            delivery: wire_delivery,
+        }));
+        return;
     }
     // A Shepherd session leaves routing to the gateway: a requirement of an
     // unfinished run, new work, or an ordinary prompt.
@@ -610,6 +628,162 @@ fn mention_search_target(s: &UiState, slot: Slot) -> Option<(String, String)> {
     }
 }
 
+/// Active category tab inside the `@` mention popup.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MentionTab {
+    #[default]
+    Agents,
+    Sessions,
+    Computers,
+    Files,
+}
+
+/// Usable agents offered for `@agent` handoff in an open session, excluding
+/// hidden, unauthenticated, or quota-exhausted agents, ranked with the user's
+/// most-used other agents first.
+fn mention_agents_for_session(
+    s: &UiState,
+    current_agent: &str,
+) -> Vec<muqun_gateway::platform::discovery::AgentDiscoveryInfo> {
+    let settings = s.agent_settings.loaded.as_ref();
+    let mut usable: Vec<_> = super::agents::by_standing(&s.agents)
+        .into_iter()
+        .filter(|(a, st)| {
+            if *st != super::agents::Standing::Usable {
+                return false;
+            }
+            if let Some(loaded) = settings {
+                if let Some(entry) = loaded.agents.iter().find(|e| e.id == a.id) {
+                    if entry.visibility.as_deref() == Some("hidden") || entry.sign_in_failed {
+                        return false;
+                    }
+                }
+            }
+            if let Some(Some(limits)) = s.account_limits.get(&a.id) {
+                if limits.get("status").and_then(serde_json::Value::as_str) == Some("unavailable") {
+                    return false;
+                }
+            }
+            if super::orchestration::agent_limits_exhausted(s, &a.id, None).is_some() {
+                return false;
+            }
+            true
+        })
+        .map(|(a, _)| a)
+        .collect();
+    let used = |id: &str| s.sessions.iter().filter(|i| i.agent_id == id).count();
+    usable.sort_by_key(|a| {
+        (
+            usize::from(a.id.eq_ignore_ascii_case(current_agent)),
+            std::cmp::Reverse(used(&a.id)),
+        )
+    });
+    usable
+}
+
+fn session_mention_label(info: &muqun_gateway::agents::AgentSessionInfo) -> String {
+    let raw = super::title_of(info);
+    let compact: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let base = if compact.is_empty() {
+        info.asid.0.chars().take(12).collect::<String>()
+    } else {
+        compact
+    };
+    if base.chars().count() <= 28 {
+        base
+    } else {
+        let mut clipped: String = base.chars().take(27).collect();
+        clipped.push('…');
+        clipped
+    }
+}
+
+fn strip_range_clean(text: &str, range: std::ops::Range<usize>) -> String {
+    let before = text.get(..range.start).unwrap_or("").trim_end();
+    let after = text.get(range.end..).unwrap_or("").trim_start();
+    match (before.is_empty(), after.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => after.to_owned(),
+        (false, true) => before.to_owned(),
+        (false, false) => format!("{before} {after}"),
+    }
+}
+
+/// Inspect the active session draft for an `@session` or `@agent` handoff target.
+fn extract_handoff_target(
+    s: &UiState,
+    source_asid: &str,
+) -> Option<(crate::hub::HandoffTarget, String)> {
+    const DEFAULT_HANDOFF_PROMPT: &str = "Continue working from the previous session context.";
+    let source_info = s.session_by_id(source_asid);
+    let current_agent = source_info.map(|i| i.agent_id.as_str()).unwrap_or("");
+    let current_dir = source_info.and_then(|i| i.directory.clone());
+
+    for (range, id) in s.draft.pills() {
+        if let Some(target_asid) = id.strip_prefix("session:") {
+            if !target_asid.is_empty() && target_asid != source_asid {
+                let cleaned = strip_range_clean(&s.draft.text, range);
+                let prompt = if cleaned.is_empty() {
+                    DEFAULT_HANDOFF_PROMPT.to_owned()
+                } else {
+                    cleaned
+                };
+                return Some((
+                    crate::hub::HandoffTarget::Session(AgentSessionId(target_asid.to_owned())),
+                    prompt,
+                ));
+            }
+        }
+        if let Some(agent_id) = id.strip_prefix("agent:") {
+            if !agent_id.is_empty() {
+                let cleaned = strip_range_clean(&s.draft.text, range);
+                let prompt = if cleaned.is_empty() {
+                    DEFAULT_HANDOFF_PROMPT.to_owned()
+                } else {
+                    cleaned
+                };
+                return Some((
+                    crate::hub::HandoffTarget::Agent {
+                        agent_id: agent_id.to_owned(),
+                        directory: current_dir,
+                    },
+                    prompt,
+                ));
+            }
+        }
+    }
+
+    // Also support submitting right after typing `@<other_agent>` without clicking the popup.
+    let agent_tokens: Vec<_> = mention_agents_for_session(s, current_agent)
+        .into_iter()
+        .filter(|a| !a.id.eq_ignore_ascii_case(current_agent))
+        .map(|a| crate::model::composer_mentions::MentionToken {
+            text: format!("@{}", a.id),
+            kind: crate::model::composer_mentions::MentionKind::Agent,
+        })
+        .collect();
+    let ranges = crate::model::composer_mentions::mention_ranges(&s.draft.text, &agent_tokens);
+    if let Some(first) = ranges.first() {
+        let agent_id = s.draft.text[first.start..first.end]
+            .trim_start_matches('@')
+            .to_owned();
+        let cleaned = strip_range_clean(&s.draft.text, first.start..first.end);
+        let prompt = if cleaned.is_empty() {
+            DEFAULT_HANDOFF_PROMPT.to_owned()
+        } else {
+            cleaned
+        };
+        return Some((
+            crate::hub::HandoffTarget::Agent {
+                agent_id,
+                directory: current_dir,
+            },
+            prompt,
+        ));
+    }
+    None
+}
+
 fn mention_tokens(s: &UiState, slot: Slot) -> Vec<crate::model::composer_mentions::MentionToken> {
     use crate::model::composer_mentions::{MentionKind, MentionToken};
     let mut tokens: Vec<_> = mention_computers(s, slot)
@@ -619,6 +793,28 @@ fn mention_tokens(s: &UiState, slot: Slot) -> Vec<crate::model::composer_mention
             kind: MentionKind::Computer,
         })
         .collect();
+    if slot == Slot::Session {
+        let current_agent = s
+            .selected
+            .as_deref()
+            .and_then(|id| s.session_by_id(id))
+            .map(|i| i.agent_id.as_str())
+            .unwrap_or("");
+        let peer_names: std::collections::HashSet<String> =
+            tokens.iter().map(|t| t.text.to_ascii_lowercase()).collect();
+        for ag in mention_agents_for_session(s, current_agent) {
+            if ag.id.eq_ignore_ascii_case(current_agent) {
+                continue;
+            }
+            let text = format!("@{}", ag.id);
+            if !peer_names.contains(&text.to_ascii_lowercase()) {
+                tokens.push(MentionToken {
+                    text,
+                    kind: MentionKind::Agent,
+                });
+            }
+        }
+    }
     tokens.extend(s.mention_file_tokens.iter().map(|path| MentionToken {
         text: path.clone(),
         kind: MentionKind::File,
@@ -651,7 +847,7 @@ fn ensure_mention_pills(s: &mut UiState, slot: Slot) {
         {
             continue;
         }
-        if range.kind == MentionKind::Computer
+        if matches!(range.kind, MentionKind::Computer | MentionKind::Agent)
             && range.end == caret
             && !text
                 .get(range.end..)
@@ -661,6 +857,7 @@ fn ensure_mention_pills(s: &mut UiState, slot: Slot) {
         }
         let label = text[range.start..range.end].to_string();
         let id = match range.kind {
+            MentionKind::Agent => format!("agent:{}", label.trim_start_matches('@')),
             MentionKind::Computer => format!("computer:{}", label.trim_start_matches('@')),
             MentionKind::File => format!("file:{label}"),
         };
@@ -723,14 +920,31 @@ pub(super) fn on_draft_change(s: &mut UiState, slot: Slot) {
     sync_mention_file_search(s, slot);
 }
 
+fn reset_mention_tab_filters(s: &mut UiState) {
+    if !s.mention_session_search.text.is_empty() {
+        s.mention_session_search = TextEdit::new("");
+    }
+    s.mention_session_page = 0;
+    if !s.mention_file_search.text.is_empty() {
+        s.mention_file_search = TextEdit::new("");
+    }
+    s.mention_file_page = 0;
+}
+
 fn sync_mention_file_search(s: &mut UiState, slot: Slot) {
+    s.mention_file_page = 0;
+    sync_mention_file_search_page(s, slot, false);
+}
+
+fn sync_mention_file_search_page(s: &mut UiState, slot: Slot, immediate: bool) {
     let caret = draft_caret(draft_of(s, slot));
-    let Some(query) =
+    let Some(trigger_term) =
         crate::model::composer_popup::find_file_mention_trigger(&draft_of(s, slot).text, caret)
             .map(|q| q.term)
     else {
         s.file_search_generation = s.file_search_generation.wrapping_add(1);
         s.file_hits.clear();
+        reset_mention_tab_filters(s);
         return;
     };
     if !can_mention_files(s, slot) {
@@ -744,6 +958,14 @@ fn sync_mention_file_search(s: &mut UiState, slot: Slot) {
         s.file_hits.clear();
         return;
     };
+    let custom = s.mention_file_search.text.trim();
+    let query = if custom.is_empty() {
+        trigger_term
+    } else {
+        custom.to_owned()
+    };
+    let offset = s.mention_file_page * MENTION_PAGE_SIZE;
+    let limit = MENTION_PAGE_SIZE + 1;
     s.file_search_generation = s.file_search_generation.wrapping_add(1);
     let generation = s.file_search_generation;
     let computer = match slot {
@@ -755,12 +977,17 @@ fn sync_mention_file_search(s: &mut UiState, slot: Slot) {
         agent,
         directory,
         query,
+        offset,
+        limit,
+        immediate,
         computer,
     }));
 }
 
 enum PickKind {
     Plain,
+    Agent(String),
+    Session(String),
     Computer,
     File,
 }
@@ -780,6 +1007,18 @@ fn apply_pick(
         .is_some_and(|t| t.starts_with([' ', '\t']));
     draft.set_selection(query.start, query.end);
     match kind {
+        PickKind::Agent(agent_id) => {
+            draft.insert_pill(format!("agent:{agent_id}"), insert);
+            if !tail_ws {
+                draft.insert(" ");
+            }
+        }
+        PickKind::Session(asid) => {
+            draft.insert_pill(format!("session:{asid}"), insert);
+            if !tail_ws {
+                draft.insert(" ");
+            }
+        }
         PickKind::Computer => {
             let name = insert.trim_start_matches('@');
             draft.insert_pill(format!("computer:{name}"), insert);
@@ -1589,40 +1828,186 @@ fn skill_trigger(s: &UiState, slot: Slot) -> Trigger {
     }
 }
 
-fn section_header(id: &str, label: &str) -> TriggerItem {
-    TriggerItem {
-        search: vec![],
-        row: PopupRow {
-            id: id.into(),
-            label: label.into(),
-            hint: String::new(),
-            description: String::new(),
-            insert: String::new(),
-            disabled: true,
-        },
+struct MentionPageInfo {
+    page: usize,
+    has_prev: bool,
+    has_next: bool,
+    summary: String,
+}
+
+struct MentionTabGroup {
+    tab: MentionTab,
+    label: &'static str,
+    badge: String,
+    rows: Vec<PopupRow>,
+    page_info: Option<MentionPageInfo>,
+}
+
+struct MentionPopupGroups {
+    query: crate::model::composer_popup::PopupQuery,
+    tabs: Vec<MentionTabGroup>,
+    active_tab: MentionTab,
+}
+
+fn empty_notice_row(label: &str) -> PopupRow {
+    PopupRow {
+        id: "empty:no-match".into(),
+        label: label.into(),
+        hint: String::new(),
+        description: String::new(),
+        insert: String::new(),
+        disabled: true,
     }
 }
 
-/// The `@` popup (App `file-mention-panel`): linked computers whose name starts
-/// with the term (current, then reachable, then offline/revoked which cannot be
-/// picked) under their heading, then the gateway's file matches as it ranked
-/// them, headed only before anything is typed.
-fn mention_popup(s: &UiState, slot: Slot) -> PopupState {
+fn mention_popup_groups(
+    s: &UiState,
+    slot: Slot,
+) -> Result<MentionPopupGroups, crate::model::composer_popup::ClosedReason> {
     use crate::model::composer_popup::{find_file_mention_trigger, ClosedReason};
     let draft = draft_of(s, slot);
     let caret = draft_caret(draft);
     let Some(query) = find_file_mention_trigger(&draft.text, caret) else {
-        return PopupState::Closed {
-            reason: ClosedReason::NoQuery,
-        };
+        return Err(ClosedReason::NoQuery);
     };
     if s.popup_dismissed_at == Some(query.start) {
-        return PopupState::Closed {
-            reason: ClosedReason::Dismissed,
-        };
+        return Err(ClosedReason::Dismissed);
     }
     let language = s.cfg.general.language;
     let term = query.term.to_lowercase();
+    let mut tabs: Vec<MentionTabGroup> = Vec::with_capacity(4);
+
+    if slot == Slot::Session {
+        let current_asid = s.selected.as_deref().unwrap_or("");
+        let current_info = s.session_by_id(current_asid);
+        let current_agent = current_info.map(|i| i.agent_id.as_str()).unwrap_or("");
+        let current_dir = current_info.and_then(|i| i.directory.as_deref());
+
+        let agent_rows: Vec<PopupRow> = mention_agents_for_session(s, current_agent)
+            .into_iter()
+            .filter(|a| {
+                let is_same = a.id.eq_ignore_ascii_case(current_agent);
+                if is_same && term.is_empty() {
+                    return false;
+                }
+                term.is_empty()
+                    || a.id.to_lowercase().contains(&term)
+                    || a.name.to_lowercase().contains(&term)
+            })
+            .map(|a| PopupRow {
+                id: format!("a:{}", a.id),
+                label: a.name.clone(),
+                hint: format!("@{}", a.id),
+                description: String::new(),
+                insert: format!("@{}", a.id),
+                disabled: false,
+            })
+            .collect();
+        if !agent_rows.is_empty() {
+            let badge = agent_rows.len().to_string();
+            tabs.push(MentionTabGroup {
+                tab: MentionTab::Agents,
+                label: tr_ref(language, "Agents"),
+                badge,
+                rows: agent_rows,
+                page_info: None,
+            });
+        }
+
+        let now = super::now_ms();
+        let all_candidate_sessions: Vec<_> = s
+            .sessions
+            .iter()
+            .filter(|info| {
+                info.asid.0 != current_asid
+                    && !info.asid.0.starts_with("new-")
+                    && info.parent_id.is_none()
+            })
+            .collect();
+        let has_any_sessions = !all_candidate_sessions.is_empty();
+        let custom_session_q = s.mention_session_search.text.trim().to_lowercase();
+        let session_term = if custom_session_q.is_empty() {
+            term.as_str()
+        } else {
+            custom_session_q.as_str()
+        };
+        let mut sessions: Vec<_> = all_candidate_sessions
+            .into_iter()
+            .filter(|info| {
+                if session_term.is_empty() {
+                    return true;
+                }
+                let title = super::title_of(info).to_lowercase();
+                title.contains(session_term)
+                    || info.agent_id.to_lowercase().contains(session_term)
+                    || info
+                        .directory
+                        .as_deref()
+                        .is_some_and(|d| d.to_lowercase().contains(session_term))
+                    || info.asid.0.to_lowercase().starts_with(session_term)
+            })
+            .collect();
+        sessions.sort_by(|a, b| {
+            let a_same_dir = current_dir.is_some() && a.directory.as_deref() == current_dir;
+            let b_same_dir = current_dir.is_some() && b.directory.as_deref() == current_dir;
+            b_same_dir
+                .cmp(&a_same_dir)
+                .then_with(|| b.updated_ms.cmp(&a.updated_ms))
+        });
+        let total_sessions = sessions.len();
+        let total_pages = total_sessions.div_ceil(MENTION_PAGE_SIZE).max(1);
+        let clamped_page = s.mention_session_page.min(total_pages - 1);
+        let start = clamped_page * MENTION_PAGE_SIZE;
+        let end = (start + MENTION_PAGE_SIZE).min(total_sessions);
+        let mut session_rows: Vec<PopupRow> = sessions[start..end]
+            .iter()
+            .map(|info| {
+                let title = super::title_of(info);
+                let token_label = session_mention_label(info);
+                let folder = info
+                    .directory
+                    .as_deref()
+                    .and_then(|d| std::path::Path::new(d).file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                let age = super::ago(info.updated_ms, now, language);
+                let desc = if folder.is_empty() {
+                    age
+                } else {
+                    format!("{folder} · {age}")
+                };
+                let insert = format!("@{token_label}");
+                PopupRow {
+                    id: format!("ss:{}|{insert}", info.asid.0),
+                    label: title,
+                    hint: String::new(),
+                    description: desc,
+                    insert,
+                    disabled: false,
+                }
+            })
+            .collect();
+        let keep_open_for_search = !custom_session_q.is_empty() && has_any_sessions;
+        if !session_rows.is_empty() || keep_open_for_search {
+            if session_rows.is_empty() {
+                session_rows.push(empty_notice_row(tr_ref(language, "No matching sessions")));
+            }
+            let page_info = (total_sessions > MENTION_PAGE_SIZE).then(|| MentionPageInfo {
+                page: clamped_page,
+                has_prev: clamped_page > 0,
+                has_next: end < total_sessions,
+                summary: format!("{}–{end} / {total_sessions}", start + 1),
+            });
+            tabs.push(MentionTabGroup {
+                tab: MentionTab::Sessions,
+                label: tr_ref(language, "Sessions"),
+                badge: total_sessions.to_string(),
+                rows: session_rows,
+                page_info,
+            });
+        }
+    }
+
     let mut peers: Vec<_> = mention_computers(s, slot)
         .into_iter()
         .filter(|p| term.is_empty() || p.name.to_lowercase().starts_with(&term))
@@ -1636,10 +2021,9 @@ fn mention_popup(s: &UiState, slot: Slot) -> PopupState {
             (false, false, false) => 3,
         }
     });
-    let mut rows: Vec<PopupRow> = Vec::new();
-    if !peers.is_empty() {
-        rows.push(section_header("hdr:computers", tr_ref(language, "Computers")).row);
-        rows.extend(peers.into_iter().map(|p| {
+    let peer_rows: Vec<PopupRow> = peers
+        .into_iter()
+        .map(|p| {
             let detail = if p.current {
                 tr_ref(language, "Current")
             } else if p.revoked {
@@ -1657,28 +2041,120 @@ fn mention_popup(s: &UiState, slot: Slot) -> PopupState {
                 insert: format!("@{}", p.name),
                 disabled: !p.reachable || p.revoked,
             }
-        }));
+        })
+        .collect();
+    if !peer_rows.is_empty() {
+        let badge = peer_rows.len().to_string();
+        tabs.push(MentionTabGroup {
+            tab: MentionTab::Computers,
+            label: tr_ref(language, "Computers"),
+            badge,
+            rows: peer_rows,
+            page_info: None,
+        });
     }
+
     if can_mention_files(s, slot) {
-        let files = s.file_hits.iter().take(MAX_FILE_ROWS);
-        if !s.file_hits.is_empty() && term.is_empty() {
-            rows.push(section_header("hdr:files", tr_ref(language, "Files in this project")).row);
+        let has_next = s.file_hits.len() > MENTION_PAGE_SIZE;
+        let mut file_rows: Vec<PopupRow> = s
+            .file_hits
+            .iter()
+            .take(MENTION_PAGE_SIZE)
+            .map(|h| PopupRow {
+                id: format!("f:{}", h.path),
+                label: h.name.clone(),
+                hint: String::new(),
+                description: h.path.clone(),
+                insert: h.path.clone(),
+                disabled: false,
+            })
+            .collect();
+        let shown = file_rows.len();
+        let custom_file_q = !s.mention_file_search.text.trim().is_empty();
+        let has_other_tabs = !tabs.is_empty();
+        if !file_rows.is_empty() || custom_file_q || s.mention_file_page > 0 || has_other_tabs {
+            let offset = s.mention_file_page * MENTION_PAGE_SIZE;
+            let badge = if shown == 0 && offset == 0 {
+                "0".to_string()
+            } else if has_next {
+                format!("{}+", offset + shown)
+            } else {
+                (offset + shown).to_string()
+            };
+            if file_rows.is_empty() {
+                file_rows.push(empty_notice_row(tr_ref(language, "No matching files")));
+            }
+            let page_info = (s.mention_file_page > 0 || has_next).then(|| MentionPageInfo {
+                page: s.mention_file_page,
+                has_prev: s.mention_file_page > 0,
+                has_next,
+                summary: format!(
+                    "{}–{}{}",
+                    offset + 1,
+                    offset + shown.max(1),
+                    if has_next { "+" } else { "" }
+                ),
+            });
+            tabs.push(MentionTabGroup {
+                tab: MentionTab::Files,
+                label: tr_ref(language, "Files"),
+                badge,
+                rows: file_rows,
+                page_info,
+            });
         }
-        rows.extend(files.map(|h| PopupRow {
-            id: format!("f:{}", h.path),
-            label: h.name.clone(),
-            hint: String::new(),
-            description: h.path.clone(),
-            insert: h.path.clone(),
-            disabled: false,
-        }));
     }
-    if rows.is_empty() {
-        return PopupState::Closed {
-            reason: ClosedReason::NoMatch,
+
+    if tabs.is_empty() {
+        return Err(ClosedReason::NoMatch);
+    }
+    let active_tab = if tabs.iter().any(|g| g.tab == s.mention_tab) {
+        let requested_has_real_rows = tabs
+            .iter()
+            .find(|g| g.tab == s.mention_tab)
+            .is_some_and(|g| g.rows.iter().any(|r| !r.id.starts_with("empty:")));
+        let custom_search_active = match s.mention_tab {
+            MentionTab::Sessions => !s.mention_session_search.text.trim().is_empty(),
+            MentionTab::Files => {
+                !s.mention_file_search.text.trim().is_empty() || s.mention_file_page > 0
+            }
+            _ => false,
         };
+        if requested_has_real_rows || custom_search_active || term.is_empty() {
+            s.mention_tab
+        } else {
+            tabs.iter()
+                .find(|g| g.rows.iter().any(|r| !r.id.starts_with("empty:")))
+                .map_or(s.mention_tab, |g| g.tab)
+        }
+    } else {
+        tabs[0].tab
+    };
+    Ok(MentionPopupGroups {
+        query,
+        tabs,
+        active_tab,
+    })
+}
+
+/// The `@` popup (App `file-mention-panel`): tabbed across Agents, Sessions,
+/// Computers, and Files, displaying the active tab's rows.
+fn mention_popup(s: &UiState, slot: Slot) -> PopupState {
+    match mention_popup_groups(s, slot) {
+        Ok(mut groups) => {
+            let rows = groups
+                .tabs
+                .iter_mut()
+                .find(|g| g.tab == groups.active_tab)
+                .map(|g| std::mem::take(&mut g.rows))
+                .unwrap_or_default();
+            PopupState::Open {
+                query: groups.query,
+                rows,
+            }
+        }
+        Err(reason) => PopupState::Closed { reason },
     }
-    PopupState::Open { query, rows }
 }
 
 /// The popup the draft calls for now: `/` commands, `$` skills or `@`
@@ -1703,7 +2179,7 @@ fn current_popup(s: &UiState, slot: Slot) -> Option<(&'static str, &'static str,
 }
 
 fn pickable(row: &PopupRow) -> bool {
-    !row.disabled && !row.id.starts_with("hdr:")
+    !row.disabled && !row.id.starts_with("hdr:") && !row.id.starts_with("empty:")
 }
 
 /// The keyboard's row in an open popup: the one it moved to while the
@@ -1723,7 +2199,7 @@ fn active_row(s: &UiState, state: &PopupState) -> Option<usize> {
 
 /// Pick row `id` of the open popup into the draft.
 fn choose(s: &mut UiState, slot: Slot, query: &crate::model::composer_popup::PopupQuery, id: &str) {
-    if id.starts_with("hdr:") {
+    if id.starts_with("hdr:") || id.starts_with("empty:") {
         return;
     }
     let (insert, kind) = match id.split_once(':') {
@@ -1736,11 +2212,20 @@ fn choose(s: &mut UiState, slot: Slot, query: &crate::model::composer_popup::Pop
             (insert, PickKind::Plain)
         }
         Some(("s", id)) => (format!("${id}"), PickKind::Plain),
+        Some(("a", agent_id)) => (
+            format!("@{agent_id}"),
+            PickKind::Agent(agent_id.to_string()),
+        ),
+        Some(("ss", payload)) => {
+            let (asid, insert) = payload.split_once('|').unwrap_or((payload, payload));
+            (insert.to_string(), PickKind::Session(asid.to_string()))
+        }
         Some(("p", name)) => (format!("@{name}"), PickKind::Computer),
         Some(("f", path)) => (path.to_string(), PickKind::File),
         _ => return,
     };
     s.popup_active = None;
+    reset_mention_tab_filters(s);
     apply_pick(s, slot, query, &insert, kind);
 }
 
@@ -1750,7 +2235,7 @@ pub(super) fn popup_key(s: &mut UiState, slot: Slot, ev: &rune::KeyEvent) -> boo
     if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
         return false;
     }
-    let Some((_, _, state)) = current_popup(s, slot) else {
+    let Some((popup_key_id, _, state)) = current_popup(s, slot) else {
         return false;
     };
     let PopupState::Open { query, rows } = &state else {
@@ -1775,6 +2260,25 @@ pub(super) fn popup_key(s: &mut UiState, slot: Slot, ev: &rune::KeyEvent) -> boo
             true
         }
         rune::Key::Tab => {
+            if popup_key_id == "mention-popup" {
+                if let Ok(groups) = mention_popup_groups(s, slot) {
+                    if groups.tabs.len() > 1 {
+                        let idx = groups
+                            .tabs
+                            .iter()
+                            .position(|g| g.tab == groups.active_tab)
+                            .unwrap_or(0);
+                        let next_idx = if ev.mods.shift {
+                            (idx + groups.tabs.len() - 1) % groups.tabs.len()
+                        } else {
+                            (idx + 1) % groups.tabs.len()
+                        };
+                        s.mention_tab = groups.tabs[next_idx].tab;
+                        s.popup_active = None;
+                        return true;
+                    }
+                }
+            }
             if picks.is_empty() {
                 return true;
             }
@@ -1816,6 +2320,92 @@ pub(super) fn popup_key(s: &mut UiState, slot: Slot, ev: &rune::KeyEvent) -> boo
     }
 }
 
+fn agent_quota_indicator(s: &UiState, k: &Kit, agent_id: &str) -> Option<El> {
+    if let Some(pct) = super::orchestration::agent_min_remaining_pct(s, agent_id, None) {
+        let clamped = pct.clamp(0.0, 100.0);
+        let rounded = clamped.round() as i32;
+        let fill_color = if clamped <= 10.0 {
+            k.c.danger.fg
+        } else if clamped <= 25.0 {
+            k.c.warning.fg
+        } else {
+            super::agents::color(agent_id, s.dark)
+        };
+        let bar_w = 56.0_f32;
+        let inner_w = if clamped <= 0.0 {
+            0.0
+        } else {
+            (bar_w * (clamped as f32 / 100.0)).clamp(3.0, bar_w)
+        };
+        let mut track = el()
+            .w(bar_w)
+            .h(5.0)
+            .radius(2.5)
+            .fill(k.c.text_base.alpha(if s.dark { 0.14 } else { 0.10 }));
+        if inner_w > 0.0 {
+            track = track.child(el().w(inner_w).h(5.0).radius(2.5).fill(fill_color));
+        }
+        return Some(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(track)
+                .child(
+                    text(format!("{rounded}%"))
+                        .font(k.ty.caption())
+                        .color(if clamped <= 10.0 {
+                            k.c.danger.fg
+                        } else if clamped <= 25.0 {
+                            k.c.warning.fg
+                        } else {
+                            k.c.text_muted
+                        }),
+                )
+                .a11y_hidden(),
+        );
+    }
+    let raw = s.account_limits.get(agent_id)?.as_ref()?;
+    if raw.get("status").and_then(serde_json::Value::as_str) != Some("available") {
+        return None;
+    }
+    let buckets = raw.get("limits").and_then(serde_json::Value::as_array)?;
+    for bucket in buckets {
+        if let Some(credits) = bucket.get("credits") {
+            if credits
+                .get("unlimited")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                return Some(
+                    text("∞")
+                        .font(k.ty.caption())
+                        .color(k.c.text_muted)
+                        .a11y_hidden(),
+                );
+            }
+            if let Some(balance) = credits.get("balance").and_then(serde_json::Value::as_str) {
+                let unit = credits
+                    .get("unit")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let label = match unit {
+                    "CNY" => format!("¥{balance}"),
+                    "USD" => format!("${balance}"),
+                    "" => balance.to_string(),
+                    other => format!("{balance} {other}"),
+                };
+                return Some(
+                    text(label)
+                        .font(k.ty.caption())
+                        .color(k.c.text_muted)
+                        .a11y_hidden(),
+                );
+            }
+        }
+    }
+    None
+}
+
 fn mount_popup(
     s: &UiState,
     k: &Kit,
@@ -1838,8 +2428,16 @@ fn mount_popup(
     let look = s.look();
     let anchor = match slot {
         Slot::Session => card_layout_key(s.selected.as_deref(), s.in_split()),
-        Slot::Start => "start-draft".to_string(),
+        Slot::Start => "home-card".to_string(),
     };
+    let popup_width = rune::memo::layout_with(&anchor, |r| r[2].round())
+        .or_else(|| {
+            (slot == Slot::Session && !s.in_split())
+                .then(|| rune::memo::layout_with("composer-card", |r| r[2].round()))
+                .flatten()
+        })
+        .unwrap_or(560.0)
+        .max(320.0);
 
     let close_query = query.clone();
     layer.push(
@@ -1853,17 +2451,276 @@ fn mount_popup(
             }),
     );
 
-    let header = row()
-        .key(format!("{key}-header"))
-        .w_full()
-        .px(10.0)
-        .py(4.0)
-        .center_y()
-        .child(
-            text(label.to_string())
-                .font(k.ty.small_medium)
-                .color(k.c.text_faint),
-        );
+    let language = s.cfg.general.language;
+    let draft_focus_key = if slot == Slot::Start {
+        "start-draft"
+    } else {
+        "draft"
+    };
+    let mention_groups = (key == "mention-popup")
+        .then(|| mention_popup_groups(s, slot).ok())
+        .flatten();
+
+    let header = if let Some(ref groups) = mention_groups {
+        let mut tabs_bar = row()
+            .key("mention-tabs-bar")
+            .w_full()
+            .px(6.0)
+            .py(4.0)
+            .gap(4.0)
+            .center_y();
+        for g in &groups.tabs {
+            let tab_val = g.tab;
+            let selected = tab_val == groups.active_tab;
+            let mut pill = row()
+                .key(format!("mention-tab-{tab_val:?}"))
+                .h(26.0)
+                .px(10.0)
+                .gap(5.0)
+                .center_y()
+                .radius(k.radius.md)
+                .cursor(rune::Cursor::Pointer)
+                .role("tab")
+                .label(g.label)
+                .child(
+                    text(g.label.to_string())
+                        .font(if selected {
+                            k.ty.small_medium
+                        } else {
+                            k.ty.small
+                        })
+                        .color(if selected {
+                            k.c.text_accent
+                        } else {
+                            k.c.text_muted
+                        }),
+                )
+                .child(
+                    row()
+                        .h(15.0)
+                        .px(4.5)
+                        .center()
+                        .radius(k.radius.sm)
+                        .fill(if selected {
+                            k.c.bg_accent.alpha(if s.dark { 0.22 } else { 0.14 })
+                        } else {
+                            k.c.text_base.alpha(0.07)
+                        })
+                        .child(
+                            text(g.badge.clone())
+                                .font(k.ty.caption())
+                                .color(if selected {
+                                    k.c.text_accent
+                                } else {
+                                    k.c.text_faint
+                                }),
+                        ),
+                )
+                .on_press(move |s: &mut UiState| {
+                    s.mention_tab = tab_val;
+                    s.popup_active = None;
+                });
+            if selected {
+                pill = pill.fill(k.c.bg_accent.alpha(if s.dark { 0.18 } else { 0.11 }));
+            } else {
+                pill = pill.hover(k.c.hover);
+            }
+            tabs_bar = tabs_bar.child(pill);
+        }
+        tabs_bar
+    } else {
+        row()
+            .key(format!("{key}-header"))
+            .w_full()
+            .px(10.0)
+            .py(4.0)
+            .center_y()
+            .child(
+                text(label.to_string())
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_faint),
+            )
+    };
+
+    let search_bar = mention_groups
+        .as_ref()
+        .and_then(|groups| match groups.active_tab {
+            MentionTab::Sessions => {
+                let has_text = !s.mention_session_search.text.is_empty();
+                let input = TextInput::new(&s.mention_session_search)
+                    .placeholder(tr_ref(language, "Search sessions"))
+                    .leading_icon(&rune_kit::glyphs::SEARCH)
+                    .leading_icon_size(13.0)
+                    .plain()
+                    .on_edit(|s: &mut UiState| &mut s.mention_session_search)
+                    .on_change(|s: &mut UiState, _: &mut Tx| {
+                        s.mention_session_page = 0;
+                        s.popup_active = None;
+                    })
+                    .on_key(move |s: &mut UiState, ev: &rune::KeyEvent, tx: &mut Tx| {
+                        let is_commit_or_close =
+                            matches!(ev.key, rune::Key::Enter | rune::Key::Escape);
+                        let handled = popup_key(s, slot, ev);
+                        if handled && is_commit_or_close {
+                            tx.focus(draft_focus_key, false);
+                        }
+                        handled
+                    })
+                    .build(k)
+                    .key("mention-session-search-input")
+                    .grow(1.0)
+                    .min_w(0.0);
+                let mut bar = row()
+                    .key("mention-session-search-bar")
+                    .w_full()
+                    .h(32.0)
+                    .px(8.0)
+                    .gap(6.0)
+                    .center_y()
+                    .child(input);
+                if has_text {
+                    bar = bar.child(
+                        rune_kit::IconButton::new(k.glyph.close)
+                            .variant(rune_kit::IconButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .label(tr_ref(language, "Clear"))
+                            .on_press(|s: &mut UiState| {
+                                s.mention_session_search = TextEdit::new("");
+                                s.mention_session_page = 0;
+                                s.popup_active = None;
+                            })
+                            .build(k)
+                            .key("mention-session-search-clear"),
+                    );
+                }
+                Some(bar)
+            }
+            MentionTab::Files => {
+                let has_text = !s.mention_file_search.text.is_empty();
+                let input = TextInput::new(&s.mention_file_search)
+                    .placeholder(tr_ref(language, "Search files"))
+                    .leading_icon(&rune_kit::glyphs::SEARCH)
+                    .leading_icon_size(13.0)
+                    .plain()
+                    .on_edit(|s: &mut UiState| &mut s.mention_file_search)
+                    .on_change(move |s: &mut UiState, _: &mut Tx| {
+                        s.mention_file_page = 0;
+                        s.popup_active = None;
+                        sync_mention_file_search_page(s, slot, false);
+                    })
+                    .on_key(move |s: &mut UiState, ev: &rune::KeyEvent, tx: &mut Tx| {
+                        let is_commit_or_close =
+                            matches!(ev.key, rune::Key::Enter | rune::Key::Escape);
+                        let handled = popup_key(s, slot, ev);
+                        if handled && is_commit_or_close {
+                            tx.focus(draft_focus_key, false);
+                        }
+                        handled
+                    })
+                    .build(k)
+                    .key("mention-file-search-input")
+                    .grow(1.0)
+                    .min_w(0.0);
+                let mut bar = row()
+                    .key("mention-file-search-bar")
+                    .w_full()
+                    .h(32.0)
+                    .px(8.0)
+                    .gap(6.0)
+                    .center_y()
+                    .child(input);
+                if has_text {
+                    bar = bar.child(
+                        rune_kit::IconButton::new(k.glyph.close)
+                            .variant(rune_kit::IconButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .label(tr_ref(language, "Clear"))
+                            .on_press(move |s: &mut UiState| {
+                                s.mention_file_search = TextEdit::new("");
+                                s.mention_file_page = 0;
+                                s.popup_active = None;
+                                sync_mention_file_search_page(s, slot, true);
+                            })
+                            .build(k)
+                            .key("mention-file-search-clear"),
+                    );
+                }
+                Some(bar)
+            }
+            MentionTab::Agents | MentionTab::Computers => None,
+        });
+
+    let pagination_footer = mention_groups.as_ref().and_then(|groups| {
+        let active_group = groups.tabs.iter().find(|g| g.tab == groups.active_tab)?;
+        let info = active_group.page_info.as_ref()?;
+        let active_tab = groups.active_tab;
+        let cur_page = info.page;
+        let has_prev = info.has_prev;
+        let has_next = info.has_next;
+        let prev_btn = Button::new(format!("‹ {}", tr_ref(language, "Previous page")))
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .disabled(!has_prev)
+            .on_press(move |s: &mut UiState| {
+                if !has_prev {
+                    return;
+                }
+                match active_tab {
+                    MentionTab::Sessions => {
+                        s.mention_session_page = cur_page.saturating_sub(1);
+                        s.popup_active = None;
+                    }
+                    MentionTab::Files => {
+                        s.mention_file_page = cur_page.saturating_sub(1);
+                        s.popup_active = None;
+                        sync_mention_file_search_page(s, slot, true);
+                    }
+                    _ => {}
+                }
+            })
+            .build(k)
+            .key("mention-page-prev");
+        let next_btn = Button::new(format!("{} ›", tr_ref(language, "Next page")))
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .disabled(!has_next)
+            .on_press(move |s: &mut UiState| {
+                if !has_next {
+                    return;
+                }
+                match active_tab {
+                    MentionTab::Sessions => {
+                        s.mention_session_page = cur_page + 1;
+                        s.popup_active = None;
+                    }
+                    MentionTab::Files => {
+                        s.mention_file_page = cur_page + 1;
+                        s.popup_active = None;
+                        sync_mention_file_search_page(s, slot, true);
+                    }
+                    _ => {}
+                }
+            })
+            .build(k)
+            .key("mention-page-next");
+        Some(
+            row()
+                .key("mention-pagination-footer")
+                .w_full()
+                .h(30.0)
+                .px(10.0)
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(info.summary.clone())
+                        .font(k.ty.caption())
+                        .color(k.c.text_faint)
+                        .grow(1.0),
+                )
+                .child(prev_btn)
+                .child(next_btn),
+        )
+    });
 
     let mut row_els = col()
         .key("popup-rows")
@@ -1886,20 +2743,50 @@ fn mount_popup(
             continue;
         }
 
-        let glyph = if id.starts_with("c:") {
-            &super::parts::glyphs::TERMINAL
-        } else if id.starts_with("s:") {
-            &super::parts::glyphs::WORKFLOW
-        } else if id.starts_with("p:") {
-            &super::parts::glyphs::COMPUTER
-        } else {
-            &super::parts::glyphs::DOCUMENT
-        };
+        if r.id.starts_with("empty:") {
+            let empty_el = row()
+                .key(format!("{key}-empty-{i}"))
+                .w_full()
+                .h(44.0)
+                .px(12.0)
+                .center()
+                .child(text(&r.label).font(k.ty.small).color(k.c.text_faint));
+            row_els = row_els.child(empty_el);
+            continue;
+        }
 
         let icon_color = if is_active {
             k.c.text_accent
         } else {
             k.c.icon_muted
+        };
+
+        let lead_icon = if let Some(agent_id) = id.strip_prefix("a:") {
+            el().size(16.0, 16.0)
+                .center()
+                .child(super::agents::mark(agent_id, 15.0, s.dark))
+                .a11y_hidden()
+        } else if let Some(rest) = id.strip_prefix("ss:") {
+            let (asid, _) = rest.split_once('|').unwrap_or((rest, ""));
+            let session_agent = s
+                .session_by_id(asid)
+                .map(|info| info.agent_id.as_str())
+                .unwrap_or("agent");
+            el().size(16.0, 16.0)
+                .center()
+                .child(super::agents::mark(session_agent, 15.0, s.dark))
+                .a11y_hidden()
+        } else {
+            let glyph = if id.starts_with("c:") {
+                &super::parts::glyphs::TERMINAL
+            } else if id.starts_with("s:") {
+                &super::parts::glyphs::WORKFLOW
+            } else if id.starts_with("p:") {
+                &super::parts::glyphs::COMPUTER
+            } else {
+                &super::parts::glyphs::DOCUMENT
+            };
+            rune::icon(glyph, 14.0).color(icon_color).a11y_hidden()
         };
 
         let mut item = row()
@@ -1910,7 +2797,7 @@ fn mount_popup(
             .position_in_set(i + 1, rows.len())
             .focus_selected(is_active)
             .w_full()
-            .h(30.0)
+            .h(34.0)
             .px(8.0)
             .gap(8.0)
             .center_y()
@@ -1928,7 +2815,7 @@ fn mount_popup(
             item = item.child(el().key("indent").w(3.0).h(14.0));
         }
 
-        item = item.child(rune::icon(glyph, 14.0).color(icon_color).a11y_hidden());
+        item = item.child(lead_icon);
 
         let label_el = text(&r.label)
             .font(k.ty.ui_compact)
@@ -1941,7 +2828,35 @@ fn mount_popup(
             .truncate()
             .a11y_hidden();
 
-        if !r.description.is_empty() || !r.hint.is_empty() {
+        if let Some(agent_id) = id.strip_prefix("a:") {
+            item = item.child(label_el);
+            if !r.hint.is_empty() {
+                item = item.child(
+                    text(&r.hint)
+                        .key("hint")
+                        .font(k.ty.caption())
+                        .color(k.c.text_faint)
+                        .a11y_hidden(),
+                );
+            }
+            item = item.child(el().grow(1.0).min_w(4.0));
+            if let Some(quota) = agent_quota_indicator(s, k, agent_id) {
+                item = item.child(quota);
+            }
+        } else if id.starts_with("ss:") {
+            item = item.child(label_el.grow(1.0).min_w(0.0));
+            if !r.description.is_empty() {
+                item = item.child(
+                    text(&r.description)
+                        .key("desc")
+                        .font(k.ty.caption())
+                        .color(k.c.text_faint)
+                        .shrink()
+                        .truncate()
+                        .a11y_hidden(),
+                );
+            }
+        } else if !r.description.is_empty() || !r.hint.is_empty() {
             item = item.child(label_el);
             if !r.hint.is_empty() {
                 item = item.child(
@@ -1991,6 +2906,7 @@ fn mount_popup(
                 })
                 .on_press_tx(move |s: &mut UiState, _tx: &mut Tx| {
                     choose(s, slot, &q_press, &id_clone);
+                    _tx.focus(draft_focus_key, false);
                 });
         }
 
@@ -2002,8 +2918,8 @@ fn mount_popup(
         .role("listbox")
         .label(label)
         .w_full()
-        .h((rows.len() as f32 * 34.0 + 4.0).min(320.0))
-        .min_h(34.0)
+        .h((rows.len() as f32 * 36.0 + 6.0).min(320.0))
+        .min_h(36.0)
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
         })
@@ -2014,15 +2930,33 @@ fn mount_popup(
         .shrink()
         .min_h(0.0);
 
-    let panel = col()
+    let mut panel = col()
         .key(format!("{key}-panel"))
         .preserve_focus_on_press(true)
-        .w(380.0)
+        .w(popup_width)
         .padding(4.0)
         .on_press(|_: &mut UiState| {})
         .child(header)
-        .child(el().w_full().h(1.0).fill(k.c.border_weak).mb(2.0))
-        .child(viewport);
+        .child(el().w_full().h(1.0).fill(k.c.border_weak).mb(2.0));
+    if let Some(bar) = search_bar {
+        panel = panel.child(bar).child(
+            el().w_full()
+                .h(1.0)
+                .fill(k.c.border_weak.alpha(0.7))
+                .mb(2.0),
+        );
+    }
+    panel = panel.child(viewport);
+    if let Some(footer) = pagination_footer {
+        panel = panel
+            .child(
+                el().w_full()
+                    .h(1.0)
+                    .fill(k.c.border_weak.alpha(0.7))
+                    .mt(2.0),
+            )
+            .child(footer);
+    }
 
     let panel = look.floating_surface(k, panel, k.radius.lg);
 
@@ -2296,15 +3230,30 @@ fn apply_session_model(s: &mut UiState, asid: String, model: ModelRef) {
 
 pub(super) fn switch_effort(s: &mut UiState, slot: Slot, variant: Option<String>) {
     s.menu = None;
-    let (view, explicit) = match slot {
-        Slot::Start => (s.start_catalog.as_deref(), s.start_model.as_ref()),
-        Slot::Session => (
-            s.catalog.as_deref(),
-            s.current().and_then(|i| i.model.as_ref()),
-        ),
+    let view = match slot {
+        Slot::Start => s.start_catalog.as_deref(),
+        Slot::Session => s.catalog.as_deref(),
     };
     let Some(view) = view else { return };
-    let Some(mut model) = explicit.or(view.catalog.defaults.model.as_ref()).cloned() else {
+    let base_model = match slot {
+        Slot::Start => super::home::effective_start_model(s),
+        Slot::Session => s
+            .current()
+            .and_then(|i| i.model.clone())
+            .or_else(|| view.catalog.defaults.model.clone())
+            .or_else(|| {
+                view.catalog
+                    .models
+                    .iter()
+                    .find(|m| m.enabled)
+                    .map(|m| ModelRef {
+                        provider_id: m.provider_id.clone(),
+                        model_id: m.id.clone(),
+                        variant: None,
+                    })
+            }),
+    };
+    let Some(mut model) = base_model else {
         return;
     };
     let offered = super::labels::catalog_model_info(view, &model).and_then(|m| m.variants.as_ref());
@@ -2318,7 +3267,10 @@ pub(super) fn switch_effort(s: &mut UiState, slot: Slot, variant: Option<String>
     }
     model.variant = variant;
     match slot {
-        Slot::Start => s.start_model = Some(model),
+        Slot::Start => {
+            s.start_model = Some(model);
+            s.start_model_explicit = true;
+        }
         Slot::Session => {
             if let Some(asid) = s.selected.clone() {
                 apply_session_model(s, asid, model);
@@ -2606,8 +3558,13 @@ fn newline_key(s: &mut UiState, slot: Slot, ev: &rune::KeyEvent) -> bool {
 pub(super) fn draft_pill_style(k: &Kit) -> impl Fn(&str) -> PillStyle {
     let accent = k.c.bg_accent;
     let info = k.c.info.icon;
+    let success = k.c.success.icon;
     move |id| {
-        if id.starts_with("computer:") {
+        if id.starts_with("agent:") {
+            PillStyle::default().bg(accent.alpha(0.24)).fg(accent)
+        } else if id.starts_with("session:") {
+            PillStyle::default().bg(success.alpha(0.20)).fg(success)
+        } else if id.starts_with("computer:") {
             PillStyle::default().bg(accent.alpha(0.22)).fg(accent)
         } else if id.starts_with("file:") {
             PillStyle::default().bg(info.alpha(0.18)).fg(info)
@@ -4400,6 +5357,294 @@ mod tests {
                 "Tab acceptance must never auto-submit"
             );
         }
+    }
+
+    #[test]
+    fn mention_popup_groups_agents_and_sessions_and_dispatches_handoff_switching_pane() {
+        use muqun_gateway::agents::AgentSessionInfo;
+
+        let (tx, mut rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.agents = vec![
+            test_agent("claude", true, true, true, true),
+            test_agent("codex", true, true, true, true),
+        ];
+        let src: AgentSessionInfo = serde_json::from_value(serde_json::json!({
+            "asid": "ses-claude-1",
+            "agent_id": "claude",
+            "title": "Design auth flow",
+            "directory": "/work/repo",
+            "status": "idle",
+            "updated_ms": 100
+        }))
+        .unwrap();
+        let sibling: AgentSessionInfo = serde_json::from_value(serde_json::json!({
+            "asid": "ses-codex-2",
+            "agent_id": "codex",
+            "title": "Write auth tests",
+            "directory": "/work/repo",
+            "status": "idle",
+            "updated_ms": 90
+        }))
+        .unwrap();
+        s.sessions = vec![src, sibling.clone()];
+        s.selected = Some("ses-claude-1".into());
+        s.mode = crate::ui::Mode::Session;
+        while rx.try_recv().is_ok() {}
+
+        // 1. Typing `@` opens tabbed popup defaulting to Agents ("a:codex"), and switching to Sessions tab shows ("ss:ses-codex-2|...") with session title.
+        s.draft = fresh("@");
+        s.draft.set_caret(1);
+        let PopupState::Open { query, rows } = mention_popup(&s, Slot::Session) else {
+            panic!("expected mention popup to open");
+        };
+        assert!(rows.iter().any(|r| r.id == "a:codex"));
+        assert!(
+            !rows.iter().any(|r| r.id == "a:claude"),
+            "current session's own agent stays hidden on empty query"
+        );
+        s.mention_tab = MentionTab::Sessions;
+        let PopupState::Open {
+            rows: session_rows, ..
+        } = mention_popup(&s, Slot::Session)
+        else {
+            panic!("expected sessions tab to open");
+        };
+        let srow = session_rows
+            .iter()
+            .find(|r| r.id.starts_with("ss:ses-codex-2|"))
+            .expect("sibling session row");
+        assert_eq!(srow.label, "Write auth tests");
+        let session_row = srow.id.clone();
+        s.mention_tab = MentionTab::Agents;
+
+        // 2. Picking `@codex` inserts an `agent:codex` pill; submitting sends `ComposeCommand::Handoff`!
+        choose(&mut s, Slot::Session, &query, "a:codex");
+        s.draft.insert("implement rotation lock");
+        submit_session(&mut s);
+
+        let mut handoff_token = None;
+        while let Ok(cmd) = rx.try_recv() {
+            if let Command::Compose(ComposeCommand::Handoff {
+                token,
+                source,
+                target,
+                text,
+                ..
+            }) = cmd
+            {
+                assert_eq!(source.0, "ses-claude-1");
+                assert_eq!(
+                    target,
+                    crate::hub::HandoffTarget::Agent {
+                        agent_id: "codex".into(),
+                        directory: Some("/work/repo".into()),
+                    }
+                );
+                assert_eq!(text, "implement rotation lock");
+                handoff_token = Some(token);
+            }
+        }
+        let token = handoff_token.expect("expected ComposeCommand::Handoff for @agent");
+
+        // Receipt switches active pane directly to the newly created Codex session!
+        let created_codex: AgentSessionInfo = serde_json::from_value(serde_json::json!({
+            "asid": "ses-codex-new",
+            "agent_id": "codex",
+            "title": "implement rotation lock",
+            "directory": "/work/repo",
+            "status": "busy",
+            "updated_ms": 200
+        }))
+        .unwrap();
+        s.apply_updates(vec![crate::model::inbox::Update::Composer(Box::new(
+            crate::model::compose::ComposerUpdate::HandedOff {
+                token,
+                source_asid: "ses-claude-1".into(),
+                result: Ok(Box::new(crate::hub::HandoffReceipt {
+                    created: true,
+                    source_asid: "ses-claude-1".into(),
+                    target_asid: "ses-codex-new".into(),
+                    target_agent_id: "codex".into(),
+                    target_session: created_codex,
+                })),
+            },
+        ))]);
+        assert_eq!(s.selected.as_deref(), Some("ses-codex-new"));
+
+        // 3. Switching back to `ses-claude-1` and picking an existing `@session` on Sessions tab dispatches Session handoff!
+        s.open_session_current("ses-claude-1");
+        while rx.try_recv().is_ok() {}
+        s.draft = fresh("@");
+        s.draft.set_caret(1);
+        s.mention_tab = MentionTab::Sessions;
+        let PopupState::Open { query: q2, .. } = mention_popup(&s, Slot::Session) else {
+            panic!("expected mention popup");
+        };
+        choose(&mut s, Slot::Session, &q2, &session_row);
+        s.draft.insert("add edge-case tests");
+        submit_session(&mut s);
+
+        let mut saw_session_handoff = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if let Command::Compose(ComposeCommand::Handoff {
+                source,
+                target,
+                text,
+                ..
+            }) = cmd
+            {
+                assert_eq!(source.0, "ses-claude-1");
+                assert_eq!(
+                    target,
+                    crate::hub::HandoffTarget::Session(AgentSessionId("ses-codex-2".into()))
+                );
+                assert_eq!(text, "add edge-case tests");
+                saw_session_handoff = true;
+            }
+        }
+        assert!(
+            saw_session_handoff,
+            "expected ComposeCommand::Handoff for @session"
+        );
+    }
+
+    #[test]
+    fn mention_popup_paginates_and_searches_sessions_and_files_without_computers_search() {
+        use crate::model::compose::FileHit;
+        use muqun_gateway::agents::AgentSessionInfo;
+
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.agents = vec![
+            test_agent("claude", true, true, true, true),
+            test_agent("codex", true, true, true, true),
+        ];
+        s.peers = vec![test_peer("srv-mini", "mini", true, false, false)];
+
+        let mut sessions: Vec<AgentSessionInfo> = Vec::new();
+        sessions.push(
+            serde_json::from_value(serde_json::json!({
+                "asid": "ses-current",
+                "agent_id": "claude",
+                "title": "Current work",
+                "directory": "/work/repo",
+                "status": "idle",
+                "updated_ms": 1000
+            }))
+            .unwrap(),
+        );
+        for idx in 1..=15 {
+            sessions.push(
+                serde_json::from_value(serde_json::json!({
+                    "asid": format!("ses-{idx:02}"),
+                    "agent_id": "codex",
+                    "title": format!("Feature task {idx:02}"),
+                    "directory": "/work/repo",
+                    "status": "idle",
+                    "updated_ms": 900 - idx
+                }))
+                .unwrap(),
+            );
+        }
+        s.sessions = sessions;
+        s.selected = Some("ses-current".into());
+        s.mode = crate::ui::Mode::Session;
+        s.file_hits = (1..=11)
+            .map(|i| FileHit {
+                path: format!("src/mod_{i:02}.rs"),
+                name: format!("mod_{i:02}.rs"),
+                kind: "text".into(),
+            })
+            .collect();
+
+        s.draft = fresh("@");
+        s.draft.set_caret(1);
+
+        // Agents & Computers tabs never paginate.
+        let data = mention_popup_groups(&s, Slot::Session).expect("mention data");
+        let agents_group = data
+            .tabs
+            .iter()
+            .find(|g| g.tab == MentionTab::Agents)
+            .expect("agents tab");
+        assert!(agents_group.page_info.is_none());
+        let computers_group = data
+            .tabs
+            .iter()
+            .find(|g| g.tab == MentionTab::Computers)
+            .expect("computers tab");
+        assert!(computers_group.page_info.is_none());
+
+        // Sessions tab paginates 15 items at 10 per page (page 0: 1–10 / 15, page 1: 11–15 / 15).
+        s.mention_tab = MentionTab::Sessions;
+        let data_p0 = mention_popup_groups(&s, Slot::Session).expect("sessions page 0");
+        let sessions_p0 = data_p0
+            .tabs
+            .iter()
+            .find(|g| g.tab == MentionTab::Sessions)
+            .unwrap();
+        assert_eq!(sessions_p0.rows.len(), 10);
+        let p0_info = sessions_p0.page_info.as_ref().expect("sessions pagination");
+        assert_eq!(p0_info.page, 0);
+        assert!(!p0_info.has_prev);
+        assert!(p0_info.has_next);
+        assert_eq!(p0_info.summary, "1–10 / 15");
+
+        s.mention_session_page = 1;
+        let data_p1 = mention_popup_groups(&s, Slot::Session).expect("sessions page 1");
+        let sessions_p1 = data_p1
+            .tabs
+            .iter()
+            .find(|g| g.tab == MentionTab::Sessions)
+            .unwrap();
+        assert_eq!(sessions_p1.rows.len(), 5);
+        let p1_info = sessions_p1
+            .page_info
+            .as_ref()
+            .expect("sessions page 1 info");
+        assert_eq!(p1_info.page, 1);
+        assert!(p1_info.has_prev);
+        assert!(!p1_info.has_next);
+        assert_eq!(p1_info.summary, "11–15 / 15");
+
+        // Searching inside Sessions filters only Sessions and keeps tab open on 0 matches.
+        s.mention_session_page = 0;
+        s.mention_session_search = fresh("Feature task 14");
+        let filtered = mention_popup_groups(&s, Slot::Session).unwrap();
+        let filtered_sessions = filtered
+            .tabs
+            .iter()
+            .find(|g| g.tab == MentionTab::Sessions)
+            .unwrap();
+        assert_eq!(filtered_sessions.rows.len(), 1);
+        assert_eq!(filtered_sessions.rows[0].label, "Feature task 14");
+
+        s.mention_session_search = fresh("no-such-session-needle");
+        let empty_filtered = mention_popup_groups(&s, Slot::Session).unwrap();
+        let empty_sessions = empty_filtered
+            .tabs
+            .iter()
+            .find(|g| g.tab == MentionTab::Sessions)
+            .expect("sessions tab stays open on empty search");
+        assert_eq!(empty_sessions.badge, "0");
+        assert_eq!(empty_sessions.rows[0].id, "empty:no-match");
+
+        // Files tab paginates 11 hits into 10 visible + has_next ("1–10+").
+        s.mention_tab = MentionTab::Files;
+        let files_data = mention_popup_groups(&s, Slot::Session).unwrap();
+        let files_group = files_data
+            .tabs
+            .iter()
+            .find(|g| g.tab == MentionTab::Files)
+            .unwrap();
+        assert_eq!(files_group.rows.len(), 10);
+        assert_eq!(files_group.badge, "10+");
+        let files_page = files_group.page_info.as_ref().expect("files pagination");
+        assert_eq!(files_page.page, 0);
+        assert!(!files_page.has_prev);
+        assert!(files_page.has_next);
+        assert_eq!(files_page.summary, "1–10+");
     }
 }
 
