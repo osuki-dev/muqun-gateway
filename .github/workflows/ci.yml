@@ -33,7 +33,9 @@ jobs:
       # The gateway drives tmux, so a test that looks it up finds it here the
       # same way it does on a developer machine.
       - name: Install tmux
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux
+        run: |
+          sudo grep -rlZ 'packages.microsoft.com' /etc/apt/sources.list.d/ 2>/dev/null | sudo xargs -0 -r rm -f
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux
 
       - name: Verify release mirroring offline
         run: python3 -m unittest discover -s scripts/tests -p test_mirror_release.py

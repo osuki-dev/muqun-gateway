@@ -640,13 +640,18 @@ pub(crate) async fn end_run(state: &AppState, run_id: &str) -> Result<(), String
     ended.and(revoked)
 }
 
+enum CancelTarget {
+    Id(TaskId),
+    CreatedRef { run_id: String, reference: String },
+}
+
 /// Cancels a task the kernel started when the future waiting for it is
 /// dropped (a deadline, an abort) before the wait reached its end; holds
 /// what must stay taken until the cancel is through.
 pub(super) struct CancelOnDrop {
     state: AppState,
     by: TaskPrincipal,
-    task: Option<TaskId>,
+    target: Option<CancelTarget>,
     held: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
@@ -655,9 +660,30 @@ impl CancelOnDrop {
         Self {
             state: state.clone(),
             by,
-            task: Some(task),
+            target: Some(CancelTarget::Id(task)),
             held: None,
         }
+    }
+
+    pub(super) fn by_reference(
+        state: &AppState,
+        by: TaskPrincipal,
+        run_id: &str,
+        reference: &str,
+    ) -> Self {
+        Self {
+            state: state.clone(),
+            by,
+            target: Some(CancelTarget::CreatedRef {
+                run_id: run_id.to_owned(),
+                reference: reference.to_owned(),
+            }),
+            held: None,
+        }
+    }
+
+    pub(super) fn set_task(&mut self, task: TaskId) {
+        self.target = Some(CancelTarget::Id(task));
     }
 
     pub(super) fn hold(&mut self, held: Option<tokio::sync::OwnedMutexGuard<()>>) {
@@ -666,14 +692,14 @@ impl CancelOnDrop {
 
     /// The wait reached its end: nothing to cancel. Gives back what it held.
     pub(super) fn disarm(mut self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        self.task = None;
+        self.target = None;
         self.held.take()
     }
 }
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        let Some(task) = self.task.take() else {
+        let Some(target) = self.target.take() else {
             return;
         };
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
@@ -681,8 +707,20 @@ impl Drop for CancelOnDrop {
         };
         let (state, by, held) = (self.state.clone(), self.by.clone(), self.held.take());
         runtime.spawn(async move {
-            if let Err(error) = state.tasks.cancel(&state, &by, &task).await {
-                tracing::warn!(task = %task.0, %error, "a dropped check could not be stopped");
+            let task = match target {
+                CancelTarget::Id(task) => Some(task),
+                CancelTarget::CreatedRef { run_id, reference } => state
+                    .tasks
+                    .kernel_created(&reference, &run_id, TaskKind::Command, &by)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|task| task.id),
+            };
+            if let Some(task) = task {
+                if let Err(error) = state.tasks.cancel(&state, &by, &task).await {
+                    tracing::warn!(task = %task.0, %error, "a dropped check could not be stopped");
+                }
             }
             drop(held);
         });
@@ -771,6 +809,10 @@ pub(crate) async fn verify(
         None => feed::fingerprint_of(state, run).await,
     };
     let place = feed::workspace(state, run).await;
+    // Armed before dispatch so an abort after the command task row is recorded
+    // in SQLite (while terminal typing or initial poll is still in flight)
+    // still cancels the spawned command.
+    let mut guard = CancelOnDrop::by_reference(state, owner(run), &run.id, &reference);
     let id = match existing {
         Some(task) => task.id,
         None => {
@@ -810,14 +852,15 @@ pub(crate) async fn verify(
             match started {
                 Ok(id) => id,
                 Err(error) => {
+                    guard.disarm();
                     return failed(format!(
                         "the verification could not be run where the work is: {error}"
-                    ))
+                    ));
                 }
             }
         }
     };
-    let guard = CancelOnDrop::new(state, owner(run), id.clone());
+    guard.set_task(id.clone());
     let task = loop {
         let task = match state.tasks.task(&id).await {
             Ok(Some(task)) => task,

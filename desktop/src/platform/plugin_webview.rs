@@ -1,11 +1,13 @@
 //! Platform support for embedded plugin WebViews, helper process lifecycle, and
 //! zero-copy `rune::NativeSurface` frame import (`dmabuf` + `memfd` fallback on
 //! Linux; global `IOSurface` via `CVMetalTextureCache` on macOS).
+#[cfg(target_os = "linux")]
+use std::sync::Weak;
 use std::{
     io::{self, Write},
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -20,9 +22,13 @@ const RING_SLOTS: usize = 3;
 
 #[cfg(target_os = "macos")]
 #[link(name = "IOSurface", kind = "framework")]
-#[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn IOSurfaceLookup(csid: u32) -> *mut std::ffi::c_void;
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
     fn CFRelease(cf: *const std::ffi::c_void);
 }
 

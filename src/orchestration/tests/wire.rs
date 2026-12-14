@@ -995,6 +995,7 @@ async fn a_lead_takeover_whose_start_lists_a_result_is_not_told_it_again() {
     })
     .await;
     attempts_through(&state, &lead, 2).await;
+    until_working(&state, &lead).await;
     // The new Lead's turn ends: nothing holds the notice any more.
     state
         .tasks
@@ -1800,6 +1801,7 @@ async fn a_lead_turn_during_the_review_makes_the_gate_check_again() {
         item(run, &lead)["status"]["kind"] == "running"
     })
     .await;
+    until_working(&state, &lead).await;
     state
         .tasks
         .move_for_test(&lead, TaskState::Done, Some("Short flag added"))
@@ -3685,6 +3687,7 @@ async fn review_findings_and_then_the_persons_rework_reach_the_same_lead_session
         item(run, &lead)["status"]["kind"] == "running"
     })
     .await;
+    until_working(&state, &lead).await;
     state
         .tasks
         .move_for_test(&lead, TaskState::Done, Some("Empty flag handled"))
@@ -4092,6 +4095,7 @@ async fn an_approval_with_a_bot_left_idle_starts_no_lead_turn() {
         item(run, &lead)["status"]["kind"] == "running"
     })
     .await;
+    until_working(&state, &lead).await;
     state
         .tasks
         .move_for_test(&lead, TaskState::IdleUnconfirmed, None)
@@ -6063,6 +6067,7 @@ async fn a_bots_failing_claim_sends_the_lead_back_once_and_its_fix_goes_on_to_th
         item(run, &lead)["status"]["kind"] == "running" && item(run, &lead)["fix_rounds"] == 1
     })
     .await;
+    until_working(&state, &lead).await;
     state
         .tasks
         .move_for_test(&lead, TaskState::Done, Some("Test fixed"))
@@ -6549,6 +6554,7 @@ async fn approve_while_a_lead_pinned_here_works(machine: &str) {
         item(run, &lead)["status"]["kind"] == "running"
     })
     .await;
+    until_working(&state, &lead).await;
     let path = format!("/api/orchestrations/{run_id}/approve");
     let (status, answer) = call(&state, "token", "POST", &path, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{answer}");

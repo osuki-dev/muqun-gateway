@@ -94,6 +94,7 @@ jobs:
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
+          sudo grep -rlZ 'packages.microsoft.com' /etc/apt/sources.list.d/ 2>/dev/null | sudo xargs -0 -r rm -f
           sudo apt-get update
           sudo apt-get install -y \
             libxkbcommon-dev libwayland-dev libxrandr-dev libxinerama-dev \
@@ -193,6 +194,7 @@ jobs:
           name: muqun-desktop-Linux
       - name: Install runtime dependencies
         run: |
+          sudo grep -rlZ 'packages.microsoft.com' /etc/apt/sources.list.d/ 2>/dev/null | sudo xargs -0 -r rm -f
           sudo apt-get update
           sudo apt-get install -y xvfb mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 libgtk-3-0 fonts-dejavu-core
           sudo apt-get install -y libasound2t64 || sudo apt-get install -y libasound2
@@ -245,6 +247,7 @@ jobs:
           name: muqun-desktop-Linux
       - name: Install runtime dependencies
         run: |
+          sudo grep -rlZ 'packages.microsoft.com' /etc/apt/sources.list.d/ 2>/dev/null | sudo xargs -0 -r rm -f
           sudo apt-get update
           sudo apt-get install -y weston mesa-vulkan-drivers libvulkan1 libwayland-client0 libxkbcommon0 libgtk-3-0 fonts-dejavu-core
           sudo apt-get install -y libasound2t64 || sudo apt-get install -y libasound2
