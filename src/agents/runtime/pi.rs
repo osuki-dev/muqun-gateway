@@ -219,6 +219,7 @@ pub(super) fn pi_features(approvals: bool) -> crate::discovery::AgentFeatures {
         // Attachments arrive as host paths in the prompt text.
         attachments: true,
         attachments_by_path: true,
+        prompt_suggestions: false,
         extra: std::collections::BTreeMap::from([
             ("sessionPagination".into(), serde_json::json!(false)),
             ("timelineEarlier".into(), serde_json::json!(true)),

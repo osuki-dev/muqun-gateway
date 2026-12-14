@@ -5768,6 +5768,30 @@ impl UiState {
     }
 
     fn merge_sessions_on(&mut self, computer: &str, incoming: Vec<AgentSessionInfo>) {
+        self.merge_sessions_on_with_mode(computer, incoming, false);
+    }
+
+    fn merge_listed_sessions_on(&mut self, computer: &str, incoming: Vec<AgentSessionInfo>) {
+        self.merge_sessions_on_with_mode(computer, incoming, true);
+    }
+
+    pub(in crate::ui) fn clear_session_prompt_suggestion(&mut self, asid: &str) {
+        if let Some(slot) = self.sessions.iter_mut().find(|s| s.asid.0 == asid) {
+            slot.prompt_suggestion = None;
+        }
+        for data in self.computer_data.values_mut() {
+            if let Some(slot) = data.sessions.iter_mut().find(|s| s.asid.0 == asid) {
+                slot.prompt_suggestion = None;
+            }
+        }
+    }
+
+    fn merge_sessions_on_with_mode(
+        &mut self,
+        computer: &str,
+        incoming: Vec<AgentSessionInfo>,
+        preserve_live_suggestion_on_listing: bool,
+    ) {
         let computer = crate::config::normalize_active_computer(computer);
         let is_current = computer == self.current_computer();
         for mut info in incoming {
@@ -5799,7 +5823,12 @@ impl UiState {
                     .sessions
             };
             match target.iter_mut().find(|s| s.asid.0 == info.asid.0) {
-                Some(slot) => *slot = info,
+                Some(slot) => {
+                    if preserve_live_suggestion_on_listing && info.prompt_suggestion.is_none() {
+                        info.prompt_suggestion = slot.prompt_suggestion.clone();
+                    }
+                    *slot = info;
+                }
                 None => target.push(info),
             }
         }
@@ -6283,7 +6312,7 @@ impl UiState {
                             || keep_open.contains(&s.asid.0)
                     });
                 }
-                self.merge_sessions_on(&computer, sessions);
+                self.merge_listed_sessions_on(&computer, sessions);
                 self.restore_tiles();
             }
             Update::Snapshot(snapshot) | Update::SnapshotRefresh(snapshot) => {
@@ -7797,6 +7826,7 @@ mod tests {
                 background_shells: false,
                 attachments: false,
                 attachments_by_path: false,
+                prompt_suggestions: false,
                 extra: Default::default(),
             },
         };

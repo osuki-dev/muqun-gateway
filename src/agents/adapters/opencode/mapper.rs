@@ -247,6 +247,7 @@ pub fn map_session(val: &Value) -> Option<AgentSessionInfo> {
         fork: item.get("fork").and_then(map_fork),
         time_idle: item.pointer("/time/idle").and_then(Value::as_u64),
         time_viewed: item.pointer("/time/viewed").and_then(Value::as_u64),
+        prompt_suggestion: None,
         deleted: false,
         updated_ms,
     })

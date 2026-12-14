@@ -1625,5 +1625,6 @@
   "Address the browser ended on": "浏览器最后停留的地址",
   "Start again": "重新开始",
   "Closed the browser tab, or it never opened? Start the sign-in again.": "关闭了浏览器标签页，或者它没有打开？请重新开始登录。",
-  "Signing in": "正在登录"
+  "Signing in": "正在登录",
+  "Accept suggestion": "采纳建议"
 }

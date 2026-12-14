@@ -2792,6 +2792,7 @@ fn acp_features() -> crate::discovery::AgentFeatures {
         background_shells: false,
         attachments: true,
         attachments_by_path: true,
+        prompt_suggestions: false,
         extra: [
             ("inboxEdit", false),
             ("modeSwitching", false),
@@ -2863,6 +2864,7 @@ fn deepseek_features(
         background_shells: false,
         attachments: true,
         attachments_by_path: true,
+        prompt_suggestions: false,
         extra: std::collections::BTreeMap::from([
             ("inboxEdit".into(), serde_json::Value::Bool(true)),
             ("modeSwitching".into(), serde_json::Value::Bool(false)),
@@ -2908,6 +2910,7 @@ fn opencode_features(
         background_shells: true,
         attachments: true,
         attachments_by_path: false,
+        prompt_suggestions: false,
         extra,
     }
 }

@@ -353,6 +353,7 @@ pub(super) fn features() -> crate::discovery::AgentFeatures {
         background_shells: false,
         attachments: true,
         attachments_by_path: false,
+        prompt_suggestions: true,
         extra: std::collections::BTreeMap::from([
             ("sessionPagination".into(), serde_json::json!(true)),
             ("timelineEarlier".into(), serde_json::json!(true)),

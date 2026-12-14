@@ -125,6 +125,7 @@ pub fn map_session(raw: &Value) -> Option<AgentSessionInfo> {
         fork: None,
         time_idle: None,
         time_viewed: None,
+        prompt_suggestion: None,
         deleted: false,
         updated_ms: updated_at,
     })

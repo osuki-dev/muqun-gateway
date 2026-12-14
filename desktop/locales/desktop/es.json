@@ -1625,5 +1625,6 @@
   "Address the browser ended on": "Dirección en la que terminó el navegador",
   "Start again": "Empezar de nuevo",
   "Closed the browser tab, or it never opened? Start the sign-in again.": "¿Cerraste la pestaña del navegador o nunca se abrió? Vuelve a iniciar el inicio de sesión.",
-  "Signing in": "Iniciando sesión"
+  "Signing in": "Iniciando sesión",
+  "Accept suggestion": "Aceptar sugerencia"
 }

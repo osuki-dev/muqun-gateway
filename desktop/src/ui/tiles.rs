@@ -888,8 +888,12 @@ fn parked_composer(s: &UiState, k: &Kit, look: &Look, i: usize, layer: &mut Vec<
     let asid = s.tiles[i].asid.as_deref().unwrap_or_default();
     let mut parked_draft = s.tiles[i].slot.draft.clone();
     parked_draft.focused = false;
+    let parked_suggestion = composer::parked_prompt_suggestion(s, i).map(str::to_owned);
+    let placeholder = parked_suggestion
+        .as_deref()
+        .unwrap_or_else(|| tr_ref(language, "Message…"));
     let editor = rune_kit::TextArea::new(&parked_draft)
-        .placeholder(tr_ref(language, "Message…"))
+        .placeholder(placeholder)
         .label(tr_ref(language, "Draft"))
         .width(None)
         .auto_grow(1, 12)
@@ -936,23 +940,42 @@ fn parked_composer(s: &UiState, k: &Kit, look: &Look, i: usize, layer: &mut Vec<
                 .key("mic"),
         );
     }
-    let submit = Button::new(tr_ref(language, "Send"))
-        .label_with(|_, ink| rune::icon(&composer::SEND, composer::SEND_ICON).color(ink))
-        .control_size(ControlSize::Regular)
-        .variant(ButtonVariant::Submit)
-        .disabled(
-            s.pending_submit.is_some()
-                || (s.tiles[i].slot.draft.text.trim().is_empty()
-                    && s.tiles[i].slot.staged.is_empty()),
-        )
-        .on_press(move |s: &mut UiState| {
-            s.focus_tile(i);
-            composer::submit_session(s);
-        })
-        .build(k)
-        .size(36.0, 36.0)
-        .key("send")
-        .radius(k.radius.lg);
+    let submit = if parked_suggestion.is_some() {
+        Button::new(tr_ref(language, "Accept suggestion"))
+            .label_with(|_, ink| {
+                rune::icon(&composer::ACCEPT_SUGGESTION, composer::SEND_ICON).color(ink)
+            })
+            .control_size(ControlSize::Regular)
+            .variant(ButtonVariant::Outline)
+            .shortcut("Tab")
+            .help(tr_ref(language, "Accept suggestion"))
+            .on_press(move |s: &mut UiState| {
+                s.focus_tile(i);
+                composer::accept_prompt_suggestion(s);
+            })
+            .build(k)
+            .size(36.0, 36.0)
+            .key("accept-suggestion")
+            .radius(k.radius.lg)
+    } else {
+        Button::new(tr_ref(language, "Send"))
+            .label_with(|_, ink| rune::icon(&composer::SEND, composer::SEND_ICON).color(ink))
+            .control_size(ControlSize::Regular)
+            .variant(ButtonVariant::Submit)
+            .disabled(
+                s.pending_submit.is_some()
+                    || (s.tiles[i].slot.draft.text.trim().is_empty()
+                        && s.tiles[i].slot.staged.is_empty()),
+            )
+            .on_press(move |s: &mut UiState| {
+                s.focus_tile(i);
+                composer::submit_session(s);
+            })
+            .build(k)
+            .size(36.0, 36.0)
+            .key("send")
+            .radius(k.radius.lg)
+    };
     actions = actions.child(submit);
     let card = col()
         .key(composer::card_layout_key(Some(asid), s.in_split()))

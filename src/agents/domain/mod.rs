@@ -120,6 +120,7 @@ mod contract_tests {
             fork: None,
             time_idle: Some(2),
             time_viewed: Some(1),
+            prompt_suggestion: None,
             deleted: false,
             updated_ms: 3,
         };
@@ -321,6 +322,7 @@ mod contract_tests {
             fork: None,
             time_idle: None,
             time_viewed: None,
+            prompt_suggestion: None,
             deleted: false,
             updated_ms: 3,
         };

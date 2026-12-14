@@ -43,8 +43,12 @@ impl Context {
     async fn inbox(&self, signal: InboxSignal) {
         match signal {
             InboxSignal::Changed(thread) => {
-                let asid = AgentSessionId(thread);
+                let asid = AgentSessionId(thread.clone());
                 let items = self.driver.inbox_items(&asid.0);
+                if !items.is_empty() {
+                    self.driver.cancel_prediction(&thread);
+                    self.publish_prompt_suggestion(&asid, None).await;
+                }
                 let (seq, items) = self.mirror.set_inbox(&asid, items).await;
                 self.emit(AgentDomainEvent::InboxChanged { asid, items, seq });
             }
@@ -74,6 +78,7 @@ impl Context {
         if !self.mirror.is_placeholder(&info.asid).await {
             if let Some(current) = self.mirror.session_info(&info.asid).await {
                 info.status = current.status;
+                info.prompt_suggestion = current.prompt_suggestion;
             }
         }
         self.update_info(info).await;
@@ -196,6 +201,71 @@ impl Context {
             asid,
             info: Box::new(info),
             seq,
+        });
+    }
+
+    async fn publish_prompt_suggestion(&self, asid: &AgentSessionId, suggestion: Option<String>) {
+        if !self.track(&asid.0).await {
+            return;
+        }
+        if let Some((seq, mut info)) = self.mirror.set_prompt_suggestion(asid, suggestion).await {
+            self.mirror.overlay_read_markers(&mut info).await;
+            self.emit(AgentDomainEvent::SessionUpdated {
+                asid: asid.clone(),
+                info: Box::new(info),
+                seq,
+            });
+        }
+    }
+
+    async fn spawn_turn_prediction_sample(&self, thread: &str, turn_id: &str) {
+        let asid = AgentSessionId(thread.to_owned());
+        if let Some(info) = self.mirror.session_info(&asid).await {
+            if info.deleted
+                || info.parent_id.is_some()
+                || info.mode.as_deref() == Some("subagent")
+                || info.agent_role.is_some()
+            {
+                return;
+            }
+        }
+        if !self.driver.spawners(thread).await.is_empty() {
+            return;
+        }
+        let Some(cancel_rx) = self.driver.begin_prediction_sample(thread, turn_id) else {
+            return;
+        };
+        let driver = self.driver.clone();
+        let mirror = self.mirror.clone();
+        let tx = self.tx.clone();
+        let stopped = self.stopped.clone();
+        let thread_owned = thread.to_owned();
+        let turn_owned = turn_id.to_owned();
+        tokio::spawn(async move {
+            let suggestion = driver
+                .sample_prompt_suggestion(&thread_owned, &turn_owned, cancel_rx)
+                .await;
+            if !driver.finish_prediction_sample(&thread_owned, &turn_owned) {
+                return;
+            }
+            if driver.client().active_turn(&thread_owned).is_some()
+                || driver.has_queued_items(&thread_owned)
+            {
+                return;
+            }
+            if let Some((seq, mut info)) = mirror.set_prompt_suggestion(&asid, suggestion).await {
+                mirror.overlay_read_markers(&mut info).await;
+                let is_stopped = *stopped.lock().unwrap_or_else(|p| p.into_inner());
+                if !is_stopped {
+                    let mut event = AgentDomainEvent::SessionUpdated {
+                        asid,
+                        info: Box::new(info),
+                        seq,
+                    };
+                    mirror.stamp_event(&mut event);
+                    let _ = tx.send(event);
+                }
+            }
         });
     }
 
@@ -545,6 +615,22 @@ impl Context {
             "thread/name/updated" => {
                 let _ = self.driver.refresh_metadata(thread).await;
             }
+            "thread/prediction/updated" => {
+                if let Some(source_turn) = params["sourceTurnId"].as_str() {
+                    self.driver.mark_native_prediction(thread, source_turn);
+                } else {
+                    self.driver.cancel_prediction(thread);
+                }
+                let next = match params["result"]["type"].as_str() {
+                    Some("completed") => params["result"]["text"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    _ => None,
+                };
+                self.publish_prompt_suggestion(&asid, next).await;
+            }
             "thread/deleted" => {
                 self.driver.clear_usage(thread).await;
                 self.driver.clear_inbox(thread).await;
@@ -596,6 +682,8 @@ impl Context {
                 self.upsert(&asid, items).await;
             }
             "turn/started" => {
+                self.driver.cancel_prediction(thread);
+                self.publish_prompt_suggestion(&asid, None).await;
                 self.set_status(thread, AgentSessionStatus::Busy).await;
                 // The acknowledged turn/start schedules its authoritative read.
                 // Do not duplicate it or depend on experimental settings events.
@@ -669,7 +757,13 @@ impl Context {
                 // Only a normal completion hands Codex the next queued prompt.
                 // After an interrupt or failure the queue waits for the user.
                 if params["turn"]["status"] == "completed" {
+                    let has_queued = self.driver.has_queued_items(thread);
                     self.driver.deliver_queued(thread);
+                    if !has_queued {
+                        if let Some(turn_id) = ended_turn {
+                            self.spawn_turn_prediction_sample(thread, turn_id).await;
+                        }
+                    }
                 }
             }
             "serverRequest/resolved" => {
@@ -886,6 +980,8 @@ impl AgentManager {
         driver.restore_native_sessions(native_sessions);
         let (inbox_tx, mut inbox_rx) = mpsc::unbounded_channel();
         driver.observe_inbox(inbox_tx);
+        let (prompt_tx, mut prompt_rx) = mpsc::unbounded_channel();
+        driver.observe_prompt_submissions(prompt_tx);
         let driver = Arc::new(driver);
         let mirror = Arc::new(MemoryMirror::for_agent("codex"));
         let stopped = Arc::new(Mutex::new(false));
@@ -931,6 +1027,15 @@ impl AgentManager {
                         _ = cancel.cancelled() => break,
                         signal = inbox_rx.recv() => match signal {
                             Some(signal) => context.inbox(signal).await,
+                            None => break,
+                        },
+                        submitted = prompt_rx.recv() => match submitted {
+                            Some(thread) => {
+                                context.driver.cancel_prediction(&thread);
+                                context
+                                    .publish_prompt_suggestion(&AgentSessionId(thread), None)
+                                    .await;
+                            }
                             None => break,
                         },
                     }
@@ -3202,5 +3307,198 @@ mod tests {
         );
         assert_eq!(snapshot.info.status, AgentSessionStatus::Busy);
         assert!(fixture.client.is_ready());
+    }
+
+    #[tokio::test]
+    async fn codex_prompt_predictions_publish_from_native_or_sample_and_clear_on_next_turn() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let mut primary = Fixture::new(|request| match request["method"].as_str() {
+            Some("thread/read") => json!({
+                "thread": {
+                    "id": request["params"]["threadId"],
+                    "name": "Prediction Test",
+                    "cwd": "/tmp",
+                    "status": { "type": "idle" },
+                    "updatedAt": 1
+                }
+            }),
+            other => panic!("unexpected primary RPC: {other:?}"),
+        })
+        .await;
+        primary.ready().await;
+
+        let (sampler_client_io, sampler_server_io) = tokio::io::duplex(8192);
+        let (s_read, s_write) = tokio::io::split(sampler_client_io);
+        let (sampler, _sampler_events) = CodexClient::from_io_prediction_sampler(s_read, s_write);
+        let (srv_read, mut srv_write) = tokio::io::split(sampler_server_io);
+        let (sample_seen_tx, mut sample_seen_rx) = mpsc::unbounded_channel::<Value>();
+        let sampler_server = tokio::spawn(async move {
+            let mut lines = BufReader::new(srv_read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                sample_seen_tx.send(req.clone()).unwrap();
+                let Some(id) = req.get("id").cloned() else {
+                    continue;
+                };
+                let result = match req["method"].as_str() {
+                    Some("initialize") => golden()["initialize"].clone(),
+                    Some("account/read") => golden()["account"].clone(),
+                    Some("thread/sample") => json!({
+                        "sourceTurnId": req["params"]["expectedTurnId"],
+                        "responseId": "resp-1",
+                        "text": "\"Run cargo test to verify the fix\"",
+                        "inputTokens": 120,
+                        "cachedInputTokens": 100,
+                        "outputTokens": 9
+                    }),
+                    Some("thread/sample/cancel") => json!({}),
+                    other => panic!("unexpected sampler RPC: {other:?}"),
+                };
+                let mut bytes = serde_json::to_vec(&json!({"id": id, "result": result})).unwrap();
+                bytes.push(b'\n');
+                if srv_write.write_all(&bytes).await.is_err() {
+                    break;
+                }
+            }
+        });
+        sampler.initialize().await.unwrap();
+        let init_req = sample_seen_rx.recv().await.unwrap();
+        assert_eq!(init_req["method"], "initialize");
+        assert_eq!(init_req["params"]["capabilities"]["experimentalApi"], true);
+        let _ = sample_seen_rx.recv().await; // initialized
+        let _ = sample_seen_rx.recv().await; // account/read
+
+        let driver = Arc::new(CodexDriver::new(primary.client.clone()));
+        *driver.prediction_sampler.lock().await = Some(sampler.clone());
+        let mirror = Arc::new(MemoryMirror::for_agent("codex"));
+        let (tx, mut rx) = broadcast::channel(32);
+        let context = Context {
+            driver: driver.clone(),
+            mirror: mirror.clone(),
+            tx,
+            stopped: Arc::new(Mutex::new(false)),
+            threads: tokio::sync::Mutex::new(HashSet::new()),
+        };
+
+        let asid = AgentSessionId("thread-pred".into());
+        let mut initial = mapper::session(&json!({
+            "id": "thread-pred",
+            "name": "Prediction Test",
+            "cwd": "/tmp",
+            "status": { "type": "idle" },
+            "updatedAt": 1
+        }))
+        .unwrap();
+        initial.agent_id = "codex".into();
+        mirror.update_session(initial).await;
+
+        // 1. Start turn-1 and complete cleanly -> background `thread/sample` publishes sanitized suggestion.
+        let mut primary_events = primary.events.take().unwrap();
+        primary
+            .send(json!({
+                "method": "turn/started",
+                "params": { "threadId": "thread-pred", "turn": { "id": "turn-1", "status": "inProgress" } }
+            }))
+            .await;
+        context.event(primary_events.recv().await.unwrap()).await;
+
+        primary
+            .send(json!({
+                "method": "turn/completed",
+                "params": { "threadId": "thread-pred", "turn": { "id": "turn-1", "status": "completed" } }
+            }))
+            .await;
+        context.event(primary_events.recv().await.unwrap()).await;
+
+        let sampled_req = tokio::time::timeout(Duration::from_secs(2), sample_seen_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sampled_req["method"], "thread/sample");
+        assert_eq!(sampled_req["params"]["expectedTurnId"], "turn-1");
+        assert_eq!(sampled_req["params"]["disableMcp"], true);
+
+        let updated = next_session_update(&mut rx).await;
+        assert_eq!(
+            updated.prompt_suggestion.as_deref(),
+            Some("Run cargo test to verify the fix")
+        );
+
+        // Metadata refresh preserves active `prompt_suggestion`.
+        context
+            .session(
+                &json!({
+                    "id": "thread-pred",
+                    "name": "Prediction Test Renamed",
+                    "cwd": "/tmp",
+                    "status": { "type": "idle" },
+                    "updatedAt": 2
+                }),
+                0,
+            )
+            .await;
+        assert_eq!(
+            mirror
+                .session_info(&asid)
+                .await
+                .unwrap()
+                .prompt_suggestion
+                .as_deref(),
+            Some("Run cargo test to verify the fix")
+        );
+
+        // 2. Starting turn-2 clears `prompt_suggestion` immediately.
+        primary
+            .send(json!({
+                "method": "turn/started",
+                "params": { "threadId": "thread-pred", "turn": { "id": "turn-2", "status": "inProgress" } }
+            }))
+            .await;
+        context.event(primary_events.recv().await.unwrap()).await;
+        assert_eq!(
+            mirror.session_info(&asid).await.unwrap().prompt_suggestion,
+            None
+        );
+
+        // 3. Native `thread/prediction/updated` notification sets and clears suggestion directly
+        //    (including while the session is still running/busy!).
+        context
+            .event(CodexEvent::Notification {
+                method: "thread/prediction/updated".into(),
+                params: json!({
+                    "threadId": "thread-pred",
+                    "sourceTurnId": "turn-2",
+                    "result": { "type": "completed", "text": "Commit the changes and open a PR" }
+                }),
+            })
+            .await;
+        assert_eq!(
+            mirror
+                .session_info(&asid)
+                .await
+                .unwrap()
+                .prompt_suggestion
+                .as_deref(),
+            Some("Commit the changes and open a PR")
+        );
+
+        context
+            .event(CodexEvent::Notification {
+                method: "thread/prediction/updated".into(),
+                params: json!({
+                    "threadId": "thread-pred",
+                    "sourceTurnId": "turn-2",
+                    "result": { "type": "failed" }
+                }),
+            })
+            .await;
+        assert_eq!(
+            mirror.session_info(&asid).await.unwrap().prompt_suggestion,
+            None
+        );
+
+        sampler.stop();
+        sampler_server.abort();
     }
 }

@@ -1552,6 +1552,7 @@ mod tests {
             background_shells: false,
             attachments: false,
             attachments_by_path: false,
+            prompt_suggestions: false,
             extra: Default::default(),
         };
         if limits {

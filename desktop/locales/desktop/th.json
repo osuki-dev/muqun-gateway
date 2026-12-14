@@ -1625,5 +1625,6 @@
   "Address the browser ended on": "ที่อยู่สุดท้ายที่เบราว์เซอร์แสดง",
   "Start again": "เริ่มใหม่",
   "Closed the browser tab, or it never opened? Start the sign-in again.": "ปิดแท็บเบราว์เซอร์ไปแล้ว หรือแท็บไม่เปิดขึ้นมา? เริ่มการลงชื่อเข้าใช้ใหม่",
-  "Signing in": "กำลังลงชื่อเข้าใช้"
+  "Signing in": "กำลังลงชื่อเข้าใช้",
+  "Accept suggestion": "ใช้คำแนะนำ"
 }

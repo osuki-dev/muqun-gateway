@@ -86,6 +86,9 @@ pub struct CodexDriver {
     /// Isolated optional reads never consume the foreground history slot. No
     /// first-item proof is cached: external native rollback can change it.
     title_reader: Mutex<Option<Arc<CodexClient>>>,
+    /// Isolated experimental read-only sampler for `thread/sample` predictions.
+    pub(crate) prediction_sampler: Mutex<Option<Arc<CodexClient>>>,
+    predictions: std::sync::Mutex<HashMap<String, ThreadPredictionState>>,
     /// Only explicitly created, forked or submitted-to threads are resumed.
     loaded: Arc<Mutex<HashSet<String>>>,
     question_recoveries: Arc<Mutex<QuestionRecoveries>>,
@@ -120,6 +123,7 @@ pub struct CodexDriver {
     inbox: std::sync::Mutex<Inbox<super::presentation::PromptInput>>,
     inbox_loaded: tokio::sync::OnceCell<()>,
     inbox_signals: Option<tokio::sync::mpsc::UnboundedSender<InboxSignal>>,
+    prompt_submitted_signals: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     /// Each thread's approval policy and sandbox, for the App's auto-approve
     /// switch: what Codex reported when the thread was opened here, and the
     /// override the next `turn/start` carries (Codex keeps a turn's override
@@ -184,6 +188,60 @@ struct QuestionRecoveries {
 struct PendingModel {
     model: ModelRef,
     accepted_revision: Option<u64>,
+}
+
+struct ThreadPredictionState {
+    turn_id: String,
+    native_handled: bool,
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+pub(crate) fn sanitize_prompt_suggestion(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut non_empty = trimmed.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = non_empty.next()?;
+    if non_empty.next().is_some() {
+        return None;
+    }
+    let stripped = first
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| first.strip_prefix('`').and_then(|s| s.strip_suffix('`')))
+        .or_else(|| first.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .map(str::trim)
+        .unwrap_or(first);
+    if stripped.is_empty()
+        || matches!(
+            stripped.to_ascii_lowercase().as_str(),
+            "none" | "n/a" | "null" | "nothing"
+        )
+    {
+        return None;
+    }
+    let char_count = stripped.chars().count();
+    if !(2..=180).contains(&char_count) {
+        return None;
+    }
+    if stripped.starts_with('#')
+        || stripped.starts_with("- ")
+        || stripped.starts_with("* ")
+        || [
+            "here is ",
+            "sure,",
+            "sure!",
+            "i can ",
+            "next step:",
+            "suggested prompt:",
+        ]
+        .iter()
+        .any(|prefix| stripped.to_ascii_lowercase().starts_with(prefix))
+    {
+        return None;
+    }
+    Some(stripped.to_owned())
 }
 
 /// One thread's approval policy and sandbox, as the App's auto-approve
@@ -328,6 +386,8 @@ impl CodexDriver {
             observes_runtime: false,
             presentations: std::sync::Mutex::new(super::presentation::Cache::default()),
             title_reader: Mutex::new(None),
+            prediction_sampler: Mutex::new(None),
+            predictions: std::sync::Mutex::new(HashMap::new()),
             loaded: Arc::new(Mutex::new(HashSet::new())),
             question_recoveries: Arc::new(Mutex::new(QuestionRecoveries::default())),
             mutations: Arc::new(Mutex::new(())),
@@ -350,6 +410,7 @@ impl CodexDriver {
             inbox: std::sync::Mutex::new(Inbox::default()),
             inbox_loaded: tokio::sync::OnceCell::new(),
             inbox_signals: None,
+            prompt_submitted_signals: None,
             policies: std::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -361,6 +422,144 @@ impl CodexDriver {
         signals: tokio::sync::mpsc::UnboundedSender<InboxSignal>,
     ) {
         self.inbox_signals = Some(signals);
+    }
+
+    pub(crate) fn observe_prompt_submissions(
+        &mut self,
+        signals: tokio::sync::mpsc::UnboundedSender<String>,
+    ) {
+        self.prompt_submitted_signals = Some(signals);
+    }
+
+    fn notify_prompt_submitted(&self, thread: &str) {
+        if let Some(tx) = &self.prompt_submitted_signals {
+            let _ = tx.send(thread.to_owned());
+        }
+    }
+
+    pub(crate) fn has_queued_items(&self, thread: &str) -> bool {
+        !self.inbox_items(thread).is_empty()
+    }
+
+    pub(crate) fn cancel_prediction(&self, thread: &str) {
+        if let Some(mut state) = self
+            .predictions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(thread)
+        {
+            if let Some(cancel) = state.cancel.take() {
+                let _ = cancel.send(());
+            }
+        }
+    }
+
+    pub(crate) fn mark_native_prediction(&self, thread: &str, turn_id: &str) {
+        let mut map = self.predictions.lock().unwrap_or_else(|p| p.into_inner());
+        if map.len() >= MAX_SESSIONS && !map.contains_key(thread) {
+            return;
+        }
+        if let Some(mut prev) = map.insert(
+            thread.to_owned(),
+            ThreadPredictionState {
+                turn_id: turn_id.to_owned(),
+                native_handled: true,
+                cancel: None,
+            },
+        ) {
+            if let Some(cancel) = prev.cancel.take() {
+                let _ = cancel.send(());
+            }
+        }
+    }
+
+    pub(crate) fn begin_prediction_sample(
+        &self,
+        thread: &str,
+        turn_id: &str,
+    ) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        let mut map = self.predictions.lock().unwrap_or_else(|p| p.into_inner());
+        if map
+            .get(thread)
+            .is_some_and(|s| s.turn_id == turn_id && (s.native_handled || s.cancel.is_some()))
+        {
+            return None;
+        }
+        if map.len() >= MAX_SESSIONS && !map.contains_key(thread) {
+            return None;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if let Some(mut prev) = map.insert(
+            thread.to_owned(),
+            ThreadPredictionState {
+                turn_id: turn_id.to_owned(),
+                native_handled: false,
+                cancel: Some(tx),
+            },
+        ) {
+            if let Some(cancel) = prev.cancel.take() {
+                let _ = cancel.send(());
+            }
+        }
+        Some(rx)
+    }
+
+    pub(crate) fn finish_prediction_sample(&self, thread: &str, turn_id: &str) -> bool {
+        let mut map = self.predictions.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(state) = map.get_mut(thread) else {
+            return false;
+        };
+        if state.turn_id != turn_id || state.native_handled {
+            return false;
+        }
+        state.cancel = None;
+        true
+    }
+
+    /// Sample a concise follow-up user prompt prediction for `thread` after
+    /// `expected_turn` completes, reusing the thread's prompt cache via the
+    /// isolated `prediction_sampler` connection.
+    pub(crate) async fn sample_prompt_suggestion(
+        &self,
+        thread: &str,
+        expected_turn: &str,
+        cancel_rx: tokio::sync::oneshot::Receiver<()>,
+    ) -> Option<String> {
+        const PREDICTION_PROMPT: &str = "Predict the single concise follow-up message the user is most likely to type next in this conversation.\nRules:\n- Write strictly in the user's voice and in the same language the user used most recently.\n- Output ONLY the raw user prompt text on a single line (at most 120 characters, no surrounding quotes, no markdown, no bullets, no explanation).\n- Do not call tools.\n- If the request is completely finished with no obvious next step, output exactly: NONE";
+
+        let sampler = {
+            let mut held = self.prediction_sampler.lock().await;
+            match held.as_ref().filter(|client| client.is_ready()).cloned() {
+                Some(existing) => existing,
+                None => {
+                    let connected = self.client.prediction_sampler().await.ok()?;
+                    *held = Some(connected.clone());
+                    connected
+                }
+            }
+        };
+
+        let response = sampler
+            .call_cancellable_sample(
+                json!({
+                    "threadId": thread,
+                    "expectedTurnId": expected_turn,
+                    "allowInProgressTurn": false,
+                    "prompt": PREDICTION_PROMPT,
+                    "stream": false,
+                    "model": Value::Null,
+                    "effort": "low",
+                    "disableMcp": true,
+                    "interruptOnCancel": true,
+                }),
+                cancel_rx,
+            )
+            .await
+            .ok()?;
+
+        response["text"]
+            .as_str()
+            .and_then(sanitize_prompt_suggestion)
     }
 
     fn signal(&self, signal: InboxSignal) {
@@ -853,6 +1052,8 @@ impl CodexDriver {
                 "Codex steering turn identity mismatch".into(),
             ));
         }
+        self.notify_prompt_submitted(thread);
+        self.cancel_prediction(thread);
         Ok(())
     }
 
@@ -1573,6 +1774,7 @@ impl CodexDriver {
             .unwrap_or_else(|p| p.into_inner())
             .retain(|(thread, _, _), _| thread != id);
         self.clear_async_questions(id).await;
+        self.cancel_prediction(id);
         self.loaded.lock().await.remove(id);
         self.next_models
             .lock()
@@ -2156,6 +2358,8 @@ impl CodexDriver {
             }
         }
         self.record_native_acceptance(id).await;
+        self.notify_prompt_submitted(id);
+        self.cancel_prediction(id);
         if let Some(choice) = self
             .next_models
             .lock()

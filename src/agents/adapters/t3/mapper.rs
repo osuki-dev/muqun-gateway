@@ -168,6 +168,7 @@ pub fn map_session(thread: &Value, projects: &HashMap<String, String>) -> Option
         fork: None,
         time_idle,
         time_viewed: None,
+        prompt_suggestion: None,
         deleted,
         updated_ms,
     })

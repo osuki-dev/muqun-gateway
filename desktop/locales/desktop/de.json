@@ -1625,5 +1625,6 @@
   "Address the browser ended on": "Adresse, bei der der Browser gelandet ist",
   "Start again": "Neu starten",
   "Closed the browser tab, or it never opened? Start the sign-in again.": "Browser-Tab geschlossen oder nie geöffnet? Starten Sie die Anmeldung neu.",
-  "Signing in": "Anmeldung läuft"
+  "Signing in": "Anmeldung läuft",
+  "Accept suggestion": "Vorschlag übernehmen"
 }

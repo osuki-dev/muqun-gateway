@@ -233,6 +233,10 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     // `GET /api/fleet/settings`: remote Gateway update, restart, and fleet
     // settings readback.
     "remote_gateway_update_v1",
+    // `AgentFeatures.promptSuggestions` and `AgentSessionInfo.prompt_suggestion`:
+    // predicted next-step user prompts for Claude Code and Codex sessions,
+    // streamed via `agent.session.updated` and cleared on submission.
+    "agent_prompt_suggestions_v1",
 ];
 
 /// `/mcp` on this listener: the gateway as an MCP server for agents on this

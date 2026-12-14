@@ -1625,5 +1625,6 @@
   "Address the browser ended on": "브라우저가 마지막으로 연 주소",
   "Start again": "다시 시작",
   "Closed the browser tab, or it never opened? Start the sign-in again.": "브라우저 탭을 닫았거나 열리지 않았나요? 로그인을 다시 시작하세요.",
-  "Signing in": "로그인 중"
+  "Signing in": "로그인 중",
+  "Accept suggestion": "제안 채우기"
 }

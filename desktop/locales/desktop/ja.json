@@ -1625,5 +1625,6 @@
   "Address the browser ended on": "ブラウザが最後に表示したアドレス",
   "Start again": "やり直す",
   "Closed the browser tab, or it never opened? Start the sign-in again.": "ブラウザのタブを閉じた、または開かなかった場合は、サインインをやり直してください。",
-  "Signing in": "サインイン中"
+  "Signing in": "サインイン中",
+  "Accept suggestion": "提案を入力"
 }

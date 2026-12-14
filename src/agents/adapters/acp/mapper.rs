@@ -44,6 +44,7 @@ pub(crate) fn session(id: &str, directory: &str, value: &Value) -> AgentSessionI
         fork: None,
         time_idle: None,
         time_viewed: None,
+        prompt_suggestion: None,
         deleted: false,
         updated_ms: value["updatedAt"]
             .as_str()

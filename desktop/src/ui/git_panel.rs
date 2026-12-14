@@ -2762,6 +2762,7 @@ mod tests {
             fork: None,
             time_idle: None,
             time_viewed: None,
+            prompt_suggestion: None,
             deleted: false,
             updated_ms: 1,
         });

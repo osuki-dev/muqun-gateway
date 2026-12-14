@@ -135,6 +135,9 @@ pub struct AgentFeatures {
     /// Attachments reach the agent as host paths listed in the prompt text,
     /// not as native file parts; the agent reads them with its own tools.
     pub attachments_by_path: bool,
+    /// The agent predicts concise follow-up prompts (`AgentSessionInfo.prompt_suggestion`).
+    #[serde(default)]
+    pub prompt_suggestions: bool,
     #[serde(default, flatten, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, Value>,
 }
@@ -969,6 +972,7 @@ mod tests {
                 background_shells: false,
                 attachments: true,
                 attachments_by_path: true,
+                prompt_suggestions: false,
                 extra: BTreeMap::new(),
             },
         };

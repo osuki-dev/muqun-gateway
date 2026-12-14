@@ -93,6 +93,7 @@ pub fn session(thread: &Value) -> Result<AgentSessionInfo, AgentError> {
         fork,
         time_idle: None,
         time_viewed: None,
+        prompt_suggestion: None,
         deleted: false,
         updated_ms: thread["updatedAt"]
             .as_u64()

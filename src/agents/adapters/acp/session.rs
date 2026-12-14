@@ -3652,6 +3652,17 @@ impl<P: AcpProvider> AcpDriver<P> {
                         state.info.title = title.into();
                     }
                 }
+                if let Some(suggestions) = update
+                    .pointer("/_meta/promptSuggestions/suggestions")
+                    .and_then(Value::as_array)
+                {
+                    state.info.prompt_suggestion = suggestions
+                        .iter()
+                        .find_map(|entry| entry["text"].as_str())
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_owned);
+                }
                 Ok(None)
             }
             Some("usage_update") => {
@@ -4274,6 +4285,26 @@ impl<P: AcpProvider> AcpDriver<P> {
                 .enqueue(id, text, attachments, native_command, delivery)
                 .await?
             {
+                if let Some(session) = self.retained(id) {
+                    let mut state = session.state.lock().await;
+                    if state.info.prompt_suggestion.take().is_some() {
+                        let asid = state.info.asid.clone();
+                        drop(state);
+                        if let Some((seq, info)) =
+                            self.mirror.set_prompt_suggestion(&asid, None).await
+                        {
+                            Self::emit(
+                                &self.mirror,
+                                &self.tx,
+                                AgentDomainEvent::SessionUpdated {
+                                    asid,
+                                    info: Box::new(info),
+                                    seq,
+                                },
+                            );
+                        }
+                    }
+                }
                 return Ok(());
             }
             // Nothing runs: it starts now, as an idle OpenCode session
@@ -4523,6 +4554,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             Ok(request) => {
                 state.info.status = AgentSessionStatus::Busy;
                 state.info.error = None;
+                let cleared_suggestion = state.info.prompt_suggestion.take().is_some();
                 state.info.updated_ms = mapper::now_ms();
                 if let Some(seq) = mirror
                     .update_status(&state.info.asid, AgentSessionStatus::Busy, None)
@@ -4538,6 +4570,21 @@ impl<P: AcpProvider> AcpDriver<P> {
                             seq,
                         },
                     );
+                }
+                if cleared_suggestion {
+                    if let Some((seq, info)) =
+                        mirror.set_prompt_suggestion(&state.info.asid, None).await
+                    {
+                        Self::emit(
+                            mirror,
+                            tx,
+                            AgentDomainEvent::SessionUpdated {
+                                asid: state.info.asid.clone(),
+                                info: Box::new(info),
+                                seq,
+                            },
+                        );
+                    }
                 }
                 let attachments = attachment_paths(&prepared.files);
                 let row = state
@@ -4624,13 +4671,27 @@ impl<P: AcpProvider> AcpDriver<P> {
                 let mut state = session.state.lock().await;
                 state.hidden_command = false;
                 state.last_activity = tokio::time::Instant::now();
+                let cleared_suggestion = state.info.prompt_suggestion.take().is_some();
+                let asid = state.info.asid.clone();
                 let attachments = attachment_paths(&prepared.files);
                 let row = state.projection.steered(&prepared.transcript, attachments);
-                let event = self
-                    .mirror
-                    .record_timeline_upsert(&state.info.asid, vec![row])
-                    .await;
+                let event = self.mirror.record_timeline_upsert(&asid, vec![row]).await;
                 Self::emit(&self.mirror, &self.tx, event);
+                drop(state);
+                if cleared_suggestion {
+                    if let Some((seq, info)) = self.mirror.set_prompt_suggestion(&asid, None).await
+                    {
+                        Self::emit(
+                            &self.mirror,
+                            &self.tx,
+                            AgentDomainEvent::SessionUpdated {
+                                asid,
+                                info: Box::new(info),
+                                seq,
+                            },
+                        );
+                    }
+                }
                 Ok(true)
             }
             Some("promptRequired") => Ok(false),
@@ -8039,5 +8100,79 @@ mod isolation_tests {
             .lock()
             .unwrap()
             .contains_key("run-session"));
+    }
+
+    #[test]
+    fn session_info_update_reduces_and_clears_prompt_suggestions_meta() {
+        type ClaudeTestDriver = AcpDriver<crate::agents::adapters::claude::driver::ClaudeProvider>;
+        let mut state = SessionState {
+            native_id: "acp-1".into(),
+            info: mapper::session("ses-1", "/tmp", &json!({"title": "Claude Session"})),
+            catalog: AgentCatalog::default(),
+            config: json!({}),
+            owned_mutations: true,
+            usage: mapper::SessionUsage::new(true),
+            ignore_turn_usage: false,
+            projection: Projection::new(false),
+            permissions: HashMap::new(),
+            last_activity: tokio::time::Instant::now(),
+            recovery: None,
+            prompt_checkpoint: None,
+            prompt_user_digest: None,
+            turn_had_output: false,
+            refused_permission: None,
+            forms: HashMap::new(),
+            hidden_command: false,
+            background_work: false,
+            process_baseline: None,
+            baseline_closed: false,
+            prompted: false,
+            restore_mode: None,
+        };
+
+        assert_eq!(state.info.prompt_suggestion, None);
+
+        // Non-empty suggestion sets `prompt_suggestion` without touching `title`.
+        let set_update = json!({
+            "sessionUpdate": "session_info_update",
+            "_meta": {
+                "promptSuggestions": {
+                    "suggestions": [{ "text": "  Run the test suite  " }]
+                }
+            }
+        });
+        assert_eq!(
+            ClaudeTestDriver::reduce(&mut state, &set_update).unwrap(),
+            None
+        );
+        assert_eq!(state.info.title, "Claude Session");
+        assert_eq!(
+            state.info.prompt_suggestion.as_deref(),
+            Some("Run the test suite")
+        );
+
+        // Title-only `session_info_update` without `_meta.promptSuggestions` keeps suggestion intact.
+        let title_update = json!({
+            "sessionUpdate": "session_info_update",
+            "title": "Renamed Claude Session"
+        });
+        ClaudeTestDriver::reduce(&mut state, &title_update).unwrap();
+        assert_eq!(state.info.title, "Renamed Claude Session");
+        assert_eq!(
+            state.info.prompt_suggestion.as_deref(),
+            Some("Run the test suite")
+        );
+
+        // Empty `suggestions: []` clears `prompt_suggestion`.
+        let clear_update = json!({
+            "sessionUpdate": "session_info_update",
+            "_meta": {
+                "promptSuggestions": {
+                    "suggestions": []
+                }
+            }
+        });
+        ClaudeTestDriver::reduce(&mut state, &clear_update).unwrap();
+        assert_eq!(state.info.prompt_suggestion, None);
     }
 }

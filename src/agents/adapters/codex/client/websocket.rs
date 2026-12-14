@@ -80,9 +80,46 @@ impl CodexClient {
     }
 
     pub(crate) fn from_websocket_with_parent(
+        socket: WebSocketStream<UnixStream>,
+        home: std::path::PathBuf,
+        shared_socket: std::path::PathBuf,
+        parent: Option<CancellationToken>,
+        read_limit: usize,
+    ) -> (Arc<Self>, CodexEvents) {
+        Self::from_websocket_role(
+            socket,
+            home,
+            shared_socket,
+            parent.is_some(),
+            false,
+            parent,
+            read_limit,
+        )
+    }
+
+    pub(crate) fn from_websocket_prediction_sampler(
+        socket: WebSocketStream<UnixStream>,
+        home: std::path::PathBuf,
+        shared_socket: std::path::PathBuf,
+        parent: CancellationToken,
+    ) -> (Arc<Self>, CodexEvents) {
+        Self::from_websocket_role(
+            socket,
+            home,
+            shared_socket,
+            false,
+            true,
+            Some(parent),
+            MAX_FRAME_BYTES,
+        )
+    }
+
+    fn from_websocket_role(
         mut socket: WebSocketStream<UnixStream>,
         home: std::path::PathBuf,
         shared_socket: std::path::PathBuf,
+        history_only: bool,
+        prediction_only: bool,
         parent: Option<CancellationToken>,
         read_limit: usize,
     ) -> (Arc<Self>, CodexEvents) {
@@ -91,7 +128,8 @@ impl CodexClient {
         let state = Arc::new(State {
             generation: uuid::Uuid::new_v4().to_string(),
             shared: true,
-            history_only: parent.is_some(),
+            history_only,
+            prediction_only,
             read_limit,
             subscribed: Mutex::new(HashMap::new()),
             ownership_revision: AtomicU64::new(0),

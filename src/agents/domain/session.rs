@@ -362,6 +362,10 @@ pub struct AgentSessionInfo {
     /// `time.viewed`: when the user last acknowledged the session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_viewed: Option<u64>,
+    /// Predicted next-step user prompt (`agent_prompt_suggestions_v1`), cleared
+    /// when a prompt is submitted or when the agent withdraws its prediction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_suggestion: Option<String>,
     /// Set once OpenCode reports the session gone, so a client holding it open
     /// is told rather than left polling a 404.
     #[serde(default, skip_serializing_if = "is_false")]

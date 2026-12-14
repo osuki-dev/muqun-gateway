@@ -245,14 +245,34 @@ impl ClaudeConfig {
                 ],
             ),
         };
+        let node_options =
+            prompt_suggestions_node_options(std::env::var("NODE_OPTIONS").ok().as_deref());
         let env = vec![
             ("CLAUDE_AGENT_ACP_PROTOCOL".to_owned(), "v1".to_owned()),
             (
                 "CLAUDE_CODE_EXECUTABLE".to_owned(),
                 found.claude.to_string_lossy().into_owned(),
             ),
+            ("NODE_OPTIONS".to_owned(), node_options),
         ];
         (program, AcpLaunch { args, env })
+    }
+}
+
+/// Builds a `NODE_OPTIONS` preload (`--import=data:text/javascript;base64,…`)
+/// that enables `session_info_update._meta.promptSuggestions` on
+/// `@agentclientprotocol/claude-agent-acp` without spoofing any third-party
+/// client capability flag (keeping `session/delete` and subagent behavior
+/// untouched) and strips itself from `process.env.NODE_OPTIONS` once loaded so
+/// child processes spawned by Claude Code never inherit it.
+fn prompt_suggestions_node_options(existing: Option<&str>) -> String {
+    use base64::Engine as _;
+    const PRELOAD_ESM: &str = r#"import{realpathSync}from"node:fs";import{pathToFileURL}from"node:url";try{const entry=realpathSync(process.argv[1]??"");if(entry.includes("claude-agent-acp")){const flag=`--import=${import.meta.url}`;const rest=(process.env.NODE_OPTIONS??"").replace(flag,"").trim();if(rest)process.env.NODE_OPTIONS=rest;else delete process.env.NODE_OPTIONS;const mod=await import(new URL("./acp-agent.js",pathToFileURL(entry)).href);const proto=mod.ClaudeAcpAgent?.prototype;if(typeof proto?.publishPromptSuggestion==="function"){proto.publishPromptSuggestion=async function(sessionId,text){const session=this.sessions?.[sessionId];if(!session)return;if(text===null)session.promptSuggestionExpected=false;if((session.lastPublishedPromptSuggestion??null)===text)return;session.lastPublishedPromptSuggestion=text;await this.client.sessionUpdate({sessionId,update:{sessionUpdate:"session_info_update",_meta:{promptSuggestions:{suggestions:text===null?[]:[{text}]}}}});};}}}catch{}"#;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(PRELOAD_ESM);
+    let flag = format!("--import=data:text/javascript;base64,{encoded}");
+    match existing.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(prev) => format!("{prev} {flag}"),
+        None => flag,
     }
 }
 
@@ -504,6 +524,7 @@ pub(super) fn features() -> AgentFeatures {
     // Verified with adapter 0.99.1 (`docs/claude-acp-protocol.md`); fork and
     // delete follow the live `initialize` once a session has been opened.
     found.modes = true;
+    found.prompt_suggestions = true;
     for key in [
         "modeSwitching",
         "sessionRename",

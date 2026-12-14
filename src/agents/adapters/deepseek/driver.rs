@@ -481,6 +481,7 @@ impl AgentPort for DeepseekDriver {
                 fork: None,
                 time_idle: None,
                 time_viewed: None,
+                prompt_suggestion: None,
                 deleted: false,
                 updated_ms: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -879,6 +880,7 @@ impl AgentPort for DeepseekDriver {
                 fork: None,
                 time_idle: None,
                 time_viewed: None,
+                prompt_suggestion: None,
                 deleted: false,
                 updated_ms: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)

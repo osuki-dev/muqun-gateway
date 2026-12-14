@@ -33,8 +33,58 @@ pub(crate) fn fresh(text: impl Into<String>) -> TextEdit {
 }
 
 pub use super::icons::catalog::{
-    COMPOSER_DROP as DROP_ICON, COMPOSER_PHOTO as PHOTO, COMPOSER_SEND as SEND,
+    COMPOSER_ACCEPT_SUGGESTION as ACCEPT_SUGGESTION, COMPOSER_DROP as DROP_ICON,
+    COMPOSER_PHOTO as PHOTO, COMPOSER_SEND as SEND,
 };
+
+/// Active predicted next-step prompt for the focused session composer when the
+/// field is completely empty (independent of whether the session is idle or busy).
+pub fn active_prompt_suggestion(s: &UiState) -> Option<&str> {
+    if !s.draft.text.is_empty()
+        || !s.staged.is_empty()
+        || s.voice.is_some()
+        || s.pending_submit.is_some()
+    {
+        return None;
+    }
+    s.current()?
+        .prompt_suggestion
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+/// Active predicted next-step prompt for an unfocused split-view session tile.
+pub fn parked_prompt_suggestion(s: &UiState, tile_idx: usize) -> Option<&str> {
+    let tile = s.tiles.get(tile_idx)?;
+    let asid = tile.asid.as_deref()?;
+    if !tile.slot.draft.text.is_empty()
+        || !tile.slot.staged.is_empty()
+        || s.pending_submit.is_some()
+    {
+        return None;
+    }
+    s.session_by_id(asid)?
+        .prompt_suggestion
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+/// Fill the active session's `prompt_suggestion` into the composer draft as
+/// normal editable text without submitting it.
+pub fn accept_prompt_suggestion(s: &mut UiState) -> bool {
+    let Some(suggestion) = active_prompt_suggestion(s).map(str::to_owned) else {
+        return false;
+    };
+    s.draft = fresh(suggestion);
+    let end = s.draft.text.len();
+    s.draft.set_caret(end);
+    s.draft.focused = true;
+    on_draft_change(s, Slot::Session);
+    s.persist_draft(Slot::Session);
+    true
+}
 
 pub fn insert_image_pill(draft: &mut TextEdit, token: u64) -> usize {
     let count = draft
@@ -489,6 +539,7 @@ fn send_session(s: &mut UiState, queue: bool) {
         s.pending_submit_detail = Some((token, text.clone(), skill_args));
     }
     s.status = "Sending…".into();
+    s.clear_session_prompt_suggestion(&asid);
     // A prompt shows in the timeline at once and leaves the draft; a queued
     // one is its inbox item in the queue strip, as before.
     if let Deliver::Prompt(words) = &deliver {
@@ -2605,6 +2656,16 @@ pub fn editor(
             if popup_key(s, slot, ev) {
                 return true;
             }
+            if slot == Slot::Session
+                && ev.key == rune::Key::Tab
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && !ev.mods.cmd
+                && !ev.mods.shift
+                && accept_prompt_suggestion(s)
+            {
+                return true;
+            }
             if super::keymap::bind_matches_cfg(
                 super::keymap::entry(super::keymap::Action::Send),
                 &s.cfg.keymap,
@@ -2865,28 +2926,45 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .unwrap_or_else(|| super::voice::mic_button(s, k)),
         );
     }
-    let send = Button::new(tr_ref(language, "Send"))
-        .label_with(|_, ink| rune::icon(&SEND, SEND_ICON).color(ink))
-        .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Regular)
-        .disabled(!has_session || !has_text || s.pending_submit.is_some())
-        .shortcut(super::keymap::label_with(
-            super::keymap::Action::Send,
-            Some(&s.cfg.keymap),
-        ))
-        .help(tr_ref(language, "Send"))
-        .on_press(submit_session)
-        .build(k)
-        .key("send")
-        .size(36.0, 36.0)
-        .radius(k.radius.lg);
-    let send = look.glow(
-        send,
-        k.c.bg_accent,
-        if has_text && has_session { 0.9 } else { 0.0 },
-    );
+    let suggestion = active_prompt_suggestion(s).map(str::to_owned);
+    let primary_action = if suggestion.is_some() {
+        Button::new(tr_ref(language, "Accept suggestion"))
+            .label_with(|_, ink| rune::icon(&ACCEPT_SUGGESTION, SEND_ICON).color(ink))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Regular)
+            .shortcut("Tab")
+            .help(tr_ref(language, "Accept suggestion"))
+            .on_press(|s: &mut UiState| {
+                accept_prompt_suggestion(s);
+            })
+            .build(k)
+            .key("accept-suggestion")
+            .size(36.0, 36.0)
+            .radius(k.radius.lg)
+    } else {
+        let send = Button::new(tr_ref(language, "Send"))
+            .label_with(|_, ink| rune::icon(&SEND, SEND_ICON).color(ink))
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Regular)
+            .disabled(!has_session || !has_text || s.pending_submit.is_some())
+            .shortcut(super::keymap::label_with(
+                super::keymap::Action::Send,
+                Some(&s.cfg.keymap),
+            ))
+            .help(tr_ref(language, "Send"))
+            .on_press(submit_session)
+            .build(k)
+            .key("send")
+            .size(36.0, 36.0)
+            .radius(k.radius.lg);
+        look.glow(
+            send,
+            k.c.bg_accent,
+            if has_text && has_session { 0.9 } else { 0.0 },
+        )
+    };
     if s.voice.is_none() {
-        actions = actions.child(send);
+        actions = actions.child(primary_action);
     }
 
     let actions = row()
@@ -2909,7 +2987,9 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     if s.drop_hover {
         card = card.child(drop_hint(k, &look, language));
     }
-    let placeholder = if has_session {
+    let placeholder = if let Some(suggestion) = suggestion.as_deref() {
+        suggestion
+    } else if has_session {
         tr_ref(language, "Message…")
     } else {
         tr_ref(language, "Pick a session first")
@@ -3875,6 +3955,7 @@ mod tests {
                 background_shells: false,
                 attachments: true,
                 attachments_by_path: false,
+                prompt_suggestions: false,
                 extra,
             },
         }
@@ -4235,6 +4316,90 @@ mod tests {
             s.session_by_id("codex-1").unwrap().model.as_ref(),
             Some(&old_model)
         );
+    }
+
+    #[test]
+    fn prompt_suggestion_shows_and_accepts_via_tab_or_button_while_idle_or_busy_without_sending() {
+        use muqun_gateway::agents::{AgentSessionInfo, AgentSessionStatus};
+
+        for status in [AgentSessionStatus::Idle, AgentSessionStatus::Busy] {
+            let (tx, mut rx) = crate::model::commands::channel();
+            let mut s = UiState::new(tx);
+            let mut info: AgentSessionInfo = serde_json::from_value(serde_json::json!({
+                "asid": "ses-suggest",
+                "agent_id": "claude",
+                "title": "Claude Session",
+                "directory": "/tmp",
+                "status": "idle",
+                "prompt_suggestion": "Run cargo test --workspace",
+                "updated_ms": 10
+            }))
+            .unwrap();
+            info.status = status;
+            s.sessions.push(info);
+            s.splash = None;
+            s.selected = Some("ses-suggest".into());
+            s.mode = crate::ui::Mode::Session;
+            s.draft = fresh("");
+            while rx.try_recv().is_ok() {}
+
+            // 1. Suggestion is active while draft & attachments are empty, even when Busy!
+            assert_eq!(
+                active_prompt_suggestion(&s),
+                Some("Run cargo test --workspace")
+            );
+
+            // 2. Render headless UI: `accept-suggestion` button is mounted instead of `send`.
+            let mut rt = rune::Runtime::new(
+                s,
+                crate::ui::view,
+                (1280.0, 800.0),
+                rune::Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            let (btn_rect, _) = rt
+                .presented("accept-suggestion")
+                .expect("accept-suggestion button must be rendered when empty with suggestion");
+            assert!(
+                rt.presented("send").is_none(),
+                "send button must yield to accept-suggestion while empty"
+            );
+
+            // 3. Clicking `accept-suggestion` fills editable text into draft and does NOT submit!
+            let cx = btn_rect[0] + btn_rect[2] * 0.5;
+            let cy = btn_rect[1] + btn_rect[3] * 0.5;
+            rt.pointer_move(cx, cy);
+            rt.pointer_down(cx, cy);
+            rt.pointer_up(cx, cy);
+            rt.frame(1.0 / 60.0);
+
+            assert_eq!(rt.state.draft.text, "Run cargo test --workspace");
+            assert!(rt.state.draft.focused);
+            assert_eq!(active_prompt_suggestion(&rt.state), None);
+            assert!(
+                rt.presented("send").is_some(),
+                "once filled, button immediately reverts to normal Send"
+            );
+            assert!(
+                std::iter::from_fn(|| rx.try_recv().ok())
+                    .all(|c| !matches!(c, Command::Compose(ComposeCommand::Submit { .. }))),
+                "accepting suggestion must never auto-submit"
+            );
+
+            // 4. Clearing draft brings suggestion back; pressing Tab fills it into draft without sending!
+            rt.state.draft = fresh("");
+            rt.frame(2.0 / 60.0);
+            assert!(rt.presented("accept-suggestion").is_some());
+            rt.key(rune::Key::Tab.into());
+            rt.frame(3.0 / 60.0);
+            assert_eq!(rt.state.draft.text, "Run cargo test --workspace");
+            assert!(rt.presented("send").is_some());
+            assert!(
+                std::iter::from_fn(|| rx.try_recv().ok())
+                    .all(|c| !matches!(c, Command::Compose(ComposeCommand::Submit { .. }))),
+                "Tab acceptance must never auto-submit"
+            );
+        }
     }
 }
 

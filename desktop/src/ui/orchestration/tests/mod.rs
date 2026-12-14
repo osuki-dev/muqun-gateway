@@ -46,6 +46,7 @@ fn test_agent(id: &str, name: &str) -> AgentDiscoveryInfo {
             background_shells: true,
             attachments: true,
             attachments_by_path: false,
+            prompt_suggestions: false,
             extra: Default::default(),
         },
     }

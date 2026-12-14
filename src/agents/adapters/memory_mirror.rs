@@ -94,6 +94,7 @@ fn placeholder_session(asid: &AgentSessionId, status: AgentSessionStatus) -> Age
         fork: None,
         time_idle: None,
         time_viewed: None,
+        prompt_suggestion: None,
         deleted: false,
         updated_ms: 0,
     }
@@ -1252,6 +1253,40 @@ impl MemoryMirror {
         let state = sessions.get_mut(asid)?;
         state.info.time_viewed = Some(viewed.max(state.info.time_viewed.unwrap_or(0)));
         let seq = state.next_observation_seq();
+        let info = state.info.clone();
+        state.push_event(AgentDomainEvent::SessionUpdated {
+            asid: asid.clone(),
+            info: Box::new(info.clone()),
+            seq,
+        });
+        Some((seq, info))
+    }
+
+    /// Update or clear a session's predicted next-step user prompt, emitting
+    /// `SessionUpdated` only when the normalized value actually changes.
+    pub async fn set_prompt_suggestion(
+        &self,
+        asid: &AgentSessionId,
+        suggestion: Option<String>,
+    ) -> Option<(u64, AgentSessionInfo)> {
+        let normalized = suggestion
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let mut sessions = self.sessions.write().await;
+        if normalized.is_none() && !sessions.contains_key(asid) {
+            return None;
+        }
+        let state = Self::entry(
+            &self.agent_id,
+            &mut sessions,
+            asid,
+            AgentSessionStatus::Idle,
+        );
+        if state.info.prompt_suggestion == normalized {
+            return None;
+        }
+        state.info.prompt_suggestion = normalized;
+        let seq = state.next_seq();
         let info = state.info.clone();
         state.push_event(AgentDomainEvent::SessionUpdated {
             asid: asid.clone(),

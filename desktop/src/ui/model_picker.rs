@@ -2083,6 +2083,7 @@ mod tests {
                 background_shells: true,
                 attachments: true,
                 attachments_by_path: false,
+                prompt_suggestions: false,
                 extra: Default::default(),
             },
         }];

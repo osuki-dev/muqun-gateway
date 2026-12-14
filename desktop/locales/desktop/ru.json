@@ -1625,5 +1625,6 @@
   "Address the browser ended on": "Адрес, на котором остановился браузер",
   "Start again": "Начать заново",
   "Closed the browser tab, or it never opened? Start the sign-in again.": "Закрыли вкладку браузера или она не открылась? Начните вход заново.",
-  "Signing in": "Выполняется вход"
+  "Signing in": "Выполняется вход",
+  "Accept suggestion": "Принять подсказку"
 }

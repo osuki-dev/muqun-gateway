@@ -312,6 +312,7 @@ fn t3_features_for_protocol(protocol: u64) -> crate::discovery::AgentFeatures {
         background_shells: false,
         attachments: true,
         attachments_by_path: true,
+        prompt_suggestions: false,
         extra: std::collections::BTreeMap::from([
             ("inboxEdit".into(), serde_json::Value::Bool(protocol == 2)),
             ("sessionPagination".into(), serde_json::json!(false)),

@@ -97,6 +97,7 @@ struct State {
     generation: String,
     shared: bool,
     history_only: bool,
+    prediction_only: bool,
     read_limit: usize,
     subscribed: Mutex<HashMap<String, u64>>,
     ownership_revision: AtomicU64,
@@ -317,6 +318,8 @@ fn read_only_request(method: &str, params: &Value) -> bool {
             | "thread/loaded/list"
             | "thread/turns/list"
             | "thread/items/list"
+            | "thread/sample"
+            | "thread/sample/cancel"
     ) || (method == "account/read" && params["refreshToken"] == false)
 }
 
@@ -344,6 +347,8 @@ fn diagnostic_method(method: &str) -> &'static str {
         "turn/start" => "turn/start",
         "turn/steer" => "turn/steer",
         "turn/interrupt" => "turn/interrupt",
+        "thread/sample" => "thread/sample",
+        "thread/sample/cancel" => "thread/sample/cancel",
         _ => "other",
     }
 }
@@ -378,7 +383,29 @@ impl CodexClient {
         Self::with_timeout(reader, writer, REQUEST_TIMEOUT)
     }
 
-    fn with_timeout<R, W>(reader: R, mut writer: W, timeout: Duration) -> (Arc<Self>, CodexEvents)
+    fn with_timeout<R, W>(reader: R, writer: W, timeout: Duration) -> (Arc<Self>, CodexEvents)
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::with_timeout_role(reader, writer, timeout, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_io_prediction_sampler<R, W>(reader: R, writer: W) -> (Arc<Self>, CodexEvents)
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::with_timeout_role(reader, writer, REQUEST_TIMEOUT, true)
+    }
+
+    fn with_timeout_role<R, W>(
+        reader: R,
+        mut writer: W,
+        timeout: Duration,
+        prediction_only: bool,
+    ) -> (Arc<Self>, CodexEvents)
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
@@ -389,6 +416,7 @@ impl CodexClient {
             generation: uuid::Uuid::new_v4().to_string(),
             shared: false,
             history_only: false,
+            prediction_only,
             read_limit: MAX_FRAME_BYTES,
             subscribed: Mutex::new(HashMap::new()),
             ownership_revision: AtomicU64::new(0),
@@ -543,6 +571,22 @@ impl CodexClient {
         ))
     }
 
+    /// Isolated read-only prediction sampler attached to the verified shared
+    /// daemon. Uses `experimentalApi: true` solely for `thread/sample` and
+    /// `thread/sample/cancel`, keeping the primary session connection on
+    /// `experimentalApi: false`.
+    pub(super) async fn prediction_sampler(&self) -> Result<Arc<Self>, AgentError> {
+        #[cfg(unix)]
+        {
+            let identity = self.shared_identity.as_ref().ok_or_else(history_error)?;
+            super::daemon::connect_prediction_sampler(identity, self.cancel_token()).await
+        }
+        #[cfg(not(unix))]
+        Err(AgentError::NotAvailable(
+            "Codex shared prediction sampler requires Unix".into(),
+        ))
+    }
+
     pub(crate) fn recovered_questions(
         &self,
         ownership: u64,
@@ -604,9 +648,10 @@ impl CodexClient {
     }
 
     pub async fn initialize(&self) -> Result<(), AgentError> {
+        let experimental_api = self.state.prediction_only;
         let response = self.call_inner("initialize", json!({
             "clientInfo": {"name":"muqun_gateway", "title":"Muqun Gateway", "version":env!("CARGO_PKG_VERSION")},
-            "capabilities": {"experimentalApi":false, "requestAttestation":false, "explicitGatewayOauth":true}
+            "capabilities": {"experimentalApi":experimental_api, "requestAttestation":false, "explicitGatewayOauth":true}
         })).await?;
         let agent = response["userAgent"]
             .as_str()
@@ -898,6 +943,16 @@ impl CodexClient {
         method: &str,
         params: Value,
     ) -> Result<(Value, usize), AgentError> {
+        if self.state.prediction_only {
+            let allowed = matches!(method, "thread/sample" | "thread/sample/cancel")
+                || (method == "account/read" && params["refreshToken"] == false)
+                || (method == "initialize" && !self.is_ready());
+            if !allowed {
+                return Err(AgentError::Unsupported(
+                    "Codex prediction connection only admits thread/sample".into(),
+                ));
+            }
+        }
         if self.state.history_only {
             let allowed = image_history_request(method, &params)
                 || (method == "account/read" && params["refreshToken"] == false)
@@ -992,6 +1047,88 @@ impl CodexClient {
         }
     }
 
+    /// Execute `thread/sample` on a prediction-sampler client, issuing a
+    /// best-effort `thread/sample/cancel` if `cancel_rx` fires first.
+    pub(crate) async fn call_cancellable_sample(
+        &self,
+        params: Value,
+        mut cancel_rx: oneshot::Receiver<()>,
+    ) -> Result<Value, AgentError> {
+        if !self.state.prediction_only {
+            return Err(AgentError::Unsupported(
+                "thread/sample requires an isolated prediction sampler connection".into(),
+            ));
+        }
+        if self.state.cancel.is_cancelled() {
+            return Err(disconnected());
+        }
+        let id = self.state.next_id.fetch_add(1, Ordering::Relaxed);
+        let (reply, receiver) = oneshot::channel();
+        {
+            let mut pending = locked(&self.state.pending);
+            if pending.len() >= 8 {
+                return Err(AgentError::NotAvailable(
+                    "Codex prediction sampler capacity exhausted".into(),
+                ));
+            }
+            pending.insert(
+                id,
+                Pending {
+                    reply,
+                    diagnostic_method: "thread/sample",
+                    selection_config: false,
+                    mcp_config: false,
+                    attach_expected: None,
+                    attaches_thread: false,
+                    turn_thread: None,
+                },
+            );
+        }
+        let _guard = PendingGuard {
+            state: self.state.clone(),
+            id,
+            fence_on_cancel: false,
+            enqueued: AtomicBool::new(false),
+            diagnostic_method: "thread/sample",
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        tokio::time::timeout_at(
+            deadline,
+            self.write_guarded(
+                json!({"id":id,"method":"thread/sample","params":params}),
+                false,
+                Some(&_guard.enqueued),
+                deadline,
+            ),
+        )
+        .await
+        .map_err(|_| disconnected())??;
+
+        tokio::select! {
+            biased;
+            _ = &mut cancel_rx => {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    self.call_inner("thread/sample/cancel", json!({"requestId": id})),
+                )
+                .await;
+                Err(AgentError::RequestFailed("Codex prediction sample cancelled".into()))
+            }
+            timed = tokio::time::timeout_at(deadline, receiver) => match timed {
+                Ok(Ok(result)) => result.map(|(value, _)| value),
+                Ok(Err(_)) => Err(disconnected()),
+                Err(_) => {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        self.call_inner("thread/sample/cancel", json!({"requestId": id})),
+                    )
+                    .await;
+                    Err(AgentError::RequestFailed("Codex prediction sample timed out".into()))
+                }
+            }
+        }
+    }
+
     async fn write(&self, value: Value) -> Result<(), AgentError> {
         self.write_guarded(
             value,
@@ -1009,6 +1146,19 @@ impl CodexClient {
         enqueued: Option<&AtomicBool>,
         deadline: tokio::time::Instant,
     ) -> Result<(), AgentError> {
+        if self.state.prediction_only {
+            let method = value["method"].as_str().unwrap_or("");
+            let allowed = (value.get("id").is_some()
+                && (matches!(method, "thread/sample" | "thread/sample/cancel")
+                    || (method == "initialize" && !self.is_ready())
+                    || (method == "account/read" && value["params"]["refreshToken"] == false)))
+                || (method == "initialized" && !self.is_ready() && value.get("id").is_none());
+            if !allowed {
+                return Err(AgentError::Unsupported(
+                    "Codex prediction connection only admits thread/sample".into(),
+                ));
+            }
+        }
         if self.state.history_only {
             let method = value["method"].as_str().unwrap_or("");
             let allowed = (value.get("id").is_some()
@@ -1227,9 +1377,9 @@ fn route_frame(state: &State, mut value: Value, frame_bytes: usize) -> Result<()
         }
     }
     if let Some(method) = value["method"].as_str() {
-        // A read-only history socket never subscribes or handles approvals.
+        // A read-only history or prediction socket never subscribes or handles approvals.
         // Its disconnect/events have no route to the primary manager.
-        if state.history_only {
+        if state.history_only || state.prediction_only {
             return Ok(());
         }
         let params = value.get("params").cloned().unwrap_or(Value::Null);

@@ -1625,5 +1625,6 @@
   "Address the browser ended on": "Adresse finale du navigateur",
   "Start again": "Recommencer",
   "Closed the browser tab, or it never opened? Start the sign-in again.": "Onglet du navigateur fermé ou jamais ouvert ? Recommencez la connexion.",
-  "Signing in": "Connexion en cours"
+  "Signing in": "Connexion en cours",
+  "Accept suggestion": "Insérer la suggestion"
 }

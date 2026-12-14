@@ -1625,5 +1625,6 @@
   "Address the browser ended on": "瀏覽器最後停留的網址",
   "Start again": "重新開始",
   "Closed the browser tab, or it never opened? Start the sign-in again.": "關閉了瀏覽器分頁，或它沒有開啟？請重新開始登入。",
-  "Signing in": "正在登入"
+  "Signing in": "正在登入",
+  "Accept suggestion": "採納建議"
 }
