@@ -2225,7 +2225,7 @@ mod tests {
         let server = tokio::spawn(super::serve_until_shutdown(listener, app, runtime, async {
             let _ = stopped.await;
         }));
-        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let http = reqwest::Client::builder().build().unwrap();
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             http.get(format!("http://{address}/synthetic-stream"))

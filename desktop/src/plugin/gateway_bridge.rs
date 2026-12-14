@@ -72,7 +72,6 @@ impl GatewayBridge {
                         return;
                     };
                     let Ok(client) = reqwest::Client::builder()
-                        .no_proxy()
                         .timeout(Duration::from_secs(25))
                         .build()
                     else {
@@ -361,7 +360,7 @@ mod tests {
         }))
         .unwrap();
 
-        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let http = reqwest::Client::builder().build().unwrap();
 
         // 1. Missing token -> 401
         let unauth = http

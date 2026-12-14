@@ -776,7 +776,7 @@ mod tests {
             ],
             "autostart_backends": ["old-tmux-7f1"],
             "agent_launch_args": { "codex": [] },
-            "agent_env": { "HTTPS_PROXY": "http://proxy:7890" },
+            "agent_env": { "FOO": "bar" },
             "agent_trust_folders": false
         });
         let (_, retired) =

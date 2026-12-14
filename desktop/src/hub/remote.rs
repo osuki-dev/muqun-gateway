@@ -179,46 +179,11 @@ fn is_loopback_url(url: &reqwest::Url) -> bool {
     h.eq_ignore_ascii_case("localhost") || h.ends_with(".localhost")
 }
 
-/// Bypass ambient HTTP/HTTPS proxy settings for loopback, private LAN, and
-/// Tailscale (`100.64.0.0/10`, `.ts.net`, `.local`) Gateways so remote traffic
-/// never detours through a local proxy daemon.
-fn should_bypass_proxy(url: &reqwest::Url) -> bool {
-    let Some(raw) = url.host_str() else {
-        return false;
-    };
-    let host = raw.trim_start_matches('[').trim_end_matches(']');
-    match host.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(ip)) => {
-            let o = ip.octets();
-            let is_cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64; // 100.64.0.0/10 (Tailscale)
-            ip.is_loopback() || ip.is_private() || ip.is_link_local() || is_cgnat
-        }
-        Ok(std::net::IpAddr::V6(ip)) => {
-            let seg = ip.segments()[0];
-            let is_ula = (seg & 0xfe00) == 0xfc00;
-            let is_link_local = (seg & 0xffc0) == 0xfe80;
-            ip.is_loopback() || is_ula || is_link_local
-        }
-        Err(_) => {
-            let h = host.trim_end_matches('.').to_ascii_lowercase();
-            h == "localhost"
-                || h.ends_with(".localhost")
-                || h.ends_with(".local")
-                || h.ends_with(".ts.net")
-                || !h.contains('.')
-        }
-    }
-}
-
 async fn probe(gateway: &LocalGateway) -> Result<(), String> {
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(3));
-    if reqwest::Url::parse(&gateway.url)
-        .ok()
-        .is_some_and(|u| should_bypass_proxy(&u))
-    {
-        builder = builder.no_proxy();
-    }
-    let client = builder.build().map_err(|e| e.to_string())?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .map_err(|e| e.to_string())?;
     let answer = client
         .get(format!("{}/api/meta", gateway.url.trim_end_matches('/')))
         .bearer_auth(&gateway.token)
@@ -346,17 +311,11 @@ impl RemoteHub {
             None
         };
         let base = reqwest::Url::parse(gateway.url.trim_end_matches('/'))?;
-        let mut builder = reqwest::Client::builder()
+        let http = reqwest::Client::builder()
             .redirect(redirects)
             .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(120));
-        // Bypass ambient HTTP/HTTPS proxies (Clash/Surge/http_proxy) for direct
-        // loopback, LAN, and Tailscale (100.64.0.0/10, .ts.net) Gateways so
-        // remote computer switching and streaming never detour through a proxy.
-        if should_bypass_proxy(&base) {
-            builder = builder.no_proxy();
-        }
-        let http = builder.build()?;
+            .timeout(Duration::from_secs(120))
+            .build()?;
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let hub = Arc::new(Self {
             http,
@@ -5737,18 +5696,8 @@ mod tests {
     }
 
     #[test]
-    fn direct_local_lan_and_tailscale_gateways_bypass_system_proxy() {
+    fn loopback_urls_recognized() {
         let u = |s: &str| reqwest::Url::parse(s).unwrap();
-        assert!(should_bypass_proxy(&u("http://127.0.0.1:23847")));
-        assert!(should_bypass_proxy(&u("http://localhost:23847")));
-        assert!(should_bypass_proxy(&u("http://100.83.99.56:23847")));
-        assert!(should_bypass_proxy(&u("http://100.126.182.72:23847")));
-        assert!(should_bypass_proxy(&u("http://192.168.1.50:23847")));
-        assert!(should_bypass_proxy(&u("http://10.0.0.2:23847")));
-        assert!(should_bypass_proxy(&u("https://mini.tail123.ts.net")));
-        assert!(!should_bypass_proxy(&u("https://gateway.example.com")));
-        assert!(!should_bypass_proxy(&u("http://100.128.0.1:23847")));
-
         assert!(is_loopback_url(&u("http://127.0.0.1:23847")));
         assert!(is_loopback_url(&u("http://localhost:23847")));
         assert!(!is_loopback_url(&u("http://100.83.99.56:23847")));

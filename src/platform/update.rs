@@ -1391,7 +1391,6 @@ mod tests {
         // Only direct test injection permits loopback HTTP; production has no
         // URL/env override and requires HTTPS and the official matrix URLs.
         reqwest::Client::builder()
-            .no_proxy()
             .timeout(Duration::from_secs(2))
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -1568,7 +1567,6 @@ mod tests {
                 .contains("no automatic retry")
         );
         let short = reqwest::Client::builder()
-            .no_proxy()
             .timeout(Duration::from_millis(50))
             .build()
             .unwrap();

@@ -60,17 +60,10 @@ pub struct OpencodeClient {
 
 impl OpencodeClient {
     pub fn new(endpoint: OpencodeEndpoint) -> Self {
-        let is_loopback = reqwest::Url::parse(&endpoint.url).ok().is_some_and(|u| {
-            matches!(
-                u.host_str(),
-                Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
-            )
-        });
-        let mut builder = Client::builder().timeout(Duration::from_secs(60));
-        if is_loopback {
-            builder = builder.no_proxy();
-        }
-        let http = builder.build().unwrap_or_default();
+        let http = Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .unwrap_or_default();
         Self { endpoint, http }
     }
 

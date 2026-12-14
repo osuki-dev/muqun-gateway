@@ -70,7 +70,6 @@ pub(super) fn local_client(
         "expected loopback"
     );
     let client = reqwest::Client::builder()
-        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .build()?;
