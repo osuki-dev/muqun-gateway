@@ -868,7 +868,10 @@ impl SessionHub for RemoteHub {
         write: Option<muqun_gateway::agents::drafts::DraftWrite>,
     ) -> HubFuture<'_, Option<super::DraftReply>> {
         Box::pin(async move {
-            if !self.has_capability("agent_session_drafts_v1").await? {
+            if !self
+                .has_capability("agent_session_draft_attachments_v1")
+                .await?
+            {
                 return Ok(None);
             }
             let method = if write.is_some() {
@@ -2097,7 +2100,10 @@ impl SessionHub for RemoteHub {
             // Only the gateway's own media routes: never a URL a row names.
             let path = path.split('?').next().unwrap_or(path);
             let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-            if !matches!(segments.as_slice(), ["api", "agent-images" | "assets", ..]) {
+            if !matches!(
+                segments.as_slice(),
+                ["api", "agent-images" | "assets", ..] | ["api", "uploads", _]
+            ) {
                 return Err(HubError::Agent(AgentError::Unsupported("media".into())));
             }
             let (status, bytes) = self
@@ -4136,6 +4142,7 @@ async fn event_socket_with_timings(
         };
         let started = tokio::time::Instant::now();
         let kick = hub.kick.clone();
+        let endpoint = hub.base.origin().ascii_serialization();
         let ended = run_socket(hub, &mut shutdown, timings).await;
         let woke = matches!(ended, Ok(SocketEnd::Woke));
         let why = match ended {
@@ -4148,7 +4155,7 @@ async fn event_socket_with_timings(
                 "the computer was asleep".to_string()
             }
             Err(why) => {
-                tracing::warn!("event socket: {why}");
+                tracing::warn!(%endpoint, "event socket: {why}");
                 why
             }
         };

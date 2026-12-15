@@ -113,7 +113,7 @@ pub fn open_in_editor(path: &Path) -> anyhow::Result<()> {
 pub fn configure_window<S: 'static>(app: rune::App<S>) -> rune::App<S> {
     #[cfg(target_os = "macos")]
     {
-        app.titlebar(rune::Titlebar::new(64.0))
+        app.titlebar(rune::Titlebar::new(rune_kit::shell::TOOLBAR_HEIGHT))
             .macos_window(rune::MacWindowOptions::default().shadow(false))
     }
     #[cfg(not(target_os = "macos"))]

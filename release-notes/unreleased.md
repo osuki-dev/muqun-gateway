@@ -1,5 +1,7 @@
 # Gateway preview
 
+- Session drafts preserve uploaded attachments alongside text under the same revision. Draft references keep uploads available beyond ordinary upload retention; clearing the draft releases them. The optional `agent_session_draft_attachments_v1` capability identifies this support. Existing text-only clients retain their existing endpoint. Restart Gateway after installing; no manual migration is required. The bundled herdr-core version is unchanged.
+
 - Fix Grok Auto-approve by passing its permission flag to the agent subcommand and keeping ACP children independent of the shared leader. Applies when a session next starts or reloads; existing running children are not interrupted.
 
 - New Bot dispatches, retries, takeovers, and reviews read the latest saved model pools, including model variants and order. Existing attempts and idempotent retries retain their actual session. Empty saved pools fail closed; independent review retries cannot select an author.
@@ -25,6 +27,8 @@ These changes require a Gateway restart. Existing task and session endpoints rem
 - Existing clients keep their previous behavior. New clients retain local drafts when the capability is absent. Restart Gateway to apply the automatic draft-table migration; no manual migration is needed. Attachment drafts are not synchronized by this text-draft capability.
 
 ## Installation and updates
+
+An existing binary without execute permission now reports that permission problem directly, including how to restore owner execute permission. The installer retains the binary instead of incorrectly reporting a missing protected updater.
 
 Gateway now resolves the stable and preview channels on muqun.dev. Each version has a manifest for all four Linux and macOS binaries. The installer and self-updater verify the download against its SHA-256 before running it and display the verified digest. Use `muqun-gateway update --channel preview --check` to check for a preview, and omit `--check` to install it. Installation retains the existing protection against downgrades.
 

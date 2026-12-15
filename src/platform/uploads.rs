@@ -274,7 +274,11 @@ pub(crate) async fn upload_content(
         return Err(upload_not_found());
     }
     let modified = metadata.modified().map_err(|_| upload_not_found())?;
-    if upload_expired(modified, SystemTime::now()) {
+    if upload_expired(modified, SystemTime::now())
+        && !crate::agents::drafts::retains_upload(&state.db, path.to_string_lossy().into_owned())
+            .await
+            .unwrap_or(false)
+    {
         return Err(upload_not_found());
     }
 
@@ -846,7 +850,7 @@ pub(crate) fn write_upload_file(path: &FsPath, bytes: &[u8]) -> anyhow::Result<(
 /// Sweep old uploads at startup and every hour after that, and the chunked
 /// uploads nobody finished with them. A phone that
 /// uploads a screenshot and loses interest should not leave it on the host.
-pub(crate) fn spawn_upload_gc() {
+pub(crate) fn spawn_upload_gc(db: std::sync::Arc<crate::platform::store::sqlite::SqliteStore>) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(UPLOAD_GC_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -857,7 +861,14 @@ pub(crate) fn spawn_upload_gc() {
             let Ok(dir) = uploads_dir() else {
                 continue;
             };
-            if let Err(err) = purge_expired_uploads(&dir, SystemTime::now()) {
+            let sweep_dir = dir.clone();
+            if let Err(err) = db
+                .call(move |db| {
+                    let pinned = crate::agents::drafts::pinned_uploads(db)?;
+                    purge_unpinned_uploads(&sweep_dir, SystemTime::now(), &pinned)
+                })
+                .await
+            {
                 tracing::warn!("failed to sweep old uploads: {err:#}");
             }
             super::chunked_uploads::sweep(&dir, startup);
@@ -868,7 +879,16 @@ pub(crate) fn spawn_upload_gc() {
 
 /// Delete every stored upload older than the retention window. Returns how many
 /// files were removed.
+#[cfg(test)]
 pub(crate) fn purge_expired_uploads(dir: &FsPath, now: SystemTime) -> anyhow::Result<usize> {
+    purge_unpinned_uploads(dir, now, &Default::default())
+}
+
+fn purge_unpinned_uploads(
+    dir: &FsPath,
+    now: SystemTime,
+    pinned: &std::collections::HashSet<String>,
+) -> anyhow::Result<usize> {
     if !dir.exists() {
         return Ok(0);
     }
@@ -884,7 +904,9 @@ pub(crate) fn purge_expired_uploads(dir: &FsPath, now: SystemTime) -> anyhow::Re
         let Ok(modified) = metadata.modified() else {
             continue;
         };
-        if !upload_expired(modified, now) {
+        if pinned.contains(entry.path().to_string_lossy().as_ref())
+            || !upload_expired(modified, now)
+        {
             continue;
         }
         match std::fs::remove_file(entry.path()) {
@@ -1663,6 +1685,12 @@ mod tests {
             .set_modified(now - UPLOAD_RETENTION - Duration::from_secs(60))
             .unwrap();
 
+        let pinned = std::collections::HashSet::from([stale.to_string_lossy().into_owned()]);
+        assert_eq!(
+            super::purge_unpinned_uploads(&dir, now, &pinned).unwrap(),
+            0
+        );
+        assert!(stale.exists());
         assert_eq!(purge_expired_uploads(&dir, now).unwrap(), 1);
         assert!(fresh.exists());
         assert!(!stale.exists());

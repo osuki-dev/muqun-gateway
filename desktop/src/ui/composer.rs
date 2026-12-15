@@ -1556,6 +1556,9 @@ fn resolve_staged_preview(comp: &str, path: &str) -> Option<PathBuf> {
             return found.clone();
         }
         let resolved = crate::model::media::cached_upload(comp, path).or_else(|| {
+            if comp != "local" {
+                return None;
+            }
             let p = Path::new(path);
             p.is_file().then(|| p.to_path_buf())
         });

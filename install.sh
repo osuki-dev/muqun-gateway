@@ -105,6 +105,13 @@ if [ -L "$binary" ] || { [ -e "$binary" ] && [ ! -f "$binary" ]; }; then
   die "Refusing symlink or nonregular destination: $binary"
 fi
 if [ -e "$binary" ]; then
+  if [ ! -x "$binary" ]; then
+    die "The installed Gateway is not executable: $binary
+  The existing file was retained. Check its permissions and, if this is your
+  trusted Gateway binary, restore its execute permission:
+    chmod u+x \"$binary\"
+  Then rerun this installer. No version or updater check could run."
+  fi
   stage_ok
   stage "Check protected updater"
   # An exit-zero unknown command is not capability evidence. Match the actual

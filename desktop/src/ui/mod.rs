@@ -2929,13 +2929,13 @@ impl UiState {
                 self.persist_tiles();
                 self.sync_watch();
             }
+            self.staged.clear();
             self.load_draft_on(&computer, asid);
             self.clear_composer_popup_state();
             self.menu = None;
             self.timelines.remove(asid);
             self.retain_timelines();
             self.queue.clear();
-            self.staged.clear();
             self.diff_stat = DiffStat::default();
             self.diff = None;
             self.diff_active_file = 0;
@@ -3536,7 +3536,15 @@ impl UiState {
             .get(&self.session_draft_key_on(computer, asid))
             .map(|d| d.text().to_owned())
             .unwrap_or(text);
-        self.draft = TextEdit::new(text).rich();
+        let files = self
+            .cfg
+            .general
+            .shared_drafts
+            .get(&self.session_draft_key_on(computer, asid))
+            .map(|d| d.attachments().to_vec())
+            .unwrap_or_default();
+        (self.draft, self.staged) =
+            session_drafts::restore_content(&text, &files, &mut self.next_token);
         if !self.term.sink.focused {
             self.draft.focused = true;
         }

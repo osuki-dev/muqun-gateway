@@ -995,7 +995,6 @@ fn installer_retains_older_images_and_refuses_unsafe_destinations() {
                 );
                 assert!(!failure.contains("update --help"), "{failure}");
             } else {
-                assert!(failure.contains("manual migration"), "{failure}");
                 assert_eq!(
                     failure.starts_with("update --help\n"),
                     existing != "nonexecutable"

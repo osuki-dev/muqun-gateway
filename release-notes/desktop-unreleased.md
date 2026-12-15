@@ -1,4 +1,11 @@
+# Attachment drafts
+
+- Restore unsent image and file attachments with their session drafts, including inline image previews and images uploaded from another paired device. Attachment edits participate in revision conflicts, and delayed send receipts preserve later edits.
+- Include the destination in event connection failure diagnostics so a remote computer's timeout is distinguishable from the local Gateway.
+
 # Muqun Desktop preview
+
+- Align macOS traffic lights with the shared toolbar height so the native window controls, Muqun mark and sidebar toggle share the same center line.
 
 - Integrate orchestration status into the session header, sharing its backdrop and one bottom divider across single and split panes. Remove the repeated agent icon from the status badge.
 
@@ -9,7 +16,7 @@
 
 - Keep draft saving quiet, debounce Gateway writes after typing, and reduce background draft reads. Conflicting edits remain available for an explicit choice.
 
-- Unsent session text survives navigation and restart and synchronizes through a Gateway advertising `agent_session_drafts_v1`. Offline changes stay local; concurrent edits require choosing a version. Sending clears only the accepted session draft, preserving newer typing. Attachment drafts remain local.
+- Unsent session drafts survive navigation and restart. Cross-device attachment drafts require a Gateway advertising `agent_session_draft_attachments_v1`; older Gateways retain local drafts. Offline changes stay local; concurrent edits require choosing a version. Sending clears only the accepted session draft, preserving newer typing and attachments.
 
 ## Changes and fixes
 

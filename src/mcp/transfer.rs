@@ -2364,7 +2364,10 @@ mod tests {
         token: &str,
         accept_delegations: bool,
     ) -> (AppState, Peer) {
-        let device = sealed(test_peer_device(device_id, token));
+        // Each in-process Gateway represents a separate pairing. Reusing its
+        // device ID makes unrelated tests compete for the process-wide body slot.
+        let device_id = format!("{device_id}-{}", uuid::Uuid::new_v4());
+        let device = sealed(test_peer_device(&device_id, token));
         let transport_key = device.transport_key.clone();
         let state = named(
             required_test_state("admin-tok", vec![device]),
@@ -2382,7 +2385,7 @@ mod tests {
             name: label.into(),
             url,
             token: token.into(),
-            device_id: device_id.into(),
+            device_id,
             transport_key,
             transport_min_version: crate::transport::VERSION_V2,
             added_ms: 0,
@@ -2597,7 +2600,7 @@ mod tests {
 
         let canonical_dst = validate_target_path(&dst.to_string_lossy(), false).unwrap();
         let part = part_file_path(
-            "push:dev-osk",
+            &format!("push:{}", peer.device_id),
             &canonical_dst,
             total_size as u64,
             &expected_sha,
@@ -2785,7 +2788,7 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"ORIGINAL-CONTENT");
         let canonical_target = validate_target_path(&target.to_string_lossy(), false).unwrap();
         let part = part_file_path(
-            "push:dev-osk",
+            &format!("push:{}", peer.device_id),
             &canonical_target,
             data.len() as u64,
             &data_sha,

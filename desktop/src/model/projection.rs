@@ -2138,7 +2138,7 @@ impl Core {
                 agent,
                 asid,
                 write,
-                ..
+                computer,
             } => {
                 let written = write.as_ref().map(|w| w.text.clone());
                 let result = self
@@ -2146,6 +2146,39 @@ impl Core {
                     .session_draft(agent, asid, write)
                     .await
                     .map_err(|e| e.to_string());
+                if let Ok(Some(reply)) = &result {
+                    for file in &reply.draft.attachments {
+                        if !file.mime.starts_with("image/") {
+                            continue;
+                        }
+                        let Some(path) = super::media::upload_target(&computer, &file.path) else {
+                            continue;
+                        };
+                        if path.is_file() {
+                            continue;
+                        }
+                        let Some(name) = std::path::Path::new(&file.path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                        else {
+                            continue;
+                        };
+                        let url = format!("/api/uploads/{name}");
+                        let (hub, inbox, slots) = (
+                            Arc::clone(&self.hub),
+                            Arc::clone(&self.inbox),
+                            picture_slots(&computer),
+                        );
+                        crate::hub::spawn_connected(async move {
+                            let _slot = slots.acquire_owned().await;
+                            if let Ok(bytes) = hub.media(&url).await {
+                                if super::media::write(&path, &bytes) {
+                                    inbox.push(Update::MediaReady);
+                                }
+                            }
+                        });
+                    }
+                }
                 self.inbox.push(Update::SessionDraft {
                     key,
                     written,

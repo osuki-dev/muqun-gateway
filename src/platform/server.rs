@@ -304,7 +304,7 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
     }
     spawn_agent_permission_watchers(state.clone());
     spawn_pane_listing_watchers(state.clone());
-    spawn_upload_gc();
+    spawn_upload_gc(state.db.clone());
     spawn_memory_watchdog();
     if state.config.mcp.enabled {
         crate::mcp::issue::spawn_sweeper(state.clone());
