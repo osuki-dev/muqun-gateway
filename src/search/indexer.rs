@@ -47,7 +47,11 @@ pub(crate) fn spawn(state: AppState) {
         use tokio::sync::broadcast::error::RecvError;
         loop {
             match events.recv().await {
-                Ok(event) => observe(&listener.search, &event),
+                Ok(event) => {
+                    if !listener.agent_runtime.is_ephemeral_session(&event.asid().0) {
+                        observe(&listener.search, &event);
+                    }
+                }
                 // Missed events are what the next catch-up pass is for.
                 Err(RecvError::Lagged(_)) => continue,
                 Err(RecvError::Closed) => break,

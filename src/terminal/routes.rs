@@ -1007,6 +1007,9 @@ pub(crate) fn spawn_agent_permission_watchers(state: AppState) {
                     continue;
                 }
             };
+            if state.agent_runtime.is_ephemeral_session(&event.asid().0) {
+                continue;
+            }
             match gates.admit(&event, Instant::now()) {
                 Some(AgentPendingPush::Approval { asid, request }) => {
                     let state = state.clone();

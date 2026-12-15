@@ -516,6 +516,10 @@ impl AcpClient {
         !self.state.exited.is_cancelled()
     }
 
+    pub fn has_pending_server_requests(&self) -> bool {
+        !locked(&self.state.server_requests).is_empty()
+    }
+
     /// Initial native load replay is history, not work owned by this child.
     /// Once armed, execution evidence stays for this generation unless the
     /// agent's own record proves it settled (`settle_live_work`).

@@ -60,6 +60,27 @@ pub struct VcsCommitBody {
     pub stage_all: bool,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct VcsAiCommitBody {
+    #[serde(default)]
+    pub stage_all: bool,
+    #[serde(default)]
+    pub push: bool,
+    #[serde(default)]
+    pub locale: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VcsAiCommitOutcome {
+    pub ok: bool,
+    pub committed: bool,
+    pub pushed: bool,
+    pub message: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_error: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct VcsSyncBody {
     pub action: String,
@@ -342,6 +363,183 @@ pub(crate) async fn prs(toplevel: Option<&Path>, query: &VcsPrsQuery) -> ApiResu
     ))
     .await;
     Ok(Json(content_envelope(result.to_json())))
+}
+
+const AI_COMMIT_MAX_PATCH_FILES: usize = 12;
+const AI_COMMIT_MAX_DIFF_CHARS: usize = 14_000;
+
+fn is_low_signal_diff_path(path: &str) -> bool {
+    let name = Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "cargo.lock"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lock"
+            | "bun.lockb"
+            | "poetry.lock"
+            | "uv.lock"
+            | "go.sum"
+            | "composer.lock"
+            | "gemfile.lock"
+    ) || name.ends_with(".min.js")
+        || name.ends_with(".min.css")
+        || name.ends_with(".map")
+}
+
+fn truncate_diff_chars(s: &str, max_chars: usize) -> String {
+    if let Some((idx, _)) = s.char_indices().nth(max_chars) {
+        let mut out = s[..idx].to_owned();
+        out.push_str("\n\n...[diff truncated for commit message generation]");
+        return out;
+    }
+    s.to_owned()
+}
+
+/// Gather recent commit subjects and bounded diff context directly from `toplevel`.
+/// Returns `Ok(None)` when there are zero target changes to commit.
+pub(crate) async fn prepare_ai_commit_prompt(
+    toplevel: &Path,
+    stage_all: bool,
+    locale: Option<&str>,
+) -> Result<Option<String>, (StatusCode, Json<Value>)> {
+    let commits_page = Box::pin(git::recent_commits(toplevel, 0, 5))
+        .await
+        .unwrap_or_else(|_| git::CommitsPage::empty(0));
+    let recent_subjects: Vec<String> = commits_page
+        .items
+        .into_iter()
+        .map(|c| c.subject.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let changed = Box::pin(git::changed_files(toplevel, git::VcsMode::Working))
+        .await
+        .map_err(git_error)?;
+    let target_files: Vec<_> = changed
+        .files
+        .into_iter()
+        .filter(|f| stage_all || f.staged)
+        .collect();
+    if target_files.is_empty() {
+        return Ok(None);
+    }
+
+    let mut diff_context = String::new();
+    diff_context.push_str("Changed files:\n");
+    for f in &target_files {
+        diff_context.push_str(&format!("- [{}] {}", f.status.as_str(), f.path));
+        if let Some(a) = f.additions {
+            diff_context.push_str(&format!(" (+{a}/-{})", f.deletions));
+        }
+        if f.binary {
+            diff_context.push_str(" (binary)");
+        }
+        diff_context.push('\n');
+    }
+
+    diff_context.push_str("\nPatches:\n");
+    let non_binary: Vec<_> = target_files.iter().filter(|f| !f.binary).collect();
+    let has_high_signal = non_binary.iter().any(|f| !is_low_signal_diff_path(&f.path));
+    for f in non_binary
+        .into_iter()
+        .filter(|f| !has_high_signal || !is_low_signal_diff_path(&f.path))
+        .take(AI_COMMIT_MAX_PATCH_FILES)
+    {
+        if diff_context.chars().count() >= AI_COMMIT_MAX_DIFF_CHARS {
+            break;
+        }
+        if let Ok(Some(item)) = Box::pin(git::changed_file_patch(
+            toplevel,
+            git::VcsMode::Working,
+            &f.path,
+            git::DEFAULT_CONTEXT_LINES,
+        ))
+        .await
+        {
+            if !item.patch.trim().is_empty() {
+                diff_context.push_str(&format!("--- file: {} ---\n", f.path));
+                diff_context.push_str(&item.patch);
+                if !item.patch.ends_with('\n') {
+                    diff_context.push('\n');
+                }
+            }
+        }
+    }
+    let diff_context = truncate_diff_chars(&diff_context, AI_COMMIT_MAX_DIFF_CHARS);
+
+    let mut prompt = String::new();
+    prompt.push_str(
+        "Generate a concise, accurate Git commit message for the changes below, matching the style and conventions of the recent commits in this repository.\n\n",
+    );
+    prompt.push_str(
+        "IMPORTANT: Do NOT run any shell commands, do NOT call any tools, do NOT modify any files, and do NOT wrap your response in markdown code fences (```) or quotes. Output ONLY the raw commit message text (a single-line subject <= 72 chars, plus an optional blank line and short bullet body only if multiple distinct changes require it).\n\n",
+    );
+    if stage_all {
+        prompt.push_str("Scope: all current working-tree changes.\n");
+    } else {
+        prompt.push_str("Scope: staged changes only.\n");
+    }
+    if !recent_subjects.is_empty() {
+        prompt.push_str("\nRecent commits in this repository:\n");
+        for subject in &recent_subjects {
+            prompt.push_str("- ");
+            prompt.push_str(subject);
+            prompt.push('\n');
+        }
+    } else {
+        let norm = locale.unwrap_or("").trim().to_ascii_lowercase();
+        let fallback_lang = if norm == "zh-cn" || norm == "zh-hans" {
+            "Chinese (Simplified) or English"
+        } else if norm == "zh-tw" || norm == "zh-hant" {
+            "Chinese (Traditional) or English"
+        } else {
+            "English"
+        };
+        prompt.push_str(&format!(
+            "\nNo recent commits exist yet; write the message in concise {fallback_lang}.\n"
+        ));
+    }
+    prompt.push_str("\nChanges:\n");
+    prompt.push_str(&diff_context);
+    Ok(Some(prompt))
+}
+
+pub(crate) fn sanitize_ai_commit_message(raw: &str) -> Result<String, String> {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut text = normalized.trim().to_owned();
+
+    if text.starts_with("```") {
+        let after_open = &text[3..];
+        if let Some(first_nl) = after_open.find('\n') {
+            let body = &after_open[first_nl + 1..];
+            if let Some(stripped) = body.trim_end().strip_suffix("```") {
+                text = stripped.trim().to_owned();
+            }
+        } else if let Some(stripped) = after_open.strip_suffix("```") {
+            text = stripped.trim().to_owned();
+        }
+    }
+
+    if !text.contains('\n') && text.len() >= 2 {
+        for delim in ['"', '\'', '`'] {
+            if text.starts_with(delim) && text.ends_with(delim) {
+                text = text[1..text.len() - 1].trim().to_owned();
+                break;
+            }
+        }
+    }
+
+    let cleaned = text.trim().to_owned();
+    if cleaned.is_empty() {
+        return Err("Agent returned an empty commit message".into());
+    }
+    Ok(cleaned)
 }
 
 #[cfg(test)]

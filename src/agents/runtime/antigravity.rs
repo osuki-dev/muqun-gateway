@@ -182,12 +182,31 @@ impl AntigravityState {
                     driver.slash_commands_listed(),
                     driver.skills_listed(),
                 );
+                apply_steering_feature(
+                    &mut info.features,
+                    driver
+                        .observed_agent_version()
+                        .as_deref()
+                        .or(info.version.as_deref()),
+                    &driver.observed_capabilities(),
+                );
+            } else {
+                apply_steering_feature(
+                    &mut info.features,
+                    info.version.as_deref(),
+                    &serde_json::Value::Null,
+                );
             }
             return info;
         }
         match self.config.resolve_binary() {
             Ok(binary) => {
                 info.version = super::binary_version(&binary).await;
+                apply_steering_feature(
+                    &mut info.features,
+                    info.version.as_deref(),
+                    &serde_json::Value::Null,
+                );
                 info.status = if info.version.is_some() {
                     AgentAvailability::Reachable
                 } else {
@@ -249,6 +268,33 @@ pub(super) fn features() -> AgentFeatures {
         .extra
         .insert("accountLimits".into(), serde_json::json!(true));
     found
+        .extra
+        .insert("sessionDelete".into(), serde_json::json!(true));
+    found
+        .extra
+        .insert("promptSteering".into(), serde_json::json!(true));
+    found
+}
+
+fn apply_steering_feature(
+    features: &mut AgentFeatures,
+    version: Option<&str>,
+    capabilities: &serde_json::Value,
+) {
+    use crate::agents::adapters::acp::session::AcpProvider;
+    use crate::agents::adapters::antigravity::driver::{
+        parse_version_supports_prompt_steering, AntigravityProvider,
+    };
+    let supported = if !capabilities.is_null() {
+        AntigravityProvider::supports_prompt_steering(capabilities, version)
+    } else {
+        version
+            .and_then(parse_version_supports_prompt_steering)
+            .unwrap_or(true)
+    };
+    features
+        .extra
+        .insert("promptSteering".into(), serde_json::json!(supported));
 }
 
 #[cfg(test)]

@@ -48,10 +48,11 @@ impl BusyDelivery {
 
 /// Native mid-turn delivery mode for each of the 11 integrated agents when no
 /// explicit `delivery` override is sent:
-/// - `codex`, `claude`, `opencode`, `pi`, `deepseek`: native mid-turn `Steer`.
-/// - `antigravity`, `grok`, `copilot`, `fx`, `qoder`: single-turn ACP holds
-///   the prompt at the head of the session inbox (`Delivery::Steer` priority)
-///   and dispatches it as soon as the active turn finishes.
+/// - `codex`, `claude`, `antigravity`, `opencode`, `pi`, `deepseek`: native
+///   mid-turn `Steer`.
+/// - `grok`, `copilot`, `fx`, `qoder`: single-turn ACP holds the prompt at the
+///   head of the session inbox (`Delivery::Steer` priority) and dispatches it
+///   as soon as the active turn finishes.
 /// - `t3`: native `queue_after_active` (`Queue`).
 pub fn default_busy_delivery(agent_id: &str) -> BusyDelivery {
     match agent_id {

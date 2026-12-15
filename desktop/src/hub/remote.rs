@@ -2467,6 +2467,41 @@ impl SessionHub for RemoteHub {
         })
     }
 
+    fn vcs_ai_commit<'a>(
+        &'a self,
+        asid: &'a AgentSessionId,
+        stage_all: bool,
+        push: bool,
+        locale: Option<&'a str>,
+    ) -> HubFuture<'a, super::GitAiCommitOutcome> {
+        Box::pin(async move {
+            if !self.has_capability("vcs_ai_commit_v1").await? {
+                return Err(HubError::Agent(AgentError::Unsupported(
+                    "vcs_ai_commit_v1".into(),
+                )));
+            }
+            let json = self
+                .session_call(
+                    Method::POST,
+                    asid,
+                    &["vcs", "ai-commit"],
+                    &[],
+                    Some(json!({
+                        "stage_all": stage_all,
+                        "push": push,
+                        "locale": locale,
+                    })),
+                )
+                .await?;
+            let data = json.get("data").cloned().unwrap_or(json);
+            serde_json::from_value(data).map_err(|e| {
+                HubError::Agent(AgentError::Protocol(format!(
+                    "Malformed vcs/ai-commit response: {e}"
+                )))
+            })
+        })
+    }
+
     fn vcs_sync<'a>(&'a self, asid: &'a AgentSessionId, action: &'a str) -> HubFuture<'a, String> {
         Box::pin(async move {
             if !self.has_capability(VCS_GIT_OPS_CAPABILITY).await? {

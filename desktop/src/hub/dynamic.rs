@@ -719,6 +719,17 @@ impl SessionHub for DynamicHub {
         Box::pin(async move { active.vcs_commit(asid, message, stage_all).await })
     }
 
+    fn vcs_ai_commit<'a>(
+        &'a self,
+        asid: &'a AgentSessionId,
+        stage_all: bool,
+        push: bool,
+        locale: Option<&'a str>,
+    ) -> HubFuture<'a, super::GitAiCommitOutcome> {
+        let active = self.active();
+        Box::pin(async move { active.vcs_ai_commit(asid, stage_all, push, locale).await })
+    }
+
     fn vcs_sync<'a>(&'a self, asid: &'a AgentSessionId, action: &'a str) -> HubFuture<'a, String> {
         let active = self.active();
         Box::pin(async move { active.vcs_sync(asid, action).await })

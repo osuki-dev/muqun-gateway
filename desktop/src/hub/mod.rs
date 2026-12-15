@@ -1285,6 +1285,21 @@ pub trait SessionHub: Send + Sync {
             )))
         })
     }
+    /// Atomic server-side AI commit message generation + commit (+ optional push)
+    /// inside an invisible auto-deleted ephemeral session (`vcs_ai_commit_v1`).
+    fn vcs_ai_commit<'a>(
+        &'a self,
+        _asid: &'a AgentSessionId,
+        _stage_all: bool,
+        _push: bool,
+        _locale: Option<&'a str>,
+    ) -> HubFuture<'a, GitAiCommitOutcome> {
+        Box::pin(async {
+            Err(HubError::Agent(AgentError::Unsupported(
+                "vcs_ai_commit_v1".into(),
+            )))
+        })
+    }
     /// Sync with remote (`fetch`, `pull`, `push`).
     fn vcs_sync<'a>(
         &'a self,
@@ -1640,6 +1655,20 @@ pub struct GitChangedFiles {
     pub is_repo: bool,
     pub truncated: bool,
     pub files: Vec<GitChangedFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct GitAiCommitOutcome {
+    #[serde(default)]
+    pub committed: bool,
+    #[serde(default)]
+    pub pushed: bool,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub push_error: Option<String>,
 }
 
 /// One commit row from paginated `GET /api/agent-sessions/{asid}/vcs/commits`.

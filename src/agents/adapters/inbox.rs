@@ -250,6 +250,16 @@ impl<T> Inbox<T> {
             .or_else(|| queue.first())
     }
 
+    pub(crate) fn first(&self, thread: &str) -> Option<&Queued<T>> {
+        self.queues.get(thread)?.first()
+    }
+
+    pub(crate) fn has_steer(&self, thread: &str) -> bool {
+        self.queues
+            .get(thread)
+            .is_some_and(|queue| queue.iter().any(|item| item.delivery == Delivery::Steer))
+    }
+
     pub(crate) fn get(&self, thread: &str, id: &str) -> Option<&Queued<T>> {
         self.queues.get(thread)?.iter().find(|item| item.id == id)
     }

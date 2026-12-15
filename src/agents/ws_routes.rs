@@ -1140,7 +1140,9 @@ impl Connection {
                 }
                 event = events.recv() => match event {
                     Ok(mut event) => {
-                        if subscriptions.wants(&event.asid().0) {
+                        if !state.agent_runtime.is_ephemeral_session(&event.asid().0)
+                            && subscriptions.wants(&event.asid().0)
+                        {
                             let asid = event.asid().0.clone();
                             let plumbing =
                                 crate::tasks::transcript::for_session(&state, &asid).await;

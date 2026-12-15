@@ -117,6 +117,38 @@ impl AcpProvider for AntigravityProvider {
     const KIND: &'static str = "antigravity";
     const LABEL: &'static str = "Antigravity";
     const ARGS: &'static [&'static str] = &["acp"];
+    const DELETE_LISTED: bool = true;
+    const STORED_DELETE: bool = true;
+    fn supports_prompt_steering(capabilities: &Value, version: Option<&str>) -> bool {
+        if let Some(version) = version {
+            if let Some(supported) = parse_version_supports_prompt_steering(version) {
+                return supported;
+            }
+        }
+        // `agy` 1.5.0 introduced concurrent `session/prompt` mid-turn steering
+        // alongside `promptCapabilities.image` and `_meta.antigravity.turnUsage`.
+        capabilities
+            .pointer("/promptCapabilities/image")
+            .and_then(Value::as_bool)
+            == Some(true)
+            || capabilities
+                .pointer("/_meta/antigravity/turnUsage")
+                .and_then(Value::as_bool)
+                == Some(true)
+    }
+    fn delete_stored_session<'a>(
+        binary: &'a str,
+        id: &'a str,
+        allow_missing: bool,
+        stop: &'a CancellationToken,
+    ) -> AgentFuture<'a, ()> {
+        Box::pin(delete_conversation_with_cli(
+            binary,
+            id,
+            allow_missing,
+            stop,
+        ))
+    }
     const LAUNCH_BYPASS: Option<LaunchBypass> = Some(LaunchBypass {
         before: &[],
         after: &["--dangerously-skip-permissions"],
@@ -214,6 +246,101 @@ pub(crate) fn safe_error_message(error: &Value) -> Option<&'static str> {
         | (Some(-32800), Some("Sign-in was cancelled.")) => Some(NOT_SIGNED_IN),
         _ => None,
     }
+}
+
+fn valid_conversation_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+pub(crate) fn parse_version_supports_prompt_steering(version: &str) -> Option<bool> {
+    for token in version.split_whitespace() {
+        let trimmed = token.trim_start_matches('v');
+        let mut parts = trimmed.split('.');
+        let Some(major) = parts.next().and_then(|p| p.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(minor_raw) = parts.next() else {
+            continue;
+        };
+        let digits: String = minor_raw
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let Ok(minor) = digits.parse::<u32>() else {
+            continue;
+        };
+        return Some((major, minor) >= (1, 5));
+    }
+    None
+}
+
+async fn delete_conversation_with_cli(
+    binary: &str,
+    id: &str,
+    allow_missing: bool,
+    stop: &CancellationToken,
+) -> Result<(), crate::agents::ports::agent::AgentError> {
+    use crate::agents::ports::agent::AgentError;
+    use std::process::Stdio;
+
+    if !valid_conversation_id(id) {
+        return Err(AgentError::InvalidRequest(
+            "Invalid Antigravity conversation ID".into(),
+        ));
+    }
+    let mut cmd = tokio::process::Command::new(binary);
+    cmd.args(["conversations", "clean", "--yes", "--", id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd.spawn().map_err(|err| {
+        AgentError::NotAvailable(format!(
+            "Could not run Antigravity conversation cleanup: {err}"
+        ))
+    })?;
+    let output = tokio::select! {
+        _ = stop.cancelled() => {
+            return Err(AgentError::NotAvailable("Antigravity is shutting down".into()));
+        }
+        res = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output()) => {
+            match res {
+                Ok(Ok(out)) => out,
+                Ok(Err(err)) => {
+                    return Err(AgentError::RequestFailed(format!(
+                        "Antigravity conversation cleanup failed: {err}"
+                    )));
+                }
+                Err(_) => {
+                    return Err(AgentError::RequestFailed(
+                        "Timed out deleting Antigravity conversation".into(),
+                    ));
+                }
+            }
+        }
+    };
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let combined = format!("{} {}", stderr.trim(), stdout.trim());
+    let lower = combined.to_ascii_lowercase();
+    if lower.contains("not found") {
+        if allow_missing {
+            return Ok(());
+        }
+        return Err(AgentError::SessionNotFound(id.to_owned()));
+    }
+    Err(AgentError::RequestFailed(format!(
+        "Antigravity could not delete conversation {id}: {}",
+        combined.trim()
+    )))
 }
 
 fn extract_missing_placeholder_model_key(update: &Value) -> Option<String> {

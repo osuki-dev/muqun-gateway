@@ -677,8 +677,8 @@ fn send_session(s: &mut UiState, queue: bool) {
         super::echo::default_busy_delivery(session_agent)
     });
     // Omit `delivery` on normal sends so every integrated agent follows its own
-    // native mid-turn behavior (Steer on Codex/Claude/OpenCode/Pi/DeepSeek,
-    // head-of-inbox next-turn on ACP, and Queue on T3); only send `"queue"`
+    // native mid-turn behavior (Steer on Codex/Claude/Antigravity/OpenCode/Pi/DeepSeek,
+    // head-of-inbox next-turn on single-turn ACP, and Queue on T3); only send `"queue"`
     // when explicitly requested via the Queue shortcut.
     let wire_delivery = (busy && queue).then(|| super::echo::BusyDelivery::Queue.wire());
     let skill_args = match &deliver {

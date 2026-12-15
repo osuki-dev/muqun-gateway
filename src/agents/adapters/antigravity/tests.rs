@@ -183,6 +183,15 @@ fn recovery_evidence_is_one_entry_per_user_turn_with_the_last_reply() {
 
 const FAKE_AGY: &str = r#"#!/usr/bin/env python3
 import json, os, sys
+if sys.argv[1:3] == ['conversations', 'clean']:
+    args = [a for a in sys.argv[3:] if a not in ('--yes', '-y', '--')]
+    cid = args[0] if args else ''
+    with open(os.path.join(os.path.dirname(sys.argv[0]), 'cleaned.jsonl'), 'a') as f:
+        f.write(json.dumps({'id': cid}) + '\n')
+    if cid == 'missing-saved':
+        sys.stderr.write(f'Error: conversation "{cid}" not found\n')
+        sys.exit(1)
+    sys.exit(0)
 def send(v): print(json.dumps(v), flush=True)
 def log(v):
     with open('requests.jsonl', 'a') as f: f.write(json.dumps(v) + '\n')
@@ -377,6 +386,175 @@ async fn run_command_permission_reaches_the_app_and_an_unreadable_one_fails_the_
     driver.shutdown().await;
 }
 
+const FAKE_AGY_1_5: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+def send(v): print(json.dumps(v), flush=True)
+def log(v):
+    with open('requests.jsonl', 'a') as f: f.write(json.dumps(v) + '\n')
+active_prompt_id = None
+waiting_perm = False
+for line in sys.stdin:
+    m = json.loads(line); method = m.get('method'); rid = m.get('id'); p = m.get('params', {})
+    log(m)
+    if method == 'initialize':
+        send({'jsonrpc': '2.0', 'id': rid, 'result': {
+            'protocolVersion': 1,
+            'agentInfo': {'name': 'Antigravity ACP Server', 'version': '1.5.30'},
+            'agentCapabilities': {
+                'loadSession': True,
+                'promptCapabilities': {'image': True, 'embeddedContext': True},
+                'sessionCapabilities': {'list': {}, 'load': {}, 'resume': {}, 'fork': {}},
+                '_meta': {'antigravity': {'tier': True, 'turnUsage': True}},
+            },
+            'authMethods': [{'id': 'oauth-personal', 'name': 'Continue with Google'}],
+        }})
+    elif method == 'authenticate':
+        send({'jsonrpc': '2.0', 'id': rid, 'result': {}})
+    elif method == 'session/new':
+        send({'jsonrpc': '2.0', 'id': rid, 'result': {
+            'sessionId': 'conv-steer',
+            'configOptions': [{'id': 'model', 'category': 'model', 'type': 'select', 'currentValue': 'gemini-4-neon', 'options': [{'value': 'gemini-4-neon', 'name': 'Gemini 4 Neon'}]}],
+        }})
+    elif method == 'session/prompt':
+        text = p['prompt'][0]['text']
+        if waiting_perm:
+            send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32603, 'message': "Can't add this prompt: waiting for a permission or question answer"}})
+            continue
+        if active_prompt_id is not None:
+            # Supersede the previous prompt lease immediately, keeping the turn running.
+            send({'jsonrpc': '2.0', 'id': active_prompt_id, 'result': {'stopReason': 'end_turn', 'usage': {'inputTokens': 10, 'outputTokens': 5, 'totalTokens': 15}}})
+        active_prompt_id = rid
+        if text == 'hold':
+            send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 'conv-steer', 'update': {'sessionUpdate': 'tool_call', 'toolCallId': 'call-sleep', 'kind': 'execute', 'title': 'sleep 5', 'status': 'in_progress'}}})
+        elif text == 'ask-perm':
+            waiting_perm = True
+            send({'jsonrpc': '2.0', 'id': 'perm-1', 'method': 'session/request_permission', 'params': {
+                'sessionId': 'conv-steer',
+                'toolCall': {'toolCallId': 'call-perm', 'kind': 'execute', 'title': 'run_command', 'rawInput': {'CommandLine': 'echo hi'}},
+                'options': [{'optionId': 'allow', 'kind': 'allow_once', 'name': 'Allow'}, {'optionId': 'reject', 'kind': 'reject_once', 'name': 'Reject'}],
+            }})
+        elif text == 'finish':
+            send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 'conv-steer', 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'STEERED_DONE'}}}})
+            send({'jsonrpc': '2.0', 'id': active_prompt_id, 'result': {'stopReason': 'end_turn', 'usage': {'inputTokens': 12, 'outputTokens': 4, 'totalTokens': 16}}})
+            active_prompt_id = None
+        else:
+            send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 'conv-steer', 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': f'ACK:{text} '}}}})
+    elif method is None and rid == 'perm-1':
+        waiting_perm = False
+        send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 'conv-steer', 'update': {'sessionUpdate': 'tool_call_update', 'toolCallId': 'call-perm', 'status': 'completed'}}})
+"#;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_1_5_steers_running_turns_and_flushes_deferred_steers_after_permission_reply() {
+    use crate::agents::domain::PermissionDecision;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = scratch();
+    let binary = root.0.join("fake-agy-1-5");
+    std::fs::write(&binary, FAKE_AGY_1_5).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (tx, _) = tokio::sync::broadcast::channel(128);
+    let driver = AntigravityDriver::new(
+        binary.to_string_lossy().into_owned(),
+        root.0.to_string_lossy().into_owned(),
+        Arc::new(MemoryMirror::for_agent("antigravity")),
+        tx,
+    );
+    let info = driver.create_session(None, None, None).await.unwrap();
+    let id = info.asid.0.clone();
+
+    // 1. Start a running turn (`hold`), steer a plain prompt mid-turn, hold an
+    //    explicit `queue` prompt in the inbox, promote it with `steer`, then finish.
+    driver.send_prompt(&id, "hold", &[], None).await.unwrap();
+    assert_eq!(
+        driver.get_session(&id).await.unwrap().status,
+        AgentSessionStatus::Busy
+    );
+
+    driver
+        .send_prompt(&id, "mid-turn-1", &[], None)
+        .await
+        .unwrap();
+    // Even after the superseded first lease resolves, the session stays Busy.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        driver.get_session(&id).await.unwrap().status,
+        AgentSessionStatus::Busy
+    );
+    assert!(driver.get_inbox(&id).await.unwrap().is_empty());
+
+    // Explicit `queue` waits in the inbox until promoted or turn end.
+    driver
+        .send_prompt(&id, "queued-later", &[], Some("queue"))
+        .await
+        .unwrap();
+    let inbox = driver.get_inbox(&id).await.unwrap();
+    assert_eq!(inbox.len(), 1);
+    let inbox_id = inbox[0]["id"].as_str().unwrap().to_owned();
+    driver
+        .set_inbox_delivery(&id, &inbox_id, "steer")
+        .await
+        .unwrap();
+    assert!(driver.get_inbox(&id).await.unwrap().is_empty());
+
+    // 2. When a tool permission is pending, a mid-turn send defers in the
+    //    inbox instead of hitting `-32603` and flushes immediately once answered.
+    driver
+        .send_prompt(&id, "ask-perm", &[], Some("steer"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while driver
+            .get_pending_permissions(&id)
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    driver.send_prompt(&id, "finish", &[], None).await.unwrap();
+    assert_eq!(
+        driver.get_inbox(&id).await.unwrap().len(),
+        1,
+        "prompt sent while permission waits must defer cleanly instead of failing"
+    );
+
+    let perms = driver.get_pending_permissions(&id).await.unwrap();
+    driver
+        .reply_permission(&id, &perms[0].id, PermissionDecision::Allow, None)
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while driver.get_session(&id).await.unwrap().status != AgentSessionStatus::Idle {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(driver.get_inbox(&id).await.unwrap().is_empty());
+
+    let prompts: Vec<String> = std::fs::read_to_string(root.0.join("requests.jsonl"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|r| r["method"] == "session/prompt")
+        .filter_map(|r| r["params"]["prompt"][0]["text"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        prompts,
+        ["hold", "mid-turn-1", "queued-later", "ask-perm", "finish"]
+    );
+
+    driver.shutdown().await;
+}
+
 #[tokio::test]
 async fn login_gates_sessions_and_choices_reach_agy_with_muqun_tools() {
     use std::os::unix::fs::PermissionsExt;
@@ -447,5 +625,23 @@ async fn login_gates_sessions_and_choices_reach_agy_with_muqun_tools() {
         .iter()
         .any(|r| r["params"]["configId"] == "thought_level" && r["params"]["value"] == "low"));
     assert_eq!(of("session/prompt").len(), 1);
+
+    // Deleting the live session stops its ACP process and invokes `agy conversations clean --yes -- <id>`.
+    driver.delete_session(&id).await.unwrap();
+    // Deleting an unloaded saved session works directly via CLI without spawning ACP,
+    // while a missing saved session maps cleanly to `SessionNotFound`.
+    driver.delete_session("saved-conv-1").await.unwrap();
+    assert!(matches!(
+        driver.delete_session("missing-saved").await,
+        Err(AgentError::SessionNotFound(ref s)) if s == "missing-saved"
+    ));
+    let cleaned: Vec<Value> = std::fs::read_to_string(root.0.join("cleaned.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let cleaned_ids: Vec<_> = cleaned.iter().filter_map(|v| v["id"].as_str()).collect();
+    assert_eq!(cleaned_ids, [id.as_str(), "saved-conv-1", "missing-saved"]);
+
     driver.shutdown().await;
 }

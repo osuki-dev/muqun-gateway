@@ -123,6 +123,9 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     // Developer Git Workbench operations (`vcs/overview`, `stage`, `unstage`,
     // `checkout`, `commit`, `sync`, `commits`) on an agent session.
     "vcs_git_ops_v1",
+    // Atomic server-side AI commit message generation + commit (+ optional push)
+    // using an invisible auto-deleted ephemeral session (`vcs/ai-commit`).
+    "vcs_ai_commit_v1",
     // Paginated pull requests (`vcs/prs`) and PR checkout on an agent session.
     "vcs_prs_v1",
     "assets",

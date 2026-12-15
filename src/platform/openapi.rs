@@ -817,6 +817,21 @@ pub fn openapi_spec() -> Value {
             "responses": ok_response()
         }
     });
+    spec["paths"]["/api/agent-sessions/{asid}/vcs/ai-commit"] = json!({
+        "post": {
+            "summary": "Generate a repository-convention commit message in an invisible auto-deleted ephemeral session, create the git commit, and optionally push. Announced as vcs_ai_commit_v1",
+            "parameters": [path_param("asid")],
+            "requestBody": json_body(json!({
+                "type": "object",
+                "properties": {
+                    "stage_all": { "type": "boolean" },
+                    "push": { "type": "boolean" },
+                    "locale": { "type": "string" }
+                }
+            })),
+            "responses": ok_response()
+        }
+    });
     spec["paths"]["/api/agent-sessions/{asid}/vcs/sync"] = json!({
         "post": {
             "summary": "Run fetch (--prune), pull (--ff-only), or push (auto-setting upstream on origin when absent). Announced as vcs_git_ops_v1",

@@ -120,6 +120,12 @@ pub trait AcpProvider: Send + Sync + 'static {
     /// A prompt sent while a turn runs may be steered into it
     /// (`_session/steering`, initialize `_meta.steering.supported`).
     const STEERING: bool = false;
+    /// Whether an active turn accepts another `session/prompt` mid-turn to
+    /// steer the running turn while superseding the prior `session/prompt`
+    /// RPC lease (for example `agy acp` >= 1.5.0).
+    fn supports_prompt_steering(_capabilities: &Value, _version: Option<&str>) -> bool {
+        false
+    }
     /// Advertise form elicitation; questions arrive as `elicitation/create`.
     const FORM_ELICITATION: bool = false;
     /// What the agent's own tool vocabulary means for a permission: the
@@ -162,6 +168,17 @@ pub trait AcpProvider: Send + Sync + 'static {
     /// Code: the SDK's transcript delete), so every listed session may be
     /// deleted, not only those this Gateway created.
     const DELETE_LISTED: bool = false;
+    /// Whether the provider's CLI offers native saved-conversation deletion
+    /// outside ACP `session/delete` (for example `agy conversations clean`).
+    const STORED_DELETE: bool = false;
+    fn delete_stored_session<'a>(
+        _binary: &'a str,
+        _id: &'a str,
+        _allow_missing: bool,
+        _stop: &'a CancellationToken,
+    ) -> AgentFuture<'a, ()> {
+        unsupported("stored conversation deletion")
+    }
     /// The session modes the agent always offers (`SESSION_MODES`), listed
     /// before any session has reported its own.
     fn static_modes() -> Vec<ModeInfo> {
@@ -461,6 +478,9 @@ struct SessionState {
     /// A permission request of this turn the Gateway could not read and
     /// refused; the turn is reported failed instead of ending silently.
     refused_permission: Option<AgentErrorInfo>,
+    /// An error returned by a concurrent mid-turn `session/prompt` steer while
+    /// an earlier `session/prompt` lease remained open.
+    steered_prompt_error: Option<AgentErrorInfo>,
     forms: HashMap<String, super::elicitation::Elicitation>,
     /// A native command runs that leaves no rows (rename).
     hidden_command: bool,
@@ -685,10 +705,12 @@ struct Session {
     client: Arc<AcpClient>,
     state: Mutex<SessionState>,
     busy: AtomicBool,
+    in_flight_prompts: std::sync::atomic::AtomicUsize,
     connected: AtomicBool,
     catalog_poisoned: AtomicBool,
     completions: mpsc::UnboundedSender<Result<Value, super::client::Rejected>>,
     native_capabilities: Value,
+    agent_version: Option<String>,
     commands_observed: Arc<AtomicBool>,
     limits_store: Arc<ObservedLimitsStore>,
     /// The account the child was started as (`P::signed_in_account`).
@@ -720,6 +742,14 @@ impl Session {
         self.connected.load(Ordering::Acquire)
             && (self.busy.load(Ordering::Acquire)
                 || self.state.lock().await.info.status == AgentSessionStatus::Busy)
+    }
+
+    fn supports_prompt_steering<P: AcpProvider>(&self) -> bool {
+        P::supports_prompt_steering(&self.native_capabilities, self.agent_version.as_deref())
+    }
+
+    fn supports_any_steering<P: AcpProvider>(&self) -> bool {
+        P::STEERING || self.supports_prompt_steering::<P>()
     }
 }
 
@@ -860,6 +890,7 @@ pub struct AcpDriver<P: AcpProvider> {
     list_refreshes: StdMutex<HashMap<Option<String>, Weak<Mutex<()>>>>,
     metadata_revision: AtomicU64,
     native_capabilities: StdMutex<Value>,
+    agent_version: StdMutex<Option<String>>,
     commands_observed: Arc<AtomicBool>,
     /// The skill names on disk per workspace (`P::SKILL_LAYOUT`), reused for
     /// `SKILLS_TTL` so catalog polling does not rescan the skill directories.
@@ -1050,6 +1081,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             list_refreshes: StdMutex::new(HashMap::new()),
             metadata_revision: AtomicU64::new(0),
             native_capabilities: StdMutex::new(Value::Null),
+            agent_version: StdMutex::new(None),
             commands_observed: Arc::new(AtomicBool::new(false)),
             skill_names: StdMutex::new(HashMap::new()),
             skills_observed: AtomicBool::new(false),
@@ -1823,6 +1855,10 @@ impl<P: AcpProvider> AcpDriver<P> {
         self.native_capabilities.lock().unwrap().clone()
     }
 
+    pub fn observed_agent_version(&self) -> Option<String> {
+        self.agent_version.lock().unwrap().clone()
+    }
+
     /// A verified read-only provider catalog may bootstrap choices before a
     /// session exists. Native session catalogs remain the authoritative source.
     pub async fn available_catalog(
@@ -2337,6 +2373,14 @@ impl<P: AcpProvider> AcpDriver<P> {
             Ok(value) if value["protocolVersion"].as_u64() == Some(1) => {
                 let capabilities = value["agentCapabilities"].clone();
                 *self.native_capabilities.lock().unwrap() = capabilities.clone();
+                if let Some(ver) = value
+                    .pointer("/agentInfo/version")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    *self.agent_version.lock().unwrap() = Some(ver.to_owned());
+                }
                 if let Some(auth) = &P::AUTHENTICATE {
                     let offered = value["authMethods"].as_array().is_some_and(|methods| {
                         methods
@@ -3380,6 +3424,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             prompt_user_digest: None,
             turn_had_output: false,
             refused_permission: None,
+            steered_prompt_error: None,
             forms: HashMap::new(),
             hidden_command: false,
             background_work: false,
@@ -3464,6 +3509,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             client,
             state: Mutex::new(state),
             busy: AtomicBool::new(false),
+            in_flight_prompts: std::sync::atomic::AtomicUsize::new(0),
             connected: AtomicBool::new(true),
             catalog_poisoned: AtomicBool::new(false),
             completions,
@@ -3478,6 +3524,7 @@ impl<P: AcpProvider> AcpDriver<P> {
                     == Some(true),
             },
             native_capabilities: capabilities,
+            agent_version: self.observed_agent_version(),
             commands_observed: self.commands_observed.clone(),
             limits_store: self.limits_store.clone(),
             account,
@@ -4289,21 +4336,26 @@ impl<P: AcpProvider> AcpDriver<P> {
                     session.connected.load(Ordering::Acquire)
                         && session.busy.load(Ordering::Acquire)
                 });
+                let is_command = native_command || text.trim_start().starts_with('/');
                 match running {
-                    Some(session) if P::STEERING && !native_command => {
+                    Some(session) if session.supports_any_steering::<P>() && !is_command => {
                         let prepared = operations::prompt_parts(
                             text,
                             attachments,
                             session.prompt_capabilities,
                         )
                         .await?;
-                        if self.steer_queued(&session, id).await?
-                            && self.steer(&session, id, &prepared).await?
+                        if self
+                            .steer_queued_and_prompt(&session, id, &prepared)
+                            .await?
                         {
                             return Ok(());
                         }
-                        // The turn ended meanwhile: an ordinary prompt.
-                        None
+                        // Either the turn ended meanwhile (`enqueue` returns
+                        // `Ok(false)` and starts a new turn) or the session is
+                        // temporarily blocked on a pending permission/form or
+                        // turn setup (`enqueue` holds it as `Delivery::Steer`).
+                        Some(Delivery::Steer)
                     }
                     // A native command, or an agent without steering: it goes
                     // first when the turn ends (`enqueue` sends it now when
@@ -4569,6 +4621,7 @@ impl<P: AcpProvider> AcpDriver<P> {
         state.prompt_user_digest = Some(recovery::text_digest(&prepared.transcript));
         state.turn_had_output = false;
         state.refused_permission = None;
+        state.steered_prompt_error = None;
         state.last_activity = tokio::time::Instant::now();
         if P::IDLE_RETIREMENT && !state.prompted {
             // MCP servers may still be starting when the session opens.
@@ -4582,6 +4635,7 @@ impl<P: AcpProvider> AcpDriver<P> {
         if prompt.command {
             session.client.protect_unverified_live_work();
         }
+        session.in_flight_prompts.fetch_add(1, Ordering::AcqRel);
         let request = session
             .client
             .start_request(
@@ -4641,6 +4695,7 @@ impl<P: AcpProvider> AcpDriver<P> {
                 Ok(())
             }
             Err(error) => {
+                session.in_flight_prompts.fetch_sub(1, Ordering::AcqRel);
                 drop(state);
                 // A partial stdio write can be ambiguous. Preserve the uncertainty;
                 // no automatic retry, queue fallback or second delivery is allowed.
@@ -4657,19 +4712,26 @@ impl<P: AcpProvider> AcpDriver<P> {
     /// queued ahead of it, oldest first: once the agent takes input, an older
     /// prompt must not be overtaken and left for the turn's end. Claude Code
     /// keeps a turn open while its background subagents run, so that end can
-    /// be hours after the answer. `Ok(false)`: the turn ended meanwhile, and
-    /// what is left waits in the queue.
-    async fn steer_queued(&self, session: &Session, id: &str) -> Result<bool, AgentError> {
+    /// be hours after the answer. `Ok(false)`: no turn currently accepts
+    /// steering (ended or waiting on a permission/form), and what is left
+    /// waits in the queue.
+    async fn steer_queued_and_prompt(
+        &self,
+        session: &Session,
+        id: &str,
+        prepared: &operations::PreparedPrompt,
+    ) -> Result<bool, AgentError> {
         let _gate = session.turn_gate.lock().await;
         loop {
-            let Some(item) = session.queue().next(id).cloned() else {
-                return Ok(true);
+            let Some(item) = session.queue().first(id).cloned() else {
+                break;
             };
-            // A native command is never steered; it waits for the turn's end.
+            // A native command is never steered; it waits for the turn's end,
+            // and newer prompts queue behind it rather than overtaking it.
             if item.input.command {
-                return Ok(true);
+                return Ok(false);
             }
-            let result = self.steer(session, id, &item.input.prepared).await;
+            let result = self.steer_locked(session, id, &item.input.prepared).await;
             if matches!(result, Ok(false)) {
                 return Ok(false);
             }
@@ -4677,11 +4739,56 @@ impl<P: AcpProvider> AcpDriver<P> {
             Self::settle_queued(session, &self.mirror, &self.tx, &item.id, &result).await;
             result?;
         }
+        self.steer_locked(session, id, prepared).await
     }
 
-    /// Steer `text` into the turn `session` is running. `Ok(false)` when
-    /// the agent answers that no turn runs: nothing was delivered.
-    async fn steer(
+    /// After a pending permission or elicitation form is answered on an agent
+    /// that steers via concurrent `session/prompt`, flush any `Delivery::Steer`
+    /// items that were held while the interaction blocked mid-turn prompts.
+    async fn drain_deferred_prompt_steers(&self, session: &Session, id: &str) {
+        if !session.supports_prompt_steering::<P>() || session.client.has_pending_server_requests()
+        {
+            return;
+        }
+        let _gate = session.turn_gate.lock().await;
+        while session.queue().has_steer(id) {
+            let Some(item) = session.queue().first(id).cloned() else {
+                break;
+            };
+            if item.input.command {
+                break;
+            }
+            let result = self.steer_locked(session, id, &item.input.prepared).await;
+            if matches!(result, Ok(false)) {
+                break;
+            }
+            let failed = result.is_err();
+            let result = result.map(drop);
+            Self::settle_queued(session, &self.mirror, &self.tx, &item.id, &result).await;
+            if failed {
+                break;
+            }
+        }
+    }
+
+    /// Steer `prepared` into the turn `session` is running (`turn_gate` held).
+    /// `Ok(false)` when no turn currently accepts steering: nothing was sent.
+    async fn steer_locked(
+        &self,
+        session: &Session,
+        id: &str,
+        prepared: &operations::PreparedPrompt,
+    ) -> Result<bool, AgentError> {
+        if P::STEERING {
+            return self.steer_rpc(session, id, prepared).await;
+        }
+        if session.supports_prompt_steering::<P>() {
+            return self.steer_with_prompt(session, prepared).await;
+        }
+        Ok(false)
+    }
+
+    async fn steer_rpc(
         &self,
         session: &Session,
         _id: &str,
@@ -4707,9 +4814,52 @@ impl<P: AcpProvider> AcpDriver<P> {
             })?;
         match outcome["outcome"].as_str() {
             Some("injected") => {
-                let mut state = session.state.lock().await;
-                state.hidden_command = false;
-                state.last_activity = tokio::time::Instant::now();
+                self.record_steered_row(session, prepared).await;
+                Ok(true)
+            }
+            Some("promptRequired") => Ok(false),
+            _ => Err(protocol(
+                "ACP steering answered an unknown outcome; do not retry automatically",
+            )),
+        }
+    }
+
+    /// Steer an active turn on an ACP agent (such as `agy acp` >= 1.5.0) that
+    /// accepts a concurrent `session/prompt` mid-turn and supersedes the
+    /// earlier `session/prompt` request lease without stopping running tools.
+    async fn steer_with_prompt(
+        &self,
+        session: &Session,
+        prepared: &operations::PreparedPrompt,
+    ) -> Result<bool, AgentError> {
+        if !session.connected.load(Ordering::Acquire)
+            || session.in_flight_prompts.load(Ordering::Acquire) == 0
+            || session.client.has_pending_server_requests()
+        {
+            return Ok(false);
+        }
+        let mut state = session.state.lock().await;
+        if !state.permissions.is_empty() || !state.forms.is_empty() {
+            return Ok(false);
+        }
+        let acp_id = state.acp_id().to_owned();
+        state.hidden_command = false;
+        state.ignore_turn_usage = false;
+        // Multiple user steps in one generation invalidate single-step turn
+        // checkpoints; idle retirement falls back to full projection matching.
+        state.prompt_checkpoint = None;
+        state.prompt_user_digest = None;
+        state.last_activity = tokio::time::Instant::now();
+        session.in_flight_prompts.fetch_add(1, Ordering::AcqRel);
+        let request = session
+            .client
+            .start_request(
+                "session/prompt",
+                json!({ "sessionId": acp_id, "prompt": prepared.content }),
+            )
+            .await;
+        match request {
+            Ok(request) => {
                 let cleared_suggestion = state.info.prompt_suggestion.take().is_some();
                 let asid = state.info.asid.clone();
                 let attachments = attachment_paths(&prepared.files);
@@ -4731,12 +4881,54 @@ impl<P: AcpProvider> AcpDriver<P> {
                         );
                     }
                 }
+                let sender = session.completions.clone();
+                tokio::spawn(async move {
+                    let _ = sender.send(request.wait_for_turn().await);
+                });
                 Ok(true)
             }
-            Some("promptRequired") => Ok(false),
-            _ => Err(protocol(
-                "ACP steering answered an unknown outcome; do not retry automatically",
-            )),
+            Err(error) => {
+                session.in_flight_prompts.fetch_sub(1, Ordering::AcqRel);
+                drop(state);
+                session.connected.store(false, Ordering::Release);
+                Self::status(
+                    session,
+                    &self.mirror,
+                    &self.tx,
+                    AgentSessionStatus::Unknown,
+                    None,
+                )
+                .await;
+                Err(AgentError::RequestFailed(format!(
+                    "{error}; the steered prompt may have been delivered; do not retry automatically"
+                )))
+            }
+        }
+    }
+
+    async fn record_steered_row(&self, session: &Session, prepared: &operations::PreparedPrompt) {
+        let mut state = session.state.lock().await;
+        state.hidden_command = false;
+        state.last_activity = tokio::time::Instant::now();
+        let cleared_suggestion = state.info.prompt_suggestion.take().is_some();
+        let asid = state.info.asid.clone();
+        let attachments = attachment_paths(&prepared.files);
+        let row = state.projection.steered(&prepared.transcript, attachments);
+        let event = self.mirror.record_timeline_upsert(&asid, vec![row]).await;
+        Self::emit(&self.mirror, &self.tx, event);
+        drop(state);
+        if cleared_suggestion {
+            if let Some((seq, info)) = self.mirror.set_prompt_suggestion(&asid, None).await {
+                Self::emit(
+                    &self.mirror,
+                    &self.tx,
+                    AgentDomainEvent::SessionUpdated {
+                        asid,
+                        info: Box::new(info),
+                        seq,
+                    },
+                );
+            }
         }
     }
 
@@ -4895,7 +5087,8 @@ impl<P: AcpProvider> AcpDriver<P> {
                 P::LABEL
             )));
         }
-        if !operations::supports_operation(&session.native_capabilities, "delete") {
+        let rpc_delete = operations::supports_operation(&session.native_capabilities, "delete");
+        if !rpc_delete && !P::STORED_DELETE {
             return Err(AgentError::Unsupported(format!(
                 "This {} version does not offer deleting conversations",
                 P::LABEL
@@ -4914,33 +5107,53 @@ impl<P: AcpProvider> AcpDriver<P> {
             busy: &session.busy,
             handed_off: false,
         };
-        let params = operations::delete_params(id)?;
-        // Qoder resolves deletion through this connection's bound workspace.
-        // An unbound temporary client may acknowledge without deleting it.
-        let result = session
-            .client
-            .request_with_timeout("session/delete", params, RPC_TIMEOUT)
-            .await;
-        self.invalidate_session_lists().await;
-        let value = result.map_err(AgentError::RequestFailed)?;
-        if !value.is_object() {
-            return Err(protocol(
-                "native deletion outcome is unknown; do not retry automatically",
-            ));
+        if rpc_delete {
+            let params = operations::delete_params(id)?;
+            // Qoder resolves deletion through this connection's bound workspace.
+            // An unbound temporary client may acknowledge without deleting it.
+            let result = session
+                .client
+                .request_with_timeout("session/delete", params, RPC_TIMEOUT)
+                .await;
+            self.invalidate_session_lists().await;
+            let value = result.map_err(AgentError::RequestFailed)?;
+            if !value.is_object() {
+                return Err(protocol(
+                    "native deletion outcome is unknown; do not retry automatically",
+                ));
+            }
+            session.connected.store(false, Ordering::Release);
+            session.client.shutdown().await;
+            tokio::time::timeout(Duration::from_secs(5), session.finished.cancelled())
+                .await
+                .map_err(|_| {
+                    AgentError::NotAvailable("deleted session connection has not stopped".into())
+                })?;
+            Ok(())
+        } else {
+            // Stop the live child before invoking the provider CLI so any open
+            // SQLite handles on the conversation store are released first.
+            session.connected.store(false, Ordering::Release);
+            session.client.shutdown().await;
+            tokio::time::timeout(Duration::from_secs(5), session.finished.cancelled())
+                .await
+                .map_err(|_| {
+                    AgentError::NotAvailable("deleted session connection has not stopped".into())
+                })?;
+            let result = P::delete_stored_session(&self.binary, id, true, &self.stop).await;
+            self.invalidate_session_lists().await;
+            result
         }
-        session.connected.store(false, Ordering::Release);
-        session.client.shutdown().await;
-        tokio::time::timeout(Duration::from_secs(5), session.finished.cancelled())
-            .await
-            .map_err(|_| {
-                AgentError::NotAvailable("deleted session connection has not stopped".into())
-            })?;
-        Ok(())
     }
 
     /// Delete a listed session that is not loaded (`P::DELETE_LISTED`)
     /// through a short-lived child; nothing is resumed.
     async fn delete_saved(&self, id: &str) -> Result<(), AgentError> {
+        if P::STORED_DELETE {
+            let result = P::delete_stored_session(&self.binary, id, false, &self.stop).await;
+            self.invalidate_session_lists().await;
+            return result;
+        }
         let dormant = self.dormant.lock().unwrap().get(id).cloned();
         let info = match &dormant {
             Some(entry) => self.dormant_info(id, entry).await?,
@@ -5252,16 +5465,51 @@ impl<P: AcpProvider> AcpDriver<P> {
                             let asid = session.state.lock().await.info.asid.0.clone();
                             session_models::touch(db, P::KIND, &asid).await;
                         }
+                        // Held from the in-flight decrement through turn-end
+                        // handoff so a concurrent `session/prompt` steer either
+                        // extends `in_flight_prompts` before zero or starts a
+                        // new turn after status transitions.
+                        let gate = session.turn_gate.clone().lock_owned().await;
+                        let remaining = loop {
+                            let current = session.in_flight_prompts.load(Ordering::Acquire);
+                            let next = current.saturating_sub(1);
+                            if session
+                                .in_flight_prompts
+                                .compare_exchange(
+                                    current,
+                                    next,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                )
+                                .is_ok()
+                            {
+                                break next;
+                            }
+                        };
+                        if remaining > 0 {
+                            if let Err(rejected) = result {
+                                session.state.lock().await.steered_prompt_error =
+                                    Some(prompt_failed::<P>(&rejected));
+                            }
+                            continue;
+                        }
                         let normal_end = result.as_ref().is_ok_and(|value| value["stopReason"].as_str() == Some("end_turn"));
                         if normal_end {
                             P::observe_turn_end(&session.limits_store);
                         }
-                        let refused_permission = session.state.lock().await.refused_permission.take();
+                        let (refused_permission, steered_error) = {
+                            let mut state = session.state.lock().await;
+                            (
+                                state.refused_permission.take(),
+                                state.steered_prompt_error.take(),
+                            )
+                        };
                         let (status, error) = match result {
                             Ok(value) => match value["stopReason"].as_str() {
                                 Some("cancelled") => (AgentSessionStatus::Interrupted, None),
-                                // A tool the Gateway refused unseen is not a quiet turn.
-                                Some("end_turn" | "max_tokens" | "max_turn_requests" | "refusal") => match refused_permission {
+                                // A tool the Gateway refused unseen (or a steered prompt the
+                                // agent rejected mid-turn) is not a quiet turn.
+                                Some("end_turn" | "max_tokens" | "max_turn_requests" | "refusal") => match refused_permission.or(steered_error) {
                                     Some(error) => (AgentSessionStatus::Failed, Some(error)),
                                     None => (AgentSessionStatus::Idle, None),
                                 },
@@ -5270,9 +5518,6 @@ impl<P: AcpProvider> AcpDriver<P> {
                             Err(rejected) => (AgentSessionStatus::Failed, Some(prompt_failed::<P>(&rejected))),
                         };
                         Self::clear_permissions(&session, &mirror, &tx).await;
-                        // Held from the turn's end until what waits behind it
-                        // is handed over: a prompt is queued before, or sent after.
-                        let gate = session.turn_gate.clone().lock_owned().await;
                         Self::status(&session, &mirror, &tx, status, error).await;
                         {
                             let mut state = session.state.lock().await;
@@ -5804,6 +6049,7 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
                 .await
                 .map_err(AgentError::Network)?;
             state.permissions.remove(request_id);
+            drop(state);
             let asid = AgentSessionId::from(id);
             let seq = self.mirror.resolve_permission(&asid, request_id).await;
             Self::emit(
@@ -5815,6 +6061,7 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
                     seq,
                 },
             );
+            self.drain_deferred_prompt_steers(&session, id).await;
             Ok(())
         })
     }
@@ -6273,14 +6520,18 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
                 .cloned()
                 .ok_or_else(|| inbox_item_not_found(inbox_id))?;
             let running = session.in_turn().await;
-            if delivery == Delivery::Steer && running && P::STEERING && !item.input.command {
-                let result = self.steer(&session, id, &item.input.prepared).await;
+            if delivery == Delivery::Steer
+                && running
+                && session.supports_any_steering::<P>()
+                && !item.input.command
+            {
+                let result = self.steer_locked(&session, id, &item.input.prepared).await;
                 if !matches!(result, Ok(false)) {
                     let result = result.map(drop);
                     Self::settle_queued(&session, &self.mirror, &self.tx, inbox_id, &result).await;
                     return result;
                 }
-                // The turn is ending: it goes first when it has.
+                // The turn is ending or waiting on a permission: it goes first when ready.
             }
             if delivery == Delivery::Queue || running {
                 session.queue().set_delivery(id, inbox_id, delivery);
@@ -6458,6 +6709,7 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
                     seq,
                 },
             );
+            self.drain_deferred_prompt_steers(&session, id).await;
             Ok(())
         })
     }
@@ -8197,6 +8449,7 @@ mod isolation_tests {
             prompt_user_digest: None,
             turn_had_output: false,
             refused_permission: None,
+            steered_prompt_error: None,
             forms: HashMap::new(),
             hidden_command: false,
             background_work: false,

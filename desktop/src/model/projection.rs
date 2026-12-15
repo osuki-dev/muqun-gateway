@@ -3511,6 +3511,61 @@ impl Core {
         timeout: Duration,
     ) {
         let action = if push { "commit_push" } else { "commit" }.to_string();
+        let locale_tag = match language {
+            crate::config::Language::ZhCn => "zh-CN",
+            crate::config::Language::ZhTw => "zh-TW",
+            _ => "en",
+        };
+
+        // Fast path (`vcs_ai_commit_v1`): Gateway generates the commit message
+        // inside an invisible ephemeral session, deletes it unconditionally on
+        // the server, and commits (+ pushes) in one atomic call.
+        match self
+            .hub
+            .vcs_ai_commit(&asid, stage_all, push, Some(locale_tag))
+            .await
+        {
+            Ok(outcome) => {
+                let res = match outcome.push_error {
+                    Some(err) => Err(format!("{}, but push failed: {err}", outcome.summary)),
+                    None if push && outcome.pushed => Ok(format!("{} · Pushed", outcome.summary)),
+                    None => Ok(outcome.summary),
+                };
+                self.inbox.push(Update::VcsActionResult {
+                    asid: asid.0.clone(),
+                    action,
+                    result: res,
+                });
+                if outcome.committed {
+                    self.load_vcs_overview(asid.clone(), mode).await;
+                    crate::hub::spawn_connected(self.clone().diff(asid.clone()));
+                    let commits_res =
+                        tokio::time::timeout(LIST_TIMEOUT, self.hub.vcs_commits(&asid, 0, 20))
+                            .await
+                            .map_err(|_| "Git commit history timed out".to_string())
+                            .and_then(|r| r.map_err(|e| e.to_string()));
+                    self.inbox.push(Update::VcsCommitsLoaded {
+                        asid: asid.0,
+                        append: false,
+                        result: commits_res,
+                    });
+                }
+                return;
+            }
+            Err(crate::hub::HubError::Agent(
+                muqun_gateway::agents::ports::AgentError::Unsupported(_),
+            )) => {
+                // Legacy Gateway without `vcs_ai_commit_v1`: fall through to client-side flow.
+            }
+            Err(err) => {
+                self.inbox.push(Update::VcsActionResult {
+                    asid: asid.0,
+                    action,
+                    result: Err(err.to_string()),
+                });
+                return;
+            }
+        }
 
         // Step A — Gather recent commit subjects, bounded diff context, and
         // session catalog concurrently so context prep adds near-zero latency.

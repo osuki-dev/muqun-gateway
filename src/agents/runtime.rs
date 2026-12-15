@@ -360,6 +360,9 @@ pub struct AgentRuntime {
     manager: RwLock<Option<Arc<AgentManager>>>,
     managers: RwLock<BTreeMap<String, Arc<AgentManager>>>,
     session_routes: RwLock<SessionRoutes>,
+    /// Internal / ephemeral session IDs (such as temporary AI Commit helpers)
+    /// hidden from session listings, WebSocket streams, search, and push notices.
+    ephemeral_sessions: std::sync::RwLock<std::collections::HashSet<String>>,
     /// Where the routes are kept across restarts, once the store is open.
     route_store: std::sync::OnceLock<Arc<crate::platform::store::sqlite::SqliteStore>>,
     /// The last agent discovery and when it was taken.
@@ -682,6 +685,7 @@ impl AgentRuntime {
             manager: RwLock::new(None),
             managers: RwLock::new(BTreeMap::new()),
             session_routes: RwLock::new(SessionRoutes::default()),
+            ephemeral_sessions: std::sync::RwLock::new(std::collections::HashSet::new()),
             discovery_cache: RwLock::new(None),
             discovery_refresh: Arc::new(Mutex::new(())),
             events_tx,
@@ -1121,6 +1125,57 @@ impl AgentRuntime {
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<AgentDomainEvent> {
         self.events_tx.subscribe()
+    }
+
+    pub fn mark_ephemeral_session(&self, asid: &str) {
+        if let Ok(mut set) = self.ephemeral_sessions.write() {
+            set.insert(asid.to_owned());
+        }
+    }
+
+    pub fn unmark_ephemeral_session(&self, asid: &str) {
+        if let Ok(mut set) = self.ephemeral_sessions.write() {
+            set.remove(asid);
+        }
+    }
+
+    pub fn is_ephemeral_session(&self, asid: &str) -> bool {
+        self.ephemeral_sessions
+            .read()
+            .map(|set| set.contains(asid))
+            .unwrap_or(false)
+    }
+
+    /// Whether an agent adapter implements native `delete_session` so temporary
+    /// sessions created on it leave zero persisted residue after cleanup.
+    pub fn agent_supports_delete_session(kind: &str) -> bool {
+        matches!(
+            kind,
+            "claude" | "codex" | "antigravity" | "opencode" | "pi" | "qoder" | "fx" | "t3"
+        )
+    }
+
+    /// Select the best attached agent manager for short-lived ephemeral commit
+    /// message generation: prefers `preferred_agent` when it supports native
+    /// `delete_session`, else borrows the first attached deletable agent, else
+    /// falls back to `preferred_agent`. Returns `(manager, is_preferred_agent)`.
+    pub async fn ephemeral_commit_manager(
+        &self,
+        preferred_agent: &str,
+    ) -> Option<(Arc<AgentManager>, bool)> {
+        if Self::agent_supports_delete_session(preferred_agent) {
+            if let Some(m) = self.manager_for_agent(preferred_agent).await {
+                return Some((m, true));
+            }
+        }
+        for (id, manager) in self.attached_in_order().await {
+            if Self::agent_supports_delete_session(&id) {
+                return Some((manager, id == preferred_agent));
+            }
+        }
+        self.manager_for_agent(preferred_agent)
+            .await
+            .map(|m| (m, true))
     }
 
     /// Put an event on the runtime's channel, as an attached agent would.
@@ -2845,9 +2900,16 @@ fn apply_acp_capabilities(
         return;
     }
     for (feature, operation) in [("sessionFork", "fork"), ("sessionDelete", "delete")] {
+        let already = features
+            .extra
+            .get(feature)
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
         features.extra.insert(
             feature.into(),
-            serde_json::json!(capabilities["sessionCapabilities"][operation].is_object()),
+            serde_json::json!(
+                already || capabilities["sessionCapabilities"][operation].is_object()
+            ),
         );
     }
     if capabilities["sessionCapabilities"]["title"].is_object() {

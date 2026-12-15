@@ -18,8 +18,8 @@ use super::message_images;
 use super::ports::mirror::SessionMirrorPort;
 use crate::platform::git;
 use crate::platform::vcs_routes::{
-    self, VcsCheckoutBody, VcsCommitBody, VcsCommitsQuery, VcsDiscardBody, VcsFileQuery,
-    VcsPrsQuery, VcsStageBody, VcsSyncBody,
+    self, VcsAiCommitBody, VcsAiCommitOutcome, VcsCheckoutBody, VcsCommitBody, VcsCommitsQuery,
+    VcsDiscardBody, VcsFileQuery, VcsPrsQuery, VcsStageBody, VcsSyncBody,
 };
 use crate::tasks::transcript::{for_session, hide_in_event, hide_in_inbox, hide_in_items};
 use crate::terminal::routes::git_error;
@@ -329,6 +329,8 @@ pub struct CreateAgentSessionBody {
     pub agent_id: Option<String>,
     #[serde(default)]
     pub auto_approve: Option<bool>,
+    #[serde(default)]
+    pub ephemeral: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -676,6 +678,10 @@ pub fn mount(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/agent-sessions/{asid}/vcs/commit",
             post(commit_agent_vcs),
+        )
+        .route(
+            "/api/agent-sessions/{asid}/vcs/ai-commit",
+            post(ai_commit_agent_vcs),
         )
         .route("/api/agent-sessions/{asid}/vcs/sync", post(sync_agent_vcs))
         .route(
@@ -1065,8 +1071,8 @@ async fn do_list_agent_sessions(
         }
     }
 
-    // Hide dead sessions whose working directory no longer exists on disk
-    // (e.g. deleted temporary worktrees or /tmp folders that cannot spawn ACP).
+    // Hide internal ephemeral sessions and dead sessions whose working directory no longer exists on disk.
+    sessions.retain(|s| !state.agent_runtime.is_ephemeral_session(&s.asid.0));
     drop_missing_directory_sessions(&mut sessions, query.directory.as_deref());
     apply_session_parent_links(state, &mut sessions).await;
 
@@ -1120,21 +1126,26 @@ async fn do_create_agent_session(
         .await
         .map_err(|e| api_error(StatusCode::BAD_GATEWAY, "agent_error", &e.to_string()))?;
 
+    if body.ephemeral {
+        state.agent_runtime.mark_ephemeral_session(&session.asid.0);
+    }
     state
         .agent_runtime
         .record_session_route(&session.asid.0, manager.agent().kind())
         .await;
     // Only what the App named; a session created without a choice changes
-    // nothing remembered. The new session's model list is kept too.
-    super::session_defaults::after_create(
-        &state.db,
-        &manager,
-        &session.asid.0,
-        validated_dir.as_deref(),
-        body.model.as_ref(),
-        body.mode.as_deref(),
-    )
-    .await;
+    // nothing remembered. Ephemeral helper sessions never overwrite user defaults.
+    if !body.ephemeral {
+        super::session_defaults::after_create(
+            &state.db,
+            &manager,
+            &session.asid.0,
+            validated_dir.as_deref(),
+            body.model.as_ref(),
+            body.mode.as_deref(),
+        )
+        .await;
+    }
 
     Ok(Json(content_envelope(json!(session))))
 }
@@ -2696,6 +2707,349 @@ async fn commit_agent_vcs(
     vcs_routes::commit(toplevel.as_deref(), &body).await
 }
 
+async fn ai_commit_agent_vcs(
+    State(state): State<AppState>,
+    Path(asid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<VcsAiCommitBody>,
+) -> ApiResult<Json<Value>> {
+    require_device(&state, &headers)?;
+    let outcome = execute_agent_vcs_ai_commit(&state, &asid, &body).await?;
+    Ok(Json(content_envelope(json!(outcome))))
+}
+
+fn downshift_commit_model(
+    base: Option<&ModelRef>,
+    catalog: Option<&super::domain::AgentCatalog>,
+) -> Option<ModelRef> {
+    let base = base?;
+    if let Some(cat) = catalog {
+        if let Some(model_info) = cat.models.iter().find(|m| m.id == base.model_id) {
+            let variants = model_info.variants.as_deref().unwrap_or(&[]);
+            if variants.is_empty() {
+                return Some(ModelRef {
+                    provider_id: base.provider_id.clone(),
+                    model_id: base.model_id.clone(),
+                    variant: None,
+                });
+            }
+            for preferred in ["none", "minimal", "low"] {
+                if let Some(found) = variants.iter().find(|v| {
+                    v.reasoning_effort
+                        .as_deref()
+                        .is_some_and(|e| e.eq_ignore_ascii_case(preferred))
+                        || v.id.eq_ignore_ascii_case(preferred)
+                }) {
+                    return Some(ModelRef {
+                        provider_id: base.provider_id.clone(),
+                        model_id: base.model_id.clone(),
+                        variant: Some(found.id.clone()),
+                    });
+                }
+            }
+            return Some(base.clone());
+        }
+    }
+    Some(ModelRef {
+        provider_id: base.provider_id.clone(),
+        model_id: base.model_id.clone(),
+        variant: Some("low".into()),
+    })
+}
+
+fn extract_ephemeral_commit_reply(timeline: &[super::domain::TimelineItem]) -> Option<String> {
+    use super::domain::{AgentPart, TimelineRole};
+
+    let mut ordered: Vec<&super::domain::TimelineItem> = timeline
+        .iter()
+        .filter(|item| item.role == TimelineRole::Assistant)
+        .collect();
+    ordered.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+
+    let mut groups: Vec<(String, String)> = Vec::new();
+    for item in ordered {
+        if let AgentPart::Text { text } = &item.part {
+            if let Some((last_id, buf)) = groups.last_mut() {
+                if *last_id == item.message_id {
+                    buf.push_str(text);
+                    continue;
+                }
+            }
+            groups.push((item.message_id.clone(), text.clone()));
+        }
+    }
+    groups
+        .into_iter()
+        .rev()
+        .map(|(_, buf)| buf)
+        .find(|buf| !buf.trim().is_empty())
+}
+
+async fn cleanup_ephemeral_commit_session(
+    state: &AppState,
+    manager: &std::sync::Arc<super::manager::AgentManager>,
+    temp_asid: &str,
+) {
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        manager.agent().interrupt(temp_asid),
+    )
+    .await;
+    if let Err(err) = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        manager.agent().delete_session(temp_asid),
+    )
+    .await
+    {
+        tracing::warn!(asid = %temp_asid, %err, "timed out deleting ephemeral AI commit session");
+    }
+    manager
+        .mirror()
+        .remove_session(&AgentSessionId(temp_asid.to_owned()))
+        .await;
+    state.preview_cache.delete(&state.db, temp_asid).await;
+    super::child_usage::forget(&state.db, manager.agent().kind(), temp_asid).await;
+    state
+        .agent_runtime
+        .forget_session_route_for_agent(temp_asid, manager.agent().kind())
+        .await;
+    state.agent_runtime.unmark_ephemeral_session(temp_asid);
+}
+
+/// Generate a repository-convention commit message in an invisible ephemeral
+/// session (guaranteed to be deleted on completion, error, or caller drop),
+/// execute `git commit`, and optionally `git push`.
+pub async fn execute_agent_vcs_ai_commit(
+    state: &AppState,
+    asid: &str,
+    body: &VcsAiCommitBody,
+) -> ApiResult<VcsAiCommitOutcome> {
+    let toplevel = agent_session_checkout(state, asid)
+        .await?
+        .ok_or_else(vcs_routes::not_a_repository)?;
+    let source_manager = session_manager_or_err(state, asid).await?;
+    let source_info = source_manager
+        .sessions()
+        .get_session(asid)
+        .await
+        .map_err(agent_error)?;
+
+    let Some(prompt) =
+        vcs_routes::prepare_ai_commit_prompt(&toplevel, body.stage_all, body.locale.as_deref())
+            .await?
+    else {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "no_changes",
+            "No changes to commit",
+        ));
+    };
+
+    let (commit_manager, same_agent) = state
+        .agent_runtime
+        .ephemeral_commit_manager(source_manager.agent().kind())
+        .await
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "agent_unavailable",
+                "No agent is available to generate a commit message",
+            )
+        })?;
+
+    let cwd_str = toplevel.to_string_lossy().into_owned();
+    let base_model = same_agent.then(|| source_info.model.clone()).flatten();
+
+    // Run creation, generation, and mandatory deletion in a spawned task so
+    // even if the HTTP caller disconnects mid-turn, `cleanup_ephemeral_commit_session`
+    // always runs to completion and leaves zero leftover session on disk.
+    let task_state = state.clone();
+    let commit_message = tokio::spawn(async move {
+        let catalog_opt = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            commit_manager
+                .agent()
+                .get_catalog_for_session(None, Some(&cwd_str)),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok);
+        let fast_model = downshift_commit_model(base_model.as_ref(), catalog_opt.as_ref());
+        let create_model = fast_model.clone().or_else(|| {
+            base_model.map(|mut m| {
+                m.variant = None;
+                m
+            })
+        });
+
+        let created = commit_manager
+            .sessions()
+            .create_session_with_auto_approve(Some(&cwd_str), create_model.as_ref(), None, false)
+            .await
+            .map_err(|e| format!("Failed to start commit message session: {e}"))?;
+        let temp_asid = created.asid.0.clone();
+        task_state.agent_runtime.mark_ephemeral_session(&temp_asid);
+        task_state
+            .agent_runtime
+            .record_session_route(&temp_asid, commit_manager.agent().kind())
+            .await;
+
+        let generated: Result<String, String> = async {
+            if let Some(ref model) = fast_model {
+                let _ = commit_manager.agent().switch_model(&temp_asid, model).await;
+            }
+            let temp_id = AgentSessionId(temp_asid.clone());
+            let mut events_rx = task_state.agent_runtime.subscribe_events();
+            commit_manager
+                .prompts()
+                .send_prompt(&temp_id, &prompt, &[], None)
+                .await
+                .map_err(|e| format!("Failed to request commit message: {e}"))?;
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(75);
+            let poll_interval = std::time::Duration::from_millis(350);
+            let mut saw_active = false;
+            let mut idle_empty_polls = 0u8;
+
+            loop {
+                if let Ok(snap) = commit_manager.sessions().get_snapshot(&temp_id).await {
+                    for perm in &snap.permissions {
+                        let _ = commit_manager
+                            .interactions()
+                            .reply_permission(&temp_id, &perm.id, PermissionDecision::Deny, None)
+                            .await;
+                    }
+                    let assistant_text = extract_ephemeral_commit_reply(&snap.timeline);
+                    let info = snap.info;
+                    match info.status {
+                        super::domain::AgentSessionStatus::Busy
+                        | super::domain::AgentSessionStatus::Retry => {
+                            saw_active = true;
+                            idle_empty_polls = 0;
+                        }
+                        super::domain::AgentSessionStatus::Idle => {
+                            if let Some(raw) = assistant_text {
+                                return vcs_routes::sanitize_ai_commit_message(&raw);
+                            }
+                            if info.deleted {
+                                return Err("Commit message session ended unexpectedly".into());
+                            }
+                            if saw_active {
+                                idle_empty_polls = idle_empty_polls.saturating_add(1);
+                                if idle_empty_polls >= 4 {
+                                    return Err(
+                                        "Agent finished without returning a commit message".into(),
+                                    );
+                                }
+                            }
+                        }
+                        super::domain::AgentSessionStatus::Failed => {
+                            if let Some(raw) = assistant_text {
+                                if let Ok(msg) = vcs_routes::sanitize_ai_commit_message(&raw) {
+                                    return Ok(msg);
+                                }
+                            }
+                            let detail = info
+                                .error
+                                .as_ref()
+                                .map(|e| e.message.as_str())
+                                .filter(|m| !m.is_empty())
+                                .unwrap_or("agent failed");
+                            return Err(format!("Commit message generation failed: {detail}"));
+                        }
+                        super::domain::AgentSessionStatus::Interrupted => {
+                            return Err("Commit message generation was interrupted".into());
+                        }
+                        super::domain::AgentSessionStatus::Unknown => {
+                            if info.deleted {
+                                if let Some(raw) = assistant_text {
+                                    return vcs_routes::sanitize_ai_commit_message(&raw);
+                                }
+                                return Err("Commit message session ended unexpectedly".into());
+                            }
+                        }
+                    }
+                }
+
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return Err("Timed out waiting for commit message generation".into());
+                }
+                let sleep_dur = poll_interval.min(deadline.saturating_duration_since(now));
+                let timer = tokio::time::sleep(sleep_dur);
+                tokio::pin!(timer);
+                loop {
+                    tokio::select! {
+                        _ = &mut timer => break,
+                        ev = events_rx.recv() => {
+                            match ev {
+                                Ok(ref e) if e.asid().0 == temp_asid => break,
+                                Ok(_) => continue,
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .await;
+
+        cleanup_ephemeral_commit_session(&task_state, &commit_manager, &temp_asid).await;
+        generated
+    })
+    .await
+    .map_err(|e| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "commit_generation_panicked",
+            &format!("Commit message worker failed: {e}"),
+        )
+    })?
+    .map_err(|msg| api_error(StatusCode::BAD_GATEWAY, "commit_generation_failed", &msg))?;
+
+    let summary = Box::pin(git::commit(&toplevel, &commit_message, body.stage_all))
+        .await
+        .map_err(git_error)?;
+
+    if !body.push {
+        return Ok(VcsAiCommitOutcome {
+            ok: true,
+            committed: true,
+            pushed: false,
+            message: commit_message,
+            summary,
+            push_error: None,
+        });
+    }
+
+    match Box::pin(git::sync(&toplevel, "push")).await {
+        Ok(_) => Ok(VcsAiCommitOutcome {
+            ok: true,
+            committed: true,
+            pushed: true,
+            message: commit_message,
+            summary,
+            push_error: None,
+        }),
+        Err(err) => {
+            let (_, Json(err_val)) = git_error(err);
+            let push_msg = err_val
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("push failed")
+                .to_owned();
+            Ok(VcsAiCommitOutcome {
+                ok: true,
+                committed: true,
+                pushed: false,
+                message: commit_message,
+                summary,
+                push_error: Some(push_msg),
+            })
+        }
+    }
+}
+
 async fn sync_agent_vcs(
     State(state): State<AppState>,
     Path(asid): Path<String>,
@@ -3178,6 +3532,8 @@ async fn list_agent_sessions_page(
         .list_sessions_page(&session_query)
         .await
         .map_err(agent_error)?;
+    page.data
+        .retain(|s| !state.agent_runtime.is_ephemeral_session(&s.asid.0));
     drop_missing_directory_sessions(&mut page.data, query.directory.as_deref());
     apply_session_parent_links(&state, &mut page.data).await;
     for session in &page.data {
@@ -4028,6 +4384,7 @@ async fn do_delete_agent_session(
         .mirror()
         .remove_session(&AgentSessionId(asid.to_owned()))
         .await;
+    state.agent_runtime.unmark_ephemeral_session(asid);
     state.preview_cache.delete(&state.db, asid).await;
     super::child_usage::forget(&state.db, manager.agent().kind(), asid).await;
     if let Err(error) = crate::orchestration::settings::forget_session_switch(
@@ -5578,6 +5935,7 @@ mod tests {
             mode: mode.map(str::to_owned),
             agent_id: Some("claude".into()),
             auto_approve: None,
+            ephemeral: false,
         };
         let asid = do_create_agent_session(&state, session(None), &device_headers())
             .await
@@ -5625,6 +5983,7 @@ mod tests {
             mode: mode.map(str::to_owned),
             agent_id: Some("copilot".into()),
             auto_approve: None,
+            ephemeral: false,
         };
         let asid = do_create_agent_session(&state, body(None), &device_headers())
             .await
@@ -6035,6 +6394,7 @@ mod tests {
                 mode: None,
                 agent_id: Some("claude".into()),
                 auto_approve: None,
+                ephemeral: false,
             },
             &device_headers(),
         )
@@ -7035,6 +7395,7 @@ mod tests {
                 mode: None,
                 agent_id: agent_id.map(str::to_string),
                 auto_approve: None,
+                ephemeral: false,
             };
             let Json(created) = do_create_agent_session(&state, body, &headers)
                 .await
@@ -7083,6 +7444,7 @@ mod tests {
             mode: None,
             agent_id: None,
             auto_approve: None,
+            ephemeral: false,
         };
 
         // A real subdirectory of home, whatever this machine has.
@@ -8683,5 +9045,59 @@ mod tests {
         assert_eq!(delta_items.len(), 1);
         assert_eq!(delta_items[0]["id"], "grp_m-live:r0");
         assert_eq!(delta_items[0]["part"]["item_count"], 2);
+    }
+
+    #[tokio::test]
+    async fn ephemeral_sessions_stay_hidden_from_listings_and_commit_manager_prefers_deletable_agent(
+    ) {
+        assert!(crate::API_CAPABILITIES.contains(&"vcs_ai_commit_v1"));
+        assert!(super::super::runtime::AgentRuntime::agent_supports_delete_session("antigravity"));
+        assert!(!super::super::runtime::AgentRuntime::agent_supports_delete_session("deepseek"));
+
+        let state = state_with(vec![
+            FakeAgent::new("deepseek").with_sessions(&[("ses_ds", 10)]),
+            FakeAgent::new("antigravity").with_sessions(&[("ses_agy", 20)]),
+        ])
+        .await;
+
+        let (chosen, same) = state
+            .agent_runtime
+            .ephemeral_commit_manager("deepseek")
+            .await
+            .expect("borrows deletable agent");
+        assert_eq!(chosen.agent().kind(), "antigravity");
+        assert!(!same);
+
+        let headers = device_headers();
+        let Json(created) = do_create_agent_session(
+            &state,
+            CreateAgentSessionBody {
+                directory: None,
+                model: None,
+                mode: None,
+                agent_id: Some("antigravity".into()),
+                auto_approve: None,
+                ephemeral: true,
+            },
+            &headers,
+        )
+        .await
+        .expect("creates ephemeral session");
+        let ephem_id = created["data"]["asid"].as_str().unwrap().to_owned();
+        assert!(state.agent_runtime.is_ephemeral_session(&ephem_id));
+
+        let listed_resp = get_response(state.clone(), "/api/agent-sessions", headers.clone()).await;
+        assert_eq!(listed_resp.status(), StatusCode::OK);
+        let listed_json = body_json(listed_resp).await;
+        let listed_ids: Vec<_> = listed_json["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["asid"].as_str())
+            .collect();
+        assert!(
+            !listed_ids.contains(&ephem_id.as_str()),
+            "ephemeral session must never appear in GET /api/agent-sessions: {listed_ids:?}"
+        );
     }
 }
