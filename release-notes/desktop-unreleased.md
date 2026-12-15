@@ -13,6 +13,14 @@
 
 Notes below about the terminal daemon describe earlier previews; that daemon no longer exists.
 
+- **Antigravity steering, hidden AI Commit, Git window, inline images, and Grok Build**:
+  - **Messages join a running Antigravity turn**: Pressing Enter while Antigravity works sends the message into the running turn (needs `agy` 1.5 and this Gateway), as with Claude Code and Codex.
+  - **AI Commit leaves no session behind**: With a Gateway that announces `vcs_ai_commit_v1`, AI Commit runs entirely on Gateway, so no temporary session appears in the sidebar or on other devices. Older Gateways keep the previous flow.
+  - **Git window**: The Git button appears only for Git checkouts and shows the session's own branch, worktree and `#PR` number. When lazygit is installed it opens in a floating window. `Leader + g` toggles the Git window for the active split session and returns focus when it closes.
+  - **Inline images in the composer**: Pasted images keep correct `[Image #N]` numbering while editing and show as clickable thumbnails in the composer and in sent messages.
+  - **Sidebar**: Session and project rows open their menu with a right-click, so rows use the full sidebar width.
+  - **Grok Build** replaces Cursor in agent pickers and branding. Shepherd orchestration is marked Beta and is off by default.
+  - The `@muqun/desktop` plugin SDK exposes `WebViewGitSummary` with branch and pull request badges.
 - **`@agent` / `@session` composer handoff, tabbed `@` mention search & pagination, structured Handoff Context cards, single-row sidebar header, Home model & effort preservation, and predicted prompt suggestions**:
   - **Full-width tabbed `@` picker & `@agent` / `@session` handoff**: Typing `@` opens a composer-width tabbed picker across **Agents** (brand marks, available-only filtering, and live quota bars), **Sessions** (agent brand mark + session title, with in-tab search and 10-item pagination), **Computers**, and **Files** (in-tab search and server-backed pagination). Selecting `@<agent>` or `@<session>` hands off bounded context via `POST /api/agent-sessions/{asid}/handoff`, leaves a padded **Session handoff** jump card in the source session, renders a collapsible **Handoff context** card in the target user message (separating source-session navigation, `+add / -del` file changes, referenced files, and conversation turns), and switches the pane to the target session.
   - **Merged single-row sidebar header & persisted session filter**: Merged the borderless computer switcher, macOS-style funnel filter button (**Recent sessions** up to 100 vs. **All sessions**, persisted in `ui-state.json`), and inline expanding search onto one compact top row (removing the redundant `+` button and trailing relative-age timestamps on session rows).
