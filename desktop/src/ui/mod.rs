@@ -5460,7 +5460,7 @@ impl UiState {
         let was_git_float = self.tiles[i].popped
             && (self.tiles[i].is_terminal()
                 || self.tiles[i].is_empty()
-                || matches!(&self.tiles[i].content, TileContent::Custom { id, .. } if id == "git"));
+                || matches!(&self.tiles[i].content, TileContent::Custom { kind, .. } if kind == "git"));
         if i == self.focus {
             // Return focus to the session that opened a floating Git / lazygit
             // window when closing it; otherwise hand focus to a neighbour.

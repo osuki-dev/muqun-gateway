@@ -529,7 +529,9 @@ mod real_core {
                 .await
                 .unwrap()
                 .text;
-            if plain.ends_with("MARK>j   ") {
+            // Both reads must see every typed key: the ANSI read happens
+            // first, so the echo may still be landing between the two.
+            if plain.ends_with("MARK>j   ") && ansi.ends_with("j   ") {
                 break (ansi, plain);
             }
             assert!(

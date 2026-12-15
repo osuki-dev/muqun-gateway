@@ -209,7 +209,14 @@ test("defineActions and createPluginRouter provide end-to-end typed routing", as
       path: "/work/repo",
       computer: "mini",
       isRemote: true,
-      git: { branch: "feat/sdk", ahead: 1, behind: 0, detached: false, changedFiles: 3 },
+      git: {
+        branch: "feat/sdk",
+        isWorktree: false,
+        ahead: 1,
+        behind: 0,
+        detached: false,
+        changedFiles: 3,
+      },
     },
   });
   expect(prRes.view.type).toBe("column");

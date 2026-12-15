@@ -55,6 +55,7 @@ import type {
 } from "./manifest.ts";
 import type {
   WebViewGitSummary,
+  WebViewPullRequestSummary,
   WebViewRpcDefinition,
   WebViewRpcMethods,
   WebViewSessionContext,
@@ -1209,6 +1210,50 @@ function text(value: unknown, fallback: string): string {
     : fallback;
 }
 
+function optionalText(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function finiteCount(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function parsePullRequest(raw: unknown): WebViewPullRequestSummary | undefined {
+  const pr = record(raw);
+  if (typeof pr.number !== "number" || !Number.isInteger(pr.number) || pr.number <= 0) {
+    return undefined;
+  }
+  const url = optionalText(pr.url);
+  if (!url) return undefined;
+  const state = optionalText(pr.state);
+  const title = optionalText(pr.title);
+  return Object.freeze({
+    number: pr.number,
+    url,
+    ...(state ? { state } : {}),
+    ...(title ? { title } : {}),
+    draft: pr.draft === true,
+  });
+}
+
+function parseGitSummary(gitRaw: Record<string, unknown>): WebViewGitSummary {
+  const optional: Record<string, string> = {};
+  for (const key of ["repoRoot", "repoName", "branch", "sha", "worktree", "upstream", "remoteUrl", "host"]) {
+    const value = optionalText(gitRaw[key]);
+    if (value) optional[key] = value;
+  }
+  const pullRequest = parsePullRequest(gitRaw.pullRequest);
+  return Object.freeze({
+    ...optional,
+    isWorktree: gitRaw.isWorktree === true,
+    ahead: finiteCount(gitRaw.ahead),
+    behind: finiteCount(gitRaw.behind),
+    detached: gitRaw.detached === true,
+    changedFiles: gitRaw.changedFiles as number,
+    ...(pullRequest ? { pullRequest } : {}),
+  });
+}
+
 function parseWorkspace(raw: unknown): WebViewWorkspaceContext | undefined {
   const ws = record(raw);
   if (typeof ws.path !== "string" || ws.path.length === 0) return undefined;
@@ -1218,21 +1263,7 @@ function parseWorkspace(raw: unknown): WebViewWorkspaceContext | undefined {
     typeof ws.git === "object" &&
     !Array.isArray(ws.git) &&
     typeof gitRaw.changedFiles === "number";
-  const git: WebViewGitSummary | undefined = hasGit
-    ? Object.freeze({
-        ...(typeof gitRaw.branch === "string" && gitRaw.branch.length > 0
-          ? { branch: gitRaw.branch }
-          : {}),
-        ...(typeof gitRaw.upstream === "string" && gitRaw.upstream.length > 0
-          ? { upstream: gitRaw.upstream }
-          : {}),
-        ahead: typeof gitRaw.ahead === "number" && Number.isFinite(gitRaw.ahead) ? gitRaw.ahead : 0,
-        behind:
-          typeof gitRaw.behind === "number" && Number.isFinite(gitRaw.behind) ? gitRaw.behind : 0,
-        detached: gitRaw.detached === true,
-        changedFiles: gitRaw.changedFiles as number,
-      })
-    : undefined;
+  const git: WebViewGitSummary | undefined = hasGit ? parseGitSummary(gitRaw) : undefined;
   return Object.freeze({
     path: ws.path,
     ...(typeof ws.computer === "string" && ws.computer.length > 0 ? { computer: ws.computer } : {}),
