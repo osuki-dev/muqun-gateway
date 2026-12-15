@@ -1,6 +1,9 @@
 # Contributing
 
 Read `CONTEXT.md` for the architecture and existing development conventions.
+Write repository documentation, release notes, and skill instructions in
+English (UI localization catalogs are separate). Never write or commit
+subagent report files or Chinese markdown documents into the repository.
 Work on a branch. Complete local development and validation before opening a
 pull request. Run `cargo fmt --all -- --check`, `cargo clippy --all-targets
 -- -D warnings`, and `cargo test --locked`; report the actual results.
