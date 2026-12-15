@@ -29,5 +29,5 @@ id_ed25519
 # Subagent-driven-development scratch workspace
 .superpowers/
 
-# Local design drafts, kept out of the repository
-/docs/orchestration-v3-design.md
+# Local documentation and design drafts, kept out of the repository
+/docs/
