@@ -41,6 +41,8 @@ impl AcpProvider for ClaudeProvider {
     const MODEL_SELECTION: bool = true;
     // Adapter notices (MCP start failures, hooks) stay out of the transcript.
     const SESSION_NOTICES: bool = true;
+    // Negotiate ACP `session.promptSuggestions` (`prompt_suggestions_update`).
+    const PROMPT_SUGGESTIONS: bool = true;
     const IDLE_RETIREMENT: bool = true;
     const PROVIDER_CONFIG: bool = false;
     const EFFORT_CONFIG: &'static str = "effort";

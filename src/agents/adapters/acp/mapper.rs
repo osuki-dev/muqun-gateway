@@ -80,19 +80,31 @@ pub(crate) fn selected_model_for(value: &Value, provider: &str) -> Option<ModelR
     } else {
         provider
     };
+    let model_id = config_option(value, "model")
+        .and_then(|option| option["currentValue"].as_str())
+        .or_else(|| {
+            value
+                .pointer("/models/currentModelId")
+                .or_else(|| value.pointer("/_meta/modelState/currentModelId"))
+                .and_then(Value::as_str)
+        })?;
+    let variant = config_option(value, effort_key(provider))
+        .and_then(|option| option["currentValue"].as_str())
+        .or_else(|| {
+            value
+                .pointer("/models/availableModels")
+                .or_else(|| value.pointer("/_meta/modelState/availableModels"))
+                .and_then(Value::as_array)?
+                .iter()
+                .find(|m| m["modelId"].as_str() == Some(model_id))
+                .and_then(|m| m.pointer("/_meta/reasoningEffort"))
+                .and_then(Value::as_str)
+        })
+        .map(str::to_owned);
     Some(ModelRef {
         provider_id: provider_id.into(),
-        model_id: config_option(value, "model")
-            .and_then(|option| option["currentValue"].as_str())
-            .or_else(|| {
-                value
-                    .pointer("/models/currentModelId")
-                    .and_then(Value::as_str)
-            })?
-            .into(),
-        variant: config_option(value, effort_key(provider))
-            .and_then(|option| option["currentValue"].as_str())
-            .map(str::to_owned),
+        model_id: model_id.into(),
+        variant,
     })
 }
 
@@ -174,6 +186,7 @@ pub(crate) fn catalog_for(value: &Value, provider: &str) -> AgentCatalog {
     // and thinking options are the real choices.
     if let Some(available) = value
         .pointer("/models/availableModels")
+        .or_else(|| value.pointer("/_meta/modelState/availableModels"))
         .and_then(Value::as_array)
         .filter(|_| provider != "antigravity")
     {
@@ -181,13 +194,36 @@ pub(crate) fn catalog_for(value: &Value, provider: &str) -> AgentCatalog {
             let Some(id) = native["modelId"].as_str() else {
                 continue;
             };
+            let limit = native
+                .pointer("/_meta/totalContextTokens")
+                .and_then(Value::as_u64)
+                .filter(|&tokens| tokens > 0)
+                .map(|tokens| serde_json::json!({ "context": tokens }));
+            let variants = native
+                .pointer("/_meta/reasoningEfforts")
+                .and_then(Value::as_array)
+                .map(|efforts| {
+                    let mut list: Vec<ModelVariantInfo> = efforts
+                        .iter()
+                        .filter_map(|e| {
+                            let val = e["value"].as_str().or_else(|| e["id"].as_str())?;
+                            Some(ModelVariantInfo {
+                                id: val.into(),
+                                reasoning_effort: Some(val.into()),
+                            })
+                        })
+                        .collect();
+                    order_efforts(&mut list, |v| v.reasoning_effort.as_deref());
+                    list
+                })
+                .filter(|list| !list.is_empty());
             let info = ModelInfo {
                 id: id.into(),
                 name: native["name"].as_str().unwrap_or(id).into(),
                 provider_id: provider_id.into(),
                 family: None,
-                limit: None,
-                variants: None,
+                limit,
+                variants,
                 cost: None,
                 enabled: true,
                 status: None,
@@ -203,39 +239,37 @@ pub(crate) fn catalog_for(value: &Value, provider: &str) -> AgentCatalog {
             let Some(id) = native["value"].as_str() else {
                 continue;
             };
-            let info = ModelInfo {
-                id: id.into(),
-                name: native["name"].as_str().unwrap_or(id).into(),
-                provider_id: provider_id.into(),
-                family: None,
-                limit: None,
-                variants: None,
-                cost: None,
-                enabled: true,
-                status: None,
-            };
+            let name = native["name"].as_str().unwrap_or(id);
             match models.iter_mut().find(|known| known.id == id) {
-                Some(known) => *known = info,
-                None => models.push(info),
+                Some(known) => known.name = name.into(),
+                None => models.push(ModelInfo {
+                    id: id.into(),
+                    name: name.into(),
+                    provider_id: provider_id.into(),
+                    family: None,
+                    limit: None,
+                    variants: None,
+                    cost: None,
+                    enabled: true,
+                    status: None,
+                }),
             }
         }
     }
-    if let Some(current) = &selected {
+    if let (Some(current), Some(option)) = (&selected, config_option(value, effort_key(provider))) {
         if let Some(model) = models.iter_mut().find(|model| model.id == current.model_id) {
-            model.variants = config_option(value, effort_key(provider)).map(|option| {
-                let mut variants: Vec<ModelVariantInfo> = select_options(option)
-                    .into_iter()
-                    .filter_map(|native| {
-                        let id = native["value"].as_str()?;
-                        Some(ModelVariantInfo {
-                            id: id.into(),
-                            reasoning_effort: Some(id.into()),
-                        })
+            let mut variants: Vec<ModelVariantInfo> = select_options(option)
+                .into_iter()
+                .filter_map(|native| {
+                    let id = native["value"].as_str()?;
+                    Some(ModelVariantInfo {
+                        id: id.into(),
+                        reasoning_effort: Some(id.into()),
                     })
-                    .collect();
-                order_efforts(&mut variants, |variant| variant.reasoning_effort.as_deref());
-                variants
-            });
+                })
+                .collect();
+            order_efforts(&mut variants, |variant| variant.reasoning_effort.as_deref());
+            model.variants = Some(variants);
         }
     }
     // Neither ACP provider's permission-mode controls are session-local model

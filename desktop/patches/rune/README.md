@@ -1,9 +1,9 @@
 # Rune patches for Muqun Desktop
 
 `desktop/Cargo.toml` pins
-[`ryuhzk/rune@99dbf731`](https://github.com/ryuhzk/rune/tree/muqun-sync-20261206)
-(`muqun-sync-20261206`), which is `anomalyco/rune@bedd726df` plus one remaining
-`rune-kit` API not yet upstream:
+[`ryuhzk/rune@093db24d`](https://github.com/ryuhzk/rune/tree/muqun-sync-20261214)
+(`muqun-sync-20261214`), which is `anomalyco/rune@5ca35a0cc` plus one remaining
+`rune-kit` (`rune-kit-core`) API not yet upstream:
 
 1. `SplitView::sidebar_leading` (brand mark in the title-bar band)
 

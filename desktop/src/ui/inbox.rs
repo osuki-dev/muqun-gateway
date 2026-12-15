@@ -595,7 +595,7 @@ fn detail(s: &UiState, k: &Kit, item: &Item<'_>) -> El {
                 Button::new(tr(language, "Open session"))
                     .variant(ButtonVariant::Submit)
                     .build(k)
-                    .on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
+                    .on_press(move |s: &mut UiState, tx: &mut Tx| {
                         let mods = tx.mods();
                         if mods.ctrl || mods.cmd || mods.alt || mods.shift {
                             s.open_in_tile_on(&computer, &asid);
@@ -809,7 +809,7 @@ fn session_line(s: &UiState, k: &Kit, info: &muqun_gateway::agents::AgentSession
                 .label_with(keyed(tr(language, "Open session"), &["↵"]))
                 .build(k)
                 .key("open-session")
-                .on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
+                .on_press(move |s: &mut UiState, tx: &mut Tx| {
                     let mods = tx.mods();
                     if mods.ctrl || mods.cmd || mods.alt || mods.shift {
                         s.open_in_tile(&asid);

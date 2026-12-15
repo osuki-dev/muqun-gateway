@@ -87,9 +87,13 @@ pub struct DesktopConfig {
     /// Sidebar session-list computer filter ("all", "local", or peer server_id).
     #[serde(default = "default_computer")]
     pub sidebar_computer: String,
-    /// Plugin ids the owner turned off in Settings → Plugins.
-    /// Core always-on plugins (`terminal`, `settings`) are ignored here.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    /// Plugin ids currently turned off (`Settings → Plugins`).
+    /// Core always-on plugins (`terminal`, `settings`) are ignored here; Beta
+    /// opt-in plugins (`mao`) start in this set until explicitly enabled.
+    #[serde(
+        default = "crate::plugin::default_disabled_plugins",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
     pub plugins_disabled: BTreeSet<String>,
 }
 
@@ -173,7 +177,7 @@ impl Default for DesktopConfig {
             computers: HashMap::new(),
             current_computer: default_computer(),
             sidebar_computer: default_computer(),
-            plugins_disabled: BTreeSet::new(),
+            plugins_disabled: crate::plugin::default_disabled_plugins(),
         }
     }
 }
@@ -1557,6 +1561,9 @@ pub struct UserConfigFile {
     pub mao: MaoPrefs,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub plugins_disabled: BTreeSet<String>,
+    /// Opt-in / Beta built-in plugins explicitly turned on by the owner (e.g. `"mao"`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub plugins_enabled: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub computer_profiles: BTreeMap<String, ComputerUserPrefs>,
 }
@@ -1989,6 +1996,34 @@ pub fn open_split(config_dir: &Path, state_dir: &Path) -> LoadedSplit {
     }
 }
 
+fn resolve_plugins_disabled(
+    mut disabled: BTreeSet<String>,
+    enabled: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    for &id in crate::plugin::DEFAULT_OFF_PLUGINS {
+        if enabled.contains(id) {
+            disabled.remove(id);
+        } else {
+            disabled.insert(id.to_string());
+        }
+    }
+    disabled
+}
+
+fn split_plugin_sets(disabled: &BTreeSet<String>) -> (BTreeSet<String>, BTreeSet<String>) {
+    let persisted_disabled = disabled
+        .iter()
+        .filter(|id| !crate::plugin::is_default_off(id))
+        .cloned()
+        .collect();
+    let persisted_enabled = crate::plugin::DEFAULT_OFF_PLUGINS
+        .iter()
+        .filter(|&&id| !disabled.contains(id))
+        .map(|&id| id.to_string())
+        .collect();
+    (persisted_disabled, persisted_enabled)
+}
+
 impl DesktopConfig {
     /// Merge the 3 persisted files back into the unified in-memory [`DesktopConfig`].
     pub fn from_parts(user: UserConfigFile, ui_state: UiStateFile, creds: CredentialsFile) -> Self {
@@ -2067,12 +2102,16 @@ impl DesktopConfig {
                 None => normalize_sidebar_computer(&ui_state.current_computer),
             },
             current_computer: normalize_active_computer(&ui_state.current_computer),
-            plugins_disabled: user.plugins_disabled,
+            plugins_disabled: resolve_plugins_disabled(
+                user.plugins_disabled,
+                &user.plugins_enabled,
+            ),
         }
     }
 
     /// Split the unified in-memory [`DesktopConfig`] into the 3 persisted files.
     pub fn to_parts(&self) -> (UserConfigFile, UiStateFile, CredentialsFile) {
+        let (plugins_disabled, plugins_enabled) = split_plugin_sets(&self.plugins_disabled);
         let mut computer_profiles = BTreeMap::new();
         let mut cred_computers = HashMap::new();
 
@@ -2113,7 +2152,8 @@ impl DesktopConfig {
             voice: self.voice.clone(),
             keymap: self.keymap.clone(),
             mao: self.ui.mao.clone(),
-            plugins_disabled: self.plugins_disabled.clone(),
+            plugins_disabled,
+            plugins_enabled,
             computer_profiles,
         };
 
@@ -2170,7 +2210,8 @@ impl DesktopConfig {
         self.voice = user.voice;
         self.keymap = user.keymap;
         self.ui.mao = user.mao;
-        self.plugins_disabled = user.plugins_disabled;
+        self.plugins_disabled =
+            resolve_plugins_disabled(user.plugins_disabled, &user.plugins_enabled);
 
         for profile in self.computers.values_mut() {
             profile.theme_id = None;
@@ -2574,7 +2615,32 @@ mod tests {
     #[test]
     fn plugin_enablement_uses_disabled_set() {
         let mut config = DesktopConfig::default();
-        assert!(config.plugins_disabled.is_empty());
+        assert_eq!(
+            config.plugins_disabled,
+            crate::plugin::default_disabled_plugins(),
+            "Beta plugins like Shepherd ('mao') start disabled by default"
+        );
+
+        config.apply(ConfigEdit::PluginEnabled {
+            plugin: "mao".into(),
+            on: true,
+        });
+        assert!(!config.plugins_disabled.contains("mao"));
+        let (user_on, _, _) = config.to_parts();
+        assert!(user_on.plugins_enabled.contains("mao"));
+        assert!(!user_on.plugins_disabled.contains("mao"));
+        let mut reloaded = DesktopConfig::default();
+        reloaded.apply_user_config(user_on);
+        assert!(!reloaded.plugins_disabled.contains("mao"));
+
+        config.apply(ConfigEdit::PluginEnabled {
+            plugin: "mao".into(),
+            on: false,
+        });
+        assert!(config.plugins_disabled.contains("mao"));
+        let (user_off, _, _) = config.to_parts();
+        assert!(user_off.plugins_enabled.is_empty());
+        assert!(user_off.plugins_disabled.is_empty());
 
         config.apply(ConfigEdit::PluginEnabled {
             plugin: "quicknotes".into(),

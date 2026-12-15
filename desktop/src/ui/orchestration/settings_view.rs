@@ -118,7 +118,7 @@ pub fn apply_recommended_shepherd_pools(s: &mut UiState) {
         "deepseek",
         "antigravity",
         "codex",
-        "cursor",
+        "grok",
         "copilot",
     ] {
         if !is_healthy_for(candidate, 12.0) || worker_pool.len() >= 8 {
@@ -137,7 +137,7 @@ pub fn apply_recommended_shepherd_pools(s: &mut UiState) {
         .iter()
         .find(|p| !p.current && !p.name.trim().is_empty())
     {
-        for remote_agent in ["antigravity", "claude", "cursor"] {
+        for remote_agent in ["antigravity", "claude", "grok"] {
             if usable
                 .iter()
                 .any(|a| a.id.eq_ignore_ascii_case(remote_agent))
@@ -196,7 +196,7 @@ fn remove_tier_pool_entry(s: &mut UiState, tier: PoolTier, idx: usize) {
 fn agent_supports_remote_peer_session(agent: &str) -> bool {
     matches!(
         agent.trim().to_ascii_lowercase().as_str(),
-        "claude" | "cursor" | "antigravity" | "copilot" | "qoder" | "fx"
+        "claude" | "grok" | "cursor" | "antigravity" | "copilot" | "qoder" | "fx"
     )
 }
 
@@ -799,6 +799,59 @@ fn build_pool_tier_rows(
 /// Strong Shepherd Pool, Fast Bot Pool, live quota telemetry, and same-tier rotation.
 pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     let language = s.cfg.general.language;
+    let beta_badge = Badge::new(tr_ref(language, "Beta"))
+        .variant(BadgeVariant::Warning)
+        .build(k);
+    if !plugin_enabled(s) {
+        return col()
+            .key("settings-mao-card")
+            .w_full()
+            .gap(10.0)
+            .px(18.0)
+            .py(15.0)
+            .radius(k.radius.lg)
+            .fill(k.c.layer_01.alpha(0.65))
+            .border(1.0, k.c.border_weak.alpha(0.55))
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(icon(&glyphs::WORKFLOW, 16.0).color(k.c.icon_muted))
+                    .child(
+                        text(tr_ref(language, "Shepherd · Orchestration"))
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base),
+                    )
+                    .child(beta_badge)
+                    .child(el().grow(1.0))
+                    .child(
+                        Button::new(tr_ref(language, "Enable Beta"))
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut UiState| {
+                                s.edit(crate::config::ConfigEdit::PluginEnabled {
+                                    plugin: "mao".into(),
+                                    on: true,
+                                });
+                            })
+                            .build(k)
+                            .key("settings-mao-enable-beta"),
+                    ),
+            )
+            .child(
+                text(tr_ref(
+                    language,
+                    "Smart orchestration is currently in Beta and disabled by default. Enable it to orchestrate multi-agent planning, delegation, and independent review.",
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+            );
+    }
+
     let enabled = s.cfg.ui.mao.enabled;
     let add_shepherd_btn =
         tier_pool_add_menu(s, k, layer, PoolTier::Shepherd, "+ Add Strong Model");
@@ -823,14 +876,29 @@ pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     );
 
     let mut footer_options = row().w_full().gap(8.0).pt(4.0).center_y().flex_wrap();
-    footer_options = footer_options.child(el().grow(1.0)).child(
-        Button::new(format!("{} ↗", tr_ref(language, "Open Shepherd dashboard")))
-            .variant(ButtonVariant::GhostMuted)
-            .control_size(ControlSize::Small)
-            .on_press(|s: &mut UiState| s.go(Mode::Mao))
-            .build(k)
-            .key("settings-mao-open"),
-    );
+    footer_options = footer_options
+        .child(
+            Button::new(tr_ref(language, "Disable Beta"))
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut UiState| {
+                    s.edit(crate::config::ConfigEdit::PluginEnabled {
+                        plugin: "mao".into(),
+                        on: false,
+                    });
+                })
+                .build(k)
+                .key("settings-mao-disable-beta"),
+        )
+        .child(el().grow(1.0))
+        .child(
+            Button::new(format!("{} ↗", tr_ref(language, "Open Shepherd dashboard")))
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut UiState| s.go(Mode::Mao))
+                .build(k)
+                .key("settings-mao-open"),
+        );
 
     col()
         .key("settings-mao-card")
@@ -849,12 +917,18 @@ pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .flex_wrap()
                 .child(icon(&glyphs::WORKFLOW, 16.0).color(k.c.text_accent))
                 .child(
-                    text(tr_ref(language, "Shepherd · Orchestration"))
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base)
+                    row()
+                        .gap(6.0)
+                        .center_y()
                         .grow(1.0)
                         .min_w(140.0)
-                        .truncate(),
+                        .child(
+                            text(tr_ref(language, "Shepherd · Orchestration"))
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base)
+                                .truncate(),
+                        )
+                        .child(beta_badge),
                 )
                 .child(
                     Button::new(tr_ref(language, "Recommended setup"))

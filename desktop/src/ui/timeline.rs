@@ -1113,7 +1113,7 @@ fn latest_pill(s: &UiState, k: &Kit, asid: &str, unseen: usize) -> El {
         .role("button")
         .label(words)
         .help(tip)
-        .on_press_tx(move |s: &mut UiState, tx: &mut rune::Tx| s.jump_to_latest(&target, tx));
+        .on_press(move |s: &mut UiState, tx: &mut rune::Tx| s.jump_to_latest(&target, tx));
     for shadow in k.shadow_layers(&k.elevation.overlay) {
         pill = pill.box_shadow(shadow);
     }
@@ -1198,7 +1198,7 @@ fn timeline_search_bar(s: &UiState, k: &Kit, asid: &str) -> El {
     )
     .variant(rune_kit::ButtonVariant::GhostMuted)
     .control_size(ControlSize::Small)
-    .on_press_tx(|s: &mut UiState, tx: &mut rune::Tx| s.timeline_search_prev(tx))
+    .on_press(|s: &mut UiState, tx: &mut rune::Tx| s.timeline_search_prev(tx))
     .build(k)
     .key("timeline-search-prev");
 
@@ -1210,7 +1210,7 @@ fn timeline_search_bar(s: &UiState, k: &Kit, asid: &str) -> El {
     )
     .variant(rune_kit::ButtonVariant::GhostMuted)
     .control_size(ControlSize::Small)
-    .on_press_tx(|s: &mut UiState, tx: &mut rune::Tx| s.timeline_search_next(tx))
+    .on_press(|s: &mut UiState, tx: &mut rune::Tx| s.timeline_search_next(tx))
     .build(k)
     .key("timeline-search-next");
 
@@ -1341,7 +1341,7 @@ fn message_actions(cx: &Tcx, it: &TimelineItem) -> El {
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
                 .label(cx.t("Copy"))
-                .on_press_tx(move |s: &mut UiState, tx: &mut rune::Tx| {
+                .on_press(move |s: &mut UiState, tx: &mut rune::Tx| {
                     tx.copy(text.clone());
                     s.status = copied_label.to_string();
                 })
@@ -1378,9 +1378,10 @@ fn item_row(cx: &Tcx, it: &TimelineItem) -> El {
     let user_text = it.role == TimelineRole::User && is_text;
     let mut wrap = col().key(format!("item-{}", it.id)).w_full().gap(4.0);
     if user_text {
-        // The owner's words: a quiet bubble on the trailing side, any
-        // pasted pictures above it, a little air before the answer.
-        let (body, gallery) = parts::message::text_parts(cx, it);
+        // The owner's words: a quiet bubble on the trailing side, inline
+        // `[Image #N]` thumbnails right where placed, and any unreferenced
+        // pictures above it.
+        let (body, gallery, paths, pending) = parts::message::user_text_parts(cx, it);
         wrap = wrap.pt(10.0).pb(4.0);
         if let Some(g) = gallery {
             wrap = wrap.child(g.justify_end().key("user-imgs"));
@@ -1394,7 +1395,9 @@ fn item_row(cx: &Tcx, it: &TimelineItem) -> El {
                 .py(8.0)
                 .radius(cx.k.radius.lg)
                 .fill(cx.k.c.layer_02)
-                .child(parts::message::rich_text(cx, &it.id, &body));
+                .child(parts::message::rich_text_with_images(
+                    cx, &it.id, &body, &paths, pending,
+                ));
             if !cx.s.has_multiple_visible_tiles() {
                 bubble = bubble.max_w(620.0);
             }
@@ -1673,7 +1676,7 @@ fn changes_file_strip(s: &UiState, k: &Kit, files: &[FileDiff]) -> El {
             .role("button")
             .label(path.clone())
             .key(format!("f-pill-{fi}"))
-            .on_press_tx(move |s: &mut UiState, tx: &mut rune::Tx| {
+            .on_press(move |s: &mut UiState, tx: &mut rune::Tx| {
                 s.diff_active_file = idx;
                 if let Some(diff) = &mut s.diff {
                     diff.scroll_to_file(idx, tx);
@@ -1720,7 +1723,7 @@ fn diff_file_actions(s: &UiState, k: &Kit, file_idx: usize) -> El {
         .cursor(Cursor::Pointer)
         .role("button")
         .label("Copy path".to_string())
-        .on_press_tx(move |_: &mut UiState, tx: &mut rune::Tx| tx.copy(copy_path.clone()))
+        .on_press(move |_: &mut UiState, tx: &mut rune::Tx| tx.copy(copy_path.clone()))
         .key(format!("hdr-copy-{file_idx}"));
 
     let open_path = path.clone();

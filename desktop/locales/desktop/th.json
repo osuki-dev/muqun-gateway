@@ -1640,5 +1640,10 @@
   "Referenced files": "ไฟล์อ้างอิง",
   "Conversation context": "บริบทการสนทนา",
   "Open source session": "เปิดเซสชันต้นทาง",
-  "Modified": "แก้ไขแล้ว"
+  "Modified": "แก้ไขแล้ว",
+  "Beta": "Beta",
+  "Enable Beta": "Enable Beta",
+  "Disable Beta": "Disable Beta",
+  "Smart orchestration is currently in Beta and disabled by default. Enable it to orchestrate multi-agent planning, delegation, and independent review.": "Smart orchestration is currently in Beta and disabled by default. Enable it to orchestrate multi-agent planning, delegation, and independent review.",
+  "Starts on first use": "เริ่มนับเมื่อใช้งานครั้งแรก"
 }

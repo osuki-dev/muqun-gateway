@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use super::driver::{parse_login_status, NOT_SIGNED_IN};
-use super::{store, CursorDriver};
+use super::{store, GrokDriver};
 use crate::agents::adapters::memory_mirror::MemoryMirror;
 use crate::agents::domain::{AgentSessionStatus, ModelRef};
 use crate::agents::ports::agent::{AgentError, AgentPort};
@@ -247,11 +247,16 @@ fn a_terminal_chat_is_listed_by_its_first_prompt_and_read_as_a_timeline() {
 fn login_status_reads_only_an_explicit_answer() {
     for (output, expected) in [
         (
+            &b"\xe2\x9c\x93 Logged in as user@example.com\n"[..],
+            Some(true),
+        ),
+        (
             &b"{\n  \"status\": \"authenticated\",\n  \"isAuthenticated\": true\n}\n"[..],
             Some(true),
         ),
         (b"note\n{\"isAuthenticated\": false}", Some(false)),
-        (b"Not logged in\n", None),
+        (b"Not logged in\n", Some(false)),
+        (b"Error: Not signed in. Run `grok login`\n", Some(false)),
         (b"{\"status\":\"unknown\"}", None),
     ] {
         assert_eq!(parse_login_status(output), expected);
@@ -264,26 +269,23 @@ here = os.path.dirname(os.path.abspath(__file__))
 def send(v): print(json.dumps(v), flush=True)
 def log(v):
     with open(os.path.join(here, 'requests.jsonl'), 'a') as f: f.write(json.dumps(v) + '\n')
-if sys.argv[1:] == ['status', '--format', 'json']:
-    print(json.dumps({'status': 'x', 'isAuthenticated': not os.path.exists(os.path.join(here, 'signed-out'))}, indent=2))
+if sys.argv[1:] == ['whoami']:
+    if os.path.exists(os.path.join(here, 'signed-out')):
+        print('Not logged in')
+    else:
+        print('✓ Logged in as test@example.com')
     sys.exit(0)
-assert sys.argv[1:] == ['acp'], sys.argv
-models = [{'value': 'default[]', 'name': 'Auto'}, {'value': 'gpt-5.4-nano[reasoning=medium]', 'name': 'gpt-5.4-nano'}]
-config = {'modes': {'currentModeId': 'agent', 'availableModes': [{'id': 'agent', 'name': 'Agent'}]},
-          'models': {'currentModelId': 'default[]', 'availableModels': [{'modelId': m['value'], 'name': m['name']} for m in models]},
-          'configOptions': [{'id': 'mode', 'category': 'mode', 'type': 'select', 'currentValue': 'agent', 'options': [{'value': 'agent', 'name': 'Agent'}]},
-                            {'id': 'model', 'category': 'model', 'type': 'select', 'currentValue': 'default[]', 'options': models}]}
-authenticated = False
+assert sys.argv[1:] in (['agent', 'stdio'], ['--always-approve', 'agent', 'stdio']), sys.argv
+models = [{'value': 'default', 'name': 'Auto'}, {'value': 'grok-4.7', 'name': 'Grok 4.7'}]
+config = {'modes': {'currentModeId': 'default', 'availableModes': [{'id': 'default', 'name': 'Agent'}]},
+          'models': {'currentModelId': 'default', 'availableModels': [{'modelId': m['value'], 'name': m['name'], '_meta': {'totalContextTokens': 256000, 'reasoningEfforts': [{'id': 'low', 'value': 'low', 'label': 'Low', 'default': False}, {'id': 'high', 'value': 'high', 'label': 'High', 'default': True}], 'reasoningEffort': 'high'}} for m in models]},
+          'configOptions': [{'id': 'model', 'category': 'model', 'type': 'select', 'currentValue': 'default', 'options': models},
+                            {'id': 'reasoning_effort', 'category': 'reasoning_effort', 'type': 'select', 'currentValue': 'high', 'options': [{'value': 'low', 'name': 'Low'}, {'value': 'high', 'name': 'High'}]}]}
 for line in sys.stdin:
     m = json.loads(line); method = m.get('method'); rid = m.get('id'); p = m.get('params', {})
     log(m)
     if method == 'initialize':
-        send({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1, 'agentCapabilities': {'loadSession': True, 'promptCapabilities': {'image': True}, 'sessionCapabilities': {'list': {}}}, 'authMethods': [{'id': 'cursor_login', 'name': 'Cursor Login'}]}})
-    elif method == 'authenticate':
-        authenticated = True
-        send({'jsonrpc': '2.0', 'id': rid, 'result': {}})
-    elif not authenticated:
-        send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32000, 'message': 'Authentication required'}})
+        send({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1, 'agentCapabilities': {'loadSession': True, 'promptCapabilities': {'image': True}, 'sessionCapabilities': {'list': {}}}, 'authMethods': [{'id': 'cached_token', 'name': 'cached_token'}], '_meta': {'modelState': config['models'], 'availableCommands': [{'name': 'compact', 'description': 'Compress conversation history'}]}}})
     elif method == 'session/new':
         send({'jsonrpc': '2.0', 'id': rid, 'result': dict(config, sessionId='conv-live')})
     elif method == 'session/set_config_option':
@@ -296,22 +298,21 @@ for line in sys.stdin:
 "#;
 
 #[tokio::test]
-async fn signed_out_starts_no_child_and_choices_reach_cursor_with_muqun_tools() {
+async fn signed_out_starts_no_child_and_choices_reach_grok_with_muqun_tools() {
     use std::os::unix::fs::PermissionsExt;
     let root = scratch();
-    let binary = root.0.join("agent");
+    let binary = root.0.join("grok");
     std::fs::write(&binary, FAKE_AGENT).unwrap();
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let driver = CursorDriver::new(
+    let driver = GrokDriver::new(
         binary.to_string_lossy().into_owned(),
         root.0.to_string_lossy().into_owned(),
-        Arc::new(MemoryMirror::for_agent("cursor")),
+        Arc::new(MemoryMirror::for_agent("grok")),
         tokio::sync::broadcast::channel(256).0,
     );
     let muqun = json!([{"type":"http","name":"muqun","url":"http://127.0.0.1:1/mcp","headers":[]}]);
     driver.set_mcp_servers(muqun.clone());
 
-    // Signed out, `authenticate` would open a browser: nothing may start.
     std::fs::write(root.0.join("signed-out"), b"").unwrap();
     match driver.create_session(None, None, None).await {
         Err(AgentError::NotAvailable(message)) => assert_eq!(message, NOT_SIGNED_IN),
@@ -320,13 +321,21 @@ async fn signed_out_starts_no_child_and_choices_reach_cursor_with_muqun_tools() 
     assert!(!root.0.join("requests.jsonl").exists(), "no ACP child ran");
     std::fs::remove_file(root.0.join("signed-out")).unwrap();
 
-    let nano = ModelRef {
-        provider_id: "cursor".into(),
-        model_id: "gpt-5.4-nano[reasoning=medium]".into(),
-        variant: None,
+    // Cold pre-session global catalog works directly from `initialize`.
+    let cold = driver.available_catalog(None).await.unwrap();
+    assert_eq!(cold.models.len(), 2);
+    assert_eq!(cold.models[1].id, "grok-4.7");
+    assert_eq!(cold.models[1].limit, Some(json!({"context": 256000})));
+    assert_eq!(cold.commands.len(), 1);
+    let _ = std::fs::remove_file(root.0.join("requests.jsonl"));
+
+    let grok47 = ModelRef {
+        provider_id: "grok".into(),
+        model_id: "grok-4.7".into(),
+        variant: Some("low".into()),
     };
     let info = driver
-        .create_session(None, Some(&nano), None)
+        .create_session(None, Some(&grok47), None)
         .await
         .unwrap();
     let id = info.asid.0.clone();
@@ -339,7 +348,7 @@ async fn signed_out_starts_no_child_and_choices_reach_cursor_with_muqun_tools() 
         .iter()
         .map(|model| model.name.as_str())
         .collect();
-    assert_eq!(models, ["Auto", "gpt-5.4-nano"]);
+    assert_eq!(models, ["Auto", "Grok 4.7"]);
     driver
         .send_prompt(&id, "Reply with exactly PONG", &[], None)
         .await
@@ -360,41 +369,40 @@ async fn signed_out_starts_no_child_and_choices_reach_cursor_with_muqun_tools() 
     let methods: Vec<_> = requests
         .iter()
         .filter_map(|r| r["method"].as_str())
-        .take(3)
+        .take(2)
         .collect();
-    assert_eq!(methods, ["initialize", "authenticate", "session/new"]);
+    assert_eq!(methods, ["initialize", "session/new"]);
     let of = |method: &str| -> Vec<&Value> {
         requests.iter().filter(|r| r["method"] == method).collect()
     };
     assert_eq!(of("session/new")[0]["params"]["mcpServers"], muqun);
+    assert!(of("session/set_config_option")
+        .iter()
+        .any(|r| { r["params"]["configId"] == "model" && r["params"]["value"] == "grok-4.7" }));
     assert!(of("session/set_config_option").iter().any(|r| {
-        r["params"]["configId"] == "model"
-            && r["params"]["value"] == "gpt-5.4-nano[reasoning=medium]"
+        r["params"]["configId"] == "reasoning_effort" && r["params"]["value"] == "low"
     }));
     assert_eq!(of("session/prompt").len(), 1);
     driver.shutdown().await;
 }
 
-/// Real turns through `agent acp` on Cursor's included Auto model: a turn,
-/// verified idle retirement, an offline listing, then a reload and a second
-/// turn that remembers the first. Needs a signed-in Cursor CLI on PATH and
-/// `CURSOR_ACP_TEST_WORKSPACE` (a throwaway repository).
+/// Real turns through `grok agent stdio` on Grok Build's Auto model.
 #[tokio::test]
-#[ignore = "runs real Cursor turns (Auto model)"]
+#[ignore = "runs real Grok Build turns (Auto model)"]
 async fn real_turn_retires_lists_and_reloads() {
     use crate::agents::domain::{AgentPart, RuntimeReason, SessionQuery};
-    let cwd = std::env::var("CURSOR_ACP_TEST_WORKSPACE").expect("workspace");
-    let binary = crate::agents::tasks::find_on_path("agent").expect("agent");
-    let driver = CursorDriver::new(
+    let cwd = std::env::var("GROK_ACP_TEST_WORKSPACE").expect("workspace");
+    let binary = crate::agents::tasks::find_on_path("grok").expect("grok");
+    let driver = GrokDriver::new(
         binary.to_string_lossy().into_owned(),
         cwd.clone(),
-        Arc::new(MemoryMirror::for_agent("cursor")),
+        Arc::new(MemoryMirror::for_agent("grok")),
         tokio::sync::broadcast::channel(1024).0,
     );
     driver.set_idle_timeout(Duration::from_secs(1));
     let auto = ModelRef {
-        provider_id: "cursor".into(),
-        model_id: "default[]".into(),
+        provider_id: "grok".into(),
+        model_id: "default".into(),
         variant: None,
     };
     let info = driver
@@ -402,7 +410,7 @@ async fn real_turn_retires_lists_and_reloads() {
         .await
         .unwrap();
     let id = info.asid.0.clone();
-    let idle = |driver: Arc<CursorDriver>, id: String| async move {
+    let idle = |driver: Arc<GrokDriver>, id: String| async move {
         tokio::time::timeout(Duration::from_secs(180), async {
             loop {
                 let info = driver.get_session(&id).await.unwrap();

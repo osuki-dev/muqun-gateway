@@ -240,7 +240,7 @@ pub fn view(cx: &Tcx, key: &str, start: usize, end: usize) -> El {
             .role("button")
             .label(words)
             .help(cx.t("Show the first failed call"))
-            .on_press_tx(move |s: &mut UiState, tx: &mut rune::Tx| {
+            .on_press(move |s: &mut UiState, tx: &mut rune::Tx| {
                 s.reveal_in_group(&asid, &group, &id, tx)
             }),
         );
@@ -311,7 +311,7 @@ pub fn view(cx: &Tcx, key: &str, start: usize, end: usize) -> El {
         )
         .help(phrases(cx, &summary).join(" · "))
         .expanded(open)
-        .on_press_tx(move |s: &mut UiState, tx: &mut rune::Tx| s.toggle_group(&asid, &toggle, tx));
+        .on_press(move |s: &mut UiState, tx: &mut rune::Tx| s.toggle_group(&asid, &toggle, tx));
     let mut block = col()
         .key(format!("group-{key}"))
         .w_full()
@@ -446,7 +446,7 @@ pub fn view_server_group(
             .role("button")
             .label(words)
             .help(cx.t("Show the first failed call"))
-            .on_press_tx(move |s: &mut UiState, tx: &mut rune::Tx| {
+            .on_press(move |s: &mut UiState, tx: &mut rune::Tx| {
                 s.reveal_in_group(&asid, &gid, &first_id, tx)
             }),
         );
@@ -513,7 +513,7 @@ pub fn view_server_group(
         )
         .help(help)
         .expanded(open)
-        .on_press_tx(move |s: &mut UiState, tx: &mut rune::Tx| s.toggle_group(&asid, &toggle, tx));
+        .on_press(move |s: &mut UiState, tx: &mut rune::Tx| s.toggle_group(&asid, &toggle, tx));
     let mut block = col()
         .key(format!("group-{key}"))
         .w_full()

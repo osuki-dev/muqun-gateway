@@ -246,6 +246,74 @@ pub enum OpenMenu {
     },
 }
 
+/// Pull/Merge Request summary matched to a session's checked-out branch.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedPrSummary {
+    pub number: u64,
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub draft: bool,
+}
+
+impl ResolvedPrSummary {
+    pub fn from_row(pr: &crate::hub::GitPrRow) -> Self {
+        Self {
+            number: pr.number,
+            url: pr.url.clone(),
+            state: Some(pr.state.clone()),
+            title: (!pr.title.is_empty()).then(|| pr.title.clone()),
+            draft: pr.draft,
+        }
+    }
+}
+
+/// Standardized Git + worktree + PR state for a session's checkout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSessionGit {
+    pub repo_root: Option<String>,
+    pub repo_name: Option<String>,
+    pub branch: Option<String>,
+    pub sha: Option<String>,
+    pub worktree: Option<String>,
+    pub is_worktree: bool,
+    pub upstream: Option<String>,
+    pub ahead: i64,
+    pub behind: i64,
+    pub detached: bool,
+    pub changed_files: usize,
+    pub remote_url: Option<String>,
+    pub host: Option<String>,
+    pub pull_request: Option<ResolvedPrSummary>,
+}
+
+impl ResolvedSessionGit {
+    /// Human-readable branch or detached HEAD label, appending `(wt)` when the
+    /// session runs inside a linked worktree whose folder differs from the branch.
+    pub fn display_branch(&self) -> String {
+        let base = if let Some(ref b) = self.branch {
+            b.clone()
+        } else if let Some(ref sha) = self.sha {
+            sha.chars().take(7).collect()
+        } else {
+            "HEAD".to_owned()
+        };
+        if self.is_worktree {
+            match self.worktree.as_deref() {
+                Some(wt) if !wt.is_empty() && !base.ends_with(wt) && wt != base => {
+                    format!("{base} ({wt})")
+                }
+                _ => format!("{base} (wt)"),
+            }
+        } else {
+            base
+        }
+    }
+}
+
 /// The view state of one open session: what the timeline and composer read.
 /// The focused session's slot lives in [`UiState`]'s own fields (so the
 /// composer keeps reading `s.draft` …); every other
@@ -646,6 +714,8 @@ pub struct UiState {
     pub deferred_attachments: HashMap<(String, Option<String>), Vec<StagedFile>>,
     pub pending_file_targets: HashMap<u64, (String, Option<String>)>,
     pub pending_image_uploads: std::collections::HashSet<u64>,
+    /// Immediate local preview paths for in-flight image attachments keyed by `draft_token`.
+    pub pending_image_previews: HashMap<u64, PathBuf>,
     pub pending_submit: Option<(u64, Slot)>,
     /// Submitted draft text and dropped skill args for non-echoed submits (`/` & `$`),
     /// so we only clear matching drafts and toast `"Skill started"` after acceptance.
@@ -685,6 +755,9 @@ pub struct UiState {
     pub worktrees: Vec<WorktreeRow>,
     /// Per-session Developer Git Workbench state, keyed by `asid`.
     pub git_panels: HashMap<String, git_panel::GitPanelState>,
+    /// Repository PR index keyed by `(repo_key, head_branch)` so every session
+    /// row and composer on a PR branch resolves its `#PRID` badge immediately.
+    pub repo_prs: HashMap<(String, String), crate::hub::GitPrRow>,
     /// First-class Activity (Queue + Tree + capability-gated extras) panel state.
     pub activity_panel: activity_panel::ActivityPanelState,
     /// Guards against stale in-flight `Update::Shells` after switching sessions/computers.
@@ -1006,6 +1079,7 @@ impl UiState {
             deferred_attachments: Default::default(),
             pending_file_targets: Default::default(),
             pending_image_uploads: Default::default(),
+            pending_image_previews: HashMap::new(),
             pending_submit: None,
             pending_submit_detail: None,
             echoes: HashMap::new(),
@@ -1028,6 +1102,7 @@ impl UiState {
             shells: Vec::new(),
             worktrees: Vec::new(),
             git_panels: HashMap::new(),
+            repo_prs: HashMap::new(),
             activity_panel: activity_panel::ActivityPanelState::default(),
             inspector_shells_expect: true,
             inspector_worktrees_expect: true,
@@ -2392,10 +2467,13 @@ impl UiState {
         composer::restore_attachments(self);
         self.edit(ConfigEdit::CurrentComputer(id.clone()));
         self.agent_inputs.clear();
+        self.agent_settings = Default::default();
+        self.agent_config = Default::default();
         self.mcp_hub.reset_for_switch();
         self.gateway_update = crate::platform::update::GatewayStatus::Idle;
-        if self.mode == Mode::Settings && self.settings_tab == SettingsTab::McpHub {
-            self.refresh_mcp_upstreams();
+        if self.mode == Mode::Settings {
+            let tab = self.settings_tab;
+            settings::open(self, tab);
         }
         self.agent_errors.clear();
         self.pairing_offer = None;
@@ -2725,8 +2803,7 @@ impl UiState {
 
     pub fn open_notification(&mut self, key: &str) {
         if key == "desktop-update" {
-            self.go(Mode::Settings);
-            settings::open(self, SettingsTab::About);
+            self.open_settings(SettingsTab::About);
             return;
         }
         if let Some(target) = key.strip_prefix("plugin:") {
@@ -2741,8 +2818,7 @@ impl UiState {
             .strip_prefix("diagnostics:")
             .and_then(|s| uuid::Uuid::parse_str(s).ok())
         {
-            self.go(Mode::Settings);
-            self.settings_tab = SettingsTab::Diagnostics;
+            self.open_settings(SettingsTab::Diagnostics);
             self.diagnostic_filter = Default::default();
             self.diagnostic_filter.selected = Some(id);
             return;
@@ -3300,11 +3376,28 @@ impl UiState {
                 ));
             }
             Mode::Settings => {
-                self.refresh_account_limits(false);
-                self.send(Command::ThemeRefresh);
-                self.send(Command::ScanStorage);
+                let tab = self.settings_tab;
+                settings::open(self, tab);
+                if tab != SettingsTab::Agents {
+                    self.refresh_account_limits(false);
+                }
+                if tab != SettingsTab::Themes {
+                    self.send(Command::ThemeRefresh);
+                }
+                if tab != SettingsTab::Storage {
+                    self.send(Command::ScanStorage);
+                }
             }
             _ => {}
+        }
+    }
+
+    pub fn open_settings(&mut self, tab: SettingsTab) {
+        self.settings_tab = tab;
+        if self.mode == Mode::Settings {
+            settings::open(self, tab);
+        } else {
+            self.go(Mode::Settings);
         }
     }
 
@@ -3510,6 +3603,243 @@ impl UiState {
                 });
         entry.target_asid = Some(asid.to_string());
         entry
+    }
+
+    pub(crate) fn index_repo_prs(&mut self, asid: &str, page: &crate::hub::GitPrsPage) {
+        if !page.supported {
+            return;
+        }
+        let mut repo_keys = Vec::new();
+        if let Some(ref url) = page.repo_url {
+            if !url.is_empty() {
+                repo_keys.push(url.clone());
+            }
+        }
+        if let Some(ov) = self.git_panels.get(asid).and_then(|p| p.overview.as_ref()) {
+            if let Some(ref url) = ov.remote_url {
+                if !url.is_empty() && !repo_keys.contains(url) {
+                    repo_keys.push(url.clone());
+                }
+            }
+            if let Some(ref top) = ov.toplevel {
+                if !top.is_empty() && !repo_keys.contains(top) {
+                    repo_keys.push(top.clone());
+                }
+            }
+        }
+        if let Some(info) = self.session_by_id(asid) {
+            if let Some(ref git) = info.git_info {
+                if let Some(ref url) = git.origin_url {
+                    if !url.is_empty() && !repo_keys.contains(url) {
+                        repo_keys.push(url.clone());
+                    }
+                }
+                if let Some(ref root) = git.repo_root {
+                    if !root.is_empty() && !repo_keys.contains(root) {
+                        repo_keys.push(root.clone());
+                    }
+                }
+            }
+            if let Some(ref dir) = info.directory {
+                if !dir.is_empty() && !repo_keys.contains(dir) {
+                    repo_keys.push(dir.clone());
+                }
+            }
+        }
+        for key in repo_keys {
+            for pr in &page.items {
+                if pr.head_branch.is_empty() {
+                    continue;
+                }
+                let entry_key = (key.clone(), pr.head_branch.clone());
+                let replace = self
+                    .repo_prs
+                    .get(&entry_key)
+                    .is_none_or(|prev| prev.state != "open" || pr.state == "open");
+                if replace {
+                    self.repo_prs.insert(entry_key, pr.clone());
+                }
+            }
+        }
+    }
+
+    /// Standardized Git + worktree + PR context for a session, or `None` when
+    /// the session's folder is not inside a Git repository.
+    pub fn session_git(
+        &self,
+        computer: &str,
+        info: &AgentSessionInfo,
+    ) -> Option<ResolvedSessionGit> {
+        let asid = info.asid.0.as_str();
+        let panel = self.git_panels.get(asid);
+        let overview = panel.and_then(|p| p.overview.as_ref());
+        if let Some(ov) = overview {
+            if !ov.is_repo {
+                return None;
+            }
+        }
+
+        let local_inspected = if info.git_info.is_none() && !Self::is_remote_computer_id(computer) {
+            info.directory
+                .as_deref()
+                .filter(|d| std::path::Path::new(d).exists())
+                .and_then(muqun_gateway::agents::domain::session::inspect_session_git_info)
+        } else {
+            None
+        };
+        let git_info = info.git_info.as_ref().or(local_inspected.as_ref());
+        let branch_cache = info
+            .directory
+            .as_deref()
+            .and_then(|d| self.branches.get(d))
+            .filter(|b| b.current.is_some());
+
+        let is_repo = overview.is_some_and(|ov| ov.is_repo)
+            || git_info.is_some_and(|g| {
+                g.repo_root.is_some() || g.branch.is_some() || g.sha.is_some() || g.detached
+            })
+            || branch_cache.is_some();
+        if !is_repo {
+            return None;
+        }
+
+        let repo_root = overview
+            .and_then(|ov| ov.toplevel.clone())
+            .or_else(|| git_info.and_then(|g| g.repo_root.clone()))
+            .or_else(|| info.directory.clone());
+        let repo_name = git_info
+            .and_then(|g| g.repo_name.clone())
+            .or_else(|| {
+                repo_root
+                    .as_deref()
+                    .and_then(|p| std::path::Path::new(p).file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .filter(|n| !n.is_empty());
+        let is_worktree = git_info.is_some_and(|g| g.is_worktree);
+        let worktree = git_info.and_then(|g| g.worktree.clone());
+        let detached = overview
+            .map(|ov| ov.detached)
+            .or_else(|| git_info.map(|g| g.detached))
+            .unwrap_or(false);
+        let branch = overview
+            .and_then(|ov| ov.branch.clone())
+            .or_else(|| branch_cache.and_then(|b| b.current.clone()))
+            .or_else(|| git_info.and_then(|g| g.branch.clone()))
+            .filter(|b| !b.is_empty());
+        let sha = overview
+            .and_then(|ov| ov.head.clone())
+            .or_else(|| git_info.and_then(|g| g.sha.clone()))
+            .filter(|s| !s.is_empty());
+        let upstream = overview.and_then(|ov| ov.upstream.clone());
+        let ahead = overview.map_or(0, |ov| ov.ahead);
+        let behind = overview.map_or(0, |ov| ov.behind);
+        let changed_files = overview.map_or(0, |ov| ov.changed_files);
+        let remote_url = overview
+            .and_then(|ov| ov.remote_url.clone())
+            .or_else(|| branch_cache.and_then(|b| b.remote_url.clone()))
+            .or_else(|| git_info.and_then(|g| g.origin_url.clone()))
+            .filter(|u| !u.is_empty());
+        let host = overview
+            .and_then(|ov| ov.remote_host.clone())
+            .or_else(|| git_info.and_then(|g| g.host.clone()))
+            .or_else(|| {
+                remote_url.as_deref().map(|u| {
+                    match crate::model::compose::GitRemoteHost::detect(u) {
+                        crate::model::compose::GitRemoteHost::GitHub => "github",
+                        crate::model::compose::GitRemoteHost::GitLab => "gitlab",
+                        crate::model::compose::GitRemoteHost::Gitea => "gitea",
+                        crate::model::compose::GitRemoteHost::Bitbucket => "bitbucket",
+                        crate::model::compose::GitRemoteHost::Remote => "remote",
+                    }
+                    .to_owned()
+                })
+            });
+
+        let pull_request = branch.as_deref().and_then(|br| {
+            if let Some(p) = panel {
+                if let Some(pr) = p
+                    .prs
+                    .iter()
+                    .find(|pr| pr.head_branch == br && pr.state == "open")
+                    .or_else(|| p.prs.iter().find(|pr| pr.head_branch == br))
+                {
+                    return Some(ResolvedPrSummary::from_row(pr));
+                }
+            }
+            for key in [
+                remote_url.as_deref(),
+                repo_root.as_deref(),
+                info.directory.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(pr) = self.repo_prs.get(&(key.to_owned(), br.to_owned())) {
+                    return Some(ResolvedPrSummary::from_row(pr));
+                }
+            }
+            if let Some(g) = git_info {
+                if let Some(number) = g.pr_number {
+                    let url = g.pr_url.clone().or_else(|| {
+                        remote_url.as_deref().map(|u| {
+                            crate::model::compose::GitRemoteHost::detect(u).pr_detail_url(u, number)
+                        })
+                    })?;
+                    return Some(ResolvedPrSummary {
+                        number,
+                        url,
+                        state: g.pr_state.clone(),
+                        title: None,
+                        draft: g.pr_state.as_deref() == Some("draft"),
+                    });
+                }
+            }
+            if let (Some(number), Some(url_base)) = (
+                muqun_gateway::platform::git_prs::pr_number_from_branch_name(br),
+                remote_url.as_deref(),
+            ) {
+                let url = crate::model::compose::GitRemoteHost::detect(url_base)
+                    .pr_detail_url(url_base, number);
+                return Some(ResolvedPrSummary {
+                    number,
+                    url,
+                    state: None,
+                    title: None,
+                    draft: false,
+                });
+            }
+            None
+        });
+
+        Some(ResolvedSessionGit {
+            repo_root,
+            repo_name,
+            branch,
+            sha,
+            worktree,
+            is_worktree,
+            upstream,
+            ahead,
+            behind,
+            detached,
+            changed_files,
+            remote_url,
+            host,
+            pull_request,
+        })
+    }
+
+    pub fn session_git_by_id(&self, asid: &str) -> Option<ResolvedSessionGit> {
+        let info = self.session_by_id(asid)?;
+        let comp = self
+            .computer_of_session(asid)
+            .unwrap_or_else(|| self.current_computer().to_owned());
+        self.session_git(&comp, info)
+    }
+
+    pub fn is_session_git_repo(&self, asid: &str) -> bool {
+        self.session_git_by_id(asid).is_some()
     }
 
     pub fn active_tile_inline_panel(&self) -> Option<TileInlinePanel> {
@@ -3867,26 +4197,288 @@ impl UiState {
     }
 
     pub fn toggle_git_panel(&mut self) {
+        self.open_git_window_for(None);
+    }
+
+    /// Default spacious floating window rectangle for Git / `lazygit`.
+    fn git_floating_rect(i: usize, stage: [f32; 2]) -> [f32; 4] {
+        let sw = if stage[0] > 100.0 { stage[0] } else { 1120.0 };
+        let sh = if stage[1] > 100.0 { stage[1] } else { 760.0 };
+        let w = (sw * 0.74).clamp(520.0, (sw - 40.0).max(520.0));
+        let h = (sh * 0.78).clamp(380.0, (sh - 40.0).max(380.0));
+        let step = (i % 4) as f32 * 24.0;
+        let x = (((sw - w) * 0.5) + step).clamp(16.0, (sw - w - 16.0).max(16.0));
+        let y = (((sh - h) * 0.5) + step).clamp(16.0, (sh - h - 16.0).max(16.0));
+        [x, y, w, h]
+    }
+
+    /// Repository label for tile `i` when it hosts a dedicated `lazygit` tab.
+    pub fn lazygit_tile_repo_label(&self, tile_idx: usize) -> Option<String> {
+        let tile = self.tiles.get(tile_idx)?;
+        if !tile.is_terminal() {
+            return None;
+        }
+        let tab_idx = tile.term_tab.unwrap_or(self.term.active_tab);
+        let tab = self.term.tabs.get(tab_idx)?;
+        let (_, cwd) = self.term.lazygit_tabs.get(&tab.id)?;
+        let name = cwd
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| cwd.display().to_string());
+        Some(name)
+    }
+
+    fn find_lazygit_tile(
+        &self,
+        remote_computer: Option<&str>,
+        cwd: &std::path::Path,
+    ) -> Option<(usize, usize)> {
+        for (tile_idx, tile) in self.tiles.iter().enumerate() {
+            if !tile.is_terminal() {
+                continue;
+            }
+            let tab_idx = tile.term_tab.unwrap_or(self.term.active_tab);
+            let Some(tab) = self.term.tabs.get(tab_idx) else {
+                continue;
+            };
+            if let Some((comp, tab_cwd)) = self.term.lazygit_tabs.get(&tab.id) {
+                if comp.as_deref() == remote_computer && tab_cwd == cwd {
+                    return Some((tile_idx, tab_idx));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn is_git_window_open_for(&self, target_asid: Option<&str>) -> bool {
+        let asid = target_asid.or(self.selected.as_deref());
+        if let Some(asid) = asid {
+            if let Some(git) = self.session_git_by_id(asid) {
+                let comp = self
+                    .computer_of_session(asid)
+                    .unwrap_or_else(|| self.current_computer().to_owned());
+                let remote = Self::is_remote_computer_id(&comp).then_some(comp);
+                if let Some(root) = git.repo_root.as_deref() {
+                    if self
+                        .find_lazygit_tile(remote.as_deref(), std::path::Path::new(root))
+                        .is_some()
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        self.tile_of_plugin("git").is_some()
+    }
+
+    /// Resolve `(remote_computer, repo_root)` for `target_asid` (or the active
+    /// session / Home folder) when it points inside a Git repository.
+    fn resolve_git_window_target(
+        &self,
+        target_asid: Option<&str>,
+    ) -> Option<(Option<String>, PathBuf)> {
+        if let Some(asid) = target_asid.or(self.selected.as_deref()) {
+            let git = self.session_git_by_id(asid)?;
+            let comp = self
+                .computer_of_session(asid)
+                .unwrap_or_else(|| self.current_computer().to_owned());
+            let remote = Self::is_remote_computer_id(&comp).then_some(comp);
+            let root = git
+                .repo_root
+                .or_else(|| self.session_by_id(asid).and_then(|i| i.directory.clone()))?;
+            return Some((remote, PathBuf::from(root)));
+        }
+        let cwd = self.start_cwd.text.trim();
+        let candidate = if cwd.is_empty() {
+            self.terminal_cwd()
+        } else {
+            PathBuf::from(cwd)
+        };
+        let comp = self.current_computer().to_owned();
+        if Self::is_remote_computer_id(&comp) {
+            self.branches
+                .get(&candidate.display().to_string())
+                .filter(|b| b.current.is_some())
+                .map(|_| (Some(comp), candidate))
+        } else {
+            muqun_gateway::agents::domain::session::inspect_session_git_info(
+                &candidate.to_string_lossy(),
+            )
+            .map(|g| {
+                let root = g
+                    .repo_root
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| candidate.clone());
+                (None, root)
+            })
+        }
+    }
+
+    /// Open (or toggle/focus) a unified floating Git window (`popped = true`
+    /// with `•••  ✕` header controls). Launches `lazygit` inside the floating
+    /// window when installed on the target host; falls back to the built-in Git
+    /// Workbench floating window when `lazygit` is not installed.
+    pub fn open_git_window_for(&mut self, target_asid: Option<&str>) {
         if !crate::plugin::is_enabled("git", &self.cfg.plugins_disabled) {
             return;
         }
-        if self.selected.is_some() {
-            if self.mode != Mode::Session {
-                self.go(Mode::Session);
-            }
-            if self.tiles.is_empty() {
-                self.tiles.push(Tile::default());
-                self.focus = 0;
-            }
-            self.toggle_tile_inline_panel(self.focus, TileInlinePanel::Git);
-        } else if self.right_open
-            && self.active_plugin_drawer.as_deref() == Some("git")
-            && !self.term.open
+        let Some((remote_computer, repo_cwd)) = self.resolve_git_window_target(target_asid) else {
+            return;
+        };
+
+        // 1. Toggle or focus an already-open `lazygit` floating window for this repo.
+        if let Some((tile_idx, tab_idx)) =
+            self.find_lazygit_tile(remote_computer.as_deref(), &repo_cwd)
         {
-            self.close_plugin_drawer();
-        } else {
-            self.open_plugin_drawer("git");
+            if self.mode == Mode::Session && self.focus == tile_idx {
+                self.term_close_tab(tab_idx);
+            } else {
+                self.release_plugin_page();
+                self.mode = Mode::Session;
+                if !self.tiles.get(tile_idx).is_some_and(|t| t.popped) {
+                    self.toggle_tile_pop_at(tile_idx);
+                }
+                self.focus_tile(tile_idx);
+                self.focus_terminal();
+            }
+            return;
         }
+
+        // 2. Check whether `lazygit` is installed on the target host.
+        let lazygit_cmd = match remote_computer.as_deref() {
+            None => muqun_gateway::agents::tasks::find_on_path("lazygit")
+                .map(|exe| format!("exec {}\n", terminal_panel::shell_quote_path(&exe))),
+            Some(comp) => {
+                let known_installed = comp == self.current_computer()
+                    && self
+                        .agent_settings
+                        .loaded
+                        .as_ref()
+                        .and_then(|s| s.has_lazygit)
+                        == Some(true);
+                known_installed.then(|| "exec lazygit\n".to_owned())
+            }
+        };
+
+        if let Some(cmd) = lazygit_cmd {
+            self.open_lazygit_floating_tile(remote_computer, repo_cwd, cmd);
+            return;
+        }
+
+        // 3. Fallback when `lazygit` is not installed: toggle or open the
+        //    built-in Git Workbench as a unified floating window (`•••  ✕`).
+        if let Some(i) = self.tile_of_plugin("git") {
+            if self.mode == Mode::Session && self.focus == i && self.tiles[i].popped {
+                self.close_tile(i);
+                return;
+            }
+        }
+        if let Some(asid) = target_asid
+            .map(str::to_owned)
+            .or_else(|| self.selected.clone())
+        {
+            self.refresh_git_panel_for(&asid, false);
+        }
+        self.open_plugin_float("git");
+        if let Some(i) = self.tile_of_plugin("git") {
+            self.tiles[i].floating_rect = Some(Self::git_floating_rect(i, self.tile_grid));
+            self.persist_tiles();
+        }
+    }
+
+    fn open_lazygit_floating_tile(
+        &mut self,
+        remote_computer: Option<String>,
+        repo_cwd: PathBuf,
+        command: String,
+    ) {
+        self.release_plugin_page();
+        // Ensure a background tile exists so the new `lazygit` tile pops over it.
+        if !self.in_split() {
+            let current = self.selected.clone();
+            let current_comp = current.as_ref().map(|_| self.active_session_computer());
+            if self.tiles.is_empty() {
+                self.tiles.push(Tile {
+                    content: match &current {
+                        Some(asid) => TileContent::Session(asid.clone()),
+                        None => TileContent::Empty,
+                    },
+                    asid: current,
+                    computer: current_comp,
+                    ..Tile::default()
+                });
+            } else if let (Some(asid), Some(comp)) = (current, current_comp) {
+                self.tiles[0].set_session_on(comp, asid);
+            }
+            self.focus = 0;
+            self.tile_tree = crate::config::TileNode::Leaf(0);
+        }
+
+        let at = if self.tiles.len() == 1 && self.tiles[0].is_empty() && self.selected.is_none() {
+            self.add_tile()
+        } else {
+            match self.tiles.iter().position(|t| t.is_empty()) {
+                Some(empty) => empty,
+                None if self.tiles.len() < MAX_TILES => self.add_tile(),
+                None => {
+                    self.toast(
+                        "Workspace is full",
+                        Some("Close a pane before opening lazygit.".into()),
+                    );
+                    return;
+                }
+            }
+        };
+
+        // Preserve any existing terminal tile's bound tab before creating the dedicated lazygit tab.
+        let prev_term_bindings: Vec<(usize, Option<usize>)> = self
+            .tiles
+            .iter()
+            .enumerate()
+            .filter(|(idx, t)| *idx != at && t.is_terminal())
+            .map(|(idx, t)| (idx, t.term_tab.or(Some(self.term.active_tab))))
+            .collect();
+
+        self.ensure_term_tabs_seeded(false);
+        if let Some(cur) = self.term.tabs.get_mut(self.term.active_tab) {
+            cur.session = self.term.session.clone();
+            cur.frame = self.term.frame.clone();
+        }
+        let tab_id = self.term.next_tab_id;
+        self.term.next_tab_id += 1;
+        if let Some(ref comp) = remote_computer {
+            self.term.remote_tabs.insert(tab_id, comp.clone());
+        }
+        self.term
+            .lazygit_tabs
+            .insert(tab_id, (remote_computer.clone(), repo_cwd.clone()));
+        self.term.tabs.push(terminal_panel::TermTab {
+            id: tab_id,
+            session: None,
+            frame: None,
+            cwd: repo_cwd.clone(),
+            title: Some("lazygit".into()),
+            pending_command: Some(command),
+        });
+        let lazygit_tab_idx = self.term.tabs.len() - 1;
+        self.term.active_tab = lazygit_tab_idx;
+        self.term.session = None;
+        self.term.frame = None;
+
+        for (idx, bound) in prev_term_bindings {
+            if let Some(t) = self.tiles.get_mut(idx) {
+                t.term_tab = bound;
+            }
+        }
+
+        self.tiles[at].set_terminal_tab(lazygit_tab_idx);
+        self.tiles[at].popped = true;
+        self.tiles[at].floating_rect = Some(Self::git_floating_rect(at, self.tile_grid));
+        self.mode = Mode::Session;
+        self.focus_tile(at);
+        self.focus_terminal();
+        self.start_terminal_on(remote_computer, repo_cwd);
+        self.persist_tiles();
     }
 
     pub fn open_activity_panel(&mut self) {
@@ -4667,6 +5259,20 @@ impl UiState {
         if let TileContent::Custom { id, kind, .. } = &gone.content {
             self.release_plugin_view(kind, id);
         }
+        let orphan_lazygit_tab = if gone.is_terminal() {
+            gone.term_tab.filter(|&tab_idx| {
+                self.term
+                    .tabs
+                    .get(tab_idx)
+                    .is_some_and(|t| self.term.lazygit_tabs.contains_key(&t.id))
+                    && !self
+                        .tiles
+                        .iter()
+                        .any(|t| t.is_terminal() && t.term_tab == Some(tab_idx))
+            })
+        } else {
+            None
+        };
         self.tile_tree = dwindle::remove(self.tile_layout_of(self.tiles.len() + 1), i)
             .unwrap_or(crate::config::TileNode::Leaf(0));
         if self.focus > i {
@@ -4732,6 +5338,8 @@ impl UiState {
                 } else if let TileContent::Custom { kind, .. } = tile.content {
                     self.plugin_page_origin = None;
                     self.open_plugin_page(&kind);
+                } else if self.selected.is_none() {
+                    self.mode = Mode::Home;
                 }
             } else if self.selected.is_none() {
                 self.mode = Mode::Home;
@@ -4741,6 +5349,9 @@ impl UiState {
         self.menu = None;
         self.sync_watch();
         self.persist_tiles();
+        if let Some(tab_idx) = orphan_lazygit_tab {
+            self.term_close_tab(tab_idx);
+        }
     }
 
     /// The kept tree if it tiles `n` panes, else the spiral of `n`.
@@ -5299,7 +5910,10 @@ impl UiState {
                     orchestration::poll_active_gateway_runs(self, true);
                 }
                 Update::TasksFailed(why) => self.tasks_view.error = Some(why),
-                Update::AgentSettingsLoaded(result) => self.agent_settings.apply_loaded(result),
+                Update::AgentSettingsLoaded(result) => {
+                    self.agent_settings.apply_loaded(result);
+                    self.reconcile_start_agent();
+                }
                 Update::AgentSettingWritten { kind, result } => {
                     self.agent_settings.apply_written(kind, result)
                 }
@@ -5407,6 +6021,9 @@ impl UiState {
                     append,
                     result,
                 } => {
+                    if let Ok(ref page) = result {
+                        self.index_repo_prs(&asid, page);
+                    }
                     self.git_panel_mut(&asid)
                         .apply_prs(&asid, &state, &author, append, result);
                 }
@@ -5740,11 +6357,87 @@ impl UiState {
         }
     }
 
+    pub fn is_agent_hidden_in_picker(&self, agent: &AgentDiscoveryInfo) -> bool {
+        let Some(settings) = self.agent_settings.loaded.as_ref() else {
+            return false;
+        };
+        settings
+            .agents
+            .iter()
+            .find(|entry| entry.id == agent.id || entry.kind == agent.kind)
+            .is_some_and(|entry| entry.visibility.as_deref() == Some("hidden"))
+    }
+
+    fn preferred_visible_start_agent(&self) -> Option<String> {
+        let mut usable: Vec<_> = agents::by_standing(&self.agents)
+            .into_iter()
+            .filter(|(_, st)| *st == agents::Standing::Usable)
+            .map(|(a, _)| a)
+            .collect();
+        let used = |id: &str| self.sessions.iter().filter(|i| i.agent_id == id).count();
+        usable.sort_by_key(|a| std::cmp::Reverse(used(&a.id)));
+        usable
+            .iter()
+            .find(|a| !self.is_agent_hidden_in_picker(a))
+            .or_else(|| usable.first())
+            .or_else(|| {
+                self.agents
+                    .iter()
+                    .find(|a| a.enabled && !self.is_agent_hidden_in_picker(a))
+            })
+            .or_else(|| self.agents.iter().find(|a| a.enabled))
+            .or_else(|| self.agents.first())
+            .map(|a| a.id.clone())
+    }
+
+    pub(crate) fn reconcile_start_agent(&mut self) {
+        let current = self.agents.iter().find(|a| a.id == self.start_agent);
+        let hidden = current.is_some_and(|a| self.is_agent_hidden_in_picker(a));
+        let has_visible_alternative = self.agents.iter().any(|a| {
+            agents::Standing::of(a) == agents::Standing::Usable
+                && !self.is_agent_hidden_in_picker(a)
+        });
+        if current.is_some() && !(hidden && has_visible_alternative) {
+            return;
+        }
+        let Some(next) = self.preferred_visible_start_agent() else {
+            return;
+        };
+        if next == self.start_agent {
+            return;
+        }
+        self.start_agent = next;
+        self.start_agent_explicit = false;
+        self.start_model = None;
+        self.start_model_explicit = false;
+        self.start_mode = None;
+        self.start_catalog = None;
+        self.start_catalog_request = 0;
+        self.start_catalog_failed = false;
+        if !self.start_agent.is_empty() {
+            self.send(Command::LoadProjects {
+                agent: self.start_agent.clone(),
+            });
+            self.refresh_start_catalog();
+        }
+    }
+
     fn on_agents(&mut self, agents: Vec<AgentDiscoveryInfo>) {
         self.status = format!("{} agent(s) discovered", agents.len());
-        let usable = |a: &AgentDiscoveryInfo| a.enabled;
-        let known = agents.iter().any(|a| a.id == self.start_agent);
-        if !known {
+        let first = !self.agents_seen;
+        self.agents_seen = true;
+        self.agents = agents;
+        let known = self.agents.iter().any(|a| a.id == self.start_agent);
+        let current_hidden = self
+            .agents
+            .iter()
+            .find(|a| a.id == self.start_agent)
+            .is_some_and(|a| self.is_agent_hidden_in_picker(a))
+            && self
+                .agents
+                .iter()
+                .any(|a| a.enabled && !self.is_agent_hidden_in_picker(a));
+        if !known || current_hidden {
             self.start_agent_explicit = false;
             self.start_model = None;
             self.start_model_explicit = false;
@@ -5752,16 +6445,8 @@ impl UiState {
             self.start_catalog = None;
             self.start_catalog_request = 0;
             self.start_catalog_failed = false;
-            self.start_agent = agents
-                .iter()
-                .find(|a| usable(a))
-                .or(agents.first())
-                .map(|a| a.id.clone())
-                .unwrap_or_default();
+            self.start_agent = self.preferred_visible_start_agent().unwrap_or_default();
         }
-        let first = !self.agents_seen;
-        self.agents_seen = true;
-        self.agents = agents;
         if first {
             if self.start_cwd.text.is_empty() {
                 let cwd = self.start_default_directory(&self.start_agent);
@@ -6673,17 +7358,10 @@ impl UiState {
             UiAction::ImagePasted(png) => {
                 let token = self.next_token;
                 composer::stage_png(self, png);
-                let draft = if self.mode == Mode::Session {
-                    &mut self.draft
-                } else {
-                    &mut self.start_draft
-                };
-                composer::insert_image_pill(draft, token);
+                composer::insert_staged_image_pill(self, token);
             }
             UiAction::FilesPicked(paths) => {
-                for path in paths {
-                    composer::stage_path(self, path);
-                }
+                composer::attach_dropped_files(self, &paths);
             }
             UiAction::PluginFilePicked(path) => {
                 self.plugin_source = TextEdit::new(path.to_string_lossy().as_ref())
@@ -6972,7 +7650,10 @@ fn local_host_name() -> Option<String> {
 }
 
 pub fn muted(k: &Kit, s: impl Into<String>) -> El {
-    rune::text(s).font(k.ty.small).color(k.c.text_muted).wrap()
+    rune::text(s.into())
+        .font(k.ty.small)
+        .color(k.c.text_muted)
+        .wrap()
 }
 
 /// A page that owns the whole card, with no toolbar over it (Inbox, Tasks):

@@ -4,7 +4,9 @@
 use rune::{col, el, icon, row, text, Color, El, LoopSpec, Spring, SurfaceFit, Transition};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
-use super::{copy::tr_ref, icons, parts::glyphs, Mode, SettingsTab, Slot, ToastLevel, UiState};
+#[cfg(test)]
+use super::Mode;
+use super::{copy::tr_ref, icons, parts::glyphs, SettingsTab, Slot, ToastLevel, UiState};
 use crate::{
     branding::app_mark_png,
     model::{commands::Command, viewer::human_size},
@@ -422,8 +424,7 @@ pub(super) fn mount(s: &UiState, k: &Kit, layer: &mut Vec<El>) {
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Regular)
                 .on_press(|s: &mut UiState| {
-                    s.go(Mode::Settings);
-                    super::settings::open(s, SettingsTab::About);
+                    s.open_settings(SettingsTab::About);
                 })
                 .build(k)
                 .key("desktop-update-details"),

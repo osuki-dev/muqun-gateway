@@ -1640,5 +1640,10 @@
   "Referenced files": "引用檔案",
   "Conversation context": "對話上下文",
   "Open source session": "開啟來源工作階段",
-  "Modified": "已修改"
+  "Modified": "已修改",
+  "Beta": "Beta",
+  "Enable Beta": "啟用 Beta",
+  "Disable Beta": "停用 Beta",
+  "Smart orchestration is currently in Beta and disabled by default. Enable it to orchestrate multi-agent planning, delegation, and independent review.": "智慧編排目前處於 Beta 測試階段，預設不啟用。開啟後可使用多智慧體規劃、委派與獨立審查。",
+  "Starts on first use": "首次使用後開始計時"
 }

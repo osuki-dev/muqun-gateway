@@ -621,7 +621,7 @@ pub(super) fn link_button(k: &Kit, key: &str, label: &str, url: &'static str) ->
     button(label)
         .icon(&super::icons::OPEN_EXTERNAL)
         .help(url)
-        .on_press_tx(move |_: &mut UiState, tx: &mut Tx| {
+        .on_press(move |_: &mut UiState, tx: &mut Tx| {
             let _ = tx.open_url(url);
         })
         .build(k)

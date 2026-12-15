@@ -33,7 +33,7 @@ impl RuntimeSettings {
                 fx: config.fx.clone(),
                 qoder: config.qoder.clone(),
                 antigravity: config.antigravity.clone(),
-                cursor: config.cursor.clone(),
+                grok: config.grok.clone(),
                 pi: config.pi.clone(),
                 claude: config.claude.clone(),
             },

@@ -108,18 +108,29 @@ fn card(s: &UiState, k: &Kit, plugin: &dyn DesktopPlugin, width: f32) -> El {
                 .shrink()
                 .min_w(0.0)
                 .gap(2.0)
-                .child(
-                    text(&title)
-                        .font(k.ty.ui_medium)
-                        .color(if enabled {
-                            k.c.text_base
-                        } else {
-                            k.c.text_muted
-                        })
-                        .single_line()
-                        .truncate()
-                        .help_when_truncated(&title),
-                )
+                .child({
+                    let mut title_row = row().w_full().min_w(0.0).gap(6.0).center_y().child(
+                        text(&title)
+                            .font(k.ty.ui_medium)
+                            .color(if enabled {
+                                k.c.text_base
+                            } else {
+                                k.c.text_muted
+                            })
+                            .single_line()
+                            .truncate()
+                            .shrink()
+                            .help_when_truncated(&title),
+                    );
+                    if plugin.is_beta() {
+                        title_row = title_row.child(
+                            rune_kit::Badge::new(tr_ref(language, "Beta"))
+                                .variant(rune_kit::BadgeVariant::Warning)
+                                .build(k),
+                        );
+                    }
+                    title_row
+                })
                 .child(
                     text(subtitle_line)
                         .font(k.ty.small)
@@ -229,7 +240,7 @@ fn card(s: &UiState, k: &Kit, plugin: &dyn DesktopPlugin, width: f32) -> El {
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
                 .help(help)
-                .on_press_tx(move |_: &mut UiState, tx| {
+                .on_press(move |_: &mut UiState, tx: &mut rune::Tx| {
                     let _ = tx.open_url(&url);
                 })
                 .build(k)

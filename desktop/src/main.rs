@@ -146,10 +146,7 @@ fn main() -> anyhow::Result<()> {
             ui::view,
         )
     })
-    .window_options(rune::WindowOptions {
-        transparent: platform::see_through_window(),
-        ..rune::WindowOptions::default()
-    })
+    .window_options(rune::WindowOptions::default().transparent(platform::see_through_window()))
     .max_native_materials(16)
     .compositor(ui::fx::Fx::default())
     .on_focus(|s, focused, tx| {

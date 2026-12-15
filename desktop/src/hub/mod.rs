@@ -767,6 +767,8 @@ pub struct AgentSettings {
     pub can_set_visibility: bool,
     /// `agent_signin_state`: `POST /api/agents/{kind}/signin-check`.
     pub can_recheck_sign_in: bool,
+    /// Whether `lazygit` is installed on the Gateway host (`GET /api/discovery`).
+    pub has_lazygit: Option<bool>,
 }
 
 /// Every agent's configuration as the gateway stores it

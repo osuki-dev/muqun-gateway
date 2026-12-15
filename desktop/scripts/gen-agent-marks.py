@@ -21,7 +21,7 @@ NAMES = [
     ("PI", "brand-pi"),
     ("CLAUDE", "brand-claude"),
     ("ANTIGRAVITY", "brand-antigravity"),
-    ("CURSOR", "brand-cursor"),
+    ("GROK", "brand-grok"),
     ("AGENT", "agent"),
 ]
 

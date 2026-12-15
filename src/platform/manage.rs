@@ -3380,7 +3380,7 @@ mod tests {
                 { "id": "codex", "status": "connected", "enabled": true },
                 { "id": "pi", "status": "reachable", "enabled": true },
                 { "id": "qoder", "status": "reachable", "enabled": false },
-                { "id": "cursor", "status": "not_installed", "enabled": true },
+                { "id": "grok", "status": "not_installed", "enabled": true },
             ]}}
         }));
         assert_eq!(
@@ -3706,7 +3706,7 @@ mod tests {
                 { "id": "t3", "name": "T3 中文 e\u{301}\u{1b}[2J", "status": "unconfigured", "enabled": true,
                   "reason": "the stored credential was refused \u{1b}[2J" },
                 { "id": "codex", "name": "Codex", "status": "connected", "enabled": true, "version": "0.164.0" },
-                { "id": "cursor", "name": "Cursor", "status": "not_installed", "enabled": true },
+                { "id": "grok", "name": "Grok Build", "status": "not_installed", "enabled": true },
             ])),
             ..Default::default()
         };
@@ -3757,7 +3757,7 @@ mod tests {
                         for want in [
                             "IN APP",
                             "needs setup",
-                            "Not installed (1): Cursor",
+                            "Not installed (1): Grok Build",
                             "Next: muqun-gateway agent setup t3",
                         ] {
                             assert!(text.contains(want), "{want}: {text}");

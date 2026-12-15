@@ -68,6 +68,14 @@ impl UiState {
         if !self.agent_settings.pending.insert(kind.clone()) {
             return;
         }
+        if hidden
+            && self
+                .agents
+                .iter()
+                .any(|a| a.id == self.start_agent && (a.kind == kind || a.id == kind))
+        {
+            self.start_agent_explicit = false;
+        }
         self.agent_settings.refused.remove(&kind);
         self.send(Command::SetAgentVisibility { kind, hidden });
     }

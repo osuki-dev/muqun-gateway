@@ -421,7 +421,35 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
             }
         }
         super::TileContent::Terminal => {
-            head = head.child(super::terminal_panel::tile_header_tabs(s, k, Some(i)));
+            if let Some(repo_label) = s.lazygit_tile_repo_label(i) {
+                head = head
+                    .child(
+                        rune::icon(&super::icons::BRANCH, 14.0)
+                            .color(k.c.text_accent)
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        text("lazygit")
+                            .key("tile-title")
+                            .font(title_font)
+                            .color(title_color)
+                            .single_line(),
+                    );
+                if !repo_label.is_empty() {
+                    head = head.child(
+                        text(repo_label)
+                            .key("tile-agent")
+                            .font(k.ty.small)
+                            .color(k.c.text_faint)
+                            .single_line()
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
+                    );
+                }
+            } else {
+                head = head.child(super::terminal_panel::tile_header_tabs(s, k, Some(i)));
+            }
         }
         super::TileContent::Diff(path) => {
             head = head

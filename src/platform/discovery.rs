@@ -556,6 +556,7 @@ pub(crate) async fn build_discovery(state: &AppState, _sealed: bool, authenticat
         "generation": &*state.generation,
         "serverId": state.config.server_id,
         "label": state.current_label(),
+        "hasLazygit": crate::agents::tasks::find_on_path("lazygit").is_some(),
         // What `POST /api/uploads` takes, for the app to say on a 413. Two
         // numbers, the same for everyone.
         "uploads": {
@@ -711,7 +712,7 @@ mod tests {
                     "pi",
                     "claude",
                     "antigravity",
-                    "cursor",
+                    "grok",
                     "copilot"
                 ]
             );
@@ -764,7 +765,7 @@ mod tests {
                     "pi",
                     "claude",
                     "antigravity",
-                    "cursor",
+                    "grok",
                     "copilot",
                     "codex"
                 ]
@@ -808,7 +809,7 @@ mod tests {
                 "pi",
                 "claude",
                 "antigravity",
-                "cursor",
+                "grok",
                 "copilot"
             ]
         );

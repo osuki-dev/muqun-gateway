@@ -525,33 +525,54 @@ pub(super) fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -
             .gap(4.0)
             .center_y()
             .child(
-                Button::new("‹")
-                    .variant(ButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .disabled(prev_id.is_none())
-                    .on_press(move |s: &mut UiState| {
-                        if let Some(id) = prev_id.clone() {
-                            s.orchestration.selected_run = Some(id);
-                            s.orchestration.finding_severity_filter = None;
-                        }
-                    })
-                    .build(k)
-                    .key("mao-turn-prev"),
-            )
-            .child(
-                Button::new(format!(
-                    "{} {display_num}/{total} {}",
-                    tr_ref(language, "Turn"),
-                    if turns_open { "▴" } else { "▾" }
-                ))
-                .variant(ButtonVariant::Neutral)
+                crate::ui::art::direction_button(
+                    s,
+                    k,
+                    tr_ref(language, "Previous"),
+                    std::f32::consts::PI,
+                )
+                .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
-                .on_press(move |s: &mut UiState| toggle_turns_expanded(s, &gk))
+                .disabled(prev_id.is_none())
+                .on_press(move |s: &mut UiState| {
+                    if let Some(id) = prev_id.clone() {
+                        s.orchestration.selected_run = Some(id);
+                        s.orchestration.finding_severity_filter = None;
+                    }
+                })
                 .build(k)
-                .key("mao-turn-toggle"),
+                .key("mao-turn-prev"),
             )
+            .child({
+                let turn_label = format!("{} {display_num}/{total}", tr_ref(language, "Turn"));
+                let turn_arrow = crate::ui::art::directional_arrow(
+                    s,
+                    k,
+                    11.5,
+                    if turns_open {
+                        -std::f32::consts::FRAC_PI_2
+                    } else {
+                        std::f32::consts::FRAC_PI_2
+                    },
+                    k.c.icon_muted,
+                )
+                .a11y_hidden();
+                Button::new(turn_label.clone())
+                    .label_with(move |font, ink| {
+                        row()
+                            .gap(5.0)
+                            .center_y()
+                            .child(text(turn_label).font(font).color(ink))
+                            .child(turn_arrow)
+                    })
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut UiState| toggle_turns_expanded(s, &gk))
+                    .build(k)
+                    .key("mao-turn-toggle")
+            })
             .child(
-                Button::new("›")
+                crate::ui::art::direction_button(s, k, tr_ref(language, "Next"), 0.0)
                     .variant(ButtonVariant::GhostMuted)
                     .control_size(ControlSize::Small)
                     .disabled(next_id.is_none())
@@ -1189,9 +1210,18 @@ pub(super) fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -
                         .fill(k.c.layer_02)
                         .on_press(move |s: &mut UiState| toggle_file_group(s, &rid, &dir_key))
                         .child(
-                            text(if dir_open { "▾" } else { "▸" })
-                                .font(k.ty.small_medium)
-                                .color(k.c.text_muted),
+                            crate::ui::art::directional_arrow(
+                                s,
+                                k,
+                                12.0,
+                                if dir_open {
+                                    std::f32::consts::FRAC_PI_2
+                                } else {
+                                    0.0
+                                },
+                                k.c.icon_muted,
+                            )
+                            .a11y_hidden(),
                         )
                         .child(
                             text(group.dir.clone())
@@ -1358,9 +1388,18 @@ pub(super) fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -
         .flex_wrap()
         .on_press(move |s: &mut UiState| toggle_details_expanded(s, &rid_trace, trace_open))
         .child(
-            text(if trace_open { "▾" } else { "▸" })
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
+            crate::ui::art::directional_arrow(
+                s,
+                k,
+                12.0,
+                if trace_open {
+                    std::f32::consts::FRAC_PI_2
+                } else {
+                    0.0
+                },
+                k.c.icon_muted,
+            )
+            .a11y_hidden(),
         )
         .child(
             text(tr_ref(language, "Routing & step log"))

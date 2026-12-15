@@ -154,7 +154,7 @@ pub fn session_banner_for(s: &UiState, k: &Kit, asid: &str, compact: bool) -> Op
                     })
                     .cursor(rune::Cursor::Pointer)
                     .help(clean_one_line(&sub.goal))
-                    .on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
+                    .on_press(move |s: &mut UiState, tx: &mut Tx| {
                         if let Some(ref child_id) = sub_asid {
                             s.remember_subagent_context_with_agent(
                                 child_id,

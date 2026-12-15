@@ -1640,5 +1640,10 @@
   "Referenced files": "Fichiers référencés",
   "Conversation context": "Contexte de conversation",
   "Open source session": "Ouvrir la session source",
-  "Modified": "Modifié"
+  "Modified": "Modifié",
+  "Beta": "Beta",
+  "Enable Beta": "Enable Beta",
+  "Disable Beta": "Disable Beta",
+  "Smart orchestration is currently in Beta and disabled by default. Enable it to orchestrate multi-agent planning, delegation, and independent review.": "Smart orchestration is currently in Beta and disabled by default. Enable it to orchestrate multi-agent planning, delegation, and independent review.",
+  "Starts on first use": "Démarre à la première utilisation"
 }

@@ -1743,6 +1743,7 @@ mod tests {
         }
         let (commands, _) = crate::model::commands::channel();
         let mut s = UiState::new(commands);
+        s.cfg.plugins_disabled.remove("mao");
         s.toggle_composer_menu(OpenMenu::StartModel);
         let mut rt = Runtime::new(s, view, (800.0, 600.0), Env::new(true, 1.0));
         for i in 0..20 {
@@ -1850,6 +1851,7 @@ mod tests {
 
         let (commands, _) = crate::model::commands::channel();
         let mut s = UiState::new(commands);
+        s.cfg.plugins_disabled.remove("mao");
         s.start_catalog = Some(catalog);
         s.toggle_composer_menu(OpenMenu::StartModel);
         let mut rt = Runtime::new(s, view, (900.0, 700.0), Env::new(true, 1.0));
@@ -1976,6 +1978,7 @@ mod tests {
 
         let (commands, _) = crate::model::commands::channel();
         let mut s = UiState::new(commands);
+        s.cfg.plugins_disabled.remove("mao");
         s.start_catalog = Some(catalog);
         s.toggle_composer_menu(OpenMenu::StartModel);
         let mut rt = Runtime::new(s, view, (900.0, 700.0), Env::new(true, 1.0));
@@ -2056,6 +2059,7 @@ mod tests {
 
         let (commands, _) = crate::model::commands::channel();
         let mut s = UiState::new(commands);
+        s.cfg.plugins_disabled.remove("mao");
         s.agents = vec![muqun_gateway::platform::discovery::AgentDiscoveryInfo {
             id: "opencode".into(),
             name: "OpenCode".into(),

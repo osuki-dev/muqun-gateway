@@ -1141,6 +1141,7 @@ impl SessionHub for RemoteHub {
                 agents,
                 can_set_visibility: self.has_capability(AGENT_VISIBILITY_CAPABILITY).await?,
                 can_recheck_sign_in: self.has_capability(AGENT_SIGNIN_CAPABILITY).await?,
+                has_lazygit: json.get("hasLazygit").and_then(Value::as_bool),
             })
         })
     }

@@ -206,7 +206,7 @@ fn task_error(error: TaskError) -> CallToolResult {
         TaskError::PeerRefused { machine, code } if code == "delegation_scope_unsupported" => fail(
             &code,
             &format!(
-                "{machine} cannot run that agent for another computer: its sessions share one tool credential there, or {machine} runs a gateway too old to isolate one. Nothing was started. Name an agent that gives each session its own credential (claude, cursor, antigravity, copilot, qoder, fx), or leave agent_id out."
+                "{machine} cannot run that agent for another computer: its sessions share one tool credential there, or {machine} runs a gateway too old to isolate one. Nothing was started. Name an agent that gives each session its own credential (claude, grok, antigravity, copilot, qoder, fx), or leave agent_id out."
             ),
         ),
         TaskError::LineageUnresolved => fail(
@@ -592,7 +592,7 @@ pub(crate) struct DelegateArgs {
     /// Absolute project directory on this computer (any existing one).
     #[serde(default)]
     pub cwd: Option<String>,
-    /// Agent to use, e.g. "claude", "codex", "opencode" or "cursor", run as an agent session. An agent this computer cannot run as a session is refused (feature_unsupported). Default: the primary agent. On a linked computer (machine) only agents that give each session its own tool credential take the goal (claude, cursor, antigravity, copilot, qoder, fx); default there: the first of those it has.
+    /// Agent to use, e.g. "claude", "codex", "opencode" or "grok", run as an agent session. An agent this computer cannot run as a session is refused (feature_unsupported). Default: the primary agent. On a linked computer (machine) only agents that give each session its own tool credential take the goal (claude, grok, antigravity, copilot, qoder, fx); default there: the first of those it has.
     #[serde(default)]
     pub agent_id: Option<String>,
     /// Agent mode, e.g. "build" or "plan".
@@ -4939,7 +4939,7 @@ for line in sys.stdin:
         #[tokio::test]
         async fn the_pools_bind_agent_spelling_model_and_machine() {
             let state = test_state("admin", Vec::new());
-            attach(&state, &["opencode", "codex", "claude", "cursor"]).await;
+            attach(&state, &["opencode", "codex", "claude", "grok"]).await;
             let lead = pane_task(&state, "%7").await;
             let codex = ReviewerSpec {
                 model: Some("openai/gpt-6.2-sol".into()),
@@ -4950,16 +4950,16 @@ for line in sys.stdin:
                 machine: Some("mini".into()),
                 ..spec("claude")
             };
-            let cursor = ReviewerSpec {
+            let grok = ReviewerSpec {
                 machine: Some(state.config.label.clone()),
-                ..spec("cursor")
+                ..spec("grok")
             };
             let run = store_run(
                 &state,
                 Setup {
                     lead_task: Some(&lead.0),
                     lead_asid: None,
-                    agent_pool: vec![spec("opencode"), codex, claude, cursor],
+                    agent_pool: vec![spec("opencode"), codex, claude, grok],
                     shepherd_pool: Vec::new(),
                     reviewer: None,
                     phase: "coding",
@@ -4978,9 +4978,9 @@ for line in sys.stdin:
                 (Some("codex"), Some("gpt-6.2-sol"), None, "codex"),
                 // An entry that names this computer admits a call for this
                 // computer: unnamed, by its label, by its server id.
-                (Some("cursor"), None, None, "cursor"),
-                (Some("cursor"), None, Some(label.as_str()), "cursor"),
-                (Some("cursor"), None, Some(server_id.as_str()), "cursor"),
+                (Some("grok"), None, None, "grok"),
+                (Some("grok"), None, Some(label.as_str()), "grok"),
+                (Some("grok"), None, Some(server_id.as_str()), "grok"),
             ];
             for (agent, model, machine, runs) in admitted {
                 let args = DelegateArgs {
@@ -5021,7 +5021,7 @@ for line in sys.stdin:
                 },
                 // An entry bound to this computer does not reach another one.
                 DelegateArgs {
-                    agent_id: Some("cursor".into()),
+                    agent_id: Some("grok".into()),
                     machine: Some("mini".into()),
                     ..goal("this computer's Bot, elsewhere")
                 },

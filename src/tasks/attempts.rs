@@ -1825,7 +1825,7 @@ impl TaskService {
         let effective_mode = mode.filter(|_| {
             !matches!(
                 agent_id,
-                "codex" | "pi" | "deepseek" | "antigravity" | "cursor" | "fx" | "qoder"
+                "codex" | "pi" | "deepseek" | "antigravity" | "grok" | "cursor" | "fx" | "qoder"
             )
         });
         let created = if let Some(session) = existing_session {

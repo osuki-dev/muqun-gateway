@@ -442,21 +442,31 @@ fn antigravity_model_group(model: &str) -> Option<&'static str> {
     }
 }
 
-fn cursor_window_applies(window_id: &str, target_model: Option<&str>) -> bool {
+pub(crate) fn grok_window_applies(window_id: &str, target_model: Option<&str>) -> bool {
     let wid = window_id.trim().to_ascii_lowercase();
-    if wid != "cursor-api" && wid != "cursor-auto" {
+    if !matches!(
+        wid.as_str(),
+        "grok-api" | "grok-auto" | "cursor-api" | "cursor-auto"
+    ) {
         return true;
     }
     let Some(raw) = target_model.map(bare_model_name).filter(|m| !m.is_empty()) else {
         return true;
     };
     let bare = raw.to_ascii_lowercase();
-    let is_auto = bare == "auto" || bare.starts_with("auto[") || bare.starts_with("composer");
-    if wid == "cursor-auto" {
+    let is_auto = bare == "auto"
+        || bare == "default"
+        || bare.starts_with("auto[")
+        || bare.starts_with("composer");
+    if wid == "grok-auto" || wid == "cursor-auto" {
         is_auto
     } else {
         !is_auto
     }
+}
+
+pub(crate) fn is_grok_limit_bucket(id: &str) -> bool {
+    id.eq_ignore_ascii_case("grok") || id.eq_ignore_ascii_case("cursor")
 }
 
 fn bucket_exhausted_reason(
@@ -505,9 +515,9 @@ fn bucket_exhausted_reason_for_model(
     {
         return Some("account credits exhausted".into());
     }
-    let is_cursor_bucket = limit.id.eq_ignore_ascii_case("cursor");
+    let is_grok_bucket = is_grok_limit_bucket(&limit.id);
     for w in &limit.windows {
-        if is_cursor_bucket && !cursor_window_applies(&w.id, target_model) {
+        if is_grok_bucket && !grok_window_applies(&w.id, target_model) {
             continue;
         }
         let label = w.label.as_deref().unwrap_or(&w.id);
@@ -562,9 +572,9 @@ pub fn account_limits_min_remaining_pct(
         {
             observe(pct);
         }
-        let is_cursor_bucket = limit.id.eq_ignore_ascii_case("cursor");
+        let is_grok_bucket = is_grok_limit_bucket(&limit.id);
         for w in &limit.windows {
-            if is_cursor_bucket && !cursor_window_applies(&w.id, target_model) {
+            if is_grok_bucket && !grok_window_applies(&w.id, target_model) {
                 continue;
             }
             if w.unit.eq_ignore_ascii_case("percent") {
@@ -687,8 +697,8 @@ pub fn is_account_limits_exhausted(
                 continue;
             }
         }
-        let is_cursor_split = limit.id.eq_ignore_ascii_case("cursor") && target_model.is_some();
-        let agent_wide = model_scoped.is_none() && !is_cursor_split;
+        let is_grok_split = is_grok_limit_bucket(&limit.id) && target_model.is_some();
+        let agent_wide = model_scoped.is_none() && !is_grok_split;
         if let Some(reason) = bucket_exhausted_reason_for_model(limit, target_model) {
             return Some((reason, agent_wide));
         }

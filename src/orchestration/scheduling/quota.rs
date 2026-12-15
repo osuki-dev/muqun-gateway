@@ -11,7 +11,6 @@ use super::{
 use crate::agents::domain::account_limits::AccountLimits;
 use crate::orchestration::{
     account_limits_min_remaining_pct, antigravity_bucket_group, antigravity_model_group,
-    cursor_window_applies,
 };
 
 /// Builds a reading from the provider's account limits. The share is the floored
@@ -60,9 +59,9 @@ fn reset_of_minimum(limits: &AccountLimits, model: Option<&str>, min: f64) -> Op
                 consider(pct, il.resets_at_ms);
             }
         }
-        let is_cursor_bucket = limit.id.eq_ignore_ascii_case("cursor");
+        let is_grok_bucket = crate::orchestration::is_grok_limit_bucket(&limit.id);
         for w in &limit.windows {
-            if is_cursor_bucket && !cursor_window_applies(&w.id, model) {
+            if is_grok_bucket && !crate::orchestration::grok_window_applies(&w.id, model) {
                 continue;
             }
             let pct = if w.unit.eq_ignore_ascii_case("percent") {

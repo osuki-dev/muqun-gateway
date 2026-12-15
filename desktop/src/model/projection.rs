@@ -4086,6 +4086,50 @@ impl Core {
                 )));
             }
         });
+        let core_vcs = Arc::clone(self);
+        let vcs_asid = asid.clone();
+        crate::hub::spawn_connected(async move {
+            let (overview_res, files_res) = tokio::join!(
+                tokio::time::timeout(LIST_TIMEOUT, core_vcs.hub.vcs_overview(&vcs_asid)),
+                tokio::time::timeout(LIST_TIMEOUT, core_vcs.hub.vcs_files(&vcs_asid, "working")),
+            );
+            if !core_vcs.connection_is_current() || !core_vcs.is_open(&vcs_asid) {
+                return;
+            }
+            let Ok(Ok(overview)) = overview_res else {
+                return;
+            };
+            let is_repo = overview.is_repo;
+            let has_remote = overview.remote_url.is_some();
+            let files = match files_res {
+                Ok(Ok(f)) => Ok(f),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(_) => Err("Git file list timed out".into()),
+            };
+            core_vcs.inbox.push(Update::VcsOverviewLoaded {
+                asid: vcs_asid.0.clone(),
+                overview: Ok(overview),
+                files,
+            });
+            if is_repo && has_remote {
+                if let Ok(Ok(page)) = tokio::time::timeout(
+                    LIST_TIMEOUT,
+                    core_vcs.hub.vcs_prs(&vcs_asid, "open", "all", 1, 30, false),
+                )
+                .await
+                {
+                    if core_vcs.connection_is_current() {
+                        core_vcs.inbox.push(Update::VcsPrsLoaded {
+                            asid: vcs_asid.0,
+                            state: "open".into(),
+                            author: "all".into(),
+                            append: false,
+                            result: Ok(page),
+                        });
+                    }
+                }
+            }
+        });
         // Warm path: paint retained history now, wake the agent in the
         // background. Cold path still prepares, while the UI already shows
         // the opening placeholder or a desktop-cached timeline.
@@ -7952,6 +7996,7 @@ mod tests {
         let mut ui = crate::ui::UiState::new(tx);
         ui.hub_label = "This computer".into();
         ui.cfg = cfg;
+        ui.cfg.plugins_disabled.remove("mao");
         let mut session = fake_session_info("mini-1", "claude", AgentSessionStatus::Idle);
         session.directory = Some("/tmp/repo".into());
         ui.apply_updates(vec![Update::FleetSessions {

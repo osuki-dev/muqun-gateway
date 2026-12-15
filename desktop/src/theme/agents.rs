@@ -21,7 +21,7 @@ const BRAND: [(&str, u32); 12] = [
     ("pi", 0xEAB308),
     ("claude", 0xE5484D),
     ("antigravity", 0x65A30D),
-    ("cursor", 0x94A3B8),
+    ("grok", 0x94A3B8),
     ("other", 0x94A3B8),
 ];
 

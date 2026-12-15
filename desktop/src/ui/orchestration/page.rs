@@ -122,7 +122,12 @@ fn page_head(s: &UiState, k: &Kit, stacked: bool) -> El {
                                 })
                                 .color(k.c.text_base),
                         )
-                        .child(Badge::new("Shepherd").variant(BadgeVariant::Subtle).build(k)),
+                        .child(Badge::new("Shepherd").variant(BadgeVariant::Subtle).build(k))
+                        .child(
+                            Badge::new(tr_ref(language, "Beta"))
+                                .variant(BadgeVariant::Warning)
+                                .build(k),
+                        ),
                 )
                 .child(
                     text(tr_ref(

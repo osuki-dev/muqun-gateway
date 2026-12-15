@@ -299,7 +299,7 @@ mod tests {
         for kind in [
             "antigravity",
             "claude",
-            "cursor",
+            "grok",
             "copilot",
             "fx",
             "qoder",

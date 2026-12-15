@@ -7,7 +7,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput};
 
 use super::composer::{self, branch_menu, catalog_models, model_menu};
 use super::copy::{tr, tr_ref};
-use super::{muted, Mode, OpenMenu, Slot, UiState};
+use super::{muted, OpenMenu, Slot, UiState};
 use crate::config::ConfigEdit;
 use crate::model::commands::Command;
 use crate::model::compose::{ComposeCommand, Target};
@@ -237,12 +237,14 @@ pub(super) fn pick_folder_path(s: &mut UiState, path: String) {
     s.refresh_start_catalog();
 }
 
-/// The usable agents, the ones the owner works with most first: by how
-/// many listed sessions each has, then by the usual preference.
-fn usable_agents(s: &UiState) -> Vec<muqun_gateway::platform::discovery::AgentDiscoveryInfo> {
+/// The usable agents visible in new-session pickers, ordered by how many
+/// listed sessions each has, then by the usual standing preference.
+pub(super) fn usable_agents(
+    s: &UiState,
+) -> Vec<muqun_gateway::platform::discovery::AgentDiscoveryInfo> {
     let mut usable: Vec<_> = super::agents::by_standing(&s.agents)
         .into_iter()
-        .filter(|(_, st)| *st == super::agents::Standing::Usable)
+        .filter(|(a, st)| *st == super::agents::Standing::Usable && !s.is_agent_hidden_in_picker(a))
         .map(|(a, _)| a)
         .collect();
     let used = |id: &str| s.sessions.iter().filter(|i| i.agent_id == id).count();
@@ -255,23 +257,31 @@ fn agents(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     let usable = usable_agents(s);
     let language = s.cfg.general.language;
     if usable.is_empty() {
+        let any_usable = s
+            .agents
+            .iter()
+            .any(|a| super::agents::Standing::of(a) == super::agents::Standing::Usable);
+        let notice = if any_usable {
+            tr(
+                language,
+                "All ready agents are hidden from new-session pickers.",
+            )
+        } else {
+            tr(language, "No agent is ready. Turn one on, or install one.")
+        };
         return row()
             .key("agents-none")
             .w_full()
             .gap(10.0)
             .center_y()
             .flex_wrap()
-            .child(muted(
-                k,
-                tr(language, "No agent is ready. Turn one on, or install one."),
-            ))
+            .child(muted(k, notice))
             .child(
                 Button::new(tr_ref(language, "Open Agents settings"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .on_press(|s: &mut UiState| {
-                        s.settings_tab = super::SettingsTab::Agents;
-                        s.go(Mode::Settings);
+                        s.open_settings(super::SettingsTab::Agents);
                     })
                     .build(k)
                     .key("agents-settings"),
@@ -1470,5 +1480,47 @@ mod aggregate_tests {
             crate::model::commands::Command::CompleteDirectory { prefix }
                 if prefix == "/Users/demo/Work/"
         )));
+    }
+
+    #[test]
+    fn hidden_agents_are_excluded_from_home_picker_and_settings_loads_agent_config() {
+        let (tx, mut rx) = crate::model::commands::channel();
+        let mut s = super::UiState::new(tx);
+        crate::ui::test_state::home(&mut s);
+        s.start_agent = "alpha".into();
+        s.start_agent_explicit = true;
+
+        // Before visibility loads, alpha is listed.
+        assert!(super::usable_agents(&s).iter().any(|a| a.id == "alpha"));
+
+        // Hiding alpha in gateway settings removes it from Home's new-session picker
+        // and reconciles `start_agent` onto a visible usable agent.
+        s.apply_updates(vec![crate::model::inbox::Update::AgentSettingsLoaded(Ok(
+            crate::hub::AgentSettings {
+                agents: vec![crate::hub::AgentSetting {
+                    id: "alpha".into(),
+                    kind: "alpha".into(),
+                    visibility: Some("hidden".into()),
+                    sign_in_failed: false,
+                }],
+                can_set_visibility: true,
+                can_recheck_sign_in: true,
+                has_lazygit: Some(false),
+            },
+        ))]);
+        assert!(!super::usable_agents(&s).iter().any(|a| a.id == "alpha"));
+        assert_eq!(s.start_agent, "beta");
+
+        // Opening Settings directly (sidebar Settings button -> `go(Mode::Settings)`)
+        // must immediately dispatch both `LoadAgentSettings` and `LoadAgentConfig`.
+        while rx.try_recv().is_ok() {}
+        s.go(crate::ui::Mode::Settings);
+        let sent: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(sent
+            .iter()
+            .any(|c| matches!(c, crate::model::commands::Command::LoadAgentConfig)));
+        assert!(sent
+            .iter()
+            .any(|c| matches!(c, crate::model::commands::Command::LoadAgentSettings)));
     }
 }

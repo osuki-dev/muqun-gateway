@@ -1640,5 +1640,10 @@
   "Referenced files": "参照ファイル",
   "Conversation context": "会話コンテキスト",
   "Open source session": "元のセッションを開く",
-  "Modified": "変更済み"
+  "Modified": "変更済み",
+  "Beta": "Beta",
+  "Enable Beta": "Beta を有効化",
+  "Disable Beta": "Beta を無効化",
+  "Smart orchestration is currently in Beta and disabled by default. Enable it to orchestrate multi-agent planning, delegation, and independent review.": "スマートオーケストレーションは現在 Beta 版のため、デフォルトでは無効です。有効にするとマルチエージェントの計画・委任・独立レビューを利用できます。",
+  "Starts on first use": "初回使用時にカウント開始"
 }

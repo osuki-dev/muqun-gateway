@@ -1067,7 +1067,7 @@ impl Node {
                     Button::new(copy_label)
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut UiState, tx: &mut rune::Tx| {
+                        .on_press(move |s: &mut UiState, tx: &mut rune::Tx| {
                             tx.copy(copy_payload.clone());
                             s.status = copied_toast.clone();
                         })

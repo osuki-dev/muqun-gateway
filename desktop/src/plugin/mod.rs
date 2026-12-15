@@ -45,6 +45,20 @@ pub fn is_always_on(id: &str) -> bool {
     matches!(id, "terminal" | "settings")
 }
 
+/// Beta built-in plugins that start disabled until the owner explicitly opts in.
+pub const DEFAULT_OFF_PLUGINS: &[&str] = &["mao"];
+
+pub fn is_default_off(id: &str) -> bool {
+    DEFAULT_OFF_PLUGINS.contains(&id)
+}
+
+pub fn default_disabled_plugins() -> BTreeSet<String> {
+    DEFAULT_OFF_PLUGINS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
 /// Whether `id` is usable given the owner's disabled set.
 pub fn is_enabled(id: &str, disabled: &BTreeSet<String>) -> bool {
     is_always_on(id) || !disabled.contains(id)
@@ -420,6 +434,11 @@ pub trait DesktopPlugin: Send + Sync {
 
     /// Clean up plugin-owned host state when the plugin is closed or disabled.
     fn on_close_windows(&self, _s: &mut UiState) {}
+
+    /// Whether this plugin is currently in Beta preview.
+    fn is_beta(&self) -> bool {
+        false
+    }
 }
 
 /// Registry managing active desktop plugins.
@@ -1225,7 +1244,7 @@ impl DesktopPlugin for QuickNotesPlugin {
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .disabled(!has_notes)
-                    .on_press_tx(|s: &mut UiState, tx: &mut Tx| {
+                    .on_press(|s: &mut UiState, tx: &mut Tx| {
                         let content = s.quick_notes_edit.text.clone();
                         if !content.is_empty() {
                             tx.copy(content);
@@ -1388,7 +1407,7 @@ impl DesktopPlugin for DiffPlugin {
             Button::new(cx.t("View in Diff"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut UiState, tx: &mut rune::Tx| {
+                .on_press(move |s: &mut UiState, tx: &mut rune::Tx| {
                     s.send(Command::OpenDiff {
                         asid: AgentSessionId(asid.clone()),
                         file: Some(p.clone()),
@@ -1653,13 +1672,23 @@ impl DesktopPlugin for GitPlugin {
         k: &Kit,
         tile_index: Option<usize>,
     ) -> Option<El> {
+        let target_asid = match tile_index {
+            Some(i) => s.tiles.get(i).and_then(|t| t.asid.as_deref()),
+            None => s.selected.as_deref(),
+        }?;
+        if !s.is_session_git_repo(target_asid) {
+            return None;
+        }
+        let target_owned = target_asid.to_owned();
         let language = s.cfg.general.language;
-        let active = match tile_index {
-            Some(i) => {
-                s.tiles.get(i).and_then(|t| t.inline_panel) == Some(crate::ui::TileInlinePanel::Git)
-            }
-            None => s.active_tile_inline_panel() == Some(crate::ui::TileInlinePanel::Git),
-        };
+        let active = s.is_git_window_open_for(Some(target_asid))
+            || match tile_index {
+                Some(i) => {
+                    s.tiles.get(i).and_then(|t| t.inline_panel)
+                        == Some(crate::ui::TileInlinePanel::Git)
+                }
+                None => s.active_tile_inline_panel() == Some(crate::ui::TileInlinePanel::Git),
+            };
         let key = match tile_index {
             Some(i) => format!("tile-git-{i}"),
             None => "session-git".to_string(),
@@ -1672,9 +1701,8 @@ impl DesktopPlugin for GitPlugin {
                     rune_kit::IconButtonVariant::GhostMuted
                 })
                 .help(tr_ref(language, "Git"))
-                .on_press(move |s: &mut UiState| match tile_index {
-                    Some(i) => s.toggle_tile_inline_panel(i, crate::ui::TileInlinePanel::Git),
-                    None => s.toggle_git_panel(),
+                .on_press(move |s: &mut UiState| {
+                    s.open_git_window_for(Some(&target_owned));
                 })
                 .build(k)
                 .key(key),
@@ -1873,6 +1901,10 @@ pub struct MaoPlugin;
 impl DesktopPlugin for MaoPlugin {
     fn id(&self) -> &'static str {
         "mao"
+    }
+
+    fn is_beta(&self) -> bool {
+        true
     }
 
     fn owned_mode(&self) -> Option<Mode> {
@@ -2526,13 +2558,34 @@ mod tests {
         let k = Kit::neutral(true);
         let mut layer = Vec::new();
 
-        // Enabled by default: contributions present.
+        // Beta plugin ("mao" / Shepherd) is disabled by default until explicitly enabled.
+        assert!(!s.plugins.mode_enabled(Mode::Mao, &s.cfg.plugins_disabled));
+        assert!(s
+            .plugins
+            .render_composer_tools(&s, &k, &mut layer, crate::ui::Slot::Start)
+            .is_empty());
+
+        s.edit(ConfigEdit::PluginEnabled {
+            plugin: "mao".into(),
+            on: true,
+        });
         assert_eq!(
             s.plugins
                 .render_composer_tools(&s, &k, &mut layer, crate::ui::Slot::Start)
                 .len(),
             1
         );
+        // Non-Git sessions omit the Git header action, showing only Activity (1);
+        // Git sessions show both Git and Activity (2).
+        assert_eq!(
+            s.plugins.render_session_header_actions(&s, &k, None).len(),
+            1
+        );
+        s.sessions[0].git_info = Some(muqun_gateway::agents::domain::SessionGitInfo {
+            branch: Some("main".into()),
+            repo_root: Some("/tmp/repo".into()),
+            ..Default::default()
+        });
         assert_eq!(
             s.plugins.render_session_header_actions(&s, &k, None).len(),
             2

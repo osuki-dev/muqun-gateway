@@ -171,7 +171,13 @@ fn native_provider<'a>(source: &str, status: &'a Value) -> Option<&'a str> {
     let provider = match source {
         "Codex subscription" => Some("codex"),
         "Grok subscription" => Some("grok"),
-        "Vercel AI Gateway" | "AI Gateway" => Some("gateway"),
+        "Google AI Ultra"
+        | "Google AI Ultra plan"
+        | "Google subscription"
+        | "Gemini API"
+        | "Gemini API key"
+        | "google_subscription" => Some("google"),
+        "Vercel AI Gateway" | "AI Gateway" | "Vercel Token Pass" | "Token Pass" => Some("gateway"),
         _ => None,
     };
     let connected = status["connected_providers"].as_array()?;
@@ -818,5 +824,41 @@ mod tests {
         assert_eq!(on_demand.limit.as_deref(), Some("50.00"));
         assert_eq!(on_demand.remaining_percent, None);
         assert_eq!(on_demand.resets_at_ms, Some(1_800_999_000_000));
+    }
+
+    #[test]
+    fn catalog_maps_google_and_token_pass_providers_with_multiple_connections() {
+        let models = json!({
+            "kind": "models",
+            "models": [
+                { "id": "gpt-6.2-sol", "source": "Codex subscription" },
+                { "id": "gemini-4-neon", "source": "Google AI Ultra plan" },
+                { "id": "gemini-3.5-flash", "source": "Gemini API key" },
+                { "id": "claude-sonnet", "source": "Vercel Token Pass" }
+            ]
+        });
+        let status = json!({
+            "kind": "status",
+            "model": "gemini-4-neon",
+            "connected_providers": ["codex", "google", "gateway"]
+        });
+        let parsed = catalog(&models, &status).expect("multi-provider catalog");
+        let pairs: Vec<(&str, &str)> = parsed
+            .models
+            .iter()
+            .map(|m| (m.id.as_str(), m.provider_id.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("gpt-6.2-sol", "codex"),
+                ("gemini-4-neon", "google"),
+                ("gemini-3.5-flash", "google"),
+                ("claude-sonnet", "gateway"),
+            ]
+        );
+        let default = parsed.defaults.model.expect("default model");
+        assert_eq!(default.provider_id, "google");
+        assert_eq!(default.model_id, "gemini-4-neon");
     }
 }

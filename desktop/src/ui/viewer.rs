@@ -913,17 +913,33 @@ fn image_actions(s: &UiState, v: &Viewer, k: &Kit, fit_zoom: f32, layer: &mut Ve
     let open =
         s.menu == Some(super::OpenMenu::ViewerImageActions) && (s.zoom.is_none() || overlay_image);
     let current = v.zoom.unwrap_or(fit_zoom);
-    let trigger = Button::new(format!(
-        "{} · {:.0}% ▾",
-        tr_ref(lang, "Actions"),
-        current * 100.0
-    ))
-    .variant(ButtonVariant::Ghost)
-    .on_press(move |s: &mut UiState| {
-        s.menu = (!open).then_some(super::OpenMenu::ViewerImageActions)
-    })
-    .build(k)
-    .key("viewer-image-actions-button");
+    let label = format!("{} · {:.0}%", tr_ref(lang, "Actions"), current * 100.0);
+    let arrow = super::art::directional_arrow(
+        s,
+        k,
+        12.0,
+        if open {
+            -std::f32::consts::FRAC_PI_2
+        } else {
+            std::f32::consts::FRAC_PI_2
+        },
+        k.c.icon_muted,
+    )
+    .a11y_hidden();
+    let trigger = Button::new(label.clone())
+        .label_with(move |font, ink| {
+            row()
+                .gap(5.0)
+                .center_y()
+                .child(text(label).font(font).color(ink))
+                .child(arrow)
+        })
+        .variant(ButtonVariant::Ghost)
+        .on_press(move |s: &mut UiState| {
+            s.menu = (!open).then_some(super::OpenMenu::ViewerImageActions)
+        })
+        .build(k)
+        .key("viewer-image-actions-button");
     let mut menu = Menu::new("viewer-image-actions")
         .trigger(trigger)
         .open(open)
@@ -1095,7 +1111,10 @@ fn code(k: &Kit, source: &Arc<str>, gutter: &Arc<str>, lines: usize, lang: Optio
     rune::memo("viewer-code-memo", version, || {
         let spans = match lang {
             Some(lang) => SyntaxTheme::from_kit(k)
-                .spans(&syntax::highlight(Some(lang), source), 0)
+                .spans(
+                    &syntax::Highlighter::builtin().highlight(Some(lang), source),
+                    0,
+                )
                 .into_iter()
                 .map(|span| span.mono())
                 .collect(),

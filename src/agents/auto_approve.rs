@@ -58,8 +58,8 @@ pub fn native_bypass(kind: &str) -> Option<NativeBypass> {
             native: "--dangerously-skip-permissions",
             scope: BypassScope::Session,
         },
-        "cursor" => NativeBypass {
-            native: "--force",
+        "grok" | "cursor" => NativeBypass {
+            native: "--always-approve",
             scope: BypassScope::Session,
         },
         "fx" => NativeBypass {
@@ -117,7 +117,7 @@ pub fn feature(kind: &str) -> Value {
             // Additive metadata: older clients still use scope/native.
             "applies": match kind {
                 "codex" => "next_turn",
-                "cursor" | "antigravity" | "fx" => "restart_when_idle",
+                "grok" | "cursor" | "antigravity" | "fx" => "restart_when_idle",
                 "pi" => "next_launch",
                 _ => "immediate",
             },

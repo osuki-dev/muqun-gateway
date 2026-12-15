@@ -23,7 +23,7 @@ fn line_spans(
     changes: &[std::ops::Range<usize>],
     change_bg: Color,
 ) -> Vec<Span> {
-    let highlights = syntax::highlight(lang, text);
+    let highlights = syntax::Highlighter::builtin().highlight(lang, text);
     if changes.is_empty() {
         return theme.spans(&highlights, 0);
     }
@@ -123,7 +123,7 @@ fn file_header(cx: &Tcx, fi: usize, file: &FileDiff) -> El {
     let diff_btn = Button::new(cx.t("Diff"))
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut crate::ui::UiState, tx: &mut rune::Tx| {
+        .on_press(move |s: &mut crate::ui::UiState, tx: &mut rune::Tx| {
             s.send(Command::OpenDiff {
                 asid: AgentSessionId(asid_c.clone()),
                 file: Some(p.clone()),
@@ -151,9 +151,7 @@ fn file_header(cx: &Tcx, fi: usize, file: &FileDiff) -> El {
         .cursor(Cursor::Pointer)
         .role("button")
         .label(cx.t("Copy path").to_string())
-        .on_press_tx(move |_: &mut crate::ui::UiState, tx: &mut rune::Tx| {
-            tx.copy(copy_path.clone())
-        })
+        .on_press(move |_: &mut crate::ui::UiState, tx: &mut rune::Tx| tx.copy(copy_path.clone()))
         .key(format!("copy-path-{fi}"));
 
     let bar = row()
@@ -249,7 +247,7 @@ pub fn rows(cx: &Tcx, id: &str, files: &[FileDiff]) -> El {
         .fill(k.c.surface_raised_base);
 
     'files: for (fi, file) in files.iter().enumerate() {
-        let lang = file.language();
+        let lang = syntax::lang_for_path(file.path());
         block = block.child(file_header(cx, fi, file));
 
         for (hi, hunk) in file.hunks.iter().enumerate() {

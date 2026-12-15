@@ -1006,7 +1006,7 @@ pub(super) fn right_panel_toggle(s: &UiState, k: &Kit) -> El {
         } else {
             IconButtonVariant::GhostMuted
         })
-        .on_press_tx(|s: &mut UiState, tx: &mut rune::Tx| {
+        .on_press(|s: &mut UiState, tx: &mut rune::Tx| {
             s.toggle_right_panel();
             if s.term.open {
                 s.focus_terminal_tx(tx);

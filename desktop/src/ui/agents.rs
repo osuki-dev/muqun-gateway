@@ -76,7 +76,7 @@ pub fn fallback_name(id: &str) -> &str {
         "pi" => "Pi",
         "claude" | "claude-code" => "Claude",
         "antigravity" | "agy" => "Antigravity",
-        "cursor" => "Cursor",
+        "grok" | "grok-build" | "cursor" => "Grok Build",
         other => other,
     }
 }
@@ -87,6 +87,7 @@ pub fn brand_id(id: &str) -> &str {
         "qodercli" | "qoder-cli" => "qoder",
         "claude-code" => "claude",
         "agy" => "antigravity",
+        "grok-build" | "cursor" => "grok",
         other => other,
     }
 }
@@ -102,7 +103,7 @@ pub fn mark_icon(kind: &str) -> &'static Icon {
         "pi" => &agent_marks::PI,
         "fx" => &agent_marks::FX,
         "qoder" => &agent_marks::QODER,
-        "cursor" => &agent_marks::CURSOR,
+        "grok" => &agent_marks::GROK,
         "claude" => &agent_marks::CLAUDE,
         "antigravity" => &agent_marks::ANTIGRAVITY,
         _ => &agent_marks::AGENT,

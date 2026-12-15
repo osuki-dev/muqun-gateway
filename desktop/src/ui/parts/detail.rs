@@ -211,7 +211,7 @@ fn actions(s: &UiState, k: &Kit, sheet: &DetailSheet, asid: &str) -> El {
         crate::ui::icons::header_button(&crate::ui::icons::OPEN_EXTERNAL, t("Open session"))
             .build(k)
             .key("detail-open")
-            .on_press_tx(move |s: &mut UiState, tx: &mut rune::Tx| {
+            .on_press(move |s: &mut UiState, tx: &mut rune::Tx| {
                 let mods = tx.mods();
                 s.close_detail();
                 if mods.ctrl || mods.cmd || mods.alt || mods.shift {

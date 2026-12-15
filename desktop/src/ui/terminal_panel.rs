@@ -166,6 +166,8 @@ pub struct TermPanel {
     pub active_tab: usize,
     pub next_tab_id: u64,
     pub editor_tabs: std::collections::HashMap<u64, EditorTabMeta>,
+    /// Maps terminal tab ID → `(remote_computer, repo_cwd)` for dedicated `lazygit` floating windows.
+    pub lazygit_tabs: std::collections::HashMap<u64, (Option<String>, PathBuf)>,
     /// Maps terminal tab ID → remote computer ID when that tab runs a remote PTY.
     pub remote_tabs: std::collections::HashMap<u64, String>,
     pub session: Option<Session>,
@@ -228,6 +230,7 @@ impl TermPanel {
             active_tab: 0,
             next_tab_id: 1,
             editor_tabs: std::collections::HashMap::new(),
+            lazygit_tabs: std::collections::HashMap::new(),
             remote_tabs: std::collections::HashMap::new(),
             session: None,
             frame: None,
@@ -1091,6 +1094,7 @@ impl UiState {
 
     fn cleanup_editor_tab_meta(&mut self, tab_id: u64) {
         self.term.remote_tabs.remove(&tab_id);
+        self.term.lazygit_tabs.remove(&tab_id);
         if let Some(meta) = self.term.editor_tabs.remove(&tab_id) {
             if meta.editor_kind == "nvim" {
                 if let Some(sock) = meta.ipc {
@@ -1663,6 +1667,11 @@ impl UiState {
             self.close_empty_terminal_surfaces();
             return;
         }
+        let was_lazygit = self
+            .term
+            .tabs
+            .get(index)
+            .is_some_and(|t| self.term.lazygit_tabs.contains_key(&t.id));
         if index == self.term.active_tab {
             let tab = self.term.tabs.remove(index);
             self.cleanup_editor_tab_meta(tab.id);
@@ -1700,12 +1709,13 @@ impl UiState {
                 self.term.active_tab -= 1;
             }
         }
-        self.rebind_tiles_after_close(index);
+        self.rebind_tiles_after_close(index, was_lazygit);
     }
 
     /// Tab `index` is gone: shift the tabs tiles show, and give a tile that
-    /// showed it another unshown tab, or close that tile when none is left.
-    fn rebind_tiles_after_close(&mut self, index: usize) {
+    /// showed it another unshown tab, or close that tile when none is left
+    /// (or when the closed tab was a dedicated `lazygit` floating window).
+    fn rebind_tiles_after_close(&mut self, index: usize, close_orphan_tile: bool) {
         let mut orphans = Vec::new();
         for (i, t) in self.tiles.iter_mut().enumerate() {
             if !t.is_terminal() {
@@ -1721,6 +1731,17 @@ impl UiState {
             }
         }
         if orphans.is_empty() {
+            return;
+        }
+        if close_orphan_tile {
+            orphans.sort_unstable();
+            for i in orphans.into_iter().rev() {
+                self.close_tile(i);
+            }
+            if self.tiles.get(self.focus).is_some_and(|t| t.is_terminal()) {
+                self.sync_tile_terminal_tab(self.focus);
+            }
+            self.persist_tiles();
             return;
         }
         // The focused tile first: it takes the newly active tab when free.
@@ -2198,7 +2219,7 @@ impl UiState {
         self.start_terminal_on(remote, cwd);
     }
 
-    fn start_terminal_on(&mut self, remote_computer: Option<String>, cwd: PathBuf) {
+    pub(super) fn start_terminal_on(&mut self, remote_computer: Option<String>, cwd: PathBuf) {
         if self.term.session.is_some() {
             return;
         }
@@ -3027,7 +3048,7 @@ pub(crate) fn shell_tabs(s: &UiState, k: &Kit, in_dock: bool) -> El {
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
             .label(tr_ref(language, "Close tab"))
-            .on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
+            .on_press(move |s: &mut UiState, tx: &mut Tx| {
                 s.term_close_tab(i);
                 if s.term.open || s.has_terminal_tile() {
                     s.focus_terminal_tx(tx);
@@ -3044,7 +3065,7 @@ pub(crate) fn shell_tabs(s: &UiState, k: &Kit, in_dock: bool) -> El {
             is_active,
             i,
         )
-        .on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
+        .on_press(move |s: &mut UiState, tx: &mut Tx| {
             if in_dock && !s.term.open {
                 s.open_terminal();
             }
@@ -3066,7 +3087,7 @@ pub(crate) fn shell_tabs(s: &UiState, k: &Kit, in_dock: bool) -> El {
                 new_tab_label,
                 super::keymap::Action::TermNewTab,
             ))
-            .on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
+            .on_press(move |s: &mut UiState, tx: &mut Tx| {
                 if in_dock && !s.term.open {
                     s.open_terminal();
                 }
@@ -3084,7 +3105,7 @@ pub(crate) fn shell_tabs(s: &UiState, k: &Kit, in_dock: bool) -> El {
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
                 .help(tr_ref(language, "New local terminal"))
-                .on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
+                .on_press(move |s: &mut UiState, tx: &mut Tx| {
                     if in_dock && !s.term.open {
                         s.open_terminal();
                     }
@@ -3314,7 +3335,7 @@ pub fn tile_header_tabs(s: &UiState, k: &Kit, tile_idx: Option<usize>) -> El {
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
             .label(tr_ref(language, "Close tab"))
-            .on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
+            .on_press(move |s: &mut UiState, tx: &mut Tx| {
                 s.focus_terminal_tile_tx(tile_idx, tx);
                 s.term_close_tab(i);
                 if s.term.open || s.has_terminal_tile() {
@@ -3332,7 +3353,7 @@ pub fn tile_header_tabs(s: &UiState, k: &Kit, tile_idx: Option<usize>) -> El {
             is_active,
             i,
         )
-        .on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
+        .on_press(move |s: &mut UiState, tx: &mut Tx| {
             s.term_switch_tab_for_tile(tile_idx, i);
             s.focus_terminal_tile_tx(tile_idx, tx);
         })
@@ -3351,7 +3372,7 @@ pub fn tile_header_tabs(s: &UiState, k: &Kit, tile_idx: Option<usize>) -> El {
                 new_tab_label,
                 super::keymap::Action::TermNewTab,
             ))
-            .on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
+            .on_press(move |s: &mut UiState, tx: &mut Tx| {
                 s.focus_terminal_tile_tx(tile_idx, tx);
                 s.term_new_tab();
                 s.focus_terminal_tx(tx);
@@ -3367,7 +3388,7 @@ pub fn tile_header_tabs(s: &UiState, k: &Kit, tile_idx: Option<usize>) -> El {
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
                 .help(tr_ref(language, "New local terminal"))
-                .on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
+                .on_press(move |s: &mut UiState, tx: &mut Tx| {
                     s.focus_terminal_tile_tx(tile_idx, tx);
                     s.term_new_local_tab();
                     s.focus_terminal_tx(tx);
@@ -3653,7 +3674,7 @@ fn terminal_search_bar(s: &UiState, k: &Kit) -> El {
     .key("term-search-next");
 
     let close_btn = super::icons::header_button(k.glyph.close, tr_ref(language, "Close search"))
-        .on_press_tx(|s: &mut UiState, tx: &mut rune::Tx| s.close_terminal_search(tx))
+        .on_press(|s: &mut UiState, tx: &mut rune::Tx| s.close_terminal_search(tx))
         .build(k)
         .key("term-search-close");
 
@@ -3816,7 +3837,7 @@ fn ended_notice(
             Button::new(tr_ref(language, "Restart"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
+                .on_press(move |s: &mut UiState, tx: &mut Tx| {
                     s.focus_terminal_tile_tx(tile_idx, tx);
                     s.restart_terminal();
                 })

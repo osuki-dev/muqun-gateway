@@ -568,10 +568,7 @@ impl UiState {
                 self.go(Mode::Home);
             }
             Act::Go(mode) => self.go(mode),
-            Act::Settings(tab) => {
-                self.go(Mode::Settings);
-                super::settings::open(self, tab);
-            }
+            Act::Settings(tab) => self.open_settings(tab),
             Act::Split => self.split(),
             Act::Unsplit => self.unsplit(),
             Act::Inspector => self.toggle_activity_panel(),
@@ -746,7 +743,7 @@ pub fn mount(s: &UiState, k: &Kit, layer: &mut Vec<El>) {
             .hover(k.c.hover)
             .role("option")
             .label(entry.label.clone())
-            .on_press_tx(move |s: &mut UiState, tx: &mut Tx| s.run_act(act.clone(), tx));
+            .on_press(move |s: &mut UiState, tx: &mut Tx| s.run_act(act.clone(), tx));
         if on {
             line = line.fill(k.c.surface_hover);
             line = look.accent_rim(k, line, k.c.bg_accent);

@@ -64,6 +64,13 @@ fn test_session(asid: &str, agent_id: &str, title: &str) -> AgentSessionInfo {
     .unwrap()
 }
 
+/// `UiState` with the Shepherd Beta plugin enabled, for unit tests of Shepherd orchestration behavior.
+fn mao_test_state(tx: crate::model::commands::CommandSender) -> UiState {
+    let mut s = UiState::new(tx);
+    s.cfg.plugins_disabled.remove("mao");
+    s
+}
+
 #[test]
 fn an_old_cache_keeps_gateway_runs_and_drops_client_side_ones() {
     let raw = r#"[
@@ -86,7 +93,7 @@ fn an_old_cache_keeps_gateway_runs_and_drops_client_side_ones() {
 #[test]
 fn cheap_model_prefers_luna() {
     let (tx, _rx) = crate::model::commands::channel();
-    let mut s = UiState::new(tx);
+    let mut s = mao_test_state(tx);
     let mut codex = test_agent("codex", "Codex");
     codex.models = serde_json::from_value(serde_json::json!([
             {"id": "gpt-6.2-astra", "name": "GPT-6.2-Astra", "providerId": "openai", "supportsReasoning": true, "reasoningEffortTiers": ["low", "high"]},
@@ -146,7 +153,7 @@ fn cheap_model_prefers_luna() {
 #[test]
 fn a_list_row_with_a_newer_revision_brings_its_own_attention() {
     let (tx, _rx) = crate::model::commands::channel();
-    let mut s = UiState::new(tx);
+    let mut s = mao_test_state(tx);
     let run = |rev: u64, phase: &str| {
         serde_json::json!({
             "id": "o_a",
@@ -192,7 +199,7 @@ fn a_list_row_with_a_newer_revision_brings_its_own_attention() {
 #[test]
 fn a_view_with_a_lower_revision_does_not_replace_a_newer_one() {
     let (tx, _rx) = crate::model::commands::channel();
-    let mut s = UiState::new(tx);
+    let mut s = mao_test_state(tx);
     let view = |id: &str, rev: u64, phase: &str| {
         serde_json::json!({
             "run": {
@@ -228,7 +235,7 @@ fn a_view_with_a_lower_revision_does_not_replace_a_newer_one() {
 #[test]
 fn a_run_feed_resync_reads_the_list_and_a_live_feed_stops_polling() {
     let (tx, mut rx) = crate::model::commands::channel();
-    let mut s = UiState::new(tx);
+    let mut s = mao_test_state(tx);
     s.hub_label = "This computer".into();
     s.orchestration.runs.push(MaoRun {
         id: "o_live".into(),
@@ -277,7 +284,7 @@ fn a_run_feed_resync_reads_the_list_and_a_live_feed_stops_polling() {
 #[test]
 fn the_run_poller_asks_the_shown_computer_only_about_its_own_runs() {
     let (tx, mut rx) = crate::model::commands::channel();
-    let mut s = UiState::new(tx);
+    let mut s = mao_test_state(tx);
     s.hub_label = "mini".into();
     s.cfg.current_computer = "mini".into();
     for (id, computer) in [
@@ -371,7 +378,7 @@ fn run_requests(
 #[test]
 fn a_list_sync_reads_each_run_it_advanced() {
     let (tx, mut rx) = crate::model::commands::channel();
-    let mut s = UiState::new(tx);
+    let mut s = mao_test_state(tx);
     s.hub_label = "This computer".into();
     let subtask = |id: &str, state: &str| serde_json::json!({"task_id": id, "title": id, "kind": "worker", "state": state});
     let view = |run: serde_json::Value, subtasks: serde_json::Value| {
@@ -469,7 +476,7 @@ fn a_list_sync_reads_each_run_it_advanced() {
 #[test]
 fn the_banner_words_the_gateways_situation_in_the_desktops_language() {
     let (tx, _rx) = crate::model::commands::channel();
-    let mut s = UiState::new(tx);
+    let mut s = mao_test_state(tx);
     let language = Language::ZhCn;
     s.cfg.general.language = language;
     let live = |line: &str| AgentLiveSnapshot {
@@ -644,7 +651,7 @@ fn the_banner_words_the_gateways_situation_in_the_desktops_language() {
 #[test]
 fn merges_gateway_orchestration_runs_from_hub_update() {
     let (tx, _rx) = crate::model::commands::channel();
-    let mut s = UiState::new(tx);
+    let mut s = mao_test_state(tx);
     let payload = serde_json::json!({
         "runs": [{
             "id": "gw-run-1",
@@ -709,7 +716,7 @@ fn merges_gateway_orchestration_runs_from_hub_update() {
 #[test]
 fn gateway_dispatch_start_and_cross_machine_reviewer_control_actions() {
     let (tx, mut rx) = crate::model::commands::channel();
-    let mut s = UiState::new(tx);
+    let mut s = mao_test_state(tx);
     s.hub_label = "Local Gateway".into();
     // An older gateway, connected.
     report(&mut s, "local", &[]);
@@ -860,7 +867,7 @@ fn gateway_dispatch_start_and_cross_machine_reviewer_control_actions() {
 #[test]
 fn gateway_start_without_coder_asid_marks_echo_sent_and_adopts_on_followup_sync() {
     let (tx, mut rx) = crate::model::commands::channel();
-    let mut s = UiState::new(tx);
+    let mut s = mao_test_state(tx);
     s.hub_label = "Local Gateway".into();
     // An older gateway, connected.
     report(&mut s, "local", &[]);
@@ -1011,7 +1018,7 @@ fn gateway_start_without_coder_asid_marks_echo_sent_and_adopts_on_followup_sync(
 /// the UI after adopting it, with the commands it sent drained.
 fn adopt_shepherd_start(goal: &str) -> UiState {
     let (tx, mut rx) = crate::model::commands::channel();
-    let mut s = UiState::new(tx);
+    let mut s = mao_test_state(tx);
     s.hub_label = "Local Gateway".into();
     // An older gateway, connected.
     report(&mut s, "local", &[]);
@@ -1254,7 +1261,7 @@ fn shepherd_entry(agent: &str, model: &str, effort: Option<&str>) -> MaoRoleConf
 
 fn gateway_ui() -> (UiState, crate::model::commands::CommandReceiver) {
     let (tx, rx) = crate::model::commands::channel();
-    let mut s = UiState::new(tx);
+    let mut s = mao_test_state(tx);
     s.hub_label = "This computer".into();
     // An older gateway, connected.
     report(&mut s, "local", &[]);
@@ -2079,7 +2086,7 @@ fn model_and_effort_survive_the_round_trip() {
 #[test]
 fn dispatch_gateway_start_includes_user_agent_pool_and_auto_failover() {
     let (tx, mut rx) = crate::model::commands::channel();
-    let mut s = UiState::new(tx);
+    let mut s = mao_test_state(tx);
     s.hub_label = "gateway".into();
     // An older gateway, connected.
     report(&mut s, "local", &[]);
@@ -2141,7 +2148,7 @@ fn dispatch_gateway_start_includes_user_agent_pool_and_auto_failover() {
 #[test]
 fn merge_gateway_run_reflects_active_failover_coder_and_step() {
     let (tx, _rx) = crate::model::commands::channel();
-    let mut s = UiState::new(tx);
+    let mut s = mao_test_state(tx);
     let raw = serde_json::json!({
         "id": "o_fo_1",
         "created_ms": 1000,
@@ -2183,7 +2190,7 @@ fn merge_gateway_run_reflects_active_failover_coder_and_step() {
 #[test]
 fn session_mao_toggle_off_persists_across_gateway_sync_and_reopen() {
     let (tx, _rx) = crate::model::commands::channel();
-    let mut s = UiState::new(tx);
+    let mut s = mao_test_state(tx);
     s.agents = vec![test_agent("claude", "Claude"), test_agent("codex", "Codex")];
     s.selected = Some("sess-keep-off".into());
 
@@ -2237,7 +2244,7 @@ fn session_mao_toggle_off_persists_across_gateway_sync_and_reopen() {
 #[test]
 fn agent_default_failover_does_not_leak_original_model_and_adopts_fallback_session() {
     let (tx, _rx) = crate::model::commands::channel();
-    let mut s = UiState::new(tx);
+    let mut s = mao_test_state(tx);
     s.hub_label = "gateway".into();
     s.selected = Some("existing-claude-1".into());
     s.echo_sent("existing-claude-1", 44, "Fix bug".into(), &[], None);
@@ -2290,7 +2297,7 @@ fn agent_default_failover_does_not_leak_original_model_and_adopts_fallback_sessi
 #[test]
 fn orchestration_preserves_original_session_title_while_allowing_manual_rename() {
     let (tx, _rx) = crate::model::commands::channel();
-    let mut s = UiState::new(tx);
+    let mut s = mao_test_state(tx);
     s.hub_label = "gateway".into();
     // An older gateway, connected.
     report(&mut s, "local", &[]);
@@ -2342,7 +2349,7 @@ fn orchestration_preserves_original_session_title_while_allowing_manual_rename()
 #[test]
 fn signal_cascade_session_grouping_hidden_children_advisor_and_selective_rework() {
     let (tx, mut rx) = crate::model::commands::channel();
-    let mut s = UiState::new(tx);
+    let mut s = mao_test_state(tx);
     s.hub_label = "gateway".into();
     s.agents = vec![
         test_agent("claude", "Claude"),
@@ -2556,6 +2563,11 @@ fn universal_task_classification_dir_grouping_and_error_humanization() {
 fn disabling_mao_plugin_gates_start_session_and_banner() {
     let (tx, _rx) = crate::model::commands::channel();
     let mut s = UiState::new(tx);
+    assert!(
+        !plugin_enabled(&s),
+        "Shepherd Beta plugin must start disabled by default"
+    );
+    s.cfg.plugins_disabled.remove("mao");
     s.cfg.ui.mao.enabled = true;
     s.selected = Some("s1".into());
     s.orchestration.enabled_sessions.insert("s1".into());
@@ -2594,7 +2606,7 @@ fn disabling_mao_plugin_gates_start_session_and_banner() {
 #[test]
 fn per_tile_banner_priority_grouping_and_candidate_dedup() {
     let (tx, _rx) = crate::model::commands::channel();
-    let mut s = UiState::new(tx);
+    let mut s = mao_test_state(tx);
     s.selected = Some("sess-running".into());
 
     let done_run = MaoRun {
@@ -2679,7 +2691,7 @@ fn per_tile_banner_priority_grouping_and_candidate_dedup() {
 #[test]
 fn quota_exhausted_session_renders_banner_and_switches_to_user_configured_fallback() {
     let (tx, mut rx) = crate::model::commands::channel();
-    let mut s = UiState::new(tx);
+    let mut s = mao_test_state(tx);
     s.agents = vec![
         test_agent("claude", "Claude Code"),
         test_agent("cursor", "Cursor"),
@@ -2740,7 +2752,7 @@ fn quota_exhausted_session_renders_banner_and_switches_to_user_configured_fallba
 #[test]
 fn model_led_run_suppresses_unused_reviewer_and_recommended_setup_skips_low_quota() {
     let (tx, _rx) = crate::model::commands::channel();
-    let mut s = UiState::new(tx);
+    let mut s = mao_test_state(tx);
     let mut agy = test_agent("antigravity", "Antigravity");
     agy.models = serde_json::from_value(serde_json::json!([
             {"id": "gemini-3.8-flash", "name": "Gemini 3.8 Flash", "providerId": "antigravity", "supportsReasoning": false, "reasoningEffortTiers": []},

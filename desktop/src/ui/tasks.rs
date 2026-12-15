@@ -1276,7 +1276,7 @@ fn actions(s: &UiState, k: &Kit, t: &TaskRow) -> El {
                 .label_with(keyed(label, &["↵"]))
                 .build(k)
                 .key("task-open")
-                .on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
+                .on_press(move |s: &mut UiState, tx: &mut Tx| {
                     remember_task_lineage(s, &task_row);
                     let mods = tx.mods();
                     let comp = task_row

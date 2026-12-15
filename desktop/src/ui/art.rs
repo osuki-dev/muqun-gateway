@@ -254,10 +254,11 @@ fn tinted(g: &apply::Glyph, color: Color) -> Arc<[u8]> {
     bytes
 }
 
-/// Theme directional artwork, normalized by its declared direction, then native fallback.
+/// Theme directional artwork, normalized by its declared direction, then native
+/// rounded-stroke chevron fallback when the active theme has no `home.arrow`.
 pub fn directional_arrow(
     s: &super::UiState,
-    k: &rune_kit::Kit,
+    _k: &rune_kit::Kit,
     size: f32,
     toward: f32,
     color: rune::Color,
@@ -266,7 +267,7 @@ pub fn directional_arrow(
         .as_ref()
         .and_then(|images| glyph_toward(images, "home.arrow", size, color, Some(toward)))
         .unwrap_or_else(|| {
-            rune::icon(k.glyph.caret_right, size)
+            rune::icon(&crate::theme::look::CHEVRON_RIGHT, size.max(11.5))
                 .color(color)
                 .rotate(toward)
         })

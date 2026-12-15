@@ -1334,7 +1334,7 @@ fn session_children_block(
             );
         }
         let item = k.interactive(item).control_click_presses();
-        list = list.child(item.on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
+        list = list.child(item.on_press(move |s: &mut UiState, tx: &mut Tx| {
             let mods = tx.mods();
             if mods.ctrl || mods.cmd || mods.alt || mods.shift {
                 s.open_in_tile_on(&comp, &cid_click);
@@ -1415,12 +1415,14 @@ fn session_row(
     }
     let pinned = s.cfg.general.pinned.iter().any(|p| p == asid);
     let flat = !s.sidebar_all_sessions && s.search.text.trim().is_empty();
-    let directory = info
-        .directory
-        .as_deref()
-        .and_then(|path| std::path::Path::new(path).file_name())
-        .map(|name| name.to_string_lossy().into_owned());
-    let mut subtitle_parts = Vec::with_capacity(4);
+    let git = s.session_git(computer, info);
+    let directory = git.as_ref().and_then(|g| g.repo_name.clone()).or_else(|| {
+        info.directory
+            .as_deref()
+            .and_then(|path| std::path::Path::new(path).file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+    });
+    let mut subtitle_parts = Vec::with_capacity(5);
     if s.sidebar_computer() == "all" {
         subtitle_parts.push(s.computer_short_name(computer));
     }
@@ -1431,6 +1433,12 @@ fn session_row(
     }
     if let Some(dir) = directory {
         subtitle_parts.push(dir);
+    }
+    if let Some(ref g) = git {
+        let branch_label = g.display_branch();
+        if !branch_label.is_empty() {
+            subtitle_parts.push(branch_label);
+        }
     }
     let subtitle = subtitle_parts.join(" · ");
     let row_is_selected = if expanded && s.search.text.trim().is_empty() {
@@ -1525,9 +1533,18 @@ fn session_row(
             });
         row = row.trailing(
             rune::row()
-                .gap(2.0)
+                .gap(3.0)
                 .center_y()
+                .children(sidebar_pr_badge(s, k, computer, asid, git.as_ref()))
                 .child(group_pill)
+                .child(session_menu(s, k, layer, computer, asid)),
+        );
+    } else if let Some(pr_pill) = sidebar_pr_badge(s, k, computer, asid, git.as_ref()) {
+        row = row.trailing(
+            rune::row()
+                .gap(3.0)
+                .center_y()
+                .child(pr_pill)
                 .child(session_menu(s, k, layer, computer, asid)),
         );
     } else {
@@ -1565,6 +1582,49 @@ fn session_row(
     .on_secondary_press(move |s: &mut UiState, _, _: &mut Tx| {
         s.menu = Some(OpenMenu::Session(menu_key.clone()));
     })
+}
+
+fn sidebar_pr_badge(
+    s: &UiState,
+    k: &Kit,
+    computer: &str,
+    asid: &str,
+    git: Option<&super::ResolvedSessionGit>,
+) -> Option<El> {
+    let pr = git?.pull_request.as_ref()?;
+    let label = format!("#{}", pr.number);
+    let url = pr.url.clone();
+    let help = match pr.title.as_deref() {
+        Some(title) if !title.is_empty() => format!("#{} · {title}", pr.number),
+        _ => format!("Pull Request #{}", pr.number),
+    };
+    let (fill, ink) = if pr.draft {
+        (k.c.text_base.alpha(0.08), k.c.text_muted)
+    } else {
+        (
+            k.c.bg_accent.alpha(if s.dark { 0.18 } else { 0.11 }),
+            k.c.text_accent,
+        )
+    };
+    Some(
+        k.interactive(
+            rune::row()
+                .key(format!("spr-{computer}-{asid}"))
+                .h(20.0)
+                .px(6.0)
+                .center_y()
+                .radius(k.radius.md)
+                .fill(fill)
+                .role("button")
+                .label(help.clone())
+                .help(help)
+                .child(rune::text(label).font(k.ty.caption()).color(ink)),
+        )
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |_: &mut UiState| {
+            crate::platform::shell::open_url(&url);
+        }),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1607,30 +1667,15 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     let scope = s.sidebar_computer();
     let open = s.menu == Some(OpenMenu::ComputerPicker);
 
-    let (glyph, status, status_color) = match scope {
-        "all" => (&super::parts::glyphs::NETWORK, "Fleet", k.c.text_accent),
-        "local" | "self" => match computer_link(s, "local") {
-            ComputerLink::Offline => (&super::parts::glyphs::COMPUTER, "Offline", k.c.warning.fg),
-            // Still connecting to this computer's own gateway.
-            ComputerLink::Paired => (
-                &super::parts::glyphs::COMPUTER,
-                "This computer",
-                k.c.icon_muted,
-            ),
-            ComputerLink::Online => (
-                &super::parts::glyphs::COMPUTER,
-                "This computer",
-                k.c.success.fg,
-            ),
-        },
-        _ => {
-            let (label, color) = match computer_link(s, scope) {
-                ComputerLink::Online => ("Online", k.c.success.fg),
-                ComputerLink::Offline => ("Offline", k.c.warning.fg),
-                ComputerLink::Paired => ("Paired", k.c.icon_muted),
-            };
-            (&super::parts::glyphs::COMPUTER, label, color)
-        }
+    let glyph = if scope == "all" {
+        &super::parts::glyphs::NETWORK
+    } else {
+        &super::parts::glyphs::COMPUTER
+    };
+    let (icon_ink, text_ink) = if open {
+        (k.c.icon_base, k.c.text_base)
+    } else {
+        (k.c.icon_muted, k.c.text_muted)
     };
     let mut trigger = rune::row()
         .key("computer-switcher-trigger")
@@ -1643,31 +1688,25 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         .cursor(rune::Cursor::Pointer)
         .role("button")
         .label(super::copy::tr_ref(language, "Switch computer"))
-        .child(rune::icon(glyph, 15.0).color(status_color))
+        .child(rune::icon(glyph, 15.0).color(icon_ink))
         .child(
             rune::text(s.computer_short_name(scope))
-                .font(k.ty.ui_medium)
-                .color(k.c.text_base)
+                .font(k.ty.ui)
+                .color(text_ink)
                 .truncate()
                 .grow(1.0)
                 .min_w(0.0),
         )
-        .child(
-            el().size(6.0, 6.0)
-                .radius(3.0)
-                .fill(status_color)
-                .help(super::copy::tr_ref(language, status)),
-        )
         .child(super::art::directional_arrow(
             s,
             k,
-            10.0,
+            12.0,
             if open {
                 -std::f32::consts::FRAC_PI_2
             } else {
                 std::f32::consts::FRAC_PI_2
             },
-            k.c.icon_muted,
+            icon_ink,
         ))
         .on_press(|s: &mut UiState| {
             let open = s.menu == Some(OpenMenu::ComputerPicker);
@@ -1690,7 +1729,7 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     menu = menu.item(
         MenuItem::new(super::copy::tr_ref(language, "All computers"))
             .description(super::copy::tr_ref(language, "Show all sessions"))
-            .lead(rune::icon(&super::parts::glyphs::NETWORK, 15.0).color(k.c.text_accent))
+            .lead(rune::icon(&super::parts::glyphs::NETWORK, 15.0).color(k.c.icon_muted))
             .checked(scope == "all")
             .on_select(|s: &mut UiState| {
                 s.menu = None;
@@ -1751,8 +1790,7 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             MenuItem::new(super::copy::tr_ref(language, "Manage computers"))
                 .lead(rune::icon(&super::icons::CONTROLS, 16.0).color(k.c.text_muted))
                 .on_select(|s: &mut UiState| {
-                    s.go(Mode::Settings);
-                    super::settings::open(s, super::SettingsTab::Computers);
+                    s.open_settings(super::SettingsTab::Computers);
                 }),
         )
         .build(k, layer)
@@ -1818,8 +1856,7 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         .icon(&super::icons::GRID)
         .selected(s.mode == Mode::Settings && s.settings_tab == super::SettingsTab::Plugins)
         .on_select(|s: &mut UiState, _: &mut Tx| {
-            s.go(Mode::Settings);
-            super::settings::open(s, super::SettingsTab::Plugins);
+            s.open_settings(super::SettingsTab::Plugins);
         })
         .build(k)
         .key("nav-plugins");
@@ -2956,6 +2993,18 @@ mod tests {
         assert!(
             switcher.rect[0] < filter_btn.rect[0] && filter_btn.rect[0] < search_btn.rect[0],
             "order must be computer switcher -> filter -> search"
+        );
+        // Computer switcher trigger must have no right-side 6×6 colored status dot.
+        assert!(
+            !nodes.iter().any(|n| {
+                (n.rect[2] - 6.0).abs() < 0.5
+                    && (n.rect[3] - 6.0).abs() < 0.5
+                    && n.rect[0] >= switcher.rect[0]
+                    && n.rect[0] + n.rect[2] <= switcher.rect[0] + switcher.rect[2]
+                    && n.rect[1] >= switcher.rect[1]
+                    && n.rect[1] + n.rect[3] <= switcher.rect[1] + switcher.rect[3]
+            }),
+            "computer switcher trigger must not render a 6x6 status dot"
         );
 
         // Session row must not render trailing "3d" age badge.

@@ -693,7 +693,7 @@ pub(super) fn manual_upgrade_banner(k: &Kit, lang: crate::config::Language, id: 
                 )
                 .child(
                     button(tr_s("Copy command"))
-                        .on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
+                        .on_press(move |s: &mut UiState, tx: &mut Tx| {
                             tx.copy(cmd_str.clone());
                             s.toast(tr(lang, "Copied to clipboard"), Some(cmd_str.clone()));
                         })
@@ -1039,7 +1039,7 @@ pub(super) fn groups(s: &UiState, k: &Kit, id: &str) -> Vec<El> {
         let peer_url = s.peer_url(id);
         let mut invite_actions = hrow().gap(8.0).center_y().flex_wrap().child(
             button(tr_s("Copy code"))
-                .on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
+                .on_press(move |s: &mut UiState, tx: &mut Tx| {
                     tx.copy(code_copy.clone());
                     s.toast(tr(lang, "Copied to clipboard"), Some(code_copy.clone()));
                 })
@@ -1050,7 +1050,7 @@ pub(super) fn groups(s: &UiState, k: &Kit, id: &str) -> Vec<El> {
             let url_copy = url.clone();
             invite_actions = invite_actions.child(
                 button(tr_s("Copy address"))
-                    .on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
+                    .on_press(move |s: &mut UiState, tx: &mut Tx| {
                         tx.copy(url_copy.clone());
                         s.toast(tr(lang, "Copied to clipboard"), Some(url_copy.clone()));
                     })

@@ -272,7 +272,7 @@ impl Compositor<UiState> for Fx {
         VIEWPORT[0].store(f.size.0, Ordering::Relaxed);
         VIEWPORT[1].store(f.size.1, Ordering::Relaxed);
         let t = f.rt.t as f32;
-        let reduced = f.rt.reduced_motion;
+        let reduced = f.rt.reduced_motion();
         // GPU memory telemetry for `RUST_LOG=muqun_desktop=debug`: Rune's
         // isolated-layer targets and image atlas pages, every ~5 s.
         self.frames += 1;

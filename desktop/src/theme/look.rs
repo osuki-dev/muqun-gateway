@@ -49,10 +49,35 @@ pub const MOVE: Spring = Spring::new(0.36, 0.1);
 /// a short cross-fade, instant under reduce motion.
 const FOCUS_FADE: Spring = Spring::new(0.15, 0.0);
 
+/// Harmonized rounded-stroke directional chevrons matching Muqun's monoline
+/// icon family (16×16 viewbox, 1.55pt round caps/joins, optically centered at
+/// `(8, 8)` so quarter-turn rotations align identically with fixed directions).
+pub static CHEVRON_RIGHT: rune::Icon = rune::Icon {
+    name: "muqun-chevron-right",
+    view: 16.0,
+    body: r#"<path d="M6.25 4.25L10 8L6.25 11.75" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+pub static CHEVRON_DOWN: rune::Icon = rune::Icon {
+    name: "muqun-chevron-down",
+    view: 16.0,
+    body: r#"<path d="M4.25 6.25L8 10L11.75 6.25" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+pub static CHEVRON_UP: rune::Icon = rune::Icon {
+    name: "muqun-chevron-up",
+    view: 16.0,
+    body: r#"<path d="M4.25 9.75L8 6L11.75 9.75" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 /// Apply the owner's text size, density and corner profile to a kit: every
 /// type token scales, compact density tightens line heights, and the radii
 /// follow the shape. Shape and size are the owner's choices, never a theme's.
 pub fn tune_kit(k: &mut Kit, appearance: &Appearance) {
+    k.glyph.caret_right = &CHEVRON_RIGHT;
+    k.glyph.triangle_right = &CHEVRON_RIGHT;
+    k.glyph.chevron_down = &CHEVRON_DOWN;
+    k.glyph.triangle_down = &CHEVRON_DOWN;
+    k.glyph.chevron_up = &CHEVRON_UP;
+
     let scale = appearance.text_scale();
     let lines = if appearance.density == crate::config::Density::Compact {
         0.92
@@ -691,6 +716,32 @@ mod tests {
                 oklab_chroma(c) < 0.01,
                 "neutral theme glow should stay neutral, got chroma {}",
                 oklab_chroma(c)
+            );
+        }
+    }
+
+    #[test]
+    fn tune_kit_replaces_filled_triangles_with_harmonized_stroke_chevrons() {
+        let mut k = Kit::neutral(true);
+        tune_kit(&mut k, &Appearance::default());
+        for glyph in [
+            k.glyph.caret_right,
+            k.glyph.triangle_right,
+            k.glyph.chevron_down,
+            k.glyph.triangle_down,
+            k.glyph.chevron_up,
+        ] {
+            assert!(
+                glyph.name.starts_with("muqun-chevron-"),
+                "expected unified stroke chevron, got {}",
+                glyph.name
+            );
+            assert!(
+                glyph.body.contains(r#"fill="none""#)
+                    && glyph.body.contains(r#"stroke="currentColor""#)
+                    && glyph.body.contains(r#"stroke-linecap="round""#),
+                "{} must be a rounded-stroke chevron rather than a filled wedge",
+                glyph.name
             );
         }
     }

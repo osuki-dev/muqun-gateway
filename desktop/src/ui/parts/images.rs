@@ -220,11 +220,61 @@ pub(crate) fn picture_full(images: &rune::ImageCache, path: &Path) -> rune::Imag
 
 /// One picture at `height`, as wide as its shape asks (within reason): a
 /// button that opens it full size.
-fn thumbnail(k: &Kit, s: &UiState, path: &Path, key: String, height: f32) -> El {
+pub(crate) fn thumbnail(k: &Kit, s: &UiState, path: &Path, key: String, height: f32) -> El {
     let open = path.to_path_buf();
     thumbnail_with(k, s, path, key, height, move |s: &mut UiState| {
         s.open_attachment_image(&open)
     })
+}
+
+/// Measured `(width, height, El)` for an in-flow inline thumbnail inside a
+/// message line (`El::inline`), opening full-size on click.
+pub(crate) fn inline_thumbnail_box(
+    k: &Kit,
+    s: &UiState,
+    path: Option<&Path>,
+    key: String,
+    target_height: f32,
+) -> (f32, f32, El) {
+    let Some(path) = path.filter(|p| p.is_file()) else {
+        let w = (target_height * 4.0 / 3.0).round();
+        return (w, target_height, placeholder(k, key, target_height));
+    };
+    let Some(images) = s.images.as_ref() else {
+        let w = (target_height * 4.0 / 3.0).round();
+        return (w, target_height, placeholder(k, key, target_height));
+    };
+    let image = picture_file(images, path);
+    let max_inline_w = 180.0_f32.max(target_height * 2.2);
+    let (width, height) = match image.size().or_else(|| dimensions(path)) {
+        Some([w, h]) if w > 0 && h > 0 => {
+            let aspect = w as f32 / h as f32;
+            let width = (target_height * aspect).clamp(36.0, max_inline_w).round();
+            let height = (width / aspect).clamp(28.0, target_height).round();
+            (width, height)
+        }
+        _ => ((target_height * 4.0 / 3.0).round(), target_height),
+    };
+    let label = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Image".into());
+    let open = path.to_path_buf();
+    let el = k
+        .interactive(
+            el().key(key)
+                .pixels_fit(image.pixels(), SurfaceFit::Fill)
+                .w(width)
+                .h(height)
+                .shrink()
+                .radius(k.radius.sm)
+                .clip_rounded(k.radius.sm)
+                .border(1.0, k.c.border_weak.alpha(0.45)),
+        )
+        .cursor(Cursor::Pointer)
+        .label(label)
+        .on_press(move |s: &mut UiState| s.open_attachment_image(&open));
+    (width, height, el)
 }
 
 /// [`thumbnail`] that does `open` when pressed.

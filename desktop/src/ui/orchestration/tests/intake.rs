@@ -24,6 +24,7 @@ fn session(asid: &str, status: &str) -> AgentSessionInfo {
 fn shepherd_session(status: &str) -> (UiState, crate::model::commands::CommandReceiver) {
     let (tx, rx) = crate::model::commands::channel();
     let mut s = UiState::new(tx);
+    s.cfg.plugins_disabled.remove("mao");
     s.hub_label = "This computer".into();
     s.sessions = vec![session("s1", status)];
     s.selected = Some("s1".into());
@@ -497,6 +498,7 @@ fn home_start(
 ) {
     let (tx, mut rx) = crate::model::commands::channel();
     let mut s = UiState::new(tx);
+    s.cfg.plugins_disabled.remove("mao");
     s.hub_label = "This computer".into();
     s.cfg.ui.mao.enabled = true;
     s.start_agent = "claude".into();
@@ -1070,6 +1072,7 @@ fn an_answer_for_a_computer_not_shown_frees_that_computers_composer() {
 fn explicit_home_agent_model_and_effort_survive_shepherd_pool_and_plain_routing() {
     let (tx, mut rx) = crate::model::commands::channel();
     let mut s = UiState::new(tx);
+    s.cfg.plugins_disabled.remove("mao");
     s.hub_label = "This computer".into();
     s.cfg.ui.mao.enabled = true;
     s.cfg.ui.mao.shepherd_pool = vec![shepherd_entry("claude", "sonnet", Some("medium"))];

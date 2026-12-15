@@ -95,7 +95,15 @@ pub(crate) async fn prepare_session_agent(
     // restart a user's adopted service while preparing a message.
     if matches!(
         agent.kind(),
-        "deepseek" | "claude" | "antigravity" | "cursor" | "copilot" | "fx" | "qoder" | "pi"
+        "deepseek"
+            | "claude"
+            | "antigravity"
+            | "grok"
+            | "cursor"
+            | "copilot"
+            | "fx"
+            | "qoder"
+            | "pi"
     ) {
         return if agent.mcp_server_connected(SERVER_NAME, directory).await? {
             Ok(())

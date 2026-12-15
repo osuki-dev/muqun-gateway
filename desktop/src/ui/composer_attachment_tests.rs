@@ -182,3 +182,65 @@ fn document_upload_never_targets_another_computer_even_with_same_session_id() {
         assert!(s.deferred_attachments.is_empty());
     }
 }
+
+#[test]
+fn image_pills_renumber_after_existing_images_edits_deletions_and_reorderings() {
+    let (tx, _) = crate::model::commands::channel();
+    let mut s = UiState::new(tx);
+    s.selected = Some("s1".into());
+    s.mode = super::super::Mode::Session;
+
+    // Reproduce Screenshot 4: line 1 already has `[Image #1] [Image #2]` (with 2 unpilled staged images),
+    // then pasting 2 more images on line 2 must number them `[Image #3]` and `[Image #4]`!
+    let mut first = uploaded();
+    first.path = "/uploads/one.png".into();
+    let mut second = uploaded();
+    second.path = "/uploads/two.png".into();
+    s.staged.push(first);
+    s.staged.push(second);
+    s.draft = fresh("[Image #1] [Image #2] Why is this off?\n");
+    s.draft.set_caret(s.draft.text.len());
+
+    let n3 = insert_staged_image_pill(&mut s, 101);
+    s.draft.insert("Git click ");
+    let n4 = insert_staged_image_pill(&mut s, 102);
+    assert_eq!((n3, n4), (3, 4));
+    assert!(s.draft.text.contains("[Image #3]"));
+    assert!(s.draft.text.contains("[Image #4]"));
+
+    let mut third = uploaded();
+    third.path = "/uploads/three.png".into();
+    let mut fourth = uploaded();
+    fourth.path = "/uploads/four.png".into();
+    finish_staging(&mut s, 101, Ok(third));
+    finish_staging(&mut s, 102, Ok(fourth));
+
+    // Removing `[Image #3]` immediately renumbers `[Image #4]` down to `[Image #3]`.
+    remove_image_pill(&mut s.draft, 101);
+    on_draft_change(&mut s, Slot::Session);
+    assert!(!s.draft.text.contains("[Image #4]"));
+    assert!(s.draft.text.contains("[Image #3]"));
+    assert_eq!(s.staged.len(), 3);
+
+    // Prepending a pilled image before an existing pilled image renumbers top-to-bottom
+    // and keeps `s.staged` ordered identically to the document order of image pills.
+    let mut s2 = UiState::new(crate::model::commands::channel().0);
+    s2.mode = super::super::Mode::Session;
+    s2.draft = fresh("tail");
+    s2.draft.set_caret(s2.draft.text.len());
+    insert_staged_image_pill(&mut s2, 201);
+    let mut img_tail = uploaded();
+    img_tail.path = "/uploads/tail.png".into();
+    finish_staging(&mut s2, 201, Ok(img_tail));
+
+    s2.draft.set_caret(0);
+    let first_num = insert_staged_image_pill(&mut s2, 202);
+    let mut img_head = uploaded();
+    img_head.path = "/uploads/head.png".into();
+    finish_staging(&mut s2, 202, Ok(img_head));
+    assert_eq!(first_num, 1);
+    assert!(s2.draft.text.starts_with("[Image #1] "));
+    assert!(s2.draft.text.contains("tail[Image #2]"));
+    let paths: Vec<_> = s2.staged.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, vec!["/uploads/head.png", "/uploads/tail.png"]);
+}

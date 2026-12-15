@@ -473,16 +473,22 @@ pub fn session_banner(s: &UiState, k: &Kit) -> Option<El> {
     session_banner_for(s, k, current_asid, false)
 }
 
-fn cursor_window_applies_bare(window_id: &str, target_bare: Option<&str>) -> bool {
+fn grok_window_applies_bare(window_id: &str, target_bare: Option<&str>) -> bool {
     let wid = window_id.trim().to_ascii_lowercase();
-    if wid != "cursor-api" && wid != "cursor-auto" {
+    if !matches!(
+        wid.as_str(),
+        "grok-api" | "grok-auto" | "cursor-api" | "cursor-auto"
+    ) {
         return true;
     }
     let Some(bare) = target_bare.map(str::trim).filter(|m| !m.is_empty()) else {
         return true;
     };
-    let is_auto = bare == "auto" || bare.starts_with("auto[") || bare.starts_with("composer");
-    if wid == "cursor-auto" {
+    let is_auto = bare == "auto"
+        || bare == "default"
+        || bare.starts_with("auto[")
+        || bare.starts_with("composer");
+    if wid == "grok-auto" || wid == "cursor-auto" {
         is_auto
     } else {
         !is_auto
@@ -521,14 +527,14 @@ fn bucket_json_exhausted_reason(
     {
         return Some("individual quota exhausted".into());
     }
-    let is_cursor = bucket
+    let is_grok = bucket
         .get("id")
         .and_then(|v| v.as_str())
-        .is_some_and(|id| id.eq_ignore_ascii_case("cursor"));
+        .is_some_and(|id| id.eq_ignore_ascii_case("grok") || id.eq_ignore_ascii_case("cursor"));
     if let Some(windows) = bucket.get("windows").and_then(|v| v.as_array()) {
         for w in windows {
             let wid = w.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            if is_cursor && !cursor_window_applies_bare(wid, target_bare) {
+            if is_grok && !grok_window_applies_bare(wid, target_bare) {
                 continue;
             }
             let label = w
@@ -602,14 +608,14 @@ pub(crate) fn agent_min_remaining_pct(
         {
             observe(pct);
         }
-        let is_cursor = bucket
+        let is_grok = bucket
             .get("id")
             .and_then(|v| v.as_str())
-            .is_some_and(|id| id.eq_ignore_ascii_case("cursor"));
+            .is_some_and(|id| id.eq_ignore_ascii_case("grok") || id.eq_ignore_ascii_case("cursor"));
         if let Some(windows) = bucket.get("windows").and_then(|v| v.as_array()) {
             for w in windows {
                 let wid = w.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                if is_cursor && !cursor_window_applies_bare(wid, target_bare.as_deref()) {
+                if is_grok && !grok_window_applies_bare(wid, target_bare.as_deref()) {
                     continue;
                 }
                 if w.get("unit")
@@ -753,7 +759,7 @@ fn desktop_fallback_rank(agent: &str) -> u8 {
         "opencode" => 1,
         "antigravity" => 2,
         "claude" => 3,
-        "cursor" => 4,
+        "grok" | "cursor" => 4,
         "copilot" => 5,
         "fx" => 6,
         "deepseek" => 7,

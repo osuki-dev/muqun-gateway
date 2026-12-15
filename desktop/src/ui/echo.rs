@@ -49,7 +49,7 @@ impl BusyDelivery {
 /// Native mid-turn delivery mode for each of the 11 integrated agents when no
 /// explicit `delivery` override is sent:
 /// - `codex`, `claude`, `opencode`, `pi`, `deepseek`: native mid-turn `Steer`.
-/// - `antigravity`, `cursor`, `copilot`, `fx`, `qoder`: single-turn ACP holds
+/// - `antigravity`, `grok`, `copilot`, `fx`, `qoder`: single-turn ACP holds
 ///   the prompt at the head of the session inbox (`Delivery::Steer` priority)
 ///   and dispatches it as soon as the active turn finishes.
 /// - `t3`: native `queue_after_active` (`Queue`).
@@ -502,10 +502,20 @@ pub fn view(cx: &Tcx, echo: &Echo) -> El {
             crate::model::media::cached_upload(&comp, path).unwrap_or_else(|| PathBuf::from(path))
         })
         .collect();
-    if let Some(g) = super::parts::images::gallery_sized(cx, &key, &paths, 0, 150.0) {
+    let raw_body = words(&echo.text);
+    let (unref_paths, _, has_inline) = if cx.s.images.is_some() {
+        super::parts::message::split_unreferenced_images(raw_body, &paths, 0)
+    } else {
+        (paths.clone(), 0, false)
+    };
+    if let Some(g) = super::parts::images::gallery_sized(cx, &key, &unref_paths, 0, 150.0) {
         wrap = wrap.child(g.justify_end().key("echo-imgs"));
     }
-    let body = words(&echo.text).to_string();
+    let body = if has_inline {
+        raw_body.to_string()
+    } else {
+        super::parts::message::strip_image_placeholders(raw_body)
+    };
     if !body.is_empty() {
         let mut bubble = col()
             .key("user")
@@ -515,7 +525,13 @@ pub fn view(cx: &Tcx, echo: &Echo) -> El {
             .py(8.0)
             .radius(k.radius.lg)
             .fill(k.c.layer_02)
-            .child(super::parts::message::rich_text(cx, &key, &body));
+            .child(super::parts::message::rich_text_with_images(
+                cx,
+                &key,
+                &body,
+                if has_inline { &paths } else { &[] },
+                0,
+            ));
         if !cx.s.has_multiple_visible_tiles() {
             bubble = bubble.max_w(620.0);
         }

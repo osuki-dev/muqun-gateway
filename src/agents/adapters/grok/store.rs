@@ -22,11 +22,18 @@ const QUERY_OPEN: &str = "<user_query>\n";
 const QUERY_CLOSE: &str = "\n</user_query>";
 
 fn unavailable() -> AgentError {
-    AgentError::NotAvailable("Cursor's ACP session store is unreadable".into())
+    AgentError::NotAvailable("Grok Build's ACP session store is unreadable".into())
 }
 
-/// The CLI's own rule: `CURSOR_CONFIG_DIR`, else `$XDG_CONFIG_HOME/cursor`,
-/// else `~/.cursor`. The `agent acp` child inherits the same environment.
+/// Grok Build home (`GROK_HOME`, else `~/.grok`).
+fn grok_home() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("GROK_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    Some(dirs::home_dir()?.join(".grok"))
+}
+
+/// Legacy Cursor config fallback (`CURSOR_CONFIG_DIR`, `$XDG_CONFIG_HOME/cursor`, `~/.cursor`).
 fn config() -> Option<PathBuf> {
     let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
     Some(match (set("CURSOR_CONFIG_DIR"), set("XDG_CONFIG_HOME")) {
@@ -37,7 +44,21 @@ fn config() -> Option<PathBuf> {
 }
 
 fn root() -> Option<PathBuf> {
-    Some(config()?.join("acp-sessions"))
+    if let Some(grok) = grok_home().map(|h| h.join("agent-host").join("sessions")) {
+        if grok.is_dir() {
+            return Some(grok);
+        }
+    }
+    config().map(|c| c.join("acp-sessions"))
+}
+
+fn session_db_in(folder: &Path) -> PathBuf {
+    let sqlite = folder.join("session.sqlite");
+    if sqlite.is_file() {
+        sqlite
+    } else {
+        folder.join("store.db")
+    }
 }
 
 /// The terminal UI's folder for chat `id` under `chats` (one subfolder per
@@ -50,16 +71,25 @@ fn chat_folder(chats: &Path, id: &str) -> Option<PathBuf> {
         .ok()?
         .flatten()
         .map(|entry| entry.path().join(id))
-        .find(|folder| folder.join("store.db").is_file())
+        .find(|folder| folder.join("session.sqlite").is_file() || folder.join("store.db").is_file())
 }
 
-/// The store a terminal writes for `id`: its terminal chat, else the ACP
-/// session (`agent --resume` of an ACP id starts a terminal chat of that id).
+/// The store a terminal or ACP host writes for `id`.
 fn terminal_store(id: &str) -> Option<PathBuf> {
+    if valid_id(id) {
+        if let Some(grok_folder) =
+            grok_home().map(|h| h.join("agent-host").join("sessions").join(id))
+        {
+            let db = session_db_in(&grok_folder);
+            if db.is_file() {
+                return Some(db);
+            }
+        }
+    }
     let config = config()?;
     chat_folder(&config.join("chats"), id)
         .or_else(|| valid_id(id).then(|| config.join("acp-sessions").join(id)))
-        .map(|folder| folder.join("store.db"))
+        .map(|folder| session_db_in(&folder))
 }
 
 fn valid_id(id: &str) -> bool {
@@ -124,10 +154,16 @@ pub(super) fn list_at(
         if directory.is_some_and(|wanted| wanted != cwd) {
             continue;
         }
-        let updated = ["store.db-wal", "store.db", "meta.json"]
-            .iter()
-            .filter_map(|name| modified_ms(&folder.join(name)))
-            .max();
+        let updated = [
+            "session.sqlite-wal",
+            "session.sqlite",
+            "store.db-wal",
+            "store.db",
+            "meta.json",
+        ]
+        .iter()
+        .filter_map(|name| modified_ms(&folder.join(name)))
+        .max();
         sessions.push((
             updated.unwrap_or(0),
             json!({ "sessionId": id, "cwd": cwd, "title": title }),
@@ -158,6 +194,12 @@ fn read_meta(path: &Path) -> Option<(String, String)> {
     let meta = read_json(path)?;
     let cwd = meta["cwd"]
         .as_str()
+        .or_else(|| {
+            meta["workspacePaths"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+        })
         .filter(|cwd| Path::new(cwd).is_absolute())?;
     let title: String = meta["title"]
         .as_str()?
@@ -174,11 +216,10 @@ pub(super) fn store_modified(id: &str) -> Option<std::time::SystemTime> {
     if !valid_id(id) {
         return None;
     }
-    let acp = root()?.join(id).join("store.db");
-    let path = if acp.is_file() {
-        acp
-    } else {
-        terminal_store(id)?
+    let acp = root().map(|r| session_db_in(&r.join(id)));
+    let path = match acp {
+        Some(p) if p.is_file() => p,
+        _ => terminal_store(id)?,
     };
     crate::agents::adapters::acp::idle::sqlite_modified(&path)
 }
@@ -272,6 +313,66 @@ pub(super) async fn tail_timeline(
     .await
 }
 
+fn cell_bytes(row: &rusqlite::Row<'_>) -> rusqlite::Result<Vec<u8>> {
+    match row.get_ref(0)? {
+        rusqlite::types::ValueRef::Text(b) | rusqlite::types::ValueRef::Blob(b) => Ok(b.to_vec()),
+        _ => Err(rusqlite::Error::InvalidQuery),
+    }
+}
+
+fn read_sqlite_root_id(db: &rusqlite::Connection) -> Result<(String, bool), AgentError> {
+    if let Ok(manifest) = db.query_row(
+        "SELECT value FROM ItemTable WHERE key = 'agentHost:sessionManifest'",
+        [],
+        cell_bytes,
+    ) {
+        let meta: Value = serde_json::from_slice(&manifest).map_err(|_| unavailable())?;
+        let root_id = meta["latestRootBlobIdHex"]
+            .as_str()
+            .or_else(|| meta["latestRootBlobId"].as_str())
+            .ok_or_else(unavailable)?
+            .to_owned();
+        return Ok((root_id, true));
+    }
+    let meta: String = db
+        .query_row("SELECT value FROM meta WHERE key = '0'", [], |row| {
+            row.get(0)
+        })
+        .map_err(|_| unavailable())?;
+    let meta: Value = hex::decode(meta.trim())
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .ok_or_else(unavailable)?;
+    let root_id = meta["latestRootBlobId"]
+        .as_str()
+        .ok_or_else(unavailable)?
+        .to_owned();
+    Ok((root_id, false))
+}
+
+fn read_sqlite_blob(
+    db: &rusqlite::Connection,
+    grok_kv: bool,
+    blob_id: &str,
+) -> Result<Vec<u8>, AgentError> {
+    if grok_kv {
+        let key = format!("agentKv:blob:{blob_id}");
+        db.query_row(
+            "SELECT value FROM cursorDiskKV WHERE key = ?1",
+            [key],
+            cell_bytes,
+        )
+        .map_err(|_| unavailable())
+    } else {
+        db.query_row(
+            "SELECT data FROM blobs WHERE id = ?1",
+            [blob_id],
+            cell_bytes,
+        )
+        .map_err(|_| unavailable())
+    }
+}
+
 fn tail_snapshot_of(
     path: &Path,
     id: &str,
@@ -288,24 +389,9 @@ fn tail_snapshot_of(
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|_| unavailable())?;
-    let meta: String = db
-        .query_row("SELECT value FROM meta WHERE key = '0'", [], |row| {
-            row.get(0)
-        })
-        .map_err(|_| unavailable())?;
-    let meta: Value = hex::decode(meta.trim())
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .ok_or_else(unavailable)?;
-    let root_id = meta["latestRootBlobId"].as_str().ok_or_else(unavailable)?;
-    let mut blob = db
-        .prepare("SELECT data FROM blobs WHERE id = ?1")
-        .map_err(|_| unavailable())?;
-    let mut read = |blob_id: &str| -> Result<Vec<u8>, AgentError> {
-        blob.query_row([blob_id], |row| row.get::<_, Vec<u8>>(0))
-            .map_err(|_| unavailable())
-    };
-    let root_blob = read(root_id)?;
+    let (root_id, grok_kv) = read_sqlite_root_id(&db)?;
+    let read = |blob_id: &str| read_sqlite_blob(&db, grok_kv, blob_id);
+    let root_blob = read(&root_id)?;
     let mut message_ids = repeated_bytes(&root_blob, 1).ok_or_else(unavailable)?;
     if message_ids.len() > max_tail_messages {
         message_ids.drain(..message_ids.len() - max_tail_messages);
@@ -417,7 +503,7 @@ pub(super) fn snapshot_at(
     id: &str,
     stop: &CancellationToken,
 ) -> Result<NativeSnapshot, AgentError> {
-    snapshot_of(&root.join(id).join("store.db"), id, stop)
+    snapshot_of(&session_db_in(&root.join(id)), id, stop)
 }
 
 fn snapshot_of(
@@ -435,27 +521,11 @@ fn snapshot_of(
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|_| unavailable())?;
-    // `meta['0']` is hex-encoded JSON naming the current root blob.
-    let meta: String = db
-        .query_row("SELECT value FROM meta WHERE key = '0'", [], |row| {
-            row.get(0)
-        })
-        .map_err(|_| unavailable())?;
-    let meta: Value = hex::decode(meta.trim())
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .ok_or_else(unavailable)?;
-    let root_id = meta["latestRootBlobId"].as_str().ok_or_else(unavailable)?;
-    let mut blob = db
-        .prepare("SELECT data FROM blobs WHERE id = ?1")
-        .map_err(|_| unavailable())?;
-    let mut read = |id: &str| -> Result<Vec<u8>, AgentError> {
-        blob.query_row([id], |row| row.get::<_, Vec<u8>>(0))
-            .map_err(|_| unavailable())
-    };
+    let (root_id, grok_kv) = read_sqlite_root_id(&db)?;
+    let read = |blob_id: &str| read_sqlite_blob(&db, grok_kv, blob_id);
     // Field 1 of the root blob repeats the 32-byte ids of the conversation's
     // messages, each a JSON `{role, content}`.
-    let root_blob = read(root_id)?;
+    let root_blob = read(&root_id)?;
     let message_ids = repeated_bytes(&root_blob, 1).ok_or_else(unavailable)?;
     if message_ids.len() > MAX_MESSAGES {
         return Err(unavailable());

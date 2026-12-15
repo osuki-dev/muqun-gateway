@@ -1,11 +1,10 @@
-//! Read-only Cursor account limits reader.
+//! Read-only Grok Build account limits reader.
 //!
-//! Reads the existing Cursor CLI OAuth access token from `~/.config/cursor/auth.json`
-//! (or Linux Secret Service `service=cursor-credentials, account=cursor-user` when
-//! `auth.json` delegates to `os-secret-store`), then queries Cursor's read-only
-//! DashboardService Connect-JSON RPCs (`GetCurrentPeriodUsage`, `GetPlanInfo`,
-//! `GetHardLimit`) on `https://api2.cursor.sh`. Never refreshes tokens, never writes
-//! to disk or keyring, and never triggers macOS Keychain prompts or browser sign-in.
+//! Primarily runs `<grok> usage --json` (`NO_OPEN_BROWSER=1`, bounded timeout
+//! and output size) to read the signed-in Grok Build plan, monthly percentage
+//! used, reset timestamp, and pay-as-you-go status without touching keyrings
+//! or opening browser flows. Falls back to the Connect-JSON DashboardService
+//! reader when explicit test overrides or legacy credentials are provided.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -17,7 +16,7 @@ use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-use crate::agents::adapters::antigravity::account_limits::valid_access_token;
+use crate::agents::adapters::antigravity::account_limits::{parse_rfc3339_ms, valid_access_token};
 use crate::agents::adapters::deepseek::client::read_capped;
 use crate::agents::domain::account_limits::{
     AccountLimit, AccountLimitWindow, AccountLimits, IndividualLimit,
@@ -400,7 +399,7 @@ pub(crate) fn project_limits(
     let mut windows = Vec::new();
     if let Some(pct) = total_pct {
         windows.push(percent_window(
-            "cursor-total",
+            "grok-total",
             "Included total",
             pct,
             resets_at_ms,
@@ -408,7 +407,7 @@ pub(crate) fn project_limits(
     }
     if let Some(pct) = auto_pct {
         windows.push(percent_window(
-            "cursor-auto",
+            "grok-auto",
             "Auto & Composer",
             pct,
             resets_at_ms,
@@ -416,7 +415,7 @@ pub(crate) fn project_limits(
     }
     if let Some(pct) = api_pct {
         windows.push(percent_window(
-            "cursor-api",
+            "grok-api",
             "Named API models",
             pct,
             resets_at_ms,
@@ -435,7 +434,7 @@ pub(crate) fn project_limits(
                 .filter(|v| v.is_finite() && *v > 0.0);
             if let (Some(inc), Some(lim)) = (included, limit) {
                 windows.push(percent_window(
-                    "cursor-included",
+                    "grok-included",
                     "Included usage",
                     (inc / lim * 100.0).clamp(0.0, 100.0),
                     resets_at_ms,
@@ -473,8 +472,8 @@ pub(crate) fn project_limits(
         ordinary_usage_allowed: Some(!blocked),
         reset_credits: None,
         limits: vec![AccountLimit {
-            id: "cursor".to_owned(),
-            name: Some("Cursor".to_owned()),
+            id: "grok".to_owned(),
+            name: Some("Grok Build".to_owned()),
             plan_type,
             model_id: None,
             credits: None,
@@ -486,13 +485,140 @@ pub(crate) fn project_limits(
     })
 }
 
+/// Projects `grok usage --json` output into `AccountLimits`.
+pub(crate) fn project_cli_usage(val: &Value, now_ms: u64) -> Option<AccountLimits> {
+    if val.get("status").and_then(Value::as_str) != Some("ok") {
+        return None;
+    }
+    let plan_type = val.get("plan").and_then(|v| bounded_str(v, 64));
+    let used_pct = val
+        .get("usedPercent")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)?;
+    let resets_at_ms = val
+        .get("resetsAt")
+        .and_then(Value::as_str)
+        .and_then(parse_rfc3339_ms);
+    let period = val
+        .get("period")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("monthly");
+    let (win_id, win_label, duration_mins) = if period.eq_ignore_ascii_case("weekly") {
+        ("grok-weekly", None, Some(10_080))
+    } else if period.eq_ignore_ascii_case("5h") {
+        ("grok-5h", None, Some(300))
+    } else {
+        ("grok-monthly", Some("Monthly"), None)
+    };
+    let used_clamped = used_pct.clamp(0.0, 100.0);
+    let remaining = (100.0 - used_clamped).clamp(0.0, 100.0);
+    let window = AccountLimitWindow {
+        id: win_id.to_owned(),
+        label: win_label.map(str::to_owned),
+        unit: "percent".to_owned(),
+        used: Some(used_clamped),
+        limit: Some(100.0),
+        remaining: Some(remaining),
+        window_duration_minutes: duration_mins,
+        resets_at_ms,
+    };
+
+    let payg_mode = val
+        .pointer("/payAsYouGo/mode")
+        .and_then(Value::as_str)
+        .unwrap_or("disabled");
+    let payg_enabled = !payg_mode.eq_ignore_ascii_case("disabled");
+    let (individual_limit, spend_reached) =
+        extract_spend_limit(val.get("payAsYouGo").unwrap_or(&Value::Null), resets_at_ms);
+    let blocked = used_pct >= 99.5 && (!payg_enabled || spend_reached == Some(true));
+
+    Some(AccountLimits {
+        status: "available",
+        reason: None,
+        observed_at_ms: now_ms,
+        ordinary_usage_allowed: Some(!blocked),
+        reset_credits: None,
+        limits: vec![AccountLimit {
+            id: "grok".to_owned(),
+            name: Some("Grok Build".to_owned()),
+            plan_type,
+            model_id: None,
+            credits: None,
+            individual_limit,
+            spend_control_reached: if blocked { Some(true) } else { spend_reached },
+            limit_reached_reason: blocked.then(|| "quota_exhausted".to_owned()),
+            windows: vec![window],
+        }],
+    })
+}
+
+async fn read_cli_usage(
+    binary: &str,
+    now_ms: u64,
+    stop: &CancellationToken,
+) -> Option<AccountLimits> {
+    use tokio::io::AsyncReadExt as _;
+    let mut child = tokio::process::Command::new(binary)
+        .args(["usage", "--json"])
+        .env("NO_OPEN_BROWSER", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let stderr = child.stderr.take()?;
+    let collect = async {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut stdout = stdout.take(MAX_RESPONSE_BYTES as u64);
+        let mut stderr = stderr.take(MAX_RESPONSE_BYTES as u64);
+        let _ = tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err));
+        let status = child.wait().await.ok()?;
+        Some((status, out, err))
+    };
+    let (status, out, err) = tokio::select! {
+        _ = stop.cancelled() => return Some(AccountLimits::unavailable("temporarily_unavailable")),
+        res = tokio::time::timeout(Duration::from_secs(15), collect) => res.ok()??,
+    };
+    if let Ok(val) = serde_json::from_slice::<Value>(&out) {
+        if let Some(limits) = project_cli_usage(&val, now_ms) {
+            return Some(limits);
+        }
+    }
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out),
+        String::from_utf8_lossy(&err)
+    )
+    .to_ascii_lowercase();
+    if combined.contains("not signed in") || combined.contains("not logged in") {
+        return Some(AccountLimits::unavailable("not_authenticated"));
+    }
+    if !status.success() {
+        return None;
+    }
+    None
+}
+
 pub(crate) async fn read_account_limits(
+    binary: Option<&str>,
     stop: &CancellationToken,
     overrides: Option<&TestOverrides>,
 ) -> AccountLimits {
     let default_ov = TestOverrides::default();
     let ov = overrides.unwrap_or(&default_ov);
     let now_ms = ov.now_ms.unwrap_or_else(crate::tasks::domain::now_ms);
+
+    if overrides.is_none() {
+        if let Some(bin) = binary {
+            if let Some(limits) = read_cli_usage(bin, now_ms, stop).await {
+                return limits;
+            }
+        }
+    }
 
     let (access_token, has_refresh_token) = match resolve_credential(ov, now_ms, stop).await {
         CredentialState::Ready {
@@ -667,20 +793,20 @@ mod tests {
             now_ms: Some(1_795_000_000_000),
             file_only: true,
         };
-        let limits = read_account_limits(&stop, Some(&ov)).await;
+        let limits = read_account_limits(None, &stop, Some(&ov)).await;
         assert_eq!(limits.status, "available");
         assert_eq!(limits.ordinary_usage_allowed, Some(true));
         assert_eq!(limits.limits.len(), 1);
 
         let bucket = &limits.limits[0];
-        assert_eq!(bucket.id, "cursor");
+        assert_eq!(bucket.id, "grok");
         assert_eq!(bucket.plan_type.as_deref(), Some("Pro+"));
         assert_eq!(bucket.windows.len(), 3);
-        assert_eq!(bucket.windows[0].id, "cursor-total");
+        assert_eq!(bucket.windows[0].id, "grok-total");
         assert!((bucket.windows[0].remaining.unwrap() - 0.91).abs() < 0.01);
         assert_eq!(bucket.windows[0].resets_at_ms, Some(1_796_118_286_000));
-        assert_eq!(bucket.windows[1].id, "cursor-auto");
-        assert_eq!(bucket.windows[2].id, "cursor-api");
+        assert_eq!(bucket.windows[1].id, "grok-auto");
+        assert_eq!(bucket.windows[2].id, "grok-api");
         assert_eq!(bucket.windows[2].remaining, Some(0.0));
 
         let spend = bucket.individual_limit.as_ref().unwrap();
@@ -730,8 +856,32 @@ mod tests {
             file_only: true,
             ..Default::default()
         };
-        let res = read_account_limits(&stop, Some(&ov)).await;
+        let res = read_account_limits(None, &stop, Some(&ov)).await;
         assert_eq!(res.status, "unavailable");
         assert_eq!(res.reason, Some("temporarily_unavailable"));
+    }
+
+    #[test]
+    fn cli_usage_json_projects_monthly_grok_build_plan() {
+        let payload = json!({
+            "status": "ok",
+            "plan": "Pro+",
+            "period": "monthly",
+            "usedPercent": 7.5,
+            "resetsAt": "2027-01-01T09:44:46Z",
+            "payAsYouGo": { "mode": "disabled" },
+            "partialFailure": null
+        });
+        let limits = project_cli_usage(&payload, 1_797_000_000_000).unwrap();
+        assert_eq!(limits.status, "available");
+        assert_eq!(limits.ordinary_usage_allowed, Some(true));
+        let bucket = &limits.limits[0];
+        assert_eq!(bucket.id, "grok");
+        assert_eq!(bucket.name.as_deref(), Some("Grok Build"));
+        assert_eq!(bucket.plan_type.as_deref(), Some("Pro+"));
+        assert_eq!(bucket.windows.len(), 1);
+        assert_eq!(bucket.windows[0].id, "grok-monthly");
+        assert_eq!(bucket.windows[0].remaining, Some(92.5));
+        assert!(bucket.windows[0].resets_at_ms.is_some());
     }
 }

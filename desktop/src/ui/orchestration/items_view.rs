@@ -42,9 +42,18 @@ pub(super) fn panel(s: &UiState, k: &Kit, run: &MaoRun) -> El {
             }
         })
         .child(
-            text(if open { "▾" } else { "▸" })
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
+            crate::ui::art::directional_arrow(
+                s,
+                k,
+                12.0,
+                if open {
+                    std::f32::consts::FRAC_PI_2
+                } else {
+                    0.0
+                },
+                k.c.icon_muted,
+            )
+            .a11y_hidden(),
         )
         .child(
             text(tr_ref(language, "Work and checks"))

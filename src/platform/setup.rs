@@ -110,7 +110,7 @@ pub(crate) fn setup(
             copilot: agents::runtime::CopilotConfig::default(),
             claude: agents::runtime::ClaudeConfig::default(),
             antigravity: agents::runtime::AntigravityConfig::default(),
-            cursor: agents::runtime::CursorConfig::default(),
+            grok: agents::runtime::GrokConfig::default(),
             agent_runtime: crate::platform::config::AgentRuntimeConfig::default(),
             store: crate::platform::config::StoreConfig::default(),
             mcp: crate::platform::config::McpConfig::default(),

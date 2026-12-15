@@ -1640,5 +1640,10 @@
   "Referenced files": "참조 파일",
   "Conversation context": "대화 컨텍스트",
   "Open source session": "원본 세션 열기",
-  "Modified": "수정됨"
+  "Modified": "수정됨",
+  "Beta": "Beta",
+  "Enable Beta": "Enable Beta",
+  "Disable Beta": "Disable Beta",
+  "Smart orchestration is currently in Beta and disabled by default. Enable it to orchestrate multi-agent planning, delegation, and independent review.": "Smart orchestration is currently in Beta and disabled by default. Enable it to orchestrate multi-agent planning, delegation, and independent review.",
+  "Starts on first use": "첫 사용 시 타이머 시작"
 }

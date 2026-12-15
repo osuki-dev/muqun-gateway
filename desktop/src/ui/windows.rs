@@ -370,6 +370,21 @@ impl UiState {
                 return;
             }
         }
+        if self.tiles.is_empty() && self.selected.is_none() {
+            self.tiles.push(Tile::empty());
+            self.tiles.push(Tile::empty());
+            self.focus = 0;
+            self.tile_tree = crate::config::TileNode::Split {
+                across: true,
+                ratio: 0.5,
+                a: Box::new(crate::config::TileNode::Leaf(0)),
+                b: Box::new(crate::config::TileNode::Leaf(1)),
+            };
+            self.mode = Mode::Session;
+            tiles::fill_plugin_tile(self, 1, plugin_id);
+            self.toggle_tile_pop_at(1);
+            return;
+        }
         self.switch_plugin_surface(plugin_id, crate::plugin::PluginSlot::Tile);
         if let Some(i) = self.tile_of_plugin(plugin_id) {
             if !self.tiles.get(i).is_some_and(|t| t.popped) {

@@ -680,7 +680,7 @@ impl<'a> ToolCard<'a> {
             let label = format!("{}: {}", cx.t("Open file"), self.title);
             line = line.label(label.clone()).help(label);
         }
-        let line = line.on_press_tx(move |s: &mut UiState, tx: &mut rune::Tx| {
+        let line = line.on_press(move |s: &mut UiState, tx: &mut rune::Tx| {
             if open_file_on_press {
                 if let Some(path) = &open_path {
                     tx.blur();
@@ -1014,7 +1014,7 @@ pub fn tray_button(
     .role("button")
     .label(label.to_string())
     .help(label.to_string())
-    .on_press_tx(f)
+    .on_press(f)
 }
 
 /// A plain block with the card look, for parts that are not tool calls.

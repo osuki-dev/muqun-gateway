@@ -196,7 +196,7 @@ impl Drop for AgentManager {
         // external manager must cancel them. Adopted services stay untouched.
         if matches!(
             self.agent.kind(),
-            "codex" | "fx" | "qoder" | "pi" | "claude" | "antigravity" | "cursor" | "copilot"
+            "codex" | "fx" | "qoder" | "pi" | "claude" | "antigravity" | "grok" | "copilot"
         ) {
             (self.shutdown_handle)();
         }
@@ -642,15 +642,15 @@ impl AgentManager {
         (manager, driver)
     }
 
-    /// Assemble the lazy ACP adapter; each Cursor session owns its own `agent acp`.
-    pub fn connect_cursor(
+    /// Assemble the lazy ACP adapter; each Grok Build session owns its own `grok agent stdio`.
+    pub fn connect_grok(
         binary: String,
         directory: String,
         version: Option<String>,
         events_tx: broadcast::Sender<AgentDomainEvent>,
-    ) -> (Self, Arc<crate::agents::adapters::cursor::CursorDriver>) {
-        let mirror = Arc::new(MemoryMirror::for_agent("cursor"));
-        let driver = crate::agents::adapters::cursor::CursorDriver::new(
+    ) -> (Self, Arc<crate::agents::adapters::grok::GrokDriver>) {
+        let mirror = Arc::new(MemoryMirror::for_agent("grok"));
+        let driver = crate::agents::adapters::grok::GrokDriver::new(
             binary,
             directory,
             mirror.clone(),
@@ -662,7 +662,7 @@ impl AgentManager {
             driver.clone(),
             mirror,
             events_tx,
-            "stdio://cursor-acp".into(),
+            "stdio://grok-acp".into(),
             version,
             Arc::new(move || connected.has_live_stream()),
             Arc::new(move || shutdown.stop()),

@@ -104,7 +104,7 @@ pub(super) fn mount(s: &UiState, k: &Kit, layer: &mut Vec<El>) {
         _ => Some(
             Button::new(tr("Quit Muqun"))
                 .variant(ButtonVariant::Ghost)
-                .on_press_tx(|_: &mut UiState, tx| tx.quit())
+                .on_press(|_: &mut UiState, tx: &mut rune::Tx| tx.quit())
                 .build(k)
                 .key("gateway-quit"),
         ),

@@ -42,7 +42,7 @@ pub(crate) const KINDS: [&str; 11] = [
     "copilot",
     "claude",
     "antigravity",
-    "cursor",
+    "grok",
 ];
 
 /// Fields answered as `true`/`false` (set or not), never in clear.
@@ -69,7 +69,9 @@ fn fields(kind: &str) -> &'static [&'static str] {
         ],
         "codex" | "copilot" => &["enabled", "binary"],
         "claude" => &["enabled", "binary", "acp_package", "idle_timeout_secs"],
-        "fx" | "qoder" | "antigravity" | "cursor" => &["enabled", "binary", "idle_timeout_secs"],
+        "fx" | "qoder" | "antigravity" | "grok" | "cursor" => {
+            &["enabled", "binary", "idle_timeout_secs"]
+        }
         _ => &[],
     }
 }
@@ -94,7 +96,7 @@ fn stored(config: &Config, kind: &str) -> Option<Map<String, Value>> {
         "copilot" => block(&config.copilot),
         "claude" => block(&config.claude),
         "antigravity" => block(&config.antigravity),
-        "cursor" => block(&config.cursor),
+        "grok" | "cursor" => block(&config.grok),
         _ => return None,
     };
     for field in fields(kind) {
@@ -121,7 +123,7 @@ fn replace(config: &mut Config, kind: &str, map: Map<String, Value>) -> Result<(
         "copilot" => config.copilot = parse(map)?,
         "claude" => config.claude = parse(map)?,
         "antigravity" => config.antigravity = parse(map)?,
-        "cursor" => config.cursor = parse(map)?,
+        "grok" | "cursor" => config.grok = parse(map)?,
         _ => return Err("unknown agent".into()),
     }
     Ok(())

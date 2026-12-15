@@ -481,10 +481,18 @@ pub(crate) fn target_session_bar(
     }
     if can_pick {
         label_row = label_row.child(
-            text(if open { "▴" } else { "▾" })
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .a11y_hidden(),
+            super::art::directional_arrow(
+                s,
+                k,
+                12.0,
+                if open {
+                    -std::f32::consts::FRAC_PI_2
+                } else {
+                    std::f32::consts::FRAC_PI_2
+                },
+                k.c.icon_muted,
+            )
+            .a11y_hidden(),
         );
     }
 
@@ -706,7 +714,6 @@ fn branch_switcher_dropdown(
     let language = s.cfg.general.language;
     let open = s.menu == Some(OpenMenu::GitBranch);
     let can_switch = !local.is_empty();
-    let chevron = if open { "▴" } else { "▾" };
     let tooltip = match upstream {
         Some(up) if !up.is_empty() => format!("{cur_branch} → {up}"),
         _ => tr(language, "Switch branch"),
@@ -756,10 +763,18 @@ fn branch_switcher_dropdown(
         );
     }
     trigger = trigger.child(
-        text(chevron)
-            .font(k.ty.small)
-            .color(k.c.text_muted)
-            .a11y_hidden(),
+        super::art::directional_arrow(
+            s,
+            k,
+            12.0,
+            if open {
+                -std::f32::consts::FRAC_PI_2
+            } else {
+                std::f32::consts::FRAC_PI_2
+            },
+            k.c.icon_muted,
+        )
+        .a11y_hidden(),
     );
     if !can_switch {
         return trigger;
@@ -1705,17 +1720,25 @@ fn pull_requests_tab_view(s: &UiState, k: &Kit, asid: &str, repo_url: Option<&st
                 BadgeVariant::Subtle
             };
             let open_url = pr.url.clone();
+            let open_num_url = pr.url.clone();
             let checkout_asid = asid.to_string();
             let pr_num = pr.number;
-            let mut top_row = row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(
+            let num_chip = k
+                .interactive(
                     text(format!("#{}", pr.number))
                         .font(k.ty.mono)
                         .color(k.c.text_accent),
                 )
+                .cursor(rune::Cursor::Pointer)
+                .label(format!("Open #{}", pr.number))
+                .help(pr.url.clone())
+                .on_press(move |_: &mut UiState| crate::platform::shell::open_url(&open_num_url))
+                .key(format!("pr-num-{asid}-{}", pr.number));
+            let mut top_row = row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(num_chip)
                 .child(Badge::new(state_label).variant(state_variant).build(k));
             if let Some(ci) = pr.checks_status.as_deref() {
                 let dot_color = match ci {

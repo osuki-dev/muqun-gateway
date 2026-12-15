@@ -253,43 +253,49 @@ pub fn scan_query(
     trigger: char,
     anchor: TriggerAnchor,
 ) -> Option<PopupQuery> {
-    let bytes = draft.as_bytes();
+    let caret = clamp_caret(Some(caret), draft.len());
+    if !draft.is_char_boundary(caret) {
+        return None;
+    }
     let mut start = caret;
     while start > 0 {
-        let prev = draft[..start].chars().next_back()?;
+        let prev = draft.get(..start)?.chars().next_back()?;
         if is_boundary(Some(prev)) {
             break;
         }
         start -= prev.len_utf8();
     }
-    let ch = draft[start..].chars().next()?;
+    let ch = draft.get(start..)?.chars().next()?;
     if ch != trigger {
+        return None;
+    }
+    let term_start = start + ch.len_utf8();
+    if caret < term_start {
         return None;
     }
     if anchor == TriggerAnchor::Start && start != 0 {
         return None;
     }
     if anchor == TriggerAnchor::Word && start > 0 {
-        let before = draft[..start].chars().next_back();
+        let before = draft.get(..start)?.chars().next_back();
         if !is_boundary(before) {
             return None;
         }
     }
 
-    let mut end = start + ch.len_utf8();
+    let mut end = term_start;
     while end < draft.len() {
-        let next = draft[end..].chars().next()?;
+        let next = draft.get(end..)?.chars().next()?;
         if is_boundary(Some(next)) {
             break;
         }
         end += next.len_utf8();
     }
-    if caret < start || caret > end {
+    if caret > end {
         return None;
     }
-    let text = draft[start..end].to_string();
-    let term = draft[start + ch.len_utf8()..end].to_string();
-    let _ = bytes; // keep UTF-8 awareness explicit
+    let text = draft.get(start..end)?.to_string();
+    let term = draft.get(term_start..end)?.to_string();
     Some(PopupQuery {
         start,
         end,
@@ -314,23 +320,27 @@ pub fn find_file_mention_trigger(draft: &str, caret: usize) -> Option<PopupQuery
     }
     let mut start = caret;
     while start > 0 {
-        let prev = draft[..start].chars().next_back()?;
+        let prev = draft.get(..start)?.chars().next_back()?;
         if is_boundary(Some(prev)) {
             break;
         }
         start -= prev.len_utf8();
     }
-    let ch = draft[start..].chars().next()?;
+    let ch = draft.get(start..)?.chars().next()?;
     if ch != '@' {
         return None;
     }
+    let term_start = start + ch.len_utf8();
+    if caret < term_start {
+        return None;
+    }
     if start > 0 {
-        let before = draft[..start].chars().next_back();
+        let before = draft.get(..start)?.chars().next_back();
         if !is_boundary(before) {
             return None;
         }
     }
-    let term_slice = &draft[start + ch.len_utf8()..caret];
+    let term_slice = draft.get(term_start..caret)?;
     if term_slice.chars().count() > MAX_MENTION_QUERY_CHARS
         || term_slice.chars().any(char::is_whitespace)
     {
@@ -339,7 +349,7 @@ pub fn find_file_mention_trigger(draft: &str, caret: usize) -> Option<PopupQuery
     Some(PopupQuery {
         start,
         end: caret,
-        text: draft[start..caret].to_string(),
+        text: draft.get(start..caret)?.to_string(),
         term: term_slice.to_string(),
     })
 }
@@ -527,5 +537,15 @@ mod tests {
         // Excessively long query (> 96 chars) closes.
         let long = format!("@{}", "a".repeat(97));
         assert!(find_file_mention_trigger(&long, long.len()).is_none());
+
+        // Caret moved left before `@` (e.g. pressing ArrowLeft right after typing `@`)
+        // must cleanly close the trigger instead of panicking on an inverted slice.
+        assert!(find_file_mention_trigger("@", 0).is_none());
+        assert!(find_file_mention_trigger("@foo", 0).is_none());
+        assert!(find_file_mention_trigger("hello @", 6).is_none());
+        assert!(find_file_mention_trigger("hello @foo", 6).is_none());
+        assert!(find_file_mention_trigger("看看 @文档", "看看 ".len()).is_none());
+        assert!(scan_query("/help", 0, '/', TriggerAnchor::Start).is_none());
+        assert!(scan_query("$skill", 0, '$', TriggerAnchor::Start).is_none());
     }
 }

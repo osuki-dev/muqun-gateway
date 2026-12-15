@@ -248,7 +248,7 @@ pub(super) fn dispatch_cwd_for_machine(
 fn peer_supports_isolated_session(agent: &str) -> bool {
     matches!(
         agent.trim().to_ascii_lowercase().as_str(),
-        "claude" | "cursor" | "antigravity" | "copilot" | "qoder" | "fx"
+        "claude" | "grok" | "cursor" | "antigravity" | "copilot" | "qoder" | "fx"
     )
 }
 
@@ -343,7 +343,7 @@ pub(super) fn fallback_preference_rank(agent: &str) -> u8 {
         "opencode" => 1,
         "antigravity" => 2,
         "claude" => 3,
-        "cursor" => 4,
+        "grok" | "cursor" => 4,
         "copilot" => 5,
         "fx" => 6,
         "deepseek" => 7,

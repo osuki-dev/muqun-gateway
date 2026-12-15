@@ -1,9 +1,11 @@
 //! Prose parts: text (with its pictures), reasoning, and the small
 //! session markers (status, compaction, model / mode / folder switches).
 
+use std::path::PathBuf;
+
 use muqun_gateway::agents::ports::agent::prompt_display_body;
 use muqun_gateway::agents::{AgentPart, CompactionStatus, TimelineItem};
-use rune::{col, icon, row, text, Cursor, El};
+use rune::{col, el, icon, row, text, Cursor, El};
 use rune_kit::{Button, ButtonVariant, ControlSize, Note};
 
 use super::{caption, code, flip, glyphs, images, plate, prose, Tcx};
@@ -147,7 +149,7 @@ fn render_code_card(cx: &Tcx, id: &str, i: usize, lang: &str, code_str: &str) ->
         .icon(&rune_kit::glyphs::COPY)
         .variant(rune_kit::ButtonVariant::Ghost)
         .control_size(rune_kit::ControlSize::Small)
-        .on_press_tx(move |s: &mut crate::ui::UiState, tx: &mut rune::Tx| {
+        .on_press(move |s: &mut crate::ui::UiState, tx: &mut rune::Tx| {
             tx.copy(copy_code.clone());
             s.toast(
                 crate::ui::copy::t(s.cfg.general.language, "Copied code to clipboard"),
@@ -281,7 +283,10 @@ fn escape_line(line: &str, out: &mut String) {
             }
             continue;
         }
-        if c.is_ascii_punctuation() {
+        // Leave `(` unescaped: CommonMark has no construct starting with `(`,
+        // and escaping it would synthesize `\(` which Rune's markdown parser
+        // treats as an inline LaTeX math delimiter (`\(…\)`).
+        if c.is_ascii_punctuation() && c != '(' {
             out.push('\\');
         }
         out.push(c);
@@ -463,7 +468,7 @@ fn reasoning(cx: &Tcx, item: &TimelineItem, body: &str, duration_ms: Option<u64>
         .cursor(Cursor::Pointer)
         .role("button")
         .expanded(is_open)
-        .on_press_tx(move |s: &mut crate::ui::UiState, tx: &mut rune::Tx| {
+        .on_press(move |s: &mut crate::ui::UiState, tx: &mut rune::Tx| {
             s.press_row_inline(&asid, &open_id, has_body, tx)
         });
     let mut block = col()
@@ -541,6 +546,118 @@ fn compaction(
     block
 }
 
+/// Parse `[Image #N]` tokens on a single line where `1 <= N <= total_images`.
+/// Returns `(cleaned_line, Vec<(byte_offset_in_cleaned, zero_based_image_idx)>)`.
+pub fn parse_inline_image_tokens(line: &str, total_images: usize) -> (String, Vec<(usize, usize)>) {
+    if total_images == 0 || !line.contains("[Image #") {
+        return (line.to_owned(), Vec::new());
+    }
+    let mut clean = String::with_capacity(line.len());
+    let mut placements = Vec::new();
+    let mut rest = line;
+    let prefix = "[Image #";
+    while let Some(at) = rest.find(prefix) {
+        clean.push_str(&rest[..at]);
+        let after = &rest[at + prefix.len()..];
+        if let Some(end) = after.find(']') {
+            let digits = &after[..end];
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(num) = digits.parse::<usize>() {
+                    if (1..=total_images).contains(&num) {
+                        placements.push((clean.len(), num - 1));
+                        let mut tail = &after[end + 1..];
+                        if (clean.is_empty() || clean.ends_with(' ')) && tail.starts_with(' ') {
+                            tail = &tail[1..];
+                        }
+                        rest = tail;
+                        continue;
+                    }
+                }
+            }
+        }
+        clean.push_str(&rest[at..at + prefix.len()]);
+        rest = after;
+    }
+    clean.push_str(rest);
+    (clean, placements)
+}
+
+/// Sorted deduplicated 0-based indices of attached images referenced via
+/// `[Image #N]` inside non-code-fence prose segments of `body`.
+pub fn referenced_image_indices(body: &str, total_images: usize) -> Vec<usize> {
+    if total_images == 0 || !body.contains("[Image #") {
+        return Vec::new();
+    }
+    let mut seen = Vec::new();
+    for seg in parse_code_segments(body) {
+        if let Segment::Prose(prose_text) = seg {
+            for line in prose_text.lines() {
+                let (_, placements) = parse_inline_image_tokens(line, total_images);
+                for (_, idx) in placements {
+                    if !seen.contains(&idx) {
+                        seen.push(idx);
+                    }
+                }
+            }
+        }
+    }
+    seen.sort_unstable();
+    seen
+}
+
+/// Partition attached `(paths, pending)` into inline-referenced vs unreferenced gallery items.
+pub fn split_unreferenced_images(
+    body: &str,
+    paths: &[PathBuf],
+    pending: usize,
+) -> (Vec<PathBuf>, usize, bool) {
+    let total = paths.len() + pending;
+    let referenced = referenced_image_indices(body, total);
+    if referenced.is_empty() {
+        return (paths.to_vec(), pending, false);
+    }
+    let mut unref_paths = Vec::new();
+    for (idx, p) in paths.iter().enumerate() {
+        if !referenced.contains(&idx) {
+            unref_paths.push(p.clone());
+        }
+    }
+    let mut unref_pending = 0;
+    for idx in paths.len()..total {
+        if !referenced.contains(&idx) {
+            unref_pending += 1;
+        }
+    }
+    (unref_paths, unref_pending, true)
+}
+
+/// A user message's body, any unreferenced picture gallery, and its full
+/// `(paths, pending)` list for inline `[Image #N]` thumbnail rendering.
+pub fn user_text_parts(cx: &Tcx, item: &TimelineItem) -> (String, Option<El>, Vec<PathBuf>, usize) {
+    let AgentPart::Text { text: body } = &item.part else {
+        return (String::new(), None, Vec::new(), 0);
+    };
+    let elsewhere = images::elsewhere(cx.s, cx.asid, item, None);
+    if !images::carries_images(item) && elsewhere.is_empty() {
+        return (body.clone(), None, Vec::new(), 0);
+    }
+    let paths = images::item_image_paths(cx.s, cx.asid, item);
+    let pending = images::pending_images(item, paths.len());
+    let clean_md = strip_markdown_images(prompt_display_body(body));
+    if cx.s.images.is_some() {
+        let (unref_paths, unref_pending, has_inline) =
+            split_unreferenced_images(&clean_md, &paths, pending);
+        if has_inline {
+            let gallery =
+                images::gallery_with(cx, &item.id, &unref_paths, unref_pending, &elsewhere, 150.0);
+            return (clean_md, gallery, paths, pending);
+        }
+    }
+    let stripped = strip_image_placeholders(&clean_md);
+    let gallery = images::gallery_with(cx, &item.id, &paths, pending, &elsewhere, 150.0);
+    (stripped, gallery, Vec::new(), 0)
+}
+
 /// A text item's words as they should read and its pictures. Codex writes
 /// `[Image #1]` where a picture was pasted, and an image an agent made
 /// arrives as `![](file)`: the thumbnails stand for both.
@@ -565,10 +682,142 @@ pub fn text_parts(cx: &Tcx, item: &TimelineItem) -> (String, Option<El>) {
 
 /// A person's own words, as the bubble draws them (its only callers are the
 /// person's bubble and its echo): plain text with line breaks, links and
-/// inline code kept, and pasted code fences as code cards. Nothing else is
-/// read as Markdown, so `__version__` stays as typed.
-pub fn rich_text(cx: &Tcx, id: &str, body: &str) -> El {
-    person(cx, id, body)
+/// inline code kept, pasted code fences as code cards, and `[Image #N]`
+/// markers rendered as clickable, zoomable thumbnails right at their inline
+/// text positions. Nothing else is read as Markdown, so `__version__` stays as typed.
+pub fn rich_text_with_images(
+    cx: &Tcx,
+    id: &str,
+    body: &str,
+    paths: &[PathBuf],
+    pending: usize,
+) -> El {
+    let total = paths.len() + pending;
+    if total == 0 || cx.s.images.is_none() || !body.contains("[Image #") {
+        return person(cx, id, body);
+    }
+    person_with_images(cx, id, body, paths, pending)
+}
+
+fn render_prose_with_inline_images(
+    cx: &Tcx,
+    id: &str,
+    text_block: &str,
+    paths: &[PathBuf],
+    pending: usize,
+) -> El {
+    let total = paths.len() + pending;
+    let mut out = col().key(format!("pimg-{id}")).w_full().gap(6.0);
+    let mut plain_buf = String::new();
+    let mut flush_idx = 0_usize;
+
+    let flush_plain = |out: &mut El, buf: &mut String, idx: &mut usize| {
+        if !buf.trim().is_empty() {
+            let trimmed = buf.trim_end_matches('\n');
+            *out = std::mem::replace(out, col()).child(prose(
+                cx,
+                &format!("{id}-t{}", *idx),
+                &literal_prose(trimmed),
+            ));
+            *idx += 1;
+        }
+        buf.clear();
+    };
+
+    for (line_i, line) in text_block.lines().enumerate() {
+        let (clean, placements) = parse_inline_image_tokens(line, total);
+        if placements.is_empty() {
+            if !plain_buf.is_empty() {
+                plain_buf.push('\n');
+            }
+            plain_buf.push_str(line);
+            continue;
+        }
+        flush_plain(&mut out, &mut plain_buf, &mut flush_idx);
+
+        if clean.trim().is_empty() {
+            // Standalone image line: render a crisp wrapping thumbnail row right here.
+            let mut strip = row()
+                .key(format!("{id}-imgrow-{line_i}"))
+                .gap(8.0)
+                .flex_wrap()
+                .center_y();
+            for (pi, (_, img_idx)) in placements.into_iter().enumerate() {
+                let key = format!("{id}-inimg-{line_i}-{pi}");
+                let (_, _, tile) = images::inline_thumbnail_box(
+                    cx.k,
+                    cx.s,
+                    paths.get(img_idx).map(|p| p.as_path()),
+                    key,
+                    112.0,
+                );
+                strip = strip.child(tile);
+            }
+            out = out.child(strip);
+        } else {
+            // Mixed prose + inline `[Image #N]`: place clickable thumbnails directly in-flow!
+            let mut line_el = text(clean)
+                .key(format!("{id}-inline-{line_i}"))
+                .font(cx.k.ty.body)
+                .color(cx.k.c.text_base)
+                .wrap()
+                .selectable(true);
+            for (pi, (byte_at, img_idx)) in placements.into_iter().enumerate() {
+                let key = format!("{id}-inimg-{line_i}-{pi}");
+                let (w, h, thumb) = images::inline_thumbnail_box(
+                    cx.k,
+                    cx.s,
+                    paths.get(img_idx).map(|p| p.as_path()),
+                    key,
+                    56.0,
+                );
+                let slot = rune::InlineBox::new(w + 6.0, h + 4.0).align(rune::InlineAlign::Middle);
+                let padded = el()
+                    .key(format!("{id}-inbox-{line_i}-{pi}"))
+                    .w(w + 6.0)
+                    .h(h + 4.0)
+                    .center()
+                    .child(thumb);
+                line_el = line_el.inline(byte_at, slot, padded);
+            }
+            out = out.child(line_el);
+        }
+    }
+    flush_plain(&mut out, &mut plain_buf, &mut flush_idx);
+    out
+}
+
+fn person_with_images(cx: &Tcx, id: &str, body: &str, paths: &[PathBuf], pending: usize) -> El {
+    let total = paths.len() + pending;
+    let segments = parse_code_segments(body);
+    let mut block = col().key(format!("rich-{id}")).w_full().gap(4.0);
+    for (i, seg) in segments.into_iter().enumerate() {
+        match seg {
+            Segment::Prose(text_seg) => {
+                if !text_seg.trim().is_empty() {
+                    if referenced_image_indices(&text_seg, total).is_empty() {
+                        block = block.child(prose(
+                            cx,
+                            &format!("{id}-p{i}"),
+                            &literal_prose(&text_seg),
+                        ));
+                    } else {
+                        block = block.child(render_prose_with_inline_images(
+                            cx,
+                            &format!("{id}-p{i}"),
+                            &text_seg,
+                            paths,
+                            pending,
+                        ));
+                    }
+                }
+            }
+            Segment::Code { lang, code } => {
+                block = block.child(render_code_card(cx, id, i, &lang, &code));
+            }
+        }
+    }
+    block
 }
 
 fn person(cx: &Tcx, id: &str, body: &str) -> El {
@@ -599,22 +848,38 @@ pub fn part(cx: &Tcx, item: &TimelineItem) -> El {
         AgentPart::Text { .. } => {
             // An agent's picture or referenced workspace files follow its words
             // (App MessageAttachments).
-            let (body, gallery) = text_parts(cx, item);
             let mut block = col().key(format!("text-{id}")).gap(8.0).w_full();
-            if item.role == muqun_gateway::agents::TimelineRole::User && !body.is_empty() {
-                if let Some(split) = muqun_gateway::agents::handoff::split_handoff_context(&body) {
-                    if !split.user_text.is_empty() {
-                        block = block.child(person(cx, id, &split.user_text));
+            if item.role == muqun_gateway::agents::TimelineRole::User {
+                let (body, gallery, paths, pending) = user_text_parts(cx, item);
+                if !body.is_empty() {
+                    if let Some(split) =
+                        muqun_gateway::agents::handoff::split_handoff_context(&body)
+                    {
+                        if !split.user_text.is_empty() {
+                            block = block.child(rich_text_with_images(
+                                cx,
+                                id,
+                                &split.user_text,
+                                &paths,
+                                pending,
+                            ));
+                        }
+                        block = block.child(handoff_context_card(cx, id, &split.context));
+                    } else {
+                        block = block.child(rich_text_with_images(cx, id, &body, &paths, pending));
                     }
-                    block = block.child(handoff_context_card(cx, id, &split.context));
-                } else {
-                    block = block.child(person(cx, id, &body));
                 }
-            } else if !body.is_empty() {
-                block = block.child(rich(cx, id, &body));
-            }
-            if let Some(g) = gallery {
-                block = block.child(g);
+                if let Some(g) = gallery {
+                    block = block.child(g);
+                }
+            } else {
+                let (body, gallery) = text_parts(cx, item);
+                if !body.is_empty() {
+                    block = block.child(rich(cx, id, &body));
+                }
+                if let Some(g) = gallery {
+                    block = block.child(g);
+                }
             }
             if let Some(files) = images::file_chips(cx, item) {
                 block = block.child(files);
@@ -947,11 +1212,18 @@ fn handoff_context_card(
         );
     }
 
-    let chevron = if open {
-        &rune_kit::glyphs::CHEVRON_UP
-    } else {
-        &rune_kit::glyphs::CHEVRON_DOWN
-    };
+    let chevron = crate::ui::art::directional_arrow(
+        cx.s,
+        k,
+        12.5,
+        if open {
+            -std::f32::consts::FRAC_PI_2
+        } else {
+            std::f32::consts::FRAC_PI_2
+        },
+        k.c.icon_muted,
+    )
+    .a11y_hidden();
 
     let head = k
         .interactive(
@@ -998,7 +1270,7 @@ fn handoff_context_card(
                         )
                         .child(summary_chips),
                 )
-                .child(icon(chevron, 13.0).color(k.c.icon_muted)),
+                .child(chevron),
         )
         .cursor(Cursor::Pointer)
         .on_press(flip(cx.asid, &fold_id));
@@ -1473,7 +1745,7 @@ mod tests {
         assert!(inline
             .spans
             .iter()
-            .any(|&(a, b, s)| s == Style::Code && (a, b) == (code, code + 3)));
+            .any(|&(a, b, s)| s == Style::Code && (a, b) == (code as u32, (code + 3) as u32)));
     }
 
     #[test]
@@ -1560,5 +1832,34 @@ mod tests {
             col_btn_gap >= 11.5,
             "expected >=12px gap between copy and Open session button, got {col_btn_gap}"
         );
+    }
+
+    #[test]
+    fn inline_image_tokens_preserve_exact_prose_positions_and_separate_unreferenced_gallery() {
+        let (clean1, p1) =
+            super::parse_inline_image_tokens("[Image #1] [Image #2] 这个关闭没有用吗？", 4);
+        assert_eq!(clean1, "这个关闭没有用吗？");
+        assert_eq!(p1, vec![(0, 0), (0, 1)]);
+
+        let (clean2, p2) =
+            super::parse_inline_image_tokens("[Image #3] 点击打开可以 [Image #4] 有这个", 4);
+        assert_eq!(clean2, "点击打开可以 有这个");
+        assert_eq!(p2[0], (0, 2));
+        assert_eq!(p2[1], ("点击打开可以 ".len(), 3));
+
+        // Out-of-range `[Image #9]` stays literal text; unreferenced attachments stay in gallery.
+        let paths = vec![
+            std::path::PathBuf::from("/a/1.png"),
+            std::path::PathBuf::from("/a/2.png"),
+            std::path::PathBuf::from("/a/3.png"),
+        ];
+        let (unref, unref_pending, has_inline) = super::split_unreferenced_images(
+            "See [Image #1] and [Image #3] (not [Image #9])",
+            &paths,
+            0,
+        );
+        assert!(has_inline);
+        assert_eq!(unref, vec![std::path::PathBuf::from("/a/2.png")]);
+        assert_eq!(unref_pending, 0);
     }
 }

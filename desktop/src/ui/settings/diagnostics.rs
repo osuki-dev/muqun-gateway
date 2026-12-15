@@ -161,7 +161,7 @@ pub(super) fn page(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
             &format!("{} · {}", tr(e.action.label()), tr(e.outcome.label())),
             &format!("{}{version} · −{age} · {} ms", e.source, e.duration_ms),
             super::button(tr("Copy diagnostics"))
-                .on_press_tx(move |_: &mut UiState, tx: &mut rune::Tx| {
+                .on_press(move |_: &mut UiState, tx: &mut rune::Tx| {
                     tx.copy(serde_json::to_string_pretty(&report).unwrap_or_default())
                 })
                 .build(k),

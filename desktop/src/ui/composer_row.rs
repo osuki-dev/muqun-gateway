@@ -154,6 +154,7 @@ pub struct Controls {
     agent_name: String,
     model: Option<ModelChip>,
     branch: Option<(String, BranchInfo)>,
+    git: Option<super::ResolvedSessionGit>,
     modes: Vec<ModeChoice>,
     mode: Option<String>,
     asid: muqun_gateway::agents::AgentSessionId,
@@ -220,11 +221,21 @@ impl Controls {
             }),
             None => None,
         };
-        let branch = info.directory.as_ref().and_then(|cwd| {
-            s.branches
-                .get(cwd)
-                .filter(|b| b.current.is_some())
-                .map(|b| (cwd.clone(), b.clone()))
+        let git = s.session_git_by_id(asid);
+        let branch = git.as_ref().map(|g| {
+            let cwd = info
+                .directory
+                .clone()
+                .or_else(|| g.repo_root.clone())
+                .unwrap_or_default();
+            let cached = s.branches.get(&cwd).cloned().unwrap_or_default();
+            let merged = BranchInfo {
+                current: Some(g.display_branch()),
+                local: cached.local,
+                remote_url: g.remote_url.clone().or(cached.remote_url),
+                remote_host: cached.remote_host,
+            };
+            (cwd, merged)
         });
         let modes: Vec<ModeChoice> = catalog
             .map(|c| {
@@ -262,6 +273,7 @@ impl Controls {
             agent_name: s.agent_name(&info.agent_id),
             model,
             branch,
+            git,
             modes,
             mode: info.mode.clone(),
             asid: info.asid.clone(),
@@ -415,6 +427,10 @@ impl Controls {
         if !f.more_branch {
             if let Some(label) = self.branch_text(f.branch_icon) {
                 items.push(GLYPH + 5.0 + text_w(label, btn_font) + PILL_PAD);
+            }
+            if let Some(pr) = self.git.as_ref().and_then(|g| g.pull_request.as_ref()) {
+                let pr_label = format!("#{}", pr.number);
+                items.push(text_w(&pr_label, btn_font) + PILL_PAD);
             }
         }
         if !f.more_mode && self.has_permission_control() {
@@ -819,24 +835,39 @@ fn auto_help(c: &Controls) -> String {
 fn branch_control(s: &UiState, c: &Controls, k: &Kit, _layer: &mut Vec<El>, f: Fold) -> Option<El> {
     let label = c.branch_text(f.branch_icon)?.to_string();
     let display = label.clone();
-    if !s.plugins.is_active("git", &s.cfg.plugins_disabled) {
-        return Some(
-            row()
-                .key("branch")
-                .role("image")
-                .label(label)
-                .gap(5.0)
-                .center_y()
-                .h(32.0)
-                .px(12.0)
-                .radius(k.radius.lg)
-                .fill(k.c.layer_01.alpha(0.55))
-                .child(icon(&super::icons::BRANCH, GLYPH).color(k.c.icon_muted))
-                .child(text(display).font(k.ty.small).color(k.c.text_muted)),
-        );
-    }
-    Some(
-        Button::new(label)
+    let help = c.git.as_ref().map(|g| {
+        let mut parts = Vec::new();
+        if let Some(ref repo) = g.repo_name {
+            parts.push(repo.clone());
+        }
+        if let Some(ref br) = g.branch {
+            parts.push(br.clone());
+        }
+        if g.is_worktree {
+            if let Some(ref wt) = g.worktree {
+                parts.push(format!("worktree: {wt}"));
+            } else {
+                parts.push("worktree".into());
+            }
+        }
+        parts.join(" · ")
+    });
+    let chip = if !s.plugins.is_active("git", &s.cfg.plugins_disabled) {
+        row()
+            .key("branch")
+            .role("image")
+            .label(label)
+            .gap(5.0)
+            .center_y()
+            .h(32.0)
+            .px(12.0)
+            .radius(k.radius.lg)
+            .fill(k.c.layer_01.alpha(0.55))
+            .child(icon(&super::icons::BRANCH, GLYPH).color(k.c.icon_muted))
+            .child(text(display).font(k.ty.small).color(k.c.text_muted))
+    } else {
+        let target_asid = c.asid.0.clone();
+        let mut btn = Button::new(label)
             .variant(ButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
             .label_with(move |font, ink| {
@@ -846,16 +877,53 @@ fn branch_control(s: &UiState, c: &Controls, k: &Kit, _layer: &mut Vec<El>, f: F
                     .child(icon(&super::icons::BRANCH, GLYPH).color(ink))
                     .child(text(display).font(font).color(ink))
             })
-            .on_press(|s: &mut UiState| s.toggle_git_panel())
-            .build(k)
+            .on_press(move |s: &mut UiState| s.open_git_window_for(Some(&target_asid)));
+        if let Some(h) = help.filter(|h| !h.is_empty()) {
+            btn = btn.help(h);
+        }
+        btn.build(k)
             .key("branch")
             .h(32.0)
             .px(12.0)
             .py(0.0)
             .radius(k.radius.lg)
             .fill(k.c.layer_01.alpha(0.55))
-            .border(0.0, k.c.bg_accent.alpha(0.0)),
-    )
+            .border(0.0, k.c.bg_accent.alpha(0.0))
+    };
+    if let Some(pr) = c.git.as_ref().and_then(|g| g.pull_request.as_ref()) {
+        let pr_label = format!("#{}", pr.number);
+        let pr_url = pr.url.clone();
+        let pr_help = match pr.title.as_deref() {
+            Some(title) if !title.is_empty() => format!("#{} · {title}", pr.number),
+            _ => format!("Pull Request #{}", pr.number),
+        };
+        let accent = k.c.text_accent;
+        let pr_btn = Button::new(pr_label.clone())
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help(pr_help)
+            .label_with(move |font, _| text(pr_label).font(font).color(accent))
+            .on_press(move |_: &mut UiState| {
+                crate::platform::shell::open_url(&pr_url);
+            })
+            .build(k)
+            .key("composer-pr")
+            .h(32.0)
+            .px(10.0)
+            .py(0.0)
+            .radius(k.radius.lg)
+            .fill(k.c.bg_accent.alpha(if s.dark { 0.14 } else { 0.10 }))
+            .border(0.0, k.c.bg_accent.alpha(0.0));
+        return Some(
+            row()
+                .key("branch-group")
+                .gap(ROW_GAP)
+                .center_y()
+                .child(chip)
+                .child(pr_btn),
+        );
+    }
+    Some(chip)
 }
 
 /// The "…" menu: whatever the fold moved out of the row.
@@ -912,15 +980,29 @@ fn more_menu(s: &UiState, c: &Controls, k: &Kit, layer: &mut Vec<El>, f: Fold) -
     }
     if let (true, Some((_, info))) = (f.more_branch, c.branch.as_ref()) {
         if s.plugins.is_active("git", &s.cfg.plugins_disabled) {
+            let target_asid = c.asid.0.clone();
             menu = section(menu).item(
                 MenuItem::new("Git")
                     .lead(icon(&super::icons::BRANCH, GLYPH).color(k.c.icon_muted))
                     .description(info.current.clone().unwrap_or_default())
-                    .on_select(|s: &mut UiState| {
+                    .on_select(move |s: &mut UiState| {
                         s.menu = None;
-                        s.toggle_git_panel();
+                        s.open_git_window_for(Some(&target_asid));
                     }),
             );
+            if let Some(pr) = c.git.as_ref().and_then(|g| g.pull_request.as_ref()) {
+                let pr_url = pr.url.clone();
+                let pr_desc = pr.title.clone().unwrap_or_default();
+                menu = menu.item(
+                    MenuItem::new(format!("Open PR #{}", pr.number))
+                        .lead(icon(&glyphs::OPEN, GLYPH).color(k.c.text_accent))
+                        .description(pr_desc)
+                        .on_select(move |s: &mut UiState| {
+                            s.menu = None;
+                            crate::platform::shell::open_url(&pr_url);
+                        }),
+                );
+            }
         }
     }
     menu.build(k, layer)
@@ -1037,6 +1119,7 @@ mod tests {
                     ..Default::default()
                 },
             )),
+            git: None,
             modes: [
                 "default",
                 "acceptEdits",
@@ -1064,6 +1147,7 @@ mod tests {
             agent_name: "Antigravity".into(),
             model: None,
             branch: None,
+            git: None,
             modes: vec![],
             mode: Some("default".into()),
             asid: muqun_gateway::agents::AgentSessionId("ag".into()),
@@ -1095,5 +1179,81 @@ mod tests {
         assert_eq!(on.label, "Auto-approve");
         assert!(on.warn);
         assert!(on.help.contains("Restarts this session when idle"));
+    }
+
+    #[test]
+    fn git_controls_only_appear_for_git_repositories_and_open_floating_window() {
+        use muqun_gateway::agents::domain::SessionGitInfo;
+        use serde_json::json;
+
+        let (tx, _) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        let plain_dir = tempfile::tempdir().unwrap();
+        let plain_session: muqun_gateway::agents::AgentSessionInfo =
+            serde_json::from_value(json!({
+                "asid": "plain-1",
+                "agent_id": "codex",
+                "title": "Non-git session",
+                "directory": plain_dir.path().to_string_lossy(),
+                "status": "idle",
+                "updated_ms": 1
+            }))
+            .unwrap();
+        let mut git_session: muqun_gateway::agents::AgentSessionInfo =
+            serde_json::from_value(json!({
+                "asid": "repo-1",
+                "agent_id": "codex",
+                "title": "Git worktree session",
+                "directory": "/srv/wt-feature",
+                "status": "idle",
+                "updated_ms": 2
+            }))
+            .unwrap();
+        git_session.git_info = Some(SessionGitInfo {
+            branch: Some("feat/pr-badge".into()),
+            repo_root: Some("/srv/wt-feature".into()),
+            repo_name: Some("gateway-desktop".into()),
+            worktree: Some("wt-feature".into()),
+            is_worktree: true,
+            origin_url: Some("https://github.com/muqun/gateway-desktop".into()),
+            host: Some("github".into()),
+            pr_number: Some(128),
+            pr_url: Some("https://github.com/muqun/gateway-desktop/pull/128".into()),
+            pr_state: Some("open".into()),
+            ..Default::default()
+        });
+        s.sessions = vec![plain_session, git_session];
+
+        // 1. Non-git directory has no Git controls and refuses `open_git_window_for`.
+        assert!(!s.is_session_git_repo("plain-1"));
+        let plain_controls = Controls::for_session(&s, "plain-1", None).unwrap();
+        assert!(plain_controls.branch.is_none());
+        assert!(plain_controls.git.is_none());
+        s.selected = Some("plain-1".into());
+        s.open_git_window_for(Some("plain-1"));
+        assert!(!s.is_git_window_open_for(Some("plain-1")));
+
+        // 2. Git worktree session resolves worktree branch + #128 PR and opens a `popped` floating window.
+        assert!(s.is_session_git_repo("repo-1"));
+        let git_controls = Controls::for_session(&s, "repo-1", None).unwrap();
+        assert_eq!(
+            git_controls.branch_text(false),
+            Some("feat/pr-badge (wt-feature)")
+        );
+        assert_eq!(
+            git_controls
+                .git
+                .as_ref()
+                .and_then(|g| g.pull_request.as_ref())
+                .map(|p| p.number),
+            Some(128)
+        );
+        s.selected = Some("repo-1".into());
+        s.open_git_window_for(Some("repo-1"));
+        assert!(s.is_git_window_open_for(Some("repo-1")));
+        assert!(
+            s.tiles.iter().any(|t| t.popped),
+            "Git / lazygit window must open as a unified popped floating window"
+        );
     }
 }

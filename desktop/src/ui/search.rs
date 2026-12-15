@@ -738,18 +738,16 @@ fn session_block(s: &UiState, k: &Kit, start: usize, end: usize, now: u64) -> El
         if on {
             line = line.fill(k.c.pressed);
         }
-        block = block.child(
-            k.interactive(line)
-                .cursor(rune::Cursor::Pointer)
-                .on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
-                    let mods = tx.mods();
-                    if mods.ctrl || mods.cmd || mods.alt || mods.shift {
-                        s.open_hit_in_tile(i);
-                    } else {
-                        s.open_hit(i);
-                    }
-                }),
-        );
+        block = block.child(k.interactive(line).cursor(rune::Cursor::Pointer).on_press(
+            move |s: &mut UiState, tx: &mut Tx| {
+                let mods = tx.mods();
+                if mods.ctrl || mods.cmd || mods.alt || mods.shift {
+                    s.open_hit_in_tile(i);
+                } else {
+                    s.open_hit(i);
+                }
+            },
+        ));
     }
     block
 }

@@ -806,7 +806,7 @@ fn subagent(
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .build(k)
-                .on_press_tx(move |s: &mut UiState, tx: &mut rune::Tx| {
+                .on_press(move |s: &mut UiState, tx: &mut rune::Tx| {
                     s.remember_subagent_context(&child_id, Some(&open_parent));
                     let mods = tx.mods();
                     if mods.ctrl || mods.cmd || mods.alt || mods.shift {

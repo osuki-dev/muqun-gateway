@@ -1640,5 +1640,10 @@
   "Referenced files": "Tệp tham chiếu",
   "Conversation context": "Ngữ cảnh hội thoại",
   "Open source session": "Mở phiên nguồn",
-  "Modified": "Đã sửa"
+  "Modified": "Đã sửa",
+  "Beta": "Beta",
+  "Enable Beta": "Enable Beta",
+  "Disable Beta": "Disable Beta",
+  "Smart orchestration is currently in Beta and disabled by default. Enable it to orchestrate multi-agent planning, delegation, and independent review.": "Smart orchestration is currently in Beta and disabled by default. Enable it to orchestrate multi-agent planning, delegation, and independent review.",
+  "Starts on first use": "Bắt đầu tính từ lần dùng đầu"
 }

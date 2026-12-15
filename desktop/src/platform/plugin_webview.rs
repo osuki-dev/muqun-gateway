@@ -1068,6 +1068,8 @@ requestAnimationFrame(step);
             let draw = rune::native_surface::SurfaceDraw {
                 surface: surface.clone(),
                 fit: rune::SurfaceFit::Fill,
+                place: rune::SurfacePlace::CENTRED,
+                filter: rune::ImageFilter::Linear,
                 before_instance: 0,
                 rect: [0.0, 0.0, 64.0, 64.0],
                 radii: [0.0; 4],

@@ -90,6 +90,7 @@ pub trait AcpProvider: Send + Sync + 'static {
     const REQUIRE_MESSAGE_ID: bool;
     const MODEL_SELECTION: bool;
     const SESSION_NOTICES: bool = false;
+    const PROMPT_SUGGESTIONS: bool = false;
     const TRANSCRIPT_USAGE: bool = false;
     const IDLE_RETIREMENT: bool = false;
     /// How long a child stays warm after its last turn or explicit open
@@ -309,6 +310,9 @@ pub trait AcpProvider: Send + Sync + 'static {
     /// An agent that refuses every session until the client sends ACP
     /// `authenticate`, even with a login already stored on the computer.
     const AUTHENTICATE: Option<Authenticate> = None;
+    /// Pre-spawn sign-in refusal message when `signed_in` checks credentials
+    /// without requiring an ACP `authenticate` RPC round-trip.
+    const SIGNIN_REFUSAL: Option<&'static str> = None;
     /// Rows for `session/list` read from the native store without starting
     /// the agent, or `None` to ask the agent itself. `owned` names the
     /// sessions this Gateway created, which are always listed.
@@ -2234,11 +2238,15 @@ impl<P: AcpProvider> AcpDriver<P> {
         if self.stop.is_cancelled() {
             return Err(AgentError::NotAvailable("ACP runtime stopped".into()));
         }
-        if let (Some(auth), Some(check)) =
-            (&P::AUTHENTICATE, P::signed_in(&self.binary, &self.stop))
-        {
+        if let (Some(refusal), Some(check)) = (
+            P::AUTHENTICATE
+                .as_ref()
+                .map(|auth| auth.refusal)
+                .or(P::SIGNIN_REFUSAL),
+            P::signed_in(&self.binary, &self.stop),
+        ) {
             if !check.await? {
-                return Err(AgentError::NotAvailable(auth.refusal.into()));
+                return Err(AgentError::NotAvailable(refusal.into()));
             }
         }
         // Reserve two short-lived listing connections beyond the session cap.
@@ -2299,8 +2307,15 @@ impl<P: AcpProvider> AcpDriver<P> {
             "fs": { "readTextFile": false, "writeTextFile": false },
             "terminal": false
         });
+        let mut session_caps = serde_json::Map::new();
         if P::SESSION_NOTICES {
-            client_capabilities["session"] = json!({ "notices": {} });
+            session_caps.insert("notices".into(), json!({}));
+        }
+        if P::PROMPT_SUGGESTIONS {
+            session_caps.insert("promptSuggestions".into(), json!({}));
+        }
+        if !session_caps.is_empty() {
+            client_capabilities["session"] = Value::Object(session_caps);
         }
         if P::FORM_ELICITATION {
             client_capabilities["elicitation"] = json!({ "form": {} });
@@ -3576,6 +3591,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             update["sessionUpdate"].as_str(),
             Some(
                 "session_info_update"
+                    | "prompt_suggestions_update"
                     | "usage_update"
                     | "available_commands_update"
                     | "current_mode_update"
@@ -3662,6 +3678,29 @@ impl<P: AcpProvider> AcpDriver<P> {
                         .map(str::trim)
                         .filter(|text| !text.is_empty())
                         .map(str::to_owned);
+                }
+                Ok(None)
+            }
+            Some("prompt_suggestions_update") => {
+                if let Some(suggestions) = update["suggestions"].as_array() {
+                    state.info.prompt_suggestion = suggestions.iter().find_map(|entry| {
+                        if let Some(blocks) = entry["prompt"].as_array() {
+                            let joined: String = blocks
+                                .iter()
+                                .filter(|b| b["type"].as_str().is_none_or(|kind| kind == "text"))
+                                .filter_map(|b| b["text"].as_str())
+                                .collect::<Vec<_>>()
+                                .join("");
+                            let trimmed = joined.trim();
+                            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                        } else {
+                            entry["text"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|text| !text.is_empty())
+                                .map(str::to_owned)
+                        }
+                    });
                 }
                 Ok(None)
             }
@@ -4701,34 +4740,71 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
     }
 
-    /// Rename through the agent's own command, a prompt that runs no model
-    /// turn; its echo and output leave no rows.
-    async fn rename(&self, id: &str, command: &str, title: &str) -> Result<(), AgentError> {
+    fn supports_native_title_rename(&self, id: &str) -> bool {
+        if let Some(session) = self.retained(id) {
+            if operations::supports_operation(&session.native_capabilities, "title") {
+                return true;
+            }
+        }
+        operations::supports_operation(&self.observed_capabilities(), "title")
+    }
+
+    /// Rename through ACP `session/set_title` when advertised by the agent
+    /// (`sessionCapabilities.title`, e.g. `claude-agent-acp` >= 0.105),
+    /// otherwise fall back to the agent's own rename slash command.
+    async fn rename(&self, id: &str, command: Option<&str>, title: &str) -> Result<(), AgentError> {
         let session = self.activate(id, false, true).await?;
         let _admission = Admission {
             busy: &session.busy,
             handed_off: false,
         };
-        let acp_id = {
-            let mut state = session.state.lock().await;
-            state.hidden_command = true;
-            state.acp_id().to_owned()
+        let native_title = operations::supports_operation(&session.native_capabilities, "title");
+        let (acp_id, result) = if native_title {
+            let acp_id = session.state.lock().await.acp_id().to_owned();
+            let result = session
+                .client
+                .request_with_timeout(
+                    "session/set_title",
+                    json!({ "sessionId": acp_id, "title": title }),
+                    RPC_TIMEOUT,
+                )
+                .await;
+            (acp_id, result)
+        } else if let Some(command) = command {
+            let acp_id = {
+                let mut state = session.state.lock().await;
+                state.hidden_command = true;
+                state.acp_id().to_owned()
+            };
+            let result = session
+                .client
+                .request_with_timeout(
+                    "session/prompt",
+                    json!({ "sessionId": acp_id, "prompt": [{ "type": "text", "text": format!("{command} {title}") }] }),
+                    RPC_TIMEOUT,
+                )
+                .await;
+            (acp_id, result)
+        } else {
+            return Err(AgentError::Unsupported("ACP session rename".into()));
         };
-        let result = session
-            .client
-            .request_with_timeout(
-                "session/prompt",
-                json!({ "sessionId": acp_id, "prompt": [{ "type": "text", "text": format!("{command} {title}") }] }),
-                RPC_TIMEOUT,
-            )
-            .await;
+        let _ = acp_id;
         // Its output may still be on the way; the flag drops with the next
         // prompt (`submit_prompt`, `steer`).
         let mut state = session.state.lock().await;
-        result.map_err(|error| {
+        let reply = result.map_err(|error| {
             AgentError::RequestFailed(format!("{error}; the session may have been renamed"))
         })?;
-        state.info.title = title.to_owned();
+        let resolved_title = if native_title {
+            reply["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .unwrap_or(title)
+        } else {
+            title
+        };
+        state.info.title = resolved_title.to_owned();
         state.info.updated_ms = mapper::now_ms();
         let info = state.info.clone();
         drop(state);
@@ -5779,16 +5855,16 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
     }
     fn rename_session<'a>(&'a self, id: &'a str, title: &'a str) -> AgentFuture<'a, ()> {
         Box::pin(async move {
-            let Some(command) = P::RENAME_COMMAND else {
+            if P::RENAME_COMMAND.is_none() && !self.supports_native_title_rename(id) {
                 return Err(AgentError::Unsupported("ACP session rename".into()));
-            };
+            }
             let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
             if title.is_empty() || title.len() > 512 {
                 return Err(AgentError::InvalidRequest(
                     "a title needs 1 to 512 bytes of text".into(),
                 ));
             }
-            self.rename(id, command, &title).await
+            self.rename(id, P::RENAME_COMMAND, &title).await
         })
     }
     fn adds_mcp_servers(&self) -> bool {
@@ -8174,5 +8250,97 @@ mod isolation_tests {
         });
         ClaudeTestDriver::reduce(&mut state, &clear_update).unwrap();
         assert_eq!(state.info.prompt_suggestion, None);
+
+        // Standard ACP `prompt_suggestions_update` (`claude-agent-acp` >= 0.110) sets and clears `prompt_suggestion`.
+        let acp_update = json!({
+            "sessionUpdate": "prompt_suggestions_update",
+            "suggestions": [
+                {
+                    "prompt": [
+                        { "type": "text", "text": "  提交改动并推送分支  " }
+                    ]
+                }
+            ]
+        });
+        assert!(ClaudeTestDriver::is_session_update(&acp_update));
+        assert_eq!(
+            ClaudeTestDriver::reduce(&mut state, &acp_update).unwrap(),
+            None
+        );
+        assert_eq!(
+            state.info.prompt_suggestion.as_deref(),
+            Some("提交改动并推送分支")
+        );
+
+        let acp_clear = json!({
+            "sessionUpdate": "prompt_suggestions_update",
+            "suggestions": []
+        });
+        ClaudeTestDriver::reduce(&mut state, &acp_clear).unwrap();
+        assert_eq!(state.info.prompt_suggestion, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rename_uses_native_session_set_title_when_advertised() {
+        type ClaudeTestDriver = AcpDriver<crate::agents::adapters::claude::driver::ClaudeProvider>;
+        let script = r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req.get("id")
+    method = req.get("method")
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0", "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "sessionCapabilities": {"list": {}, "title": {}}
+                }
+            }
+        }
+    elif method == "session/new":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "native-title-1"}}
+    elif method == "session/set_title":
+        title = req["params"]["title"]
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"title": title}}
+    elif method == "session/prompt":
+        resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "should not use slash rename"}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+        let dir = std::env::temp_dir().join(format!("muqun-acp-title-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("fake-acp.py");
+        std::fs::write(&bin, format!("#!/usr/bin/env python3\n{script}")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let (tx, _rx) = broadcast::channel(64);
+        let mirror = Arc::new(crate::agents::adapters::memory_mirror::MemoryMirror::new());
+        let driver = ClaudeTestDriver::new(
+            bin.to_string_lossy().into_owned(),
+            dir.to_string_lossy().into_owned(),
+            mirror,
+            tx,
+        );
+        let created = driver
+            .create_session(Some(&dir.to_string_lossy()), None, None)
+            .await
+            .unwrap();
+        driver
+            .rename_session(&created.asid.0, "  Native   ACP Title  ")
+            .await
+            .expect("native session/set_title succeeds without session/prompt");
+        let info = driver.get_session(&created.asid.0).await.unwrap();
+        assert_eq!(info.title, "Native ACP Title");
+        driver.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

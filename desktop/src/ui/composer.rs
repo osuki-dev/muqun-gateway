@@ -85,20 +85,170 @@ pub fn accept_prompt_suggestion(s: &mut UiState) -> bool {
     true
 }
 
-pub fn insert_image_pill(draft: &mut TextEdit, token: u64) -> usize {
-    let count = draft
+/// Highest plain-text `[Image #K]` number outside `image:*` pill ranges in `draft`.
+fn max_plain_image_placeholder(draft: &TextEdit) -> usize {
+    let pill_ranges: Vec<std::ops::Range<usize>> = draft
         .pills()
         .filter(|(_, id)| id.starts_with("image:"))
-        .count()
-        + 1;
-    let label = format!("[Image #{count}]");
+        .map(|(r, _)| r)
+        .collect();
+    let text = draft.text.as_str();
+    let prefix = "[Image #";
+    let mut max_n = 0_usize;
+    let mut offset = 0_usize;
+    while let Some(rel) = text[offset..].find(prefix) {
+        let abs = offset + rel;
+        let after_start = abs + prefix.len();
+        if let Some(end_rel) = text[after_start..].find(']') {
+            let abs_end = after_start + end_rel + 1;
+            let inside_pill = pill_ranges
+                .iter()
+                .any(|r| r.start <= abs && abs_end <= r.end);
+            if !inside_pill {
+                let digits = &text[after_start..after_start + end_rel];
+                if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(n) = digits.parse::<usize>() {
+                        max_n = max_n.max(n);
+                    }
+                }
+            }
+            offset = abs_end;
+        } else {
+            offset = after_start;
+        }
+    }
+    max_n
+}
+
+/// Renumber all `image:*` pills in `draft` to sequential 1-based `[Image #N]`
+/// labels after `unpilled_images` / plain-text `[Image #K]` placeholders,
+/// preserving the editor's caret and selection. Returns the number assigned to
+/// `inserted_token` (or the highest pill number when `None`).
+pub fn renumber_image_pills(
+    draft: &mut TextEdit,
+    unpilled_images: usize,
+    inserted_token: Option<u64>,
+) -> usize {
+    let base = unpilled_images.max(max_plain_image_placeholder(draft));
+    let pills: Vec<(std::ops::Range<usize>, String)> = draft
+        .pills()
+        .filter(|(_, id)| id.starts_with("image:"))
+        .map(|(r, id)| (r, id.to_owned()))
+        .collect();
+    if pills.is_empty() {
+        return base;
+    }
+    let target_id = inserted_token.map(|t| format!("image:{t}"));
+    let mut assigned = base + pills.len();
+    let (mut anchor, mut focus) = draft.range();
+    let mut updates = Vec::new();
+    for (idx, (range, id)) in pills.into_iter().enumerate() {
+        let num = base + idx + 1;
+        if target_id.as_deref() == Some(id.as_str()) {
+            assigned = num;
+        }
+        let expected = format!("[Image #{num}]");
+        if draft.text.get(range.clone()) != Some(expected.as_str()) {
+            updates.push((range, id, expected));
+        }
+    }
+    if !updates.is_empty() {
+        for (range, id, expected) in updates.into_iter().rev() {
+            let old_len = range.end - range.start;
+            let new_len = expected.len();
+            draft.replace_with_pill(range.clone(), id, &expected);
+            let adjust = |pos: usize| -> usize {
+                if pos >= range.end {
+                    (pos + new_len).saturating_sub(old_len)
+                } else if pos > range.start {
+                    range.start + new_len
+                } else {
+                    pos
+                }
+            };
+            anchor = adjust(anchor);
+            focus = adjust(focus);
+        }
+        let clamp = draft.text.len();
+        draft.set_selection(anchor.min(clamp), focus.min(clamp));
+    }
+    assigned
+}
+
+/// Keep pilled image attachments in `staged` ordered identically to the
+/// document order of `image:<token>` pills in `draft`, after any unpilled images.
+fn sync_staged_image_order(draft: &TextEdit, staged: &mut Vec<crate::model::compose::StagedFile>) {
+    if staged.len() <= 1 {
+        return;
+    }
+    let pill_order: Vec<u64> = draft
+        .pills()
+        .filter_map(|(_, id)| id.strip_prefix("image:")?.parse::<u64>().ok())
+        .collect();
+    if pill_order.is_empty() {
+        return;
+    }
+    let mut non_pilled_or_docs = Vec::with_capacity(staged.len());
+    let mut pilled_images = Vec::new();
+    for file in staged.drain(..) {
+        if file.image && file.draft_token.is_some() {
+            pilled_images.push(file);
+        } else {
+            non_pilled_or_docs.push(file);
+        }
+    }
+    pilled_images.sort_by_key(|f| {
+        f.draft_token
+            .and_then(|t| pill_order.iter().position(|&p| p == t))
+            .unwrap_or(usize::MAX)
+    });
+    staged.extend(non_pilled_or_docs);
+    staged.extend(pilled_images);
+}
+
+pub(super) fn sync_composer_images(
+    s: &mut UiState,
+    slot: Slot,
+    inserted_token: Option<u64>,
+) -> usize {
+    let unpilled_images = s
+        .staged
+        .iter()
+        .filter(|f| f.image && f.draft_token.is_none())
+        .count();
+    let assigned = renumber_image_pills(draft_of_mut(s, slot), unpilled_images, inserted_token);
+    let draft_snapshot = draft_of(s, slot).clone();
+    sync_staged_image_order(&draft_snapshot, &mut s.staged);
+    assigned
+}
+
+#[cfg(test)]
+pub fn insert_image_pill(draft: &mut TextEdit, token: u64) -> usize {
     let (_, b) = draft.range();
     let tail_space = draft.text.get(b..).is_some_and(|t| t.starts_with(' '));
-    draft.insert_pill(format!("image:{token}"), &label);
+    draft.insert_pill(format!("image:{token}"), "[Image #1]");
     if !tail_space {
         draft.insert(" ");
     }
-    count
+    renumber_image_pills(draft, 0, Some(token))
+}
+
+pub fn insert_staged_image_pill(s: &mut UiState, token: u64) -> usize {
+    let slot = if s.mode == super::Mode::Session {
+        Slot::Session
+    } else {
+        Slot::Start
+    };
+    {
+        let draft = draft_of_mut(s, slot);
+        let (_, b) = draft.range();
+        let tail_space = draft.text.get(b..).is_some_and(|t| t.starts_with(' '));
+        draft.insert_pill(format!("image:{token}"), "[Image #1]");
+        if !tail_space {
+            draft.insert(" ");
+        }
+    }
+    sync_composer_images(s, slot, Some(token))
 }
 
 pub fn stage_png(s: &mut UiState, png: Vec<u8>) {
@@ -108,6 +258,15 @@ pub fn stage_png(s: &mut UiState, png: Vec<u8>) {
     } else {
         s.current_computer().to_owned()
     };
+    if !cfg!(test) {
+        let preview = std::env::temp_dir().join(format!(
+            "muqun-paste-preview-{}-{id}.png",
+            std::process::id()
+        ));
+        if std::fs::write(&preview, &png).is_ok() {
+            s.pending_image_previews.insert(id, preview);
+        }
+    }
     s.pending_image_uploads.insert(id);
     s.next_token += 1;
     s.send(Command::Compose(ComposeCommand::Stage {
@@ -125,6 +284,9 @@ pub fn stage_path(s: &mut UiState, path: PathBuf) {
     } else {
         (s.current_computer().to_owned(), None)
     };
+    if crate::model::compose::image_name(&path.to_string_lossy()) && path.is_file() {
+        s.pending_image_previews.insert(id, path.clone());
+    }
     s.pending_file_targets
         .insert(id, (target_computer.clone(), target));
     s.next_token += 1;
@@ -151,12 +313,7 @@ pub fn attach_dropped_files(s: &mut UiState, files: &[PathBuf]) {
         stage_path(s, path.clone());
         if is_img {
             s.pending_image_uploads.insert(token);
-            let draft = if s.mode == super::Mode::Session {
-                &mut s.draft
-            } else {
-                &mut s.start_draft
-            };
-            insert_image_pill(draft, token);
+            insert_staged_image_pill(s, token);
         }
     }
 }
@@ -172,12 +329,7 @@ pub fn take_paste(s: &mut UiState, content: &rune::ClipboardContent) -> bool {
     if let Some(image) = content.image() {
         let token = s.next_token;
         stage_png(s, image.png().to_vec());
-        let draft = if s.mode == super::Mode::Session {
-            &mut s.draft
-        } else {
-            &mut s.start_draft
-        };
-        let count = insert_image_pill(draft, token);
+        let count = insert_staged_image_pill(s, token);
         let language = s.cfg.general.language;
         let msg = format!(
             "{} #{}",
@@ -550,6 +702,7 @@ fn send_session(s: &mut UiState, queue: bool) {
     // one is its inbox item in the queue strip, as before.
     if let Deliver::Prompt(words) = &deliver {
         let staged = std::mem::take(&mut s.staged);
+        s.pending_image_previews.clear();
         s.echo_sent(&asid, token, words.clone(), &staged, delivery);
         s.draft = fresh("");
         s.mention_file_tokens.clear();
@@ -649,12 +802,16 @@ fn mention_agents_for_session(
     let mut usable: Vec<_> = super::agents::by_standing(&s.agents)
         .into_iter()
         .filter(|(a, st)| {
-            if *st != super::agents::Standing::Usable {
+            if *st != super::agents::Standing::Usable || s.is_agent_hidden_in_picker(a) {
                 return false;
             }
             if let Some(loaded) = settings {
-                if let Some(entry) = loaded.agents.iter().find(|e| e.id == a.id) {
-                    if entry.visibility.as_deref() == Some("hidden") || entry.sign_in_failed {
+                if let Some(entry) = loaded
+                    .agents
+                    .iter()
+                    .find(|e| e.id == a.id || e.kind == a.kind)
+                {
+                    if entry.sign_in_failed {
                         return false;
                     }
                 }
@@ -893,6 +1050,9 @@ pub(super) fn on_draft_change(s: &mut UiState, slot: Slot) {
         file.draft_token
             .is_none_or(|id| live.contains(&format!("image:{id}")))
     });
+    s.pending_image_previews
+        .retain(|id, _| live.contains(&format!("image:{id}")));
+    sync_composer_images(s, slot, None);
     if draft_of(s, slot).text.is_empty() {
         s.mention_file_tokens.clear();
     }
@@ -1257,6 +1417,7 @@ fn staged_chip(
     s: &UiState,
     k: &Kit,
     i: usize,
+    image_num: Option<usize>,
     file: &crate::model::compose::StagedFile,
     parked: Option<usize>,
 ) -> El {
@@ -1267,7 +1428,10 @@ fn staged_chip(
         None => s.current_computer().to_owned(),
     };
     let preview_path = if file.image {
-        resolve_staged_preview(&comp, &file.path)
+        resolve_staged_preview(&comp, &file.path).or_else(|| {
+            file.draft_token
+                .and_then(|id| s.pending_image_previews.get(&id).cloned())
+        })
     } else {
         None
     };
@@ -1293,23 +1457,33 @@ fn staged_chip(
             }
             if i < s.staged.len() {
                 let file = s.staged.remove(i);
+                let slot = if s.mode == super::Mode::Session {
+                    Slot::Session
+                } else {
+                    Slot::Start
+                };
                 if let Some(id) = file.draft_token {
-                    let slot = if s.mode == super::Mode::Session {
-                        Slot::Session
-                    } else {
-                        Slot::Start
-                    };
+                    s.pending_image_previews.remove(&id);
                     remove_image_pill(draft_of_mut(s, slot), id);
-                    on_draft_change(s, slot);
                 }
+                sync_composer_images(s, slot, None);
+                on_draft_change(s, slot);
             }
         })
         .build(k)
         .key(format!("staged-btn-{i}"));
-    let label = rune::text(super::timeline::clip(&file.name, 32))
+    let mut preview = row().center_y().gap(6.0).child(lead);
+    if let Some(n) = image_num {
+        preview = preview.child(
+            rune::text(format!("#{n}"))
+                .font(k.ty.caption())
+                .color(k.c.text_accent),
+        );
+    }
+    let label = rune::text(super::timeline::clip(&file.name, 28))
         .font(k.ty.small)
         .color(k.c.text_base);
-    let preview = row().center_y().gap(6.0).child(lead).child(label);
+    let preview = preview.child(label);
     let preview = if let Some(ref preview_path) = preview_path {
         openable_picture(
             k,
@@ -1536,8 +1710,13 @@ pub(super) fn chips(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
             return None;
         }
         let mut files = row().w_full().gap(6.0).flex_wrap();
+        let mut img_idx = 0_usize;
         for (i, file) in s.staged.iter().enumerate() {
-            files = files.child(staged_chip(s, k, i, file, None));
+            let num = file.image.then(|| {
+                img_idx += 1;
+                img_idx
+            });
+            files = files.child(staged_chip(s, k, i, num, file, None));
         }
         return Some(col().key("chips").w_full().gap(8.0).child(files));
     }
@@ -1602,8 +1781,13 @@ pub(super) fn session_chips(
     }
     if !staged.is_empty() {
         let mut files = row().w_full().gap(6.0).flex_wrap();
+        let mut img_idx = 0_usize;
         for (i, file) in staged.iter().enumerate() {
-            files = files.child(staged_chip(s, k, i, file, parked));
+            let num = file.image.then(|| {
+                img_idx += 1;
+                img_idx
+            });
+            files = files.child(staged_chip(s, k, i, num, file, parked));
         }
         line = line.child(files);
     }
@@ -1642,18 +1826,23 @@ pub(super) fn session_chips(
                         .key("queue-deck-expand"),
                     )
                     .child(
-                        Button::new("›")
-                            .variant(ButtonVariant::GhostMuted)
-                            .control_size(ControlSize::Small)
-                            .help(tr_ref(s.cfg.general.language, "Next"))
-                            .on_press(move |s: &mut UiState| {
-                                if let Some(tile_idx) = parked {
-                                    s.focus_tile(tile_idx);
-                                }
-                                s.composer_queue_page = Some(next.clone());
-                            })
-                            .build(k)
-                            .key("queue-deck-next"),
+                        super::art::direction_button(
+                            s,
+                            k,
+                            tr_ref(s.cfg.general.language, "Next"),
+                            0.0,
+                        )
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .help(tr_ref(s.cfg.general.language, "Next"))
+                        .on_press(move |s: &mut UiState| {
+                            if let Some(tile_idx) = parked {
+                                s.focus_tile(tile_idx);
+                            }
+                            s.composer_queue_page = Some(next.clone());
+                        })
+                        .build(k)
+                        .key("queue-deck-next"),
                     ),
             );
         }
@@ -2657,7 +2846,27 @@ fn mount_popup(
         let cur_page = info.page;
         let has_prev = info.has_prev;
         let has_next = info.has_next;
-        let prev_btn = Button::new(format!("‹ {}", tr_ref(language, "Previous page")))
+        let prev_label = tr_ref(language, "Previous page");
+        let prev_arrow = super::art::directional_arrow(
+            s,
+            k,
+            11.5,
+            std::f32::consts::PI,
+            if has_prev {
+                k.c.icon_muted
+            } else {
+                k.c.icon_faint
+            },
+        )
+        .a11y_hidden();
+        let prev_btn = Button::new(prev_label)
+            .label_with(move |font, ink| {
+                row()
+                    .gap(4.0)
+                    .center_y()
+                    .child(prev_arrow)
+                    .child(text(prev_label).font(font).color(ink))
+            })
             .variant(ButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
             .disabled(!has_prev)
@@ -2680,7 +2889,27 @@ fn mount_popup(
             })
             .build(k)
             .key("mention-page-prev");
-        let next_btn = Button::new(format!("{} ›", tr_ref(language, "Next page")))
+        let next_label = tr_ref(language, "Next page");
+        let next_arrow = super::art::directional_arrow(
+            s,
+            k,
+            11.5,
+            0.0,
+            if has_next {
+                k.c.icon_muted
+            } else {
+                k.c.icon_faint
+            },
+        )
+        .a11y_hidden();
+        let next_btn = Button::new(next_label)
+            .label_with(move |font, ink| {
+                row()
+                    .gap(4.0)
+                    .center_y()
+                    .child(text(next_label).font(font).color(ink))
+                    .child(next_arrow)
+            })
             .variant(ButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
             .disabled(!has_next)
@@ -2797,28 +3026,23 @@ fn mount_popup(
             .position_in_set(i + 1, rows.len())
             .focus_selected(is_active)
             .w_full()
-            .h(34.0)
-            .px(8.0)
+            .h(32.0)
+            .px(10.0)
             .gap(8.0)
             .center_y()
-            .radius(k.radius.md);
+            .radius(k.radius.md)
+            .child(lead_icon);
 
-        if is_active {
-            item = item.child(
-                el().key("accent-bar")
-                    .w(3.0)
-                    .h(14.0)
-                    .radius(1.5)
-                    .fill(k.c.bg_accent),
-            );
+        let label_font = if is_active {
+            rune::TextStyle {
+                weight: 500.0,
+                ..k.ty.ui_compact
+            }
         } else {
-            item = item.child(el().key("indent").w(3.0).h(14.0));
-        }
-
-        item = item.child(lead_icon);
-
+            k.ty.ui_compact
+        };
         let label_el = text(&r.label)
-            .font(k.ty.ui_compact)
+            .font(label_font)
             .color(if is_active {
                 k.c.text_accent
             } else {
@@ -2835,7 +3059,11 @@ fn mount_popup(
                     text(&r.hint)
                         .key("hint")
                         .font(k.ty.caption())
-                        .color(k.c.text_faint)
+                        .color(if is_active {
+                            k.c.text_accent.alpha(0.82)
+                        } else {
+                            k.c.text_faint
+                        })
                         .a11y_hidden(),
                 );
             }
@@ -2850,7 +3078,11 @@ fn mount_popup(
                     text(&r.description)
                         .key("desc")
                         .font(k.ty.caption())
-                        .color(k.c.text_faint)
+                        .color(if is_active {
+                            k.c.text_accent.alpha(0.82)
+                        } else {
+                            k.c.text_faint
+                        })
                         .shrink()
                         .truncate()
                         .a11y_hidden(),
@@ -2863,7 +3095,11 @@ fn mount_popup(
                     text(&r.hint)
                         .key("hint")
                         .font(k.ty.ui_compact)
-                        .color(k.c.text_faint)
+                        .color(if is_active {
+                            k.c.text_accent.alpha(0.82)
+                        } else {
+                            k.c.text_faint
+                        })
                         .a11y_hidden(),
                 );
             }
@@ -2873,7 +3109,7 @@ fn mount_popup(
                         .key("desc")
                         .font(k.ty.ui_compact)
                         .color(if is_active {
-                            k.c.text_muted
+                            k.c.text_accent.alpha(0.82)
                         } else {
                             k.c.text_weak
                         })
@@ -2890,21 +3126,15 @@ fn mount_popup(
         if r.disabled {
             item = item.layer_opacity(0.45).disabled(true);
         } else {
-            if is_active {
-                item = item.fill(k.c.bg_accent.alpha(if s.dark { 0.20 } else { 0.14 }));
-                item = look.accent_rim(k, item, k.c.bg_accent);
-            } else {
-                item = item.hover(k.c.hover);
-            }
-
             let q_hover = query.clone();
             let q_press = query.clone();
             let id_clone = id.clone();
             item = item
+                .cursor(rune::Cursor::Pointer)
                 .on_hover(move |s: &mut UiState| {
                     s.popup_active = Some((q_hover.start, q_hover.term.clone(), i));
                 })
-                .on_press_tx(move |s: &mut UiState, _tx: &mut Tx| {
+                .on_press(move |s: &mut UiState, _tx: &mut Tx| {
                     choose(s, slot, &q_press, &id_clone);
                     _tx.focus(draft_focus_key, false);
                 });
@@ -2913,28 +3143,65 @@ fn mount_popup(
         row_els = row_els.child(item);
     }
 
-    let viewport = col()
-        .key("popup-viewport")
-        .role("listbox")
-        .label(label)
-        .w_full()
-        .h((rows.len() as f32 * 36.0 + 6.0).min(320.0))
-        .min_h(36.0)
-        .scroll(rune::ScrollSpec {
-            stick_bottom: false,
+    let is_mention_panel = mention_groups.is_some();
+    let mention_fixed_height = is_mention_panel.then(|| {
+        rune::memo::layout_with(&anchor, |r| {
+            if r[1] > 200.0 {
+                (r[1] - 16.0).clamp(260.0, 436.0)
+            } else {
+                436.0
+            }
         })
-        .clip_soft(0.0)
-        .child(row_els)
-        .scroll_bar(k)
-        .w_full()
-        .shrink()
-        .min_h(0.0);
+        .unwrap_or(436.0)
+    });
+
+    let viewport = if is_mention_panel {
+        col()
+            .key("popup-viewport")
+            .role("listbox")
+            .label(label)
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .scroll(rune::ScrollSpec {
+                stick_bottom: false,
+            })
+            .clip_soft(0.0)
+            .child(row_els)
+            .scroll_bar(k)
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+    } else {
+        col()
+            .key("popup-viewport")
+            .role("listbox")
+            .label(label)
+            .w_full()
+            .h((rows.len() as f32 * 34.0 + 6.0).min(320.0))
+            .min_h(34.0)
+            .scroll(rune::ScrollSpec {
+                stick_bottom: false,
+            })
+            .clip_soft(0.0)
+            .child(row_els)
+            .scroll_bar(k)
+            .w_full()
+            .shrink()
+            .min_h(0.0)
+    };
 
     let mut panel = col()
         .key(format!("{key}-panel"))
         .preserve_focus_on_press(true)
         .w(popup_width)
-        .padding(4.0)
+        .padding(4.0);
+    if let Some(fixed_h) = mention_fixed_height {
+        panel = panel.h(fixed_h);
+    }
+    let mut panel = panel
         .on_press(|_: &mut UiState| {})
         .child(header)
         .child(el().w_full().h(1.0).fill(k.c.border_weak).mb(2.0));
@@ -3579,6 +3846,76 @@ pub(super) fn draft_pill_style(k: &Kit) -> impl Fn(&str) -> PillStyle {
     }
 }
 
+struct DraftInlineVisual {
+    pixels: rune::Pixels,
+    width: f32,
+    ascent: f32,
+    descent: f32,
+    label: String,
+}
+
+fn draft_inline_images(
+    s: &UiState,
+    slot: Slot,
+) -> (
+    std::collections::HashMap<String, DraftInlineVisual>,
+    std::collections::HashMap<String, PathBuf>,
+) {
+    let mut visuals = std::collections::HashMap::new();
+    let mut paths = std::collections::HashMap::new();
+    let draft = draft_of(s, slot);
+    let comp = match slot {
+        Slot::Start => s.current_computer().to_owned(),
+        Slot::Session => s.active_session_computer(),
+    };
+    for (range, id) in draft.pills() {
+        let Some(token) = id
+            .strip_prefix("image:")
+            .and_then(|t| t.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let resolved = s
+            .staged
+            .iter()
+            .find(|f| f.draft_token == Some(token))
+            .and_then(|f| resolve_staged_preview(&comp, &f.path))
+            .or_else(|| s.pending_image_previews.get(&token).cloned());
+        let Some(path) = resolved.filter(|p| p.is_file()) else {
+            continue;
+        };
+        paths.insert(id.to_owned(), path.clone());
+        let Some(images) = s.images.as_ref() else {
+            continue;
+        };
+        let image = super::parts::images::picture_file(images, &path);
+        let Some([w, h]) = image.size() else {
+            continue;
+        };
+        if w == 0 || h == 0 {
+            continue;
+        }
+        let target_h = 48.0_f32;
+        let aspect = w as f32 / h as f32;
+        let draw_w = (target_h * aspect).clamp(32.0, 132.0).round();
+        let draw_h = (draw_w / aspect).clamp(24.0, target_h).round();
+        let ascent = (draw_h - 6.0).max(16.0);
+        let descent = (draw_h - ascent).max(4.0);
+        let label = draft.text.get(range).unwrap_or("Image").to_owned();
+        visuals.insert(
+            id.to_owned(),
+            DraftInlineVisual {
+                pixels: image.pixels().clone(),
+                width: draw_w,
+                ascent,
+                descent,
+                label,
+            },
+        );
+    }
+    (visuals, paths)
+}
+
 pub fn editor(
     s: &UiState,
     k: &Kit,
@@ -3588,6 +3925,7 @@ pub fn editor(
     max_rows: usize,
 ) -> El {
     let language = s.cfg.general.language;
+    let (inline_visuals, pill_paths) = draft_inline_images(s, slot);
     TextArea::new(draft_of(s, slot))
         .placeholder(placeholder)
         .label(tr_ref(
@@ -3601,6 +3939,20 @@ pub fn editor(
         .width(None)
         .auto_grow(min_rows, max_rows)
         .pill_style(draft_pill_style(k))
+        .pill_inline_image(move |id| {
+            let v = inline_visuals.get(id)?;
+            Some(
+                rune::InlineImage::new(v.pixels.clone(), v.width, v.ascent, v.descent)
+                    .label(v.label.clone()),
+            )
+        })
+        .on_pill_press(move |s: &mut UiState, id, _, _| {
+            if let Some(path) = pill_paths.get(id) {
+                s.open_attachment_image(path);
+                return true;
+            }
+            false
+        })
         .on_edit(move |s: &mut UiState| draft_of_mut(s, slot))
         .on_change(move |s: &mut UiState, _: &mut Tx| on_draft_change(s, slot))
         .on_key(move |s: &mut UiState, ev: &rune::KeyEvent, tx: &mut Tx| {
@@ -3720,30 +4072,14 @@ pub(super) fn session_footer(
     layer: &mut Vec<El>,
     asid: Option<&str>,
     catalog: Option<&crate::hub::CatalogView>,
-    diff_stat: &crate::model::types::DiffStat,
+    _diff_stat: &crate::model::types::DiffStat,
     parked: Option<usize>,
 ) -> El {
     use super::composer_row as controls_row;
     let language = s.cfg.general.language;
     let busy = asid.is_some_and(|id| s.session_busy(id));
-    let show_git_btn = asid.is_some_and(|id| {
-        crate::plugin::is_enabled("git", &s.cfg.plugins_disabled)
-            && s.session_by_id(id)
-                .and_then(|info| info.directory.as_ref())
-                .and_then(|dir| s.branches.get(dir))
-                .and_then(|b| b.current.as_ref())
-                .is_none()
-    });
-    let git_label = if diff_stat.files > 0 {
-        format!("Git +{} −{}", diff_stat.added, diff_stat.removed)
-    } else {
-        "Git".into()
-    };
     let show_stop = asid.is_some() && busy && (parked.is_some() || s.voice.is_none());
     let mut right_w = 0.0_f32;
-    if show_git_btn {
-        right_w += rune::text::measure(&git_label, &[], k.ty.small_medium, None).0 + 24.0 + 8.0;
-    }
     if asid.is_some() {
         let ctx_w = rune::text::measure(tr_ref(language, "Context"), &[], k.ty.small_medium, None)
             .0
@@ -3776,22 +4112,6 @@ pub(super) fn session_footer(
         footer = footer.child(el().grow(1.0));
     }
     if let Some(asid) = asid {
-        if show_git_btn {
-            footer = footer.child(
-                Button::new(git_label)
-                    .variant(ButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .on_press(|s: &mut UiState| s.toggle_git_panel())
-                    .build(k)
-                    .key("composer-git")
-                    .h(32.0)
-                    .px(12.0)
-                    .py(0.0)
-                    .radius(k.radius.lg)
-                    .fill(k.c.layer_01.alpha(0.55))
-                    .border(0.0, k.c.bg_accent.alpha(0.0)),
-            );
-        }
         let trigger = super::timeline::context_meter(s, k, asid).unwrap_or_else(|| {
             let target = asid.to_string();
             Button::new(tr_ref(language, "Context"))
@@ -5516,6 +5836,7 @@ mod tests {
 
         let (tx, _rx) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
+        s.splash = None;
         s.agents = vec![
             test_agent("claude", true, true, true, true),
             test_agent("codex", true, true, true, true),
@@ -5646,6 +5967,119 @@ mod tests {
         assert!(files_page.has_next);
         assert_eq!(files_page.summary, "1–10+");
     }
+
+    #[test]
+    fn mention_panel_keeps_fixed_height_text_only_highlight_and_survives_arrow_left() {
+        use muqun_gateway::agents::AgentSessionInfo;
+        use rune::runtime::{Env, Runtime};
+
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.splash = None;
+        s.agents = vec![
+            test_agent("claude", true, true, true, true),
+            test_agent("codex", true, true, true, true),
+        ];
+        s.peers = vec![test_peer("srv-mini", "mini", true, false, false)];
+
+        let mut sessions: Vec<AgentSessionInfo> = Vec::new();
+        sessions.push(
+            serde_json::from_value(serde_json::json!({
+                "asid": "ses-current",
+                "agent_id": "claude",
+                "title": "Current work",
+                "directory": "/work/repo",
+                "status": "idle",
+                "updated_ms": 1000
+            }))
+            .unwrap(),
+        );
+        for idx in 1..=15 {
+            sessions.push(
+                serde_json::from_value(serde_json::json!({
+                    "asid": format!("ses-{idx:02}"),
+                    "agent_id": "codex",
+                    "title": format!("Feature task {idx:02}"),
+                    "directory": "/work/repo",
+                    "status": "idle",
+                    "updated_ms": 900 - idx
+                }))
+                .unwrap(),
+            );
+        }
+        s.sessions = sessions;
+        s.selected = Some("ses-current".into());
+        s.mode = crate::ui::Mode::Session;
+        s.draft = fresh("@");
+        s.draft.set_caret(1);
+        s.draft.focused = true;
+
+        let mut rt = Runtime::new(s, crate::ui::view, (1280.0, 820.0), Env::new(true, 1.0));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // Fixed height across Agents (1 item, no search/pagination), Sessions (10 items + search + pagination),
+        // Computers (1 item), and Files (empty notice + search).
+        let mut heights = Vec::new();
+        for tab in [
+            MentionTab::Agents,
+            MentionTab::Sessions,
+            MentionTab::Computers,
+            MentionTab::Files,
+        ] {
+            rt.state.mention_tab = tab;
+            rt.invalidate();
+            rt.frame(1.0 / 60.0);
+            let nodes = rt.elements();
+            let panel = nodes
+                .iter()
+                .find(|n| n.key.as_deref() == Some("mention-popup-panel"))
+                .expect("mention panel open");
+            assert!(
+                !nodes.iter().any(|n| n.key.as_deref() == Some("accent-bar")),
+                "active mention row must use text-only highlight without left accent bar"
+            );
+            heights.push(panel.rect[3]);
+        }
+        for h in &heights[1..] {
+            assert!(
+                (heights[0] - h).abs() < 0.5,
+                "mention panel height must stay fixed across tabs, got {heights:?}"
+            );
+        }
+
+        // Pressing Left Arrow moves caret before `@` (`caret == 0`) and closes the popup cleanly without crashing.
+        rt.key(rune::Key::Left.into());
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.draft.range(), (0, 0));
+        assert!(
+            current_popup(&rt.state, Slot::Session).is_none(),
+            "popup state must immediately close when caret moves before `@`"
+        );
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|n| n.key.as_deref() == Some("mention-popup-panel")),
+            "moving caret before `@` must cleanly close mention panel"
+        );
+
+        // Pressing Right Arrow moves caret back after `@` (`caret == 1`) and reopens the popup cleanly.
+        rt.key(rune::Key::Right.into());
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.draft.range(), (1, 1));
+        assert!(
+            current_popup(&rt.state, Slot::Session).is_some()
+                && rt
+                    .elements()
+                    .iter()
+                    .any(|n| n.key.as_deref() == Some("mention-popup-panel")),
+            "moving caret back after `@` must reopen mention panel"
+        );
+    }
 }
 
 /// Deliver completed uploads only when their original composer is visible again.
@@ -5662,6 +6096,12 @@ pub(super) fn restore_attachments(s: &mut UiState) {
                 _ => has_image_pill(&s.draft, id),
             })
         }));
+        let slot = if s.mode == super::Mode::Home {
+            Slot::Start
+        } else {
+            Slot::Session
+        };
+        sync_composer_images(s, slot, None);
     }
 }
 
@@ -5687,16 +6127,26 @@ pub(super) fn finish_staging(
     result: Result<crate::model::compose::StagedFile, String>,
 ) {
     let target = s.pending_file_targets.remove(&id);
-    let linked = s.pending_image_uploads.remove(&id);
+    let linked = s.pending_image_uploads.remove(&id)
+        || has_image_pill(&s.draft, id)
+        || has_image_pill(&s.start_draft, id)
+        || s.tiles.iter().any(|t| has_image_pill(&t.slot.draft, id));
     let mut file = match result {
         Ok(file) => file,
         Err(err) => {
+            s.pending_image_previews.remove(&id);
             if linked {
                 remove_image_pill(&mut s.draft, id);
                 remove_image_pill(&mut s.start_draft, id);
                 for tile in &mut s.tiles {
                     remove_image_pill(&mut tile.slot.draft, id);
                 }
+                let slot = if s.mode == super::Mode::Home {
+                    Slot::Start
+                } else {
+                    Slot::Session
+                };
+                sync_composer_images(s, slot, None);
             }
             s.toast_error("Attachment failed", Some(err));
             return;
@@ -5780,14 +6230,28 @@ pub(super) fn finish_staging(
         return;
     }
     file.draft_token = Some(id);
-    if has_image_pill(&s.draft, id) || has_image_pill(&s.start_draft, id) {
+    if has_image_pill(&s.draft, id) {
         s.staged.push(file);
+        sync_composer_images(s, Slot::Session, None);
+    } else if has_image_pill(&s.start_draft, id) {
+        s.staged.push(file);
+        sync_composer_images(s, Slot::Start, None);
     } else if let Some(tile) = s
         .tiles
         .iter_mut()
         .find(|tile| has_image_pill(&tile.slot.draft, id))
     {
         tile.slot.staged.push(file);
+        let unpilled = tile
+            .slot
+            .staged
+            .iter()
+            .filter(|f| f.image && f.draft_token.is_none())
+            .count();
+        renumber_image_pills(&mut tile.slot.draft, unpilled, None);
+        sync_staged_image_order(&tile.slot.draft, &mut tile.slot.staged);
+    } else {
+        s.pending_image_previews.remove(&id);
     }
     // A removed pill cancels staging even if the upload finishes later.
 }

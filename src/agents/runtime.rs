@@ -37,8 +37,8 @@ pub(crate) mod qoder;
 pub use qoder::QoderConfig;
 pub(crate) mod antigravity;
 pub use antigravity::AntigravityConfig;
-pub(crate) mod cursor;
-pub use cursor::CursorConfig;
+pub(crate) mod grok;
+pub use grok::GrokConfig;
 mod t3;
 pub use pi::PiConfig;
 use pi::PiState;
@@ -85,13 +85,23 @@ pub const AGENT_PREFERENCE: [&str; 11] = [
     "pi",
     "claude",
     "antigravity",
-    "cursor",
+    "grok",
     "copilot",
 ];
+
+/// Normalize legacy `"cursor"` / `"grok-build"` identifiers to canonical `"grok"`.
+pub fn canonical_agent_id(kind: &str) -> &str {
+    if kind.eq_ignore_ascii_case("cursor") || kind.eq_ignore_ascii_case("grok-build") {
+        "grok"
+    } else {
+        kind
+    }
+}
+
 /// An agent kind as a person names it -- in pushes, task summaries and the
 /// agent list alike. A brand, so the same in every language.
 pub fn agent_display_name(kind: &str) -> Option<&'static str> {
-    Some(match kind {
+    Some(match canonical_agent_id(kind) {
         "codex" => "Codex",
         "opencode" => "OpenCode",
         "deepseek" => "DeepSeek",
@@ -101,7 +111,7 @@ pub fn agent_display_name(kind: &str) -> Option<&'static str> {
         "pi" => "Pi",
         "claude" => "Claude Code",
         "antigravity" => "Antigravity",
-        "cursor" => "Cursor",
+        "grok" => "Grok Build",
         "copilot" => "GitHub Copilot CLI",
         _ => return None,
     })
@@ -331,7 +341,7 @@ pub struct LocalAgentConfigs {
     pub pi: PiConfig,
     pub claude: ClaudeConfig,
     pub antigravity: AntigravityConfig,
-    pub cursor: CursorConfig,
+    pub grok: GrokConfig,
 }
 
 struct LocalAgentStates {
@@ -342,7 +352,7 @@ struct LocalAgentStates {
     pi: PiState,
     claude: claude::ClaudeState,
     antigravity: antigravity::AntigravityState,
-    cursor: cursor::CursorState,
+    grok: grok::GrokState,
 }
 
 pub struct AgentRuntime {
@@ -368,7 +378,7 @@ pub struct AgentRuntime {
     qoder: qoder::QoderState,
     claude: claude::ClaudeState,
     antigravity: antigravity::AntigravityState,
-    cursor: cursor::CursorState,
+    grok: grok::GrokState,
     /// The harness this gateway started, if any. Not a kill handle.
     deepseek_spawn: Mutex<deepseek::SpawnSlot>,
     /// Origin of the attached DeepSeek manager, including when it is not primary.
@@ -497,7 +507,7 @@ impl AgentRuntime {
                 pi: PiConfig::disabled(),
                 claude: ClaudeConfig::disabled(),
                 antigravity: AntigravityConfig::disabled(),
-                cursor: CursorConfig::disabled(),
+                grok: GrokConfig::disabled(),
                 ..Default::default()
             },
             state_dir,
@@ -521,7 +531,7 @@ impl AgentRuntime {
                 codex: codex_config,
                 pi: PiConfig::disabled(),
                 antigravity: AntigravityConfig::disabled(),
-                cursor: CursorConfig::disabled(),
+                grok: GrokConfig::disabled(),
                 ..Default::default()
             },
             state_dir,
@@ -548,7 +558,7 @@ impl AgentRuntime {
                 pi: PiState::new(local.pi, state_dir),
                 claude: claude::ClaudeState::new(local.claude),
                 antigravity: antigravity::AntigravityState::new(local.antigravity),
-                cursor: cursor::CursorState::new(local.cursor),
+                grok: grok::GrokState::new(local.grok),
             },
         )
     }
@@ -573,7 +583,7 @@ impl AgentRuntime {
                 pi: PiConfig::disabled(),
                 claude: ClaudeConfig::disabled(),
                 antigravity: AntigravityConfig::disabled(),
-                cursor: CursorConfig::disabled(),
+                grok: GrokConfig::disabled(),
             },
             state_dir,
         )
@@ -600,7 +610,7 @@ impl AgentRuntime {
                 pi: PiConfig::disabled(),
                 claude: ClaudeConfig::disabled(),
                 antigravity: AntigravityConfig::disabled(),
-                cursor: CursorConfig::disabled(),
+                grok: GrokConfig::disabled(),
             },
             state_dir,
         )
@@ -632,7 +642,7 @@ impl AgentRuntime {
                 pi: pi_config,
                 claude: ClaudeConfig::disabled(),
                 antigravity: AntigravityConfig::disabled(),
-                cursor: CursorConfig::disabled(),
+                grok: GrokConfig::disabled(),
             },
             state_dir,
         )
@@ -655,7 +665,7 @@ impl AgentRuntime {
                 pi: PiState::new(PiConfig::disabled(), None),
                 claude: claude::ClaudeState::new(ClaudeConfig::disabled()),
                 antigravity: antigravity::AntigravityState::new(AntigravityConfig::disabled()),
-                cursor: cursor::CursorState::new(CursorConfig::disabled()),
+                grok: grok::GrokState::new(GrokConfig::disabled()),
             },
         )
     }
@@ -684,7 +694,7 @@ impl AgentRuntime {
             qoder: local.qoder,
             claude: local.claude,
             antigravity: local.antigravity,
-            cursor: local.cursor,
+            grok: local.grok,
             deepseek_spawn: Mutex::new(deepseek::SpawnSlot::default()),
             deepseek_origin: RwLock::new(AgentOrigin::None),
             origin: RwLock::new(AgentOrigin::None),
@@ -889,7 +899,7 @@ impl AgentRuntime {
                 pi: PiConfig::disabled(),
                 claude: ClaudeConfig::disabled(),
                 antigravity: AntigravityConfig::disabled(),
-                cursor: CursorConfig::disabled(),
+                grok: GrokConfig::disabled(),
             },
             None,
         )
@@ -929,6 +939,7 @@ impl AgentRuntime {
 
     /// Return manager for a specific agent id (e.g. "opencode", "deepseek").
     pub async fn manager_for_agent(&self, agent_id: &str) -> Option<Arc<AgentManager>> {
+        let agent_id = canonical_agent_id(agent_id);
         let map = self.managers.read().await;
         if let Some(m) = map.get(agent_id) {
             return Some(m.clone());
@@ -1132,7 +1143,7 @@ impl AgentRuntime {
             origin: if manager.as_ref().is_some_and(|manager| {
                 matches!(
                     manager.agent().kind(),
-                    "fx" | "qoder" | "claude" | "antigravity" | "cursor" | "copilot"
+                    "fx" | "qoder" | "claude" | "antigravity" | "grok" | "copilot"
                 ) && manager.stream_connected()
             }) {
                 AgentOrigin::Spawned
@@ -1153,7 +1164,7 @@ impl AgentRuntime {
             } else if manager.as_ref().is_some_and(|m| {
                 matches!(
                     m.agent().kind(),
-                    "fx" | "qoder" | "claude" | "antigravity" | "cursor" | "copilot"
+                    "fx" | "qoder" | "claude" | "antigravity" | "grok" | "copilot"
                 )
             }) {
                 false
@@ -1355,7 +1366,7 @@ impl AgentRuntime {
                         "Antigravity",
                         antigravity::features(),
                     ),
-                    "cursor" => (self.cursor.config.enabled, "Cursor", cursor::features()),
+                    "grok" => (self.grok.config.enabled, "Grok Build", grok::features()),
                     "copilot" => (
                         self.copilot.config.enabled,
                         "GitHub Copilot CLI",
@@ -1399,7 +1410,7 @@ impl AgentRuntime {
                         (true, Some(_))
                             if matches!(
                                 *id,
-                                "fx" | "qoder" | "claude" | "antigravity" | "cursor" | "copilot"
+                                "fx" | "qoder" | "claude" | "antigravity" | "grok" | "copilot"
                             ) =>
                         {
                             AgentAvailability::Reachable
@@ -1712,7 +1723,7 @@ impl AgentRuntime {
         agents.push(self.qoder.discovery(self).await);
         agents.push(self.claude.discovery(self).await);
         agents.push(self.antigravity.discovery(self).await);
-        agents.push(self.cursor.discovery(self).await);
+        agents.push(self.grok.discovery(self).await);
         agents.push(self.copilot.discovery(self).await);
         crate::agents::auto_approve::annotate(&mut agents);
         crate::discovery::order_agents(&mut agents);
@@ -1794,7 +1805,7 @@ impl AgentRuntime {
             .map(|m| {
                 !matches!(
                     m.agent().kind(),
-                    "fx" | "qoder" | "claude" | "antigravity" | "cursor" | "copilot"
+                    "fx" | "qoder" | "claude" | "antigravity" | "grok" | "copilot"
                 ) && !m.stream_connected()
             })
             .unwrap_or(false)
@@ -1827,7 +1838,7 @@ impl AgentRuntime {
         let fx_ok = self.fx.supervise(self).await;
         let qoder_ok = self.qoder.supervise(self).await;
         let antigravity_ok = self.antigravity.supervise(self).await;
-        let cursor_ok = self.cursor.supervise(self).await;
+        let grok_ok = self.grok.supervise(self).await;
         let copilot_ok = self.copilot.supervise(self).await;
         let pi_ok = self.supervise_pi().await;
         let claude_ok = self.claude.supervise(self).await;
@@ -1841,7 +1852,7 @@ impl AgentRuntime {
             || pi_ok
             || claude_ok
             || antigravity_ok
-            || cursor_ok
+            || grok_ok
             || copilot_ok
         {
             *start_backoff = Duration::from_secs(2);
@@ -2838,6 +2849,11 @@ fn apply_acp_capabilities(
             feature.into(),
             serde_json::json!(capabilities["sessionCapabilities"][operation].is_object()),
         );
+    }
+    if capabilities["sessionCapabilities"]["title"].is_object() {
+        features
+            .extra
+            .insert("sessionRename".into(), serde_json::json!(true));
     }
 }
 
@@ -4305,7 +4321,7 @@ mod tests {
                 copilot: CopilotConfig::default(),
                 pi: PiConfig::disabled(),
                 antigravity: AntigravityConfig::disabled(),
-                cursor: CursorConfig::disabled(),
+                grok: GrokConfig::disabled(),
                 ..Default::default()
             },
             None,
@@ -4910,7 +4926,7 @@ mod tests {
                 "pi",
                 "claude",
                 "antigravity",
-                "cursor",
+                "grok",
                 "copilot"
             ]
         );
@@ -4948,7 +4964,7 @@ mod tests {
                 "pi",
                 "claude",
                 "antigravity",
-                "cursor",
+                "grok",
                 "copilot",
                 "codex"
             ]

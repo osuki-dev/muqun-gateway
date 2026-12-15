@@ -393,7 +393,7 @@ impl DesktopPlugin for BrowserPlugin {
                     .control_size(ControlSize::Small)
                     .label(label)
                     .help(label)
-                    .on_press_tx(|s: &mut UiState, tx| {
+                    .on_press(|s: &mut UiState, tx: &mut rune::Tx| {
                         s.browser.add();
                         tx.focus("browser-address", false);
                     })

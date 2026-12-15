@@ -437,7 +437,7 @@ async fn serve_until_shutdown(
         runtime.shutdown_copilot(),
         runtime.shutdown_claude(),
         runtime.shutdown_antigravity(),
-        runtime.shutdown_cursor(),
+        runtime.shutdown_grok(),
         runtime.shutdown_pi()
     );
     let cleanup = runtime.shutdown_codex().await;

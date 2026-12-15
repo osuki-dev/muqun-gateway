@@ -1095,8 +1095,13 @@ pub fn limits_section(s: &UiState, k: &Kit, agent: &str) -> Option<El> {
             let unit = w.get("unit").and_then(Value::as_str).unwrap_or("");
             let remaining = w.get("remaining").and_then(Value::as_f64);
             let value = format_remaining_value(language, remaining, unit);
+            let used = w.get("used").and_then(Value::as_f64);
+            let untouched_rolling_window = duration.is_some()
+                && ((unit == "percent" && remaining.is_some_and(|r| r >= 100.0))
+                    || used.is_some_and(|u| u <= 0.0));
             let reset_text = match w.get("resets_at_ms").and_then(Value::as_u64) {
                 Some(at) => format_reset_time(language, at, current_ms),
+                None if untouched_rolling_window => t("Starts on first use").to_string(),
                 None => t("Reset time not reported").to_string(),
             };
             let footnote = match (explicit_label, duration) {

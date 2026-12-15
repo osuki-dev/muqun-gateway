@@ -536,6 +536,17 @@ impl GitRemoteHost {
             Self::Remote => base.to_string(),
         }
     }
+
+    /// Build the provider-appropriate URL for viewing Pull/Merge Request `#number`.
+    pub fn pr_detail_url(self, web_url: &str, number: u64) -> String {
+        let base = web_url.trim().trim_end_matches('/');
+        match self {
+            Self::GitLab => format!("{base}/-/merge_requests/{number}"),
+            Self::Bitbucket => format!("{base}/pull-requests/{number}"),
+            Self::Gitea => format!("{base}/pulls/{number}"),
+            Self::GitHub | Self::Remote => format!("{base}/pull/{number}"),
+        }
+    }
 }
 
 /// What the branch pill and Git inspector know about one folder.
