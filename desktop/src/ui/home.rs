@@ -37,12 +37,69 @@ pub fn submit_start(s: &mut UiState) {
     if s.pending_start.is_some() {
         return;
     }
-    let prompt = s.start_draft.text.trim().to_string();
+    let mut prompt = s.start_draft.text.trim().to_string();
     if !composer::ready_to_send(s, Slot::Start) {
         return;
     }
     if s.start_agent.is_empty() {
         s.status = "No agent available".into();
+        return;
+    }
+    let recipient = composer::extract_handoff_target(s, Slot::Start);
+    if let Some((_, text)) = &recipient {
+        prompt = text.clone();
+    }
+    if let Some((crate::hub::HandoffTarget::Session(asid), _)) = &recipient {
+        let computer_ids = match composer::resolve_prompt_computers(s, Slot::Start, &prompt) {
+            Ok(ids) => ids,
+            Err(reason) => {
+                s.toast_error(
+                    tr_ref(s.cfg.general.language, "Computer unavailable"),
+                    Some(reason),
+                );
+                return;
+            }
+        };
+        let asid = asid.clone();
+        let staged = std::mem::take(&mut s.staged);
+        let attachments: Vec<_> = staged.iter().map(|file| file.path.clone()).collect();
+        let token = s.token(Slot::Start);
+        let busy = s.session_busy(&asid.0);
+        let delivery = busy.then(|| {
+            super::echo::default_busy_delivery(
+                s.session_by_id(&asid.0)
+                    .map(|info| info.agent_id.as_str())
+                    .unwrap_or(""),
+            )
+        });
+        s.echo_sent(&asid.0, token, prompt.clone(), &staged, delivery);
+        s.start_draft = composer::fresh("");
+        s.persist_draft(Slot::Start);
+        s.open_session_current(&asid.0);
+        let routed = super::orchestration::is_session_mao_enabled(s, &asid.0)
+            && super::orchestration::submit_shepherd_message(
+                s,
+                &asid.0,
+                super::orchestration::ShepherdMessage::new(
+                    token,
+                    prompt.clone(),
+                    attachments.clone(),
+                    computer_ids.clone(),
+                    None,
+                ),
+                busy,
+            );
+        if !routed {
+            s.send(Command::Compose(ComposeCommand::Submit {
+                token,
+                target: Target::Session(asid),
+                deliver: crate::model::compose::Deliver::Prompt(prompt),
+                attachments,
+                computer_ids,
+                delivery: None,
+                auto_approve: false,
+            }));
+        }
         return;
     }
     let typed = s.start_cwd.text.trim();
@@ -56,7 +113,14 @@ pub fn submit_start(s: &mut UiState) {
         s.start_agent.clone(),
         s.start_worktree && s.current_computer() == "local",
     );
-    let explicit_lead = s.start_agent_explicit || s.start_model_explicit || s.start_model.is_some();
+    let mentioned_agent = match &recipient {
+        Some((crate::hub::HandoffTarget::Agent { agent_id, .. }, _)) => Some(agent_id.clone()),
+        _ => None,
+    };
+    let explicit_lead = mentioned_agent.is_some()
+        || s.start_agent_explicit
+        || s.start_model_explicit
+        || s.start_model.is_some();
     let (mut model, mode) = (
         s.start_model.clone().or_else(|| {
             mao_active
@@ -65,7 +129,14 @@ pub fn submit_start(s: &mut UiState) {
         }),
         s.start_mode.clone(),
     );
-    if s.start_model.is_some() || mode.is_some() {
+    let mode = if let Some(recipient) = mentioned_agent.filter(|id| id != &agent) {
+        agent = recipient;
+        model = None;
+        None
+    } else {
+        mode
+    };
+    if agent == s.start_agent && (s.start_model.is_some() || mode.is_some()) {
         s.edit(ConfigEdit::Remember {
             agent: agent.clone(),
             cwd: cwd.display().to_string(),

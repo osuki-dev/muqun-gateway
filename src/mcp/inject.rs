@@ -20,11 +20,49 @@ use super::hosts::{self, SERVER_NAME};
 use crate::agents::ports::agent::AgentPort;
 use crate::mcp::tokens::{AssistantTokenStore, TokenBinding};
 
+/// Common discovery contract for every interactive agent, independent of task orchestration.
+pub(crate) const DISCOVERY_BRIEFING: &str = "Muqun tool discovery: the registered muqun MCP server is your entry point to this computer and its MCP Hub. \
+    Before assuming an integration is unavailable, search hub.search_tools with relevant keywords \
+    (an empty query lists the current directory), request detail: \"schema\" for the selected tool, then use hub.call_tool with its inputSchema. \
+    Search again when the available integrations change; do not invent tool names or arguments. \
+    Use fleet.describe for built-in computer capabilities and skills.read (omit the name to list playbooks) for instructions. \
+    Hosts may render dotted tool names with underscores or a muqun prefix; call the registered name. \
+    Never guess HTTP endpoints, read credential files, print tokens, or substitute admin/device credentials \
+    to repair missing tools. Report unavailable tools or lost task identity explicitly. \
+    Ordinary conversations do not need tasks.complete; task completion applies only to an assigned Muqun task.";
+
+pub(crate) async fn brief_session(agent: &dyn AgentPort, asid: &str, text: &str) -> String {
+    match agent
+        .set_session_instruction(asid, "muqun-tools", DISCOVERY_BRIEFING)
+        .await
+    {
+        Ok(true) => text.to_owned(),
+        _ => format!("{text}\n\n<muqun-tools>\n{DISCOVERY_BRIEFING}\n</muqun-tools>"),
+    }
+}
+
+/// Remove only our complete trailing discovery appendix, preserving quoted tags.
+pub(crate) fn without_discovery_briefing(text: &str) -> &str {
+    text.strip_suffix(&format!(
+        "\n\n<muqun-tools>\n{DISCOVERY_BRIEFING}\n</muqun-tools>"
+    ))
+    .unwrap_or(text)
+}
+
 /// The one sentence a terminal agent started for a task is given out of
 /// band, since Claude Code and Codex do not act on a server's instructions:
 /// Claude Code's appended system prompt, Codex's `developer_instructions`.
-pub(crate) const TASK_SENTENCE: &str = "You were started for a Muqun task: when it is \
-     finished call the muqun tool tasks.complete (outcome blocked if you need the user).";
+pub(crate) const TASK_SENTENCE: &str = "You were started for a Muqun task: use the registered muqun MCP tools. \
+    Discover capabilities with fleet.describe and configured external MCP tools with hub.search_tools; \
+    invoke discovered tools with hub.call_tool using their returned schemas. Tool names may appear as \
+    tasks.complete, tasks_complete, or muqun_tasks_complete depending on your host: use the actual \
+    registered tool, not a shell HTTP request. Read your assignment with tasks.read; when finished call \
+    tasks.complete with a summary and verification/review results (outcome blocked if you need the user). \
+    Each completion notifies the Lead immediately; do not wait for other Bots. Never guess API routes, \
+    inspect credential files, print tokens, or substitute an admin/device token to repair MCP access. \
+    If Muqun tools are missing, report that limitation and end with MUQUN_TASK_DONE: <summary> or \
+    MUQUN_TASK_BLOCKED: <reason>. If a native tool returns task_not_found, report the binding failure \
+    without retrying or trying alternate credentials.";
 
 /// [`TASK_SENTENCE`] with the computers the agent may hand work to
 /// (`fleet::manifest::prompt_line`) after it, when there are any.
@@ -164,6 +202,21 @@ pub(crate) async fn prepare_session_agent(
     });
     match agent.add_mcp_server(SERVER_NAME, &server, directory).await {
         Ok(()) => {
+            let ready = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    if agent.mcp_server_connected(SERVER_NAME, directory).await? {
+                        return Ok::<(), AgentError>(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            })
+            .await;
+            if !matches!(ready, Ok(Ok(()))) {
+                let _ = tokens.revoke(&issued.session.token_id).await;
+                return Err(AgentError::NotAvailable(
+                    "Muqun MCP tools are not connected; the task was not sent".into(),
+                ));
+            }
             for id in previous {
                 let _ = tokens.revoke(&id).await;
             }

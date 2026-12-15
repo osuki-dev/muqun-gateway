@@ -1,4 +1,5 @@
 {
+  "Awaiting confirmation": "En attente de confirmation",
   "Preparing package…": "Préparation du paquet…",
   "Resolving package with Bun…": "Résolution du paquet avec Bun…",
   "Validating plugin…": "Validation de l’extension…",
@@ -1645,5 +1646,10 @@
   "Enable Beta": "Enable Beta",
   "Disable Beta": "Disable Beta",
   "Smart orchestration is currently in Beta and disabled by default. Enable it to orchestrate multi-agent planning, delegation, and independent review.": "Smart orchestration is currently in Beta and disabled by default. Enable it to orchestrate multi-agent planning, delegation, and independent review.",
-  "Starts on first use": "Démarre à la première utilisation"
+  "Starts on first use": "Démarre à la première utilisation",
+  "Another device changed this draft. Choose which version to keep.": "Un autre appareil a modifié le brouillon. Les deux versions sont conservées jusqu’à votre choix.",
+  "Keep my draft": "Garder mon brouillon",
+  "Use other draft": "Utiliser l’autre brouillon",
+  "Draft saved locally. Update Gateway to sync across devices.": "Brouillon enregistré sur cet appareil. Mettez Gateway à jour pour synchroniser entre appareils.",
+  "Draft saved locally. Waiting to reconnect.": "Brouillon enregistré sur cet appareil. Il sera synchronisé à la connexion."
 }

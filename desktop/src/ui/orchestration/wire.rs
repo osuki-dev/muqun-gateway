@@ -44,6 +44,7 @@ pub struct MaoItemStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MaoWorkSpec {
+    pub purpose: String,
     pub depends_on: Vec<String>,
     pub scope: Option<Vec<String>>,
     pub verify: Vec<String>,
@@ -354,6 +355,7 @@ fn item(v: &Value) -> MaoItem {
             .get("spec")
             .filter(|s| s.is_object())
             .map(|s| MaoWorkSpec {
+                purpose: text(s, "purpose"),
                 depends_on: strings(s, "depends_on"),
                 scope: s
                     .get("scope")

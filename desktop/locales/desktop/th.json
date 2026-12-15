@@ -1,4 +1,5 @@
 {
+  "Awaiting confirmation": "รอการยืนยัน",
   "Preparing package…": "กำลังเตรียมแพ็กเกจ…",
   "Resolving package with Bun…": "กำลังประมวลผลแพ็กเกจด้วย Bun…",
   "Validating plugin…": "กำลังตรวจสอบปลั๊กอิน…",
@@ -1645,5 +1646,10 @@
   "Enable Beta": "Enable Beta",
   "Disable Beta": "Disable Beta",
   "Smart orchestration is currently in Beta and disabled by default. Enable it to orchestrate multi-agent planning, delegation, and independent review.": "Smart orchestration is currently in Beta and disabled by default. Enable it to orchestrate multi-agent planning, delegation, and independent review.",
-  "Starts on first use": "เริ่มนับเมื่อใช้งานครั้งแรก"
+  "Starts on first use": "เริ่มนับเมื่อใช้งานครั้งแรก",
+  "Another device changed this draft. Choose which version to keep.": "อุปกรณ์อื่นแก้ไขฉบับร่างนี้ ระบบจะเก็บทั้งสองเวอร์ชันไว้จนกว่าคุณจะเลือก",
+  "Keep my draft": "เก็บฉบับร่างของฉัน",
+  "Use other draft": "ใช้ฉบับร่างอีกเวอร์ชัน",
+  "Draft saved locally. Update Gateway to sync across devices.": "บันทึกฉบับร่างในอุปกรณ์นี้แล้ว อัปเดต Gateway เพื่อซิงค์ข้ามอุปกรณ์",
+  "Draft saved locally. Waiting to reconnect.": "บันทึกฉบับร่างในอุปกรณ์นี้แล้ว จะซิงค์เมื่อเชื่อมต่อ"
 }

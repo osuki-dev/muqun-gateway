@@ -1859,22 +1859,24 @@ pub fn esc_step(s: &UiState) -> Option<EscStep> {
     if s.active_plugin_page.is_some() {
         return Some(EscStep::Page);
     }
-    if s.voice.is_some() || s.file_window_focused() || s.detail_window_focused() {
+    if s.voice.is_some()
+        || (s.mode == Mode::Session && (s.file_window_focused() || s.detail_window_focused()))
+    {
         return Some(EscStep::Dialog);
     }
-    if s.show_diff {
+    if s.mode == Mode::Session && s.show_diff {
         return Some(EscStep::Diff);
     }
-    if s.active_tile_inline_panel().is_some()
-        || s.inspect.is_some()
-        || (s.right_open && s.active_plugin_drawer.is_some())
+    if s.mode == Mode::Session
+        && (s.active_tile_inline_panel().is_some()
+            || (s.right_open && s.active_plugin_drawer.is_some()))
     {
         return Some(EscStep::Pane);
     }
-    if s.term.search.open {
+    if s.mode == Mode::Session && s.term.search.open {
         return Some(EscStep::TermSearch);
     }
-    if s.timeline_search.active {
+    if s.mode == Mode::Session && s.timeline_search.active {
         return Some(EscStep::TimelineSearch);
     }
     if s.searching() {
@@ -1935,7 +1937,7 @@ pub fn escape(s: &mut UiState) -> bool {
         EscStep::Pane => {
             if s.active_tile_inline_panel().is_some() {
                 s.set_tile_inline_panel(s.focus, None);
-            } else if s.inspect.is_some() {
+            } else if s.selected_dock_tab() == Some(super::parts::pane::ID) {
                 s.close_inspect();
             } else {
                 s.close_plugin_drawer();
@@ -2213,6 +2215,7 @@ mod tests {
             asid: asid.clone(),
             id: "x".into(),
         });
+        s.open_plugin_drawer(super::super::parts::pane::ID);
         s.menu = Some(OpenMenu::SessionMore);
         s.palette = Some(super::super::palette::Palette::new(false));
         s.search = rune::TextEdit::new("greet");
@@ -2227,9 +2230,10 @@ mod tests {
             [
                 EscStep::Sheet,
                 EscStep::Popup,
-                EscStep::Pane,
                 EscStep::Search,
-                EscStep::Page
+                EscStep::Page,
+                EscStep::Pane,
+                EscStep::Pane
             ]
         );
         assert!(s.search.text.is_empty() && !s.search.focused);
@@ -2255,7 +2259,9 @@ mod tests {
         assert!(s.error.is_none());
         assert_eq!(esc_step(&s), None);
 
-        // Diff view dismiss via Esc
+        // A session's diff is visible only after returning to that session.
+        s.selected = Some(asid);
+        s.mode = Mode::Session;
         s.show_diff = true;
         assert_eq!(esc_step(&s), Some(EscStep::Diff));
         assert!(escape(&mut s));
@@ -2369,6 +2375,29 @@ mod tests {
 
         // `+,` is normalized to `+comma`
         assert!(try_parse_keybind("ctrl+,").is_some());
+    }
+
+    #[test]
+    fn escape_from_agents_settings_preserves_the_workspace_panels() {
+        let mut s = state();
+        crate::ui::test_state::session(&mut s);
+        s.tiles = vec![
+            crate::ui::Tile::session(s.selected.as_deref().unwrap()),
+            crate::ui::Tile::session("two"),
+        ];
+        s.right_open = true;
+        s.active_plugin_drawer = Some("mao".into());
+        s.set_tile_inline_panel(s.focus, Some(crate::ui::TileInlinePanel::Git));
+        s.go(Mode::Settings);
+        assert!(escape(&mut s));
+        assert_eq!(s.mode, Mode::Session);
+        assert!(s.right_open);
+        assert_eq!(s.active_plugin_drawer.as_deref(), Some("mao"));
+        assert_eq!(
+            s.active_tile_inline_panel(),
+            Some(crate::ui::TileInlinePanel::Git)
+        );
+        assert_eq!(s.tiles.len(), 2);
     }
 
     #[test]

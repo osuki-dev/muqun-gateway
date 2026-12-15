@@ -817,6 +817,7 @@ async fn dual_tier_shepherd_pool_rotates_within_strong_tier_and_injects_worker_q
     req.client_ref = "shepherd-dual-pool-1".into();
     req.goal = "Implement feature X and verify tests".into();
     req.coordinator = "claude".into();
+    req.model = Some("claude-opus-4-7".into());
     req.auto_review = Some(false);
     req.shepherd_pool = vec![
         ReviewerSpec {
@@ -1322,6 +1323,11 @@ async fn cancel_of_a_finished_run_changes_nothing() {
         .unwrap()
         .iter()
         .any(|pending| pending.run_id == run.id)
+        || crate::orchestration::kernel::store::unreported(&state.db)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(id, _, _)| id == &run.id)
     {
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -1684,8 +1690,7 @@ async fn attach_lead_candidates(state: &AppState, kinds: &[&'static str]) {
 #[tokio::test]
 async fn start_without_pools_uses_the_stored_pools() {
     let state = state();
-    // The coordinator `request()` names is not connected, so the Lead comes
-    // from the pools.
+    // Omitting the coordinator asks the Gateway to choose from its stored pool.
     attach_lead_candidates(&state, &["claude"]).await;
     let (status, _) = put_settings(
         &state,
@@ -1695,7 +1700,8 @@ async fn start_without_pools_uses_the_stored_pools() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    let body = json!(request());
+    let mut body = json!(request());
+    body.as_object_mut().unwrap().remove("coordinator");
     assert!(body.get("shepherd_pool").is_none() && body.get("agent_pool").is_none());
     let (status, started) = call(&state, "token", "POST", "/api/orchestrations", body).await;
     assert_eq!(status, StatusCode::OK, "{started}");

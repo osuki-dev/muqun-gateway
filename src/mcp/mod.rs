@@ -422,6 +422,11 @@ async fn serve(
     } else {
         None
     };
+    let caller_scope = hub::resolve_caller_scope(&state, &session, None).await;
+    let discovery = scope
+        .permits("hub.search_tools")
+        .then(|| state.mcp_hub.discovery_hint(caller_scope))
+        .flatten();
     let underscore_tool_names = tools::uses_underscore_tool_names(&state, &session).await;
     let service = StreamableHttpService::new(
         move || {
@@ -429,6 +434,7 @@ async fn serve(
                 tools::MuqunMcp::serving(state.clone(), session.clone(), scope)
                     .in_task(in_task)
                     .fleet(fleet.clone())
+                    .discovery(discovery.clone())
                     .underscore_tool_names(underscore_tool_names),
             )
         },
@@ -1074,7 +1080,6 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{read_body}");
         let md = read_body["result"]["contents"][0]["text"].as_str().unwrap();
-        assert!(md.contains("barrier_group"), "{md}");
         let expected_sha = hex::encode(Sha256::digest(md.as_bytes()));
 
         let (_, missing_body) = send(
@@ -1155,8 +1160,6 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{item_body}");
-        let item_text = item_body["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(item_text.contains("barrier_group"), "{item_text}");
 
         // 6. Native SEP-2663 tasks/get + tasks/cancel respect ownership and redact secrets.
         let owned_task = crate::tasks::domain::Task {

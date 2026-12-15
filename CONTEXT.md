@@ -191,6 +191,15 @@ identifier remains only for migration compatibility.
   a `defaults` frame on `subscribe_tasks` (capability `task_defaults`); the
   blocked outcome, the waiting line, `title` and the worded `progress` are
   `task_outcome`.
+  Parent notices follow task updates and agent-idle events. `barrier_group`
+  coalesces available results without waiting for running siblings; a busy
+  Lead receives those results when its turn ends. Task-state notice receipts
+  prevent replaying results already read or delivered.
+  In a Shepherd run, `tasks.delegate(purpose: "review")` keeps role `Bot` but
+  uses the configured strong pool, never the coding pool. Review-purpose Bots
+  do not count as implementation authors when selecting an independent final
+  reviewer. The final aggregate gate still waits for all required work; each
+  completed piece can be checked and reviewed before that gate.
   Every task carries `parent_task_id` and `origin`; `children` counts are
   computed when a view is made, never stored. The driver's pass deletes
   tasks that ended over 30 days ago (`TASK_RETENTION`) with their events;
@@ -941,3 +950,19 @@ ancestry return `lineage_unresolved` before remote work. Peer ancestry returns
 `delegation_loop`. Local operations retain their behavior. Shared provider
 credentials and same-user shell access are not a session sandbox; this is a
 conservative workflow boundary rather than hostile OS isolation.
+
+Ordinary conversations and task sessions share the registered Muqun MCP discovery
+contract: `hub.search_tools` lists or searches permitted integrations, `detail:
+"schema"` returns callable inputs, and `hub.call_tool` invokes the selected tool.
+Session preparation verifies tool availability before prompt delivery. Provider
+instruction channels carry the briefing when supported; the fallback appendix
+is removed from served history, live events and pending inbox rows. The directory
+contains only permitted enabled service names, never transport credentials.
+
+`agent_session_drafts_v1` exposes revisioned text drafts at
+`/api/agents/{agent_id}/sessions/{asid}/draft`. Gateway SQLite stores the shared
+baseline; App MMKV and Desktop UI state retain local edits and conflicts across
+restart. Writes compare `base_rev`; an empty draft is a revisioned tombstone, so
+an offline device cannot resurrect sent text. A successful prompt receipt clears
+only the matching submitted draft, preserving subsequent typing. Draft routes
+never dispatch prompts, and attachment staging remains outside this capability.

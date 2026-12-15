@@ -415,7 +415,7 @@ async fn an_existing_session_whose_agent_cannot_lead_is_refused_not_moved() {
         .attach_for_test(pool_lead.manager())
         .await;
     state.agent_runtime.attach_for_test(owner.manager()).await;
-    let pools = json!({"shepherd_pool": [{"agent": "codex"}], "agent_pool": [{"agent": "codex"}]});
+    let pools = json!({"shepherd_pool": [{"agent": "codex"}, {"agent": "opencode"}], "agent_pool": [{"agent": "codex"}]});
     let (status, _) = call(
         &state,
         "token",
@@ -434,6 +434,31 @@ async fn an_existing_session_whose_agent_cannot_lead_is_refused_not_moved() {
     assert_eq!(run_count(&state).await, 0);
     assert!(prompts.lock().unwrap().is_empty());
     assert!(pool_prompts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn attachments_in_a_running_lead_session_use_plain_delivery_without_sending_twice() {
+    let state = state();
+    let mut lead = with_a_message(FakeAgent::new("opencode").with_sessions(&[("s1", 1)]), "s1");
+    lead.mcp = Some(Arc::new(Mutex::new(FakeMcp::default())));
+    let prompts = lead.prompts.clone();
+    state.agent_runtime.attach_for_test(lead.manager()).await;
+    let mut first = routed_body(
+        "attachment-run",
+        "Add retries and verify the implementation",
+    );
+    first["asid"] = json!("s1");
+    let (status, run) = call(&state, "token", "POST", "/api/orchestrations", first).await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    let before = prompts.lock().unwrap().len();
+    let mut more = routed_body("attachment-followup", "Check the attached failure");
+    more["asid"] = json!("s1");
+    more["attachments"] = json!(["/tmp/failure.png"]);
+    let (status, answer) = call(&state, "token", "POST", "/api/orchestrations", more).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer, json!({"routed": "plain"}));
+    assert_eq!(prompts.lock().unwrap().len(), before);
+    assert_eq!(run_count(&state).await, 1);
 }
 
 #[tokio::test]
@@ -833,5 +858,38 @@ async fn a_message_in_a_session_with_an_active_run_becomes_a_requirement() {
             stored.state.requirements
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn configured_strong_pool_rejects_coding_models_and_reasoning_overrides_before_dispatch() {
+    for (model, variant) in [("fast", "high"), ("strong", "low")] {
+        for explicit in [false, true] {
+            let state = state();
+            let mut lead =
+                with_a_message(FakeAgent::new("opencode").with_sessions(&[("s1", 1)]), "s1");
+            lead.mcp = Some(Arc::new(Mutex::new(FakeMcp::default())));
+            lead.sessions[0].model = Some(crate::agents::domain::ModelRef {
+                provider_id: "provider".into(),
+                model_id: model.into(),
+                variant: Some(variant.into()),
+            });
+            let prompts = lead.prompts.clone();
+            state.agent_runtime.attach_for_test(lead.manager()).await;
+            let mut body = routed_body("pool-guard", "Implement this isolated change");
+            body["asid"] = json!("s1");
+            body["shepherd_pool"] =
+                json!([{"agent":"opencode", "model":"provider/strong", "variant":"high"}]);
+            if explicit {
+                body["coordinator"] = json!("opencode");
+                body["model"] = json!(format!("provider/{model}"));
+                body["variant"] = json!(variant);
+            }
+            let (status, answer) = call(&state, "token", "POST", "/api/orchestrations", body).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+            assert_eq!(answer["error"]["code"], "lead_pool_mismatch");
+            assert_eq!(run_count(&state).await, 0);
+            assert!(prompts.lock().unwrap().is_empty());
+        }
     }
 }

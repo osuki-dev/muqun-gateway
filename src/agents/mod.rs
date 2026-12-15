@@ -10,6 +10,7 @@ pub(crate) mod computer_context;
 pub(crate) mod config_routes;
 pub mod directories;
 pub mod domain;
+pub mod drafts;
 pub mod handoff;
 pub mod manager;
 pub mod message_images;

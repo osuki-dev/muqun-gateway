@@ -1,4 +1,5 @@
 {
+  "Awaiting confirmation": "완료 확인 대기",
   "Preparing package…": "패키지 준비 중…",
   "Resolving package with Bun…": "Bun으로 패키지 확인 중…",
   "Validating plugin…": "플러그인 검증 중…",
@@ -1645,5 +1646,10 @@
   "Enable Beta": "Enable Beta",
   "Disable Beta": "Disable Beta",
   "Smart orchestration is currently in Beta and disabled by default. Enable it to orchestrate multi-agent planning, delegation, and independent review.": "Smart orchestration is currently in Beta and disabled by default. Enable it to orchestrate multi-agent planning, delegation, and independent review.",
-  "Starts on first use": "첫 사용 시 타이머 시작"
+  "Starts on first use": "첫 사용 시 타이머 시작",
+  "Another device changed this draft. Choose which version to keep.": "다른 기기에서 초안을 수정했습니다. 선택할 때까지 두 버전을 모두 보관합니다.",
+  "Keep my draft": "내 초안 유지",
+  "Use other draft": "다른 초안 사용",
+  "Draft saved locally. Update Gateway to sync across devices.": "초안을 이 기기에 저장했습니다. 기기 간 동기화를 위해 Gateway를 업데이트하세요.",
+  "Draft saved locally. Waiting to reconnect.": "초안을 이 기기에 저장했습니다. 연결되면 동기화합니다."
 }

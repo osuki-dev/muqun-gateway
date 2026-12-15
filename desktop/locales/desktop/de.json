@@ -1,4 +1,5 @@
 {
+  "Awaiting confirmation": "Bestätigung ausstehend",
   "Preparing package…": "Paket wird vorbereitet…",
   "Resolving package with Bun…": "Bun löst das Paket auf…",
   "Validating plugin…": "Plugin wird geprüft…",
@@ -1645,5 +1646,10 @@
   "Enable Beta": "Enable Beta",
   "Disable Beta": "Disable Beta",
   "Smart orchestration is currently in Beta and disabled by default. Enable it to orchestrate multi-agent planning, delegation, and independent review.": "Smart orchestration is currently in Beta and disabled by default. Enable it to orchestrate multi-agent planning, delegation, and independent review.",
-  "Starts on first use": "Startet bei erster Nutzung"
+  "Starts on first use": "Startet bei erster Nutzung",
+  "Another device changed this draft. Choose which version to keep.": "Ein anderes Gerät hat den Entwurf geändert. Bis zur Auswahl bleiben beide Versionen erhalten.",
+  "Keep my draft": "Meinen Entwurf behalten",
+  "Use other draft": "Anderen Entwurf verwenden",
+  "Draft saved locally. Update Gateway to sync across devices.": "Entwurf auf diesem Gerät gespeichert. Gateway für geräteübergreifende Synchronisierung aktualisieren.",
+  "Draft saved locally. Waiting to reconnect.": "Entwurf auf diesem Gerät gespeichert. Er wird bei Verbindung synchronisiert."
 }

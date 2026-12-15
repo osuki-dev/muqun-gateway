@@ -1,4 +1,5 @@
 {
+  "Awaiting confirmation": "Ожидает подтверждения",
   "Preparing package…": "Подготовка пакета…",
   "Resolving package with Bun…": "Обработка пакета в Bun…",
   "Validating plugin…": "Проверка плагина…",
@@ -1645,5 +1646,10 @@
   "Enable Beta": "Enable Beta",
   "Disable Beta": "Disable Beta",
   "Smart orchestration is currently in Beta and disabled by default. Enable it to orchestrate multi-agent planning, delegation, and independent review.": "Smart orchestration is currently in Beta and disabled by default. Enable it to orchestrate multi-agent planning, delegation, and independent review.",
-  "Starts on first use": "Отсчёт с первого использования"
+  "Starts on first use": "Отсчёт с первого использования",
+  "Another device changed this draft. Choose which version to keep.": "Черновик изменён на другом устройстве. Обе версии сохранятся до вашего выбора.",
+  "Keep my draft": "Оставить мой черновик",
+  "Use other draft": "Использовать другой черновик",
+  "Draft saved locally. Update Gateway to sync across devices.": "Черновик сохранён на этом устройстве. Обновите Gateway для синхронизации между устройствами.",
+  "Draft saved locally. Waiting to reconnect.": "Черновик сохранён на этом устройстве. Синхронизация начнётся при подключении."
 }

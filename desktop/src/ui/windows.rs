@@ -26,6 +26,10 @@ impl UiState {
         }
         if let Some(plugin) = self.plugins.get(id) {
             plugin.close_view(instance);
+            if id == super::parts::pane::ID {
+                self.inspect = None;
+                self.inspect_pane.set_open(false);
+            }
             if id == super::parts::detail::ID {
                 self.detail = None;
                 self.retain_timelines();
@@ -187,6 +191,117 @@ impl UiState {
         }
     }
 
+    pub(crate) fn drag_docked_session(&mut self, id: &str, drag: &mut rune::Drag) {
+        let Some(i) = self.docked_tile_index(id) else {
+            return;
+        };
+        super::tiles::header_tile_drag(self, i, drag);
+    }
+
+    pub(super) fn take_session_dock_selection(&mut self) -> Option<(String, bool)> {
+        let keys: Vec<_> = self
+            .tiles
+            .iter()
+            .filter_map(|tile| tile.dock_key.clone())
+            .collect();
+        let active = self
+            .selected_dock_tab()
+            .filter(|id| keys.iter().any(|key| key == id))
+            .map(str::to_owned);
+        let selection = active.clone().map(|id| (id, true)).or_else(|| {
+            self.hidden_dock_tab
+                .clone()
+                .filter(|id| keys.contains(id))
+                .map(|id| (id, false))
+        });
+        self.dock_tabs.retain(|id| !keys.contains(id));
+        if self
+            .hidden_dock_tab
+            .as_ref()
+            .is_some_and(|id| keys.contains(id))
+        {
+            self.hidden_dock_tab = None;
+        }
+        if active.is_some() {
+            self.active_plugin_drawer = None;
+            self.right_open = false;
+            self.right.set_open(false);
+            if let Some(next) = self.dock_tabs.last().cloned() {
+                self.open_plugin_drawer(&next);
+            }
+        }
+        selection
+    }
+
+    pub(super) fn restore_session_dock_selection(&mut self, selected: Option<(String, bool)>) {
+        let keys: Vec<_> = self
+            .tiles
+            .iter()
+            .filter_map(|tile| tile.dock_key.clone())
+            .collect();
+        for key in &keys {
+            self.remember_dock_tab(key);
+        }
+        if let Some((id, open)) = selected.filter(|(id, _)| keys.contains(id)) {
+            if open {
+                // Restoring a workspace is not a user focus change. In particular,
+                // switching computers in Settings must keep Settings visible.
+                self.term.open = false;
+                self.term.pane.set_open(false);
+                self.active_plugin_drawer = Some(id);
+                self.right_open = true;
+                self.right.set_open(true);
+                self.hidden_dock_tab = None;
+            } else {
+                self.hidden_dock_tab = Some(id);
+            }
+        }
+    }
+
+    pub(crate) fn docked_tile_index(&self, id: &str) -> Option<usize> {
+        self.tiles
+            .iter()
+            .position(|tile| tile.dock_key.as_deref() == Some(id))
+    }
+
+    pub(crate) fn dock_tile(&mut self, i: usize) {
+        let Some(tile) = self.tiles.get(i) else {
+            return;
+        };
+        let plugin = match &tile.content {
+            TileContent::Custom { kind, .. } => Some(kind.clone()),
+            TileContent::Diff(_) => Some("diff".into()),
+            TileContent::Terminal => Some("terminal".into()),
+            _ => None,
+        };
+        if let Some(plugin) = plugin {
+            self.switch_plugin_surface(&plugin, crate::plugin::PluginSlot::Drawer);
+            return;
+        }
+        let TileContent::Session(asid) = &tile.content else {
+            return;
+        };
+        let id = format!("session:{}:{asid}", self.tile_computer(i));
+        self.tiles[i].dock_key = Some(id.clone());
+        self.tiles[i].popped = false;
+        self.zoomed_tile = None;
+        self.open_plugin_drawer(&id);
+        self.persist_tiles();
+    }
+
+    pub(crate) fn undock_tile(&mut self, i: usize) {
+        let Some(id) = self.tiles.get_mut(i).and_then(|tile| tile.dock_key.take()) else {
+            return;
+        };
+        let selected = self.selected_dock_tab() == Some(id.as_str());
+        if selected {
+            self.active_plugin_drawer = None;
+            self.right_open = false;
+            self.right.set_open(false);
+        }
+        self.remove_dock_tab(&id, selected);
+    }
+
     pub(crate) fn selected_dock_tab(&self) -> Option<&str> {
         if self.term.open {
             Some("terminal")
@@ -199,7 +314,6 @@ impl UiState {
 
     pub(crate) fn right_panel_open(&self) -> bool {
         self.selected_dock_tab().is_some()
-            || (self.inspect.is_some() && self.inspect_pane.is_open())
     }
 
     pub(crate) fn toggle_right_panel(&mut self) {
@@ -223,12 +337,6 @@ impl UiState {
             return;
         }
 
-        if self.inspect.is_some() {
-            self.inspect_pane.set_open(true);
-            if self.hidden_dock_tab.is_none() {
-                return;
-            }
-        }
         let default = if crate::plugin::is_enabled("git", &self.cfg.plugins_disabled) {
             "git"
         } else if crate::plugin::is_enabled("activity", &self.cfg.plugins_disabled) {
@@ -282,10 +390,11 @@ impl UiState {
         } else {
             plugin_id
         };
-        if !self
-            .plugins
-            .get_enabled(plugin_id, &self.cfg.plugins_disabled)
-            .is_some_and(|plugin| plugin.supports_surface(crate::plugin::PluginSlot::Drawer))
+        if self.docked_tile_index(plugin_id).is_none()
+            && !self
+                .plugins
+                .get_enabled(plugin_id, &self.cfg.plugins_disabled)
+                .is_some_and(|plugin| plugin.supports_surface(crate::plugin::PluginSlot::Drawer))
         {
             return;
         }
@@ -300,7 +409,7 @@ impl UiState {
         }
         let opening = !self.dock_tabs.iter().any(|tab| tab == plugin_id);
         self.remember_dock_tab(plugin_id);
-        if opening {
+        if opening && self.docked_tile_index(plugin_id).is_none() {
             self.mount_plugin_view(plugin_id, "drawer");
         }
         if self.term.open {
@@ -315,7 +424,9 @@ impl UiState {
         self.active_plugin_drawer = Some(plugin_id.to_owned());
         self.right_open = true;
         self.right.set_open(true);
-        if plugin_id == "git" {
+        if let Some(i) = self.docked_tile_index(plugin_id) {
+            self.focus_tile(i);
+        } else if plugin_id == "git" {
             self.refresh_git_panel(false);
         } else if plugin_id == "activity" {
             self.refresh_activity_panel();
@@ -327,6 +438,10 @@ impl UiState {
     }
 
     pub(crate) fn close_plugin_dock_tab(&mut self, id: &str) {
+        if let Some(i) = self.docked_tile_index(id) {
+            self.close_tile(i);
+            return;
+        }
         if self.selected_dock_tab() == Some(id) {
             self.close_plugin_drawer();
         } else {
@@ -335,6 +450,13 @@ impl UiState {
     }
 
     pub fn close_plugin_drawer(&mut self) {
+        if let Some(i) = self
+            .selected_dock_tab()
+            .and_then(|id| self.docked_tile_index(id))
+        {
+            self.close_tile(i);
+            return;
+        }
         let closing = self
             .active_plugin_drawer
             .take()
@@ -611,6 +733,33 @@ impl UiState {
 #[cfg(test)]
 mod tests {
     use crate::ui::UiState;
+    #[test]
+    fn contextual_panels_share_the_dock_and_keep_their_state_when_switching() {
+        let (tx, _) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        crate::ui::test_state::split(&mut s);
+        s.cfg.plugins_disabled.retain(|id| id != "mao");
+        s.open_plugin_drawer("mao");
+        s.right.set_width(640.0);
+        let selection = crate::ui::Inspect {
+            asid: "s1".into(),
+            id: "tool-result".into(),
+        };
+        s.inspect = Some(selection.clone());
+        s.open_plugin_drawer(super::super::parts::pane::ID);
+        assert_eq!(s.dock_tabs, ["mao", "message-detail"]);
+        s.open_plugin_drawer("mao");
+        assert_eq!(s.inspect, Some(selection));
+        assert_eq!(s.right.width(), 640.0);
+        s.close_plugin_dock_tab("message-detail");
+        assert!(s.inspect.is_none());
+        assert_eq!(s.selected_dock_tab(), Some("mao"));
+        s.toggle_right_panel();
+        s.toggle_right_panel();
+        assert_eq!(s.selected_dock_tab(), Some("mao"));
+        assert_eq!(s.tiles.len(), 2);
+    }
+
     #[test]
     fn dock_tabs_keep_shell_and_plugin_state_across_selection_close_and_disable() {
         let (tx, _) = crate::model::commands::channel();

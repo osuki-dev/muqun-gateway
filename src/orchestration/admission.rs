@@ -3,7 +3,7 @@
 //! (the run's pools), and which agent and model fill a delegation that names
 //! none (the pool of the work's tier).
 
-use super::kernel::types::{Hold, PauseMode, Role, Tier, WorkSpec};
+use super::kernel::types::{Hold, PauseMode, Role, Tier, WorkPurpose, WorkSpec};
 use super::{attention, candidate_key, store, ReviewerSpec, Run};
 use crate::mcp::run_tokens::RunCaller;
 use crate::tasks::domain::{TaskFilter, TaskId};
@@ -251,6 +251,13 @@ pub(crate) async fn admit(
     remote: bool,
 ) -> Result<Option<String>, Refusal> {
     let Some(standing) = standing(state, caller, caller_asid, parent_task_id).await else {
+        if spec.purpose == WorkPurpose::Review {
+            return Err(Refusal::Pool(PoolRefusal::new(
+                PoolReason::Unplaced,
+                "Review delegation requires an active Shepherd run and its configured strong pool"
+                    .into(),
+            )));
+        }
         return Ok(None);
     };
     let run = &standing.run;
@@ -269,7 +276,55 @@ pub(crate) async fn admit(
         return Err(Refusal::Code(BOTS_CANNOT_DELEGATE));
     }
     let here = Here::of(state);
-    let tier = spec.tier.unwrap_or_default();
+    // A review is governed by the strong pool even when the model names a
+    // coding agent explicitly. Never silently downgrade a review to a Bot.
+    let review_run;
+    let run = if spec.purpose == WorkPurpose::Review {
+        review_run = {
+            let mut review_run = run.clone();
+            review_run.request.agent_pool.clear();
+            review_run.state.worker_statuses.clear();
+            if review_run.request.shepherd_pool.is_empty() {
+                return Err(Refusal::Pool(PoolRefusal::new(
+                    PoolReason::Unplaced,
+                    "Review requires a configured Shepherd pool; no coding Bot was started".into(),
+                )));
+            }
+            review_run.request.shepherd_pool.retain(|spec| {
+                !run.state
+                    .exhausted_candidates
+                    .contains(&candidate_key(spec))
+                    && run
+                        .state
+                        .route_decision
+                        .as_ref()
+                        .and_then(|decision| {
+                            decision
+                                .candidates
+                                .iter()
+                                .find(|status| candidate_key(&status.spec) == candidate_key(spec))
+                        })
+                        .is_none_or(|status| status.is_usable())
+            });
+            if review_run.request.shepherd_pool.is_empty() {
+                return Err(Refusal::Pool(PoolRefusal::new(
+                    PoolReason::Unplaced,
+                    "No Shepherd pool model is available for review; no coding Bot was started"
+                        .into(),
+                )));
+            }
+            review_run.request.reviewer = None;
+            review_run
+        };
+        &review_run
+    } else {
+        run
+    };
+    let tier = if spec.purpose == WorkPurpose::Review {
+        Tier::Strong
+    } else {
+        spec.tier.unwrap_or_default()
+    };
     apply_pool_defaults_for_tier(run, &here, request, remote, tier);
     pool_rule(run, &here, request, remote).map_err(Refusal::Pool)?;
     Ok(Some(run.id.clone()))

@@ -19,7 +19,7 @@ use super::types::{
     Action, ActionOutcome, AttemptEnd, Decision, FailedAgent, FailingClaim, GateStatus, Hold,
     Input, Item, ItemStatus, Outgoing, PauseMode, PendingRun, Planned, QuotaWait, Requirement,
     ReviewOutcome, ReviewSettle, ReviewVerdict, ReviewerPick, Role, SeenTurn, SendMode, SettleNote,
-    Tier, Told, VerifyRun, WorkResult, WorkSpec,
+    Tier, Told, VerifyRun, WorkPurpose, WorkResult, WorkSpec,
 };
 use crate::orchestration::Phase;
 
@@ -231,7 +231,14 @@ fn settled_as(item: &Item, states: &[&str]) -> bool {
     matches!(&item.status, ItemStatus::Settled { state } if states.contains(&state.as_str()))
 }
 
+fn writes(item: &Item) -> bool {
+    item.role == Role::Lead || (item.role == Role::Bot && item.spec.purpose != WorkPurpose::Review)
+}
+
 fn tier_of(item: &Item) -> Tier {
+    if item.spec.purpose == WorkPurpose::Review {
+        return Tier::Strong;
+    }
     item.spec.tier.unwrap_or(match item.role {
         Role::Lead | Role::Review => Tier::Strong,
         Role::Bot | Role::Verify => Tier::Fast,
@@ -1142,7 +1149,7 @@ impl Step {
             item.status = ItemStatus::Between;
             return;
         }
-        let writes = matches!(item.role, Role::Lead | Role::Bot);
+        let writes = writes(item);
         item.attempt += 1;
         item.status = ItemStatus::Running;
         let attempt = item.attempt;
@@ -1797,7 +1804,7 @@ impl Step {
             });
             if let Some(spec) = learned {
                 item.agent = Some(spec.clone());
-                if matches!(role, Role::Lead | Role::Bot) {
+                if writes(item) {
                     self.add_author(spec);
                 }
                 self.learn_lead_model(role, spec);
@@ -1817,10 +1824,10 @@ impl Step {
         }
         // One whose model is not known yet is no author yet: its item says
         // so for as long as it is unknown.
-        if let (Some(spec @ ReviewerSpec { model: Some(_), .. }), Role::Lead | Role::Bot) =
-            (agent, role)
-        {
-            self.add_author(spec);
+        if role == Role::Lead || (role == Role::Bot && spec.purpose != WorkPurpose::Review) {
+            if let Some(agent @ ReviewerSpec { model: Some(_), .. }) = agent {
+                self.add_author(agent);
+            }
         }
         let mut item = new_item(task_id, role, title, spec.clone(), agent.cloned());
         // A review whose end came before its item reads that end.
@@ -2094,8 +2101,7 @@ impl Step {
             .state
             .route_decision
             .iter()
-            .flat_map(|decision| decision.candidates.iter())
-            .chain(self.state.worker_statuses.iter());
+            .flat_map(|decision| decision.candidates.iter());
         for status in known {
             if !health
                 .iter()
@@ -2112,7 +2118,7 @@ impl Step {
             .state
             .items
             .iter()
-            .filter(|item| matches!(item.role, Role::Lead | Role::Bot))
+            .filter(|item| writes(item))
             .filter_map(|item| item.agent.clone())
             .chain(self.state.active_coder.clone());
         for spec in current {
@@ -2124,7 +2130,7 @@ impl Step {
         // independent of it.
         if self.state.gates.authors_unknown
             || self.state.items.iter().any(|item| {
-                matches!(item.role, Role::Lead | Role::Bot)
+                writes(item)
                     && item
                         .agent
                         .as_ref()
@@ -2413,6 +2419,7 @@ impl Step {
             return "recorded";
         }
         item.takeovers = item.takeovers.saturating_add(1);
+        let authored = writes(item);
         let ended = item.agent.take();
         let failed = item.takeovers > MAX_TAKEOVERS;
         item.status = if failed {
@@ -2426,9 +2433,11 @@ impl Step {
         self.state
             .outbox
             .retain(|out| !(out.task_id == task_id && out.text == CONTINUE));
-        match &ended {
-            Some(spec) => self.add_author(spec),
-            None => self.state.gates.authors_unknown = true,
+        if authored {
+            match &ended {
+                Some(spec) => self.add_author(spec),
+                None => self.state.gates.authors_unknown = true,
+            }
         }
         match (&ended, end) {
             (Some(spec), AttemptEnd::Quota { .. }) => {
@@ -2965,7 +2974,7 @@ fn review_tag(gates: &super::types::Gates) -> String {
 }
 
 fn requirement_text(text: &str) -> String {
-    format!("New requirement from the person:\n\n{text}")
+    text.to_owned()
 }
 
 fn failure_text(run: &VerifyRun) -> String {

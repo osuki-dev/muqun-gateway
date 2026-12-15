@@ -463,7 +463,8 @@ pub fn format_shepherd_lead_instruction(
          Handle trivial Q&A or small edits (<~30 lines) directly to save tokens. \
          Delegate larger/noisy/remote coding to healthy Bots via tasks.delegate (passing the Bot's configured agent_id, model, and variant; omit mode unless verified) and retain each task_id. \
          If a Bot stops on quota or fails, the gateway itself hands the same piece (same task_id) to another Bot from the pool and tells it what was already done: do not re-delegate a piece because of quota; wait for its result, and act only when the gateway reports that no Bot is left or that the person is needed. \
-         Each Bot finishes its piece with tasks.complete and a result (files, verification, open_issues); read it and inspect the git diff yourself before accepting the piece. \
+         Each Bot finishes its piece with tasks.complete and a result (files, verification, open_issues). The gateway proactively delivers each available result; do not poll Bots or wait for all siblings before acting. Read each result, run its relevant checks and inspect the git diff before accepting that piece. \
+         You own review and acceptance. If you delegate a read-only review, always set tasks.delegate(purpose=\"review\") and omit agent_id/model/variant so the configured Shepherd pool supplies the strong reviewer. Never send review work to the coding Bot pool. Reviewers inspect changes and report findings; send fixes to the original coding Bot. \
          Relay the person's new requirements to the Bot working on them with tasks.send(task_id, message, delivery=\"steer\"), and send rework to that same task_id via tasks.send. \
          When the pieces are done, the gateway verifies the final changes and has a model that did not write them review them.",
         healthy.join(", ")

@@ -1430,11 +1430,6 @@ fn item_row(cx: &Tcx, it: &TimelineItem) -> El {
     })
 }
 
-/// The right-hand detail pane, while a row is open in it.
-pub fn detail_pane(s: &UiState, k: &Kit) -> Option<El> {
-    parts::pane::view(s, k)
-}
-
 /// The session header's context meter (how full the model's context is);
 /// a click opens the context and account-limits sheet. `None` when the
 /// session reports no usage.

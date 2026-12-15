@@ -1,4 +1,5 @@
 {
+  "Awaiting confirmation": "待确认完成",
   "Preparing package…": "正在准备插件包…",
   "Resolving package with Bun…": "Bun 正在处理插件包…",
   "Validating plugin…": "正在验证插件…",
@@ -1645,5 +1646,10 @@
   "Enable Beta": "启用 Beta",
   "Disable Beta": "停用 Beta",
   "Smart orchestration is currently in Beta and disabled by default. Enable it to orchestrate multi-agent planning, delegation, and independent review.": "智能编排当前处于 Beta 测试阶段，默认不启用。开启后可使用多智能体规划、委派与独立审查。",
-  "Starts on first use": "首次使用后开始计时"
+  "Starts on first use": "首次使用后开始计时",
+  "Another device changed this draft. Choose which version to keep.": "另一台设备修改了草稿。选择前会保留两个版本。",
+  "Keep my draft": "保留我的草稿",
+  "Use other draft": "使用另一份草稿",
+  "Draft saved locally. Update Gateway to sync across devices.": "草稿已保存在本机，升级 Gateway 后可跨设备同步。",
+  "Draft saved locally. Waiting to reconnect.": "草稿已保存在本机，连接后会同步。"
 }

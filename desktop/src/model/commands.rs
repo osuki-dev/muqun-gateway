@@ -26,6 +26,13 @@ impl std::fmt::Debug for VoiceStart {
 
 #[derive(Debug, Clone)]
 pub enum Command {
+    SessionDraft {
+        computer: String,
+        key: String,
+        agent: String,
+        asid: String,
+        write: Option<muqun_gateway::agents::drafts::DraftWrite>,
+    },
     Orchestration {
         computer: String,
         ticket: u64,

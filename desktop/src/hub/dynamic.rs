@@ -264,6 +264,15 @@ async fn forward_orchestrations(
 }
 
 impl SessionHub for DynamicHub {
+    fn session_draft(
+        &self,
+        agent: String,
+        asid: String,
+        write: Option<muqun_gateway::agents::drafts::DraftWrite>,
+    ) -> HubFuture<'_, Option<super::DraftReply>> {
+        let active = self.active();
+        Box::pin(async move { active.session_draft(agent, asid, write).await })
+    }
     fn orchestration(
         &self,
         request: super::OrchestrationRequest,

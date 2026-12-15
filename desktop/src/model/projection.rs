@@ -943,7 +943,7 @@ impl Core {
             }
             // Every orchestration request goes to the gateway it names: a
             // run's command reaches the run's own computer, shown or not.
-            Command::Orchestration { computer, .. } => {
+            Command::Orchestration { computer, .. } | Command::SessionDraft { computer, .. } => {
                 Some(crate::config::normalize_active_computer(computer))
             }
             Command::Compose(compose_cmd) => match compose_cmd {
@@ -1155,6 +1155,13 @@ impl Core {
     /// An orchestration request that cannot be sent still gets its answer,
     /// so the UI never waits on it and never takes silence for success.
     fn answer_unsent_orchestration(&self, command: &Command) {
+        if let Command::SessionDraft { key, write, .. } = command {
+            self.inbox.push(Update::SessionDraft {
+                key: key.clone(),
+                written: write.as_ref().map(|w| w.text.clone()),
+                result: Err("Computer is not connected".into()),
+            });
+        }
         if let Command::Orchestration {
             computer,
             ticket,
@@ -2124,6 +2131,25 @@ impl Core {
                         ticket,
                         result,
                     }
+                });
+            }
+            Command::SessionDraft {
+                key,
+                agent,
+                asid,
+                write,
+                ..
+            } => {
+                let written = write.as_ref().map(|w| w.text.clone());
+                let result = self
+                    .hub
+                    .session_draft(agent, asid, write)
+                    .await
+                    .map_err(|e| e.to_string());
+                self.inbox.push(Update::SessionDraft {
+                    key,
+                    written,
+                    result,
                 });
             }
             Command::RefreshTasks => self.refresh_tasks().await,

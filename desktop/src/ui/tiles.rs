@@ -73,7 +73,9 @@ pub fn move_toward(s: &mut UiState, key: &Key, swap: bool) -> bool {
 }
 /// One geometry source for rendering, directional focus and drag targets.
 fn scrolling_rects(s: &UiState) -> Vec<(usize, dwindle::Rect)> {
-    let visible: Vec<_> = (0..s.tiles.len()).filter(|&i| !s.tiles[i].popped).collect();
+    let visible: Vec<_> = (0..s.tiles.len())
+        .filter(|&i| !s.tiles[i].popped && s.tiles[i].dock_key.is_none())
+        .collect();
     let w = s.tile_grid[0].max(1.0);
     let h = s.tile_grid[1].max(1.0);
     let width = if visible.len() <= 1 {
@@ -94,7 +96,10 @@ fn scrolling_rects(s: &UiState) -> Vec<(usize, dwindle::Rect)> {
 
 fn visible(node: &TileNode, s: &UiState) -> bool {
     match node {
-        TileNode::Leaf(i) => s.tiles.get(*i).is_some_and(|tile| !tile.popped),
+        TileNode::Leaf(i) => s
+            .tiles
+            .get(*i)
+            .is_some_and(|tile| !tile.popped && tile.dock_key.is_none()),
         TileNode::Split { a, b, .. } => visible(a, s) || visible(b, s),
     }
 }
@@ -145,7 +150,9 @@ fn placed_rects(s: &UiState) -> Vec<(usize, dwindle::Rect)> {
         }
     };
     for (i, t) in s.tiles.iter().enumerate() {
-        if t.popped || s.tile_layout_mode() == crate::config::TileLayoutMode::Floating {
+        if t.dock_key.is_none()
+            && (t.popped || s.tile_layout_mode() == crate::config::TileLayoutMode::Floating)
+        {
             rects.push((
                 i,
                 fit_floating(
@@ -518,6 +525,9 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
                     .color(k.c.text_muted),
             );
         }
+    }
+    if s.tiles[i].dock_key.is_some() {
+        head = crate::plugin::window::dock_tabs(s, k).unwrap_or(head);
     }
     // The complete title region is draggable, even when a long title leaves
     // no blank spacer. Action buttons stay outside this drag target.
@@ -1428,6 +1438,12 @@ fn focus_hovered_tile(s: &mut UiState, i: usize, tx: &mut rune::Tx) -> bool {
 
 /// Pane `i` as its own card: a rounded floor like the sidebar's, a header
 /// line, its timeline and composer.
+pub(super) fn dock_view(s: &UiState, k: &Kit, i: usize, scale: f32, layer: &mut Vec<El>) -> El {
+    tile(s, k, &s.look(), i, Place::default(), scale, layer)
+        .w_full()
+        .h_full()
+}
+
 fn tile(
     s: &UiState,
     k: &Kit,
@@ -1452,11 +1468,12 @@ fn tile(
         super::TileContent::Custom { id, .. } => format!("tile-custom-{id}"),
         super::TileContent::Empty => format!("tile-empty-{i}"),
     };
-    let floating = t.popped
-        || matches!(
-            s.tile_layout_mode(),
-            crate::config::TileLayoutMode::Floating | crate::config::TileLayoutMode::Scrolling
-        );
+    let floating = t.dock_key.is_none()
+        && (t.popped
+            || matches!(
+                s.tile_layout_mode(),
+                crate::config::TileLayoutMode::Floating | crate::config::TileLayoutMode::Scrolling
+            ));
     let split_gap = s.cfg.appearance.split_gap();
     let radius = if floating { k.radius.lg } else { 0.0 };
     let split_focus = focused && s.tiles.len() > 1;
@@ -1667,7 +1684,7 @@ fn tile(
     ))
 }
 
-fn header_tile_drag(s: &mut UiState, i: usize, d: &mut rune::Drag) {
+pub(super) fn header_tile_drag(s: &mut UiState, i: usize, d: &mut rune::Drag) {
     let floating = s.tile_layout_mode() == crate::config::TileLayoutMode::Floating
         || s.tiles.get(i).is_some_and(|t| t.popped);
     match d.phase {
@@ -1695,7 +1712,9 @@ fn header_tile_drag(s: &mut UiState, i: usize, d: &mut rune::Drag) {
             });
         }
         Phase::Move => {
-            if floating {
+            if s.tiles[i].dock_key.is_some() {
+                hit_test_tile_drag(s, s.tile_grid[0] + d.start_x + d.dx, d.start_y + d.dy);
+            } else if floating {
                 if let Some(start) = s.tile_card_drag.as_ref().and_then(|d| d.start_rect) {
                     let [sw, sh] = s.tile_grid;
                     let x = (start[0] + d.dx).clamp(0.0, (sw - 120.0).max(0.0));
@@ -1704,6 +1723,7 @@ fn header_tile_drag(s: &mut UiState, i: usize, d: &mut rune::Drag) {
                         tile.floating_rect =
                             Some(fit_floating([x, y, start[2], start[3]], [sw, sh]));
                     }
+                    hit_test_tile_drag(s, start[0] + d.start_x + d.dx, start[1] + d.start_y + d.dy);
                 }
             } else {
                 // Approximate stage pointer from the tile's dwindle rect + local drag.
@@ -1720,9 +1740,20 @@ fn header_tile_drag(s: &mut UiState, i: usize, d: &mut rune::Drag) {
         }
         Phase::Up => {
             if let Some(drag) = s.tile_card_drag.take() {
-                if !floating {
-                    if let (Some(dst), Some(zone)) = (drag.over, drag.zone) {
+                if can_drop_in_dock(s, &drag) {
+                    s.dock_tile(drag.src);
+                    return;
+                }
+                if let Some(zone) = drag.zone {
+                    s.undock_tile(drag.src);
+                    s.tiles[drag.src].popped = false;
+                    s.set_tile_layout_mode(crate::config::TileLayoutMode::Dwindle);
+                    if let Some(dst) = drag.over {
                         s.drop_tile_on(drag.src, dst, zone);
+                    } else {
+                        s.tile_tree = dwindle::move_to_edge(&s.tile_layout(), drag.src, zone);
+                        s.focus_tile(drag.src);
+                        s.persist_tiles();
                     }
                 } else {
                     s.persist_tiles();
@@ -1738,13 +1769,38 @@ fn hit_test_tile_drag(s: &mut UiState, px: f32, py: f32) -> bool {
     };
     let hits = placed_rects(s);
     let mut over = None;
-    let mut zone = None;
+    const EDGE: f32 = 24.0;
+    let [w, h] = s.tile_grid;
+    let mut zone = if px >= w - EDGE {
+        Some(dwindle::DropZone::Right)
+    } else if px <= EDGE {
+        Some(dwindle::DropZone::Left)
+    } else if py <= EDGE {
+        Some(dwindle::DropZone::Top)
+    } else if py >= h - EDGE {
+        Some(dwindle::DropZone::Bottom)
+    } else {
+        None
+    };
+    let floating =
+        s.tiles[src].popped || s.tile_layout_mode() == crate::config::TileLayoutMode::Floating;
     for (i, rect) in hits {
-        if i == src {
+        if zone.is_some() {
+            break;
+        }
+        if i == src
+            || s.tiles[i].popped
+            || s.tile_layout_mode() == crate::config::TileLayoutMode::Floating
+        {
             continue;
         }
         let [x, y, rw, rh] = rect;
         if px >= x && px <= x + rw && py >= y && py <= y + rh {
+            // Moving a float through a pane's centre is ordinary movement.
+            // Its edges are explicit docking targets for every content type.
+            if floating && (px - x).min(x + rw - px).min(py - y).min(y + rh - py) > EDGE {
+                continue;
+            }
             over = Some(i);
             zone = Some(dwindle::drop_zone(rect, px, py));
             break;
@@ -1760,12 +1816,61 @@ fn hit_test_tile_drag(s: &mut UiState, px: f32, py: f32) -> bool {
     false
 }
 
+/// The dock is a placement target of the shared window host, not of any
+/// particular plugin. Keep the stage edge available for ordinary splits.
+fn can_drop_in_dock(s: &UiState, drag: &TileCardDrag) -> bool {
+    let threshold = if s.right_panel_open() {
+        s.tile_grid[0] + 24.0
+    } else {
+        s.tile_grid[0] - 8.0
+    };
+    if drag.pointer[0] < threshold || drag.pointer[1] < 0.0 || drag.pointer[1] > s.tile_grid[1] {
+        return false;
+    }
+    let Some(tile) = s.tiles.get(drag.src) else {
+        return false;
+    };
+    let id = match &tile.content {
+        super::TileContent::Session(_) => return true,
+        super::TileContent::Custom { kind, .. } => kind.as_str(),
+        super::TileContent::Diff(_) => "diff",
+        super::TileContent::Terminal => "terminal",
+        _ => return false,
+    };
+    s.plugins
+        .get_enabled(id, &s.cfg.plugins_disabled)
+        .is_some_and(|p| p.supports_surface(crate::plugin::PluginSlot::Drawer))
+}
+
 fn drop_preview_overlay(s: &UiState, k: &Kit) -> Option<El> {
     let drag = s.tile_card_drag.as_ref()?;
-    let dst = drag.over?;
+    if can_drop_in_dock(s, drag) {
+        return Some(
+            el().key("tile-dock-drop-preview")
+                .absolute((s.tile_grid[0] - 90.0).max(0.0), 0.0)
+                .w(90.0)
+                .h(s.tile_grid[1])
+                .fill(k.c.bg_accent.alpha(0.25))
+                .child(text(tr_ref(s.cfg.general.language, "Dock")).color(k.c.text_base))
+                .a11y_hidden(),
+        );
+    }
     let zone = drag.zone?;
-    let rect = placed_rects(s).into_iter().find(|(i, _)| *i == dst)?.1;
-    let [x, y, pw, ph] = dwindle::drop_preview_rect(rect, zone);
+    let rect = match drag.over {
+        Some(dst) => placed_rects(s).into_iter().find(|(i, _)| *i == dst)?.1,
+        None => [0.0, 0.0, s.tile_grid[0], s.tile_grid[1]],
+    };
+    let [x, y, pw, ph] = if drag.over.is_none() {
+        match zone {
+            dwindle::DropZone::Left => [0.0, 0.0, rect[2] * 0.3, rect[3]],
+            dwindle::DropZone::Right => [rect[2] * 0.7, 0.0, rect[2] * 0.3, rect[3]],
+            dwindle::DropZone::Top => [0.0, 0.0, rect[2], rect[3] * 0.3],
+            dwindle::DropZone::Bottom => [0.0, rect[3] * 0.7, rect[2], rect[3] * 0.3],
+            dwindle::DropZone::Center => rect,
+        }
+    } else {
+        dwindle::drop_preview_rect(rect, zone)
+    };
     let [c0, c1, _] = s.look().highlight_colors(k);
     Some(
         el().key("tile-drop-preview")
@@ -2062,7 +2167,6 @@ pub fn view(
         .key("workspace-depth")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .clip_soft(0.0)
-        .fill(k.c.bg_base)
         .child(look.light("workspace-aurora", [0.15, 0.2], [0.8, 0.8], k.c.bg_accent))
         .child(look.light(
             "workspace-horizon",
@@ -2071,27 +2175,6 @@ pub fn view(
             k.c.info.icon,
         ))
         .a11y_hidden();
-    let scheme = if s.dark {
-        crate::theme::color_scheme::ColorScheme::Dark
-    } else {
-        crate::theme::color_scheme::ColorScheme::Light
-    };
-    if let (Some(images), Some(wallpaper)) = (
-        s.images.as_ref(),
-        crate::theme::apply::backdrop(scheme, false),
-    ) {
-        backdrop = backdrop.child(
-            super::art::cover(
-                images,
-                &wallpaper,
-                "workspace-theme-wallpaper",
-                size[0],
-                size[1],
-            )
-            .absolute(0.0, 0.0)
-            .opacity(wallpaper.look.opacity),
-        );
-    }
     if mode == crate::config::TileLayoutMode::Floating && look.glass {
         for n in 1..24 {
             backdrop = backdrop.child(
@@ -2164,7 +2247,7 @@ pub fn view(
 
             crate::config::TileLayoutMode::Floating => {
                 for i in 0..s.tiles.len() {
-                    if s.tiles[i].popped {
+                    if s.tiles[i].popped || s.tiles[i].dock_key.is_some() {
                         continue;
                     }
                     stage = stage.child(floating_card(s, k, &look, i, scale, layer));
@@ -2185,7 +2268,7 @@ pub fn view(
                     .map(|p| p.0);
                 let mut cards: Vec<Option<El>> = (0..s.tiles.len())
                     .map(|i| {
-                        if s.tiles[i].popped {
+                        if s.tiles[i].popped || s.tiles[i].dock_key.is_some() {
                             return Some(ghost_leaf(i));
                         }
                         let inner_edges = placed
@@ -2224,7 +2307,7 @@ pub fn view(
     // Popped tiles float above the tiled/scrolling body.
     if s.zoomed_tile.is_none() {
         for i in 0..s.tiles.len() {
-            if s.tiles[i].popped {
+            if s.tiles[i].popped && s.tiles[i].dock_key.is_none() {
                 stage = stage.child(floating_card(s, k, &look, i, scale, layer));
             }
         }
@@ -2916,6 +2999,237 @@ mod tests {
         let only = s.tile_of_terminal().unwrap();
         assert_eq!(s.tiles[only].term_tab, Some(0));
         assert_eq!(s.term.active_tab, 0);
+    }
+
+    #[test]
+    fn floating_window_title_drag_moves_the_window_without_changing_its_content() {
+        use rune::{Env, Runtime};
+        let (tx, _) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        crate::ui::test_state::split(&mut s);
+        s.tiles[1].popped = true;
+        s.tiles[1].floating_rect = Some([50.0, 60.0, 500.0, 360.0]);
+        s.cfg.appearance.reduced_motion = true;
+        let mut rt = Runtime::new(s, super::super::view, (1400.0, 900.0), Env::new(true, 1.0));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let rect = rt
+            .elements()
+            .into_iter()
+            .find(|n| n.key.as_deref() == Some("tile-drag-region-1"))
+            .unwrap()
+            .rect;
+        let before = rt.state.tiles[1].floating_rect.unwrap();
+        let x = rect[0] + 25.0;
+        let y = rect[1] + rect[3] / 2.0;
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(x + 100.0, y + 50.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(x + 100.0, y + 50.0);
+        rt.frame(1.0 / 60.0);
+        let after = rt.state.tiles[1].floating_rect.unwrap();
+        assert!(
+            (after[0] - before[0] - 100.0).abs() < 1.0,
+            "{before:?} -> {after:?}"
+        );
+        assert!(
+            (after[1] - before[1] - 50.0).abs() < 1.0,
+            "{before:?} -> {after:?}"
+        );
+        assert_eq!(rt.state.tiles.len(), 2);
+        assert!(rt.state.tiles[1].popped);
+    }
+
+    #[test]
+    fn floating_window_docks_at_the_outer_right_edge_through_pointer_events() {
+        use rune::{Env, Runtime};
+        let (tx, _) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        crate::ui::test_state::split(&mut s);
+        s.tiles[1].popped = true;
+        s.tiles[1].floating_rect = Some([50.0, 60.0, 500.0, 360.0]);
+        s.cfg.appearance.reduced_motion = true;
+        let sessions: Vec<_> = s.tiles.iter().map(|t| t.asid.clone()).collect();
+        let mut rt = Runtime::new(s, super::super::view, (1400.0, 900.0), Env::new(true, 1.0));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let rect = rt
+            .elements()
+            .into_iter()
+            .find(|n| n.key.as_deref() == Some("tile-drag-region-1"))
+            .unwrap()
+            .rect;
+        let stage = rt
+            .elements()
+            .into_iter()
+            .find(|n| n.key.as_deref() == Some("tiles-stage"))
+            .unwrap()
+            .rect;
+        let (x, y) = (rect[0] + 25.0, rect[1] + rect[3] / 2.0);
+        let (to_x, to_y) = (stage[0] + stage[2] - 12.0, stage[1] + stage[3] / 2.0);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(to_x, to_y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(to_x, to_y);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.tiles[1].popped);
+        assert_eq!(
+            rt.state
+                .tiles
+                .iter()
+                .map(|t| t.asid.clone())
+                .collect::<Vec<_>>(),
+            sessions
+        );
+        assert!(rt.state.tile_tree.fits(2));
+        let placed = dwindle::rects(&rt.state.tile_tree, [0.0, 0.0, 1000.0, 800.0]);
+        let right = placed.iter().find(|(i, _)| *i == 1).unwrap().1;
+        assert_eq!(right, [700.0, 0.0, 300.0, 800.0]);
+    }
+
+    #[test]
+    fn window_drag_into_existing_dock_adds_a_tab_without_closing_the_other_panel() {
+        use rune::{Env, Runtime};
+        for plugin in ["sysinfo", "quicknotes"] {
+            let (tx, _) = crate::model::commands::channel();
+            let mut s = UiState::new(tx);
+            crate::ui::test_state::split(&mut s);
+            s.open_plugin_drawer("activity");
+            s.open_plugin_float(plugin);
+            s.cfg.appearance.reduced_motion = true;
+            let i = s.tile_of_plugin(plugin).unwrap();
+            let mut rt = Runtime::new(s, super::super::view, (1800.0, 900.0), Env::new(true, 1.0));
+            for _ in 0..3 {
+                rt.frame(1.0 / 60.0);
+            }
+            let rect = rt
+                .elements()
+                .into_iter()
+                .find(|n| n.key.as_deref() == Some(&format!("tile-drag-region-{i}")))
+                .unwrap()
+                .rect;
+            let stage = rt
+                .elements()
+                .into_iter()
+                .find(|n| n.key.as_deref() == Some("tiles-stage"))
+                .unwrap()
+                .rect;
+            let (x, y) = (rect[0] + 25.0, rect[1] + rect[3] / 2.0);
+            let (to_x, to_y) = (stage[0] + stage[2] + 70.0, stage[1] + 120.0);
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.frame(1.0 / 60.0);
+            rt.pointer_move(to_x, to_y);
+            rt.frame(1.0 / 60.0);
+            rt.pointer_up(to_x, to_y);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.selected_dock_tab(), Some(plugin));
+            assert!(rt.state.dock_tabs.iter().any(|id| id == "activity"));
+            assert!(rt.state.tile_of_plugin(plugin).is_none());
+        }
+    }
+
+    #[test]
+    fn session_window_docks_switches_tabs_and_returns_to_the_workspace() {
+        use rune::{Env, Runtime};
+        let (tx, _) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        crate::ui::test_state::split(&mut s);
+        s.cfg.appearance.reduced_motion = true;
+        s.right_open = false;
+        s.active_plugin_drawer = None;
+        s.term.open = false;
+        s.focus_tile(1);
+        s.draft = super::super::composer::fresh("unsent in dock");
+        let asid = s.tiles[1].asid.clone().unwrap();
+        let mut rt = Runtime::new(s, super::super::view, (1800.0, 900.0), Env::new(true, 1.0));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let rect = rt
+            .elements()
+            .into_iter()
+            .find(|n| n.key.as_deref() == Some("tile-drag-region-1"))
+            .unwrap()
+            .rect;
+        let stage = rt
+            .elements()
+            .into_iter()
+            .find(|n| n.key.as_deref() == Some("tiles-stage"))
+            .unwrap()
+            .rect;
+        let (x, y) = (rect[0] + 25.0, rect[1] + rect[3] / 2.0);
+        let (to_x, to_y) = (stage[0] + stage[2] - 2.0, stage[1] + 120.0);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(to_x, to_y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(to_x, to_y);
+        rt.frame(1.0 / 60.0);
+        let key = rt.state.tiles[1]
+            .dock_key
+            .clone()
+            .expect("session entered newly opened dock");
+        assert_eq!(rt.state.selected_dock_tab(), Some(key.as_str()));
+        assert_eq!(rt.state.selected.as_deref(), Some(asid.as_str()));
+        assert_eq!(rt.state.draft.text, "unsent in dock");
+        assert!(!placed_rects(&rt.state).iter().any(|(i, _)| *i == 1));
+        rt.state.open_plugin_drawer("activity");
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        rt.state.open_session_current(&asid);
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.draft.text, "unsent in dock");
+        rt.state.switch_computer("qa-peer".into());
+        assert!(!rt.state.dock_tabs.contains(&key));
+        rt.state.mode = crate::ui::Mode::Settings;
+        rt.state.switch_computer("local".into());
+        assert_eq!(rt.state.mode, crate::ui::Mode::Settings);
+        rt.state.mode = crate::ui::Mode::Session;
+        assert_eq!(rt.state.selected_dock_tab(), Some(key.as_str()));
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.draft.text, "unsent in dock");
+        assert!(rt.state.dock_tabs.iter().any(|tab| tab == "activity"));
+        assert_eq!(rt.state.selected_dock_tab(), Some(key.as_str()));
+        let rect = rt
+            .elements()
+            .into_iter()
+            .find(|n| n.key.as_deref() == Some(format!("dock-tab-{key}").as_str()))
+            .unwrap()
+            .rect;
+        let stage = rt
+            .elements()
+            .into_iter()
+            .find(|n| n.key.as_deref() == Some("tiles-stage"))
+            .unwrap()
+            .rect;
+        let (x, y) = (rect[0] + 20.0, rect[1] + rect[3] / 2.0);
+        let (to_x, to_y) = (stage[0] + 5.0, stage[1] + 140.0);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(to_x, to_y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(to_x, to_y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.tiles[1].dock_key.is_none());
+        assert!(placed_rects(&rt.state).iter().any(|(i, _)| *i == 1));
+        assert_eq!(rt.state.selected_dock_tab(), Some("activity"));
+        let draft = if rt.state.focus == 1 {
+            &rt.state.draft
+        } else {
+            &rt.state.tiles[1].slot.draft
+        };
+        assert_eq!(draft.text, "unsent in dock");
     }
 
     #[test]

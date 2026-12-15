@@ -112,14 +112,8 @@ pub(crate) async fn deliver(state: &AppState) -> usize {
                 continue;
             }
         };
-        if all_members
-            .iter()
-            .any(|member| !REPORTED_STATES.contains(&member.state))
-        {
-            // At least one sibling in this barrier group is still running; hold
-            // until the whole batch settles so the parent wakes only once.
-            continue;
-        }
+        // Group results already available into one wakeup. A running sibling
+        // must not prevent the Lead from reviewing a finished Bot's work.
         told += deliver_barrier_group(state, &target, &group, all_members.len(), children).await;
     }
     told
@@ -181,6 +175,9 @@ async fn deliver_barrier_group(
     }
     let mut active_children = Vec::with_capacity(children.len());
     for child in children {
+        if state.tasks.is_told(&child).await {
+            continue;
+        }
         if let Some(why) = parent_ended(state, &child).await {
             tracing::info!(task = %child.id.0, barrier_group = %group, why, "notices: the parent is not told");
             state.tasks.told_task(&child).await;
@@ -244,7 +241,7 @@ async fn deliver_barrier_group(
     }
 }
 
-/// Consolidated single-line parent wakeup for a settled parallel `barrier_group`.
+/// Consolidated parent wakeup for the available results in a parallel group.
 pub(crate) async fn batch_message(
     state: &AppState,
     group: &str,
@@ -254,7 +251,7 @@ pub(crate) async fn batch_message(
     let label = one_plain_line(group, 80);
     let label = label.trim_start_matches(['/', '!', ':', ' ']);
     let header = format!(
-        "Parallel batch \"{label}\" settled ({}/{}): ",
+        "Parallel batch \"{label}\" has new results ({}/{} tasks): ",
         children.len(),
         total_members
     );
@@ -816,7 +813,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn barrier_group_holds_until_all_siblings_settle_then_wakes_parent_once() {
+    async fn barrier_group_reports_finished_children_without_waiting_for_running_siblings() {
         let app = test_state("admin", vec![test_device("d1", "token")]);
         let agent = FakeAgent::new("opencode").with_sessions(&[("ses_parent", 1)]);
         let prompts = agent.prompts.clone();
@@ -841,11 +838,13 @@ mod tests {
             .notify_with_barrier(&second, &parent, Some("verify-batch"))
             .await;
 
-        // First task finished, second still working: parent must NOT be woken yet.
+        // The Lead can review the first result while its sibling keeps working.
+        assert_eq!(deliver(&app).await, 1);
         assert_eq!(deliver(&app).await, 0);
-        assert!(prompts.lock().unwrap().is_empty());
+        assert_eq!(prompts.lock().unwrap().len(), 1);
+        assert!(prompts.lock().unwrap()[0].contains("lint passed"));
 
-        // Second task settles: parent wakes ONCE with both summaries consolidated.
+        // The later result wakes the Lead without repeating the first result.
         app.tasks
             .complete(
                 &second,
@@ -854,26 +853,51 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(deliver(&app).await, 2);
+        assert_eq!(deliver(&app).await, 1);
         {
             let sent = prompts.lock().unwrap();
             assert_eq!(
                 sent.len(),
-                1,
-                "expected single consolidated wakeup: {sent:?}"
+                2,
+                "expected each newly available result: {sent:?}"
             );
-            let line = &sent[0];
-            assert!(
-                line.contains("Parallel batch \"verify-batch\" settled (2/2):"),
-                "{line}"
-            );
-            assert!(line.contains("lint passed"), "{line}");
+            let line = &sent[1];
+            assert!(!line.contains("lint passed"), "{line}");
             assert!(line.contains("tests passed"), "{line}");
         }
 
         // Subsequent passes do not re-notify.
         assert_eq!(deliver(&app).await, 0);
         assert!(app.tasks.pending_notices(0, 10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn barrier_group_combines_available_results_and_does_not_repeat_them() {
+        let app = test_state("admin", vec![test_device("d1", "token")]);
+        let agent = FakeAgent::new("opencode").with_sessions(&[("ses_parent", 1)]);
+        let prompts = agent.prompts.clone();
+        app.agent_runtime.attach_for_test(agent.manager()).await;
+        let parent = NoticeTarget::Session {
+            agent_id: "opencode".into(),
+            asid: "ses_parent".into(),
+        };
+        for (status, result) in [
+            (TaskState::Done, Some("lint passed")),
+            (TaskState::Done, Some("tests passed")),
+            (TaskState::Working, Some("still editing")),
+        ] {
+            let id = app.tasks.insert_for_test(&child(status, result)).await;
+            app.tasks
+                .notify_with_barrier(&id, &parent, Some("verify-batch"))
+                .await;
+        }
+        assert_eq!(deliver(&app).await, 2);
+        assert_eq!(deliver(&app).await, 0);
+        let sent = prompts.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("lint passed"));
+        assert!(sent[0].contains("tests passed"));
+        assert!(!sent[0].contains("still editing"));
     }
 
     #[tokio::test]

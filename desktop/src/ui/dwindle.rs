@@ -239,6 +239,25 @@ fn swap_leaves(node: &mut TileNode, x: usize, y: usize) {
     }
 }
 
+/// Move a window to an outer workspace edge, preserving every other window's identity.
+pub fn move_to_edge(node: &TileNode, src: usize, zone: DropZone) -> TileNode {
+    if zone == DropZone::Center {
+        return node.clone();
+    }
+    let Some(rest) = detach_without_renumber(node.clone(), src) else {
+        return node.clone();
+    };
+    let leading = matches!(zone, DropZone::Left | DropZone::Top);
+    let leaf = TileNode::Leaf(src);
+    let (a, b) = if leading { (leaf, rest) } else { (rest, leaf) };
+    TileNode::Split {
+        across: matches!(zone, DropZone::Left | DropZone::Right),
+        ratio: if leading { 0.3 } else { 0.7 },
+        a: Box::new(a),
+        b: Box::new(b),
+    }
+}
+
 /// Move leaf `src` to `dst` according to `zone`:
 /// - `DropZone::Center` swaps `src` and `dst` in the tree.
 /// - `Left`/`Right`/`Top`/`Bottom` detaches `src` and splits `dst` along that edge.

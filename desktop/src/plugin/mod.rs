@@ -473,6 +473,9 @@ impl PluginRegistry {
         r.register(Arc::new(SysInfoPlugin));
         r.register(Arc::new(QuickNotesPlugin));
 
+        let message = crate::ui::parts::pane::MessageDetailWindow;
+        r.plugins.insert(message.id().to_owned(), Arc::new(message));
+
         let detail = crate::ui::parts::detail::SubagentWindow;
         // Contextual window opened by a conversation row, outside the plugin catalog.
         r.plugins.insert(detail.id().to_owned(), Arc::new(detail));

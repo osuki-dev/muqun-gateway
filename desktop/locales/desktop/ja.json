@@ -1,4 +1,5 @@
 {
+  "Awaiting confirmation": "完了確認待ち",
   "Preparing package…": "パッケージを準備中…",
   "Resolving package with Bun…": "Bun でパッケージを解決中…",
   "Validating plugin…": "プラグインを検証中…",
@@ -1645,5 +1646,10 @@
   "Enable Beta": "Beta を有効化",
   "Disable Beta": "Beta を無効化",
   "Smart orchestration is currently in Beta and disabled by default. Enable it to orchestrate multi-agent planning, delegation, and independent review.": "スマートオーケストレーションは現在 Beta 版のため、デフォルトでは無効です。有効にするとマルチエージェントの計画・委任・独立レビューを利用できます。",
-  "Starts on first use": "初回使用時にカウント開始"
+  "Starts on first use": "初回使用時にカウント開始",
+  "Another device changed this draft. Choose which version to keep.": "別の端末で下書きが変更されました。選択するまで両方を保持します。",
+  "Keep my draft": "自分の下書きを保持",
+  "Use other draft": "別の下書きを使用",
+  "Draft saved locally. Update Gateway to sync across devices.": "下書きはこの端末に保存済みです。端末間の同期には Gateway を更新してください。",
+  "Draft saved locally. Waiting to reconnect.": "下書きはこの端末に保存済みです。接続すると同期します。"
 }

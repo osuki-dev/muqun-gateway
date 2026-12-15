@@ -1,5 +1,21 @@
 # Gateway preview
 
+- Configured Lead pools now also validate explicitly selected and reused sessions, including model and reasoning choices. An out-of-pool conversation is refused before dispatch rather than silently using a coding Bot as Lead.
+
+## Incremental Bot results and review
+
+- Each completed Bot can notify its idle Lead immediately. Parallel groups coalesce results already available; they no longer wait for every sibling to finish. Results received while the Lead is busy are delivered after its turn ends. Verification and review of a finished piece can proceed while other Bots continue. Shared MCP runtime credentials now recover the notification destination from the exact running tool call, including delayed turn events; ambiguous calls never notify an unrelated session.
+- `tasks.delegate` accepts `purpose: "review"` within a Shepherd run. Review tasks use the configured Shepherd pool, including its model and reasoning variant, and refuse coding-pool overrides or an unavailable strong pool. The final reviewer also comes from the strong pool; when an independent reviewer is unavailable, the Lead's explicit acceptance remains required. New clients can detect `agent_orchestration_review_tasks_v1`.
+- Follow-up requirements keep the person's original text. Attachments to an active Lead follow the normal attachment-capable prompt path instead of failing orchestration intake.
+- MCP discovery also covers ordinary agent conversations. Muqun prepares registered tools before sending, gives every supported agent a common Hub search/schema/call briefing, and includes a bounded directory of permitted services during MCP initialization. Providers without a separate instruction channel receive a hidden prompt appendix. Missing MCP registration fails before task dispatch instead of silently starting a Bot without tools; restricted credentials gain no additional access.
+
+These changes require a Gateway restart. Existing task and session endpoints remain compatible with older Apps; no terminal engine upgrade or data migration is required for these fixes.
+
+## Shared session drafts
+
+- Paired Apps and Desktop can synchronize unsent session text through `agent_session_drafts_v1`. Drafts are stored in Gateway SQLite and retained locally for offline editing. Revision checks prevent stale saves and clears from overwriting another device's changes; conflicts keep both versions for an explicit choice. Draft endpoints never submit prompts.
+- Existing clients keep their previous behavior. New clients retain local drafts when the capability is absent. Restart Gateway to apply the automatic draft-table migration; no manual migration is needed. Attachment drafts are not synchronized by this text-draft capability.
+
 ## Installation and updates
 
 Gateway now resolves the stable and preview channels on muqun.dev. Each version has a manifest for all four Linux and macOS binaries. The installer and self-updater verify the download against its SHA-256 before running it and display the verified digest. Use `muqun-gateway update --channel preview --check` to check for a preview, and omit `--check` to install it. Installation retains the existing protection against downgrades.

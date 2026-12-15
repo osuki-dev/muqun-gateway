@@ -7,7 +7,7 @@
 //! slot (`ui::shell`), which other panels may share.
 
 use muqun_gateway::agents::{AgentPart, TimelineItem, TimelineRole};
-use rune::{col, row, text, El, PointerPress, ScrollSpec, Tx};
+use rune::{col, El, PointerPress, ScrollSpec, Tx};
 use rune_kit::{context_menu, Kit, MenuItem, ScrollBar};
 
 use super::Tcx;
@@ -15,6 +15,32 @@ use crate::model::activity::{self, Block};
 use crate::model::tool_view as tv;
 use crate::ui::timeline::SessionTimeline;
 use crate::ui::UiState;
+
+pub(crate) const ID: &str = "message-detail";
+
+pub(crate) struct MessageDetailWindow;
+
+impl crate::plugin::DesktopPlugin for MessageDetailWindow {
+    fn id(&self) -> &'static str {
+        ID
+    }
+    fn title(&self, lang: crate::config::Language) -> String {
+        crate::ui::copy::tr_ref(lang, "Details").to_owned()
+    }
+    fn icon(&self) -> &'static rune::Icon {
+        &super::glyphs::DOCUMENT
+    }
+    fn can_move_view(&self, _: &str) -> bool {
+        true
+    }
+    fn render_tile(
+        &self,
+        ctx: &crate::plugin::PluginViewContext<'_>,
+        _: &mut Vec<El>,
+    ) -> Option<El> {
+        view(ctx.s, ctx.k)
+    }
+}
 
 /// The row open in the pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,6 +199,7 @@ impl UiState {
         } else if detail {
             self.inspect = Some(this);
             self.inspect_pane.set_open(true);
+            self.open_plugin_drawer(ID);
         }
     }
 
@@ -204,6 +231,7 @@ impl UiState {
     }
 
     pub fn close_inspect(&mut self) {
+        self.close_plugin_windows(ID);
         self.inspect = None;
         self.inspect_pane.set_open(false);
     }
@@ -370,6 +398,7 @@ impl UiState {
         if detail {
             self.inspect = Some(Inspect { asid, id: sel });
             self.inspect_pane.set_open(true);
+            self.open_plugin_drawer(ID);
         }
         true
     }
@@ -607,6 +636,7 @@ pub fn row_menu(s: &UiState, k: &Kit, layer: &mut Vec<El>) {
                         id: id.clone(),
                     });
                     s.inspect_pane.set_open(true);
+                    s.open_plugin_drawer(ID);
                 }),
         );
     }
@@ -670,38 +700,6 @@ pub fn view(s: &UiState, k: &Kit) -> Option<El> {
         .get(&open.asid)
         .and_then(|t| item(t, &open.id))?;
     let cx = Tcx::for_pane(s, k, &open.asid);
-    let bar = row()
-        .key("pane-bar")
-        .w_full()
-        // Matches `window::chrome` header height and control chrome.
-        .h(rune_kit::shell::TOOLBAR_HEIGHT)
-        .pl(10.0)
-        .pr(6.0)
-        .gap(6.0)
-        .center_y()
-        .child(
-            rune::icon(&super::glyphs::DOCUMENT, 14.0)
-                .color(k.c.text_accent)
-                .a11y_hidden(),
-        )
-        .child(
-            text(cx.t("Details"))
-                .font(k.ty.ui_medium)
-                .color(k.c.text_base)
-                .single_line()
-                .truncate()
-                .min_w(0.0)
-                .w(0.0)
-                .grow(1.0),
-        )
-        .child(
-            crate::ui::icons::header_button(k.glyph.close, cx.t("Close"))
-                .help(cx.t("Close (Esc)"))
-                .shortcut("Esc")
-                .on_press(|s: &mut UiState| s.close_inspect())
-                .build(k)
-                .key("pane-close"),
-        );
     let (asid, id) = (open.asid.clone(), found.id.clone());
     let body = col()
         .key(format!("pane-body-{}", found.id))
@@ -714,30 +712,18 @@ pub fn view(s: &UiState, k: &Kit) -> Option<El> {
             s.row_menu = Some(RowMenu::at(&asid, &id, point, tx));
         });
     Some(
-        col()
-            .key("detail-pane")
-            .w_full()
-            .h_full()
-            .min_h(0.0)
-            .child(bar)
-            .child(
-                rune::el()
-                    .w_full()
-                    .h(1.0)
-                    .fill(k.alpha(k.c.border_weak, 0.25)),
-            )
-            .child(
-                col()
-                    .key("pane-scroll")
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .child(body)
-                    .scroll(ScrollSpec {
-                        stick_bottom: false,
-                    })
-                    .scroll_bar(k),
-            ),
+        col().key("detail-pane").w_full().h_full().min_h(0.0).child(
+            col()
+                .key("pane-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(body)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_bar(k),
+        ),
     )
 }
 

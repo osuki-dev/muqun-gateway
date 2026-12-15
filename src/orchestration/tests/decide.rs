@@ -1903,8 +1903,22 @@ fn gate_run(declared: bool, reviewer: Option<ReviewerSpec>) -> RunState {
     if declared {
         state.items[1].spec.verify = vec!["cargo test".into()];
     }
-    state.worker_statuses = reviewer.into_iter().map(healthy).collect();
+    set_review_candidates(&mut state, reviewer.into_iter().map(healthy).collect());
     state
+}
+
+fn set_review_candidates(state: &mut RunState, candidates: Vec<CandidateStatus>) {
+    state.route_decision = Some(crate::orchestration::router::RouteDecision {
+        engine: "signal_cascade".into(),
+        action: "stay".into(),
+        cache_warm: false,
+        skip_review: false,
+        chosen_agent: "lead-agent".into(),
+        chosen_model: None,
+        reason: String::new(),
+        latency_ms: 0,
+        candidates,
+    });
 }
 
 /// A Lead turn the task layer started (its notice) begins and ends.
@@ -2129,6 +2143,17 @@ fn a_final_check_the_workspace_changed_under_runs_the_gate_again() {
     });
     assert_ne!(again, key, "the gate checks again");
     assert_eq!(answered.state.gates.review, GateStatus::Pending);
+}
+
+#[test]
+fn final_review_never_uses_a_healthy_coding_pool_candidate() {
+    let mut state = gate_run(true, None);
+    state.worker_statuses = vec![healthy(spec("unused-coding-model"))];
+    let gated = through_verification(&state, Some("fp"));
+    assert_eq!(gated.state.gates.review, GateStatus::NotIndependent);
+    assert!(!actions(&gated)
+        .iter()
+        .any(|a| matches!(a, Action::StartReview { .. })));
 }
 
 #[test]
@@ -2653,7 +2678,7 @@ fn a_takeover_held_by_a_pause_goes_on_at_resume() {
 #[test]
 fn a_model_that_wrote_part_of_the_work_never_reviews_it() {
     let mut state = running_run();
-    state.worker_statuses = vec![healthy(spec("bot-agent"))];
+    set_review_candidates(&mut state, vec![healthy(spec("bot-agent"))]);
     let ended = decide(
         &state,
         &Input::AttemptEnded {
@@ -2830,7 +2855,7 @@ fn a_rejection_is_never_lost() {
         assert_eq!(sends_to(&rejected, "lead").len(), 1);
         // The reviewer is gone when the Lead's fix is done.
         let mut state = rejected.state;
-        state.worker_statuses.clear();
+        set_review_candidates(&mut state, Vec::new());
         let again = through_verification(&state, Some("fp2"));
         assert_eq!(
             code_of(&again.state),
@@ -3036,7 +3061,7 @@ fn the_gates_own_tasks_are_not_work() {
     // A review task announced as an item, frozen and resumed: it gets no
     // "continue"; the review is asked for again.
     let mut state = reviewing();
-    state.worker_statuses = vec![healthy(spec("reviewer"))];
+    set_review_candidates(&mut state, vec![healthy(spec("reviewer"))]);
     state
         .items
         .push(item("review", Role::Review, ItemStatus::Running));
@@ -3145,7 +3170,7 @@ fn a_requirement_for_a_lead_between_attempts_is_never_lost() {
 #[test]
 fn an_author_whose_model_was_unknown_blocks_independence_for_good() {
     let mut state = running_run();
-    state.worker_statuses = vec![healthy(spec("reviewer"))];
+    set_review_candidates(&mut state, vec![healthy(spec("reviewer"))]);
     let created = decide(
         &state,
         &Input::ItemCreated {

@@ -16,6 +16,60 @@ pub fn session_banner_for(s: &UiState, k: &Kit, asid: &str, compact: bool) -> Op
         return quota_exhausted_banner_for(s, k, asid, compact);
     }
     let language = s.cfg.general.language;
+    if asid != run.coder_asid {
+        let item = run
+            .v2
+            .items
+            .iter()
+            .find(|item| item.asid.as_deref() == Some(asid));
+        let sub = run
+            .subtasks
+            .iter()
+            .find(|sub| sub.asid.as_deref() == Some(asid));
+        let agent = item
+            .and_then(|item| item.agent.as_ref())
+            .map(|agent| agent.agent.as_str())
+            .or_else(|| sub.and_then(|sub| sub.agent()))
+            .unwrap_or_default();
+        let state = item
+            .map(|item| item.state.as_str())
+            .or_else(|| sub.map(|sub| sub.state.as_str()))
+            .unwrap_or("unknown");
+        let title = sub
+            .map(|sub| sub.title.as_str())
+            .or_else(|| item.map(|item| item.title.as_str()))
+            .unwrap_or("");
+        let run_id = run.id.clone();
+        return Some(
+            row()
+                .key("mao-bot-banner")
+                .w_full()
+                .px(10.0)
+                .py(5.0)
+                .gap(6.0)
+                .center_y()
+                .on_press(move |s: &mut UiState| open_run_inspector(s, &run_id))
+                .child(agents::mark(agent, 11.0, s.dark))
+                .child(
+                    text(format!(
+                        "{} · {}",
+                        tr_ref(language, "Bot"),
+                        items_view::word(language, state)
+                    ))
+                    .font(k.ty.caption())
+                    .color(k.c.text_muted),
+                )
+                .child(
+                    text(items_view::label(title, 100))
+                        .font(k.ty.caption())
+                        .color(k.c.text_faint)
+                        .single_line()
+                        .truncate()
+                        .min_w(0.0)
+                        .grow(1.0),
+                ),
+        );
+    }
     let is_reviewer_view = run.reviewer_asid.as_deref() == Some(asid);
     let accent = phase_color(k, &run.phase);
 

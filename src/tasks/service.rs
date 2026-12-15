@@ -1777,6 +1777,9 @@ impl TaskService {
         // Configure the shared provider before starting a native thread so its
         // initial tool catalog includes Muqun. No extra MCP process is started.
         if !scoped
+            && (seat.is_none()
+                || existing_session.is_some()
+                || !manager.agent().scoped_session_credentials())
             && manager.agent().adds_mcp_servers()
             && crate::mcp::inject::enabled(&state.config)
         {
@@ -1788,13 +1791,13 @@ impl TaskService {
             )
             .await
             {
-                if !request.computer_ids.is_empty() {
-                    let error = TaskError::from(error);
-                    self.record_failure(&task, noted(TaskState::Failed, error.to_string()))
-                        .await;
-                    return Err(error);
+                let error = TaskError::from(error);
+                self.record_failure(&task, noted(TaskState::Failed, error.to_string()))
+                    .await;
+                if seat.is_some() {
+                    self.unseat(state, &task.id).await;
                 }
-                tracing::debug!("Codex computer tools unavailable; continuing ordinary task");
+                return Err(error);
             }
         }
         let first_attempt = super::attempts::AttemptSpec {
@@ -4680,7 +4683,15 @@ mod tests {
         assert_eq!(*calls.lock().unwrap(), ["create_session", "send_prompt"]);
         // Asked for an explicit end; the goal is stored as given.
         let sent = ["fix the build"];
-        assert_eq!(*prompts.lock().unwrap(), sent);
+        assert_eq!(
+            prompts
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|text| crate::agents::ports::prompt_display_body(text))
+                .collect::<Vec<_>>(),
+            sent
+        );
         let view = state
             .tasks
             .list_for(None, None, 10)

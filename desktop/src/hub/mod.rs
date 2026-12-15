@@ -868,7 +868,21 @@ pub struct HandoffReceipt {
     pub target_session: AgentSessionInfo,
 }
 
+#[derive(Debug, Clone)]
+pub struct DraftReply {
+    pub draft: muqun_gateway::agents::drafts::SessionDraft,
+    pub conflict: bool,
+}
+
 pub trait SessionHub: Send + Sync {
+    fn session_draft(
+        &self,
+        _agent: String,
+        _asid: String,
+        _write: Option<muqun_gateway::agents::drafts::DraftWrite>,
+    ) -> HubFuture<'_, Option<DraftReply>> {
+        Box::pin(async { Ok(None) })
+    }
     fn orchestration(&self, _request: OrchestrationRequest) -> HubFuture<'_, serde_json::Value> {
         Box::pin(async {
             Err(HubError::Agent(AgentError::Unsupported(

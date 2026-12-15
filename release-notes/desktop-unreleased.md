@@ -1,6 +1,15 @@
 # Muqun Desktop preview
 
+- Unsent session text survives navigation and restart and synchronizes through a Gateway advertising `agent_session_drafts_v1`. Offline changes stay local; concurrent edits require choosing a version. Sending clears only the accepted session draft, preserving newer typing. Attachment drafts remain local.
+
 ## Changes and fixes
+
+- **Consistent mentions.** Home and session composers share the same Agent, Session, Computer and File picker. Selecting an Agent on Home starts with that agent; selecting a Session sends to that existing conversation without overwriting its separate draft.
+
+- **Shared right-side tabs.** Shepherd, message details, terminals and plugin windows use the same dock. A single tab stays visible; switching tabs retains the other views. Leaving Agents settings with Escape preserves the workspace panels.
+- **Window placement and wallpaper.** Floating windows can dock at another pane's edge or an outer workspace edge through the shared drag handler. Dragging a session or supported window to the far-right edge creates a dock tab, or adds it to the existing dock without closing other panels. Session tabs keep their draft and owning computer when switching views. The shell wallpaper spans split sessions and the right dock instead of ending at the sidebar.
+- **Clearer orchestration.** One clickable Lead/Bot list shows actual task names and states. Review is work performed by a Bot or the Lead; no placeholder reviewer is presented as a running participant. Check results appear once, and execution history stays under Details. A turn ending without confirmed completion is labeled accordingly.
+- **Composer attachments.** Editing a queued image message restores its inline thumbnails. Images already shown inline no longer get a second attachment chip. Legacy prefixed Lead replies are matched to their local echo instead of appearing twice.
 
 - **Desktop now works only through Muqun Gateway.** Terminals, sessions and settings all go through the Gateway on this computer; the in-process standalone mode and Desktop's own terminal daemon are gone. With no Gateway, Desktop shows "Muqun Gateway is required" with one action that fits the situation: **Install Muqun Gateway**, **Start Muqun Gateway**, or instructions on a development build. It keeps checking and continues by itself once Gateway answers. A terminal service left over from an older Desktop is no longer managed; Desktop says so once.
 - **Terminals that stay.** A terminal tab now lives in Gateway's built-in terminal: it survives quitting Desktop and a Gateway restart or update, and reconnects to the same shell with its scrollback. Desktop restores only the tabs it created itself. Closing a tab ends its terminal. Terminals on another computer are kept and reattached the same way. If Gateway is too old for kept terminals, or its terminal is not running or is held by another program, Desktop says which.

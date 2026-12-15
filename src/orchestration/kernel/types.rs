@@ -1,6 +1,7 @@
 //! The run kernel's shared types: what a run holds beyond step 1, what goes
 //! into `decide`, and what comes out of it.
 
+use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 
 use super::super::ReviewerSpec;
@@ -29,6 +30,16 @@ pub(crate) enum Tier {
     Strong,
 }
 
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WorkPurpose {
+    #[default]
+    Work,
+    Review,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Isolation {
@@ -51,6 +62,7 @@ pub(crate) enum AttemptEnd {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct WorkSpec {
+    pub purpose: WorkPurpose,
     pub depends_on: Vec<String>,
     pub scope: Option<Vec<String>>,
     pub verify: Vec<String>,

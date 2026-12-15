@@ -166,6 +166,9 @@ pub(super) fn buttons(s: &UiState, k: &Kit, run: &MaoRun, place: Place) -> Vec<E
     let busy = pending(s, &run.id);
     offered(s, run, place)
         .into_iter()
+        .filter(|act| {
+            !matches!(act, Act::Freeze) || (place == Place::Detail && details_expanded(s, run))
+        })
         .map(|act| {
             let (label, variant, key) = match &act {
                 Act::Resume => (tr(language, "Resume"), ButtonVariant::Submit, "resume"),

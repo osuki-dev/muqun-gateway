@@ -90,6 +90,9 @@ fn pipeline_rail(
     rev_live: &AgentLiveSnapshot,
     language: Language,
 ) -> El {
+    if !run.v2.items.is_empty() {
+        return items_view::participants(s, k, run);
+    }
     let lead_name = s.agent_name(&run.coder.agent);
     let lead_model = role_model_short(s, &run.coder);
     let rev_name = s.agent_name(&run.reviewer.agent);
@@ -171,14 +174,7 @@ fn pipeline_rail(
                 ),
         );
     if let Some(asid) = lead_open_asid {
-        lead_row = lead_row.child(
-            Button::new(tr_ref(language, "Open"))
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut UiState| s.open_session(&asid))
-                .build(k)
-                .key("mao-rail-lead-open"),
-        );
+        lead_row = lead_row.on_press(move |s: &mut UiState| s.open_session(&asid));
     }
 
     let mut rail = col()
@@ -281,25 +277,18 @@ fn pipeline_rail(
                     let target = sub_asid.clone();
                     let parent = coder_parent.map(str::to_string);
                     let agent_owned = sub.agent().map(str::to_string);
-                    sub_row = sub_row.child(
-                        Button::new(tr_ref(language, "Open"))
-                            .variant(ButtonVariant::GhostMuted)
-                            .control_size(ControlSize::Small)
-                            .on_press(move |s: &mut UiState| {
-                                s.remember_subagent_context_with_agent(
-                                    &target,
-                                    parent.as_deref(),
-                                    agent_owned.as_deref(),
-                                );
-                                if let Some(ref p) = parent {
-                                    s.open_detail(p, &target);
-                                } else {
-                                    s.open_session(&target);
-                                }
-                            })
-                            .build(k)
-                            .key(format!("mao-rail-sub-open-{idx}")),
-                    );
+                    sub_row = sub_row.on_press(move |s: &mut UiState| {
+                        s.remember_subagent_context_with_agent(
+                            &target,
+                            parent.as_deref(),
+                            agent_owned.as_deref(),
+                        );
+                        if let Some(ref p) = parent {
+                            s.open_detail(p, &target);
+                        } else {
+                            s.open_session(&target);
+                        }
+                    });
                 }
             }
             sub_col = sub_col.child(sub_row);
@@ -307,143 +296,105 @@ fn pipeline_rail(
         rail = rail.child(sub_col);
     }
 
-    // Reviewer node: ONLY shown when an external Reviewer actually runs or `auto_review` is enabled.
-    if run.has_external_review() {
-        let reviewer_started = run.reviewer_asid.is_some()
-            || matches!(
-                run.phase,
-                MaoPhase::Reviewing { .. }
-                    | MaoPhase::ChangesRequested { .. }
-                    | MaoPhase::Approved { .. }
-            )
-            || reviewer_failed;
+    // A review is a Bot session. Planned quality gates are shown below;
+    // never invent a participant before the Gateway starts its task.
+    if run.reviewer_asid.is_some() {
         let rev_title = match rev_model {
-            Some(m) => format!("{} · {rev_name} · {m}", tr_ref(language, "Reviewer")),
-            None => format!("{} · {rev_name}", tr_ref(language, "Reviewer")),
+            Some(m) => format!(
+                "{} · {rev_name} · {m} · {}",
+                tr_ref(language, "Bot"),
+                tr_ref(language, "Review")
+            ),
+            None => format!(
+                "{} · {rev_name} · {}",
+                tr_ref(language, "Bot"),
+                tr_ref(language, "Review")
+            ),
         };
-        if !reviewer_started {
-            rail = rail.child(
-                row()
-                    .key("mao-rail-reviewer-next")
-                    .w_full()
-                    .px(12.0)
-                    .py(7.0)
-                    .gap(8.0)
-                    .center_y()
-                    .radius(k.radius.lg)
-                    .fill(k.c.layer_01.alpha(0.30))
-                    .child(el().size(7.0, 7.0).radius(3.5).border(1.0, k.c.text_faint))
-                    .child(agents::mark(&run.reviewer.agent, 12.0, s.dark))
+        let rev_dot = match &run.phase {
+            MaoPhase::Reviewing { .. } => k.c.text_accent,
+            MaoPhase::Approved { .. } => k.c.success.icon,
+            MaoPhase::ChangesRequested { .. } => k.c.warning.icon,
+            MaoPhase::Failed { .. } if reviewer_failed => k.c.danger.icon,
+            _ => k.c.text_faint,
+        };
+        let rev_subtitle = if matches!(run.phase, MaoPhase::Reviewing { .. }) {
+            format!("{} · {}", rev_live.status_label, rev_live.activity_line)
+        } else {
+            // What the reviewer said, never a verdict of its own: an
+            // approved run's line is the Lead's.
+            let said = match &run.phase {
+                MaoPhase::Approved { .. } => run.clean_review_summary().to_string(),
+                phase => phase_summary_line(run, phase, &lead_name, &rev_name, language),
+            };
+            let said = format!(
+                "{} · {said}",
+                items_view::word(language, &run.v2.gates.review)
+            );
+            if run.findings.is_empty() {
+                said
+            } else {
+                format!(
+                    "{} {} · {said}",
+                    run.findings.len(),
+                    tr_ref(language, "issues")
+                )
+            }
+        };
+        let mut rev_row = row()
+            .key("mao-rail-reviewer")
+            .w_full()
+            .px(12.0)
+            .py(9.0)
+            .gap(10.0)
+            .center_y()
+            .radius(k.radius.lg)
+            .fill(k.c.layer_01.alpha(0.55))
+            .child(el().size(8.0, 8.0).radius(4.0).fill(rev_dot))
+            .child(agents::mark(&run.reviewer.agent, 14.0, s.dark))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
                     .child(
-                        text(if run.skip_review {
-                            format!(
-                                "{rev_title} · {}",
-                                tr_ref(language, "Skipped for lightweight query")
-                            )
-                        } else {
-                            format!(
-                                "{rev_title} · {} {}R",
-                                tr_ref(language, "Next · max"),
-                                run.max_rounds
-                            )
-                        })
-                        .font(k.ty.caption())
-                        .color(k.c.text_faint)
-                        .single_line()
-                        .truncate()
-                        .grow(1.0)
-                        .min_w(0.0),
+                        text(rev_title)
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base)
+                            .single_line()
+                            .truncate(),
+                    )
+                    .child(
+                        text(clean_one_line(&rev_subtitle))
+                            .font(k.ty.caption())
+                            .color(k.c.text_muted)
+                            .single_line()
+                            .truncate(),
                     ),
             );
-        } else if !(run.skip_review && run.reviewer_asid.is_none() && run.files.is_empty()) {
-            let rev_dot = match &run.phase {
-                MaoPhase::Reviewing { .. } => k.c.text_accent,
-                MaoPhase::Approved { .. } => k.c.success.icon,
-                MaoPhase::ChangesRequested { .. } => k.c.warning.icon,
-                MaoPhase::Failed { .. } if reviewer_failed => k.c.danger.icon,
-                _ => k.c.text_faint,
-            };
-            let rev_subtitle = if matches!(run.phase, MaoPhase::Reviewing { .. }) {
-                format!("{} · {}", rev_live.status_label, rev_live.activity_line)
-            } else {
-                // What the reviewer said, never a verdict of its own: an
-                // approved run's line is the Lead's.
-                let said = match &run.phase {
-                    MaoPhase::Approved { .. } => run.clean_review_summary().to_string(),
-                    phase => phase_summary_line(run, phase, &lead_name, &rev_name, language),
-                };
-                if run.findings.is_empty() {
-                    said
-                } else {
-                    format!(
-                        "{} {} · {said}",
-                        run.findings.len(),
-                        tr_ref(language, "issues")
-                    )
-                }
-            };
-            let mut rev_row = row()
-                .key("mao-rail-reviewer")
-                .w_full()
-                .px(12.0)
-                .py(9.0)
-                .gap(10.0)
-                .center_y()
-                .radius(k.radius.lg)
-                .fill(k.c.layer_01.alpha(0.55))
-                .child(el().size(8.0, 8.0).radius(4.0).fill(rev_dot))
-                .child(agents::mark(&run.reviewer.agent, 14.0, s.dark))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text(rev_title)
-                                .font(k.ty.small_medium)
-                                .color(k.c.text_base)
-                                .single_line()
-                                .truncate(),
-                        )
-                        .child(
-                            text(clean_one_line(&rev_subtitle))
-                                .font(k.ty.caption())
-                                .color(k.c.text_muted)
-                                .single_line()
-                                .truncate(),
-                        ),
-                );
-            if let Some(ref rev_asid) = run.reviewer_asid {
-                if !rev_asid.is_empty() && !rev_asid.starts_with("new-") {
-                    let target = rev_asid.clone();
-                    let parent = (!run.coder_asid.is_empty()
-                        && !run.coder_asid.starts_with("new-")
-                        && run.coder_asid != target)
-                        .then(|| run.coder_asid.clone());
-                    let rev_agent = run.reviewer.agent.clone();
-                    rev_row = rev_row.child(
-                        Button::new(tr_ref(language, "Open"))
-                            .variant(ButtonVariant::GhostMuted)
-                            .control_size(ControlSize::Small)
-                            .on_press(move |s: &mut UiState| {
-                                s.remember_subagent_context_with_agent(
-                                    &target,
-                                    parent.as_deref(),
-                                    (!rev_agent.is_empty()).then_some(rev_agent.as_str()),
-                                );
-                                if let Some(ref p) = parent {
-                                    s.open_detail(p, &target);
-                                } else {
-                                    s.open_session(&target);
-                                }
-                            })
-                            .build(k)
-                            .key("mao-rail-rev-open"),
+        if let Some(ref rev_asid) = run.reviewer_asid {
+            if !rev_asid.is_empty() && !rev_asid.starts_with("new-") {
+                let target = rev_asid.clone();
+                let parent = (!run.coder_asid.is_empty()
+                    && !run.coder_asid.starts_with("new-")
+                    && run.coder_asid != target)
+                    .then(|| run.coder_asid.clone());
+                let rev_agent = run.reviewer.agent.clone();
+                rev_row = rev_row.on_press(move |s: &mut UiState| {
+                    s.remember_subagent_context_with_agent(
+                        &target,
+                        parent.as_deref(),
+                        (!rev_agent.is_empty()).then_some(rev_agent.as_str()),
                     );
-                }
+                    if let Some(ref p) = parent {
+                        s.open_detail(p, &target);
+                    } else {
+                        s.open_session(&target);
+                    }
+                });
             }
-            rail = rail.child(rev_row);
         }
+        rail = rail.child(rev_row);
     }
 
     rail
@@ -825,7 +776,6 @@ pub(super) fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -
         Some(ago(run.updated_ms, now, language))
     };
 
-    let goal_one_line = clean_one_line(&run.goal);
     let hero_card = col()
         .key("mao-decision-card")
         .w_full()
@@ -861,14 +811,6 @@ pub(super) fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -
                         .single_line()
                 })),
         )
-        .children((!goal_one_line.is_empty()).then(|| {
-            text(format!("{}: {goal_one_line}", tr_ref(language, "Goal")))
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .single_line()
-                .truncate()
-                .w_full()
-        }))
         .children(failure_guidance.map(|msg| {
             text(msg)
                 .font(k.ty.small)
@@ -1357,27 +1299,6 @@ pub(super) fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -
     // Layer 4: Collapsible Execution & Routing Details (Developer X-Ray).
     let trace_open = details_expanded(s, run);
     let rid_trace = run.id.clone();
-    let mut trace_agent_trail = row()
-        .gap(5.0)
-        .center_y()
-        .child(agents::mark(&run.coder.agent, 12.0, s.dark))
-        .child(
-            text(lead_name.clone())
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .single_line(),
-        );
-    if run.has_external_review() {
-        trace_agent_trail = trace_agent_trail
-            .child(text("→").font(k.ty.small).color(k.c.text_faint))
-            .child(agents::mark(&run.reviewer.agent, 12.0, s.dark))
-            .child(
-                text(reviewer_name.clone())
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .single_line(),
-            );
-    }
     let trace_header = row()
         .key("mao-trace-toggle")
         .w_full()
@@ -1402,29 +1323,9 @@ pub(super) fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -
             .a11y_hidden(),
         )
         .child(
-            text(tr_ref(language, "Routing & step log"))
+            text(tr_ref(language, "Details"))
                 .font(k.ty.small_medium)
                 .color(k.c.text_base),
-        )
-        .child(trace_agent_trail)
-        .children((!run.subtasks.is_empty()).then(|| {
-            Badge::new(format!(
-                "{} {}",
-                run.subtasks.len(),
-                tr_ref(language, "Delegated subtasks")
-            ))
-            .variant(BadgeVariant::Subtle)
-            .build(k)
-        }))
-        .child(el().grow(1.0))
-        .child(
-            text(if trace_open {
-                tr_ref(language, "Hide details")
-            } else {
-                tr_ref(language, "Show details")
-            })
-            .font(k.ty.small)
-            .color(k.c.text_faint),
         );
 
     let mut trace_box = col()

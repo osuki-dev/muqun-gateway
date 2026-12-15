@@ -145,6 +145,11 @@ pub enum SearchOutcome {
 
 #[derive(Debug, Clone)]
 pub enum Update {
+    SessionDraft {
+        key: String,
+        written: Option<String>,
+        result: Result<Option<crate::hub::DraftReply>, String>,
+    },
     /// The answer to an orchestration request (`ticket` from 1 on), or a
     /// live run frame from the gateway's feed (`ticket` 0).
     Orchestration {

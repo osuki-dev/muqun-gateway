@@ -435,7 +435,7 @@ pub struct ReplyFormBody {
 }
 
 pub fn mount(router: Router<AppState>) -> Router<AppState> {
-    super::ws_routes::mount(router)
+    super::ws_routes::mount(super::drafts::mount(router))
         .route(
             "/api/agents/{agent_id}/account-limits",
             get(get_account_limits),
@@ -1115,6 +1115,16 @@ async fn do_create_agent_session(
 
     let validated_dir = validate_session_directory(body.directory.as_deref())?;
 
+    if crate::mcp::inject::enabled(&state.config) && manager.agent().adds_mcp_servers() {
+        crate::mcp::inject::prepare_session_agent(
+            &state.config,
+            state.mcp_tokens.as_ref(),
+            manager.agent().as_ref(),
+            validated_dir.as_deref(),
+        )
+        .await
+        .map_err(agent_error)?;
+    }
     let session = manager
         .sessions()
         .create_session_with_auto_approve(
@@ -2087,6 +2097,26 @@ async fn do_send_agent_prompt(
     } else {
         body.text.clone()
     };
+    let text = if crate::mcp::inject::enabled(&state.config) && manager.agent().adds_mcp_servers() {
+        if body.computer_ids.is_empty() {
+            let info = manager
+                .sessions()
+                .get_session(asid)
+                .await
+                .map_err(agent_error)?;
+            super::computer_context::prepare(
+                state,
+                manager.agent().as_ref(),
+                asid,
+                info.directory.as_deref(),
+            )
+            .await
+            .map_err(super::computer_context::ComputerContextError::before_dispatch)?;
+        }
+        crate::mcp::inject::brief_session(manager.agent().as_ref(), asid, &text).await
+    } else {
+        text
+    };
     let attachments = body.attachments.as_deref().unwrap_or(&[]);
     let session_id = AgentSessionId(asid.to_string());
     let held_since = manager
@@ -2249,6 +2279,16 @@ async fn do_handoff_agent_session(
             .as_deref()
             .or(source_info.directory.as_deref());
         let validated_dir = validate_session_directory(dir_raw)?;
+        if crate::mcp::inject::enabled(&state.config) && mgr.agent().adds_mcp_servers() {
+            crate::mcp::inject::prepare_session_agent(
+                &state.config,
+                state.mcp_tokens.as_ref(),
+                mgr.agent().as_ref(),
+                validated_dir.as_deref(),
+            )
+            .await
+            .map_err(agent_error)?;
+        }
         let info = mgr
             .sessions()
             .create_session_with_auto_approve(
@@ -2278,7 +2318,9 @@ async fn do_handoff_agent_session(
     let comp_context = super::computer_context::context(state, &body.computer_ids)
         .await
         .map_err(super::computer_context::ComputerContextError::before_dispatch)?;
-    if comp_context.is_some() {
+    let discover_tools =
+        crate::mcp::inject::enabled(&state.config) && target_manager.agent().adds_mcp_servers();
+    if comp_context.is_some() || discover_tools {
         super::computer_context::prepare(
             state,
             target_manager.agent().as_ref(),
@@ -2294,6 +2336,16 @@ async fn do_handoff_agent_session(
         handoff_context.as_deref(),
         comp_context.as_deref(),
     );
+    let wire_text = if discover_tools {
+        crate::mcp::inject::brief_session(
+            target_manager.agent().as_ref(),
+            &target_info.asid.0,
+            &wire_text,
+        )
+        .await
+    } else {
+        wire_text
+    };
     let display_text = if body.text.trim().is_empty() {
         format!("Continue from {}", source_info.title.trim())
     } else {
@@ -5822,6 +5874,35 @@ mod tests {
             assert!(prompts.lock().unwrap().is_empty());
             assert!(!refusal.to_string().contains("Bearer"));
         }
+    }
+
+    #[tokio::test]
+    async fn ordinary_prompt_requires_available_mcp_without_computer_references() {
+        use crate::test_support::FakeMcp;
+        let mut agent = FakeAgent::new("opencode").with_sessions(&[("conversation", 1)]);
+        let mcp = std::sync::Arc::new(std::sync::Mutex::new(FakeMcp {
+            refuse: true,
+            ..Default::default()
+        }));
+        agent.mcp = Some(mcp.clone());
+        let prompts = agent.prompts.clone();
+        let state = state_with(vec![agent]).await;
+        let body = || serde_json::from_value(json!({"text":"hello"})).unwrap();
+        let (status, Json(error)) =
+            do_send_agent_prompt(&state, "conversation", body(), &device_headers())
+                .await
+                .unwrap_err();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error["error"]["delivery"], "not_sent");
+        assert!(prompts.lock().unwrap().is_empty());
+        mcp.lock().unwrap().refuse = false;
+        let _ = do_send_agent_prompt(&state, "conversation", body(), &device_headers())
+            .await
+            .unwrap();
+        assert!(mcp.lock().unwrap().connected);
+        let sent = prompts.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(crate::agents::ports::prompt_display_body(&sent[0]), "hello");
     }
 
     #[tokio::test]

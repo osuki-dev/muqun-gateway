@@ -686,7 +686,7 @@ fn send_session(s: &mut UiState, queue: bool) {
         _ => None,
     };
     let handoff = matches!(&deliver, Deliver::Prompt(_))
-        .then(|| extract_handoff_target(s, &asid))
+        .then(|| extract_handoff_target(s, Slot::Session))
         .flatten();
     let token = s.token(Slot::Session);
     if !matches!(&deliver, Deliver::Prompt(_)) {
@@ -706,7 +706,8 @@ fn send_session(s: &mut UiState, queue: bool) {
         s.echo_sent(&asid, token, words.clone(), &staged, delivery);
         s.draft = fresh("");
         s.mention_file_tokens.clear();
-        s.persist_draft(Slot::Session);
+        // Keep the recoverable shared draft until this submission is accepted.
+        // Subsequent edits, including deliberate deletion, persist normally.
     }
     if let Some((target, handoff_text)) = handoff {
         s.send(Command::Compose(ComposeCommand::Handoff {
@@ -794,7 +795,7 @@ pub enum MentionTab {
 /// Usable agents offered for `@agent` handoff in an open session, excluding
 /// hidden, unauthenticated, or quota-exhausted agents, ranked with the user's
 /// most-used other agents first.
-fn mention_agents_for_session(
+fn mention_agents(
     s: &UiState,
     current_agent: &str,
 ) -> Vec<muqun_gateway::platform::discovery::AgentDiscoveryInfo> {
@@ -866,20 +867,29 @@ fn strip_range_clean(text: &str, range: std::ops::Range<usize>) -> String {
     }
 }
 
-/// Inspect the active session draft for an `@session` or `@agent` handoff target.
-fn extract_handoff_target(
+/// Resolve a recipient using the same pills and typed tokens in either composer.
+pub(super) fn extract_handoff_target(
     s: &UiState,
-    source_asid: &str,
+    slot: Slot,
 ) -> Option<(crate::hub::HandoffTarget, String)> {
     const DEFAULT_HANDOFF_PROMPT: &str = "Continue working from the previous session context.";
-    let source_info = s.session_by_id(source_asid);
-    let current_agent = source_info.map(|i| i.agent_id.as_str()).unwrap_or("");
-    let current_dir = source_info.and_then(|i| i.directory.clone());
+    let draft = draft_of(s, slot);
+    let source_asid = if slot == Slot::Session {
+        s.selected.as_deref().unwrap_or("")
+    } else {
+        ""
+    };
+    let target = mention_search_target(s, slot);
+    let current_agent = target
+        .as_ref()
+        .map(|(agent, _)| agent.as_str())
+        .unwrap_or("");
+    let current_dir = target.as_ref().map(|(_, dir)| dir.clone());
 
-    for (range, id) in s.draft.pills() {
+    for (range, id) in draft.pills() {
         if let Some(target_asid) = id.strip_prefix("session:") {
             if !target_asid.is_empty() && target_asid != source_asid {
-                let cleaned = strip_range_clean(&s.draft.text, range);
+                let cleaned = strip_range_clean(&draft.text, range);
                 let prompt = if cleaned.is_empty() {
                     DEFAULT_HANDOFF_PROMPT.to_owned()
                 } else {
@@ -893,7 +903,7 @@ fn extract_handoff_target(
         }
         if let Some(agent_id) = id.strip_prefix("agent:") {
             if !agent_id.is_empty() {
-                let cleaned = strip_range_clean(&s.draft.text, range);
+                let cleaned = strip_range_clean(&draft.text, range);
                 let prompt = if cleaned.is_empty() {
                     DEFAULT_HANDOFF_PROMPT.to_owned()
                 } else {
@@ -911,7 +921,7 @@ fn extract_handoff_target(
     }
 
     // Also support submitting right after typing `@<other_agent>` without clicking the popup.
-    let agent_tokens: Vec<_> = mention_agents_for_session(s, current_agent)
+    let agent_tokens: Vec<_> = mention_agents(s, current_agent)
         .into_iter()
         .filter(|a| !a.id.eq_ignore_ascii_case(current_agent))
         .map(|a| crate::model::composer_mentions::MentionToken {
@@ -919,12 +929,12 @@ fn extract_handoff_target(
             kind: crate::model::composer_mentions::MentionKind::Agent,
         })
         .collect();
-    let ranges = crate::model::composer_mentions::mention_ranges(&s.draft.text, &agent_tokens);
+    let ranges = crate::model::composer_mentions::mention_ranges(&draft.text, &agent_tokens);
     if let Some(first) = ranges.first() {
-        let agent_id = s.draft.text[first.start..first.end]
+        let agent_id = draft.text[first.start..first.end]
             .trim_start_matches('@')
             .to_owned();
-        let cleaned = strip_range_clean(&s.draft.text, first.start..first.end);
+        let cleaned = strip_range_clean(&draft.text, first.start..first.end);
         let prompt = if cleaned.is_empty() {
             DEFAULT_HANDOFF_PROMPT.to_owned()
         } else {
@@ -950,16 +960,15 @@ fn mention_tokens(s: &UiState, slot: Slot) -> Vec<crate::model::composer_mention
             kind: MentionKind::Computer,
         })
         .collect();
-    if slot == Slot::Session {
-        let current_agent = s
-            .selected
-            .as_deref()
-            .and_then(|id| s.session_by_id(id))
-            .map(|i| i.agent_id.as_str())
+    {
+        let target = mention_search_target(s, slot);
+        let current_agent = target
+            .as_ref()
+            .map(|(agent, _)| agent.as_str())
             .unwrap_or("");
         let peer_names: std::collections::HashSet<String> =
             tokens.iter().map(|t| t.text.to_ascii_lowercase()).collect();
-        for ag in mention_agents_for_session(s, current_agent) {
+        for ag in mention_agents(s, current_agent) {
             if ag.id.eq_ignore_ascii_case(current_agent) {
                 continue;
             }
@@ -1023,6 +1032,9 @@ fn ensure_mention_pills(s: &mut UiState, slot: Slot) {
 }
 
 pub(super) fn on_draft_change(s: &mut UiState, slot: Slot) {
+    if slot == Slot::Session {
+        s.shared_draft_edited();
+    }
     s.reset_prompt_history_cursor();
     use crate::model::composer_mentions::{delete_mention_atomically, mention_ranges};
 
@@ -1228,15 +1240,38 @@ pub(super) fn edit_queued(s: &mut UiState, id: &str, text: String) {
     let Some(item) = s.queue.iter().find(|q| q.id == id).cloned() else {
         return;
     };
+    s.draft = fresh(text);
+    let mut image_number = 0;
+    let mut prepend_at = 0;
     for file in item.files {
+        let token = file.image.then(|| {
+            image_number += 1;
+            let token = s.next_token;
+            s.next_token += 1;
+            let label = format!("[Image #{image_number}]");
+            let existing = s.draft.text.find(&label);
+            if let Some(at) = existing {
+                s.draft.set_selection(at, at + label.len());
+            } else {
+                s.draft.set_caret(prepend_at);
+            }
+            s.draft.insert_pill(format!("image:{token}"), &label);
+            if existing.is_none() {
+                s.draft.insert(" ");
+                prepend_at = s.draft.range().1;
+            }
+            token
+        });
         if !s.staged.iter().any(|f| f.path == file.path) {
             s.staged.push(crate::model::compose::StagedFile {
-                draft_token: None,
+                draft_token: token,
                 path: file.path,
                 name: file.name,
                 image: file.image,
                 size: 0,
             });
+        } else if let Some(staged) = s.staged.iter_mut().find(|f| f.path == file.path) {
+            staged.draft_token = token;
         }
     }
     s.forget_queue_echo(&asid, id);
@@ -1245,7 +1280,8 @@ pub(super) fn edit_queued(s: &mut UiState, id: &str, text: String) {
         asid: AgentSessionId(asid),
         item: id.to_string(),
     }));
-    s.draft = fresh(text);
+    sync_composer_images(s, Slot::Session, None);
+    s.draft.set_caret(s.draft.text.len());
     s.persist_draft(Slot::Session);
 }
 
@@ -1706,7 +1742,12 @@ fn queued_chip(
 
 pub(super) fn chips(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
     if s.mode == super::Mode::Home {
-        if s.staged.is_empty() {
+        let visible = |file: &crate::model::compose::StagedFile| {
+            !file
+                .draft_token
+                .is_some_and(|id| has_image_pill(&s.start_draft, id))
+        };
+        if !s.staged.iter().any(visible) {
             return None;
         }
         let mut files = row().w_full().gap(6.0).flex_wrap();
@@ -1716,6 +1757,9 @@ pub(super) fn chips(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
                 img_idx += 1;
                 img_idx
             });
+            if !visible(file) {
+                continue;
+            }
             files = files.child(staged_chip(s, k, i, num, file, None));
         }
         return Some(col().key("chips").w_full().gap(8.0).child(files));
@@ -1740,8 +1784,14 @@ pub(super) fn session_chips(
     queue: &[crate::model::compose::InboxItem],
     parked: Option<usize>,
 ) -> Option<El> {
+    let draft = parked
+        .and_then(|idx| s.tiles.get(idx).map(|tile| &tile.slot.draft))
+        .unwrap_or(&s.draft);
+    let visible = |file: &crate::model::compose::StagedFile| {
+        !file.draft_token.is_some_and(|id| has_image_pill(draft, id))
+    };
     let mut sending = s.pending_queue_echoes(asid).peekable();
-    if staged.is_empty() && queue.is_empty() && sending.peek().is_none() {
+    if !staged.iter().any(visible) && queue.is_empty() && sending.peek().is_none() {
         return None;
     }
     let look = s.look();
@@ -1779,7 +1829,7 @@ pub(super) fn session_chips(
             ),
         );
     }
-    if !staged.is_empty() {
+    if staged.iter().any(visible) {
         let mut files = row().w_full().gap(6.0).flex_wrap();
         let mut img_idx = 0_usize;
         for (i, file) in staged.iter().enumerate() {
@@ -1787,6 +1837,9 @@ pub(super) fn session_chips(
                 img_idx += 1;
                 img_idx
             });
+            if !visible(file) {
+                continue;
+            }
             files = files.child(staged_chip(s, k, i, num, file, parked));
         }
         line = line.child(files);
@@ -2066,13 +2119,20 @@ fn mention_popup_groups(
     let term = query.term.to_lowercase();
     let mut tabs: Vec<MentionTabGroup> = Vec::with_capacity(4);
 
-    if slot == Slot::Session {
-        let current_asid = s.selected.as_deref().unwrap_or("");
-        let current_info = s.session_by_id(current_asid);
-        let current_agent = current_info.map(|i| i.agent_id.as_str()).unwrap_or("");
-        let current_dir = current_info.and_then(|i| i.directory.as_deref());
+    {
+        let current_asid = if slot == Slot::Session {
+            s.selected.as_deref().unwrap_or("")
+        } else {
+            ""
+        };
+        let target = mention_search_target(s, slot);
+        let current_agent = target
+            .as_ref()
+            .map(|(agent, _)| agent.as_str())
+            .unwrap_or("");
+        let current_dir = target.as_ref().map(|(_, dir)| dir.as_str());
 
-        let agent_rows: Vec<PopupRow> = mention_agents_for_session(s, current_agent)
+        let agent_rows: Vec<PopupRow> = mention_agents(s, current_agent)
             .into_iter()
             .filter(|a| {
                 let is_same = a.id.eq_ignore_ascii_case(current_agent);
@@ -4334,7 +4394,11 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     // Single tile: centered reading column (`FEED_MAX_W`). Multiple tiles:
     // 100% tile width with comfortable horizontal padding matching the feed.
     let full_width = s.has_multiple_visible_tiles();
-    let mut deck = col().key("composer-deck").w_full().gap(6.0);
+    let mut deck = col()
+        .key("composer-deck")
+        .w_full()
+        .gap(6.0)
+        .children(super::session_drafts::notice(s, k));
     if !full_width {
         deck = deck.max_w(super::timeline::FEED_MAX_W);
     }
@@ -4496,7 +4560,8 @@ mod tests {
             }],
         });
         edit_queued(&mut s, "pending", "Look at this image".into());
-        assert_eq!(s.draft.text, "Look at this image");
+        assert_eq!(s.draft.text, "[Image #1] Look at this image");
+        assert!(has_image_pill(&s.draft, s.staged[0].draft_token.unwrap()));
         assert_eq!(s.staged.len(), 1);
         assert_eq!(s.staged[0].path, "/uploads/image.png");
         assert!(s.staged[0].image);
@@ -5676,6 +5741,90 @@ mod tests {
                     .all(|c| !matches!(c, Command::Compose(ComposeCommand::Submit { .. }))),
                 "Tab acceptance must never auto-submit"
             );
+        }
+    }
+
+    #[test]
+    fn home_mentions_share_candidates_and_send_to_the_selected_recipient() {
+        for recipient in ["agent", "session"] {
+            let (tx, mut rx) = crate::model::commands::channel();
+            let mut s = UiState::new(tx);
+            crate::ui::test_state::split(&mut s);
+            s.mode = crate::ui::Mode::Home;
+            s.start_agent = "claude".into();
+            s.agents = vec![
+                test_agent("claude", true, true, true, true),
+                test_agent("codex", true, true, true, true),
+            ];
+            s.start_draft = fresh("@");
+            s.start_draft.set_caret(1);
+            let data = mention_popup_groups(&s, Slot::Start).unwrap();
+            assert!(data.tabs.iter().any(|tab| tab.tab == MentionTab::Agents));
+            assert!(data.tabs.iter().any(|tab| tab.tab == MentionTab::Sessions));
+            let row = if recipient == "agent" {
+                data.tabs
+                    .iter()
+                    .find(|tab| tab.tab == MentionTab::Agents)
+                    .unwrap()
+                    .rows
+                    .iter()
+                    .find(|row| row.id == "a:codex")
+                    .unwrap()
+            } else {
+                data.tabs
+                    .iter()
+                    .find(|tab| tab.tab == MentionTab::Sessions)
+                    .unwrap()
+                    .rows
+                    .first()
+                    .unwrap()
+            };
+            let expected = if recipient == "session" {
+                row.id
+                    .strip_prefix("ss:")
+                    .unwrap()
+                    .split('|')
+                    .next()
+                    .unwrap()
+                    .to_string()
+            } else {
+                String::new()
+            };
+            choose(&mut s, Slot::Start, &data.query, &row.id);
+            assert_eq!(s.start_draft.pills().count(), 1);
+            s.start_draft.insert("inspect the changes");
+            while rx.try_recv().is_ok() {}
+            super::super::home::submit_start(&mut s);
+            let command = std::iter::from_fn(|| rx.try_recv().ok())
+                .find(|cmd| matches!(cmd, Command::Compose(ComposeCommand::Submit { .. })))
+                .expect("one submission");
+            let Command::Compose(ComposeCommand::Submit {
+                target,
+                deliver,
+                token,
+                ..
+            }) = command
+            else {
+                unreachable!()
+            };
+            assert!(
+                matches!(deliver, Deliver::Prompt(ref words) if words == "inspect the changes")
+            );
+            match target {
+                Target::New { agent, model, .. } => {
+                    assert_eq!(recipient, "agent");
+                    assert_eq!(agent, "codex");
+                    assert!(model.is_none());
+                }
+                Target::Session(asid) => {
+                    assert_eq!(recipient, "session");
+                    assert_eq!(asid.0, expected);
+                }
+            }
+            s.draft = fresh("keep the existing session draft");
+            s.on_composer(crate::model::compose::ComposerUpdate::Submitted { token, ok: true });
+            assert_eq!(s.draft.text, "keep the existing session draft");
+            assert!(s.start_draft.text.is_empty());
         }
     }
 

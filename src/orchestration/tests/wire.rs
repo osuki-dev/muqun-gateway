@@ -20,7 +20,10 @@ use crate::AppState;
 fn agent(kind: &'static str) -> FakeAgent {
     let mut agent = FakeAgent::new(kind);
     agent.mcp = Some(std::sync::Arc::new(std::sync::Mutex::new(
-        crate::test_support::FakeMcp::default(),
+        crate::test_support::FakeMcp {
+            connected: true,
+            ..Default::default()
+        },
     )));
     // Takes a credential of each session's own, as a delegation needs.
     agent.scoped = Some(std::sync::Arc::default());
@@ -1276,6 +1279,23 @@ async fn start_reviewable(state: &AppState, cwd: &std::path::Path) -> (String, T
 
 /// The Lead's turn ends: the review task the gate started.
 async fn lead_done_until_reviewed(state: &AppState, run_id: &str, lead: &TaskId) -> TaskId {
+    // Working is published before StartAttempt/Send reports its outcome.
+    // Wait for that outcome before simulating the agent's completed turn.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let pending = kernel::store::pending(&state.db).await.unwrap();
+        let unreported = kernel::store::unreported(&state.db).await.unwrap();
+        if !pending.iter().any(|action| action.run_id == run_id)
+            && !unreported.iter().any(|(id, _, _)| id == run_id)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the Lead never became ready"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     state
         .tasks
         .move_for_test(lead, TaskState::Done, Some("Flag added"))
@@ -2250,11 +2270,7 @@ async fn run_commands(mini: AppState) {
         let open = mini
             .tasks
             .open_tasks(crate::tasks::domain::TaskFilter {
-                states: Some(vec![
-                    TaskState::Queued,
-                    TaskState::Dispatching,
-                    TaskState::Working,
-                ]),
+                states: Some(vec![TaskState::Working]),
                 ..Default::default()
             })
             .await
@@ -3934,7 +3950,8 @@ async fn an_approval_while_the_lead_works_on_another_computer_is_refused_until_i
     let (status, answer) = call(&state, "token", "POST", &path, json!({})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{answer}");
     let after = shown(&state, &run_id).await;
-    assert_eq!(after["run"]["rev"], before["run"]["rev"]);
+    // Background observations may advance rev while the request is refused.
+    assert_eq!(after["run"]["state"]["accepted"], false);
     assert_eq!(phase(&after["run"]), phase(&before["run"]));
     assert_eq!(
         after["attention"]["actions"],

@@ -861,6 +861,42 @@ impl RemoteHub {
 }
 
 impl SessionHub for RemoteHub {
+    fn session_draft(
+        &self,
+        agent: String,
+        asid: String,
+        write: Option<muqun_gateway::agents::drafts::DraftWrite>,
+    ) -> HubFuture<'_, Option<super::DraftReply>> {
+        Box::pin(async move {
+            if !self.has_capability("agent_session_drafts_v1").await? {
+                return Ok(None);
+            }
+            let method = if write.is_some() {
+                Method::PUT
+            } else {
+                Method::GET
+            };
+            let (status, value, text) = self
+                .call_raw_json(
+                    method,
+                    &["api", "agents", &agent, "sessions", &asid, "draft"],
+                    &[],
+                    write.map(|w| json!(w)),
+                )
+                .await?;
+            if !(200..300).contains(&status) && status != 409 {
+                return Err(map_error(status, &value, "", &text));
+            }
+            let draft = serde_json::from_value(value).map_err(|_| {
+                HubError::Agent(AgentError::RequestFailed("Unreadable shared draft".into()))
+            })?;
+            Ok(Some(super::DraftReply {
+                draft,
+                conflict: status == 409,
+            }))
+        })
+    }
+
     fn orchestration(&self, request: super::OrchestrationRequest) -> HubFuture<'_, Value> {
         Box::pin(async move {
             if !self

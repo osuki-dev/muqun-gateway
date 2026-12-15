@@ -1286,7 +1286,15 @@ mod tests {
             task["binding"],
             json!({ "kind": "agent_session", "agent_id": "codex", "asid": "codex_new" })
         );
-        assert_eq!(*prompts.lock().unwrap(), vec!["g".to_string()]);
+        assert_eq!(
+            prompts
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|text| crate::agents::ports::prompt_display_body(text))
+                .collect::<Vec<_>>(),
+            ["g"]
+        );
         assert_eq!(ledger_delivery_names(&state, "codex").await, ["session"]);
         // An agent with no session adapter cannot be asked for a session; a
         // word that is no delivery is a bad request.
@@ -1441,7 +1449,15 @@ mod tests {
         assert_eq!(stored.created_by, principal("d1".into()));
 
         // The goal and both attachments, as the session prompt sends them.
-        assert_eq!(*prompts.lock().unwrap(), ["fix the build"]);
+        assert_eq!(
+            prompts
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|text| crate::agents::ports::prompt_display_body(text))
+                .collect::<Vec<_>>(),
+            ["fix the build"]
+        );
         assert_eq!(*attached.lock().unwrap(), [files]);
 
         let (_, listed) = call(&state, "GET", "/api/tasks").await;

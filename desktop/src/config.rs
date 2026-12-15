@@ -296,6 +296,8 @@ pub struct General {
     /// Unsent composer text: the start page under [`START_DRAFT`], each
     /// session under its id. Survives switching sessions and restarts.
     pub drafts: HashMap<String, String>,
+    #[serde(default)]
+    pub shared_drafts: HashMap<String, crate::model::draft::DraftMemory>,
     /// Pinned sessions (ids), newest pin first: the start page's recent
     /// list shows them first.
     pub pinned: Vec<String>,
@@ -1022,6 +1024,10 @@ pub enum ConfigEdit {
     /// Switch the sidebar between "Recent sessions" (`false`) and "All sessions" (`true`).
     SidebarAllSessions(bool),
     /// The unsent text under a draft key; empty removes it.
+    SharedDraft {
+        key: String,
+        memory: crate::model::draft::DraftMemory,
+    },
     Draft {
         key: String,
         text: String,
@@ -1134,6 +1140,7 @@ impl ConfigEdit {
             | Self::TogglePin(_)
             | Self::RunningOpen(_)
             | Self::SidebarAllSessions(_)
+            | Self::SharedDraft { .. }
             | Self::Draft { .. }
             | Self::CurrentComputer(_)
             | Self::SidebarComputer(_) => SaveTargets::UI_STATE,
@@ -1293,6 +1300,9 @@ impl DesktopConfig {
                     }
                     None => pinned.insert(0, asid),
                 }
+            }
+            ConfigEdit::SharedDraft { key, memory } => {
+                self.general.shared_drafts.insert(key, memory);
             }
             ConfigEdit::Draft { key, text } => {
                 let drafts = &mut self.general.drafts;
@@ -1655,6 +1665,8 @@ pub struct UiStateFile {
     pub last_mode: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub drafts: HashMap<String, String>,
+    #[serde(default)]
+    pub shared_drafts: HashMap<String, crate::model::draft::DraftMemory>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1676,6 +1688,7 @@ impl Default for UiStateFile {
             recent_models: HashMap::new(),
             last_mode: HashMap::new(),
             drafts: HashMap::new(),
+            shared_drafts: HashMap::new(),
             pinned: Vec::new(),
             welcomed: false,
             announced_desktop_update: None,
@@ -2064,6 +2077,7 @@ impl DesktopConfig {
                 recent_models: ui_state.recent_models,
                 last_mode: ui_state.last_mode,
                 drafts: ui_state.drafts,
+                shared_drafts: ui_state.shared_drafts,
                 pinned: ui_state.pinned,
                 language: user.general.language,
                 editor_command: user.general.editor_command,
@@ -2181,6 +2195,7 @@ impl DesktopConfig {
             recent_models: self.general.recent_models.clone(),
             last_mode: self.general.last_mode.clone(),
             drafts: self.general.drafts.clone(),
+            shared_drafts: self.general.shared_drafts.clone(),
             pinned: self.general.pinned.clone(),
             welcomed: self.general.welcomed,
             announced_desktop_update: self.general.announced_desktop_update.clone(),

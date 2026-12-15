@@ -194,10 +194,10 @@ pub(crate) async fn caller_session(
                 pane_id: pane_id.clone(),
             })
         }
-        TokenBinding::Agent { agent_id } => agent_id,
-        // Shared runtime calls always return a task handle. Do not guess an
-        // unsolicited notification destination by reading unrelated sessions.
-        TokenBinding::Runtime { .. } => return None,
+        // Notification routing requires the exact running call below, even
+        // for an owner-level runtime credential. Authority remains independent
+        // of this best-effort attribution; a merely busy session is no proof.
+        TokenBinding::Agent { agent_id } | TokenBinding::Runtime { agent_id } => agent_id,
         // A run session is told where it was recorded as working; its
         // task's binding may name an earlier attempt's session.
         TokenBinding::Run { .. } => {
@@ -206,40 +206,49 @@ pub(crate) async fn caller_session(
         }
         TokenBinding::Task { task_id } => {
             let task = super::issue::task_authority(state, task_id).await.ok()??;
-            let TaskBinding::Pane {
-                session_id,
-                pane_id,
-                ..
-            } = task.binding
-            else {
-                return None;
+            return match task.binding {
+                TaskBinding::Pane {
+                    session_id,
+                    pane_id,
+                    ..
+                } => Some(NoticeTarget::Pane {
+                    session_id,
+                    pane_id,
+                }),
+                TaskBinding::AgentSession { agent_id, asid } => {
+                    Some(NoticeTarget::Session { agent_id, asid })
+                }
+                _ => None,
             };
-            return Some(NoticeTarget::Pane {
-                session_id,
-                pane_id,
-            });
         }
     };
     let manager = state.agent_runtime.manager_for_agent(agent_id).await?;
-    let busy = state.tasks.busy_sessions();
-    let probes = busy.iter().map(|asid| async {
-        session_items(&manager, asid)
-            .await
-            .iter()
-            .any(|item| runs(item, call))
-    });
-    let running = join_all(probes).await;
-    let mut fits = busy
-        .into_iter()
-        .zip(running)
-        .filter_map(|(asid, running)| running.then_some(asid));
-    match (fits.next(), fits.next()) {
-        (Some(asid), None) => Some(NoticeTarget::Session {
-            agent_id: agent_id.clone(),
-            asid,
-        }),
-        _ => None,
+    for attempt in 0..=SETTLE_TRIES {
+        let busy = state.tasks.busy_sessions();
+        let probes = busy.iter().map(|asid| async {
+            session_items(&manager, asid)
+                .await
+                .iter()
+                .any(|item| runs(item, call))
+        });
+        let running = join_all(probes).await;
+        let mut fits = busy
+            .into_iter()
+            .zip(running)
+            .filter_map(|(asid, running)| running.then_some(asid));
+        match (fits.next(), fits.next()) {
+            (Some(asid), None) => {
+                return Some(NoticeTarget::Session {
+                    agent_id: agent_id.clone(),
+                    asid,
+                })
+            }
+            (Some(_), Some(_)) => return None,
+            _ if attempt < SETTLE_TRIES => tokio::time::sleep(SETTLE_STEP).await,
+            _ => return None,
+        }
     }
+    None
 }
 
 /// Resolve the calling agent session id (`asid`) when unambiguous, so child
@@ -841,7 +850,65 @@ mod tests {
                 asid: "ses_parent".into(),
             });
             assert_eq!(told, expected, "{name}");
+            let mut runtime = agent_token();
+            runtime.binding = TokenBinding::Runtime {
+                agent_id: "opencode".into(),
+            };
+            assert_eq!(
+                caller_session(&state, &runtime, &call).await,
+                expected,
+                "runtime notifications require the same exact call evidence: {name}"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn notification_waits_for_the_calling_turn_event() {
+        let state = state_with(&[(
+            "ses_parent",
+            calling(
+                "muqun_exec_run",
+                "running",
+                json!({"command": "sleep 40", "cwd": "/w"}),
+            ),
+        )])
+        .await;
+        let report = async {
+            tokio::time::sleep(SETTLE_STEP).await;
+            state
+                .tasks
+                .follow(
+                    &state,
+                    &crate::agents::domain::AgentDomainEvent::StatusChanged {
+                        asid: AgentSessionId("ses_parent".into()),
+                        status: crate::agents::domain::AgentSessionStatus::Busy,
+                        error: None,
+                        seq: 1,
+                    },
+                )
+                .await;
+        };
+        let mut token = agent_token();
+        token.binding = TokenBinding::Runtime {
+            agent_id: "opencode".into(),
+        };
+        let call = run("sleep 40", "/w");
+        let (target, ()) = tokio::join!(caller_session(&state, &token, &call), report);
+        assert_eq!(
+            target,
+            Some(NoticeTarget::Session {
+                agent_id: "opencode".into(),
+                asid: "ses_parent".into(),
+            })
+        );
+        assert_eq!(
+            caller_asid(&state, &token, &call).await.as_deref(),
+            Some("ses_parent")
+        );
+        assert_eq!(
+            caller_session(&state, &token, &run("unrelated", "/w")).await,
+            None
+        );
     }
 
     #[tokio::test]

@@ -28,22 +28,12 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
     let scale = cx.env().scale;
     let plugin_drawer = s.right_open && s.active_plugin_drawer.is_some();
     let inspector_here = (s.right_open && s.mode == Mode::Session) || plugin_drawer;
-    // A row's details take the right-hand slot while they are open; an open
-    // terminal takes it over both, and the inspector comes last.
-    let details = (s.mode == Mode::Session
-        && s.active_plugin_page.is_none()
-        && !plugin_drawer
-        && s.inspect_pane.is_open())
-    .then(|| timeline::detail_pane(s, k))
-    .flatten();
     let term_in_drawer = s.term.mounted()
-        && (s.term.open || (details.is_none() && !inspector_here))
+        && (s.term.open || !inspector_here)
         && !s.has_terminal_tile()
         && s.active_plugin_page.as_deref() != Some("terminal");
     let right_w = if term_in_drawer {
         s.term.pane.shown_width()
-    } else if details.is_some() {
-        s.inspect_pane.shown_width()
     } else if inspector_here {
         s.right.shown_width()
     } else {
@@ -277,12 +267,6 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
             super::terminal_pane,
             right_panel(k, &look, wash, Some(surface), side_gap, view),
         );
-    } else if let Some(pane) = details {
-        split = split.inspector(
-            &s.inspect_pane,
-            super::inspect_pane,
-            right_panel(k, &look, wash, None, side_gap, pane),
-        );
     } else if inspector_here {
         let pid = s.active_plugin_drawer.as_deref().unwrap_or("git");
         let ctx = crate::plugin::PluginViewContext {
@@ -293,11 +277,14 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
             scale,
             surface: crate::plugin::PluginSlot::Drawer,
         };
-        let drawer_content = s
-            .plugins
-            .get(pid)
-            .and_then(|p| crate::plugin::window::render(p.as_ref(), &ctx, layer))
-            .unwrap_or_else(|| super::git_panel::view(s, k, layer));
+        let drawer_content = if let Some(i) = s.docked_tile_index(pid) {
+            super::tiles::dock_view(s, k, i, scale, layer)
+        } else {
+            s.plugins
+                .get(pid)
+                .and_then(|p| crate::plugin::window::render(p.as_ref(), &ctx, layer))
+                .unwrap_or_else(|| super::git_panel::view(s, k, layer))
+        };
         split = split.inspector(
             &s.right,
             super::right_pane,
@@ -332,8 +319,8 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
         chrome.radius.lg = 0.0;
     }
     if look.see_through {
-        // The desktop shows around the panels; each lays its own floor, the
-        // main card with the theme's wallpaper in it.
+        // One wallpaper spans the workspace. Each panel supplies its tint;
+        // split panes and the right dock must not lose the theme's background.
         chrome.c.bg_base = k.c.bg_base.alpha(0.0);
         if tiled {
             hide_card(&mut chrome);
@@ -342,6 +329,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
             .key("window-stage")
             .w_full()
             .h_full()
+            .children(backdrop(s, k, &look, window).map(|(art, _)| art))
             .child(sidebar_panel(
                 s,
                 k,
@@ -357,7 +345,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
                             window,
                             right_w,
                             look.surface_alpha(SEE_THROUGH_CARD[usize::from(look.dark)]),
-                            true,
+                            false,
                         )
                     })
                     .flatten(),
@@ -578,12 +566,7 @@ fn sidebar_panel(s: &UiState, k: &Kit, wash: f32, window: Option<[f32; 2]>) -> E
     }
     panel = look.window_panel_material(panel);
     if let (true, Some(images), Some([_, h])) = (open && look.glass, s.images.as_ref(), window) {
-        // In see-through mode the window wallpaper only covers the main card.
-        let cover = crate::theme::apply::sidebar_cover(s.scheme()).or_else(|| {
-            look.see_through
-                .then(|| crate::theme::apply::backdrop(s.scheme(), s.mode == Mode::Home))
-                .flatten()
-        });
+        let cover = crate::theme::apply::sidebar_cover(s.scheme());
         if let Some(cover) = cover {
             let opacity = crate::theme::look::safe_art_opacity(
                 k.c.layer_01,

@@ -35,6 +35,7 @@ mod panes;
 pub(crate) mod parts;
 mod running;
 mod search;
+mod session_drafts;
 mod session_lineage;
 pub(crate) mod session_tree;
 mod sessions;
@@ -169,10 +170,6 @@ static HAS_TOASTS: AtomicBool = AtomicBool::new(false);
 fn sidebar_pane(s: &mut UiState) -> &mut PaneState {
     LAYOUT_DIRTY.store(true, Ordering::Release);
     &mut s.sidebar
-}
-
-fn inspect_pane(s: &mut UiState) -> &mut PaneState {
-    &mut s.inspect_pane
 }
 
 pub use parts::open_markdown_link;
@@ -452,6 +449,8 @@ pub struct Tile {
     pub slot: SessionSlot,
     /// Whether this tile is popped out as a pinned floating overlay window (Omarchy `Super+O`).
     pub popped: bool,
+    /// Shared right-dock tab owning this window, if parked outside the tile tree.
+    pub dock_key: Option<String>,
     /// Custom floating geometry `[x, y, w, h]` when floating or popped out.
     pub floating_rect: Option<[f32; 4]>,
     /// Inline Git / Activity side drawer opened inside this tile.
@@ -583,6 +582,7 @@ pub fn seed_config_status(path: PathBuf, broken: Option<String>) {
 /// Cached per-computer workspace state so switching machines is instant.
 #[derive(Default)]
 pub struct ComputerData {
+    session_dock_selection: Option<(String, bool)>,
     focused_slot: Option<SessionSlot>,
     start_draft: Option<TextEdit>,
     start_folder: Option<(TextEdit, bool)>,
@@ -979,6 +979,7 @@ pub struct UiState {
     pub active_plugin_modal: Option<String>,
     pub(crate) dock_tabs: Vec<String>,
     hidden_dock_tab: Option<String>,
+    draft_sync: session_drafts::DraftSync,
     pub(crate) browser: crate::plugin::browser::Browser,
     /// Interactive text buffer for the Quick Notes (`"quicknotes"`) scratchpad plugin.
     pub quick_notes_edit: TextEdit,
@@ -1262,6 +1263,7 @@ impl UiState {
             active_plugin_modal: None,
             dock_tabs: Vec::new(),
             hidden_dock_tab: None,
+            draft_sync: session_drafts::DraftSync::default(),
             browser: Default::default(),
             quick_notes_edit: TextEdit::new(""),
             quick_notes: HashMap::new(),
@@ -1337,6 +1339,7 @@ impl UiState {
         for plugin in self.plugins.all() {
             plugins |= plugin.poll(self, tx);
         }
+        self.poll_shared_drafts(tx);
         let voice = self.poll_voice();
         let fit = self.fit_panes();
         if LAYOUT_DIRTY.swap(false, Ordering::AcqRel) {
@@ -2375,6 +2378,7 @@ impl UiState {
         let prev = self.current_computer().to_string();
         let stay_in_settings = self.mode == Mode::Settings;
         let mut pending_receipts = Vec::new();
+        let mut restored_dock_selection = None;
         if prev != id {
             // A read still on its way from the computer left is not applied.
             self.adoption_reads.clear();
@@ -2398,7 +2402,9 @@ impl UiState {
             self.completions.clear();
             self.start_catalog = None;
             self.folder_query = TextEdit::new("");
+            let session_dock_selection = self.take_session_dock_selection();
             let data = ComputerData {
+                session_dock_selection,
                 form_inputs: std::mem::take(&mut self.form_inputs),
                 focused_slot: Some(slot),
                 start_folder: Some((
@@ -2438,6 +2444,7 @@ impl UiState {
             }
 
             if let Some(restored) = self.computer_data.remove(&id) {
+                restored_dock_selection = restored.session_dock_selection;
                 if let Some((cwd, explicit)) = restored.start_folder {
                     self.start_cwd = cwd;
                     self.start_cwd_explicit = explicit;
@@ -2490,6 +2497,7 @@ impl UiState {
         }
 
         self.cfg.current_computer = id.clone();
+        self.restore_session_dock_selection(restored_dock_selection);
         if id != "local" {
             self.start_worktree = false;
         }
@@ -2893,7 +2901,7 @@ impl UiState {
             &computer, asid,
         ));
         if let Some(i) = self.tile_of_on(&computer, asid) {
-            if i != self.focus {
+            if i != self.focus || self.tiles[i].dock_key.is_some() {
                 self.focus_tile(i);
                 return;
             }
@@ -3502,6 +3510,9 @@ impl UiState {
             Slot::Start => self.start_draft.text.clone(),
             Slot::Session => self.draft.text.clone(),
         };
+        if slot == Slot::Session {
+            self.persist_shared_draft(&key, &text);
+        }
         let stored = self.cfg.general.drafts.get(&key).map_or("", String::as_str);
         if stored != text {
             self.edit(ConfigEdit::Draft { key, text });
@@ -3510,6 +3521,7 @@ impl UiState {
 
     /// Put the remembered draft of `asid` in the session composer.
     fn load_draft_on(&mut self, computer: &str, asid: &str) {
+        self.track_shared_draft(computer, asid);
         let text = self
             .cfg
             .general
@@ -3517,6 +3529,13 @@ impl UiState {
             .get(&self.session_draft_key_on(computer, asid))
             .cloned()
             .unwrap_or_default();
+        let text = self
+            .cfg
+            .general
+            .shared_drafts
+            .get(&self.session_draft_key_on(computer, asid))
+            .map(|d| d.text().to_owned())
+            .unwrap_or(text);
         self.draft = TextEdit::new(text).rich();
         if !self.term.sink.focused {
             self.draft.focused = true;
@@ -4789,6 +4808,7 @@ impl UiState {
     /// Render the tile workspace, including a standalone plugin or terminal window.
     pub fn in_split(&self) -> bool {
         self.tiles.len() >= 2
+            || self.tiles.iter().any(|tile| tile.dock_key.is_some())
             || self.tiles.first().is_some_and(|tile| {
                 matches!(
                     tile.content,
@@ -4888,6 +4908,12 @@ impl UiState {
             self.mode = Mode::Session;
             composer::restore_attachments(self);
             return;
+        }
+        if let Some(id) = self.tiles[i].dock_key.clone() {
+            if self.selected_dock_tab() != Some(id.as_str()) {
+                self.open_plugin_drawer(&id);
+                return;
+            }
         }
         if i == self.focus {
             self.mode = Mode::Session;
@@ -5096,14 +5122,22 @@ impl UiState {
                 return;
             }
         };
+        self.track_shared_draft(&computer, asid);
         self.tiles[at].set_session_on(&computer, asid);
         self.tiles[at].slot = SessionSlot {
             draft: TextEdit::new(
                 self.cfg
                     .general
-                    .drafts
+                    .shared_drafts
                     .get(&self.session_draft_key_on(&computer, asid))
-                    .cloned()
+                    .map(|memory| memory.text().to_owned())
+                    .or_else(|| {
+                        self.cfg
+                            .general
+                            .drafts
+                            .get(&self.session_draft_key_on(&computer, asid))
+                            .cloned()
+                    })
                     .unwrap_or_default(),
             )
             .rich(),
@@ -5329,6 +5363,7 @@ impl UiState {
             self.zoomed_tile = None;
             return;
         }
+        self.undock_tile(i);
         if self.zoomed_tile == Some(i) {
             self.zoomed_tile = None;
         } else {
@@ -5347,6 +5382,7 @@ impl UiState {
         if !self.in_split() || i >= self.tiles.len() {
             return;
         }
+        self.undock_tile(i);
         let grid = self.tile_grid;
         let next = !self.tiles[i].popped;
         // Ensure at least one tile remains un-popped in the background.
@@ -5448,6 +5484,7 @@ impl UiState {
         if i >= self.tiles.len() {
             return;
         }
+        self.undock_tile(i);
         self.tile_card_drag = None;
         if let Some(z) = self.zoomed_tile {
             if z == i {
@@ -5534,7 +5571,7 @@ impl UiState {
                 self.edit(ConfigEdit::Draft { key, text });
             }
         }
-        if self.tiles.len() <= 1 {
+        if self.tiles.len() <= 1 && !self.tiles.iter().any(|tile| tile.dock_key.is_some()) {
             self.zoomed_tile = None;
             let last_comp = (!self.tiles.is_empty()).then(|| self.tile_computer(0));
             let last_tile = self.tiles.pop();
@@ -6437,6 +6474,11 @@ impl UiState {
                         }
                     }
                 }
+                Update::SessionDraft {
+                    key,
+                    written,
+                    result,
+                } => self.on_shared_draft(key, written, result),
                 Update::Orchestration {
                     computer,
                     ticket,
@@ -6865,6 +6907,9 @@ impl UiState {
         let focused = selected && self.mode == Mode::Session;
         let first_read = !self.timelines.contains_key(&asid);
         self.merge_sessions_on(&computer, vec![snapshot.info.clone()]);
+        if selected || in_tile {
+            self.track_shared_draft(&computer, &asid);
+        }
         self.remember_timeline_lineage(&asid, &snapshot.timeline);
         let count = snapshot.timeline.len();
         let flat = self.cfg.general.flat_tool_calls;

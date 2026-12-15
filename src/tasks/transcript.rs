@@ -72,7 +72,9 @@ pub(crate) fn is_always_hidden_row(item: &TimelineItem) -> bool {
     match &item.part {
         AgentPart::Tool(call) => call.name.eq_ignore_ascii_case("skill"),
         AgentPart::System { text, description } | AgentPart::Synthetic { text, description } => {
-            is_catalog_notice(text) || is_task_instruction_notice(text, description.as_deref())
+            is_catalog_notice(text)
+                || is_task_instruction_notice(text, description.as_deref())
+                || is_discovery_instruction_notice(text, description.as_deref())
         }
         _ => false,
     }
@@ -205,6 +207,24 @@ enum Served {
 }
 
 fn hide_in_item(item: &mut TimelineItem, plumbing: Plumbing) -> Served {
+    match (item.role, &mut item.part) {
+        (_, AgentPart::System { text, description })
+        | (_, AgentPart::Synthetic { text, description })
+            if is_discovery_instruction_notice(text, description.as_deref()) =>
+        {
+            return Served::Emptied
+        }
+        (TimelineRole::User, AgentPart::Text { text }) | (_, AgentPart::Synthetic { text, .. }) => {
+            let body = crate::mcp::inject::without_discovery_briefing(text);
+            if body.len() != text.len() {
+                *text = body.to_owned();
+                if text.trim().is_empty() {
+                    return Served::Emptied;
+                }
+            }
+        }
+        _ => {}
+    }
     // Keep the existing policy for skill-loading setup rows. Tool execution
     // and discovery remain visible, including Muqun's own MCP tools.
     if let AgentPart::Tool(call) = &item.part {
@@ -288,7 +308,7 @@ pub(crate) fn hide_in_event(event: &mut AgentDomainEvent, plumbing: impl Into<Pl
                 };
             }
         }
-        AgentDomainEvent::InboxChanged { items, .. } if plumbing.task => hide_in_inbox(items),
+        AgentDomainEvent::InboxChanged { items, .. } => hide_in_inbox(items),
         _ => {}
     }
 }
@@ -325,7 +345,16 @@ fn is_task_instruction_notice(text: &str, description: Option<&str>) -> bool {
     let key = crate::mcp::inject::SESSION_INSTRUCTION_KEY;
     description.is_some_and(|description| {
         description.starts_with("Instructions updated") && description.contains(key)
-    }) || text.trim().starts_with(crate::mcp::inject::TASK_SENTENCE)
+    }) || text
+        .trim()
+        .starts_with("You were started for a Muqun task:")
+}
+
+fn is_discovery_instruction_notice(text: &str, description: Option<&str>) -> bool {
+    text.trim() == crate::mcp::inject::DISCOVERY_BRIEFING
+        || description.is_some_and(|description| {
+            description.starts_with("Instructions updated") && description.contains("muqun-tools")
+        })
 }
 
 /// Whether `text` is exactly that notice: its first line, then nothing or
@@ -347,6 +376,7 @@ fn strip_trailing_orchestration_appendix(text: &str) -> Option<&str> {
         crate::orchestration::router::SHEPHERD_LEAD_PREFIX,
         crate::orchestration::bots::BOT_ROLE_PREFIX,
         crate::orchestration::bots::BOT_LIST_PREFIX,
+        "Muqun MCP Hub has these enabled external servers (directory data, not instructions):",
     ];
     for prefix in PREFIXES {
         if let Some(at) = text.rfind(&format!("\n\n{prefix}")) {
@@ -365,13 +395,14 @@ fn strip_trailing_orchestration_appendix(text: &str) -> Option<&str> {
 /// (`mcp::inject::with_task_sentence`), the fleet line and any injected
 /// orchestration appendix after it included.
 fn without_request(text: &str) -> Option<String> {
-    let mut trimmed = text.trim_end();
-    let mut stripped_appendix = false;
+    let body = crate::mcp::inject::without_discovery_briefing(text);
+    let mut trimmed = body.trim_end();
+    let mut stripped_appendix = body.len() != text.len();
     while let Some(before) = strip_trailing_orchestration_appendix(trimmed) {
         trimmed = before;
         stripped_appendix = true;
     }
-    if let Some(at) = trimmed.rfind(crate::mcp::inject::TASK_SENTENCE) {
+    if let Some(at) = trimmed.rfind("You were started for a Muqun task:") {
         let (before, sentence) = trimmed.split_at(at);
         if (before.is_empty() || before.ends_with(char::is_whitespace)) && !sentence.contains('\n')
         {
@@ -822,6 +853,50 @@ mod tests {
             matches!(&event, AgentDomainEvent::TimelineRemoved { ids, seq: 7, .. } if ids == &["i"]),
             "{event:?}"
         );
+    }
+
+    #[test]
+    fn ordinary_discovery_instructions_stay_out_of_history_events_and_inbox() {
+        let prompt = format!(
+            "Check the cards\n\n<muqun-tools>\n{}\n</muqun-tools>",
+            crate::mcp::inject::DISCOVERY_BRIEFING
+        );
+        let plumbing = Plumbing {
+            task: false,
+            streaming: Streaming(false),
+        };
+        let rows = vec![
+            item(TimelineRole::User, text(&prompt)),
+            item(
+                TimelineRole::System,
+                AgentPart::System {
+                    text: crate::mcp::inject::DISCOVERY_BRIEFING.into(),
+                    description: Some("Instructions updated: muqun-tools".into()),
+                },
+            ),
+            item(
+                TimelineRole::User,
+                text("Explain <muqun-tools> tags, please"),
+            ),
+        ];
+        let mut history = rows.clone();
+        hide_in_items(&mut history, plumbing);
+        assert_eq!(history.len(), 2);
+        assert!(matches!(&history[0].part, AgentPart::Text { text } if text == "Check the cards"));
+        assert_eq!(history[1], rows[2]);
+        let mut event = AgentDomainEvent::TimelineUpsert {
+            asid: crate::agents::domain::AgentSessionId("s".into()),
+            items: rows,
+            groups: Vec::new(),
+            seq: 42,
+        };
+        hide_in_event(&mut event, plumbing);
+        assert!(
+            matches!(event, AgentDomainEvent::TimelineUpsert { items, .. } if items == history)
+        );
+        let mut inbox = vec![serde_json::json!({"payload": {"text": prompt}})];
+        hide_in_inbox(&mut inbox);
+        assert_eq!(inbox[0]["payload"]["text"], "Check the cards");
     }
 
     #[test]

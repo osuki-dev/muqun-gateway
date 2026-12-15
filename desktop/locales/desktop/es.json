@@ -1,4 +1,5 @@
 {
+  "Awaiting confirmation": "Pendiente de confirmación",
   "Preparing package…": "Preparando el paquete…",
   "Resolving package with Bun…": "Resolviendo el paquete con Bun…",
   "Validating plugin…": "Validando el complemento…",
@@ -1645,5 +1646,10 @@
   "Enable Beta": "Enable Beta",
   "Disable Beta": "Disable Beta",
   "Smart orchestration is currently in Beta and disabled by default. Enable it to orchestrate multi-agent planning, delegation, and independent review.": "Smart orchestration is currently in Beta and disabled by default. Enable it to orchestrate multi-agent planning, delegation, and independent review.",
-  "Starts on first use": "Comienza con el primer uso"
+  "Starts on first use": "Comienza con el primer uso",
+  "Another device changed this draft. Choose which version to keep.": "Otro dispositivo cambió el borrador. Se conservan ambas versiones hasta que elijas.",
+  "Keep my draft": "Conservar mi borrador",
+  "Use other draft": "Usar el otro borrador",
+  "Draft saved locally. Update Gateway to sync across devices.": "Borrador guardado en este dispositivo. Actualiza Gateway para sincronizar entre dispositivos.",
+  "Draft saved locally. Waiting to reconnect.": "Borrador guardado en este dispositivo. Se sincronizará al conectarse."
 }

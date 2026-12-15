@@ -56,17 +56,10 @@ pub(super) fn panel(s: &UiState, k: &Kit, run: &MaoRun) -> El {
             .a11y_hidden(),
         )
         .child(
-            text(tr_ref(language, "Work and checks"))
+            text(tr_ref(language, "Quality gates"))
                 .font(k.ty.small_medium)
                 .color(k.c.text_base),
         )
-        .children((!v2.items.is_empty()).then(|| {
-            let n = item_count(v2);
-            let unit = if n == 1 { "item" } else { "items" };
-            Badge::new(format!("{n} {}", tr(language, unit)))
-                .variant(BadgeVariant::Subtle)
-                .build(k)
-        }))
         .child(el().grow(1.0))
         .child(gate_chip(
             k,
@@ -89,24 +82,30 @@ pub(super) fn panel(s: &UiState, k: &Kit, run: &MaoRun) -> El {
         .child(header);
     if open {
         let mut body = col().w_full().px(12.0).pb(12.0).pt(2.0).gap(10.0);
-        if !v2.items.is_empty() {
-            let mut rows = col().w_full().gap(4.0);
-            for (idx, item) in v2.items.iter().enumerate() {
-                rows = rows.child(item_row(s, k, run, v2, idx, item, language));
-            }
-            if v2.items_truncated > 0 {
-                rows = rows.child(more_not_shown(k, v2.items_truncated, language));
-            }
-            body = body.child(section(k, tr_ref(language, "Who is doing what"), rows));
-        }
-        body = body.child(section(
-            k,
-            tr_ref(language, "Quality gates"),
-            gates_block(s, k, &v2.gates, language),
-        ));
+        body = body.child(gates_block(s, k, &v2.gates, language));
         panel = panel.child(body);
     }
     panel
+}
+
+pub(super) fn participants(s: &UiState, k: &Kit, run: &MaoRun) -> El {
+    let language = s.cfg.general.language;
+    let mut rows = col().key("mao-participants").w_full().gap(4.0);
+    for (idx, item) in run.v2.items.iter().enumerate() {
+        rows = rows.child(item_row(s, k, run, &run.v2, idx, item, language));
+    }
+    if run.v2.items_truncated > 0 {
+        rows = rows.child(more_not_shown(k, run.v2.items_truncated, language));
+    }
+    section(
+        k,
+        &format!(
+            "{} ({})",
+            tr_ref(language, "Participants"),
+            item_count(&run.v2)
+        ),
+        rows,
+    )
 }
 
 /// Items in the run, counting those the parse left out.
@@ -231,7 +230,7 @@ const LONG: usize = 400;
 
 /// Roles, states, kinds and gate statuses the Desktop knows are translated;
 /// anything else gets one neutral word, never the raw text.
-fn word(language: Language, raw: &str) -> String {
+pub(super) fn word(language: Language, raw: &str) -> String {
     let english = match raw {
         "lead" => "Lead",
         "bot" => return "Bot".into(),
@@ -262,7 +261,7 @@ fn word(language: Language, raw: &str) -> String {
         "waiting" => "Waiting",
         "dispatching" => "Starting",
         // The task list's word for a turn that ended without confirmation.
-        "idle_unconfirmed" => "Paused",
+        "idle_unconfirmed" => "Awaiting confirmation",
         _ => "Other",
     };
     tr(language, english)
@@ -349,7 +348,17 @@ fn item_row(
     item: &MaoItem,
     language: Language,
 ) -> El {
-    let mut title = word(language, &item.role);
+    let mut title = word(
+        language,
+        if item.role == "review" {
+            "bot"
+        } else {
+            &item.role
+        },
+    );
+    if item.spec.purpose == "review" || item.role == "review" {
+        title.push_str(&format!(" · {}", tr_ref(language, "Review")));
+    }
     if let Some(agent) = item.agent.as_ref().filter(|a| !a.agent.is_empty()) {
         title = format!(
             "{title} · {}",
@@ -361,9 +370,12 @@ fn item_row(
             )
         );
     }
-    if !item.title.trim().is_empty() {
-        title = format!("{title} · {}", label(&item.title, LONG));
+    let sub = run.subtasks.iter().find(|sub| sub.task_id == item.task_id);
+    let task_title = sub.map(|sub| sub.title.as_str()).unwrap_or(&item.title);
+    if item.role != "lead" && !task_title.trim().is_empty() {
+        title = format!("{title} · {}", label(task_title, SHORT));
     }
+    let detailed = details_expanded(s, run);
 
     // A settled item shows the task's end state, which may be a failure.
     let status = match item.status.kind.as_str() {
@@ -383,6 +395,13 @@ fn item_row(
         }
         _ => word(language, status),
     }];
+    if let Some(verdict) = item.result.as_ref().and_then(|r| r.review.as_ref()) {
+        facts.push(format!(
+            "{} · {}",
+            word(language, &verdict.outcome),
+            label(&verdict.summary, LONG)
+        ));
+    }
     if item.attempt > 1 {
         facts.push(format!("{} {}", tr_ref(language, "Attempt"), item.attempt));
     }
@@ -405,7 +424,7 @@ fn item_row(
     {
         let command = label(&run.command, SHORT);
         facts.push(match run.exit_code {
-            Some(0) => format!("{} {command}", tr_ref(language, "Verified")),
+            Some(0) => format!("{}: {command}", tr_ref(language, "Passed")),
             Some(code) => format!("{} {} ({code})", tr_ref(language, "Verify failed"), command),
             None => format!("{} {command}", tr_ref(language, "Verification")),
         });
@@ -432,7 +451,7 @@ fn item_row(
 
     // Takeover history: when there was more than one attempt, every attempt
     // with its agent and how it ended (the live one reads "Current").
-    if item.attempts.len() > 1 {
+    if detailed && item.attempts.len() > 1 {
         for a in item.attempts.iter().take(ROWS_PER_ITEM) {
             let who = a
                 .agent
@@ -467,7 +486,11 @@ fn item_row(
             lines = lines.child(more_not_shown(k, more, language));
         }
     }
-    if let Some(wt) = item.worktree.as_ref().filter(|w| !w.branch.is_empty()) {
+    if let Some(wt) = item
+        .worktree
+        .as_ref()
+        .filter(|w| detailed && !w.branch.is_empty())
+    {
         let merge = item
             .merge
             .as_ref()
@@ -483,7 +506,11 @@ fn item_row(
             ),
         ));
     }
-    if let Some(m) = item.merge.as_ref().filter(|m| !m.files.is_empty()) {
+    if let Some(m) = item
+        .merge
+        .as_ref()
+        .filter(|m| detailed && !m.files.is_empty())
+    {
         let color = if m.kind == "conflict" {
             k.c.danger.fg
         } else {
@@ -509,36 +536,7 @@ fn item_row(
         .as_ref()
         .filter(|a| !a.agent.is_empty())
         .map(|a| agents::mark(&a.agent, 12.0, s.dark));
-    let open = openable_session(s, run, item.asid.as_deref()).map(|(computer, target)| {
-        let parent = (!run.coder_asid.is_empty()
-            && !run.coder_asid.starts_with("new-")
-            && run.coder_asid != target)
-            .then(|| run.coder_asid.clone());
-        let agent = item.agent.as_ref().map(|a| a.agent.clone());
-        Button::new(tr_ref(language, "Open"))
-            .variant(ButtonVariant::GhostMuted)
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut UiState| {
-                // The detail sheet shows the current computer's sessions only;
-                // a run elsewhere opens on its own computer.
-                if s.current_computer() != computer {
-                    s.open_session_on(&computer, &target);
-                    return;
-                }
-                s.remember_subagent_context_with_agent(
-                    &target,
-                    parent.as_deref(),
-                    agent.as_deref(),
-                );
-                match &parent {
-                    Some(p) => s.open_detail(p, &target),
-                    None => s.open_session_on(&computer, &target),
-                }
-            })
-            .build(k)
-            .key(format!("mao-item-open-{idx}"))
-    });
-    row()
+    let mut item_row = row()
         .key(format!("mao-item-{idx}"))
         .w_full()
         .px(10.0)
@@ -553,17 +551,32 @@ fn item_row(
                 .fill(status_color(k, status)),
         )
         .children(mark)
-        .child(lines)
-        .children(open)
+        .child(lines);
+    if let Some((computer, target)) = openable_session(s, run, item.asid.as_deref()) {
+        let parent = (!run.coder_asid.is_empty()
+            && !run.coder_asid.starts_with("new-")
+            && run.coder_asid != target)
+            .then(|| run.coder_asid.clone());
+        let agent = item.agent.as_ref().map(|a| a.agent.clone());
+        item_row = item_row.on_press(move |s: &mut UiState| {
+            // The detail sheet shows the current computer's sessions only;
+            // a run elsewhere opens on its own computer.
+            if s.current_computer() != computer {
+                s.open_session_on(&computer, &target);
+                return;
+            }
+            s.remember_subagent_context_with_agent(&target, parent.as_deref(), agent.as_deref());
+            match &parent {
+                Some(p) => s.open_detail(p, &target),
+                None => s.open_session_on(&computer, &target),
+            }
+        });
+    }
+    item_row
 }
 
 fn gates_block(s: &UiState, k: &Kit, gates: &MaoGates, language: Language) -> El {
-    let mut verification = col().w_full().gap(2.0).child(gate_chip(
-        k,
-        tr_ref(language, "Verification"),
-        &gates.verification,
-        language,
-    ));
+    let mut verification = col().w_full().gap(2.0);
     // Older runs were cut first, so these are the newest final-gate runs.
     for run in gates.runs.iter().filter(|r| r.item.is_none()) {
         let exit = run
@@ -586,12 +599,7 @@ fn gates_block(s: &UiState, k: &Kit, gates: &MaoGates, language: Language) -> El
         verification = verification.child(more_not_shown(k, gates.runs_truncated, language));
     }
 
-    let mut review = col().w_full().gap(2.0).child(gate_chip(
-        k,
-        tr_ref(language, "Review"),
-        &gates.review,
-        language,
-    ));
+    let mut review = col().w_full().gap(2.0);
     if let Some(r) = gates.reviewer.as_ref().filter(|r| !r.agent.is_empty()) {
         review = review.child(caption(
             k,

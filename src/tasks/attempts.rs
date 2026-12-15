@@ -441,8 +441,16 @@ impl TaskService {
                 ),
             )
             .await;
-            if !matches!(prepared, Ok(Ok(_))) {
-                tracing::debug!("the shared agent service was not prepared for an attempt");
+            match prepared {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => return start.fail(TaskError::from(error)).await,
+                Err(_) => {
+                    return start
+                        .fail(TaskError::from(AgentError::NotAvailable(
+                            "Muqun MCP tools did not become ready before task dispatch".into(),
+                        )))
+                        .await
+                }
             }
         }
         // The attempts it replaces end now, whether or not their interrupt
@@ -1954,10 +1962,22 @@ impl TaskService {
             asid: asid.0.clone(),
         };
         let extra_clean = extra_instruction.map(str::trim).filter(|s| !s.is_empty());
+        let hub_hint = if scoped {
+            None
+        } else {
+            let caller = if task.origin == super::domain::TaskOrigin::Peer
+                || task.requester_server_id.is_some()
+            {
+                crate::mcp::hub::CallerScope::RemoteOrRestricted
+            } else {
+                crate::mcp::hub::CallerScope::LocalTask
+            };
+            state.mcp_hub.discovery_hint(caller)
+        };
         // The task's sentence for this session only, outside its
         // conversation, where the agent takes one; removed when the task
         // ends (`driver::spawn_instruction_cleanup`).
-        let mut unannounced = None;
+        let unannounced = None;
         // An agent without that channel reads it at the end of the goal.
         let mut prompt_sentence = None;
         let reuse_briefed_session = existing && self.is_task_session(&asid.0).await;
@@ -1972,6 +1992,10 @@ impl TaskService {
             } else {
                 let fleet = fleet_line(state, task).await;
                 let mut sentence = crate::mcp::inject::task_sentence(fleet.as_deref());
+                if let Some(hint) = &hub_hint {
+                    sentence.push_str("\n\n");
+                    sentence.push_str(hint);
+                }
                 if let Some(extra) = extra_clean {
                     sentence.push_str("\n\n");
                     sentence.push_str(extra);
@@ -1986,6 +2010,10 @@ impl TaskService {
             self.mark_task_session(&asid.0);
             let fleet = fleet_line(state, task).await;
             let mut instruction = crate::mcp::inject::task_sentence(fleet.as_deref());
+            if let Some(hint) = &hub_hint {
+                instruction.push_str("\n\n");
+                instruction.push_str(hint);
+            }
             if let Some(extra) = extra_clean {
                 instruction.push_str("\n\n");
                 instruction.push_str(extra);
@@ -2001,25 +2029,26 @@ impl TaskService {
             {
                 Ok(true) => {}
                 Ok(false) => {
-                    if let Some(extra) = extra_clean {
-                        prompt_sentence = Some(extra.to_string());
-                    }
-                    unannounced = Some(
-                        "the agent took no per-session instruction for this session; it is \
-                         not told to report the task's end"
-                            .to_owned(),
-                    )
+                    prompt_sentence = Some(instruction);
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "the task's session instruction was not set");
-                    if let Some(extra) = extra_clean {
-                        prompt_sentence = Some(extra.to_string());
-                    }
-                    unannounced = Some(
-                        "the task's session instruction was not set; it may end paused".to_owned(),
-                    )
+                    tracing::warn!(%error, "task instruction channel unavailable; using first-prompt briefing");
+                    prompt_sentence = Some(instruction);
                 }
             }
+        } else if crate::mcp::inject::enabled(&state.config) {
+            self.mark_task_session(&asid.0);
+            let fleet = fleet_line(state, task).await;
+            let mut instruction = crate::mcp::inject::task_sentence(fleet.as_deref());
+            if let Some(hint) = &hub_hint {
+                instruction.push_str("\n\n");
+                instruction.push_str(hint);
+            }
+            if let Some(extra) = extra_clean {
+                instruction.push_str("\n\n");
+                instruction.push_str(extra);
+            }
+            prompt_sentence = Some(instruction);
         } else if let Some(extra) = extra_clean {
             prompt_sentence = Some(extra.to_string());
         }

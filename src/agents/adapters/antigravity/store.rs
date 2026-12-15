@@ -115,7 +115,7 @@ pub(super) fn list_at(
         // title stops before it.
         let title = if title.trim().is_empty() {
             preview
-                .split(crate::mcp::inject::TASK_SENTENCE)
+                .split("You were started for a Muqun task:")
                 .next()
                 .unwrap_or_default()
                 .to_owned()

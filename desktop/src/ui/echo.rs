@@ -228,6 +228,14 @@ impl UiState {
         staged: &[crate::model::compose::StagedFile],
         delivery: Option<BusyDelivery>,
     ) {
+        let submitted = if self.selected.as_deref() == Some(asid) && !self.draft.text.is_empty() {
+            self.draft.text.clone()
+        } else {
+            text.clone()
+        };
+        if self.pending_submit != Some((token, super::Slot::Start)) {
+            self.remember_shared_submission(asid, token, submitted);
+        }
         let rows = self
             .timelines
             .get(asid)
@@ -260,6 +268,7 @@ impl UiState {
         if !self.echo_tokens.remove(&token) {
             return false;
         }
+        self.finish_shared_submission(token, ok);
         for echoes in self.echoes.values_mut() {
             if let Some(index) = echoes.iter().position(|e| e.token == token) {
                 let echo = &mut echoes[index];
@@ -280,6 +289,7 @@ impl UiState {
     /// succeeds (the source session renders the authoritative handoff card, and
     /// the prompt belongs to the target session).
     pub fn drop_handoff_echo(&mut self, token: u64) {
+        self.finish_shared_submission(token, true);
         self.pending_submit.take_if(|(p, _)| *p == token);
         for data in self.computer_data.values_mut() {
             data.pending_submit.take_if(|(p, _)| *p == token);
@@ -427,6 +437,7 @@ impl UiState {
         let delivery = (busy && explicit_queue).then(|| BusyDelivery::Queue.wire());
         echo.at = Instant::now();
         let (text, files) = (echo.text.clone(), echo.files.clone());
+        self.remember_shared_submission(asid, next, text.clone());
         self.echo_rev += 1;
         // A Shepherd message goes back through its gateway, which may have
         // taken it already.
@@ -664,6 +675,37 @@ mod tests {
     }
 
     #[test]
+    fn a_legacy_requirement_replaces_its_local_echo_once() {
+        let mut echoes = vec![Echo::new(
+            1,
+            "Review the changes".into(),
+            vec![],
+            vec![],
+            None,
+            &[],
+        )];
+        let mut rows = [user(
+            "delivered",
+            "New requirement from the person:\n\nReview the changes",
+        )];
+        assert!(reconcile(
+            "s",
+            &mut echoes,
+            &mut rows,
+            &mut HashMap::new(),
+            |_| false
+        ));
+        assert!(echoes.is_empty());
+        assert!(!reconcile(
+            "s",
+            &mut echoes,
+            &mut rows,
+            &mut HashMap::new(),
+            |_| false
+        ));
+    }
+
+    #[test]
     fn canonical_upload_url_replaces_only_its_own_image_echo() {
         let sent = |token, path: &str| {
             Echo::new(
@@ -840,6 +882,67 @@ mod tests {
         assert!(s.echo_submitted(1, true));
         assert_eq!(s.timelines[id].blocks.len(), 1);
         assert!(s.echoes_of(id).is_empty());
+    }
+
+    #[test]
+    fn shared_draft_receipt_survives_echo_reconciliation_and_preserves_new_typing() {
+        for next in [None, Some("next thought")] {
+            let (tx, _rx) = crate::model::commands::channel();
+            let mut s = UiState::new(tx);
+            s.selected = Some("live".into());
+            let key = s.session_draft_key("live");
+            let mut memory = crate::model::draft::DraftMemory::default();
+            memory.edit("ship it".into());
+            s.cfg.general.shared_drafts.insert(key.clone(), memory);
+            s.echo_sent("live", 1, "ship it".into(), &[], None);
+            s.timelines
+                .entry("live".into())
+                .or_default()
+                .upsert(vec![user("accepted", "ship it")]);
+            s.echo_rows("live");
+            assert!(s.echoes_of("live").is_empty());
+            if let Some(next) = next {
+                s.persist_shared_draft(&key, next);
+            }
+            s.on_composer(crate::model::compose::ComposerUpdate::Submitted { token: 1, ok: true });
+            assert_eq!(s.cfg.general.shared_drafts[&key].text(), next.unwrap_or(""));
+        }
+    }
+
+    #[test]
+    fn older_receipt_cannot_clear_a_newer_failed_submission_during_navigation() {
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.selected = Some("live".into());
+        let key = s.session_draft_key("live");
+        s.persist_shared_draft(&key, "first");
+        s.echo_sent("live", 1, "first".into(), &[], None);
+        s.shared_draft_edited();
+        s.persist_shared_draft(&key, "second");
+        s.echo_sent("live", 2, "second".into(), &[], None);
+        assert!(s.echo_submitted(1, true));
+        s.persist_shared_draft(&key, "");
+        assert!(s.echo_submitted(2, false));
+        s.persist_shared_draft(&key, "");
+        assert_eq!(s.cfg.general.shared_drafts[&key].text(), "second");
+    }
+
+    #[test]
+    fn failed_send_does_not_prevent_deleting_a_later_shared_draft() {
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.selected = Some("live".into());
+        let key = s.session_draft_key("live");
+        s.persist_shared_draft(&key, "failed text");
+        s.echo_sent("live", 1, "failed text".into(), &[], None);
+        assert!(s.echo_submitted(1, false));
+        // Navigation persists the optimistically empty editor, not a user edit.
+        s.persist_shared_draft(&key, "");
+        assert_eq!(s.cfg.general.shared_drafts[&key].text(), "failed text");
+        s.shared_draft_edited();
+        s.persist_shared_draft(&key, "new text");
+        s.persist_shared_draft(&key, "");
+        assert_eq!(s.cfg.general.shared_drafts[&key].text(), "");
     }
 
     #[test]

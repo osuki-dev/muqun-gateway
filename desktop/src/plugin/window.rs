@@ -76,7 +76,7 @@ fn sanitize_window_title(raw: &str) -> String {
 /// Shared leading slot of the right dock header. Each shell is a tab of its own.
 pub(crate) fn dock_tabs(s: &crate::ui::UiState, k: &rune_kit::Kit) -> Option<El> {
     use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant};
-    if s.dock_tabs.len() < 2 && s.selected_dock_tab() != Some(super::browser::ID) {
+    if s.dock_tabs.is_empty() {
         return None;
     }
     let mut tabs = row().gap(4.0).center_y();
@@ -89,18 +89,26 @@ pub(crate) fn dock_tabs(s: &crate::ui::UiState, k: &rune_kit::Kit) -> Option<El>
             tabs = tabs.child(crate::ui::terminal_panel::shell_tabs(s, k, true));
             continue;
         }
-        let Some(plugin) = s.plugins.get_enabled(id, &s.cfg.plugins_disabled) else {
+        let raw_title = if let Some(i) = s.docked_tile_index(id) {
+            s.tiles[i]
+                .asid
+                .as_deref()
+                .and_then(|asid| s.session_on_computer(&s.tile_computer(i), asid))
+                .map(crate::ui::title_of)
+                .unwrap_or_else(|| s.tiles[i].asid.clone().unwrap_or_default())
+        } else if let Some(plugin) = s.plugins.get_enabled(id, &s.cfg.plugins_disabled) {
+            plugin
+                .window_title(s)
+                .unwrap_or_else(|| plugin.title(s.cfg.general.language))
+        } else {
             continue;
         };
         let active = s.selected_dock_tab() == Some(id.as_str());
-        let raw_title = plugin
-            .window_title(s)
-            .unwrap_or_else(|| plugin.title(s.cfg.general.language));
         let title = sanitize_window_title(&raw_title);
         let select_id = id.clone();
         let close_id = id.clone();
         let close = crate::ui::copy::tr_ref(s.cfg.general.language, "Close tab");
-        let select = Button::new(title.clone())
+        let mut select = Button::new(title.clone())
             .variant(if active {
                 ButtonVariant::Outline
             } else {
@@ -110,6 +118,14 @@ pub(crate) fn dock_tabs(s: &crate::ui::UiState, k: &rune_kit::Kit) -> Option<El>
             .on_press(move |s: &mut crate::ui::UiState| s.open_plugin_drawer(&select_id))
             .build(k)
             .key(format!("dock-tab-{id}"));
+        if s.docked_tile_index(id).is_some() {
+            let drag_id = id.clone();
+            select = select.cursor(rune::Cursor::Grab).on_drag(
+                move |s: &mut crate::ui::UiState, drag: &mut rune::Drag, _: &mut rune::Tx| {
+                    s.drag_docked_session(&drag_id, drag)
+                },
+            );
+        }
         let dismiss = IconButton::new(k.glyph.close)
             .label(format!("{close} · {title}"))
             .help(close)

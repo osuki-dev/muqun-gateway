@@ -59,6 +59,7 @@ Use this playbook before launching commands or sub-tasks on this computer or lin
 
 ## 3. Delegate to an agent only when reasoning/editing is needed
 - Use `tasks.delegate` when the target machine needs an autonomous coding agent to explore, edit code, iterate on failures, or synthesize findings. It starts an agent session there; on a linked computer only agents that give each session its own credential take the goal (Claude Code, Cursor, Antigravity, Copilot, Qoder, FX).
+- For read-only code or acceptance review, pass `purpose: \"review\"` and omit agent/model overrides. Review tasks use the configured Shepherd pool, not the coding Bot pool. Act on each completed Bot's result immediately; do not wait for all siblings to begin verification and review.
 
 ## 4. Keep long-running processes in a Terminal
 - Anything that must keep running -- a dev server, a file watcher, a daemon, a long build -- goes through `exec.run` with a `name`, never into the background of your own shell tool (`&`, `nohup`, a backgrounded tool call). Muqun Gateway stops those when it restarts or updates; an `exec.run` Terminal keeps running.
@@ -71,26 +72,26 @@ Use this playbook before launching commands or sub-tasks on this computer or lin
     },
     BuiltinSkill {
         name: "parallel-tasks",
-        title: "Muqun Parallel Fan-Out, Barrier Wakeup & Warm Reuse",
-        description: "Run independent sub-tasks in parallel with barrier_group single-wakeup fan-in, batch tasks.wait, and reuse_task_id.",
+        title: "Muqun Parallel Fan-Out, Result Notices & Warm Reuse",
+        description: "Run independent sub-tasks in parallel with barrier_group result coalescing, batch tasks.wait, and reuse_task_id.",
         body: "\
 ---
 name: parallel-tasks
-description: Run independent sub-tasks in parallel with barrier_group single-wakeup fan-in, batch tasks.wait, and reuse_task_id.
+description: Run independent sub-tasks in parallel with barrier_group result coalescing, batch tasks.wait, and reuse_task_id.
 ---
 
-# Muqun Parallel Fan-Out, Barrier Wakeup & Warm Reuse
+# Muqun Parallel Fan-Out, Result Notices & Warm Reuse
 
 Minimize turns, cold-start latency, and polling tokens when coordinating multiple sub-tasks.
 
 ## 1. Long parallel fan-out: use `barrier_group` and end your turn
 - When delegating 2+ independent tasks that will take more than ~30 seconds, pass the **same** `barrier_group` string (e.g. `\"verify-pr-42\"`) on every `tasks.delegate` call, then end your turn.
-- Muqun holds individual completion notices until every task in that `barrier_group` settles, then wakes you **once** with a consolidated summary of all results.
+- Muqun wakes you when a child finishes and your turn is over. Results already available in the same `barrier_group` are combined into one notice; running siblings never delay completed results.
 - If a child enters `waiting` (needs an answer), it surfaces immediately without deadlocking the batch.
 
 ## 2. Short parallel jobs (<= 45 s): use batch `tasks.wait`
 - For quick jobs expected to finish within 45 seconds, call `tasks.wait(task_ids=[...], wait_for=\"all\" | \"any\")` once instead of polling tasks one by one.
-- Do **not** repeatedly loop `tasks.wait` for multi-minute jobs; end your turn and let Muqun wake you when the barrier settles.
+- Do **not** repeatedly loop `tasks.wait` for multi-minute jobs; end your turn and let Muqun wake you as results become available.
 
 ## 3. Reuse warm child sessions
 - When iterating with a local child agent you already created (e.g. fixing review findings or running follow-up edits), pass `reuse_task_id` to `tasks.delegate` to continue that warm session instead of paying a cold start.

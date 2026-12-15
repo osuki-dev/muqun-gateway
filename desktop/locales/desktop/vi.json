@@ -1,4 +1,5 @@
 {
+  "Awaiting confirmation": "Chờ xác nhận",
   "Preparing package…": "Đang chuẩn bị gói…",
   "Resolving package with Bun…": "Bun đang xử lý gói…",
   "Validating plugin…": "Đang xác thực tiện ích…",
@@ -1645,5 +1646,10 @@
   "Enable Beta": "Enable Beta",
   "Disable Beta": "Disable Beta",
   "Smart orchestration is currently in Beta and disabled by default. Enable it to orchestrate multi-agent planning, delegation, and independent review.": "Smart orchestration is currently in Beta and disabled by default. Enable it to orchestrate multi-agent planning, delegation, and independent review.",
-  "Starts on first use": "Bắt đầu tính từ lần dùng đầu"
+  "Starts on first use": "Bắt đầu tính từ lần dùng đầu",
+  "Another device changed this draft. Choose which version to keep.": "Thiết bị khác đã sửa bản nháp. Cả hai phiên bản được giữ lại cho đến khi bạn chọn.",
+  "Keep my draft": "Giữ bản nháp của tôi",
+  "Use other draft": "Dùng bản nháp khác",
+  "Draft saved locally. Update Gateway to sync across devices.": "Bản nháp đã lưu trên thiết bị này. Cập nhật Gateway để đồng bộ giữa các thiết bị.",
+  "Draft saved locally. Waiting to reconnect.": "Bản nháp đã lưu trên thiết bị này. Sẽ đồng bộ khi kết nối."
 }

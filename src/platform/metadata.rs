@@ -52,6 +52,8 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     crate::orchestration::SESSION_SWITCH_CAPABILITY,
     crate::orchestration::CONTROL_V2_CAPABILITY,
     crate::orchestration::ITEMS_CAPABILITY,
+    "agent_orchestration_review_tasks_v1",
+    "agent_session_drafts_v1",
     "task_send_v1",
     "agent_catalog",
     // `visibility`/`picker` on discovery agents and

@@ -589,6 +589,9 @@ impl ExecRunArgs {
 pub(crate) struct DelegateArgs {
     /// What the agent should do, in plain language.
     pub goal: String,
+    /// "work" (default) or "review". Always use "review" for code review or acceptance review: the Gateway selects from the Shepherd pool, never the coding Bot pool. Omit agent_id/model to use the configured priority.
+    #[serde(default)]
+    pub purpose: crate::orchestration::kernel::types::WorkPurpose,
     /// Absolute project directory on this computer (any existing one).
     #[serde(default)]
     pub cwd: Option<String>,
@@ -613,7 +616,7 @@ pub(crate) struct DelegateArgs {
     /// Optional task_id of a previous completed/idle sub-task you created: sends this goal as a follow-up in that same warm agent session instead of cold-starting a new session.
     #[serde(default)]
     pub reuse_task_id: Option<String>,
-    /// Optional parallel barrier group key (<=128 chars): when delegating multiple async sub-tasks, Muqun holds individual notices until every task in the group settles and wakes you once with a combined summary.
+    /// Optional parallel group key (<=128 chars): Muqun combines available results into one notice when you are idle. Each finished task is reported without waiting for running siblings.
     #[serde(default)]
     pub barrier_group: Option<String>,
     /// Task ids of earlier delegations this work waits for (up to 32). Not available yet: a non-empty list is refused.
@@ -769,13 +772,18 @@ impl DelegateArgs {
             ));
         }
         Ok(WorkSpec {
+            purpose: self.purpose,
             depends_on,
             scope,
             verify,
-            tier: self.tier.map(|tier| match tier {
-                TierArg::Fast => Tier::Fast,
-                TierArg::Strong => Tier::Strong,
-            }),
+            tier: if self.purpose == crate::orchestration::kernel::types::WorkPurpose::Review {
+                Some(Tier::Strong)
+            } else {
+                self.tier.map(|tier| match tier {
+                    TierArg::Fast => Tier::Fast,
+                    TierArg::Strong => Tier::Strong,
+                })
+            },
             acceptance,
             isolation,
         })
@@ -815,7 +823,11 @@ impl DelegateArgs {
             computer_ids: Vec::new(),
             delivery: None,
             spec: None,
-            goal: self.goal,
+            goal: if self.purpose == crate::orchestration::kernel::types::WorkPurpose::Review {
+                format!("{}\n\nRead-only review: inspect the changes and run relevant verification. Do not edit implementation files. Report findings and verification evidence to the Lead; return fixes to the original coding Bot.", self.goal)
+            } else {
+                self.goal
+            },
             cwd,
             agent_id: self.agent_id,
             mode: self.mode,
@@ -1135,6 +1147,7 @@ pub(crate) struct MuqunMcp {
     /// The computers the task's agent may hand work to ([`fleet_line`]),
     /// told in its instructions.
     fleet: Option<String>,
+    discovery: Option<String>,
     /// Whether `tools/list`, `get_tool`, and instructions expose underscore
     /// tool names (`exec_run`, `fleet_list`, …) for strict hosts like
     /// Antigravity whose tool-name validator forbids dots. `tools/call`
@@ -1268,6 +1281,7 @@ impl MuqunMcp {
             session,
             in_task: false,
             fleet: None,
+            discovery: None,
             underscore_tool_names,
             scope,
             tool_router,
@@ -1277,6 +1291,11 @@ impl MuqunMcp {
     #[cfg(test)]
     pub(crate) fn new(state: AppState, session: AssistantSession) -> Self {
         Self::serving(state, session, super::run_tokens::ToolScope::All)
+    }
+
+    pub(crate) fn discovery(mut self, hint: Option<String>) -> Self {
+        self.discovery = hint;
+        self
     }
 
     /// Whether this caller may call (and see) the tool `name` (canonical).
@@ -1392,18 +1411,22 @@ impl MuqunMcp {
         let (Some(run_id), Some(asid)) = (run_id, asid) else {
             return;
         };
-        if by.parent.is_some() || caller.is_some() {
+        if by.parent.is_some() {
             return;
         }
         let Some((lead, agent_id)) = admission::lead_in_session(&self.state, run_id, asid).await
         else {
             return;
         };
-        by.parent = Some(lead);
-        *caller = Some(crate::tasks::domain::NoticeTarget::Session {
+        let target = crate::tasks::domain::NoticeTarget::Session {
             agent_id,
             asid: asid.to_owned(),
-        });
+        };
+        if caller.as_ref().is_some_and(|existing| existing != &target) {
+            return;
+        }
+        by.parent = Some(lead);
+        *caller = Some(target);
     }
 
     /// File the new task `id` under run `run_id`. The task has started by
@@ -1811,7 +1834,7 @@ impl MuqunMcp {
 
     #[tool(
         name = "tasks.delegate",
-        description = "Delegate a goal to a coding agent session on this computer or a linked machine (supports reuse_task_id for warm local sessions and barrier_group for single-wakeup parallel fan-out). Returns task_id; end your turn for long jobs. A session on a linked computer can only read and complete its own task there: it cannot run commands or hand work on through Muqun."
+        description = "Delegate a goal to a coding agent session on this computer or a linked machine (supports reuse_task_id for warm local sessions and barrier_group for coalesced parallel results). Returns task_id; end your turn for long jobs. A session on a linked computer can only read and complete its own task there: it cannot run commands or hand work on through Muqun."
     )]
     async fn tasks_delegate(
         &self,
@@ -2444,7 +2467,7 @@ impl MuqunMcp {
 
     #[tool(
         name = "tasks.complete",
-        description = "Report your active Muqun task finished (outcome \"done\") or blocked on the user (\"blocked\") with a one-line summary; add result (files changed, verification run, open issues, a review verdict) when you have one, and with \"blocked\" the question you need answered. Ignore if it returns task_not_found."
+        description = "Report your active Muqun task finished (outcome \"done\") or blocked on the user (\"blocked\") with a one-line summary; add result (files changed, verification run, open issues, a review verdict) when you have one, and with \"blocked\" the question you need answered. If task_not_found is returned, report a missing task binding to the Lead instead of retrying or looking for credentials."
     )]
     async fn tasks_complete(
         &self,
@@ -2469,8 +2492,9 @@ impl MuqunMcp {
         let Some(id) = own else {
             return Ok(fail(
                 "task_not_found",
-                "No open task of this session was found: this session is not working on a \
-                 Muqun task. Do not call tasks.complete again and print no marker.",
+                "No active Muqun task could be identified for this call. If you were assigned \
+                 a task, report the missing binding to your Lead; otherwise ignore the task protocol. \
+                 Do not retry, print a completion marker, read credentials, or call guessed HTTP endpoints.",
             ));
         };
         reply(
@@ -2776,11 +2800,20 @@ impl ServerHandler for MuqunMcp {
                     text
                 }
             } else {
-                instructions_for(
+                let mut text = instructions_for(
                     self.in_task,
                     self.fleet.as_deref(),
                     self.underscore_tool_names,
-                )
+                );
+                if let Some(hint) = &self.discovery {
+                    text.push_str("\n\n");
+                    text.push_str(&if self.underscore_tool_names {
+                        rewrite_tool_names_to_underscore(hint)
+                    } else {
+                        hint.clone()
+                    });
+                }
+                text
             })
     }
 
@@ -2973,7 +3006,7 @@ pub(crate) fn instructions_for(
 ) -> String {
     let about = "Muqun Gateway on this computer. Use fleet.describe for capabilities/peers, \
                  exec.run for commands/scripts (prefer over SSH), and tasks.delegate for \
-                 sub-tasks (use barrier_group for single-wakeup parallel fan-out; end your \
+                 sub-tasks (use barrier_group for coalesced parallel results; end your \
                  turn for long jobs). Anything that must keep running -- a dev server, a \
                  watcher, a daemon, a long build -- start with exec.run and a name (e.g. \
                  exec.run(cwd, command: \"npm run dev\", name: \"web\", ready: \"Local:\")), \
@@ -2983,12 +3016,15 @@ pub(crate) fn instructions_for(
                  and stop it with tasks.cancel(name). Use hub.search_tools and hub.call_tool to discover \
                  and invoke external MCP servers configured in Muqun's unified MCP Hub. \
                  Detailed playbooks are published as Skills over MCP (skill://muqun/... \
-                 or skills.read). Do not restate the completion protocol in a delegated goal.";
+                 or skills.read). Discover tools and use the returned schemas; never guess API routes, \
+                 read credential files, print tokens, or substitute admin/device credentials to work \
+                 around a missing tool or task_not_found. Report unavailable tools or lost task binding \
+                 to the Lead/user. Do not restate the completion protocol in a delegated goal.";
     let finish = "call tasks.complete with a one-line summary; when blocked on the user, \
                   call it with outcome \"blocked\" and the reason; fallback if unavailable: \
                   end with MUQUN_TASK_DONE: <summary> or MUQUN_TASK_BLOCKED: <reason>. \
-                  If tasks.complete answers task_not_found, ignore the task protocol and \
-                  print no marker.";
+                  If tasks.complete answers task_not_found, report the missing task binding \
+                  to the Lead and print no marker; do not retry or seek alternate credentials.";
     let text = if in_task {
         // First and imperative: a host may show this beside many other
         // instructions, and an agent that just stops leaves its task paused.
@@ -3003,7 +3039,8 @@ pub(crate) fn instructions_for(
         format!(
             "{about} If this session was started as a Muqun task -- tasks.read without a \
              task_id tells you -- then when the whole task is finished, {finish} If \
-             tasks.read says this session has no task, ignore the task protocol."
+             tasks.read cannot identify a task you were assigned, report that binding failure; \
+             an ordinary unassigned conversation can ignore the task protocol."
         )
     };
     if underscore_tool_names {
@@ -3014,8 +3051,9 @@ pub(crate) fn instructions_for(
 }
 
 /// What `tasks.read` without a task_id answers a session that has no task.
-const NO_TASK: &str = "This session has no Muqun task: ignore the task protocol -- do not call \
-     tasks.complete and print no marker.";
+const NO_TASK: &str = "No active Muqun task could be identified for this call. Ordinary conversations \
+    should ignore the task protocol. If you were assigned a task, report the missing binding to your Lead. \
+    Do not call tasks.complete, print a completion marker, read credentials, or guess HTTP endpoints.";
 
 /// The task the caller of `/mcp` was started for, if it was.
 async fn task_of(
@@ -4882,6 +4920,43 @@ for line in sys.stdin:
             assert!(error, "{body}");
             assert_eq!(body["error"], "bots_cannot_delegate", "{body}");
             assert_eq!(run_task_ids(&state, &run).await, vec![lead.0, bot.0]);
+        }
+
+        #[tokio::test]
+        async fn review_delegation_uses_shepherd_pool_and_refuses_a_coding_override() {
+            use crate::orchestration::kernel::types::WorkPurpose;
+            let state = test_state("admin", Vec::new());
+            attach(&state, &["opencode", "codex"]).await;
+            let lead = pane_task(&state, "%7").await;
+            let run = store_run(
+                &state,
+                Setup {
+                    lead_task: Some(&lead.0),
+                    lead_asid: None,
+                    agent_pool: vec![spec("opencode")],
+                    shepherd_pool: vec![spec("codex")],
+                    reviewer: None,
+                    phase: "coding",
+                    frozen: false,
+                },
+            )
+            .await;
+            let mcp = MuqunMcp::new(state.clone(), session("%7"));
+            let review = DelegateArgs {
+                purpose: WorkPurpose::Review,
+                ..goal("Review the changes")
+            };
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(review)).await);
+            assert!(!error, "{body}");
+            assert_eq!(agent_of(&body), "codex");
+            let override_bot = DelegateArgs {
+                purpose: WorkPurpose::Review,
+                agent_id: Some("opencode".into()),
+                ..goal("Review the changes")
+            };
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(override_bot)).await);
+            assert!(error, "{body}");
+            assert_eq!(run_task_ids(&state, &run).await.len(), 2);
         }
 
         /// The Lead reaches only the agents of the run's pools, even when it

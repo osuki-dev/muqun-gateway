@@ -284,7 +284,16 @@ pub fn strip_image_labels(text: &str) -> &str {
 /// Prose used to reconcile a live user echo with the Gateway's submitted
 /// transcript: attachment path blocks and `[Image #N]` labels are ignored.
 pub fn prompt_display_body(text: &str) -> &str {
+    let text = text
+        .split_once("\n\nYou were started for a Muqun task:")
+        .map_or(text, |(body, _)| body);
+    let text = crate::mcp::inject::without_discovery_briefing(text);
     let (body, _) = split_attachment_paths(text);
+    // Older Gateways wrapped a Lead's user message before sending it. The
+    // wrapper is not part of what the person typed or its local echo.
+    let body = body
+        .strip_prefix("New requirement from the person:\n\n")
+        .unwrap_or(body);
     strip_image_labels(body).trim_end()
 }
 
