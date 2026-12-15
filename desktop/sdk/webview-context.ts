@@ -35,13 +35,29 @@ export function muqunCssVar(token: WebViewThemeColorToken, fallback?: string): s
   return fallback !== undefined ? `var(${name}, ${fallback})` : `var(${name})`;
 }
 
+export type WebViewPullRequestSummary = Readonly<{
+  number: number;
+  url: string;
+  state?: string;
+  title?: string;
+  draft: boolean;
+}>;
+
 export type WebViewGitSummary = Readonly<{
+  repoRoot?: string;
+  repoName?: string;
   branch?: string;
+  sha?: string;
+  worktree?: string;
+  isWorktree: boolean;
   upstream?: string;
   ahead: number;
   behind: number;
   detached: boolean;
   changedFiles: number;
+  remoteUrl?: string;
+  host?: string;
+  pullRequest?: WebViewPullRequestSummary;
 }>;
 
 export type WebViewWorkspaceContext = Readonly<{

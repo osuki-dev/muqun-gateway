@@ -14,6 +14,7 @@ export {
 export type {
   WebViewContext,
   WebViewGitSummary,
+  WebViewPullRequestSummary,
   WebViewRpcClient,
   WebViewRpcClientOptions,
   WebViewRpcDefinition,

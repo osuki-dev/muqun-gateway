@@ -66,3 +66,33 @@ test("classifies missing gh, unauthenticated gh, and non-GitHub workspaces clean
   expect(nonRepo.title).toBe("Not a GitHub repository");
   expect(nonRepo.markdown).toContain("/tmp/plain");
 });
+
+test("highlights active workspace branch and clickable #PRID from standardized git context", async () => {
+  const now = new Date("2026-11-25T10:00:00Z");
+  const markdown = await board(
+    async (args) => {
+      if (args[0] === "repo") return { nameWithOwner: "owner/repo", url: "https://github.com/owner/repo" };
+      if (args[0] === "pr") {
+        return [
+          {
+            number: 128,
+            title: "Standardize git context",
+            url: "https://github.com/owner/repo/pull/128",
+            author: { login: "ryu" },
+            labels: [],
+            headRefName: "feat/git-standard",
+            isDraft: false,
+            reviewDecision: "APPROVED",
+            updatedAt: "2026-11-25T09:30:00Z",
+          },
+        ];
+      }
+      return [];
+    },
+    now,
+    { branch: "feat/git-standard", isWorktree: true, worktree: "wt-git" },
+  );
+  expect(markdown).toContain("branch `feat/git-standard` (worktree `wt-git`) · [#128](https://github.com/owner/repo/pull/128)");
+  expect(markdown).toContain("### [#128](https://github.com/owner/repo/pull/128) [Standardize git context](https://github.com/owner/repo/pull/128)");
+  expect(markdown).toContain("**Current branch** · `feat/git-standard`");
+});

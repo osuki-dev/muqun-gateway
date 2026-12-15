@@ -81,7 +81,18 @@ export function formatErrorMarkdown(error: unknown, cwd?: string): { title: stri
   };
 }
 
-export async function board(run: Run, now = new Date()): Promise<string> {
+export type ReviewGitContext = {
+  branch?: string;
+  worktree?: string;
+  isWorktree?: boolean;
+  pullRequest?: { number: number; url: string; title?: string; state?: string; draft?: boolean };
+};
+
+export async function board(
+  run: Run,
+  now = new Date(),
+  git?: ReviewGitContext,
+): Promise<string> {
   const repo = await run(["repo", "view", "--json", "nameWithOwner,url"]);
   if (!repo || typeof repo.nameWithOwner !== "string" || !repo.nameWithOwner) {
     throw new Error("Unexpected repository response");
@@ -93,11 +104,21 @@ export async function board(run: Run, now = new Date()): Promise<string> {
   ]);
 
   const counts = results.map((result) => (result.status === "fulfilled" && Array.isArray(result.value) ? result.value.length : null));
+  const activeBranch = git?.branch?.trim() || undefined;
+  const activePrFromList =
+    activeBranch && results[0].status === "fulfilled" && Array.isArray(results[0].value)
+      ? results[0].value.find((item: any) => item?.headRefName === activeBranch)
+      : undefined;
+  const activePr = activePrFromList ?? git?.pullRequest;
   const summaryParts = [
+    activeBranch
+      ? `branch \`${escape(activeBranch)}\`${git?.isWorktree && git?.worktree ? ` (worktree \`${escape(git.worktree)}\`)` : ""}`
+      : null,
+    activePr ? link(`#${activePr.number}`, activePr.url) : null,
     counts[0] !== null ? `${counts[0]}${counts[0] === 30 ? "+" : ""} open PRs` : "PRs unavailable",
     counts[1] !== null ? `${counts[1]}${counts[1] === 30 ? "+" : ""} open issues` : "Issues unavailable",
     `refreshed ${formatUtcTimestamp(now)}`,
-  ];
+  ].filter(Boolean);
 
   const nowMs = now.getTime();
   const sections = results.map((result, index) => {
@@ -107,9 +128,12 @@ export async function board(run: Run, now = new Date()): Promise<string> {
     }
     if (!Array.isArray(result.value)) throw new Error("Unexpected repository response");
     const items = result.value.map((item: any) => {
+      const isCurrentBranch = index === 0 && Boolean(activeBranch && item.headRefName === activeBranch);
       const status = index === 0 ? formatReviewStatus(item) : "Open";
       const author = `@${escape(item.author?.login ?? "unknown")}`;
-      const branch = index === 0 && item.headRefName ? `\`${escape(item.headRefName)}\`` : "";
+      const branch = index === 0 && item.headRefName
+        ? `${isCurrentBranch ? "**Current branch** · " : ""}\`${escape(item.headRefName)}\``
+        : "";
       const labels = (item.labels ?? [])
         .map((label: any) => label?.name)
         .filter(Boolean)
@@ -117,7 +141,9 @@ export async function board(run: Run, now = new Date()): Promise<string> {
         .join(" ");
       const updated = formatRelativeTime(item.updatedAt, nowMs);
       const meta = [status, author, branch, labels, updated].filter(Boolean).join(" · ");
-      return `### ${link(`#${item.number} ${item.title}`, item.url)}\n\n${meta}`;
+      const prBadge = link(`#${item.number}`, item.url);
+      const titleLink = link(item.title, item.url);
+      return `### ${prBadge} ${titleLink}\n\n${meta}`;
     });
     return `## ${title} (${items.length}${items.length === 30 ? "+" : ""})\n\n${items.join("\n\n") || "No open items."}`;
   });
@@ -143,8 +169,14 @@ if (import.meta.main) {
     if (code !== 0) throw new Error(stderr.trim() || "GitHub CLI failed");
     return JSON.parse(stdout);
   };
+  let gitContext: ReviewGitContext | undefined;
+  if (process.env.MUQUN_PLUGIN_CONTEXT) {
+    try {
+      gitContext = JSON.parse(process.env.MUQUN_PLUGIN_CONTEXT)?.workspace?.git;
+    } catch {}
+  }
   try {
-    console.log(JSON.stringify({ markdown: await board(run) }));
+    console.log(JSON.stringify({ markdown: await board(run, new Date(), gitContext) }));
   } catch (error) {
     const formatted = formatErrorMarkdown(error, cwd);
     console.log(
