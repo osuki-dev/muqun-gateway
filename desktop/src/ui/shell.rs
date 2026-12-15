@@ -1002,7 +1002,11 @@ fn session(s: &UiState, k: &Kit, look: &Look, layer: &mut Vec<El>) -> El {
     let body = body
         .on_drop_files(|s: &mut UiState, files, _| composer::attach_dropped_files(s, files))
         .on_drop_hover(|s: &mut UiState, over, _| s.drop_hover = over);
-    let mut page = col().key("session").w_full().min_h(0.0);
+    let mut page = col()
+        .key("session")
+        .w_full()
+        .min_h(0.0)
+        .children(s.plugins.render_session_banners(s, k));
     if let Some(info) = s.current() {
         let working = s.activity(info) == Activity::Working;
         let color = super::agents::color(&info.agent_id, s.dark);
@@ -1032,8 +1036,7 @@ fn session(s: &UiState, k: &Kit, look: &Look, layer: &mut Vec<El>) -> El {
             )),
         _ => chat.w_full(),
     };
-    page.children(s.plugins.render_session_banners(s, k))
-        .child(main)
+    page.child(main)
 }
 
 fn revert_banner(s: &UiState, k: &Kit) -> El {

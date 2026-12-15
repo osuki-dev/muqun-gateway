@@ -91,12 +91,6 @@ pub fn session_banner_for(s: &UiState, k: &Kit, asid: &str, compact: bool) -> Op
     );
 
     let (pill_label, pill_status) = pill(run, language);
-    let pill_agent = match &run.phase {
-        MaoPhase::Reviewing { .. } | MaoPhase::ChangesRequested { .. } => {
-            run.reviewer.agent.as_str()
-        }
-        _ => run.coder.agent.as_str(),
-    };
     let (p_fill, _p_border, p_ink) = gate_status_colors(k, pill_status);
     let open_id_pill = run.id.clone();
     let phase_pill = row()
@@ -110,7 +104,6 @@ pub fn session_banner_for(s: &UiState, k: &Kit, asid: &str, compact: bool) -> Op
         .cursor(rune::Cursor::Pointer)
         .on_press(move |s: &mut UiState| open_run_inspector(s, &open_id_pill))
         .child(el().size(6.0, 6.0).radius(3.0).fill(accent))
-        .child(agents::mark(pill_agent, 11.0, s.dark))
         .child(
             text(pill_label)
                 .font(k.ty.small_medium)
@@ -310,20 +303,12 @@ pub fn session_banner_for(s: &UiState, k: &Kit, asid: &str, compact: bool) -> Op
         );
     }
 
-    let strip_wash = match &run.phase {
-        MaoPhase::ChangesRequested { .. } => k.c.layer_01.mix(k.c.warning.icon, 0.06).alpha(0.75),
-        MaoPhase::Failed { .. } => k.c.layer_01.mix(k.c.danger.icon, 0.06).alpha(0.75),
-        MaoPhase::Approved { .. } => k.c.layer_01.mix(k.c.success.icon, 0.05).alpha(0.70),
-        _ => k.c.layer_01.alpha(0.55),
-    };
-
     let bar = row()
         .w_full()
         .h(34.0)
         .px(if compact { 10.0 } else { 14.0 })
         .gap(8.0)
         .center_y()
-        .fill(strip_wash)
         .child(phase_pill)
         .child(
             text(summary_with_time)
@@ -342,18 +327,7 @@ pub fn session_banner_for(s: &UiState, k: &Kit, asid: &str, compact: bool) -> Op
         )
         .child(right_actions);
 
-    Some(
-        col()
-            .key(format!("mao-banner-{asid}-{}", run.id))
-            .w_full()
-            .child(bar)
-            .child(
-                el().w_full()
-                    .h(1.0)
-                    .fill(k.c.border_weak.alpha(0.32))
-                    .a11y_hidden(),
-            ),
-    )
+    Some(bar.key(format!("mao-banner-{asid}-{}", run.id)))
 }
 
 /// The banner's line for where `run` stands, in the desktop's language.
@@ -406,7 +380,11 @@ pub(super) fn banner_summary(
                 Some(m) if !compact => format!("{coder_name} ({m})"),
                 _ => coder_name.clone(),
             };
-            format!("{who} · {}", coder_live.activity_line)
+            if compact {
+                coder_live.activity_line.clone()
+            } else {
+                format!("{who} · {}", coder_live.activity_line)
+            }
         }
     } else if matches!(phase, MaoPhase::ChangesRequested { .. }) {
         if !run.findings.is_empty() {

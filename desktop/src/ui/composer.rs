@@ -3949,9 +3949,13 @@ fn draft_inline_images(
             continue;
         };
         let image = super::parts::images::picture_file(images, &path);
-        let Some([w, h]) = image.size() else {
-            continue;
-        };
+        // Keep the pixels alive even on the first frame, before asynchronous
+        // decoding finishes. The image cache holds weak references: dropping
+        // this handle would leave only the label and restart loading next frame.
+        let [w, h] = image
+            .size()
+            .or_else(|| super::parts::images::dimensions(&path))
+            .unwrap_or([4, 3]);
         if w == 0 || h == 0 {
             continue;
         }

@@ -1,4 +1,5 @@
 {
+  "Tasks completed: {done}/{total}": "完了したタスク: {done}/{total}",
   "Awaiting confirmation": "完了確認待ち",
   "Preparing package…": "パッケージを準備中…",
   "Resolving package with Bun…": "Bun でパッケージを解決中…",

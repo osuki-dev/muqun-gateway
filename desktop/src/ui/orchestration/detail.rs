@@ -400,29 +400,6 @@ fn pipeline_rail(
     rail
 }
 
-pub(super) fn page_detail(s: &UiState, k: &Kit, run: &MaoRun) -> El {
-    let body = run_inspector(s, k, run, false);
-    col()
-        .key(format!("mao-detail-{}", run.id))
-        .w(0.0)
-        .grow(0.65)
-        .min_w(0.0)
-        .h_full()
-        .min_h(0.0)
-        .child(
-            col()
-                .key("mao-detail-scroll")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(body)
-                .scroll(rune::ScrollSpec {
-                    stick_bottom: false,
-                })
-                .scroll_bar(k),
-        )
-}
-
 pub(super) fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -> El {
     let language = s.cfg.general.language;
     let now = now_ms();

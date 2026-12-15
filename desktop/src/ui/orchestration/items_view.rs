@@ -291,7 +291,7 @@ fn status_color(k: &Kit, status: &str) -> Color {
     }
 }
 
-fn gate_chip(k: &Kit, label: &str, status: &str, language: Language) -> El {
+pub(super) fn gate_chip(k: &Kit, label: &str, status: &str, language: Language) -> El {
     row()
         .gap(5.0)
         .center_y()

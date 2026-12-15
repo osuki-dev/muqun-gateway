@@ -348,6 +348,9 @@ impl MaoRun {
     }
 
     pub fn needs_attention(&self) -> bool {
+        if let Some(attention) = &self.attention {
+            return matches!(attention.state.as_str(), "needs_you" | "failed");
+        }
         matches!(
             self.phase,
             MaoPhase::ChangesRequested { .. } | MaoPhase::Failed { .. }
@@ -424,7 +427,7 @@ impl Filter {
         match self {
             Filter::All => tr_ref(language, "All"),
             Filter::Active => tr_ref(language, "Running"),
-            Filter::Review => tr_ref(language, "Needs decision"),
+            Filter::Review => tr_ref(language, "Needs you"),
             Filter::Done => tr_ref(language, "Completed"),
         }
     }
@@ -432,22 +435,18 @@ impl Filter {
     fn keeps(self, run: &MaoRun) -> bool {
         match self {
             Filter::All => true,
-            Filter::Active => run.is_active(),
+            Filter::Active => run.attention.as_ref().map_or_else(
+                || run.is_active(),
+                |a| {
+                    matches!(
+                        a.state.as_str(),
+                        "working" | "waiting_children" | "waiting_quota"
+                    )
+                },
+            ),
             Filter::Review => run.needs_attention(),
-            Filter::Done => matches!(self_phase(&run.phase), PhaseBucket::Done),
+            Filter::Done => matches!(run.phase, MaoPhase::Approved { .. }),
         }
-    }
-}
-
-enum PhaseBucket {
-    Done,
-    Other,
-}
-
-fn self_phase(phase: &MaoPhase) -> PhaseBucket {
-    match phase {
-        MaoPhase::Approved { .. } | MaoPhase::Cancelled => PhaseBucket::Done,
-        _ => PhaseBucket::Other,
     }
 }
 

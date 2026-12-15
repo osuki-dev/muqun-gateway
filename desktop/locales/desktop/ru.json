@@ -1,4 +1,5 @@
 {
+  "Tasks completed: {done}/{total}": "Завершено задач: {done}/{total}",
   "Awaiting confirmation": "Ожидает подтверждения",
   "Preparing package…": "Подготовка пакета…",
   "Resolving package with Bun…": "Обработка пакета в Bun…",

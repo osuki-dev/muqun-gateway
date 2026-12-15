@@ -1,4 +1,5 @@
 {
+  "Tasks completed: {done}/{total}": "Tareas completadas: {done}/{total}",
   "Awaiting confirmation": "Pendiente de confirmación",
   "Preparing package…": "Preparando el paquete…",
   "Resolving package with Bun…": "Resolviendo el paquete con Bun…",

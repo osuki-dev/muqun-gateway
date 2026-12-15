@@ -1,5 +1,10 @@
 # Muqun Desktop preview
 
+- Integrate orchestration status into the session header, sharing its backdrop and one bottom divider across single and split panes. Remove the repeated agent icon from the status badge.
+
+- Simplify Shepherd Overview to one summary per task: confirmed progress, the current blocker, requests that need attention, and checks that have actually run. Open task details in the shared right dock; omit duplicate participant lists and pending gate placeholders. Running tasks awaiting a response now appear under Needs you.
+- Restore inline composer thumbnails on a cold image cache by retaining the pending decode handle; the removed duplicate attachment strip is no longer needed to keep previews alive.
+
 - Theme wallpaper remains visible at high window opacity. Sidebar, session panes and the right dock draw continuous, window-aligned artwork above their surface fills while retaining readable text and transparent gaps.
 
 - Keep draft saving quiet, debounce Gateway writes after typing, and reduce background draft reads. Conflicting edits remain available for an explicit choice.

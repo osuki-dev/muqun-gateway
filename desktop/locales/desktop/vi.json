@@ -1,4 +1,5 @@
 {
+  "Tasks completed: {done}/{total}": "Nhiệm vụ hoàn thành: {done}/{total}",
   "Awaiting confirmation": "Chờ xác nhận",
   "Preparing package…": "Đang chuẩn bị gói…",
   "Resolving package with Bun…": "Bun đang xử lý gói…",

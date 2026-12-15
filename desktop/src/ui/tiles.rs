@@ -1528,7 +1528,16 @@ fn tile(
             .fill(k.c.border_muted)
             .a11y_hidden()
     };
-    body = body.child(header(s, k, look, i, place, layer)).child(rule);
+    // Session extensions belong to the window header, above its single divider.
+    // This also keeps their placement consistent with the unsplit session.
+    let banners = match &t.content {
+        super::TileContent::Session(asid) => s.plugins.render_session_banners_for(s, k, asid, true),
+        _ => Vec::new(),
+    };
+    body = body
+        .child(header(s, k, look, i, place, layer))
+        .children(banners)
+        .child(rule);
     match (&t.content, focused) {
         (super::TileContent::Empty, _) => body = body.child(picker(s, k, look, i)),
         (super::TileContent::Terminal, _) => {
@@ -1591,7 +1600,6 @@ fn tile(
                 .min_w(0.0)
                 .h_full()
                 .min_h(0.0)
-                .children(s.plugins.render_session_banners_for(s, k, asid, true))
                 .child(feed)
                 .child(composer::view(s, k, layer));
             if let Some(panel) = s.tiles[i].inline_panel {
@@ -1617,7 +1625,6 @@ fn tile(
                 .min_w(0.0)
                 .h_full()
                 .min_h(0.0)
-                .children(s.plugins.render_session_banners_for(s, k, asid, true))
                 .child(
                     timeline::session_view(s, k, asid)
                         .on_drop_files(move |s: &mut UiState, files, _| {

@@ -195,7 +195,7 @@ pub fn tool_image_paths(s: &UiState, asid: &str, call: &ToolCall) -> Vec<PathBuf
 
 /// A picture's size from its header, remembered: rows are laid out before
 /// the picture decodes, and a row that changes height later jumps.
-fn dimensions(path: &Path) -> Option<[u32; 2]> {
+pub(crate) fn dimensions(path: &Path) -> Option<[u32; 2]> {
     thread_local! {
         static SIZES: std::cell::RefCell<std::collections::HashMap<PathBuf, Option<[u32; 2]>>> =
             Default::default();

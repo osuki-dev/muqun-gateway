@@ -21,6 +21,33 @@ fn state() -> UiState {
 }
 
 #[test]
+fn inline_preview_survives_cold_decode_without_an_attachment_strip() {
+    let path = std::env::temp_dir().join(format!("muqun-inline-cold-{}.png", std::process::id()));
+    image::RgbaImage::from_pixel(320, 160, image::Rgba([30, 120, 60, 255]))
+        .save(&path)
+        .unwrap();
+    let mut s = state();
+    s.images = Some(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+    s.pending_image_previews.insert(42, path.clone());
+    let (visuals, paths) = draft_inline_images(&s, Slot::Session);
+    let preview = visuals
+        .get("image:42")
+        .expect("cold images must retain a visual handle");
+    assert_eq!(paths.get("image:42"), Some(&path));
+    assert_eq!(preview.width, 96.0);
+    assert_eq!(preview.ascent + preview.descent, 48.0);
+    // No other view retains the image. Its first handle must survive decoding
+    // so reopening the same cache entry does not restart from an empty label.
+    let image = super::super::parts::images::picture_file(s.images.as_ref().unwrap(), &path);
+    image.wait().unwrap();
+    let (decoded, _) = draft_inline_images(&s, Slot::Session);
+    assert_eq!(decoded["image:42"].width, preview.width);
+    remove_image_pill(&mut s.draft, 42);
+    assert!(draft_inline_images(&s, Slot::Session).0.is_empty());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn sends_an_image_only_after_its_upload_and_accepts_an_unlabelled_file_picker_image() {
     let (tx, mut rx) = crate::model::commands::channel();
     let mut s = UiState::new(tx);

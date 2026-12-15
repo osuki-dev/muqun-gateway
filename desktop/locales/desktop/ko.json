@@ -1,4 +1,5 @@
 {
+  "Tasks completed: {done}/{total}": "완료된 작업: {done}/{total}",
   "Awaiting confirmation": "완료 확인 대기",
   "Preparing package…": "패키지 준비 중…",
   "Resolving package with Bun…": "Bun으로 패키지 확인 중…",

@@ -1,4 +1,5 @@
 {
+  "Tasks completed: {done}/{total}": "任务完成：{done}/{total}",
   "Awaiting confirmation": "待确认完成",
   "Preparing package…": "正在准备插件包…",
   "Resolving package with Bun…": "Bun 正在处理插件包…",

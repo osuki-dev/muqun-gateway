@@ -1,4 +1,5 @@
 {
+  "Tasks completed: {done}/{total}": "งานที่เสร็จแล้ว: {done}/{total}",
   "Awaiting confirmation": "รอการยืนยัน",
   "Preparing package…": "กำลังเตรียมแพ็กเกจ…",
   "Resolving package with Bun…": "กำลังประมวลผลแพ็กเกจด้วย Bun…",

@@ -43,10 +43,10 @@ pub fn window_header_actions(s: &UiState, k: &Kit) -> El {
         .key("mao-window-toggle")
 }
 
-fn window_compact_view(s: &UiState, k: &Kit) -> El {
-    let active_session_run = s
-        .selected
-        .as_deref()
+fn inspected_run(s: &UiState) -> Option<&MaoRun> {
+    let active_session_run = (s.mode == Mode::Session && s.active_plugin_page.is_none())
+        .then_some(s.selected.as_deref())
+        .flatten()
         .and_then(|asid| s.orchestration.run_for_session(asid));
     let selected_run = s
         .orchestration
@@ -54,18 +54,21 @@ fn window_compact_view(s: &UiState, k: &Kit) -> El {
         .as_deref()
         .and_then(|id| s.orchestration.runs.iter().find(|r| r.id == id));
     // Follow the focused session automatically, while honoring turn navigation
-    // within the same session (or an explicitly picked run when on Home).
-    let run = match (active_session_run, selected_run) {
+    // within the same session. Overview/Home explicitly select a run; a
+    // parked chat must not override the task the person just opened there.
+    match (active_session_run, selected_run) {
         (Some(active), Some(sel)) if sel.session_group_key() == active.session_group_key() => {
             Some(sel)
         }
         (Some(active), _) => Some(active),
         (None, Some(sel)) => Some(sel),
         (None, None) => s.orchestration.runs.last(),
-    };
+    }
+}
 
+fn window_compact_view(s: &UiState, k: &Kit) -> El {
     let mut content = col().key("mao-window-body").w_full().gap(4.0);
-    if let Some(run) = run {
+    if let Some(run) = inspected_run(s) {
         content = content.child(run_inspector(s, k, run, true));
     } else {
         content = content.child(page_empty(s, k));
@@ -89,4 +92,30 @@ pub(super) fn open_run_diff(s: &mut UiState, target: &str) {
     s.open_session(target);
     s.show_diff = true;
     s.send(Command::RefreshDiff(AgentSessionId(target.to_string())));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overview_selection_wins_over_parked_chat_and_chat_resumes_following_focus() {
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.selected = Some("chat-a".into());
+        s.orchestration.runs = ["a", "b"]
+            .into_iter()
+            .map(|name| MaoRun {
+                id: name.into(),
+                coder_asid: format!("chat-{name}"),
+                ..Default::default()
+            })
+            .collect();
+        s.open_plugin_page("mao");
+        open_run_inspector(&mut s, "b");
+        assert_eq!(inspected_run(&s).unwrap().id, "b");
+        assert_eq!(s.selected.as_deref(), Some("chat-a"));
+        s.go(Mode::Session);
+        assert_eq!(inspected_run(&s).unwrap().id, "a");
+    }
 }

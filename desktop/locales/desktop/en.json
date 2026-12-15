@@ -1,4 +1,5 @@
 {
+  "Tasks completed: {done}/{total}": "Tasks completed: {done}/{total}",
   "Awaiting confirmation": "Awaiting confirmation",
   "Preparing package…": "Preparing package…",
   "Resolving package with Bun…": "Resolving package with Bun…",

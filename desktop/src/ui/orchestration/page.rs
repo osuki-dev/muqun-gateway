@@ -14,52 +14,21 @@ pub fn page_view(s: &UiState, k: &Kit, _layer: &mut Vec<El>) -> El {
     // Session-centric grouping: 1 row per primary orchestrated session (`coder_asid`),
     // rather than creating a separate list row for every chat message.
     let groups = s.orchestration.grouped_sessions(s.orchestration.filter);
-    let selected = s
-        .orchestration
-        .selected_run
-        .as_deref()
-        .and_then(|id| s.orchestration.runs.iter().find(|r| r.id == id))
-        .filter(|sel| {
-            groups
-                .iter()
-                .any(|(latest, _)| latest.session_group_key() == sel.session_group_key())
-        })
-        .or_else(|| groups.first().map(|(latest, _)| *latest));
-    let selected_group_key = selected.map(|r| r.session_group_key());
-
-    let mut body = row().key("mao-body").w_full().grow(1.0).min_h(0.0);
-    if s.orchestration.runs.is_empty() {
-        body = body.child(page_empty(s, k));
+    let body = if s.orchestration.runs.is_empty() {
+        page_empty(s, k)
+    } else if groups.is_empty() {
+        col().w_full().grow(1.0).center().child(
+            text(tr_ref(language, "No matching Shepherd run"))
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        )
     } else {
-        body = body
-            .child(page_list(s, k, &groups, selected_group_key))
-            .child(
-                el().key("mao-rule")
-                    .w(1.0)
-                    .h_full()
-                    .fill(k.c.border_weak)
-                    .a11y_hidden(),
-            )
-            .child(match selected {
-                Some(run) => page_detail(s, k, run),
-                None => col()
-                    .key("mao-detail-empty")
-                    .w(0.0)
-                    .grow(0.64)
-                    .min_w(0.0)
-                    .h_full()
-                    .center()
-                    .child(
-                        text(tr_ref(language, "No matching Shepherd run"))
-                            .font(k.ty.small)
-                            .color(k.c.text_faint),
-                    ),
-            });
-    }
+        page_list(s, k, &groups)
+    };
 
     let page = col()
         .key("mao")
-        .max_w(MAX_W)
+        .max_w(1120.0)
         .h_full()
         .min_h(0.0)
         .child(page_head(s, k, stacked))
@@ -107,38 +76,14 @@ fn page_head(s: &UiState, k: &Kit, stacked: bool) -> El {
                 .min_w(0.0)
                 .gap(3.0)
                 .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .flex_wrap()
-                        .child(
-                            text(tr_ref(language, "Collaborate"))
-                                .key("page-title")
-                                .font(TextStyle {
-                                    size: 20.0,
-                                    line_height: 26.0,
-                                    ..k.ty.ui_medium
-                                })
-                                .color(k.c.text_base),
-                        )
-                        .child(Badge::new("Shepherd").variant(BadgeVariant::Subtle).build(k))
-                        .child(
-                            Badge::new(tr_ref(language, "Beta"))
-                                .variant(BadgeVariant::Warning)
-                                .build(k),
-                        ),
-                )
-                .child(
-                    text(tr_ref(
-                        language,
-                        "Set a goal once. A Lead plans the work, Bots build the pieces, and the result is verified and reviewed by a model that did not write it.",
-                    ))
-                    .key("page-subtitle")
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .wrap()
-                    .w_full(),
+                    text(tr_ref(language, "Overview"))
+                        .key("page-title")
+                        .font(TextStyle {
+                            size: 20.0,
+                            line_height: 26.0,
+                            ..k.ty.ui_medium
+                        })
+                        .color(k.c.text_base),
                 ),
         )
         .child(controls)
@@ -245,76 +190,6 @@ fn page_filters(s: &UiState, k: &Kit) -> El {
 
 pub(super) fn page_empty(s: &UiState, k: &Kit) -> El {
     let language = s.cfg.general.language;
-    let steps = [
-        (
-            "1",
-            tr_ref(language, "Describe your goal once"),
-            tr_ref(
-                language,
-                "Works for coding, writing, research, or planning. The lead agent works autonomously and delegates subtasks only when helpful.",
-            ),
-        ),
-        (
-            "2",
-            tr_ref(language, "Verified and independently reviewed"),
-            tr_ref(
-                language,
-                "The gateway runs the verify commands on the final changes, and a strong model that did not write them reviews them. A run that could not be checked says so.",
-            ),
-        ),
-        (
-            "3",
-            tr_ref(language, "Smart pool & quota failover"),
-            tr_ref(
-                language,
-                "Routes across your configured agent pool automatically and switches seamlessly when a model hits its quota limit.",
-            ),
-        ),
-    ];
-
-    let mut cards = row().gap(12.0).flex_wrap().w_full().max_w(860.0);
-    for (num, title, desc) in steps {
-        cards = cards.child(
-            col()
-                .grow(1.0)
-                .min_w(230.0)
-                .max_w(280.0)
-                .padding(18.0)
-                .gap(10.0)
-                .radius(k.radius.lg)
-                .fill(k.c.layer_01)
-                .border(1.0, k.c.border_weak)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(10.0)
-                        .center_y()
-                        .child(
-                            el().size(24.0, 24.0)
-                                .radius(12.0)
-                                .fill(k.c.bg_accent.alpha(0.16))
-                                .border(1.0, k.c.bg_accent.alpha(0.45))
-                                .center()
-                                .child(text(num).font(k.ty.small_medium).color(k.c.text_accent)),
-                        )
-                        .child(
-                            text(title)
-                                .font(k.ty.ui_medium)
-                                .color(k.c.text_base)
-                                .wrap()
-                                .grow(1.0)
-                                .min_w(0.0),
-                        ),
-                )
-                .child(
-                    text(desc)
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .wrap()
-                        .w_full(),
-                ),
-        );
-    }
 
     col()
         .key("mao-empty")
@@ -336,7 +211,6 @@ pub(super) fn page_empty(s: &UiState, k: &Kit) -> El {
                 .font(k.ty.ui_medium)
                 .color(k.c.text_base),
         )
-        .child(cards)
         .child(
             Button::new(tr_ref(language, "Start collaborating"))
                 .variant(ButtonVariant::Submit)
@@ -351,168 +225,244 @@ pub(super) fn page_empty(s: &UiState, k: &Kit) -> El {
         )
 }
 
-fn page_list(
-    s: &UiState,
-    k: &Kit,
-    groups: &[(&MaoRun, usize)],
-    selected_group_key: Option<&str>,
-) -> El {
+/// Count reported work separately from unconfirmed stops. Cancelled attempts
+/// and the Lead are not deliverables and must not inflate progress.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Progress {
+    done: usize,
+    total: usize,
+    unconfirmed: usize,
+}
+
+fn progress(run: &MaoRun) -> Progress {
+    let states: Vec<&str> = if run.v2.items.is_empty() {
+        run.subtasks
+            .iter()
+            .map(|task| task.state.as_str())
+            .collect()
+    } else {
+        run.v2
+            .items
+            .iter()
+            .filter(|item| item.role != "lead")
+            .map(|item| item.state.as_str())
+            .collect()
+    };
+    let mut progress = Progress::default();
+    for state in states {
+        if matches!(state, "cancelled" | "skipped") {
+            continue;
+        }
+        progress.total += 1;
+        progress.done += usize::from(state == "done");
+        progress.unconfirmed += usize::from(state == "idle_unconfirmed");
+    }
+    progress
+}
+
+/// Prefer the actual question/failure over a generic phase label. A Bot's
+/// question to its Lead is a blocker, not automatically a question to the user.
+fn reason(run: &MaoRun, language: Language) -> String {
+    let target = run
+        .attention
+        .as_ref()
+        .and_then(|a| a.params.item.as_deref());
+    if let Some(item) = target.and_then(|id| run.v2.items.iter().find(|i| i.task_id == id)) {
+        if let Some(reason) = item
+            .result
+            .as_ref()
+            .and_then(|r| r.question.as_deref())
+            .filter(|q| !q.trim().is_empty())
+            .or_else(|| {
+                item.status
+                    .reason
+                    .as_deref()
+                    .filter(|r| !r.trim().is_empty())
+            })
+        {
+            return format!("{}: {}", item.title, clean_one_line(reason));
+        }
+    }
+    match shown(run, language) {
+        Shown::Text(line) => {
+            let title = run
+                .attention
+                .as_ref()
+                .and_then(|a| a.params.title.as_deref());
+            match title.filter(|title| !title.is_empty() && !line.contains(title)) {
+                Some(title) => format!("{title}: {line}"),
+                None => line,
+            }
+        }
+        Shown::Phase(MaoPhase::Failed { error }) => humanize_failure_reason(run, &error, language),
+        Shown::Phase(MaoPhase::ChangesRequested { feedback, .. }) => run
+            .findings
+            .iter()
+            .find(|f| f.severity == "high")
+            .or_else(|| run.findings.first())
+            .map(|f| f.message.clone())
+            .filter(|note| !note.trim().is_empty())
+            .unwrap_or_else(|| {
+                if feedback.trim().is_empty() {
+                    tr(language, "Changes requested")
+                } else {
+                    clean_one_line(&feedback)
+                }
+            }),
+        _ => String::new(),
+    }
+}
+
+fn page_list(s: &UiState, k: &Kit, groups: &[(&MaoRun, usize)]) -> El {
     let language = s.cfg.general.language;
     let now = now_ms();
-    let mut rows = col().key("mao-rows").w_full().padding(14.0).gap(6.0);
-    for &(run, turn_count) in groups {
-        let is_selected = selected_group_key == Some(run.session_group_key());
+    let mut rows = col().key("mao-rows").w_full().padding(24.0).gap(12.0);
+    for &(run, _) in groups {
         let id = run.id.clone();
-        let session_title = session_display_title(s, run);
-        let lead_name = s.agent_name(&run.coder.agent);
-        let accent = phase_color(k, &run.phase);
-        let visible_files = run.workspace_files();
-        let (adds, dels) = diff_totals(&visible_files);
-        let high_count = run.findings.iter().filter(|f| f.severity == "high").count();
-
-        let header = row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(el().size(7.0, 7.0).radius(3.5).fill(accent))
-            .child(
-                text(session_title)
-                    .font(k.ty.ui_medium)
-                    .color(k.c.text_base)
-                    .truncate()
-                    .grow(1.0)
-                    .min_w(0.0),
-            )
-            .child(phase_badge_for_run(k, run, language));
-
-        let status_summary = if high_count > 0 && run.needs_attention() {
-            format!("{high_count} {}", tr_ref(language, "high priority"))
-        } else if run.is_active() {
-            let live = inspect_agent_live(
-                s,
-                k,
-                Some(run.coder_asid.as_str()),
-                matches!(run.phase, MaoPhase::Coding { .. }),
-                language,
-            );
-            if !run.subtasks.is_empty() {
-                let done = run
-                    .subtasks
-                    .iter()
-                    .filter(|t| matches!(t.state.as_str(), "done" | "idle_unconfirmed"))
-                    .count();
-                format!(
-                    "{lead_name} · {} {done}/{}",
-                    tr_ref(language, "Subtasks"),
-                    run.subtasks.len()
-                )
-            } else {
-                format!("{lead_name} · {}", live.activity_line)
-            }
-        } else if !visible_files.is_empty() {
-            format!(
-                "{} {} · +{adds} -{dels}",
-                visible_files.len(),
-                tr_ref(language, "files")
-            )
-        } else if let MaoPhase::Failed { error } = &run.phase {
-            humanize_failure_reason(run, error, language)
+        let needs_you = run.needs_attention();
+        let progress = progress(run);
+        let state = run.attention.as_ref().map(|a| a.state.as_str());
+        let status = if needs_you {
+            "Needs you"
         } else {
-            concise_excerpt(&run.goal, 82)
+            match state {
+                Some("paused") => "Paused",
+                Some("waiting_quota") => "Waiting for quota",
+                Some("done") => "Completed",
+                Some("cancelled") => "Cancelled",
+                _ => match run.phase {
+                    MaoPhase::Approved { .. } => "Completed",
+                    MaoPhase::Cancelled => "Cancelled",
+                    MaoPhase::Reviewing { .. } => "Review",
+                    _ => "Working",
+                },
+            }
         };
-
-        let status_line = text(clean_one_line(&status_summary))
-            .font(k.ty.small)
-            .color(if high_count > 0 && run.needs_attention() {
-                k.c.danger.fg
-            } else if matches!(run.phase, MaoPhase::ChangesRequested { .. }) {
-                k.c.warning.fg
-            } else {
-                k.c.text_muted
-            })
-            .single_line()
-            .truncate()
-            .w_full();
-
-        let mut meta_parts = Vec::with_capacity(3);
-        if !run.computer.trim().is_empty() {
-            meta_parts.push(s.computer_short_name(&run.computer));
-        }
-        if let Some(dir) = std::path::Path::new(&run.cwd)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .filter(|n| !n.is_empty())
-        {
-            meta_parts.push(dir);
-        }
-        if turn_count > 1 {
-            meta_parts.push(format!("{turn_count} {}", tr_ref(language, "turns")));
-        }
-        let meta = row()
-            .w_full()
-            .gap(6.0)
-            .center_y()
-            .child(agents::mark(&run.coder.agent, 11.0, s.dark))
-            .child(
-                text(meta_parts.join(" · "))
-                    .font(k.ty.caption())
-                    .color(k.c.text_faint)
-                    .single_line()
-                    .truncate()
-                    .grow(1.0)
-                    .min_w(0.0),
-            )
-            .child(
-                text(ago(run.updated_ms, now, language))
-                    .font(k.ty.caption())
-                    .color(k.c.text_faint),
-            );
-
-        let [c0, c1, _] = crate::theme::look::highlight_colors_for(k, k.dark);
-        let mut row_card = col()
+        let mut card = col()
             .key(format!("mao-row-{}", run.session_group_key()))
             .w_full()
-            .px(12.0)
-            .py(11.0)
-            .gap(5.0)
+            .padding(16.0)
+            .gap(8.0)
             .radius(k.radius.lg)
+            .fill(k.c.layer_01.alpha(0.52))
+            .border(
+                1.0,
+                if needs_you {
+                    k.c.warning.icon.alpha(0.5)
+                } else {
+                    k.c.border_weak
+                },
+            )
             .cursor(rune::Cursor::Pointer)
-            .on_press(move |s: &mut UiState| {
-                s.orchestration.selected_run = Some(id.clone());
-                s.orchestration.finding_severity_filter = None;
-            })
-            .child(header)
-            .child(status_line)
-            .child(meta);
-        if is_selected {
-            row_card = row_card.linear_gradient(
-                std::f32::consts::FRAC_PI_2,
-                [(0.0, c0.alpha(0.18)), (1.0, c1.alpha(0.10))],
+            .on_press(move |s: &mut UiState| open_run_inspector(s, &id))
+            .child(
+                row()
+                    .w_full()
+                    .gap(12.0)
+                    .center_y()
+                    .child(
+                        text(session_display_title(s, run))
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base)
+                            .wrap()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(
+                        Badge::new(tr_ref(language, status))
+                            .variant(if needs_you {
+                                BadgeVariant::Warning
+                            } else {
+                                BadgeVariant::Subtle
+                            })
+                            .build(k),
+                    ),
             );
-        } else {
-            row_card = row_card.fill(k.c.layer_01.alpha(0.52));
+        if progress.total > 0 {
+            let mut line = tr(language, "Tasks completed: {done}/{total}")
+                .replace("{done}", &progress.done.to_string())
+                .replace("{total}", &progress.total.to_string());
+            if progress.unconfirmed > 0 {
+                line.push_str(&format!(
+                    " · {} {}",
+                    progress.unconfirmed,
+                    tr_ref(language, "Awaiting confirmation")
+                ));
+            }
+            card = card.child(text(line).font(k.ty.small).color(k.c.text_muted).wrap());
         }
-        rows = rows.child(row_card);
+        let reason = concise_excerpt(&reason(run, language), 280);
+        if !reason.is_empty() {
+            let line = reason;
+            card = card.child(
+                text(line)
+                    .font(k.ty.small)
+                    .color(if needs_you {
+                        k.c.warning.fg
+                    } else {
+                        k.c.text_muted
+                    })
+                    .wrap()
+                    .w_full(),
+            );
+        }
+        // Only surface gates that have actually run; pending gates add no information.
+        let gates = &run.v2.gates;
+        let mut checks = row().gap(12.0).center_y().flex_wrap();
+        for (label, status) in [
+            ("Verification", gates.verification.as_str()),
+            ("Review", gates.review.as_str()),
+        ] {
+            if !matches!(status, "" | "pending") {
+                checks = checks.child(items_view::gate_chip(
+                    k,
+                    tr_ref(language, label),
+                    status,
+                    language,
+                ));
+            }
+        }
+        if gates.verification != "pending" || gates.review != "pending" {
+            card = card.child(checks);
+        }
+        let folder = std::path::Path::new(&run.cwd)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        card = card.child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    text(format!(
+                        "{} · {folder}",
+                        s.computer_short_name(&run.computer)
+                    ))
+                    .font(k.ty.caption())
+                    .color(k.c.text_faint)
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+                )
+                .child(
+                    text(ago(run.updated_ms, now, language))
+                        .font(k.ty.caption())
+                        .color(k.c.text_faint),
+                ),
+        );
+        rows = rows.child(card);
     }
     col()
-        .key("mao-list")
-        .w(0.0)
-        .grow(0.35)
-        .min_w(260.0)
-        .h_full()
+        .key("mao-list-scroll")
+        .w_full()
+        .grow(1.0)
         .min_h(0.0)
-        .child(
-            col()
-                .key("mao-list-scroll")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(rows)
-                .scroll(rune::ScrollSpec {
-                    stick_bottom: false,
-                })
-                .scroll_bar(k),
-        )
+        .child(rows)
+        .scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_bar(k)
 }
 
 pub(super) struct FileDirGroup<'a> {
@@ -551,4 +501,81 @@ pub(super) fn group_files_by_dir(files: &[MaoDeliverableFile]) -> Vec<FileDirGro
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_excludes_cancelled_attempts_and_requires_confirmed_completion() {
+        let mut run = MaoRun::default();
+        run.v2.items = [
+            ("lead", "done"),
+            ("bot", "done"),
+            ("bot", "idle_unconfirmed"),
+            ("review", "cancelled"),
+            ("bot", "skipped"),
+            ("bot", "running"),
+        ]
+        .into_iter()
+        .map(|(role, state)| MaoItem {
+            role: role.into(),
+            state: state.into(),
+            ..Default::default()
+        })
+        .collect();
+        assert_eq!(
+            progress(&run),
+            Progress {
+                done: 1,
+                total: 3,
+                unconfirmed: 1
+            }
+        );
+    }
+
+    #[test]
+    fn attention_overrides_running_phase_and_surfaces_the_target_question() {
+        let mut run = MaoRun {
+            attention: Some(MaoAttention {
+                state: "needs_you".into(),
+                code: "waiting_answer".into(),
+                params: MaoAttentionParams {
+                    item: Some("deploy".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        run.v2.items.push(MaoItem {
+            task_id: "deploy".into(),
+            title: "Deploy".into(),
+            result: Some(MaoWorkResult {
+                question: Some("Which environment?".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(Filter::Review.keeps(&run));
+        assert!(!Filter::Active.keeps(&run));
+        assert_eq!(reason(&run, Language::En), "Deploy: Which environment?");
+        run.attention.as_mut().unwrap().state = "working".into();
+        run.phase = MaoPhase::ChangesRequested {
+            round: 1,
+            feedback: String::new(),
+        };
+        assert!(!Filter::Review.keeps(&run));
+        assert!(Filter::Active.keeps(&run));
+        run.attention.as_mut().unwrap().state = "failed".into();
+        assert!(Filter::Review.keeps(&run));
+        run.phase = MaoPhase::Cancelled;
+        assert!(!Filter::Done.keeps(&run));
+        run.phase = MaoPhase::Approved {
+            round: 1,
+            summary: String::new(),
+        };
+        assert!(Filter::Done.keeps(&run));
+    }
 }
