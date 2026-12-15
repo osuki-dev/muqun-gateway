@@ -265,9 +265,8 @@ fn local_images() -> &'static MessageImages {
     IMAGES.get_or_init(Default::default)
 }
 
-/// Promote the App's ByPath "Attached files (on this host)" suffix into
-/// `attachments` and strip it from the visible text — same as the App's
-/// `parseTimelineItem` / `splitUploadedAttachmentSuffix`.
+/// Keep Gateway transport instructions out of the user-visible transcript,
+/// while promoting uploaded paths into attachment metadata.
 fn promote_uploaded_attachment_suffix(items: &mut [TimelineItem]) {
     for item in items {
         if item.role != TimelineRole::User {
@@ -276,16 +275,20 @@ fn promote_uploaded_attachment_suffix(items: &mut [TimelineItem]) {
         let AgentPart::Text { text } = &item.part else {
             continue;
         };
-        let (body, paths) = split_uploaded_attachment_suffix(text);
-        if paths.is_empty() {
+        let visible = crate::mcp::inject::without_discovery_briefing(text);
+        let (body, paths) = split_uploaded_attachment_suffix(visible);
+        let body = crate::mcp::inject::without_discovery_briefing(body);
+        if body == text && paths.is_empty() {
             continue;
         }
         let body = body.to_owned();
         let paths: Vec<String> = paths.into_iter().map(str::to_owned).collect();
-        let attachments = item.attachments.get_or_insert_with(Vec::new);
-        for path in paths {
-            if !attachments.iter().any(|existing| existing == &path) {
-                attachments.push(path);
+        if !paths.is_empty() {
+            let attachments = item.attachments.get_or_insert_with(Vec::new);
+            for path in paths {
+                if !attachments.iter().any(|existing| existing == &path) {
+                    attachments.push(path);
+                }
             }
         }
         if let AgentPart::Text { text } = &mut item.part {
@@ -2277,6 +2280,27 @@ mod tests {
         let mut items = vec![item(text)];
         images.attach(root, &mut items);
         items.remove(0).image_assets.unwrap_or_default()
+    }
+
+    #[test]
+    fn user_egress_hides_discovery_and_retains_uploaded_attachments() {
+        let briefing = crate::mcp::inject::DISCOVERY_BRIEFING;
+        let upload = "/tmp/muqun-gateway/uploads/7069c1ad-7691-4221-a7e3-0c0c3f02e737.jpg";
+        let plain = format!("hello\n\n<muqun-tools>\n{briefing}\n</muqun-tools>");
+        let photo = format!("{plain}\n\nAttached files (on this host):\n- {upload}\n");
+        let mut rows = vec![item(&plain), item(&photo), item(&plain)];
+        rows[0].role = TimelineRole::User;
+        rows[1].role = TimelineRole::User;
+        promote_uploaded_attachment_suffix(&mut rows);
+        for row in &rows[..2] {
+            assert!(matches!(&row.part, AgentPart::Text { text } if text == "hello"));
+        }
+        assert!(rows[0].attachments.is_none());
+        assert_eq!(
+            rows[1].attachments.as_deref(),
+            Some(&[upload.to_string()][..])
+        );
+        assert!(matches!(&rows[2].part, AgentPart::Text { text } if text == &plain));
     }
 
     #[tokio::test]
