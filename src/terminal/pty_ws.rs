@@ -589,6 +589,7 @@ async fn run_kept_pty(
             history,
             display,
             resumed: false,
+            observe: false,
         },
     )
     .await

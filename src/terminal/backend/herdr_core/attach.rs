@@ -34,6 +34,8 @@ pub struct AttachOptions {
     /// Attached at the terminal's current size, that is the closest to a
     /// non-sizing writer the protocol has; observers cannot type at all.
     pub resumed: bool,
+    /// Watch-only stream (`observe: true`): never types, resizes, or shifts focus.
+    pub observe: bool,
 }
 
 pub struct HcAttach {
@@ -105,6 +107,7 @@ impl HcAttach {
             "rows": options.rows.max(1),
             "history": options.history,
             "resumed": options.resumed,
+            "observe": options.observe,
         });
         if let Some(display) = options.display {
             params["display"] = serde_json::to_value(display).unwrap_or(Value::Null);
@@ -186,6 +189,11 @@ impl HcAttach {
         payload[0..2].copy_from_slice(&cols.max(1).to_le_bytes());
         payload[2..4].copy_from_slice(&rows.max(1).to_le_bytes());
         self.send(wire::RESIZE, &payload).await
+    }
+
+    /// Grant flow-control credit for `bytes` consumed on this channel.
+    pub async fn grant_credit(&mut self, bytes: u32) -> io::Result<()> {
+        self.send(wire::CREDIT, &bytes.to_le_bytes()).await
     }
 
     /// Detach this viewer; the terminal keeps running.

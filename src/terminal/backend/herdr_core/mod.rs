@@ -20,6 +20,7 @@
 mod attach;
 #[cfg(unix)]
 pub mod server;
+mod snapshot;
 pub mod wire;
 
 #[cfg(not(unix))]
@@ -530,6 +531,69 @@ impl HerdrCoreBackend {
         Err(BackendError::Unavailable)
     }
 
+    #[cfg(unix)]
+    async fn observe_snapshot(&self, id: &str, history: usize) -> Result<Vec<u8>, BackendError> {
+        const MAX_OBSERVED_PAINT_BYTES: usize = 4 * 1024 * 1024;
+        let socket = self.socket.as_deref().ok_or(BackendError::Unavailable)?;
+        let mut attach = HcAttach::connect(
+            socket,
+            id,
+            AttachOptions {
+                cols: DEFAULT_COLS,
+                rows: DEFAULT_ROWS,
+                history,
+                observe: true,
+                ..AttachOptions::default()
+            },
+        )
+        .await?;
+        let unavailable = |_| BackendError::Unavailable;
+        attach.detach().await.map_err(unavailable)?;
+        let channel = attach.channel;
+        let mut paint = Vec::new();
+        tokio::time::timeout(REQUEST_TIMEOUT, async {
+            while let Some(frame) = attach.frames.recv().await {
+                match frame {
+                    Ok((c, wire::DATA, chunk)) if c == channel => {
+                        let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+                        if paint.len() < MAX_OBSERVED_PAINT_BYTES {
+                            let take = chunk.len().min(MAX_OBSERVED_PAINT_BYTES - paint.len());
+                            paint.extend_from_slice(&chunk[..take]);
+                        }
+                        let _ = attach.grant_credit(len).await;
+                    }
+                    Ok((c, wire::CLOSE, _)) if c == channel => break,
+                    Ok(_) => {}
+                    Err(_) => return Err(BackendError::Unavailable),
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| BackendError::Unavailable)??;
+        Ok(paint)
+    }
+
+    async fn read_pane_plain(&self, id: &str, tail: Option<usize>) -> Result<String, BackendError> {
+        let res = self
+            .call(
+                "terminal.read",
+                json!({
+                    "terminal": id,
+                    "lines": tail.unwrap_or(0),
+                }),
+            )
+            .await?;
+        let text = res.get("text").and_then(Value::as_str).unwrap_or_default();
+        Ok(match tail {
+            Some(lines) => {
+                let all: Vec<&str> = text.lines().collect();
+                all[all.len().saturating_sub(lines)..].join("\n")
+            }
+            None => text.to_owned(),
+        })
+    }
+
     fn terminal_to_pane(
         &self,
         term: &HcTerminal,
@@ -965,32 +1029,27 @@ impl TerminalBackend for HerdrCoreBackend {
 
     fn read_pane<'a>(&'a self, request: &'a ReadPane) -> BackendFuture<'a, PaneOutput> {
         Box::pin(async move {
-            // `terminal.read` is the screen plus `lines` of history, as plain
-            // text: no ANSI and no absolute range, so `range` stays `None`
-            // (see `PaneRange`) and a tail read is cut to the lines asked for.
             let tail = match request.source {
                 OutputSource::Visible => None,
                 OutputSource::Recent | OutputSource::RecentUnwrapped | OutputSource::Detection => {
                     Some(request.lines as usize)
                 }
             };
-            let res = self
-                .call(
-                    "terminal.read",
-                    json!({
-                        "terminal": request.pane_id.as_str(),
-                        "lines": tail.unwrap_or(0),
-                    }),
-                )
-                .await?;
-            let text = res.get("text").and_then(Value::as_str).unwrap_or_default();
-            let text = match tail {
-                Some(lines) => {
-                    let all: Vec<&str> = text.lines().collect();
-                    all[all.len().saturating_sub(lines)..].join("\n")
+            #[cfg(unix)]
+            let text = match self
+                .observe_snapshot(request.pane_id.as_str(), tail.unwrap_or(0))
+                .await
+            {
+                Ok(raw) => {
+                    snapshot::format_observed_paint(&raw, request.format, request.source, tail)
                 }
-                None => text.to_owned(),
+                Err(BackendError::InvalidTarget(_)) => {
+                    self.read_pane_plain(request.pane_id.as_str(), tail).await?
+                }
+                Err(error) => return Err(error),
             };
+            #[cfg(not(unix))]
+            let text = self.read_pane_plain(request.pane_id.as_str(), tail).await?;
             Ok(PaneOutput {
                 text,
                 revision: None,

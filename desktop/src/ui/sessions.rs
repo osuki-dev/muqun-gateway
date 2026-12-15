@@ -8,7 +8,7 @@ use rune::El;
 use rune::{el, TextEdit, Tx};
 use rune_kit::glyphs::{FOLDER, FOLDER_OPEN, SEARCH};
 use rune_kit::shell::{Sidebar, SidebarRow};
-use rune_kit::{ButtonVariant, ControlSize, Kit, Menu, MenuItem, TextInput};
+use rune_kit::{Kit, Menu, MenuItem, TextInput};
 
 use super::icons::{INBOX, SETTINGS, TASK};
 use super::{now_ms, title_of, Activity, Mode, OpenMenu, UiState};
@@ -507,8 +507,12 @@ fn tree<'a>(
                         commit_project_rename,
                         |s: &mut UiState, _: &mut Tx| s.rename_project = None,
                     );
-                } else if let (true, Some(p)) = (editable, project) {
-                    row = row.trailing(project_menu(s, k, layer, p));
+                } else if let (true, Some(p), Some(OpenMenu::Project { id: open_id, at })) =
+                    (editable, project, &s.menu)
+                {
+                    if open_id == &id {
+                        mount_project_menu(s, k, layer, p, &key, *at);
+                    }
                 }
                 let toggle_id = id.clone();
                 let mut el = row
@@ -519,8 +523,11 @@ fn tree<'a>(
                     .key(key);
                 if editable {
                     let id = id.clone();
-                    el = el.on_secondary_press(move |s: &mut UiState, _, _: &mut Tx| {
-                        s.menu = Some(OpenMenu::Project(id.clone()));
+                    el = el.on_secondary_press(move |s: &mut UiState, at, _: &mut Tx| {
+                        s.menu = Some(OpenMenu::Project {
+                            id: id.clone(),
+                            at: Some(at.into()),
+                        });
                     });
                 }
                 out.push(el);
@@ -576,28 +583,35 @@ fn commit_project_rename(s: &mut UiState, _: &mut Tx) {
     }
 }
 
-/// Pin, hide, rename: one project's menu, anchored to its row's button.
-fn project_menu(s: &UiState, k: &Kit, layer: &mut Vec<El>, p: &Project) -> El {
-    let open = s.menu == Some(OpenMenu::Project(p.id.clone()));
+fn context_menu_point(row_key: &str, at: Option<super::MenuPoint>) -> (f32, f32) {
+    at.map(|p| (p.x, p.y))
+        .or_else(|| rune::memo::window_layout_with(row_key, |r| (r[0], r[1] + r[3])))
+        .unwrap_or((0.0, 0.0))
+}
+
+/// Pin, hide, rename: one project's context menu, opened on secondary press.
+fn mount_project_menu(
+    s: &UiState,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    p: &Project,
+    row_key: &str,
+    at: Option<super::MenuPoint>,
+) {
     let prefs = prefs_of(s, &p.id);
     let id = p.id.clone();
     let name = prefs.name.clone().unwrap_or_else(|| p.display.1.clone());
     let (pin_id, hide_id, reset_id) = (id.clone(), id.clone(), id.clone());
     let language = s.cfg.general.language;
     let t = |en: &'static str| super::copy::tr_ref(language, en);
+    let (x, y) = context_menu_point(row_key, at);
     let mut menu = Menu::new(format!("pmenu-{id}"))
-        .trigger(menu_button(
-            s,
-            k,
-            &format!("pbtn-{id}"),
-            t("Project actions"),
-            open,
-            {
-                let id = id.clone();
-                move |s: &mut UiState| s.menu = (!open).then(|| OpenMenu::Project(id.clone()))
-            },
-        ))
-        .open(open)
+        .label(t("Project actions"))
+        .open(true)
+        .at(x, y)
+        .min_width(180.0)
+        .focus_return(row_key)
+        .modal_secondary_repost(true)
         .on_close(|s: &mut UiState| s.menu = None)
         .item(
             MenuItem::new(if prefs.pinned {
@@ -629,39 +643,7 @@ fn project_menu(s: &UiState, k: &Kit, layer: &mut Vec<El>, p: &Project) -> El {
                 .on_select(move |s: &mut UiState| set_prefs(s, &reset_id, |p| p.name = None)),
         );
     }
-    let trigger = menu.build(k, layer);
-    if open {
-        trigger
-    } else {
-        trigger.group_opacity(0.0, 1.0)
-    }
-}
-
-/// The small arrow that opens a row's menu.
-fn menu_button(
-    s: &UiState,
-    k: &Kit,
-    key: &str,
-    label: &str,
-    open: bool,
-    press: impl Fn(&mut UiState) + 'static,
-) -> El {
-    super::art::direction_button(
-        s,
-        k,
-        label,
-        if open {
-            -std::f32::consts::FRAC_PI_2
-        } else {
-            std::f32::consts::FRAC_PI_2
-        },
-    )
-    .variant(ButtonVariant::GhostMuted)
-    .control_size(ControlSize::Small)
-    .expanded(open)
-    .on_press(press)
-    .build(k)
-    .key(key.to_string())
+    menu.build_overlay(k, layer);
 }
 
 fn commit_rename(s: &mut UiState, _: &mut Tx) {
@@ -710,10 +692,16 @@ fn start_rename(s: &mut UiState, computer: &str, asid: &str) {
     s.rename_edit.focused = true;
 }
 
-/// Rename, pin, fork, delete: one session's menu.
-fn session_menu(s: &UiState, k: &Kit, layer: &mut Vec<El>, computer: &str, asid: &str) -> El {
-    let menu_key = format!("{computer}:{asid}");
-    let open = s.menu == Some(OpenMenu::Session(menu_key.clone()));
+/// Rename, pin, fork, delete: one session's context menu, opened on secondary press.
+fn mount_session_menu(
+    s: &UiState,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    computer: &str,
+    asid: &str,
+    row_key: &str,
+    at: Option<super::MenuPoint>,
+) {
     let pinned = s.cfg.general.pinned.iter().any(|p| p == asid);
     let id = asid.to_string();
     let comp = computer.to_string();
@@ -723,19 +711,14 @@ fn session_menu(s: &UiState, k: &Kit, layer: &mut Vec<El>, computer: &str, asid:
     let split_id = id.clone();
     let language = s.cfg.general.language;
     let t = |en: &'static str| super::copy::tr_ref(language, en);
-    let trigger = Menu::new(format!("smenu-{computer}-{id}"))
-        .trigger(menu_button(
-            s,
-            k,
-            &format!("sbtn-{computer}-{id}"),
-            t("Session actions"),
-            open,
-            {
-                let menu_key = menu_key.clone();
-                move |s: &mut UiState| s.menu = (!open).then(|| OpenMenu::Session(menu_key.clone()))
-            },
-        ))
-        .open(open)
+    let (x, y) = context_menu_point(row_key, at);
+    Menu::new(format!("smenu-{computer}-{id}"))
+        .label(t("Session actions"))
+        .open(true)
+        .at(x, y)
+        .min_width(180.0)
+        .focus_return(row_key)
+        .modal_secondary_repost(true)
         .on_close(|s: &mut UiState| s.menu = None)
         .item(
             MenuItem::new(t("Rename…"))
@@ -781,12 +764,7 @@ fn session_menu(s: &UiState, k: &Kit, layer: &mut Vec<El>, computer: &str, asid:
                     s.send(Command::DeleteSession(AgentSessionId(delete_id.clone())));
                 }),
         )
-        .build(k, layer);
-    if open {
-        trigger
-    } else {
-        trigger.group_opacity(0.0, 1.0)
-    }
+        .build_overlay(k, layer);
 }
 
 /// The agent's mark with a small lit dot at its corner: breathing in the
@@ -1375,7 +1353,6 @@ fn session_children_block(
         .key(format!("session-children-{key}"))
         .w_full()
         .pl(20.0)
-        .pr(4.0)
         .mb(6.0)
         .child(
             el().w(1.5)
@@ -1531,24 +1508,32 @@ fn session_row(
             .on_press(move |s: &mut UiState| {
                 s.toggle_session_group(&toggle_comp, &toggle_id, expanded, &needs);
             });
-        row = row.trailing(
-            rune::row()
-                .gap(3.0)
-                .center_y()
-                .children(sidebar_pr_badge(s, k, computer, asid, git.as_ref()))
-                .child(group_pill)
-                .child(session_menu(s, k, layer, computer, asid)),
-        );
+        row = match sidebar_pr_badge(s, k, computer, asid, git.as_ref()) {
+            Some(pr_pill) => row.trailing(
+                rune::row()
+                    .gap(4.0)
+                    .center_y()
+                    .child(pr_pill)
+                    .child(group_pill),
+            ),
+            None => row.trailing(group_pill),
+        };
     } else if let Some(pr_pill) = sidebar_pr_badge(s, k, computer, asid, git.as_ref()) {
-        row = row.trailing(
-            rune::row()
-                .gap(3.0)
-                .center_y()
-                .child(pr_pill)
-                .child(session_menu(s, k, layer, computer, asid)),
-        );
+        row = row.trailing(pr_pill);
+    }
+    let row_key = if is_active_computer {
+        format!("session-{asid}")
     } else {
-        row = row.trailing(session_menu(s, k, layer, computer, asid));
+        format!("session-{computer}-{asid}")
+    };
+    let (menu_key, rename_id, rename_comp) =
+        (format!("{computer}:{asid}"), id.clone(), comp.clone());
+    if !renaming {
+        if let Some(OpenMenu::Session { key, at }) = &s.menu {
+            if key == &menu_key {
+                mount_session_menu(s, k, layer, computer, asid, &row_key, *at);
+            }
+        }
     }
     let [accent, _, _] = look.highlight_colors(k);
     let mut row_k = k.clone();
@@ -1556,8 +1541,6 @@ fn session_row(
         row_k.c.text_base = accent;
         row_k.c.pressed = rune::Color::TRANSPARENT;
     }
-    let (menu_key, rename_id, rename_comp) =
-        (format!("{computer}:{asid}"), id.clone(), comp.clone());
     // Ctrl-, Cmd-, Alt-, or Shift-click opens the session beside the current one.
     row.on_select(move |s: &mut UiState, tx: &mut Tx| {
         let mods = tx.mods();
@@ -1571,16 +1554,15 @@ fn session_row(
     .on_double_click(move |s: &mut UiState, _: &mut Tx| start_rename(s, &rename_comp, &rename_id))
     .build(&row_k)
     .control_click_presses()
-    .key(if is_active_computer {
-        format!("session-{asid}")
-    } else {
-        format!("session-{computer}-{asid}")
-    })
+    .key(row_key)
     .help(info.directory.clone().unwrap_or_default())
     .radius(k.radius.lg)
     .mb(if expanded { 2.0 } else { 4.0 })
-    .on_secondary_press(move |s: &mut UiState, _, _: &mut Tx| {
-        s.menu = Some(OpenMenu::Session(menu_key.clone()));
+    .on_secondary_press(move |s: &mut UiState, at, _: &mut Tx| {
+        s.menu = Some(OpenMenu::Session {
+            key: menu_key.clone(),
+            at: Some(at.into()),
+        });
     })
 }
 
@@ -3027,5 +3009,181 @@ mod tests {
             "expanded search well should span the header row, got width {}",
             expanded_search.rect[2]
         );
+    }
+
+    #[test]
+    fn sidebar_rows_omit_trailing_menu_chevron_align_with_running_and_open_context_menu_on_right_click(
+    ) {
+        use crate::ui::orchestration::{MaoRun, MaoSubtaskView};
+        use rune::{Env, Runtime};
+
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.cfg.current_computer = "local".into();
+        s.cfg.appearance.reduced_motion = true;
+        s.splash = None;
+        let now = now_ms();
+
+        let mut plain = session("ses-plain", now);
+        plain.title = "Plain Working Session".into();
+        plain.status = muqun_gateway::agents::AgentSessionStatus::Busy;
+
+        let mut grouped = session("ses-grouped", now - 1);
+        grouped.title = "Grouped Session".into();
+        let mut child = session("ses-worker", now - 2);
+        child.title = "Worker Subagent".into();
+
+        s.sessions = vec![plain, grouped, child];
+        s.orchestration.runs.push(MaoRun {
+            id: "o_1".into(),
+            coder_asid: "ses-grouped".into(),
+            subtasks: vec![MaoSubtaskView {
+                task_id: "t-1".into(),
+                asid: Some("ses-worker".into()),
+                ..MaoSubtaskView::default()
+            }],
+            ..MaoRun::default()
+        });
+        s.open_session("ses-plain");
+        s.mode = Mode::Session;
+
+        let mut rt = Runtime::new(s, crate::ui::view, (1280.0, 800.0), Env::new(true, 1.0));
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let nodes = rt.elements();
+        assert!(
+            !nodes.iter().any(|n| {
+                n.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("sbtn-") || k.starts_with("pbtn-"))
+            }),
+            "sidebar rows must not render trailing dropdown chevron buttons"
+        );
+
+        let is_descendant = |nodes: &[rune::ElementInfo], mut idx: usize, ancestor: usize| {
+            while let Some(p) = nodes[idx].parent {
+                if p == ancestor {
+                    return true;
+                }
+                idx = p;
+            }
+            false
+        };
+
+        let plain_idx = nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some("session-ses-plain"))
+            .expect("plain session row");
+        let grouped_idx = nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some("session-ses-grouped"))
+            .expect("grouped session row");
+        let running_idx = nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some("nav-running"))
+            .expect("Running footer row");
+
+        // Outer widths and right edges match `nav-running` identically.
+        let plain_right = nodes[plain_idx].rect[0] + nodes[plain_idx].rect[2];
+        let grouped_right = nodes[grouped_idx].rect[0] + nodes[grouped_idx].rect[2];
+        let running_right = nodes[running_idx].rect[0] + nodes[running_idx].rect[2];
+        assert!(
+            (plain_right - running_right).abs() < 0.5
+                && (grouped_right - running_right).abs() < 0.5,
+            "session row right edges ({plain_right}, {grouped_right}) must align with Running ({running_right})"
+        );
+
+        // Plain row's `lines` box and grouped row's `sgrp-toggle` pill extend all the way
+        // to the row's 8pt inner padding (matching `nav-running`), with zero ~28pt button gap.
+        let plain_lines = nodes
+            .iter()
+            .enumerate()
+            .find(|(i, n)| {
+                is_descendant(&nodes, *i, plain_idx) && n.key.as_deref() == Some("lines")
+            })
+            .map(|(_, n)| n)
+            .expect("plain row lines");
+        let group_pill = nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("sgrp-toggle-local-ses-grouped"))
+            .expect("grouped row sub-session pill");
+        assert!(
+            (plain_right - (plain_lines.rect[0] + plain_lines.rect[2]) - 8.0).abs() < 1.0,
+            "plain row text container must reach right inner padding (row_right={plain_right}, lines={:?})",
+            plain_lines.rect
+        );
+        assert!(
+            (grouped_right - (group_pill.rect[0] + group_pill.rect[2]) - 8.0).abs() < 1.0,
+            "grouped row pill must reach right inner padding (row_right={grouped_right}, pill={:?})",
+            group_pill.rect
+        );
+
+        // Right-clicking the lower (grouped) session row opens its context menu at the click point.
+        let click2_x = nodes[grouped_idx].rect[0] + 80.0;
+        let click2_y = nodes[grouped_idx].rect[1] + 24.0;
+        rt.secondary_down(click2_x, click2_y);
+        rt.secondary_up(click2_x, click2_y);
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+        let open_nodes = rt.elements();
+        let grouped_menu = open_nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("smenu-local-ses-grouped-menu"))
+            .expect("grouped session context menu opened");
+        assert!(
+            (grouped_menu.rect[0] - click2_x).abs() < 2.0
+                && (grouped_menu.rect[1] - click2_y).abs() < 2.0,
+            "context menu should open at pointer ({click2_x}, {click2_y}), got {:?}",
+            grouped_menu.rect
+        );
+
+        // Right-clicking the upper (plain) session row (outside the open menu) retargets in one click.
+        let click_x = nodes[plain_idx].rect[0] + 60.0;
+        let click_y = nodes[plain_idx].rect[1] + 12.0;
+        assert!(
+            click_y < grouped_menu.rect[1],
+            "second right-click ({click_y}) must lie outside the first menu ({:?})",
+            grouped_menu.rect
+        );
+        rt.secondary_down(click_x, click_y);
+        rt.secondary_up(click_x, click_y);
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+        let retargeted_nodes = rt.elements();
+        assert!(
+            !retargeted_nodes
+                .iter()
+                .any(|n| n.key.as_deref() == Some("smenu-local-ses-grouped-menu")),
+            "previous session context menu dismissed"
+        );
+        let plain_menu = retargeted_nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("smenu-local-ses-plain-menu"))
+            .expect("second session context menu opened on single secondary press");
+        assert!(
+            (plain_menu.rect[0] - click_x).abs() < 2.0
+                && (plain_menu.rect[1] - click_y).abs() < 2.0,
+            "retargeted context menu should open at pointer ({click_x}, {click_y}), got {:?}",
+            plain_menu.rect
+        );
+
+        // Selecting "Pin" (item 1) pins the session and closes the context menu.
+        let (pin_x, pin_y) = rt
+            .find("smenu-local-ses-plain-item1")
+            .expect("Pin menu item");
+        rt.pointer_down(pin_x, pin_y);
+        rt.pointer_up(pin_x, pin_y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.menu.is_none());
+        assert!(rt
+            .state
+            .cfg
+            .general
+            .pinned
+            .contains(&"ses-plain".to_string()));
     }
 }

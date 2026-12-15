@@ -531,7 +531,6 @@ fn mount_which_key(s: &UiState, k: &Kit, layer: &mut Vec<El>) {
                     which_key_item(k, "g-s", &["s"], tr_ref(language, "Session")),
                     which_key_item(k, "g-w", &["w"], tr_ref(language, "Window")),
                     which_key_item(k, "g-t", &["t"], tr_ref(language, "Terminal")),
-                    which_key_item(k, "g-g", &["g"], tr_ref(language, "Git")),
                     which_key_item(k, "g-p", &["p"], tr_ref(language, "Plugins")),
                     which_key_item(k, "g-o", &["o"], tr_ref(language, "Open")),
                 ],
@@ -544,6 +543,7 @@ fn mount_which_key(s: &UiState, k: &Kit, layer: &mut Vec<El>) {
                     which_key_item(k, "focus", &["Space", ";"], tr_ref(language, "Focus")),
                     which_key_item(k, "palette", &["k"], tr_ref(language, "Palette")),
                     which_key_item(k, "new-session", &["n"], tr_ref(language, "New session")),
+                    which_key_item(k, "git", &["g"], tr_ref(language, "Git")),
                     which_key_item(k, "sidebar", &["b"], tr_ref(language, "Sidebar")),
                     which_key_item(k, "activity", &["i"], tr_ref(language, "Activity")),
                     which_key_item(k, "pages", &["H/I/T/S"], tr_ref(language, "Pages")),
@@ -571,6 +571,7 @@ fn mount_which_key(s: &UiState, k: &Kit, layer: &mut Vec<El>) {
                 which_key_item(k, "s-r", &["r"], tr_ref(language, "Recent session")),
                 which_key_item(k, "s-c", &["c"], tr_ref(language, "Focus composer")),
                 which_key_item(k, "s-f", &["/", "f"], tr_ref(language, "Search messages")),
+                which_key_item(k, "s-d", &["d"], tr_ref(language, "Diff")),
             ],
         )
         .px(16.0)
@@ -604,17 +605,6 @@ fn mount_which_key(s: &UiState, k: &Kit, layer: &mut Vec<El>) {
                 which_key_item(k, "t-h", &["h", "v"], tr_ref(language, "Split")),
                 which_key_item(k, "t-z", &["z"], tr_ref(language, "Zoom")),
                 which_key_item(k, "t-f", &["/", "["], tr_ref(language, "Search")),
-            ],
-        )
-        .px(16.0)
-        .py(12.0),
-        Some(keymap::LeaderGroup::Git) => which_key_column(
-            k,
-            "git",
-            tr_ref(language, "Git"),
-            vec![
-                which_key_item(k, "git-g", &["g"], tr_ref(language, "Git inspector")),
-                which_key_item(k, "git-d", &["d"], tr_ref(language, "Diff")),
             ],
         )
         .px(16.0)

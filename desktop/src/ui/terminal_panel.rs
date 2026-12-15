@@ -551,7 +551,12 @@ fn fallback_colors(k: &Kit) -> Colors {
 impl UiState {
     /// Give the terminal sink exclusive keyboard focus and sync split-tile focus.
     pub fn focus_terminal(&mut self) {
-        if self.in_split() {
+        if self.in_split()
+            && !self
+                .tiles
+                .get(self.focus)
+                .is_some_and(super::Tile::is_terminal)
+        {
             if let Some(i) = self.tile_of_terminal() {
                 if self.focus != i {
                     self.focus_tile(i);
@@ -2605,6 +2610,7 @@ impl UiState {
         let action = [
             Action::ToggleFocus,
             Action::ToggleTerminal,
+            Action::ToggleGit,
             Action::NewShell,
             Action::TermNewTab,
             Action::TermCloseTab,
@@ -2621,6 +2627,9 @@ impl UiState {
             match action {
                 Action::ToggleFocus => self.toggle_focus_tx(tx),
                 Action::ToggleTerminal => self.toggle_terminal_tx(tx),
+                Action::ToggleGit => {
+                    let _ = self.toggle_git_panel_tx(tx);
+                }
                 Action::NewShell => {
                     self.open_terminal_default();
                     self.restart_terminal();

@@ -188,6 +188,27 @@ fn terminal_pane(s: &mut UiState) -> &mut PaneState {
     &mut s.term.pane
 }
 
+/// Window-space point where a context menu was opened.
+#[derive(Debug, Clone, Copy)]
+pub struct MenuPoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl From<rune::PointerPress> for MenuPoint {
+    fn from(p: rune::PointerPress) -> Self {
+        Self { x: p.x, y: p.y }
+    }
+}
+
+impl PartialEq for MenuPoint {
+    fn eq(&self, other: &Self) -> bool {
+        self.x.to_bits() == other.x.to_bits() && self.y.to_bits() == other.y.to_bits()
+    }
+}
+
+impl Eq for MenuPoint {}
+
 /// The one open dropdown (or row menu), if any.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenMenu {
@@ -214,10 +235,16 @@ pub enum OpenMenu {
     StartComputer,
     /// The start page's folder picker.
     StartFolder,
-    /// A session row's actions (by asid).
-    Session(String),
-    /// A project row's actions (by project id / root).
-    Project(String),
+    /// A session row's context menu (by `{computer}:{asid}`).
+    Session {
+        key: String,
+        at: Option<MenuPoint>,
+    },
+    /// A project row's context menu (by project id / root).
+    Project {
+        id: String,
+        at: Option<MenuPoint>,
+    },
     /// A queued prompt chip above the composer (by inbox item id).
     Queued(String),
     /// The session header's overflow (rename, delete …).
@@ -894,6 +921,10 @@ pub struct UiState {
     pub leader_armed: Option<std::time::Instant>,
     /// Active 2nd-level semantic sub-group in `Which-Key` mode (`+session`, `+window`, etc.).
     pub leader_group: Option<keymap::LeaderGroup>,
+    /// Most recently focused `(computer, asid)` agent session, and the session
+    /// to return focus to when a popped floating Git / `lazygit` window closes.
+    pub last_session_focus: Option<(String, String)>,
+    pub git_return_session: Option<(String, String)>,
     /// Active shortcut recording target in `Settings → Shortcuts`.
     pub recording_key: Option<keymap::RecordingTarget>,
     /// Sink for any overlay `TextInput` during its exit transition after close.
@@ -1205,6 +1236,8 @@ impl UiState {
             keys_sheet: None,
             leader_armed: None,
             leader_group: None,
+            last_session_focus: None,
+            git_return_session: None,
             recording_key: None,
             closed_edit: TextEdit::new(""),
             tray_shown: None,
@@ -2779,7 +2812,9 @@ impl UiState {
         if self.current_computer() != computer {
             self.switch_computer(computer.clone());
         }
-        self.session_computers.insert(asid.to_string(), computer);
+        self.session_computers
+            .insert(asid.to_string(), computer.clone());
+        self.last_session_focus = Some((computer, asid.to_string()));
         self.open_session_current(asid);
     }
 
@@ -3883,7 +3918,12 @@ impl UiState {
                 return Some(pinned.as_str());
             }
         }
-        self.selected.as_deref()
+        self.selected.as_deref().or_else(|| {
+            self.last_session_focus
+                .as_ref()
+                .map(|(_, asid)| asid.as_str())
+                .filter(|asid| self.session_by_id(asid).is_some() || self.tile_of(asid).is_some())
+        })
     }
 
     pub fn panel_target_session(&self) -> Option<&AgentSessionInfo> {
@@ -4197,7 +4237,46 @@ impl UiState {
     }
 
     pub fn toggle_git_panel(&mut self) {
-        self.open_git_window_for(None);
+        let _ = self.toggle_git_panel_inner();
+    }
+
+    fn toggle_git_panel_inner(&mut self) -> bool {
+        if !crate::plugin::is_enabled("git", &self.cfg.plugins_disabled) {
+            return false;
+        }
+        if self.mode == Mode::Session {
+            if let Some(tab_idx) = self.lazygit_tab_of_tile(self.focus) {
+                self.term_close_tab(tab_idx);
+                return true;
+            }
+            if self.tile_of_plugin("git") == Some(self.focus) {
+                self.close_tile(self.focus);
+                return true;
+            }
+        }
+        self.open_git_window_for_inner(None)
+    }
+
+    pub fn toggle_git_panel_tx(&mut self, tx: &mut rune::Tx) -> bool {
+        let handled = self.toggle_git_panel_inner();
+        if handled {
+            self.sync_git_focus_tx(tx);
+        }
+        handled
+    }
+
+    pub fn open_git_window_for_tx(&mut self, target_asid: Option<&str>, tx: &mut rune::Tx) {
+        if self.open_git_window_for_inner(target_asid) {
+            self.sync_git_focus_tx(tx);
+        }
+    }
+
+    fn sync_git_focus_tx(&self, tx: &mut rune::Tx) {
+        if self.term.sink.focused {
+            tx.focus("terminal-keys", false);
+        } else if self.draft.focused {
+            tx.focus("draft", false);
+        }
     }
 
     /// Default spacious floating window rectangle for Git / `lazygit`.
@@ -4212,13 +4291,22 @@ impl UiState {
         [x, y, w, h]
     }
 
-    /// Repository label for tile `i` when it hosts a dedicated `lazygit` tab.
-    pub fn lazygit_tile_repo_label(&self, tile_idx: usize) -> Option<String> {
+    fn lazygit_tab_of_tile(&self, tile_idx: usize) -> Option<usize> {
         let tile = self.tiles.get(tile_idx)?;
         if !tile.is_terminal() {
             return None;
         }
         let tab_idx = tile.term_tab.unwrap_or(self.term.active_tab);
+        let tab = self.term.tabs.get(tab_idx)?;
+        self.term
+            .lazygit_tabs
+            .contains_key(&tab.id)
+            .then_some(tab_idx)
+    }
+
+    /// Repository label for tile `i` when it hosts a dedicated `lazygit` tab.
+    pub fn lazygit_tile_repo_label(&self, tile_idx: usize) -> Option<String> {
+        let tab_idx = self.lazygit_tab_of_tile(tile_idx)?;
         let tab = self.term.tabs.get(tab_idx)?;
         let (_, cwd) = self.term.lazygit_tabs.get(&tab.id)?;
         let name = cwd
@@ -4250,20 +4338,106 @@ impl UiState {
         None
     }
 
+    /// Close any other popped floating `lazygit` windows so switching to a
+    /// different split session and pressing `Leader + G` replaces the floating
+    /// modal cleanly without stacking modals or exhausting `MAX_TILES`. Docked
+    /// (`!tile.popped`) `lazygit` panes are preserved.
+    fn close_other_popped_lazygit_windows(
+        &mut self,
+        keep_remote: Option<&str>,
+        keep_cwd: &std::path::Path,
+    ) {
+        let stale_tab_ids: Vec<u64> = self
+            .tiles
+            .iter()
+            .filter(|t| t.popped && t.is_terminal())
+            .filter_map(|t| {
+                let tab_idx = t.term_tab.unwrap_or(self.term.active_tab);
+                let tab = self.term.tabs.get(tab_idx)?;
+                let (comp, tab_cwd) = self.term.lazygit_tabs.get(&tab.id)?;
+                (comp.as_deref() != keep_remote || tab_cwd != keep_cwd).then_some(tab.id)
+            })
+            .collect();
+        for tab_id in stale_tab_ids {
+            if let Some(idx) = self.term.tabs.iter().position(|t| t.id == tab_id) {
+                self.term_close_tab(idx);
+            }
+        }
+    }
+
+    /// The `(computer, asid)` of the currently active agent session (in single
+    /// session or split view). Returns `None` on `Mode::Home`.
+    pub fn active_git_session(&self) -> Option<(String, String)> {
+        if self.mode == Mode::Home {
+            return None;
+        }
+        if self.mode == Mode::Session {
+            if let Some(tile) = self.tiles.get(self.focus) {
+                if let Some(asid) = tile.asid.as_deref() {
+                    return Some((self.tile_computer(self.focus), asid.to_owned()));
+                }
+            }
+            if !self.in_split() {
+                if let Some(asid) = self.selected.as_deref() {
+                    return Some((self.active_session_computer(), asid.to_owned()));
+                }
+            }
+            if let Some((comp, asid)) = &self.last_session_focus {
+                if self.tiles.iter().enumerate().any(|(j, t)| {
+                    t.asid.as_deref() == Some(asid.as_str()) && self.tile_computer(j) == *comp
+                }) {
+                    return Some((comp.clone(), asid.clone()));
+                }
+            }
+            for (j, tile) in self.tiles.iter().enumerate() {
+                if let Some(asid) = tile.asid.as_deref() {
+                    return Some((self.tile_computer(j), asid.to_owned()));
+                }
+            }
+        }
+        if let Some(asid) = self.selected.as_deref() {
+            let comp = self
+                .computer_of_session(asid)
+                .unwrap_or_else(|| self.current_computer().to_owned());
+            return Some((comp, asid.to_owned()));
+        }
+        if let Some((comp, asid)) = &self.last_session_focus {
+            if self.session_on_computer(comp, asid).is_some()
+                || self
+                    .tiles
+                    .iter()
+                    .any(|t| t.asid.as_deref() == Some(asid.as_str()))
+            {
+                return Some((comp.clone(), asid.clone()));
+            }
+        }
+        None
+    }
+
     pub fn is_git_window_open_for(&self, target_asid: Option<&str>) -> bool {
-        let asid = target_asid.or(self.selected.as_deref());
-        if let Some(asid) = asid {
-            if let Some(git) = self.session_git_by_id(asid) {
+        let resolved_session = match target_asid {
+            Some(asid) => {
                 let comp = self
                     .computer_of_session(asid)
                     .unwrap_or_else(|| self.current_computer().to_owned());
-                let remote = Self::is_remote_computer_id(&comp).then_some(comp);
-                if let Some(root) = git.repo_root.as_deref() {
-                    if self
-                        .find_lazygit_tile(remote.as_deref(), std::path::Path::new(root))
-                        .is_some()
-                    {
-                        return true;
+                Some((comp, asid.to_owned()))
+            }
+            None => self.active_git_session(),
+        };
+        if let Some((comp, asid)) = resolved_session {
+            if let Some(info) = self
+                .session_on_computer(&comp, &asid)
+                .or_else(|| self.session_by_id(&asid))
+            {
+                if let Some(git) = self.session_git(&comp, info) {
+                    let remote = Self::is_remote_computer_id(&comp).then_some(comp);
+                    if let Some(root) = git.repo_root.as_deref() {
+                        if self
+                            .find_lazygit_tile(remote.as_deref(), std::path::Path::new(root))
+                            .is_some()
+                        {
+                            return true;
+                        }
                     }
                 }
             }
@@ -4271,22 +4445,34 @@ impl UiState {
         self.tile_of_plugin("git").is_some()
     }
 
-    /// Resolve `(remote_computer, repo_root)` for `target_asid` (or the active
-    /// session / Home folder) when it points inside a Git repository.
+    /// Resolve `((computer, asid), remote_computer, repo_root)` for `target_asid`
+    /// (or the active agent session / Home folder) when it points inside a Git repository.
+    #[allow(clippy::type_complexity)]
     fn resolve_git_window_target(
         &self,
         target_asid: Option<&str>,
-    ) -> Option<(Option<String>, PathBuf)> {
-        if let Some(asid) = target_asid.or(self.selected.as_deref()) {
-            let git = self.session_git_by_id(asid)?;
-            let comp = self
-                .computer_of_session(asid)
-                .unwrap_or_else(|| self.current_computer().to_owned());
-            let remote = Self::is_remote_computer_id(&comp).then_some(comp);
-            let root = git
-                .repo_root
-                .or_else(|| self.session_by_id(asid).and_then(|i| i.directory.clone()))?;
-            return Some((remote, PathBuf::from(root)));
+    ) -> Option<(Option<(String, String)>, Option<String>, PathBuf)> {
+        let target_session = match target_asid {
+            Some(asid) => {
+                let comp = self
+                    .tiles
+                    .get(self.focus)
+                    .filter(|t| t.asid.as_deref() == Some(asid))
+                    .and_then(|t| t.computer.clone())
+                    .or_else(|| self.computer_of_session(asid))
+                    .unwrap_or_else(|| self.current_computer().to_owned());
+                Some((comp, asid.to_owned()))
+            }
+            None => self.active_git_session(),
+        };
+        if let Some((comp, asid)) = target_session {
+            let info = self
+                .session_on_computer(&comp, &asid)
+                .or_else(|| self.session_by_id(&asid))?;
+            let git = self.session_git(&comp, info)?;
+            let remote = Self::is_remote_computer_id(&comp).then_some(comp.clone());
+            let root = git.repo_root.or_else(|| info.directory.clone())?;
+            return Some((Some((comp, asid)), remote, PathBuf::from(root)));
         }
         let cwd = self.start_cwd.text.trim();
         let candidate = if cwd.is_empty() {
@@ -4299,7 +4485,7 @@ impl UiState {
             self.branches
                 .get(&candidate.display().to_string())
                 .filter(|b| b.current.is_some())
-                .map(|_| (Some(comp), candidate))
+                .map(|_| (None, Some(comp), candidate))
         } else {
             muqun_gateway::agents::domain::session::inspect_session_git_info(
                 &candidate.to_string_lossy(),
@@ -4309,7 +4495,7 @@ impl UiState {
                     .repo_root
                     .map(PathBuf::from)
                     .unwrap_or_else(|| candidate.clone());
-                (None, root)
+                (None, None, root)
             })
         }
     }
@@ -4319,11 +4505,17 @@ impl UiState {
     /// window when installed on the target host; falls back to the built-in Git
     /// Workbench floating window when `lazygit` is not installed.
     pub fn open_git_window_for(&mut self, target_asid: Option<&str>) {
+        let _ = self.open_git_window_for_inner(target_asid);
+    }
+
+    fn open_git_window_for_inner(&mut self, target_asid: Option<&str>) -> bool {
         if !crate::plugin::is_enabled("git", &self.cfg.plugins_disabled) {
-            return;
+            return false;
         }
-        let Some((remote_computer, repo_cwd)) = self.resolve_git_window_target(target_asid) else {
-            return;
+        let Some((origin_session, remote_computer, repo_cwd)) =
+            self.resolve_git_window_target(target_asid)
+        else {
+            return false;
         };
 
         // 1. Toggle or focus an already-open `lazygit` floating window for this repo.
@@ -4333,6 +4525,10 @@ impl UiState {
             if self.mode == Mode::Session && self.focus == tile_idx {
                 self.term_close_tab(tab_idx);
             } else {
+                if let Some(origin) = origin_session {
+                    self.last_session_focus = Some(origin.clone());
+                    self.git_return_session = Some(origin);
+                }
                 self.release_plugin_page();
                 self.mode = Mode::Session;
                 if !self.tiles.get(tile_idx).is_some_and(|t| t.popped) {
@@ -4341,7 +4537,7 @@ impl UiState {
                 self.focus_tile(tile_idx);
                 self.focus_terminal();
             }
-            return;
+            return true;
         }
 
         // 2. Check whether `lazygit` is installed on the target host.
@@ -4361,22 +4557,35 @@ impl UiState {
         };
 
         if let Some(cmd) = lazygit_cmd {
+            self.close_other_popped_lazygit_windows(remote_computer.as_deref(), &repo_cwd);
+            if let Some(origin) = origin_session {
+                self.last_session_focus = Some(origin.clone());
+                self.git_return_session = Some(origin);
+            }
             self.open_lazygit_floating_tile(remote_computer, repo_cwd, cmd);
-            return;
+            return true;
         }
 
         // 3. Fallback when `lazygit` is not installed: toggle or open the
         //    built-in Git Workbench as a unified floating window (`•••  ✕`).
         if let Some(i) = self.tile_of_plugin("git") {
-            if self.mode == Mode::Session && self.focus == i && self.tiles[i].popped {
+            if self.mode == Mode::Session
+                && self.focus == i
+                && self.tiles[i].popped
+                && origin_session
+                    .as_ref()
+                    .is_none_or(|(_, asid)| self.panel_target_asid() == Some(asid.as_str()))
+            {
                 self.close_tile(i);
-                return;
+                return true;
             }
         }
-        if let Some(asid) = target_asid
-            .map(str::to_owned)
-            .or_else(|| self.selected.clone())
-        {
+        if let Some((comp, asid)) = origin_session {
+            self.last_session_focus = Some((comp.clone(), asid.clone()));
+            self.git_return_session = Some((comp, asid.clone()));
+            if matches!(self.panel_target, PanelTarget::Pinned(_)) {
+                self.panel_target = PanelTarget::Pinned(asid.clone());
+            }
             self.refresh_git_panel_for(&asid, false);
         }
         self.open_plugin_float("git");
@@ -4384,6 +4593,7 @@ impl UiState {
             self.tiles[i].floating_rect = Some(Self::git_floating_rect(i, self.tile_grid));
             self.persist_tiles();
         }
+        true
     }
 
     fn open_lazygit_floating_tile(
@@ -4681,8 +4891,10 @@ impl UiState {
         }
         if i == self.focus {
             self.mode = Mode::Session;
-            match &self.tiles[i].content {
+            let current_content = self.tiles[i].content.clone();
+            match &current_content {
                 TileContent::Session(asid) => {
+                    self.last_session_focus = Some((self.tile_computer(i), asid.clone()));
                     if self.selected.as_ref() != Some(asid) {
                         self.selected = Some(asid.clone());
                         self.sync_watch();
@@ -4723,8 +4935,10 @@ impl UiState {
         self.reset_panel_session_state(false);
         self.mode = Mode::Session;
 
-        match &self.tiles[i].content {
-            TileContent::Session(_) => {
+        let next_content = self.tiles[i].content.clone();
+        match &next_content {
+            TileContent::Session(asid) => {
+                self.last_session_focus = Some((self.tile_computer(i), asid.clone()));
                 self.draft.focused = true;
                 self.term.sink.focused = false;
                 self.sync_watch();
@@ -5243,16 +5457,36 @@ impl UiState {
             }
         }
         let gone_comp = self.tile_computer(i);
+        let was_git_float = self.tiles[i].popped
+            && (self.tiles[i].is_terminal()
+                || self.tiles[i].is_empty()
+                || matches!(&self.tiles[i].content, TileContent::Custom { id, .. } if id == "git"));
         if i == self.focus {
-            // Hand focus to a neighbour first so its state comes to the top.
-            let next = if i + 1 < self.tiles.len() {
-                i + 1
+            // Return focus to the session that opened a floating Git / lazygit
+            // window when closing it; otherwise hand focus to a neighbour.
+            let preferred = if was_git_float {
+                self.git_return_session.take().and_then(|(comp, asid)| {
+                    (0..self.tiles.len()).find(|&j| {
+                        j != i
+                            && self.tiles[j].asid.as_deref() == Some(asid.as_str())
+                            && self.tile_computer(j) == comp
+                    })
+                })
             } else {
-                i.saturating_sub(1)
+                None
             };
+            let next = preferred.unwrap_or_else(|| {
+                if i + 1 < self.tiles.len() {
+                    i + 1
+                } else {
+                    i.saturating_sub(1)
+                }
+            });
             if next != i {
                 self.focus_tile(next);
             }
+        } else if was_git_float {
+            self.git_return_session = None;
         }
         let gone = self.tiles.remove(i);
         self.term.on_tile_closed(i);

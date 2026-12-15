@@ -28,13 +28,12 @@ pub enum RecordingTarget {
     Action(Action),
 }
 
-/// 2nd-level Which-Key semantic group (`Leader` then `s`/`w`/`t`/`g`/`p`/`o`).
+/// 2nd-level Which-Key semantic group (`Leader` then `s`/`w`/`t`/`p`/`o`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeaderGroup {
     Session,
     Window,
     Terminal,
-    Git,
     Plugin,
     Open,
 }
@@ -45,7 +44,6 @@ impl LeaderGroup {
             's' => Some(Self::Session),
             'w' => Some(Self::Window),
             't' => Some(Self::Terminal),
-            'g' => Some(Self::Git),
             'p' => Some(Self::Plugin),
             'o' => Some(Self::Open),
             _ => None,
@@ -57,7 +55,6 @@ impl LeaderGroup {
             Self::Session => 's',
             Self::Window => 'w',
             Self::Terminal => 't',
-            Self::Git => 'g',
             Self::Plugin => 'p',
             Self::Open => 'o',
         }
@@ -68,7 +65,6 @@ impl LeaderGroup {
             Self::Session => "Session",
             Self::Window => "Window",
             Self::Terminal => "Terminal",
-            Self::Git => "Git",
             Self::Plugin => "Plugins",
             Self::Open => "Open",
         }
@@ -1120,6 +1116,7 @@ fn handle_leader_group(
             Some('c') => {
                 let _ = run(s, Action::FocusComposer, ev, tx);
             }
+            Some('d' | 'D') => s.toggle_diff_view(),
             _ => {}
         },
         LeaderGroup::Window => match ch {
@@ -1171,15 +1168,6 @@ fn handle_leader_group(
             Some(']') => s.term_next_tab(),
             Some(d @ '1'..='9') => s.term_switch_tab((d as u8 - b'1') as usize),
             Some('d' | 'D') => s.close_terminal(),
-            _ => {}
-        },
-        LeaderGroup::Git => match ch {
-            Some('g') => {
-                if !run(s, Action::ToggleGit, ev, tx) {
-                    s.open_git_panel();
-                }
-            }
-            Some('d') => s.toggle_diff_view(),
             _ => {}
         },
         LeaderGroup::Plugin => match ch {
@@ -1281,6 +1269,9 @@ pub fn handle_leader_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             let _ = run(s, Action::NewSession, ev, tx);
         }
         Some('b') => s.sidebar.toggle(),
+        Some('g' | 'G') => {
+            let _ = s.toggle_git_panel_tx(tx);
+        }
         Some('i') => {
             if !run(s, Action::ToggleInspector, ev, tx) {
                 s.toggle_activity_panel();
@@ -1684,11 +1675,7 @@ pub fn run(s: &mut UiState, action: Action, ev: &KeyEvent, tx: &mut Tx) -> bool 
             }
         }
         A::ToggleGit => {
-            if session {
-                s.toggle_git_panel();
-            } else if s.selected.is_some() {
-                s.open_git_panel();
-            } else {
+            if !s.toggle_git_panel_tx(tx) {
                 return false;
             }
         }
@@ -2825,5 +2812,137 @@ mod tests {
         assert_eq!(rt.state.term.tabs.len(), 2);
         assert_eq!(rt.state.term.active_tab, 1);
         assert!(rt.state.term.sink.focused);
+    }
+
+    #[test]
+    fn leader_g_and_toggle_git_target_the_active_split_agent_session_and_restore_focus_on_close() {
+        use muqun_gateway::agents::SessionGitInfo;
+        use rune::{Env, Key, Mods, Runtime};
+
+        let mut s = state();
+        s.splash = None;
+
+        let make_git_session = |asid: &str, repo_root: &str, repo_name: &str, branch: &str| {
+            let mut info: muqun_gateway::agents::AgentSessionInfo =
+                serde_json::from_value(serde_json::json!({
+                    "asid": asid,
+                    "agent_id": "codex",
+                    "title": asid,
+                    "directory": repo_root,
+                    "status": "idle",
+                    "updated_ms": 100
+                }))
+                .unwrap();
+            info.git_info = Some(SessionGitInfo {
+                branch: Some(branch.into()),
+                repo_root: Some(repo_root.into()),
+                repo_name: Some(repo_name.into()),
+                ..Default::default()
+            });
+            info
+        };
+
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let root_a = dir_a.path().to_string_lossy().into_owned();
+        let root_b = dir_b.path().to_string_lossy().into_owned();
+
+        s.sessions = vec![
+            make_git_session("ses-alpha", &root_a, "repo-alpha", "feat/alpha"),
+            make_git_session("ses-beta", &root_b, "repo-beta", "feat/beta"),
+        ];
+        s.open_session("ses-alpha");
+        s.open_in_tile("ses-beta");
+        assert!(s.in_split());
+        assert_eq!(s.tiles.len(), 2);
+
+        // Focus Tile 0 (`ses-alpha`).
+        s.focus_tile(0);
+        assert_eq!(s.focus, 0);
+        assert_eq!(s.selected.as_deref(), Some("ses-alpha"));
+
+        let mut rt = Runtime::new(s, super::super::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.on_key = Some(super::super::on_key);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let ctrl_space = KeyEvent {
+            key: Key::Command(' '),
+            mods: Mods {
+                ctrl: true,
+                cmd: !crate::platform::is_macos(),
+                ..Default::default()
+            },
+        };
+        let plain_g = KeyEvent {
+            key: Key::Text("g".into()),
+            mods: Mods::default(),
+        };
+
+        // 1. Direct 1-stroke `Leader + g` on focused Tile 0 opens Git for `ses-alpha` (not `ses-beta`).
+        rt.key(ctrl_space.clone());
+        rt.key(plain_g.clone());
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.is_leader_armed());
+        assert!(rt.state.is_git_window_open_for(Some("ses-alpha")));
+        let has_lazygit = muqun_gateway::agents::tasks::find_on_path("lazygit").is_some();
+        if has_lazygit {
+            assert!(!rt.state.is_git_window_open_for(Some("ses-beta")));
+        } else {
+            assert_eq!(rt.state.panel_target_asid(), Some("ses-alpha"));
+        }
+        assert!(rt.state.tiles[rt.state.focus].popped);
+
+        // 2. Pressing `Leader + g` again while the floating Git window holds focus closes it
+        //    and restores focus directly back to Tile 0 (`ses-alpha`), NOT Tile 1 (`ses-beta`).
+        rt.key(ctrl_space.clone());
+        rt.key(plain_g.clone());
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.is_git_window_open_for(Some("ses-alpha")));
+        assert_eq!(rt.state.focus, 0);
+        assert_eq!(rt.state.selected.as_deref(), Some("ses-alpha"));
+        assert!(rt.state.draft.focused);
+
+        // 3. Re-open Git on Tile 0, then focus Tile 1 (`ses-beta`) and press `Leader + g`:
+        //    switches the floating Git window to `ses-beta`'s repository, and closing restores Tile 1.
+        rt.key(ctrl_space.clone());
+        rt.key(plain_g.clone());
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.is_git_window_open_for(Some("ses-alpha")));
+
+        rt.state.focus_tile(1);
+        assert_eq!(rt.state.focus, 1);
+        assert_eq!(rt.state.selected.as_deref(), Some("ses-beta"));
+
+        rt.key(ctrl_space.clone());
+        rt.key(plain_g.clone());
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.is_git_window_open_for(Some("ses-beta")));
+        if has_lazygit {
+            assert!(
+                !rt.state.is_git_window_open_for(Some("ses-alpha")),
+                "switching to ses-beta and pressing Leader+G replaces the previous popped lazygit modal"
+            );
+        } else {
+            assert_eq!(rt.state.panel_target_asid(), Some("ses-beta"));
+        }
+
+        // 4. Direct shortcut `Action::ToggleGit` (`mod+alt+g`) closes the focused Git window and returns to Tile 1.
+        let mod_alt_g = KeyEvent {
+            key: Key::Command('g'),
+            mods: Mods {
+                ctrl: !crate::platform::is_macos(),
+                logo: crate::platform::is_macos(),
+                cmd: true,
+                alt: true,
+                shift: false,
+            },
+        };
+        rt.key(mod_alt_g);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.is_git_window_open_for(Some("ses-beta")));
+        assert_eq!(rt.state.focus, 1);
+        assert_eq!(rt.state.selected.as_deref(), Some("ses-beta"));
+        assert!(rt.state.draft.focused);
     }
 }

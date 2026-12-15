@@ -447,4 +447,183 @@ mod real_core {
         sockets.ensure(&sockets.default).unwrap();
         new_tab(&HerdrCoreBackend::new(Some(sockets.default.clone()))).await;
     }
+
+    #[tokio::test]
+    async fn read_pane_preserves_typed_trailing_spaces_ansi_and_never_resizes_another_viewer() {
+        let core = TestCore::start();
+        let backend = backend(&core);
+        let pane = new_tab(&backend).await;
+
+        let mut viewer = HcAttach::connect(
+            core.socket(),
+            pane.as_str(),
+            AttachOptions {
+                cols: 90,
+                rows: 30,
+                ..AttachOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Print an explicit prompt marker without a trailing newline so trailing
+        // space edits happen on a known active input line regardless of shell rc.
+        backend
+            .send_text(
+                &pane,
+                "python3 -c 'import sys,time; sys.stdout.write(\"\\033[36mMARK>\\033[0m\"); sys.stdout.flush(); time.sleep(30)'\r",
+                SendTextMode::Keys,
+            )
+            .await
+            .unwrap();
+
+        let read_req = |format| ReadPane {
+            pane_id: pane.clone(),
+            source: OutputSource::RecentUnwrapped,
+            format,
+            lines: 80,
+            start: None,
+            end: None,
+        };
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let out = backend
+                .read_pane(&read_req(crate::terminal::backend::OutputFormat::Text))
+                .await
+                .unwrap();
+            if out.text.ends_with("MARK>") {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "prompt marker did not appear: {:?}",
+                out.text
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+
+        // Type 'j' followed by three spaces via send_text(Keys), matching the
+        // mobile VirtualKeyboard space key path.
+        backend
+            .send_text(&pane, "j", SendTextMode::Keys)
+            .await
+            .unwrap();
+        backend
+            .send_text(&pane, " ", SendTextMode::Keys)
+            .await
+            .unwrap();
+        backend
+            .send_text(&pane, "  ", SendTextMode::Keys)
+            .await
+            .unwrap();
+
+        let (ansi_out, text_out) = loop {
+            let ansi = backend
+                .read_pane(&read_req(crate::terminal::backend::OutputFormat::Ansi))
+                .await
+                .unwrap()
+                .text;
+            let plain = backend
+                .read_pane(&read_req(crate::terminal::backend::OutputFormat::Text))
+                .await
+                .unwrap()
+                .text;
+            if plain.ends_with("MARK>j   ") {
+                break (ansi, plain);
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "typed trailing spaces were not visible in read_pane: plain={plain:?}, ansi={ansi:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        };
+
+        assert!(
+            text_out.ends_with("MARK>j   "),
+            "plain text preserved trailing spaces: {text_out:?}"
+        );
+        assert!(
+            ansi_out.contains("\x1b[") && ansi_out.ends_with("j   "),
+            "ANSI output preserved prompt SGR and trailing spaces: {ansi_out:?}"
+        );
+        let term = backend.get_terminal(pane.as_str()).await.unwrap();
+        assert_eq!(
+            (term.cols, term.rows),
+            (90, 30),
+            "observer read_pane must never resize another viewer's terminal"
+        );
+
+        viewer.detach().await.unwrap();
+        backend.close_pane(&pane).await.unwrap();
+    }
+}
+
+#[test]
+fn snapshot_normalizer_preserves_trailing_spaces_scrollback_and_cursor_positions() {
+    use crate::terminal::backend::OutputFormat;
+
+    let raw_with_scrollback = concat!(
+        "\x18\x1b[!p\x1b[?2004l\x1b[H\x1b[2J",
+        "\x1b[0m\x1b[38;5;2mline-1\x1b[0m\r\n\r\n\x1b[0m\x1b[38;5;2mline-3\x1b[0m\r\n\n\n\n\n",
+        "\x1b[H\x1b[2J\x1b[3g\x1b[9G\x1bH\x1b[H",
+        "\x1b[0m\x1b[38;5;6mprompt>\x1b[0m j   \x1b[1;13H\x1b[0m\x1b]2;ryu@osk:/tmp\x1b\\\x1b[?9001l"
+    );
+    let ansi = snapshot::format_observed_paint(
+        raw_with_scrollback.as_bytes(),
+        OutputFormat::Ansi,
+        OutputSource::RecentUnwrapped,
+        Some(50),
+    );
+    assert_eq!(
+        ansi,
+        "\x1b[0m\x1b[38;5;2mline-1\x1b[0m\n\n\x1b[0m\x1b[38;5;2mline-3\x1b[0m\n\x1b[0m\x1b[38;5;6mprompt>\x1b[0m j   "
+    );
+    let plain = snapshot::format_observed_paint(
+        raw_with_scrollback.as_bytes(),
+        OutputFormat::Text,
+        OutputSource::RecentUnwrapped,
+        Some(50),
+    );
+    assert_eq!(plain, "line-1\n\nline-3\nprompt> j   ");
+
+    // Cursor moved left inside trailing spaces and above a completion menu.
+    let raw_completion = concat!(
+        "\x18\x1b[H\x1b[2J\x1b[3g\x1b[H",
+        "prompt> j   c\r\ncandidate-a   candidate-b\x1b[1;11H\x1b[0m\x1b[?9001l"
+    );
+    let completion_ansi = snapshot::format_observed_paint(
+        raw_completion.as_bytes(),
+        OutputFormat::Ansi,
+        OutputSource::RecentUnwrapped,
+        Some(50),
+    );
+    assert_eq!(
+        completion_ansi,
+        "prompt> j   c\ncandidate-a   candidate-b\x1b[1A\x1b[11G"
+    );
+
+    // Cursor moved right over unwritten blank cells pads spaces up to the cursor.
+    let raw_cuf = "\x18\x1b[H\x1b[2J\x1b[Habc\x1b[1;7H\x1b[0m";
+    let cuf_ansi = snapshot::format_observed_paint(
+        raw_cuf.as_bytes(),
+        OutputFormat::Ansi,
+        OutputSource::Visible,
+        None,
+    );
+    assert_eq!(cuf_ansi, "abc   ");
+
+    // Alternate screen ignores main-screen scrollback and preserves hidden cursor.
+    let raw_alt = concat!(
+        "\x18\x1b[H\x1b[2Jold-scrollback\r\n\n\n\x1b[H\x1b[2J",
+        "\x1b[H\x1b[1;1H\x1b[0m\x1b[?1049h\x1b[!p\x1b[H",
+        "-- INSERT --   \x1b[1;16H\x1b[?25l\x1b[0m"
+    );
+    let alt_ansi = snapshot::format_observed_paint(
+        raw_alt.as_bytes(),
+        OutputFormat::Ansi,
+        OutputSource::RecentUnwrapped,
+        Some(50),
+    );
+    assert_eq!(alt_ansi, "-- INSERT --   \x1b[?25l");
 }

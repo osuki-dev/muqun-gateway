@@ -1700,9 +1700,16 @@ impl DesktopPlugin for GitPlugin {
                 } else {
                     rune_kit::IconButtonVariant::GhostMuted
                 })
-                .help(tr_ref(language, "Git"))
-                .on_press(move |s: &mut UiState| {
-                    s.open_git_window_for(Some(&target_owned));
+                .help(format!(
+                    "{} · {} G",
+                    crate::ui::keymap::tip(
+                        tr_ref(language, "Git"),
+                        crate::ui::keymap::Action::ToggleGit
+                    ),
+                    crate::ui::keymap::leader_label(Some(&s.cfg.keymap))
+                ))
+                .on_press(move |s: &mut UiState, tx: &mut rune::Tx| {
+                    s.open_git_window_for_tx(Some(&target_owned), tx);
                 })
                 .build(k)
                 .key(key),

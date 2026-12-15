@@ -877,7 +877,9 @@ fn branch_control(s: &UiState, c: &Controls, k: &Kit, _layer: &mut Vec<El>, f: F
                     .child(icon(&super::icons::BRANCH, GLYPH).color(ink))
                     .child(text(display).font(font).color(ink))
             })
-            .on_press(move |s: &mut UiState| s.open_git_window_for(Some(&target_asid)));
+            .on_press(move |s: &mut UiState, tx: &mut rune::Tx| {
+                s.open_git_window_for_tx(Some(&target_asid), tx);
+            });
         if let Some(h) = help.filter(|h| !h.is_empty()) {
             btn = btn.help(h);
         }
