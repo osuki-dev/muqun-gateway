@@ -242,7 +242,7 @@ impl Controls {
                 c.catalog
                     .modes
                     .iter()
-                    .filter(|m| !m.hidden)
+                    .filter(|m| super::labels::selectable_mode(m))
                     .map(|m| ModeChoice {
                         id: m.id.clone(),
                         label: mode_label(&m.id, Some(m.name.as_str())),
@@ -807,6 +807,7 @@ fn permission_control(
         .trigger(trigger)
         .open(open)
         .min_width(240.0)
+        .max_width(400.0)
         .on_close(|s: &mut UiState| s.menu = None);
     Some(permission_items(menu, c, k).build(k, layer))
 }

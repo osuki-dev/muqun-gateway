@@ -1651,5 +1651,6 @@
   "Keep my draft": "내 초안 유지",
   "Use other draft": "다른 초안 사용",
   "Draft saved locally. Update Gateway to sync across devices.": "초안을 이 기기에 저장했습니다. 기기 간 동기화를 위해 Gateway를 업데이트하세요.",
-  "Draft saved locally. Waiting to reconnect.": "초안을 이 기기에 저장했습니다. 연결되면 동기화합니다."
+  "Draft saved locally. Waiting to reconnect.": "초안을 이 기기에 저장했습니다. 연결되면 동기화합니다.",
+  "Task update": "작업 업데이트"
 }

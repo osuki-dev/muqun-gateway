@@ -431,7 +431,7 @@ async fn candidate_remaining_pct(state: &AppState, spec: &ReviewerSpec) -> Optio
         .map(|pct| pct.round().clamp(0.0, 100.0) as u8)
 }
 
-async fn probe_specs(
+pub(super) async fn probe_specs(
     state: &AppState,
     specs: Vec<ReviewerSpec>,
     require_mcp: bool,
@@ -494,12 +494,14 @@ pub(super) async fn probe_pool(
             push_unique(item.clone());
         }
     }
-    push_unique(ReviewerSpec {
-        agent: request.coordinator.clone(),
-        model: request.model.clone(),
-        variant: request.variant.clone(),
-        machine: request.machine.clone(),
-    });
+    if configured_lead_pool.is_empty() {
+        push_unique(ReviewerSpec {
+            agent: request.coordinator.clone(),
+            model: request.model.clone(),
+            variant: request.variant.clone(),
+            machine: request.machine.clone(),
+        });
+    }
     if request.shepherd_pool.is_empty() {
         if let Some(ref rev) = request.reviewer {
             push_unique(rev.clone());

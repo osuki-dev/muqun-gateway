@@ -97,6 +97,12 @@ impl SessionService {
             self.overlay_git_info(session);
             self.observe_runtime(session).await;
             if let Some(memory) = &self.memory {
+                // Native list APIs do not necessarily include live predictions.
+                // Publish the mirror's authoritative value, including a clear,
+                // so clients need not retain stale suggestions across refreshes.
+                if let Some(current) = memory.session_info(&session.asid).await {
+                    session.prompt_suggestion = current.prompt_suggestion;
+                }
                 memory.overlay_read_markers(session).await;
             }
         }
@@ -129,6 +135,9 @@ impl SessionService {
         self.overlay_git_info(&mut info);
         self.observe_runtime(&mut info).await;
         if let Some(memory) = &self.memory {
+            if let Some(current) = memory.session_info(&info.asid).await {
+                info.prompt_suggestion = current.prompt_suggestion;
+            }
             memory.overlay_read_markers(&mut info).await;
         }
         Ok(info)
@@ -331,7 +340,11 @@ impl SessionService {
         }
         self.stamp(&mut info);
         self.observe_runtime(&mut info).await;
-        self.mirror.update_session(info.clone()).await;
+        if let Some(memory) = &self.memory {
+            memory.update_session_from_read(info.clone()).await;
+        } else {
+            self.mirror.update_session(info.clone()).await;
+        }
         let timeline = prepared.items;
         if let (Some(memory), Some(gate)) = (&self.memory, &history_gate) {
             if !memory
@@ -1209,8 +1222,9 @@ pub(crate) mod tests {
         let mut cached = crate::test_support::fake_session("older", 999);
         cached.time_idle = Some(80);
         cached.time_viewed = Some(70);
+        cached.prompt_suggestion = Some("Verify the changed module".into());
         mirror.update_session(cached).await;
-        let service = SessionService::with_memory_mirror(agent.clone(), mirror);
+        let service = SessionService::with_memory_mirror(agent.clone(), mirror.clone());
         let query = SessionQuery {
             limit: Some(50),
             ..Default::default()
@@ -1226,9 +1240,21 @@ pub(crate) mod tests {
         assert_eq!(page.data[0].updated_ms, 10);
         assert_eq!(page.data[0].time_idle, Some(80));
         assert_eq!(page.data[0].time_viewed, Some(70));
+        assert_eq!(
+            page.data[0].prompt_suggestion.as_deref(),
+            Some("Verify the changed module")
+        );
         assert!(page.data.iter().all(|s| s.agent_id == "opencode"));
         assert_eq!(page.cursor.next.as_deref(), Some("next+/="));
         assert_eq!(page.cursor.previous.as_deref(), Some("previous-/="));
         assert_eq!(*agent.queries.lock().unwrap(), [(true, query)]);
+        mirror
+            .set_prompt_suggestion(&AgentSessionId("older".into()), None)
+            .await;
+        let refreshed = service
+            .list_sessions_page(&SessionQuery::default())
+            .await
+            .unwrap();
+        assert_eq!(refreshed.data[0].prompt_suggestion, None);
     }
 }

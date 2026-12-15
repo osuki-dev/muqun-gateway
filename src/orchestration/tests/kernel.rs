@@ -245,6 +245,7 @@ fn start(task_id: &str) -> Action {
             machine: None,
         },
         takeover: false,
+        explicit: false,
         note: None,
         told: vec![],
     }

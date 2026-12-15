@@ -53,7 +53,7 @@ enum OriginTarget {
 
 fn prompt_digest(text: &str) -> String {
     use sha2::{Digest, Sha256};
-    let (body, _) = crate::agents::ports::agent::split_attachment_paths(text);
+    let body = crate::agents::ports::agent::prompt_display_body(text);
     hex::encode(Sha256::digest(body.trim().as_bytes()))
 }
 
@@ -552,6 +552,74 @@ pub(crate) struct DeliveredInputRevision {
 }
 
 impl MemoryMirror {
+    /// Metadata reads must not overwrite predictions delivered by live events.
+    pub(crate) fn update_session_from_read(&self, info: AgentSessionInfo) -> MirrorFuture<'_, u64> {
+        self.update_session_inner(info, true)
+    }
+
+    fn update_session_inner<'a>(
+        &'a self,
+        info: AgentSessionInfo,
+        preserve_prediction: bool,
+    ) -> MirrorFuture<'a, u64> {
+        Box::pin(async move {
+            let mut sessions = self.sessions.write().await;
+            let mut info = info;
+            if !self.agent_id.is_empty() {
+                info.agent_id = self.agent_id.to_string();
+            }
+            let asid = info.asid.clone();
+            if !sessions.contains_key(&asid) {
+                sessions.insert(asid.clone(), SessionState::new(info.clone()));
+                Self::evict(&mut sessions);
+            }
+            let Some(state) = sessions.get_mut(&asid) else {
+                return 0;
+            };
+            // A read of `Session.Info` says nothing about a run in progress, so
+            // a live status is not thrown away by a refetch.
+            let live_status = state.info.status;
+            let mut merged = info.clone();
+            if preserve_prediction && !state.placeholder {
+                merged.prompt_suggestion = state.info.prompt_suggestion.clone();
+            }
+            if merged.status == AgentSessionStatus::Idle
+                && matches!(
+                    live_status,
+                    AgentSessionStatus::Busy | AgentSessionStatus::Retry
+                )
+            {
+                merged.status = live_status;
+            }
+            // Nor does a read that says the session failed know why; the
+            // reason the failure event carried is kept.
+            if merged.status == AgentSessionStatus::Failed
+                && merged.error.is_none()
+                && state.info.status == AgentSessionStatus::Failed
+            {
+                merged.error = state.info.error.clone();
+            }
+            merged.time_idle = merged.time_idle.max(state.info.time_idle);
+            merged.time_viewed = merged.time_viewed.max(state.info.time_viewed);
+            let identical = !state.placeholder && state.info == merged;
+            state.info = merged.clone();
+            state.placeholder = false;
+            let seq = if identical {
+                state.next_observation_seq()
+            } else {
+                state.next_seq()
+            };
+
+            let event = AgentDomainEvent::SessionUpdated {
+                asid,
+                info: Box::new(merged),
+                seq,
+            };
+            state.push_event(event);
+            seq
+        })
+    }
+
     /// Cheap reconciliation across the retained sessions, including empty request
     /// lists so clients can clear requests answered while they were disconnected.
     pub(crate) async fn pending_snapshots(
@@ -2538,6 +2606,9 @@ impl MemoryMirror {
         if let Some(previous) = sessions.get(&asid) {
             snapshot.info.time_viewed = previous.info.time_viewed;
             snapshot.info.time_idle = previous.info.time_idle;
+            if matches!(expected, RefreshSequence::Strict(_)) && !previous.placeholder {
+                snapshot.info.prompt_suggestion = previous.info.prompt_suggestion.clone();
+            }
         }
         let state = Self::entry(&self.agent_id, &mut sessions, &asid, snapshot.info.status);
         if !self.agent_id.is_empty() {
@@ -2743,59 +2814,7 @@ impl SessionMirrorPort for MemoryMirror {
     }
 
     fn update_session<'a>(&'a self, info: AgentSessionInfo) -> MirrorFuture<'a, u64> {
-        Box::pin(async move {
-            let mut sessions = self.sessions.write().await;
-            let mut info = info;
-            if !self.agent_id.is_empty() {
-                info.agent_id = self.agent_id.to_string();
-            }
-            let asid = info.asid.clone();
-            if !sessions.contains_key(&asid) {
-                sessions.insert(asid.clone(), SessionState::new(info.clone()));
-                Self::evict(&mut sessions);
-            }
-            let Some(state) = sessions.get_mut(&asid) else {
-                return 0;
-            };
-            // A read of `Session.Info` says nothing about a run in progress, so
-            // a live status is not thrown away by a refetch.
-            let live_status = state.info.status;
-            let mut merged = info.clone();
-            if merged.status == AgentSessionStatus::Idle
-                && matches!(
-                    live_status,
-                    AgentSessionStatus::Busy | AgentSessionStatus::Retry
-                )
-            {
-                merged.status = live_status;
-            }
-            // Nor does a read that says the session failed know why; the
-            // reason the failure event carried is kept.
-            if merged.status == AgentSessionStatus::Failed
-                && merged.error.is_none()
-                && state.info.status == AgentSessionStatus::Failed
-            {
-                merged.error = state.info.error.clone();
-            }
-            merged.time_idle = merged.time_idle.max(state.info.time_idle);
-            merged.time_viewed = merged.time_viewed.max(state.info.time_viewed);
-            let identical = !state.placeholder && state.info == merged;
-            state.info = merged.clone();
-            state.placeholder = false;
-            let seq = if identical {
-                state.next_observation_seq()
-            } else {
-                state.next_seq()
-            };
-
-            let event = AgentDomainEvent::SessionUpdated {
-                asid,
-                info: Box::new(merged),
-                seq,
-            };
-            state.push_event(event);
-            seq
-        })
+        self.update_session_inner(info, false)
     }
 
     fn upsert_timeline_items<'a>(
@@ -2887,6 +2906,58 @@ impl SessionMirrorPort for MemoryMirror {
 mod tests {
     use super::*;
     use crate::agents::domain::{AgentPart, AgentSessionInfo, AgentSessionStatus, TimelineRole};
+
+    #[tokio::test]
+    async fn metadata_refresh_preserves_live_predictions_but_native_reload_replaces_them() {
+        let mirror = MemoryMirror::for_agent("claude");
+        let asid = AgentSessionId("predictions".into());
+        let mut first = info(&asid, "session");
+        first.prompt_suggestion = Some("Old prediction".into());
+        mirror.update_session(first).await;
+        let mut native = mirror.get_snapshot(&asid).await.unwrap();
+        native.info.prompt_suggestion = Some("Native replay prediction".into());
+        let revision = mirror.native_reload_revision(&asid).await;
+        assert!(mirror
+            .replace_native_snapshot(native, revision)
+            .await
+            .unwrap());
+        assert_eq!(
+            mirror
+                .session_info(&asid)
+                .await
+                .unwrap()
+                .prompt_suggestion
+                .as_deref(),
+            Some("Native replay prediction")
+        );
+        let stale = info(&asid, "refreshed title");
+        mirror.update_session_from_read(stale).await;
+        let mut snapshot = mirror.get_snapshot(&asid).await.unwrap();
+        snapshot.info.prompt_suggestion = None;
+        let strict = mirror.snapshot_read_revision(&asid).await;
+        assert!(mirror
+            .refresh_prepared_snapshot(snapshot, strict.0, strict.1, None)
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            mirror
+                .session_info(&asid)
+                .await
+                .unwrap()
+                .prompt_suggestion
+                .as_deref(),
+            Some("Native replay prediction")
+        );
+        mirror.set_prompt_suggestion(&asid, None).await;
+        let mut stale = info(&asid, "new title");
+        stale.prompt_suggestion = Some("Old prediction".into());
+        mirror.update_session_from_read(stale).await;
+        assert_eq!(
+            mirror.session_info(&asid).await.unwrap().prompt_suggestion,
+            None
+        );
+    }
 
     #[tokio::test]
     async fn native_reload_preserves_read_markers_and_identical_info_without_changing_strict_cas() {
@@ -4106,6 +4177,36 @@ mod tests {
         let snapshot = mirror.get_snapshot(&asid).await.unwrap();
         assert_eq!(snapshot.timeline.len(), 2);
         assert_eq!(snapshot.timeline[1].origin, None);
+    }
+
+    #[tokio::test]
+    async fn a_discovery_briefing_does_not_duplicate_the_persons_message() {
+        for echo_first in [true, false] {
+            let mirror = MemoryMirror::new();
+            let asid = AgentSessionId("discovery-echo".into());
+            mirror.update_session(info(&asid, "Discovery")).await;
+            let text = format!(
+                "run the tests\n\n<muqun-tools>\n{}\n</muqun-tools>",
+                crate::mcp::inject::DISCOVERY_BRIEFING
+            );
+            let mut echo = text_item("native", "native", &text);
+            echo.updated_ms = now_ms();
+            if echo_first {
+                mirror
+                    .record_timeline_upsert(&asid, vec![echo.clone()])
+                    .await;
+            }
+            mirror
+                .present_user_prompt(&asid, "run the tests", pixel(), None, None)
+                .await;
+            if !echo_first {
+                mirror.record_timeline_upsert(&asid, vec![echo]).await;
+            }
+            let snapshot = mirror.get_snapshot(&asid).await.unwrap();
+            assert_eq!(snapshot.timeline.len(), 1);
+            assert_eq!(snapshot.timeline[0].id, "native");
+            assert_eq!(snapshot.timeline[0].origin, Some(pixel()));
+        }
     }
 
     #[tokio::test]

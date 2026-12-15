@@ -275,7 +275,7 @@ if sys.argv[1:] == ['whoami']:
     else:
         print('✓ Logged in as test@example.com')
     sys.exit(0)
-assert sys.argv[1:] in (['agent', 'stdio'], ['--always-approve', 'agent', 'stdio']), sys.argv
+assert sys.argv[1:] in (['agent', '--no-leader', 'stdio'], ['agent', '--always-approve', '--no-leader', 'stdio']), sys.argv
 models = [{'value': 'default', 'name': 'Auto'}, {'value': 'grok-4.7', 'name': 'Grok 4.7'}]
 config = {'modes': {'currentModeId': 'default', 'availableModes': [{'id': 'default', 'name': 'Agent'}]},
           'models': {'currentModelId': 'default', 'availableModels': [{'modelId': m['value'], 'name': m['name'], '_meta': {'totalContextTokens': 256000, 'reasoningEfforts': [{'id': 'low', 'value': 'low', 'label': 'Low', 'default': False}, {'id': 'high', 'value': 'high', 'label': 'High', 'default': True}], 'reasoningEffort': 'high'}} for m in models]},

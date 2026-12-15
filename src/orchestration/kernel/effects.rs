@@ -75,11 +75,24 @@ impl Effects for RunEffects {
                     task_id,
                     spec,
                     takeover,
+                    explicit,
                     note,
                     told,
                 } => {
                     mark_told(state, told).await;
-                    start_attempt(state, run, key, task_id, spec, *takeover, note.as_deref()).await
+                    start_attempt(
+                        state,
+                        run,
+                        key,
+                        task_id,
+                        AttemptSelection {
+                            spec,
+                            explicit: *explicit,
+                        },
+                        *takeover,
+                        note.as_deref(),
+                    )
+                    .await
                 }
                 Action::Interrupt { task_id, end } => interrupt(state, task_id, end.as_ref()).await,
                 Action::CancelTasks { task_ids } => cancel(state, run, task_ids).await,
@@ -242,8 +255,20 @@ async fn pick(state: &AppState, run: &Run, tier: Tier, exclude: &[String]) -> Ac
     if feed::workspace(state, run).await.machine.is_some() {
         return ActionOutcome::Elsewhere {};
     }
-    let strong = candidates::probe_pool(state, &run.request, true).await;
-    let fast = candidates::probe_worker_pool(state, &run.request).await;
+    let current = match crate::orchestration::settings::for_dispatch(&state.db, run).await {
+        Ok(current) => current,
+        Err(error) => return failed(format!("current model pools could not be read: {error}")),
+    };
+    let (strong, fast) = match current {
+        Some(current) => (
+            candidates::probe_specs(state, current.request.shepherd_pool, true).await,
+            candidates::probe_specs(state, current.request.agent_pool, false).await,
+        ),
+        None => (
+            candidates::probe_pool(state, &run.request, true).await,
+            candidates::probe_worker_pool(state, &run.request).await,
+        ),
+    };
     let pools = Pools {
         strong: strong.iter().map(|s| s.spec.clone()).collect(),
         fast: fast.iter().map(|s| s.spec.clone()).collect(),
@@ -265,6 +290,152 @@ async fn pick(state: &AppState, run: &Run, tier: Tier, exclude: &[String]) -> Ac
     }
 }
 
+/// Final gate reviews must remain independent even after a model-pool edit.
+async fn select_independent_reviewer(
+    state: &AppState,
+    run: &Run,
+    pool: &[ReviewerSpec],
+    exclude: &[String],
+    preferred: Option<&ReviewerSpec>,
+) -> Result<ReviewerSpec, String> {
+    let writers = run.state.items.iter().filter(|item| {
+        item.role == Role::Lead
+            || (item.role == Role::Bot && item.spec.purpose != super::types::WorkPurpose::Review)
+    });
+    let mut authors = run.state.gates.authors.clone();
+    for writer in writers {
+        let Some(author) = writer.agent.as_ref().filter(|agent| agent.model.is_some()) else {
+            return Err(
+                "An independent reviewer cannot be established; Lead acceptance is required".into(),
+            );
+        };
+        authors.push(author.clone());
+    }
+    authors.extend(run.state.active_coder.clone());
+    if run.state.gates.authors_unknown || authors.iter().any(|author| author.model.is_none()) {
+        return Err(
+            "An independent reviewer cannot be established; Lead acceptance is required".into(),
+        );
+    }
+    let pool: Vec<_> = pool
+        .iter()
+        .filter(|spec| {
+            !exclude.contains(&crate::orchestration::candidate_key(spec))
+                && preferred.is_none_or(|preferred| preferred == *spec)
+        })
+        .cloned()
+        .collect();
+    let health = candidates::probe_specs(state, pool.clone(), true).await;
+    match quality::pick_reviewer(&pool, &authors, &health) {
+        super::types::ReviewerPick::Independent(spec) => Ok(spec),
+        _ => Err("No independent reviewer is available in the current Lead pool; Lead acceptance is required".into()),
+    }
+}
+
+async fn select_attempt(
+    state: &AppState,
+    run: &Run,
+    task_id: &str,
+    planned: &ReviewerSpec,
+    explicit: bool,
+) -> Result<ReviewerSpec, String> {
+    for _ in 0..3 {
+        let Some(current) = crate::orchestration::settings::for_dispatch(&state.db, run)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(planned.clone());
+        };
+        let item = run.state.items.iter().find(|item| item.task_id == task_id);
+        let tier = item.map_or(Tier::Strong, |item| {
+            if item.spec.purpose == super::types::WorkPurpose::Review
+                || matches!(item.role, Role::Lead | Role::Review)
+            {
+                Tier::Strong
+            } else {
+                item.spec.tier.unwrap_or(Tier::Fast)
+            }
+        });
+        let exclude = run
+            .state
+            .gates
+            .failed_agents
+            .iter()
+            .filter(|failed| failed.task_id == task_id)
+            .map(|failed| failed.agent.clone())
+            .collect::<Vec<_>>();
+        let chosen = if item.is_some_and(|item| item.role == Role::Review) {
+            select_independent_reviewer(
+                state,
+                run,
+                &current.request.shepherd_pool,
+                &exclude,
+                explicit.then_some(planned),
+            )
+            .await?
+        } else if explicit {
+            let pool = if tier == Tier::Strong {
+                &current.request.shepherd_pool
+            } else {
+                &current.request.agent_pool
+            };
+            if !pool.contains(planned) {
+                return Err(
+                    "The selected model is not in the current pool; no attempt was started".into(),
+                );
+            }
+            planned.clone()
+        } else {
+            match pick(state, run, tier, &exclude).await {
+                ActionOutcome::Picked {
+                    spec: Some(spec), ..
+                } => spec,
+                _ => {
+                    return Err(
+                        "No model is available in the current pool; no attempt was started".into(),
+                    )
+                }
+            }
+        };
+        if crate::orchestration::settings::read(&state.db)
+            .await
+            .map_err(|error| error.to_string())?
+            .rev
+            == current.state.pool_settings_rev
+        {
+            return Ok(chosen);
+        }
+    }
+    Err("Model pools changed during selection; retry with the saved configuration".into())
+}
+
+async fn select_current_reviewer(
+    state: &AppState,
+    run: &Run,
+    planned: &ReviewerSpec,
+) -> Result<ReviewerSpec, String> {
+    for _ in 0..3 {
+        let Some(current) = crate::orchestration::settings::for_dispatch(&state.db, run)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(planned.clone());
+        };
+        let chosen =
+            select_independent_reviewer(state, run, &current.request.shepherd_pool, &[], None)
+                .await?;
+        if crate::orchestration::settings::read(&state.db)
+            .await
+            .map_err(|error| error.to_string())?
+            .rev
+            == current.state.pool_settings_rev
+        {
+            return Ok(chosen);
+        }
+    }
+    Err("Model pools changed during selection; retry with the saved configuration".into())
+}
+
 /// The attempt number a start key names (`start/{task}/{n}`).
 fn attempt_of_key(key: &str) -> Option<u32> {
     key.rsplit('/').next()?.parse().ok()
@@ -277,15 +448,21 @@ fn attempt_of_key(key: &str) -> Option<u32> {
 /// started cannot be started again (its number is spent), which fails.
 /// A live earlier attempt is asked to end first and waited for (never
 /// started over while that ask is in flight), up to `REPLACE_BOUND`.
+struct AttemptSelection<'a> {
+    spec: &'a ReviewerSpec,
+    explicit: bool,
+}
+
 async fn start_attempt(
     state: &AppState,
     run: &Run,
     key: &str,
     task_id: &str,
-    spec: &ReviewerSpec,
+    selection: AttemptSelection<'_>,
     takeover: bool,
     note: Option<&str>,
 ) -> ActionOutcome {
+    let AttemptSelection { spec, explicit } = selection;
     let Some(n) = attempt_of_key(key) else {
         return failed("the start names no attempt");
     };
@@ -309,10 +486,16 @@ async fn start_attempt(
             }
             feed::feed(state, &id).await;
             return ActionOutcome::Done {
-                detail: json!({ "attempt": n, "asid": asid }),
+                detail: json!({ "attempt": n, "asid": asid, "spec": ReviewerSpec {
+                    agent: row.agent.clone(), model: row.model.clone(), variant: row.variant.clone(), machine: row.machine.clone(),
+                }}),
             };
         }
         return failed(format!("attempt {n} of the task was already used"));
+    }
+    // Refuse an unavailable pool before stopping an earlier attempt.
+    if let Err(reason) = select_attempt(state, run, task_id, spec, explicit).await {
+        return failed(reason);
     }
     if let Some(live) = rows.iter().find(|row| row.ended_ms.is_none()) {
         let asked = std::time::Instant::now();
@@ -352,6 +535,12 @@ async fn start_attempt(
         };
     }
     let prompt = attempt_prompt(state, run, &task, takeover, note).await;
+    // Interruption and handoff collection can take time. Read settings again
+    // immediately before reserving the new attempt.
+    let spec = match select_attempt(state, run, task_id, spec, explicit).await {
+        Ok(spec) => spec,
+        Err(reason) => return failed(reason),
+    };
     // The permission its first session had: the run's own sessions take the
     // start's, a Bot (or anything else) the one agents' sessions take.
     // A task the run cannot place works with a Bot's narrower tools.
@@ -382,10 +571,13 @@ async fn start_attempt(
         Ok(row) => {
             feed::feed(state, &id).await;
             ActionOutcome::Done {
-                detail: json!({ "attempt": n, "asid": row.asid }),
+                detail: json!({ "attempt": n, "asid": row.asid, "spec": spec }),
             }
         }
-        Err(error) => failed(error.to_string()),
+        Err(error) => ActionOutcome::StartFailed {
+            reason: error.to_string(),
+            spec,
+        },
     }
 }
 
@@ -978,6 +1170,25 @@ async fn start_review(
     };
     // The version the review reads: its pass counts for this one only.
     let fingerprint = feed::fingerprint_of(state, run).await;
+    let mut reviewer = reviewer.clone();
+    if let Some(task) = existing.as_ref() {
+        // A replay keeps the identity recorded by the started attempt.
+        match state.tasks.attempts(&task.id).await {
+            Ok(rows) => {
+                if let Some(row) = rows.into_iter().max_by_key(|row| row.n) {
+                    reviewer = ReviewerSpec {
+                        agent: row.agent,
+                        model: row.model,
+                        variant: row.variant,
+                        machine: row.machine,
+                    };
+                }
+            }
+            Err(error) => {
+                return failed(format!("the existing reviewer could not be read: {error}"))
+            }
+        }
+    }
     let task_id = match existing {
         Some(task) => task.id,
         None => {
@@ -987,6 +1198,10 @@ async fn start_review(
             evidence.push_str(&claimed_checks(state, run).await);
             let prompt =
                 quality::review_prompt(&run.request.goal, &run.state.requirements, &evidence);
+            reviewer = match select_current_reviewer(state, run, &reviewer).await {
+                Ok(reviewer) => reviewer,
+                Err(reason) => return failed(reason),
+            };
             let machine = reviewer
                 .machine
                 .clone()
@@ -1061,6 +1276,6 @@ async fn start_review(
         _ => None,
     };
     ActionOutcome::Done {
-        detail: json!({ "task_id": task_id.0, "fingerprint": fingerprint, "asid": asid }),
+        detail: json!({ "task_id": task_id.0, "fingerprint": fingerprint, "asid": asid, "reviewer": reviewer }),
     }
 }

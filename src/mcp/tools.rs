@@ -4923,6 +4923,108 @@ for line in sys.stdin:
         }
 
         #[tokio::test]
+        async fn new_bots_follow_saved_pool_edits_without_changing_existing_attempts() {
+            use crate::orchestration::kernel::types::WorkPurpose;
+            use crate::orchestration::{settings, ReviewerSpec};
+            let state = test_state("admin", Vec::new());
+            attach(&state, &["opencode", "codex", "claude"]).await;
+            let lead = pane_task(&state, "%7").await;
+            store_run(
+                &state,
+                Setup {
+                    lead_task: Some(&lead.0),
+                    lead_asid: None,
+                    agent_pool: vec![spec("opencode")],
+                    shepherd_pool: vec![spec("codex")],
+                    reviewer: None,
+                    phase: "coding",
+                    frozen: false,
+                },
+            )
+            .await;
+            let mcp = MuqunMcp::new(state.clone(), session("%7"));
+            let (error, _, first) =
+                answer(mcp.tasks_delegate(Parameters(goal("First piece"))).await);
+            assert!(!error, "{first}");
+            assert_eq!(agent_of(&first), "opencode");
+            let first_id = TaskId(first["task_id"].as_str().unwrap().into());
+            let before = state.tasks.attempts(&first_id).await.unwrap();
+            let configured = |agent: &str, model: &str, variant: &str| ReviewerSpec {
+                agent: agent.into(),
+                model: Some(model.into()),
+                variant: Some(variant.into()),
+                machine: None,
+            };
+            let next = configured("claude", "new-model", "high");
+            settings::write(
+                &state.db,
+                settings::Patch {
+                    agent_pool: Some(vec![next.clone(), spec("codex")]),
+                    shepherd_pool: Some(vec![spec("codex")]),
+                    ..Default::default()
+                },
+                "test",
+            )
+            .await
+            .unwrap();
+            let (error, _, second) =
+                answer(mcp.tasks_delegate(Parameters(goal("Second piece"))).await);
+            assert!(!error, "{second}");
+            assert_eq!(agent_of(&second), "claude");
+            let rows = state
+                .tasks
+                .attempts(&TaskId(second["task_id"].as_str().unwrap().into()))
+                .await
+                .unwrap();
+            assert_eq!(rows[0].model.as_deref(), Some("new-model"));
+            assert_eq!(rows[0].variant.as_deref(), Some("high"));
+            settings::write(
+                &state.db,
+                settings::Patch {
+                    agent_pool: Some(vec![spec("codex"), next]),
+                    shepherd_pool: Some(vec![spec("claude")]),
+                    ..Default::default()
+                },
+                "test",
+            )
+            .await
+            .unwrap();
+            let (error, _, third) =
+                answer(mcp.tasks_delegate(Parameters(goal("Third piece"))).await);
+            assert!(!error, "{third}");
+            assert_eq!(agent_of(&third), "codex");
+            let (error, _, review) = answer(
+                mcp.tasks_delegate(Parameters(DelegateArgs {
+                    purpose: WorkPurpose::Review,
+                    ..goal("Review the finished piece")
+                }))
+                .await,
+            );
+            assert!(!error, "{review}");
+            assert_eq!(agent_of(&review), "claude");
+            let after = state.tasks.attempts(&first_id).await.unwrap();
+            assert_eq!(after.len(), before.len());
+            assert_eq!(after[0].asid, before[0].asid);
+            assert_eq!(after[0].agent, before[0].agent);
+            settings::write(
+                &state.db,
+                settings::Patch {
+                    agent_pool: Some(vec![]),
+                    shepherd_pool: Some(vec![]),
+                    ..Default::default()
+                },
+                "test",
+            )
+            .await
+            .unwrap();
+            let (error, _, body) = answer(
+                mcp.tasks_delegate(Parameters(goal("No configured model")))
+                    .await,
+            );
+            assert!(error, "{body}");
+        }
+
+        #[tokio::test]
         async fn review_delegation_uses_shepherd_pool_and_refuses_a_coding_override() {
             use crate::orchestration::kernel::types::WorkPurpose;
             let state = test_state("admin", Vec::new());

@@ -281,6 +281,14 @@ pub fn strip_image_labels(text: &str) -> &str {
     rest
 }
 
+/// Explicit transcript marker for Gateway-delivered task results. This changes
+/// presentation only; it grants no authority to the message or its sender.
+pub const TASK_NOTICE_PREFIX: &str = "[Muqun task update]\n\n";
+
+pub fn task_notice_body(text: &str) -> Option<&str> {
+    text.strip_prefix(TASK_NOTICE_PREFIX)
+}
+
 /// Prose used to reconcile a live user echo with the Gateway's submitted
 /// transcript: attachment path blocks and `[Image #N]` labels are ignored.
 pub fn prompt_display_body(text: &str) -> &str {

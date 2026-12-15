@@ -39,9 +39,10 @@ fn is_orchestration_title_noise(title: &str) -> bool {
 
 /// Native launch and verified differences; protocol lifecycle is shared.
 /// An agent whose bypass is a launch flag: the session's child is started
-/// again with `before` ahead of and `after` behind its arguments, and `env`
+/// again with `before` inserted at `before_index`, `after` behind its arguments, and `env`
 /// added to its environment.
 pub struct LaunchBypass {
+    pub before_index: usize,
     pub before: &'static [&'static str],
     pub after: &'static [&'static str],
     pub env: &'static [(&'static str, &'static str)],
@@ -2309,7 +2310,13 @@ impl<P: AcpProvider> AcpDriver<P> {
             launch.args.iter().map(String::as_str).collect()
         };
         if let Some(flag) = P::LAUNCH_BYPASS.as_ref().filter(|_| bypass) {
-            args.splice(0..0, flag.before.iter().copied());
+            let index = flag.before_index;
+            if index > args.len() {
+                return Err(AgentError::NotAvailable(
+                    "Invalid native permission flag position".into(),
+                ));
+            }
+            args.splice(index..index, flag.before.iter().copied());
             args.extend(flag.after.iter().copied());
             launch.env.extend(
                 flag.env
@@ -4380,7 +4387,6 @@ impl<P: AcpProvider> AcpDriver<P> {
                     let mut state = session.state.lock().await;
                     if state.info.prompt_suggestion.take().is_some() {
                         let asid = state.info.asid.clone();
-                        drop(state);
                         if let Some((seq, info)) =
                             self.mirror.set_prompt_suggestion(&asid, None).await
                         {
@@ -4866,7 +4872,6 @@ impl<P: AcpProvider> AcpDriver<P> {
                 let row = state.projection.steered(&prepared.transcript, attachments);
                 let event = self.mirror.record_timeline_upsert(&asid, vec![row]).await;
                 Self::emit(&self.mirror, &self.tx, event);
-                drop(state);
                 if cleared_suggestion {
                     if let Some((seq, info)) = self.mirror.set_prompt_suggestion(&asid, None).await
                     {
@@ -4881,6 +4886,7 @@ impl<P: AcpProvider> AcpDriver<P> {
                         );
                     }
                 }
+                drop(state);
                 let sender = session.completions.clone();
                 tokio::spawn(async move {
                     let _ = sender.send(request.wait_for_turn().await);
@@ -4916,7 +4922,6 @@ impl<P: AcpProvider> AcpDriver<P> {
         let row = state.projection.steered(&prepared.transcript, attachments);
         let event = self.mirror.record_timeline_upsert(&asid, vec![row]).await;
         Self::emit(&self.mirror, &self.tx, event);
-        drop(state);
         if cleared_suggestion {
             if let Some((seq, info)) = self.mirror.set_prompt_suggestion(&asid, None).await {
                 Self::emit(

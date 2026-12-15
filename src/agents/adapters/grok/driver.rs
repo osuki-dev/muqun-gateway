@@ -28,9 +28,11 @@ pub struct GrokProvider;
 impl AcpProvider for GrokProvider {
     const KIND: &'static str = "grok";
     const LABEL: &'static str = "Grok Build";
-    const ARGS: &'static [&'static str] = &["agent", "stdio"];
-    // `--always-approve` is a global option of `grok`, preceding `agent stdio`.
+    const ARGS: &'static [&'static str] = &["agent", "--no-leader", "stdio"];
+    // Agent options belong after `agent`. The top-level flag controls the TUI,
+    // not ACP. A private child avoids a shared leader resetting its permissions.
     const LAUNCH_BYPASS: Option<LaunchBypass> = Some(LaunchBypass {
+        before_index: 1,
         before: &["--always-approve"],
         after: &[],
         env: &[],
@@ -232,7 +234,7 @@ async fn read_global_catalog(
         "/"
     };
     let mut child = tokio::process::Command::new(binary)
-        .args(["agent", "stdio"])
+        .args(GrokProvider::ARGS)
         .current_dir(cwd)
         .env("NO_OPEN_BROWSER", "1")
         .stdin(std::process::Stdio::piped())

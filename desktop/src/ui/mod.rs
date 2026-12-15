@@ -6755,14 +6755,6 @@ impl UiState {
         self.merge_sessions_on(&computer, incoming);
     }
 
-    fn merge_sessions_on(&mut self, computer: &str, incoming: Vec<AgentSessionInfo>) {
-        self.merge_sessions_on_with_mode(computer, incoming, false);
-    }
-
-    fn merge_listed_sessions_on(&mut self, computer: &str, incoming: Vec<AgentSessionInfo>) {
-        self.merge_sessions_on_with_mode(computer, incoming, true);
-    }
-
     pub(in crate::ui) fn clear_session_prompt_suggestion(&mut self, asid: &str) {
         if let Some(slot) = self.sessions.iter_mut().find(|s| s.asid.0 == asid) {
             slot.prompt_suggestion = None;
@@ -6774,12 +6766,7 @@ impl UiState {
         }
     }
 
-    fn merge_sessions_on_with_mode(
-        &mut self,
-        computer: &str,
-        incoming: Vec<AgentSessionInfo>,
-        preserve_live_suggestion_on_listing: bool,
-    ) {
+    fn merge_sessions_on(&mut self, computer: &str, incoming: Vec<AgentSessionInfo>) {
         let computer = crate::config::normalize_active_computer(computer);
         let is_current = computer == self.current_computer();
         for mut info in incoming {
@@ -6812,9 +6799,6 @@ impl UiState {
             };
             match target.iter_mut().find(|s| s.asid.0 == info.asid.0) {
                 Some(slot) => {
-                    if preserve_live_suggestion_on_listing && info.prompt_suggestion.is_none() {
-                        info.prompt_suggestion = slot.prompt_suggestion.clone();
-                    }
                     *slot = info;
                 }
                 None => target.push(info),
@@ -7305,7 +7289,7 @@ impl UiState {
                             || keep_open.contains(&s.asid.0)
                     });
                 }
-                self.merge_listed_sessions_on(&computer, sessions);
+                self.merge_sessions_on(&computer, sessions);
                 self.restore_tiles();
             }
             Update::Snapshot(snapshot) | Update::SnapshotRefresh(snapshot) => {
@@ -8381,6 +8365,25 @@ pub fn spawn_inbox_pump(inbox: Arc<Inbox>, handle: rune::AppHandle<UiState>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn refreshing_sessions_clears_old_suggestions_without_crossing_computers() {
+        let (tx, _) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.cfg.current_computer = "local".into();
+        let mut old = session_fixture("same");
+        old.prompt_suggestion = Some("Old suggestion".into());
+        s.merge_sessions_on("local", vec![old.clone()]);
+        s.merge_sessions_on("mini", vec![old]);
+        s.merge_sessions_on("local", vec![session_fixture("same")]);
+        assert_eq!(s.sessions[0].prompt_suggestion, None);
+        assert_eq!(
+            s.computer_data["mini"].sessions[0]
+                .prompt_suggestion
+                .as_deref(),
+            Some("Old suggestion")
+        );
+    }
+
     fn session_fixture(id: &str) -> AgentSessionInfo {
         serde_json::from_value(serde_json::json!({
             "asid": id, "agent_id": "codex", "title": id,

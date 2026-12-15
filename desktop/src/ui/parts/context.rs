@@ -422,17 +422,19 @@ fn fact(k: &Kit, label: &str, value: String) -> El {
             text(label.to_string())
                 .font(k.ty.small)
                 .color(k.c.text_muted)
-                .grow(1.0)
+                .w(128.0)
                 .shrink()
-                .min_w(0.0),
+                .min_w(88.0)
+                .wrap(),
         )
         .child(
             text(value)
                 .font(k.ty.small_medium)
                 .color(k.c.text_base)
-                .single_line()
-                .truncate_head()
-                .shrink(),
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
         )
 }
 
@@ -1241,6 +1243,7 @@ pub fn popover(s: &UiState, k: &Kit, layer: &mut Vec<El>, asid: &str, trigger: E
     let open = s.context_open.as_deref() == Some(asid);
     let mut popup = rune_kit::Popover::new(format!("session-context-{asid}"))
         .trigger(trigger)
+        .max_width(464.0)
         .placement(rune_kit::Placement::TopEnd)
         .gutter(8.0)
         .padding(0.0)
@@ -1305,7 +1308,9 @@ fn content(s: &UiState, k: &Kit, asid: &str) -> Option<El> {
     let close = |s: &mut UiState| s.context_open = None;
     let mut body = col()
         .key(format!("context-body-{asid}"))
-        .w(316.0)
+        .w(460.0)
+        .shrink()
+        .min_w(0.0)
         .gap(10.0)
         .px(14.0)
         .py(12.0);

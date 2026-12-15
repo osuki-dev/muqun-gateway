@@ -1651,5 +1651,6 @@
   "Keep my draft": "Meinen Entwurf behalten",
   "Use other draft": "Anderen Entwurf verwenden",
   "Draft saved locally. Update Gateway to sync across devices.": "Entwurf auf diesem Gerät gespeichert. Gateway für geräteübergreifende Synchronisierung aktualisieren.",
-  "Draft saved locally. Waiting to reconnect.": "Entwurf auf diesem Gerät gespeichert. Er wird bei Verbindung synchronisiert."
+  "Draft saved locally. Waiting to reconnect.": "Entwurf auf diesem Gerät gespeichert. Er wird bei Verbindung synchronisiert.",
+  "Task update": "Aufgabenaktualisierung"
 }

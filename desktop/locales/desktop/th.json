@@ -1651,5 +1651,6 @@
   "Keep my draft": "เก็บฉบับร่างของฉัน",
   "Use other draft": "ใช้ฉบับร่างอีกเวอร์ชัน",
   "Draft saved locally. Update Gateway to sync across devices.": "บันทึกฉบับร่างในอุปกรณ์นี้แล้ว อัปเดต Gateway เพื่อซิงค์ข้ามอุปกรณ์",
-  "Draft saved locally. Waiting to reconnect.": "บันทึกฉบับร่างในอุปกรณ์นี้แล้ว จะซิงค์เมื่อเชื่อมต่อ"
+  "Draft saved locally. Waiting to reconnect.": "บันทึกฉบับร่างในอุปกรณ์นี้แล้ว จะซิงค์เมื่อเชื่อมต่อ",
+  "Task update": "อัปเดตงาน"
 }

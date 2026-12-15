@@ -928,7 +928,7 @@ fn start_pills(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
             v.catalog
                 .modes
                 .iter()
-                .filter(|m| !m.hidden)
+                .filter(|m| super::labels::selectable_mode(m))
                 .map(|m| {
                     let name = if m.name.trim().is_empty() || m.name == m.id {
                         super::labels::readable_catalog_id(&m.id)

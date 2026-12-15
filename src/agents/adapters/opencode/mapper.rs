@@ -475,6 +475,12 @@ fn map_message_with_budget(
     match msg_type {
         "user" | "synthetic" | "system" => {
             let text = msg.get("text").and_then(Value::as_str).unwrap_or("");
+            if msg_type == "synthetic" {
+                if let Some(tool) = map_background_result(msg, text) {
+                    push!(part_item_id(msg_id, 0), 0, tool, attachments.take());
+                    return out;
+                }
+            }
             let description = msg
                 .get("description")
                 .and_then(Value::as_str)
@@ -650,6 +656,104 @@ fn map_compaction_message(msg: &Value) -> AgentPart {
         cost: msg.get("cost").and_then(Value::as_f64),
         error: msg.get("error").and_then(map_error),
     }
+}
+
+/// OpenCode delivers background tool results as synthetic messages. The
+/// metadata identifies the event; the provider's envelope carries the command
+/// and output. Normalize here so live events and history use the same tool UI
+/// on every client, without interpreting user-authored lookalike markup.
+fn map_background_result(msg: &Value, text: &str) -> Option<AgentPart> {
+    let metadata = msg.get("metadata")?;
+    let state = metadata["state"].as_str()?;
+    if !matches!(state, "completed" | "cancelled" | "error") {
+        return None;
+    }
+    let mut background_running = false;
+    let mut child_session_id = None;
+    let (job_id, name, input, prefix) = match metadata["source"].as_str()? {
+        "shell" => {
+            let shell_id = metadata["shellID"].as_str()?;
+            let id = metadata["jobID"].as_str().unwrap_or(shell_id);
+            // Commands are unescaped and may contain quotes and newlines.
+            // The producer's description provides the exact envelope boundary.
+            let command = msg["description"].as_str()?;
+            (id, "shell", serde_json::json!({"command": command}), format!(
+                "<background-result kind=\"shell\" id=\"{id}\" state=\"{state}\" command=\"{command}\">\n"
+            ))
+        }
+        "codemode" => {
+            let id = metadata["jobID"].as_str()?;
+            (
+                id,
+                "execute",
+                serde_json::json!({}),
+                format!("<background-result kind=\"codemode\" id=\"{id}\" state=\"{state}\">\n"),
+            )
+        }
+        "generate_image" | "generate_video" => {
+            let name = metadata["source"].as_str()?;
+            let kind = name.strip_prefix("generate_")?;
+            let id = metadata["jobID"].as_str()?;
+            (
+                id,
+                name,
+                serde_json::json!({"path": metadata["path"]}),
+                format!("<background-result kind=\"{kind}\" id=\"{id}\" state=\"{state}\">\n"),
+            )
+        }
+        "subagent" => {
+            let id = metadata["childID"].as_str()?;
+            let description = msg["description"].as_str()?;
+            let prefix = |state| {
+                format!(
+                "<background-result kind=\"subagent\" sessionID=\"{id}\" state=\"{state}\" description=\"{description}\">\n"
+            )
+            };
+            // The child may have finished its turn while its own background
+            // jobs still run. The envelope explicitly reports that distinction.
+            background_running = state == "completed" && text.starts_with(&prefix("running"));
+            child_session_id = Some(id.to_owned());
+            (
+                id,
+                "subagent",
+                serde_json::json!({"description": description, "agent": metadata["agent"]}),
+                prefix(if background_running { "running" } else { state }),
+            )
+        }
+        _ => return None,
+    };
+    let output = text
+        .strip_prefix(&prefix)?
+        .strip_suffix("\n</background-result>")?;
+    let failed = state != "completed"
+        || metadata["timeout"] == true
+        || metadata["killed"] == true
+        || metadata["signal"]
+            .as_str()
+            .is_some_and(|signal| !signal.is_empty())
+        || metadata["exit"].as_f64().is_some_and(|exit| exit != 0.0);
+    let mut call = map_tool_call(&serde_json::json!({
+        "id": job_id,
+        "name": name,
+        "time": msg["time"],
+        "state": {
+            "status": if background_running { "running" } else if failed { "failed" } else { "completed" },
+            "input": input,
+            "output": output,
+            "metadata": metadata,
+        },
+    }));
+    call.background = true;
+    call.child_session_id = child_session_id;
+    if state == "cancelled" || metadata["killed"] == true {
+        call.error = Some(AgentErrorInfo {
+            name: "CancelledError".into(),
+            message: "Cancelled".into(),
+            status: None,
+            retry_after_ms: None,
+        });
+    }
+    Some(AgentPart::Tool(call))
 }
 
 fn map_shell_message(msg: &Value) -> AgentPart {
@@ -2575,6 +2679,145 @@ mod catalog_tests {
                 assert_eq!(call.title.as_deref(), Some("explore: count files"));
             }
             other => panic!("expected a tool part, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn background_shell_results_use_tool_rows_in_live_and_history() {
+        let asid = AgentSessionId("session".into());
+        let command = "cat <<'EOF'\n<div class=\"foo\">\nEOF";
+        let output = "<div class=\"foo\">\n</background-result>\nretained output";
+        let message = |state: &str, extra: Value| {
+            let mut metadata = serde_json::json!({"source": "shell", "shellID": "sh_1", "jobID": "job_1", "state": state});
+            metadata
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::json!({
+                "id": "background", "type": "synthetic", "description": command,
+                "text": format!("<background-result kind=\"shell\" id=\"job_1\" state=\"{state}\" command=\"{command}\">\n{output}\n</background-result>"),
+                "metadata": metadata
+            })
+        };
+        for (state, extra, expected) in [
+            ("completed", json!({"exit": 0}), ToolCallStatus::Completed),
+            (
+                "completed",
+                json!({"exit": 1, "truncated": true}),
+                ToolCallStatus::Failed,
+            ),
+            (
+                "completed",
+                json!({"timeout": true}),
+                ToolCallStatus::Failed,
+            ),
+            ("completed", json!({"killed": true}), ToolCallStatus::Failed),
+            (
+                "completed",
+                json!({"signal": "SIGSEGV"}),
+                ToolCallStatus::Failed,
+            ),
+            ("cancelled", json!({}), ToolCallStatus::Failed),
+            ("error", json!({}), ToolCallStatus::Failed),
+        ] {
+            let msg = message(state, extra.clone());
+            for rows in [
+                map_message(&msg, &asid),
+                map_messages_to_timeline(std::slice::from_ref(&msg), &asid),
+            ] {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].role, TimelineRole::System);
+                let AgentPart::Tool(call) = &rows[0].part else {
+                    panic!("background result must be a tool row");
+                };
+                assert_eq!(call.id, "job_1");
+                assert_eq!(call.name, "shell");
+                assert_eq!(call.input["command"], command);
+                assert_eq!(call.status, expected);
+                assert_eq!(call.output.as_ref().and_then(Value::as_str), Some(output));
+                assert_eq!(call.truncated, extra["truncated"] == true);
+                assert!(call.background);
+            }
+        }
+        let mut msg = message("completed", json!({"exit": 0}));
+        msg["type"] = json!("user");
+        assert!(matches!(
+            &map_message(&msg, &asid)[0].part,
+            AgentPart::Text { .. }
+        ));
+        msg["type"] = json!("synthetic");
+        msg["metadata"]["source"] = json!("subagent");
+        assert!(matches!(
+            &map_message(&msg, &asid)[0].part,
+            AgentPart::Synthetic { .. }
+        ));
+        msg["metadata"]["source"] = json!("shell");
+        msg["text"] = json!("unrecognized result body");
+        assert!(
+            matches!(&map_message(&msg, &asid)[0].part, AgentPart::Synthetic { text, .. } if text == "unrecognized result body")
+        );
+    }
+
+    #[test]
+    fn background_scripts_keep_output_and_failure_state_without_protocol_tags() {
+        let asid = AgentSessionId("session".into());
+        for (state, expected) in [
+            ("completed", ToolCallStatus::Completed),
+            ("error", ToolCallStatus::Failed),
+            ("cancelled", ToolCallStatus::Failed),
+        ] {
+            let msg = json!({"id": "script-result", "type": "synthetic", "description": "Script",
+                "text": format!("<background-result kind=\"codemode\" id=\"cm_1\" state=\"{state}\">\nline one\nline two\n</background-result>"),
+                "metadata": {"source": "codemode", "jobID": "cm_1", "state": state}});
+            let rows = map_message(&msg, &asid);
+            let AgentPart::Tool(call) = &rows[0].part else {
+                panic!("expected script tool");
+            };
+            assert_eq!(call.name, "execute");
+            assert_eq!(call.status, expected);
+            assert_eq!(
+                call.output.as_ref().and_then(Value::as_str),
+                Some("line one\nline two")
+            );
+            assert_eq!(call.error.is_some(), state == "cancelled");
+        }
+    }
+
+    #[test]
+    fn background_media_and_children_preserve_identity_and_lifecycle() {
+        let asid = AgentSessionId("session".into());
+        for kind in ["image", "video"] {
+            let msg = json!({"id": "media-result", "type": "synthetic",
+                "text": format!("<background-result kind=\"{kind}\" id=\"media_1\" state=\"error\">\nGeneration failed\n</background-result>"),
+                "metadata": {"source": format!("generate_{kind}"), "jobID": "media_1", "state": "error", "path": "output.file"}});
+            let rows = map_message(&msg, &asid);
+            let AgentPart::Tool(call) = &rows[0].part else {
+                panic!("expected media tool");
+            };
+            assert_eq!(call.status, ToolCallStatus::Failed);
+            assert_eq!(call.input["path"], "output.file");
+            assert_eq!(
+                call.output.as_ref().and_then(Value::as_str),
+                Some("Generation failed")
+            );
+        }
+        for state in ["completed", "running"] {
+            let msg = json!({"id": "child-result", "type": "synthetic", "description": "Inspect changes",
+                "text": format!("<background-result kind=\"subagent\" sessionID=\"child\" state=\"{state}\" description=\"Inspect changes\">\nResult\n</background-result>"),
+                "metadata": {"source": "subagent", "childID": "child", "state": "completed", "agent": "explore"}});
+            let rows = map_message(&msg, &asid);
+            let AgentPart::Tool(call) = &rows[0].part else {
+                panic!("expected child tool");
+            };
+            assert_eq!(call.child_session_id.as_deref(), Some("child"));
+            assert_eq!(
+                call.status,
+                if state == "running" {
+                    ToolCallStatus::Running
+                } else {
+                    ToolCallStatus::Completed
+                }
+            );
         }
     }
 

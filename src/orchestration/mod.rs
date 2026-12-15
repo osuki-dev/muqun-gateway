@@ -212,6 +212,8 @@ pub struct RunState {
     pub original_coder_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_decision: Option<router::RouteDecision>,
+    #[serde(default)]
+    pub(crate) pool_settings_rev: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub worker_statuses: Vec<router::CandidateStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -287,6 +289,7 @@ impl Default for RunState {
             failover_count: 0,
             original_coder_title: None,
             route_decision: None,
+            pool_settings_rev: 0,
             worker_statuses: Vec::new(),
             advisor_agent: None,
             advisor_asid: None,

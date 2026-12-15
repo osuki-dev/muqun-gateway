@@ -554,6 +554,10 @@ pub(crate) enum ActionOutcome {
     Failed {
         reason: String,
     },
+    StartFailed {
+        reason: String,
+        spec: ReviewerSpec,
+    },
     Verified {
         exit_code: i32,
         /// The version it ran on: read the same before and after it, else
@@ -602,6 +606,8 @@ pub(crate) enum Action {
         task_id: String,
         spec: ReviewerSpec,
         takeover: bool,
+        #[serde(default)]
+        explicit: bool,
         note: Option<String>,
         /// The Bot results `note` lists: told once it is delivered.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -1134,6 +1134,7 @@ impl Step {
         task_id: &str,
         spec: &ReviewerSpec,
         takeover: bool,
+        explicit: bool,
         note: Option<String>,
     ) {
         let paused = self.paused();
@@ -1149,14 +1150,11 @@ impl Step {
             item.status = ItemStatus::Between;
             return;
         }
-        let writes = writes(item);
         item.attempt += 1;
         item.status = ItemStatus::Running;
         let attempt = item.attempt;
-        // Its model unknown yet, the item says so until it is learned.
-        if writes && spec.model.is_some() {
-            self.add_author(spec);
-        }
+        // The start acknowledgement records the model that actually ran.
+        // Selection can change with settings before the effect reserves it.
         let key = key("start", task_id, attempt);
         let mut note = note;
         if self.lead_id().as_deref() == Some(task_id) {
@@ -1183,6 +1181,7 @@ impl Step {
                 task_id: task_id.into(),
                 spec: spec.clone(),
                 takeover,
+                explicit,
                 note,
                 told,
             },
@@ -1240,7 +1239,9 @@ impl Step {
             };
             if !matches!(
                 outcome,
-                ActionOutcome::Failed { .. } | ActionOutcome::BetweenAttempts {}
+                ActionOutcome::Failed { .. }
+                    | ActionOutcome::StartFailed { .. }
+                    | ActionOutcome::BetweenAttempts {}
             ) {
                 req.delivered = begun;
                 answered = true;
@@ -1430,7 +1431,7 @@ impl Step {
                         continue;
                     }
                     match self.item(&task_id).and_then(|item| item.agent.clone()) {
-                        Some(spec) => self.start_attempt(&task_id, &spec, true, None),
+                        Some(spec) => self.start_attempt(&task_id, &spec, true, false, None),
                         None => {
                             let mut exclude = self.state.exhausted_candidates.clone();
                             exclude.extend(self.failed_for(&task_id));
@@ -1469,7 +1470,7 @@ impl Step {
                     self.clear_quota(&task_id);
                     match agent {
                         Some(spec) => {
-                            self.start_attempt(&task_id, spec, true, note.map(str::to_owned))
+                            self.start_attempt(&task_id, spec, true, true, note.map(str::to_owned))
                         }
                         None => {
                             let exclude = self.failed_for(&task_id);
@@ -1684,7 +1685,7 @@ impl Step {
         lead.fix_rounds = 0;
         let (lead, agent) = (lead.task_id.clone(), lead.agent.clone());
         if let Some(spec) = agent.filter(|_| closed) {
-            self.start_attempt(&lead, &spec, true, Some(text));
+            self.start_attempt(&lead, &spec, true, false, Some(text));
             return "rework";
         }
         // `round` stops at 255; the time keeps the key new.
@@ -1730,16 +1731,16 @@ impl Step {
         item.takeovers = 0;
         item.fix_rounds = 0;
         item.status = ItemStatus::Between;
-        let (attempt, current) = (item.attempt, item.agent.clone());
+        let attempt = item.attempt;
         let failed = self.failed_for(task_id);
-        // An agent that just failed on this item is not tried again unless
-        // the person names it.
-        let current = current.filter(|spec| !failed.contains(&candidate_key(spec)));
+        // A retry is a new selection from current settings. An explicitly
+        // named candidate is still checked at the actual start boundary.
         let now = self.now;
-        match agent.cloned().or(current) {
+        match agent.cloned() {
             Some(spec) => self.start_attempt(
                 task_id,
                 &spec,
+                true,
                 true,
                 Some("The person asked to try this again.".into()),
             ),
@@ -2498,15 +2499,51 @@ impl Step {
             // The Lead's new attempt runs in a new session: the run's Lead
             // session is that one.
             ("start", ActionOutcome::Done { detail }) => {
+                let Some(attempt) = tag.parse::<u32>().ok().filter(|attempt| {
+                    self.item(target)
+                        .is_some_and(|item| item.attempt == *attempt)
+                }) else {
+                    return "recorded";
+                };
+                let actual: Option<ReviewerSpec> = detail
+                    .get("spec")
+                    .and_then(|value| serde_json::from_value(value.clone()).ok());
+                if let Some(actual) =
+                    actual.filter(|_| detail["attempt"].as_u64() == Some(u64::from(attempt)))
+                {
+                    let item = self.item_mut(target).expect("attempt checked");
+                    item.agent = Some(actual.clone());
+                    let role = item.role;
+                    if writes(item) {
+                        self.add_author(&actual);
+                    }
+                    match role {
+                        Role::Lead => self.state.active_coder = Some(actual),
+                        Role::Review => {
+                            self.state.gates.reviewer = Some(actual.clone());
+                            self.state.active_reviewer = Some(actual);
+                        }
+                        _ => {}
+                    }
+                }
                 let asid = detail.get("asid").and_then(|v| v.as_str());
                 if let Some(asid) = asid.filter(|_| self.lead_id().as_deref() == Some(target)) {
                     self.state.coder_asid = Some(asid.to_owned());
                 }
                 "recorded"
             }
-            ("start", ActionOutcome::Failed { reason }) => {
-                if let Some(spec) = self.item(target).and_then(|item| item.agent.clone()) {
-                    self.add_failed(target, &spec);
+            (
+                "start",
+                ActionOutcome::Failed { reason } | ActionOutcome::StartFailed { reason, .. },
+            ) => {
+                if tag.parse::<u32>().ok().is_none_or(|attempt| {
+                    self.item(target).is_none_or(|item| item.attempt != attempt)
+                }) {
+                    return "recorded";
+                }
+                if let ActionOutcome::StartFailed { spec, .. } = outcome {
+                    self.item_mut(target).expect("attempt checked").agent = Some(spec.clone());
+                    self.add_failed(target, spec);
                 }
                 self.unreachable(target, format!("Could not start: {reason}"))
             }
@@ -2548,7 +2585,14 @@ impl Step {
                         .map(str::to_owned),
                     _ => None,
                 };
-                if let Some(reviewer) = self.state.gates.reviewer.clone() {
+                let actual = match outcome {
+                    ActionOutcome::Done { detail } => detail
+                        .get("reviewer")
+                        .and_then(|value| serde_json::from_value(value.clone()).ok()),
+                    _ => None,
+                };
+                if let Some(reviewer) = actual.or_else(|| self.state.gates.reviewer.clone()) {
+                    self.state.gates.reviewer = Some(reviewer.clone());
                     self.state.active_reviewer = Some(reviewer);
                 }
                 self.state.gates.review_task_id = Some(task_id);
@@ -2619,7 +2663,7 @@ impl Step {
                     .map(|item| item.spec.verify.clone())
                     .unwrap_or_default();
                 if commands.is_empty() {
-                    self.start_attempt(task_id, spec, true, None);
+                    self.start_attempt(task_id, spec, true, false, None);
                     return "takeover_started";
                 }
                 // Confirm where the work stands before handing it over
@@ -2760,7 +2804,7 @@ impl Step {
                 if self.paused() {
                     return "recorded";
                 }
-                self.start_attempt(task_id, &spec, true, None);
+                self.start_attempt(task_id, &spec, true, false, None);
                 "takeover_started"
             }
             // A check of an attempt that is over is not the current one's.

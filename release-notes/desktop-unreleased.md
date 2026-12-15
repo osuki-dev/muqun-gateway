@@ -1,8 +1,15 @@
 # Muqun Desktop preview
 
+- Keep draft saving quiet, debounce Gateway writes after typing, and reduce background draft reads. Conflicting edits remain available for an explicit choice.
+
 - Unsent session text survives navigation and restart and synchronizes through a Gateway advertising `agent_session_drafts_v1`. Offline changes stay local; concurrent edits require choosing a version. Sending clears only the accepted session draft, preserving newer typing. Attachment drafts remain local.
 
 ## Changes and fixes
+
+- **Context and modes.** The Context popover is wider and wraps long project paths and model names. Home and session mode pickers exclude internal subagents, matching App; permission menus have a bounded width.
+- **Current suggestions.** Refreshing sessions accepts cleared suggestions instead of retaining stale text. Gateway also rejects Codex predictions from older turns and preserves live suggestions during metadata refreshes.
+
+- **Task updates.** Marked Gateway results appear as compact, initially folded notices. Expand to read their Markdown details. The Lead receives the same result regardless of the display state.
 
 - **Consistent mentions.** Home and session composers share the same Agent, Session, Computer and File picker. Selecting an Agent on Home starts with that agent; selecting a Session sends to that existing conversation without overwriting its separate draft.
 

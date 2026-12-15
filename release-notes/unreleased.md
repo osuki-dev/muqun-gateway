@@ -1,5 +1,13 @@
 # Gateway preview
 
+- Fix Grok Auto-approve by passing its permission flag to the agent subcommand and keeping ACP children independent of the shared leader. Applies when a session next starts or reloads; existing running children are not interrupted.
+
+- New Bot dispatches, retries, takeovers, and reviews read the latest saved model pools, including model variants and order. Existing attempts and idempotent retries retain their actual session. Empty saved pools fail closed; independent review retries cannot select an author.
+- Codex suggestions are fenced to their source turn, and session refreshes share the current live suggestion instead of reviving an old one or erasing a valid one. Claude queued and steering submissions clear suggestions under the same state lock as incoming updates.
+- OpenCode background shell, script, media, and subagent results use normal tool cards rather than exposing protocol envelopes. Multiline commands, nonzero exits, signals, timeouts, cancellations, and still-running child work retain their actual meaning.
+
+- Task-result notifications preserve Markdown paragraphs, lists, and code blocks while removing terminal control sequences. An explicit presentation marker lets clients show them as folded task updates instead of messages written by the person. Batch counts describe newly delivered results, not overall completion.
+
 - Configured Lead pools now also validate explicitly selected and reused sessions, including model and reasoning choices. An out-of-pool conversation is refused before dispatch rather than silently using a coding Bot as Lead.
 
 ## Incremental Bot results and review

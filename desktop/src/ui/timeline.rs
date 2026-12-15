@@ -1377,7 +1377,17 @@ fn item_row(cx: &Tcx, it: &TimelineItem) -> El {
     let is_text = matches!(it.part, AgentPart::Text { .. });
     let user_text = it.role == TimelineRole::User && is_text;
     let mut wrap = col().key(format!("item-{}", it.id)).w_full().gap(4.0);
-    if user_text {
+    let task_notice = match &it.part {
+        AgentPart::Text { text } if user_text => {
+            muqun_gateway::agents::ports::agent::task_notice_body(text)
+        }
+        _ => None,
+    };
+    if let Some(body) = task_notice {
+        wrap = wrap
+            .py(4.0)
+            .child(parts::message::task_notice(cx, &it.id, body));
+    } else if user_text {
         // The owner's words: a quiet bubble on the trailing side, inline
         // `[Image #N]` thumbnails right where placed, and any unreferenced
         // pictures above it.

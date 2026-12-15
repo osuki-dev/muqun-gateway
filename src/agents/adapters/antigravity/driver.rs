@@ -150,6 +150,7 @@ impl AcpProvider for AntigravityProvider {
         ))
     }
     const LAUNCH_BYPASS: Option<LaunchBypass> = Some(LaunchBypass {
+        before_index: 0,
         before: &[],
         after: &["--dangerously-skip-permissions"],
         env: &[],

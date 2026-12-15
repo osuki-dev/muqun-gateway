@@ -275,6 +275,24 @@ pub(crate) async fn admit(
     if !standing.lead {
         return Err(Refusal::Code(BOTS_CANNOT_DELEGATE));
     }
+    let current = super::settings::for_dispatch(&state.db, run)
+        .await
+        .map_err(|_| {
+            Refusal::Pool(PoolRefusal::new(
+                PoolReason::Unplaced,
+                "Current model pools could not be read; no Bot was started".into(),
+            ))
+        })?;
+    let run = current.as_ref().unwrap_or(run);
+    if current.is_some()
+        && run.request.agent_pool.is_empty()
+        && run.request.shepherd_pool.is_empty()
+    {
+        return Err(Refusal::Pool(PoolRefusal::new(
+            PoolReason::Unplaced,
+            "No models are configured; add a model before starting another Bot".into(),
+        )));
+    }
     let here = Here::of(state);
     // A review is governed by the strong pool even when the model names a
     // coding agent explicitly. Never silently downgrade a review to a Bot.

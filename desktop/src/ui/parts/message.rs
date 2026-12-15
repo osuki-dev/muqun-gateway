@@ -841,6 +841,56 @@ fn person(cx: &Tcx, id: &str, body: &str) -> El {
     block
 }
 
+/// Gateway task results belong between turns, not in the person's bubble.
+pub fn task_notice(cx: &Tcx, id: &str, body: &str) -> El {
+    let k = cx.k;
+    let open = cx.is_open(id, false);
+    let header = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(icon(&glyphs::WORKFLOW, 13.0).color(k.c.icon_muted))
+        .child(
+            text(cx.t("Task update"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        )
+        .child(
+            text(body.lines().next().unwrap_or("").to_owned())
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .single_line()
+                .truncate()
+                .shrink()
+                .grow(1.0),
+        )
+        .child(crate::ui::art::directional_arrow(
+            cx.s,
+            k,
+            11.0,
+            if open {
+                std::f32::consts::FRAC_PI_2
+            } else {
+                0.0
+            },
+            k.c.icon_faint,
+        ));
+    let mut card = plate(k, format!("task-notice-{id}")).gap(6.0).child(
+        k.interactive(header)
+            .key(format!("task-notice-toggle-{id}"))
+            .px(10.0)
+            .py(7.0)
+            .cursor(Cursor::Pointer)
+            .role("button")
+            .expanded(open)
+            .on_press(flip(cx.asid, id)),
+    );
+    if open {
+        card = card.child(col().w_full().px(12.0).pb(12.0).child(rich(cx, id, body)));
+    }
+    card
+}
+
 pub fn part(cx: &Tcx, item: &TimelineItem) -> El {
     let id = item.id.as_str();
     let k = cx.k;
@@ -851,6 +901,9 @@ pub fn part(cx: &Tcx, item: &TimelineItem) -> El {
             let mut block = col().key(format!("text-{id}")).gap(8.0).w_full();
             if item.role == muqun_gateway::agents::TimelineRole::User {
                 let (body, gallery, paths, pending) = user_text_parts(cx, item);
+                if let Some(notice) = muqun_gateway::agents::ports::agent::task_notice_body(&body) {
+                    return task_notice(cx, id, notice);
+                }
                 if !body.is_empty() {
                     if let Some(split) =
                         muqun_gateway::agents::handoff::split_handoff_context(&body)

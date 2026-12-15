@@ -62,6 +62,100 @@ fn running_run() -> RunState {
     ])
 }
 
+#[test]
+fn start_acknowledgements_record_actual_models_and_ignore_older_attempts() {
+    for role in [Role::Lead, Role::Review, Role::Bot] {
+        let id = if role == Role::Lead { "lead" } else { "work" };
+        let mut work = item(id, role, ItemStatus::Running);
+        work.attempt = 2;
+        let before = run_state(vec![work]);
+        let mut actual = spec("new-agent");
+        actual.variant = Some("high".into());
+        actual.machine = Some("worker".into());
+        let acknowledgement = |n, spec: &ReviewerSpec| {
+            done(
+                &format!("start/{id}/{n}"),
+                ActionOutcome::Done {
+                    detail: serde_json::json!({"attempt": n, "asid": "actual-session", "spec": spec}),
+                },
+            )
+        };
+        let accepted = decide(&before, &acknowledgement(2, &actual), 10);
+        assert_eq!(accepted.state.items[0].agent.as_ref(), Some(&actual));
+        match role {
+            Role::Lead => {
+                assert_eq!(accepted.state.active_coder.as_ref(), Some(&actual));
+                assert_eq!(accepted.state.coder_asid.as_deref(), Some("actual-session"));
+                assert!(accepted.state.gates.authors.contains(&actual));
+            }
+            Role::Review => assert_eq!(accepted.state.active_reviewer.as_ref(), Some(&actual)),
+            _ => assert!(accepted.state.gates.authors.contains(&actual)),
+        }
+        let stale = decide(&accepted.state, &acknowledgement(1, &spec("old-agent")), 11);
+        assert_eq!(stale.state.items[0].agent.as_ref(), Some(&actual));
+        let late_failure = decide(
+            &accepted.state,
+            &done(
+                &format!("start/{id}/1"),
+                ActionOutcome::Failed {
+                    reason: "Old attempt failed".into(),
+                },
+            ),
+            12,
+        );
+        assert_eq!(late_failure.state.items[0], accepted.state.items[0]);
+    }
+}
+
+#[test]
+fn a_failed_start_excludes_the_actual_candidate_not_the_plan() {
+    let before = running_run();
+    let actual = spec("replacement");
+    let failed = decide(
+        &before,
+        &done(
+            "start/bot/1",
+            ActionOutcome::StartFailed {
+                reason: "Native session could not start".into(),
+                spec: actual.clone(),
+            },
+        ),
+        10,
+    );
+    assert_eq!(failed.state.items[1].agent.as_ref(), Some(&actual));
+    assert_eq!(failed.state.gates.failed_agents.len(), 1);
+    assert_eq!(
+        failed.state.gates.failed_agents[0].agent,
+        super::super::candidate_key(&actual)
+    );
+    let unavailable = decide(
+        &before,
+        &done(
+            "start/bot/1",
+            ActionOutcome::Failed {
+                reason: "No configured candidate is available".into(),
+            },
+        ),
+        10,
+    );
+    assert!(unavailable.state.gates.failed_agents.is_empty());
+    let mut newer = before;
+    newer.items[1].attempt = 2;
+    let stale = decide(
+        &newer,
+        &done(
+            "start/bot/1",
+            ActionOutcome::StartFailed {
+                reason: "Older launch failed late".into(),
+                spec: actual,
+            },
+        ),
+        11,
+    );
+    assert_eq!(stale.state.items, newer.items);
+    assert!(stale.state.gates.failed_agents.is_empty());
+}
+
 fn settled(task_id: &str, state: &str) -> Input {
     Input::TaskSettled {
         task_id: task_id.into(),
@@ -431,6 +525,7 @@ fn a_takeover_reverifies_before_the_next_attempt() {
             task_id: "bot".into(),
             spec: spec("next"),
             takeover: true,
+            explicit: false,
             note: None,
             told: vec![],
         }]
@@ -605,7 +700,11 @@ fn waiting_for_quota_resumes_at_the_reset_and_asks_the_person_after_eight() {
     assert_eq!(back.state.hold, Hold::None);
     assert!(matches!(
         actions(&back)[..],
-        [Action::StartAttempt { takeover: true, .. }]
+        [Action::StartAttempt {
+            takeover: true,
+            explicit: false,
+            ..
+        }]
     ));
 }
 
@@ -3833,6 +3932,42 @@ fn a_requirement_for_a_lead_between_attempts_stops_a_gate_held_by_a_pause() {
     let pick = key_of(&resumed, |a| matches!(a, Action::PickCandidate { .. }));
     let started = decide(&resumed.state, &done(&pick, picked(Some("next"))), 60);
     assert!(start_note(&started, "lead").is_some_and(|note| note.contains("Also log it")));
+}
+
+#[test]
+fn a_failed_lead_start_keeps_requirements_for_the_next_attempt() {
+    let paused = decide(&verifying(), &pause_after_turn(), 10);
+    let ended = decide(&paused.state, &lead_attempt_ends(), 20);
+    let asked = decide(&ended.state, &requirement("Also log it", false), 30);
+    let passed = decide(&asked.state, &final_answer(0, 0, Some("fp1")), 35);
+    let resumed = decide(&passed.state, &resume(), 40);
+    let pick = key_of(&resumed, |a| matches!(a, Action::PickCandidate { .. }));
+    let started = decide(&resumed.state, &done(&pick, picked(Some("next"))), 50);
+    let start = key_of(&started, |a| matches!(a, Action::StartAttempt { .. }));
+    let failed = decide(
+        &started.state,
+        &done(
+            &start,
+            ActionOutcome::StartFailed {
+                reason: "Native start failed".into(),
+                spec: spec("actual"),
+            },
+        ),
+        60,
+    );
+    assert!(!failed.state.requirements[0].delivered);
+    assert!(failed.state.requirements[0].sending.is_none());
+    let retry = decide(
+        &failed.state,
+        &Input::RetryItem {
+            task_id: "lead".into(),
+            agent: None,
+        },
+        70,
+    );
+    let pick = key_of(&retry, |a| matches!(a, Action::PickCandidate { .. }));
+    let next = decide(&retry.state, &done(&pick, picked(Some("another"))), 80);
+    assert!(start_note(&next, "lead").is_some_and(|note| note.contains("Also log it")));
 }
 
 #[test]

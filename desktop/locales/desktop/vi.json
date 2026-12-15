@@ -1651,5 +1651,6 @@
   "Keep my draft": "Giữ bản nháp của tôi",
   "Use other draft": "Dùng bản nháp khác",
   "Draft saved locally. Update Gateway to sync across devices.": "Bản nháp đã lưu trên thiết bị này. Cập nhật Gateway để đồng bộ giữa các thiết bị.",
-  "Draft saved locally. Waiting to reconnect.": "Bản nháp đã lưu trên thiết bị này. Sẽ đồng bộ khi kết nối."
+  "Draft saved locally. Waiting to reconnect.": "Bản nháp đã lưu trên thiết bị này. Sẽ đồng bộ khi kết nối.",
+  "Task update": "Cập nhật tác vụ"
 }

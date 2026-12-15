@@ -5,8 +5,8 @@
 //! by gateways that drove them, is given up: nothing is typed into panes.)
 //! When the
 //! child reaches a reported state ([`REPORTED_STATES`]) and that session is
-//! idle -- its turn over -- one plain line goes into it, as a user message
-//! would: `mini finished: <summary>`. A parent still in its turn (inside a
+//! idle -- its turn over -- a marked Markdown result goes into it through
+//! the prompt channel. Clients present it as a folded task notice. A parent still in its turn (inside a
 //! `tasks.wait`, say) is sent nothing; the wait answers it, and a state a
 //! wait returned is not sent again. Each state is told once, recorded on
 //! the child in the store, so a restart does not tell it twice.
@@ -16,6 +16,7 @@ use std::time::Duration;
 use super::domain::{now_ms, NoticeTarget, Task, TaskBinding, TaskState, REPORTED_STATES};
 use super::events::TaskDomainEvent;
 use crate::agents::domain::{AgentDomainEvent, AgentSessionStatus};
+use crate::agents::ports::agent::{task_notice_body, TASK_NOTICE_PREFIX};
 use crate::AppState;
 
 /// How far back an untold state is still worth telling.
@@ -251,18 +252,27 @@ pub(crate) async fn batch_message(
     let label = one_plain_line(group, 80);
     let label = label.trim_start_matches(['/', '!', ':', ' ']);
     let header = format!(
-        "Parallel batch \"{label}\" has new results ({}/{} tasks): ",
+        "Parallel batch \"{label}\": {} new results from {} tasks\n\n",
         children.len(),
         total_members
     );
     let per_item_budget =
         (MAX_RESULT_CHARS.saturating_sub(header.len()) / children.len().max(1)).clamp(120, 1200);
     let mut parts = Vec::with_capacity(children.len());
-    for (idx, child) in children.iter().enumerate() {
-        let entry = one_plain_line(&message(state, child).await, per_item_budget);
-        parts.push(format!("[{}] {}", idx + 1, entry));
+    for child in children {
+        let message = message(state, child).await;
+        parts.push(markdown_result(
+            task_notice_body(&message).unwrap_or(&message),
+            per_item_budget,
+        ));
     }
-    one_plain_line(&format!("{header}{}", parts.join(" | ")), MAX_RESULT_CHARS)
+    format!(
+        "{TASK_NOTICE_PREFIX}{}",
+        markdown_result(
+            &format!("{header}{}", parts.join("\n\n---\n\n")),
+            MAX_RESULT_CHARS
+        )
+    )
 }
 
 /// Why a child's parent task will never take its result: it ended (the
@@ -368,8 +378,25 @@ async fn send(state: &AppState, target: &NoticeTarget, line: &str) -> anyhow::Re
 /// `ESC` forms) and control characters gone, line breaks and tabs turned
 /// into single spaces, at most `max` characters.
 pub(crate) fn one_plain_line(text: &str, max: usize) -> String {
+    clean_text(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max)
+        .collect()
+}
+
+/// Keep Markdown structure while dropping terminal controls. Notices only go
+/// to agent prompts, never to a terminal or shell command parser.
+fn markdown_result(text: &str, max: usize) -> String {
+    clean_text(text).trim().chars().take(max).collect()
+}
+
+fn clean_text(text: &str) -> String {
     let mut plain = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
+    let normalized = text.replace("\r\n", "\n");
+    let mut chars = normalized.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '\u{1b}' => match chars.next() {
@@ -391,18 +418,13 @@ pub(crate) fn one_plain_line(text: &str, max: usize) -> String {
                 }
                 _ => {}
             },
-            '\r' | '\n' | '\t' => plain.push(' '),
+            '\n' | '\t' => plain.push(c),
+            '\r' => plain.push('\n'),
             c if c.is_control() => {}
             c => plain.push(c),
         }
     }
     plain
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(max)
-        .collect()
 }
 
 /// The line a parent is told: who, how it ended, and what it said.
@@ -437,7 +459,7 @@ pub(crate) async fn message(state: &AppState, child: &Task) -> String {
     let (redacted_raw, _) = crate::mcp::reducer::redact_secrets(
         &answer.or_else(|| child.summary.clone()).unwrap_or_default(),
     );
-    let result = one_plain_line(&redacted_raw, MAX_RESULT_CHARS);
+    let result = markdown_result(&redacted_raw, MAX_RESULT_CHARS);
     let (how, fallback) = match child.state {
         TaskState::Done => ("finished", "it is done."),
         TaskState::Waiting => ("needs an answer", "it is waiting for you."),
@@ -449,7 +471,7 @@ pub(crate) async fn message(state: &AppState, child: &Task) -> String {
         _ => ("could not finish", "it failed."),
     };
     let result = if result.is_empty() { fallback } else { &result };
-    format!("{who} {how}: {result}")
+    format!("{TASK_NOTICE_PREFIX}{who} {how}:\n\n{result}")
 }
 
 #[cfg(test)]
@@ -555,27 +577,12 @@ mod tests {
             agent_id: "opencode".into(),
             asid: "ses_parent".into(),
         };
-        for (state, summary, parent_busy, told) in [
-            (
-                TaskState::Done,
-                Some("built"),
-                false,
-                Some("mini finished: built"),
-            ),
-            (
-                TaskState::Cancelled,
-                None,
-                false,
-                Some("mini could not finish: it was cancelled."),
-            ),
-            (
-                TaskState::Waiting,
-                Some("which branch?"),
-                false,
-                Some("mini needs an answer: which branch?"),
-            ),
-            // Mid-turn (inside a tasks.wait): nothing is sent; the wait answers it.
-            (TaskState::Done, Some("built"), true, None),
+        for (state, summary, parent_busy) in [
+            (TaskState::Done, Some("built"), false),
+            (TaskState::Cancelled, None, false),
+            (TaskState::Waiting, Some("which branch?"), false),
+            // Mid-turn: nothing is sent; the wait answers it.
+            (TaskState::Done, Some("built"), true),
         ] {
             let app = test_state("admin", vec![test_device("d1", "token")]);
             let agent = FakeAgent::new("opencode").with_sessions(&[("ses_parent", 1)]);
@@ -601,11 +608,13 @@ mod tests {
             deliver(&app).await;
             deliver(&app).await;
             let sent = prompts.lock().unwrap().clone();
-            assert_eq!(
-                sent,
-                told.map(str::to_owned).into_iter().collect::<Vec<_>>(),
-                "{state:?}"
-            );
+            assert_eq!(sent.len(), usize::from(!parent_busy), "{state:?}");
+            if !parent_busy {
+                let body = task_notice_body(&sent[0]).expect("marked task notice");
+                if let Some(summary) = summary {
+                    assert!(body.ends_with(summary));
+                }
+            }
             if parent_busy {
                 // The wait that answered it marks it told.
                 app.tasks.told(&id, state).await;
@@ -679,13 +688,18 @@ mod tests {
             app.tasks.move_to(&id, change).await.unwrap();
         }
         deliver(&app).await;
-        assert_eq!(
-            prompts.lock().unwrap().clone(),
-            [
-                "mini needs an answer: which branch?",
-                "mini needs an answer: which remote?"
-            ]
-        );
+        let sent = prompts.lock().unwrap();
+        let results: Vec<_> = sent
+            .iter()
+            .map(|text| {
+                task_notice_body(text)
+                    .unwrap()
+                    .split_once("\n\n")
+                    .unwrap()
+                    .1
+            })
+            .collect();
+        assert_eq!(results, ["which branch?", "which remote?"]);
     }
 
     /// While a child works, its waiting parent's progress says so; once
@@ -732,11 +746,11 @@ mod tests {
         assert_eq!(progress(app.clone(), parent).await, None);
     }
 
-    /// Text the child wrote reaches the parent as one plain line that
-    /// starts with who is speaking; a pane whose agent is gone is never
+    /// Text the child wrote preserves its lines but not terminal controls;
+    /// a pane whose agent is gone is never
     /// typed into, and that delivery is given up, not retried.
     #[tokio::test]
-    async fn what_a_parent_is_told_is_one_plain_line_and_never_reaches_a_shell() {
+    async fn a_result_preserves_markdown_without_terminal_controls_or_shell_delivery() {
         let app = test_state("admin", vec![test_device("d1", "token")]);
         let agent = FakeAgent::new("opencode").with_sessions(&[("ses_parent", 1)]);
         let prompts = agent.prompts.clone();
@@ -764,7 +778,9 @@ mod tests {
         deliver(&app).await;
         assert_eq!(
             prompts.lock().unwrap().clone(),
-            ["evil finished: ok /exit touch pwned"]
+            [format!(
+                "{TASK_NOTICE_PREFIX}evil finished:\n\nok\n/exit\ttouch pwned"
+            )]
         );
 
         // A pane delegation with no launched job recorded (an older binding,
@@ -882,7 +898,10 @@ mod tests {
             asid: "ses_parent".into(),
         };
         for (status, result) in [
-            (TaskState::Done, Some("lint passed")),
+            (
+                TaskState::Done,
+                Some("## Verification\n\n- **lint passed**\n- checks passed"),
+            ),
             (TaskState::Done, Some("tests passed")),
             (TaskState::Working, Some("still editing")),
         ] {
@@ -895,7 +914,9 @@ mod tests {
         assert_eq!(deliver(&app).await, 0);
         let sent = prompts.lock().unwrap();
         assert_eq!(sent.len(), 1);
-        assert!(sent[0].contains("lint passed"));
+        let body = task_notice_body(&sent[0]).expect("one marked batch notice");
+        assert!(body.contains("## Verification\n\n- **lint passed**\n- checks passed"));
+        assert!(!body.contains(TASK_NOTICE_PREFIX));
         assert!(sent[0].contains("tests passed"));
         assert!(!sent[0].contains("still editing"));
     }

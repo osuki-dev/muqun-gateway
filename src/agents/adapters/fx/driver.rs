@@ -7,6 +7,7 @@ impl AcpProvider for FxProvider {
     const LABEL: &'static str = "FX";
     const ARGS: &'static [&'static str] = &["acp"];
     const LAUNCH_BYPASS: Option<LaunchBypass> = Some(LaunchBypass {
+        before_index: 0,
         before: &[],
         after: &[],
         env: &[("FX_PERMISSION_MODE", "full-access")],

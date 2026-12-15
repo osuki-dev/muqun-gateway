@@ -248,7 +248,10 @@ impl Context {
             if !driver.finish_prediction_sample(&thread_owned, &turn_owned) {
                 return;
             }
-            if driver.client().active_turn(&thread_owned).is_some()
+            if !driver
+                .client()
+                .is_current_turn_completion(&thread_owned, &turn_owned)
+                || driver.client().active_turn(&thread_owned).is_some()
                 || driver.has_queued_items(&thread_owned)
             {
                 return;
@@ -616,11 +619,17 @@ impl Context {
                 let _ = self.driver.refresh_metadata(thread).await;
             }
             "thread/prediction/updated" => {
-                if let Some(source_turn) = params["sourceTurnId"].as_str() {
-                    self.driver.mark_native_prediction(thread, source_turn);
-                } else {
-                    self.driver.cancel_prediction(thread);
-                }
+                // Predictions can arrive after a newer turn has started, just
+                // like completion events. Never revive or clear a suggestion
+                // from a different turn (including on a failed prediction).
+                let Some(source_turn) = params["sourceTurnId"].as_str().filter(|turn| {
+                    self.driver
+                        .client()
+                        .is_current_turn_completion(thread, turn)
+                }) else {
+                    return;
+                };
+                self.driver.mark_native_prediction(thread, source_turn);
                 let next = match params["result"]["type"].as_str() {
                     Some("completed") => params["result"]["text"]
                         .as_str()
@@ -3345,7 +3354,11 @@ mod tests {
                     Some("initialize") => golden()["initialize"].clone(),
                     Some("account/read") => golden()["account"].clone(),
                     Some("thread/sample") => json!({
-                        "sourceTurnId": req["params"]["expectedTurnId"],
+                        "sourceTurnId": match req["params"]["expectedTurnId"].as_str() {
+                            Some("wrong-source") => json!("previous-turn"),
+                            Some("missing-source") => Value::Null,
+                            _ => req["params"]["expectedTurnId"].clone(),
+                        },
                         "responseId": "resp-1",
                         "text": "\"Run cargo test to verify the fix\"",
                         "inputTokens": 120,
@@ -3483,6 +3496,29 @@ mod tests {
             Some("Commit the changes and open a PR")
         );
 
+        // Late success/failure from turn-1 must neither replace nor erase the
+        // current turn's suggestion. Events without a source cannot prove freshness.
+        for source in [json!("turn-1"), Value::Null] {
+            for result in [
+                json!({"type": "completed", "text": "Run cargo test to verify the fix"}),
+                json!({"type": "failed"}),
+            ] {
+                context.event(CodexEvent::Notification {
+                    method: "thread/prediction/updated".into(),
+                    params: json!({"threadId": "thread-pred", "sourceTurnId": source, "result": result}),
+                }).await;
+                assert_eq!(
+                    mirror
+                        .session_info(&asid)
+                        .await
+                        .unwrap()
+                        .prompt_suggestion
+                        .as_deref(),
+                    Some("Commit the changes and open a PR")
+                );
+            }
+        }
+
         context
             .event(CodexEvent::Notification {
                 method: "thread/prediction/updated".into(),
@@ -3498,6 +3534,15 @@ mod tests {
             None
         );
 
+        for turn in ["wrong-source", "missing-source"] {
+            let (_cancel, cancel_rx) = tokio::sync::oneshot::channel();
+            assert_eq!(
+                driver
+                    .sample_prompt_suggestion("thread-pred", turn, cancel_rx)
+                    .await,
+                None
+            );
+        }
         sampler.stop();
         sampler_server.abort();
     }

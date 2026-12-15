@@ -1651,5 +1651,6 @@
   "Keep my draft": "Оставить мой черновик",
   "Use other draft": "Использовать другой черновик",
   "Draft saved locally. Update Gateway to sync across devices.": "Черновик сохранён на этом устройстве. Обновите Gateway для синхронизации между устройствами.",
-  "Draft saved locally. Waiting to reconnect.": "Черновик сохранён на этом устройстве. Синхронизация начнётся при подключении."
+  "Draft saved locally. Waiting to reconnect.": "Черновик сохранён на этом устройстве. Синхронизация начнётся при подключении.",
+  "Task update": "Обновление задачи"
 }

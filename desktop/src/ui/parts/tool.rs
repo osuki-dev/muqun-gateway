@@ -901,6 +901,8 @@ pub fn shell_part(cx: &Tcx, item: &TimelineItem) -> El {
     card.state = match status.as_str() {
         "running" | "pending" if !cx.stopped() => CardState::Running,
         "running" | "pending" => CardState::Stopped,
+        "killed" => CardState::Stopped,
+        "timeout" => CardState::Failed,
         _ if exit.is_some_and(|e| e != 0.0) => CardState::Failed,
         _ => CardState::Done,
     };

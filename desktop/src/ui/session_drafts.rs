@@ -86,7 +86,7 @@ impl UiState {
             memory,
         });
         if let Some(job) = self.draft_sync.jobs.get_mut(key) {
-            job.next = Instant::now() + Duration::from_millis(500);
+            job.next = Instant::now() + Duration::from_millis(1500);
         }
     }
     pub(crate) fn shared_draft_edited(&mut self) {
@@ -176,7 +176,7 @@ impl UiState {
             return;
         };
         job.in_flight = false;
-        job.next = Instant::now() + Duration::from_secs(5);
+        job.next = Instant::now() + Duration::from_secs(15);
         let answer = match result {
             Ok(Some(answer)) => {
                 job.supported = Some(true);
@@ -208,7 +208,7 @@ impl UiState {
             memory.receive(answer.draft);
         }
         if memory.write().is_some() {
-            job.next = Instant::now() + Duration::from_millis(100);
+            job.next = Instant::now() + Duration::from_millis(1500);
         }
         self.apply_shared_draft(&key, memory);
     }
@@ -327,20 +327,5 @@ pub(crate) fn notice(s: &UiState, k: &Kit) -> Option<El> {
                 ),
         );
     }
-    let job = s.draft_sync.jobs.get(&key)?;
-    if memory.text().is_empty() || (!job.offline && job.supported != Some(false)) {
-        return None;
-    }
-    Some(
-        text(tr_ref(
-            lang,
-            if job.supported == Some(false) {
-                "Draft saved locally. Update Gateway to sync across devices."
-            } else {
-                "Draft saved locally. Waiting to reconnect."
-            },
-        ))
-        .font(k.ty.caption())
-        .color(k.c.text_muted),
-    )
+    None
 }

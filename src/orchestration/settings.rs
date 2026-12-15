@@ -127,6 +127,29 @@ pub(crate) async fn read(db: &SqliteStore) -> anyhow::Result<Settings> {
     db.call(|db| Ok(load(db)?)).await
 }
 
+/// A new dispatch follows the current pools. Keep the stored run request and
+/// existing attempts as historical facts; only the selection view changes.
+/// `None` means settings have never been saved, not that the pools were cleared.
+pub(crate) async fn for_dispatch(
+    db: &SqliteStore,
+    run: &super::Run,
+) -> anyhow::Result<Option<super::Run>> {
+    let current = read(db).await?;
+    if current.rev == 0 {
+        return Ok(None);
+    }
+    let mut effective = run.clone();
+    effective.state.pool_settings_rev = current.rev;
+    effective.request.shepherd_pool = current.shepherd_pool;
+    effective.request.agent_pool = current.agent_pool;
+    effective.request.reviewer = None;
+    // These observations contain the old specs and their ordering. New
+    // selection probes health afresh; admission uses the saved pool order.
+    effective.state.worker_statuses.clear();
+    effective.state.route_decision = None;
+    Ok(Some(effective))
+}
+
 /// Apply `patch` (already validated) in one transaction: compare with the
 /// stored value and store a new revision only when something changed.
 pub(crate) async fn write(db: &SqliteStore, patch: Patch, by: &str) -> anyhow::Result<Written> {

@@ -557,6 +557,9 @@ impl CodexDriver {
             .await
             .ok()?;
 
+        if response["sourceTurnId"].as_str() != Some(expected_turn) {
+            return None;
+        }
         response["text"]
             .as_str()
             .and_then(sanitize_prompt_suggestion)

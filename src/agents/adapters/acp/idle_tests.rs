@@ -1085,10 +1085,71 @@ impl AcpProvider for LaunchBypassFixture {
     const REQUIRE_MESSAGE_ID: bool = true;
     const MODEL_SELECTION: bool = true;
     const LAUNCH_BYPASS: Option<LaunchBypass> = Some(LaunchBypass {
+        before_index: 0,
         before: &["--force"],
         after: &["--after"],
         env: &[("FX_PERMISSION_MODE", "full-access")],
     });
+}
+
+struct GrokLaunchFixture;
+impl AcpProvider for GrokLaunchFixture {
+    const KIND: &'static str = "grok";
+    const LABEL: &'static str = "Grok launch fixture";
+    const ARGS: &'static [&'static str] = crate::agents::adapters::grok::GrokProvider::ARGS;
+    const LAUNCH_BYPASS: Option<LaunchBypass> =
+        crate::agents::adapters::grok::GrokProvider::LAUNCH_BYPASS;
+    const REQUIRE_MESSAGE_ID: bool = true;
+    const MODEL_SELECTION: bool = true;
+}
+
+#[tokio::test]
+async fn grok_auto_approve_reaches_the_agent_subcommand_on_create_and_reload() {
+    let fixture = Fixture::new().await;
+    let binary = fixture.directory.join("mock-fx");
+    let script = std::fs::read_to_string(&binary).unwrap().replace(
+        "    if method=='initialize':\n",
+        "    if method=='initialize':\n        open('launches.log','a').write(' '.join(sys.argv[1:])+'\\n')\n",
+    );
+    std::fs::write(&binary, script).unwrap();
+    let driver = AcpDriver::<GrokLaunchFixture>::new(
+        fixture.driver.binary.clone(),
+        fixture.driver.default_directory.clone(),
+        Arc::new(MemoryMirror::for_agent("grok")),
+        broadcast::channel(256).0,
+    );
+    let info = driver
+        .create_session_with_auto_approve(None, None, None, true)
+        .await
+        .unwrap();
+    let id = &info.asid.0;
+    assert_eq!(
+        launches(&fixture),
+        ["agent --always-approve --no-leader stdio"]
+    );
+    driver.send_prompt(id, "hello", &[], None).await.unwrap();
+    idle(&driver, id).await.unwrap();
+    for enabled in [false, true] {
+        driver.set_auto_approve(id, enabled).await.unwrap();
+        assert_eq!(driver.auto_approve(id).await.unwrap(), Some(enabled));
+        assert_eq!(
+            launches(&fixture).last().unwrap(),
+            if enabled {
+                "agent --always-approve --no-leader stdio"
+            } else {
+                "agent --no-leader stdio"
+            }
+        );
+    }
+    assert_eq!(
+        fixture
+            .methods()
+            .iter()
+            .filter(|m| *m == "session/load")
+            .count(),
+        2
+    );
+    driver.shutdown().await;
 }
 
 fn launches(fixture: &Fixture) -> Vec<String> {

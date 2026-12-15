@@ -2,6 +2,12 @@
 
 use muqun_gateway::agents::{ModelInfo, ModelRef};
 
+/// Internal subagents remain discoverable to agents, but cannot become a
+/// main conversation's mode. Home and session pickers share this rule.
+pub(super) fn selectable_mode(mode: &muqun_gateway::agents::ModeInfo) -> bool {
+    !mode.hidden && mode.mode.as_deref() != Some("subagent")
+}
+
 /// Strip a trailing `[…]` suffix (`default[]` → `default`).
 pub fn bare_catalog_id(id: &str) -> &str {
     let bytes = id.as_bytes();

@@ -100,6 +100,29 @@ async fn apply(
     // The Lead is the run's root task: a run bound before the kernel knew
     // of it (or whose announcement was lost) still has one.
     let mut current = read.state.clone();
+    if let Some(effective) = crate::orchestration::settings::for_dispatch(&state.db, &read)
+        .await
+        .map_err(KernelError::Store)?
+        .filter(|effective| effective.state.pool_settings_rev != current.pool_settings_rev)
+    {
+        let strong = crate::orchestration::candidates::probe_specs(
+            state,
+            effective.request.shepherd_pool,
+            true,
+        )
+        .await;
+        let fast = crate::orchestration::candidates::probe_specs(
+            state,
+            effective.request.agent_pool,
+            false,
+        )
+        .await;
+        if let Some(route) = &mut current.route_decision {
+            route.candidates = strong;
+        }
+        current.worker_statuses = fast;
+        current.pool_settings_rev = effective.state.pool_settings_rev;
+    }
     if current.lead_task_id.is_none() {
         current.lead_task_id = read.task_id.clone();
     }

@@ -1010,7 +1010,9 @@ async fn a_lead_takeover_whose_start_lists_a_result_is_not_told_it_again() {
             .iter()
             .flat_map(|prompts| prompts.lock().unwrap().clone())
             .filter(|prompt| {
-                prompt.contains("ended as done") || prompt.contains("finished: Test written")
+                prompt.contains("ended as done")
+                    || crate::agents::ports::agent::task_notice_body(prompt)
+                        .is_some_and(|body| body.contains("Test written"))
             })
             .collect()
     };
@@ -3138,6 +3140,7 @@ async fn a_start_found_already_live_still_points_the_notices_at_it() {
                 machine: None,
             },
             takeover: true,
+            explicit: false,
             note: None,
             told: vec![],
         },
@@ -3534,6 +3537,7 @@ async fn a_start_attempt_run_twice_under_one_key_is_one_attempt() {
             machine: None,
         },
         takeover: true,
+        explicit: false,
         note: None,
         told: vec![],
     };
@@ -3549,6 +3553,193 @@ async fn a_start_attempt_run_twice_under_one_key_is_one_attempt() {
     assert_eq!(rows.iter().filter(|row| row.n == 2).count(), 1, "{rows:?}");
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!(created.lock().unwrap().len(), sessions + 1);
+}
+
+#[tokio::test]
+async fn a_planned_attempt_uses_current_pools_but_replay_keeps_its_started_session() {
+    for explicit in [false, true] {
+        let state = state();
+        state
+            .agent_runtime
+            .attach_for_test(agent("claude").manager())
+            .await;
+        let codex = agent("codex");
+        let created = codex.created_with.clone();
+        state.agent_runtime.attach_for_test(codex.manager()).await;
+        let (run_id, lead) = start_pooled(&state, "current-pools").await;
+        state
+            .tasks
+            .end_live_attempt(&state, &lead, &AttemptEnd::Quota { resets_at_ms: None })
+            .await
+            .unwrap();
+        let run = store::read(&state.db, run_id).await.unwrap().unwrap();
+        let spec = |agent: &str| crate::orchestration::ReviewerSpec {
+            agent: agent.into(),
+            model: None,
+            variant: None,
+            machine: None,
+        };
+        crate::orchestration::settings::write(
+            &state.db,
+            crate::orchestration::settings::Patch {
+                shepherd_pool: Some(vec![spec("codex"), spec("claude")]),
+                agent_pool: Some(vec![spec("claude")]),
+                ..Default::default()
+            },
+            "test",
+        )
+        .await
+        .unwrap();
+        let action = kernel::types::Action::StartAttempt {
+            task_id: lead.0.clone(),
+            spec: spec("claude"),
+            takeover: true,
+            explicit,
+            note: None,
+            told: vec![],
+        };
+        let key = format!("start/{}/2", lead.0);
+        let answer = effect(&state, &run, &key, action.clone()).await;
+        assert!(
+            matches!(answer, kernel::types::ActionOutcome::Done { .. }),
+            "{answer:?}"
+        );
+        let rows = state.tasks.attempts(&lead).await.unwrap();
+        let started = rows.iter().find(|row| row.n == 2).unwrap();
+        assert_eq!(started.agent, if explicit { "claude" } else { "codex" });
+        let session = started.asid.clone();
+        let count = created.lock().unwrap().len();
+        crate::orchestration::settings::write(
+            &state.db,
+            crate::orchestration::settings::Patch {
+                shepherd_pool: Some(vec![]),
+                agent_pool: Some(vec![]),
+                ..Default::default()
+            },
+            "test",
+        )
+        .await
+        .unwrap();
+        let replay = effect(&state, &run, &key, action).await;
+        assert!(
+            matches!(replay, kernel::types::ActionOutcome::Done { .. }),
+            "{replay:?}"
+        );
+        let after = state.tasks.attempts(&lead).await.unwrap();
+        assert_eq!(after.len(), rows.len());
+        assert_eq!(after.iter().find(|row| row.n == 2).unwrap().asid, session);
+        assert_eq!(created.lock().unwrap().len(), count);
+        let pick = effect(
+            &state,
+            &run,
+            "pick-cleared",
+            kernel::types::Action::PickCandidate {
+                task_id: lead.0.clone(),
+                tier: kernel::types::Tier::Strong,
+                exclude: vec![],
+            },
+        )
+        .await;
+        assert!(
+            matches!(
+                pick,
+                kernel::types::ActionOutcome::Picked { spec: None, .. }
+            ),
+            "{pick:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_final_review_retry_keeps_independence_after_pool_changes() {
+    let state = state();
+    state
+        .agent_runtime
+        .attach_for_test(agent("claude").manager())
+        .await;
+    state
+        .agent_runtime
+        .attach_for_test(agent("codex").manager())
+        .await;
+    let repo = repo();
+    let (run_id, _, review) = reviewing(&state, repo.path()).await;
+    let run = store::read(&state.db, run_id).await.unwrap().unwrap();
+    let author = run
+        .state
+        .gates
+        .authors
+        .iter()
+        .find(|spec| spec.agent == "claude")
+        .cloned()
+        .or_else(|| run.state.active_coder.clone())
+        .unwrap();
+    let reviewer = run.state.gates.reviewer.clone().unwrap();
+    crate::orchestration::settings::write(
+        &state.db,
+        crate::orchestration::settings::Patch {
+            shepherd_pool: Some(vec![author.clone(), reviewer.clone()]),
+            ..Default::default()
+        },
+        "test",
+    )
+    .await
+    .unwrap();
+    state
+        .tasks
+        .end_live_attempt(&state, &review, &AttemptEnd::Quota { resets_at_ms: None })
+        .await
+        .unwrap();
+    let action = |spec| kernel::types::Action::StartAttempt {
+        task_id: review.0.clone(),
+        spec,
+        takeover: true,
+        explicit: false,
+        note: None,
+        told: vec![],
+    };
+    let answer = effect(
+        &state,
+        &run,
+        &format!("start/{}/2", review.0),
+        action(author.clone()),
+    )
+    .await;
+    assert!(
+        matches!(answer, kernel::types::ActionOutcome::Done { .. }),
+        "{answer:?}"
+    );
+    let rows = state.tasks.attempts(&review).await.unwrap();
+    let current = rows.iter().find(|row| row.n == 2).unwrap();
+    assert_eq!(current.agent, reviewer.agent);
+    crate::orchestration::settings::write(
+        &state.db,
+        crate::orchestration::settings::Patch {
+            shepherd_pool: Some(vec![author.clone()]),
+            ..Default::default()
+        },
+        "test",
+    )
+    .await
+    .unwrap();
+    let refused = effect(
+        &state,
+        &run,
+        &format!("start/{}/3", review.0),
+        action(author),
+    )
+    .await;
+    assert!(
+        matches!(refused, kernel::types::ActionOutcome::Failed { .. }),
+        "{refused:?}"
+    );
+    let after = state.tasks.attempts(&review).await.unwrap();
+    assert_eq!(after.len(), rows.len());
+    assert!(after
+        .iter()
+        .find(|row| row.n == 2)
+        .unwrap()
+        .ended_ms
+        .is_none());
 }
 
 #[tokio::test]
