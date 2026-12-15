@@ -1517,6 +1517,7 @@ fn tile(
         }
     }
     body = look.window_panel_material(body);
+    body = body.children(super::shell::panel_backdrop(s, k, &id));
     let rule = if !floating && split_focus {
         let [c0, _, _] = look.highlight_colors(k);
         super::shell::light_rule(k, c0, 0.85).key("tile-rule")

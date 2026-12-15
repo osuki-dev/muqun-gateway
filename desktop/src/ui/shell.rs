@@ -68,7 +68,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
             .get(pid)
             .and_then(|p| crate::plugin::window::render(p.as_ref(), &ctx, layer))
             .unwrap_or_else(|| el().key("empty-plugin-page"));
-        let mut content = if pid == "terminal" {
+        let surface = if pid == "terminal" {
             let scheme = if k.dark {
                 crate::theme::color_scheme::ColorScheme::Dark
             } else {
@@ -79,10 +79,17 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
             } else {
                 look.surface_alpha(1.0)
             };
-            content.fill(super::terminal_panel::surface(s, k, scheme).alpha(alpha))
+            super::terminal_panel::surface(s, k, scheme).alpha(alpha)
         } else {
-            content.fill(k.c.bg_base.alpha(look.surface_alpha(1.0)))
+            k.c.bg_base.alpha(look.surface_alpha(1.0))
         };
+        let mut content = col()
+            .key("plugin-page-surface")
+            .w_full()
+            .h_full()
+            .fill(surface)
+            .children(panel_backdrop(s, k, "plugin-page-surface"))
+            .child(content);
         if pane_gap > 1.0 {
             let (radii, sides) = docked_panel_corners(main_inner_edges, pane_gap, k.radius.lg);
             content = content.corners(radii).clip_corners(radii);
@@ -154,7 +161,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
                     .get("mao")
                     .and_then(|p| crate::plugin::window::render(p.as_ref(), &ctx, layer))
                     .unwrap_or_else(|| super::orchestration::page_view(s, k, layer));
-                let mut surface = content.fill(k.c.bg_base);
+                let mut surface = content;
                 if pane_gap > 1.0 {
                     surface = surface.clip_corners(main_radii);
                 }
@@ -265,7 +272,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
         split = split.inspector(
             &s.term.pane,
             super::terminal_pane,
-            right_panel(k, &look, wash, Some(surface), side_gap, view),
+            right_panel(s, k, &look, wash, Some(surface), side_gap, view),
         );
     } else if inspector_here {
         let pid = s.active_plugin_drawer.as_deref().unwrap_or("git");
@@ -288,7 +295,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
         split = split.inspector(
             &s.right,
             super::right_pane,
-            right_panel(k, &look, wash, None, side_gap, drawer_content),
+            right_panel(s, k, &look, wash, None, side_gap, drawer_content),
         );
     }
     let mut split = split
@@ -319,8 +326,8 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
         chrome.radius.lg = 0.0;
     }
     if look.see_through {
-        // One wallpaper spans the workspace. Each panel supplies its tint;
-        // split panes and the right dock must not lose the theme's background.
+        // Each panel paints its window-aligned wallpaper above its tint.
+        // Window opacity controls the desktop behind it, not the theme art.
         chrome.c.bg_base = k.c.bg_base.alpha(0.0);
         if tiled {
             hide_card(&mut chrome);
@@ -329,7 +336,6 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
             .key("window-stage")
             .w_full()
             .h_full()
-            .children(backdrop(s, k, &look, window).map(|(art, _)| art))
             .child(sidebar_panel(
                 s,
                 k,
@@ -345,7 +351,6 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
                             window,
                             right_w,
                             look.surface_alpha(SEE_THROUGH_CARD[usize::from(look.dark)]),
-                            false,
                         )
                     })
                     .flatten(),
@@ -353,31 +358,8 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
             .child(split.build(&chrome));
         return root.on_layout(|s: &mut UiState, r| s.fits.window = r[2]);
     }
-    let mut stage = el().key("window-stage").w_full().h_full().fill(k.c.bg_deep);
-    let mut panel_wash = 0.0;
-    let mut main_alpha = 1.0;
-    if let Some((backdrop, wash)) = backdrop(s, k, &look, window) {
-        // The main card lets a breath of the wallpaper through (Home draws
-        // its own stage over a clear card).
-        main_alpha = if home {
-            0.0
-        } else {
-            look.surface_alpha(CARD_ALPHA)
-        };
-        stage = stage.child(backdrop);
-        if home {
-            // Home keeps the wallpaper whole; the sidebar's lists read over
-            // a calmer patch of it, inside their panel.
-            panel_wash = wash;
-        } else {
-            stage = stage.child(
-                el().key("window-wash")
-                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                    .fill(k.c.bg_deep.alpha(wash))
-                    .a11y_hidden(),
-            );
-        }
-    }
+    let stage = el().key("window-stage").w_full().h_full().fill(k.c.bg_deep);
+    let main_alpha = if home { 0.0 } else { look.surface_alpha(1.0) };
     if tiled || s.active_plugin_page.is_none() {
         chrome.c.bg_base = chrome.c.bg_base.alpha(0.0);
     } else {
@@ -387,10 +369,10 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
         hide_card(&mut chrome);
     }
     let root = stage
-        .child(sidebar_panel(s, k, panel_wash, window))
+        .child(sidebar_panel(s, k, 0.0, window))
         .children(
             (!tiled && s.active_plugin_page.is_none())
-                .then(|| card_floor(s, k, window, right_w, main_alpha, false))
+                .then(|| card_floor(s, k, window, right_w, main_alpha))
                 .flatten(),
         )
         .child(split.build(&chrome));
@@ -452,14 +434,6 @@ fn hide_card(chrome: &mut Kit) {
     chrome.c.border_muted = chrome.c.border_muted.alpha(0.0);
 }
 
-/// The least of the window floor that returns under the sidebar's lists,
-/// so a picture there is felt rather than read (light, dark): a picture
-/// over a light floor reads louder.
-const SIDEBAR_WASH: [f32; 2] = [0.62, 0.4];
-
-/// The main card's opacity over the window's wallpaper outside Home.
-const CARD_ALPHA: f32 = 0.9;
-
 /// On a see-through window, how much of the window floor each panel lays
 /// over the (compositor-blurred) desktop before its own surface (light,
 /// dark): enough that its words read over any desktop.
@@ -476,16 +450,14 @@ fn card_floor(
     window: Option<[f32; 2]>,
     right_w: f32,
     fill_alpha: f32,
-    with_backdrop: bool,
 ) -> Option<El> {
-    let [w, h] = window?;
+    window?;
     let left = if s.sidebar.is_open() {
         s.sidebar.width()
     } else {
         0.0
     };
     let right = right_w;
-    let (cw, ch) = ((w - left - right).max(0.0), h.max(0.0));
     let pane_gap = s.cfg.appearance.split_gap();
     let (radii, sides) = docked_panel_corners(
         [false, right > 0.5, false, s.sidebar.is_open()],
@@ -505,20 +477,7 @@ fn card_floor(
         }
     }
     floor = s.look().window_panel_material(floor);
-    let wall = with_backdrop
-        .then(|| {
-            s.images.as_ref().and_then(|images| {
-                let art = crate::theme::apply::backdrop(s.scheme(), s.mode == Mode::Home)?;
-                (art.look.opacity > 0.01).then(|| {
-                    art::place(images, &art, "window-backdrop", cw, ch)
-                        .absolute(0.0, 0.0)
-                        .opacity(art.look.opacity)
-                        .opacity_motion(crate::theme::look::MOVE)
-                })
-            })
-        })
-        .flatten();
-    Some(floor.children(wall))
+    Some(floor.children(panel_backdrop(s, k, "card-floor")))
 }
 
 /// How much of the page colour the sidebar's panel lays over the window
@@ -565,6 +524,7 @@ fn sidebar_panel(s: &UiState, k: &Kit, wash: f32, window: Option<[f32; 2]>) -> E
             .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_muted);
     }
     panel = look.window_panel_material(panel);
+    panel = panel.children(panel_backdrop(s, k, "sidebar-panel"));
     if let (true, Some(images), Some([_, h])) = (open && look.glass, s.images.as_ref(), window) {
         let cover = crate::theme::apply::sidebar_cover(s.scheme());
         if let Some(cover) = cover {
@@ -623,6 +583,7 @@ fn panel_surface(k: &Kit, look: &Look, key: &str, wash: f32, side_gap: f32) -> E
 /// separated from the main workspace by `side_gap` (`0.0` at 1pt hairline, or
 /// the customizable see-through gap when `> 1pt`).
 fn right_panel(
+    s: &UiState,
     k: &Kit,
     look: &Look,
     wash: f32,
@@ -647,6 +608,13 @@ fn right_panel(
         };
     }
     panel = look.window_panel_material(panel);
+    if !s
+        .active_plugin_drawer
+        .as_deref()
+        .is_some_and(|id| s.docked_tile_index(id).is_some())
+    {
+        panel = panel.children(panel_backdrop(s, k, "right-panel"));
+    }
     col()
         .key("right-frame")
         .w_full()
@@ -661,35 +629,37 @@ fn right_panel(
         )
 }
 
-/// The theme's wallpaper across the whole window, behind sidebar and card:
-/// `home.wallpaper` on Home, `shell.wallpaper` elsewhere, placed as the pack
-/// asks at its opacity. With it, how much of the floor to lay back over the
-/// sidebar so its text keeps its contrast over any picture. None under
-/// reduce transparency: the chrome stays solid.
-fn backdrop(s: &UiState, k: &Kit, look: &Look, window: Option<[f32; 2]>) -> Option<(El, f32)> {
-    if !look.glass {
+/// Paint the theme above a panel's fill, below its content. Every panel samples
+/// the same window-sized picture, so splitting or docking does not restart it.
+/// OS-window opacity must never multiply away the theme's own art opacity.
+pub(super) fn panel_backdrop(s: &UiState, k: &Kit, panel_key: &str) -> Option<El> {
+    if !s.look().glass {
         return None;
     }
     let images = s.images.as_ref()?;
     let art = crate::theme::apply::backdrop(s.scheme(), s.mode == Mode::Home)?;
-    let [w, h] = window?;
-    let opacity = art.look.opacity;
+    let panel = rune::memo::layout_with(panel_key, |r| r)?;
+    let [x, y, w, h] = rune::memo::layout_with("window-stage", |r| r).unwrap_or(panel);
+    let inks = [(k.c.text_base, 4.5), (k.c.text_muted, 4.5)];
+    let opacity = [k.c.bg_base, k.c.layer_01, k.c.surface_raised_base]
+        .into_iter()
+        .map(|base| crate::theme::look::safe_art_opacity(base, &inks, art.look.opacity))
+        .fold(art.look.opacity, f32::min);
     if opacity <= 0.01 {
         return None;
     }
-    let wash = crate::theme::look::wash_for(
-        k.c.bg_deep,
-        &[(k.c.text_base, 4.5), (k.c.text_muted, 4.5)],
-        opacity,
+    Some(
+        el().key(format!("{panel_key}-wallpaper"))
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .clip_soft(0.0)
+            .a11y_hidden()
+            .child(
+                art::place(images, &art, &format!("{panel_key}-wallpaper-art"), w, h)
+                    .absolute(x - panel[0], y - panel[1])
+                    .opacity(opacity)
+                    .opacity_motion(crate::theme::look::MOVE),
+            ),
     )
-    .max(SIDEBAR_WASH[usize::from(look.dark)]);
-    Some((
-        art::place(images, &art, "window-backdrop", w, h)
-            .absolute(0.0, 0.0)
-            .opacity(opacity)
-            .opacity_motion(crate::theme::look::MOVE),
-        wash,
-    ))
 }
 
 /// Mark + name in the sidebar title bar; press returns to Home. The mark

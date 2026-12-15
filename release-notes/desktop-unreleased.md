@@ -1,5 +1,7 @@
 # Muqun Desktop preview
 
+- Theme wallpaper remains visible at high window opacity. Sidebar, session panes and the right dock draw continuous, window-aligned artwork above their surface fills while retaining readable text and transparent gaps.
+
 - Keep draft saving quiet, debounce Gateway writes after typing, and reduce background draft reads. Conflicting edits remain available for an explicit choice.
 
 - Unsent session text survives navigation and restart and synchronizes through a Gateway advertising `agent_session_drafts_v1`. Offline changes stay local; concurrent edits require choosing a version. Sending clears only the accepted session draft, preserving newer typing. Attachment drafts remain local.

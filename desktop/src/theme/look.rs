@@ -158,16 +158,6 @@ pub fn safe_art_opacity(base: rune::Color, inks: &[(rune::Color, f32)], requeste
     lo
 }
 
-/// How much of `base` to lay over a picture shown at `opacity` so the inks
-/// keep their contrast over it: 0 when it already does, up to 1.
-pub fn wash_for(base: rune::Color, inks: &[(rune::Color, f32)], opacity: f32) -> f32 {
-    if opacity <= 0.0 {
-        return 0.0;
-    }
-    let safe = safe_art_opacity(base, inks, opacity);
-    (1.0 - safe / opacity).clamp(0.0, 1.0)
-}
-
 impl Look {
     /// Decides whether backdrop blur fits the budget from the window's device
     /// pixels (`ui::fx::viewport_pixels`, 0 before the first frame). Glass goes
@@ -644,10 +634,6 @@ mod tests {
         // Light art cannot hurt dark text on white much; a full black picture can.
         assert!(safe_art_opacity(white, &[(ink, 4.5)], 1.0) < 1.0);
         assert_eq!(safe_art_opacity(white, &[(ink, 4.5)], 0.0), 0.0);
-        // The wash makes up exactly the difference.
-        let w = wash_for(white, &[(ink, 4.5)], 1.0);
-        let o = safe_art_opacity(white, &[(ink, 4.5)], 1.0);
-        assert!((1.0 - w - o).abs() < 1e-4);
     }
 
     #[test]
