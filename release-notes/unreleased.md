@@ -1,6 +1,6 @@
 # Gateway preview
 
-- Recognize attachment envelopes in custom Gateway data directories, preventing duplicate user messages and exposing attachment previews consistently.
+- Recognize attachment envelopes in custom Gateway data directories and reconcile user echoes when MCP discovery instructions precede uploads, preventing duplicate user messages and exposing attachment previews consistently.
 
 - Session drafts preserve uploaded attachments alongside text under the same revision. Draft references keep uploads available beyond ordinary upload retention; clearing the draft releases them. The optional `agent_session_draft_attachments_v1` capability identifies this support. Existing text-only clients retain their existing endpoint. Restart Gateway after installing; no manual migration is required. The bundled herdr-core version is unchanged.
 

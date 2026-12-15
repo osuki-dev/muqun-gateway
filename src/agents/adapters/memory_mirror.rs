@@ -4294,7 +4294,10 @@ mod tests {
         let mut submitted = text_item(
             "acp-submission:one",
             "00000001:one",
-            &format!("[Image #1] fix this\n\nAttached files (on this host):\n- {file}\n"),
+            &format!(
+                "[Image #1] fix this\n\n<muqun-tools>\n{}\n</muqun-tools>\n\nAttached files (on this host):\n- {file}\n",
+                crate::mcp::inject::DISCOVERY_BRIEFING
+            ),
         );
         submitted.updated_ms = now_ms();
         submitted.attachments = Some(vec![file.into()]);
