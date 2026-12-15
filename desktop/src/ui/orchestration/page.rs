@@ -361,10 +361,10 @@ fn page_list(s: &UiState, k: &Kit, groups: &[(&MaoRun, usize)]) -> El {
                     .gap(12.0)
                     .center_y()
                     .child(
-                        text(session_display_title(s, run))
+                        text(concise_excerpt(&session_display_title(s, run), 120))
                             .font(k.ty.ui_medium)
                             .color(k.c.text_base)
-                            .wrap()
+                            .truncate()
                             .grow(1.0)
                             .min_w(0.0),
                     )
