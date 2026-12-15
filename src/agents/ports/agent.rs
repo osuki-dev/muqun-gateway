@@ -172,8 +172,9 @@ pub fn split_attachment_paths(text: &str) -> (&str, Vec<&str>) {
     (body, paths)
 }
 
-/// Same rules as the App's `gatewayUploadName`: only UUID files under the
-/// gateway uploads folder count as recovered attachments.
+/// Only UUID files directly under a Gateway upload folder count as recovered
+/// attachments. Include this process's configured directory: isolated and
+/// portable installations need not use the platform's default folder name.
 pub fn gateway_upload_name(path: &str) -> Option<&str> {
     let absolute = path.strip_prefix("file://").unwrap_or(path);
     if !absolute.starts_with('/')
@@ -199,6 +200,11 @@ pub fn gateway_upload_name(path: &str) -> Option<&str> {
     }
     if parts.next().is_some() {
         return None;
+    }
+    if crate::uploads_dir()
+        .is_ok_and(|root| std::path::Path::new(absolute).parent() == Some(root.as_path()))
+    {
+        return Some(name);
     }
     if !absolute.contains("/muqun-gateway/uploads/") {
         return None;
@@ -1021,5 +1027,19 @@ mod uploaded_suffix_tests {
         assert_eq!(attachments, vec![path]);
         let fenced = format!("```\n{ATTACHED_FILES_MARKER}\n- {path}\n```");
         assert!(split_uploaded_attachment_suffix(&fenced).1.is_empty());
+    }
+
+    #[test]
+    fn configured_upload_directory_recovers_the_attachment_envelope() {
+        let root = crate::uploads_dir().unwrap();
+        let path = root.join("fc263af9-df7b-4438-a079-861883eee43f.jpg");
+        let path = path.to_str().unwrap();
+        let text = append_attachment_paths("look", &[path.into()]);
+        assert_eq!(
+            split_uploaded_attachment_suffix(&text),
+            ("look", vec![path])
+        );
+        let outside = root.join("../fc263af9-df7b-4438-a079-861883eee43f.jpg");
+        assert!(gateway_upload_name(outside.to_str().unwrap()).is_none());
     }
 }

@@ -4287,7 +4287,10 @@ mod tests {
         mirror
             .present_user_prompt(&asid, "still queued", pixel(), None, None)
             .await;
-        let file = "/home/test/.local/share/muqun-gateway/uploads/7069c1ad-7691-4221-a7e3-0c0c3f02e737.jpg";
+        let upload = crate::uploads_dir()
+            .unwrap()
+            .join("7069c1ad-7691-4221-a7e3-0c0c3f02e737.jpg");
+        let file = upload.to_str().unwrap();
         let mut submitted = text_item(
             "acp-submission:one",
             "00000001:one",
