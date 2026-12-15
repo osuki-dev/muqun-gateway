@@ -142,6 +142,54 @@ fn cache_put(key: CacheKey, page: PullRequestsPage, now: Instant) {
     }
 }
 
+/// Parse a branch created by `checkout_pr` (`pr-<N>` or `pr/<N>`).
+pub fn pr_number_from_branch_name(branch: &str) -> Option<u64> {
+    let raw = branch
+        .trim()
+        .strip_prefix("pr-")
+        .or_else(|| branch.trim().strip_prefix("pr/"))?;
+    let n: u64 = raw.parse().ok()?;
+    (n > 0).then_some(n)
+}
+
+/// Fast zero-network lookup in the 30s PR cache for a branch in `toplevel` (or
+/// another worktree sharing the same `repo_url`). Prefers open PRs over closed.
+pub fn cached_pr_for_branch(
+    toplevel: &Path,
+    repo_url: Option<&str>,
+    branch: &str,
+) -> Option<PullRequestItem> {
+    let branch = branch.trim();
+    if branch.is_empty() {
+        return None;
+    }
+    let cache = PR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let guard = cache.lock().ok()?;
+    let now = Instant::now();
+    let mut fallback: Option<PullRequestItem> = None;
+    for (key, (ts, page)) in guard.iter() {
+        if now.saturating_duration_since(*ts) >= PR_CACHE_TTL || !page.supported {
+            continue;
+        }
+        let same_repo = key.toplevel == toplevel
+            || (repo_url.is_some() && page.repo_url.as_deref() == repo_url);
+        if !same_repo {
+            continue;
+        }
+        for item in &page.items {
+            if item.head_branch == branch {
+                if item.state == "open" {
+                    return Some(item.clone());
+                }
+                if fallback.is_none() {
+                    fallback = Some(item.clone());
+                }
+            }
+        }
+    }
+    fallback
+}
+
 pub fn normalize_pr_state(state: &str) -> &'static str {
     match state.trim().to_ascii_lowercase().as_str() {
         "closed" => "closed",

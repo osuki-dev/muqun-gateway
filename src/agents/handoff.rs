@@ -809,6 +809,7 @@ mod tests {
             sha: None,
             branch: Some("feat/handoff".into()),
             origin_url: None,
+            ..Default::default()
         });
         info
     }

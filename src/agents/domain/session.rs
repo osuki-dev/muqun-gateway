@@ -112,15 +112,284 @@ pub struct SessionContextUsage {
     pub limit: Option<serde_json::Value>,
 }
 
-/// Repository identity captured by the producer, not a live worktree status.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Standardized repository & worktree identity for an agent session's checkout.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionGitInfo {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_worktree: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub detached: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_state: Option<String>,
+}
+
+/// Fast zero-subprocess filesystem inspection of `.git` for `directory` (with a
+/// 2s bounded in-memory cache). Resolves linked worktrees via `gitdir:` +
+/// `commondir` so each worktree reports its own checked-out branch rather than
+/// the parent repository's `main` branch, and returns `None` outside a Git repo.
+pub fn inspect_session_git_info(directory: &str) -> Option<SessionGitInfo> {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    const TTL: Duration = Duration::from_secs(2);
+    const MAX_ENTRIES: usize = 512;
+    type CacheMap = HashMap<String, (Instant, Option<SessionGitInfo>)>;
+    static CACHE: OnceLock<Mutex<CacheMap>> = OnceLock::new();
+
+    let trimmed = directory.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let now = Instant::now();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, cached)) = guard.get(trimmed) {
+            if now.saturating_duration_since(*ts) < TTL {
+                return cached.clone();
+            }
+        }
+    }
+
+    fn resolve_git_layout(start: &Path) -> Option<(PathBuf, PathBuf, PathBuf, bool)> {
+        let mut cur = start;
+        loop {
+            let dot = cur.join(".git");
+            if dot.is_dir() {
+                return Some((cur.to_path_buf(), dot.clone(), dot, false));
+            }
+            if dot.is_file() {
+                let raw = std::fs::read_to_string(&dot).ok()?;
+                let rel = raw.trim().strip_prefix("gitdir:")?.trim();
+                let git_dir = {
+                    let p = PathBuf::from(rel);
+                    if p.is_absolute() {
+                        p
+                    } else {
+                        cur.join(p)
+                    }
+                };
+                let common_dir = std::fs::read_to_string(git_dir.join("commondir"))
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .map(|c| {
+                        let p = PathBuf::from(c);
+                        if p.is_absolute() {
+                            p
+                        } else {
+                            git_dir.join(p)
+                        }
+                    })
+                    .unwrap_or_else(|| git_dir.clone());
+                let git_dir = std::fs::canonicalize(&git_dir).unwrap_or(git_dir);
+                let common_dir = std::fs::canonicalize(&common_dir).unwrap_or(common_dir);
+                let is_wt = git_dir != common_dir;
+                return Some((cur.to_path_buf(), git_dir, common_dir, is_wt));
+            }
+            cur = cur.parent()?;
+        }
+    }
+
+    fn read_ref_sha(git_dir: &Path, common_dir: &Path, ref_name: &str) -> Option<String> {
+        for base in [git_dir, common_dir] {
+            if let Ok(raw) = std::fs::read_to_string(base.join(ref_name)) {
+                let sha = raw.trim();
+                if !sha.is_empty() {
+                    return Some(sha.to_owned());
+                }
+            }
+        }
+        if let Ok(packed) = std::fs::read_to_string(common_dir.join("packed-refs")) {
+            for line in packed.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
+                    continue;
+                }
+                let mut parts = line.split_whitespace();
+                if let (Some(sha), Some(name)) = (parts.next(), parts.next()) {
+                    if name == ref_name {
+                        return Some(sha.to_owned());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn read_origin_url(common_dir: &Path, git_dir: &Path) -> Option<String> {
+        for dir in [common_dir, git_dir] {
+            let Ok(cfg) = std::fs::read_to_string(dir.join("config")) else {
+                continue;
+            };
+            let mut in_origin = false;
+            for line in cfg.lines() {
+                let line = line.trim();
+                if line.starts_with('[') {
+                    in_origin = line.eq_ignore_ascii_case(r#"[remote "origin"]"#);
+                } else if in_origin && line.starts_with("url") {
+                    if let Some((_, val)) = line.split_once('=') {
+                        let v = val.trim();
+                        if !v.is_empty() {
+                            return Some(v.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn normalize_web_url(raw: &str) -> Option<(String, String)> {
+        let url = raw.trim();
+        let (scheme, host_and_path) = if let Some(rest) = url.strip_prefix("git@") {
+            let (host, path) = rest.split_once(':')?;
+            (
+                "https://",
+                format!("{host}/{}", path.trim_start_matches('/')),
+            )
+        } else if let Some(rest) = url.strip_prefix("ssh://") {
+            let rest = rest.rsplit('@').next().unwrap_or(rest);
+            let (host_port, path) = rest.split_once('/')?;
+            let host = host_port.split(':').next().unwrap_or(host_port);
+            ("https://", format!("{host}/{path}"))
+        } else if let Some(rest) = url.strip_prefix("https://") {
+            let clean = match rest.split_once('/') {
+                Some((auth, path)) => format!("{}/{path}", auth.rsplit('@').next().unwrap_or(auth)),
+                None => rest.to_owned(),
+            };
+            ("https://", clean)
+        } else {
+            let rest = url.strip_prefix("http://")?;
+            let clean = match rest.split_once('/') {
+                Some((auth, path)) => format!("{}/{path}", auth.rsplit('@').next().unwrap_or(auth)),
+                None => rest.to_owned(),
+            };
+            ("http://", clean)
+        };
+        let clean = host_and_path.trim_end_matches('/').trim_end_matches(".git");
+        let host_domain = clean.split('/').next().unwrap_or("").to_ascii_lowercase();
+        if host_domain.is_empty() || !clean.contains('/') {
+            return None;
+        }
+        let host_kind = if host_domain.contains("github") {
+            "github"
+        } else if host_domain.contains("gitlab") {
+            "gitlab"
+        } else if host_domain.contains("bitbucket") {
+            "bitbucket"
+        } else {
+            "gitea"
+        };
+        Some((format!("{scheme}{clean}"), host_kind.to_owned()))
+    }
+
+    let computed = (|| -> Option<SessionGitInfo> {
+        let start = Path::new(trimmed);
+        let (toplevel, git_dir, common_dir, is_worktree) = resolve_git_layout(start)?;
+        let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+        let head = head.trim();
+        let (branch, detached, sha) = if let Some(ref_path) = head.strip_prefix("ref: ") {
+            let ref_path = ref_path.trim();
+            let branch_name = ref_path
+                .strip_prefix("refs/heads/")
+                .unwrap_or(ref_path)
+                .to_owned();
+            let resolved_sha = read_ref_sha(&git_dir, &common_dir, ref_path);
+            (Some(branch_name), false, resolved_sha)
+        } else if !head.is_empty() {
+            (None, true, Some(head.to_owned()))
+        } else {
+            (None, false, None)
+        };
+
+        let main_repo_root = if common_dir.file_name().and_then(|n| n.to_str()) == Some(".git") {
+            common_dir.parent().unwrap_or(&toplevel)
+        } else {
+            &toplevel
+        };
+        let repo_name = main_repo_root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty());
+        let worktree = is_worktree.then(|| {
+            toplevel
+                .file_name()
+                .or_else(|| git_dir.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| toplevel.to_string_lossy().into_owned())
+        });
+        let raw_origin = read_origin_url(&common_dir, &git_dir);
+        let web = raw_origin.as_deref().and_then(normalize_web_url);
+        let origin_url = web.as_ref().map(|(u, _)| u.clone()).or(raw_origin);
+        let host = web.as_ref().map(|(_, h)| h.clone());
+
+        let (mut pr_number, mut pr_url, mut pr_state) = (None, None, None);
+        if let Some(ref br) = branch {
+            if let Some(pr) =
+                crate::platform::git_prs::cached_pr_for_branch(&toplevel, origin_url.as_deref(), br)
+            {
+                pr_number = Some(pr.number);
+                pr_url = Some(pr.url);
+                pr_state = Some(if pr.draft { "draft".into() } else { pr.state });
+            } else if let Some(num) = crate::platform::git_prs::pr_number_from_branch_name(br) {
+                pr_number = Some(num);
+                if let (Some(base), Some(h)) = (origin_url.as_deref(), host.as_deref()) {
+                    pr_url = Some(match h {
+                        "gitlab" => format!("{base}/-/merge_requests/{num}"),
+                        "bitbucket" => format!("{base}/pull-requests/{num}"),
+                        "gitea" => format!("{base}/pulls/{num}"),
+                        _ => format!("{base}/pull/{num}"),
+                    });
+                }
+            }
+        }
+
+        Some(SessionGitInfo {
+            sha,
+            branch,
+            origin_url,
+            repo_root: Some(toplevel.to_string_lossy().into_owned()),
+            repo_name,
+            worktree,
+            is_worktree,
+            detached,
+            host,
+            pr_number,
+            pr_url,
+            pr_state,
+        })
+    })();
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_ENTRIES {
+            guard.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < TTL);
+            if guard.len() >= MAX_ENTRIES {
+                guard.clear();
+            }
+        }
+        guard.insert(trimmed.to_owned(), (now, computed.clone()));
+    }
+    computed
 }
 
 /// The filters `GET /api/session` accepts, in the gateway's own vocabulary.
@@ -399,4 +668,77 @@ pub struct AgentProject {
 
 fn is_not_missing(missing: &bool) -> bool {
     !*missing
+}
+
+#[cfg(test)]
+mod git_info_tests {
+    use super::*;
+
+    #[test]
+    fn inspect_session_git_info_distinguishes_non_repos_main_repos_and_linked_worktrees() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("plain-folder");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(
+            inspect_session_git_info(&plain.to_string_lossy()),
+            None,
+            "non-git folders must never report fake git metadata"
+        );
+
+        let main_repo = tmp.path().join("gateway-desktop");
+        let git_dir = main_repo.join(".git");
+        std::fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        std::fs::create_dir_all(git_dir.join("worktrees/feat-wt")).unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            git_dir.join("refs/heads/main"),
+            "1111111111111111111111111111111111111111\n",
+        )
+        .unwrap();
+        std::fs::write(
+            git_dir.join("refs/heads/pr-128"),
+            "2222222222222222222222222222222222222222\n",
+        )
+        .unwrap();
+        std::fs::write(
+            git_dir.join("config"),
+            "[remote \"origin\"]\n\turl = git@github.com:muqun/gateway-desktop.git\n",
+        )
+        .unwrap();
+
+        let main_info = inspect_session_git_info(&main_repo.to_string_lossy()).expect("main repo");
+        assert_eq!(main_info.repo_name.as_deref(), Some("gateway-desktop"));
+        assert_eq!(main_info.branch.as_deref(), Some("main"));
+        assert!(!main_info.is_worktree);
+        assert_eq!(main_info.worktree, None);
+        assert_eq!(
+            main_info.origin_url.as_deref(),
+            Some("https://github.com/muqun/gateway-desktop")
+        );
+        assert_eq!(main_info.host.as_deref(), Some("github"));
+
+        // Linked worktree checked out on `pr-128` must report its OWN branch + worktree + #128 PR URL,
+        // while keeping `repo_name == "gateway-desktop"` rather than the worktree directory name.
+        let wt_dir = tmp.path().join("wt-checkout");
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        let wt_git = git_dir.join("worktrees/feat-wt");
+        std::fs::write(
+            wt_dir.join(".git"),
+            format!("gitdir: {}\n", wt_git.display()),
+        )
+        .unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(wt_git.join("HEAD"), "ref: refs/heads/pr-128\n").unwrap();
+
+        let wt_info = inspect_session_git_info(&wt_dir.to_string_lossy()).expect("linked worktree");
+        assert_eq!(wt_info.repo_name.as_deref(), Some("gateway-desktop"));
+        assert_eq!(wt_info.branch.as_deref(), Some("pr-128"));
+        assert!(wt_info.is_worktree);
+        assert_eq!(wt_info.worktree.as_deref(), Some("wt-checkout"));
+        assert_eq!(wt_info.pr_number, Some(128));
+        assert_eq!(
+            wt_info.pr_url.as_deref(),
+            Some("https://github.com/muqun/gateway-desktop/pull/128")
+        );
+    }
 }

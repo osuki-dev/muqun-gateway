@@ -54,6 +54,7 @@ pub fn session(thread: &Value) -> Result<AgentSessionInfo, AgentError> {
                 .get("originUrl")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
+            ..Default::default()
         }),
         agent_name: thread["agentNickname"].as_str().map(str::to_owned),
         agent_role: thread["agentRole"].as_str().map(str::to_owned),

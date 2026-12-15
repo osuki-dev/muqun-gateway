@@ -94,9 +94,18 @@ impl SessionService {
     async fn overlay_sessions(&self, sessions: &mut [AgentSessionInfo]) {
         for session in sessions {
             self.stamp(session);
+            self.overlay_git_info(session);
             self.observe_runtime(session).await;
             if let Some(memory) = &self.memory {
                 memory.overlay_read_markers(session).await;
+            }
+        }
+    }
+
+    fn overlay_git_info(&self, info: &mut AgentSessionInfo) {
+        if let Some(dir) = info.directory.as_deref() {
+            if std::path::Path::new(dir).exists() {
+                info.git_info = crate::agents::domain::session::inspect_session_git_info(dir);
             }
         }
     }
@@ -117,6 +126,7 @@ impl SessionService {
     pub async fn get_session(&self, asid: &str) -> Result<AgentSessionInfo, AgentError> {
         let mut info = self.agent.get_session(asid).await?;
         self.stamp(&mut info);
+        self.overlay_git_info(&mut info);
         self.observe_runtime(&mut info).await;
         if let Some(memory) = &self.memory {
             memory.overlay_read_markers(&mut info).await;
@@ -146,6 +156,7 @@ impl SessionService {
             .create_session_with_auto_approve(directory, model, mode, auto_approve)
             .await?;
         self.stamp(&mut info);
+        self.overlay_git_info(&mut info);
         self.observe_runtime(&mut info).await;
         self.mirror.update_session(info.clone()).await;
         if let Some(memory) = &self.memory {
