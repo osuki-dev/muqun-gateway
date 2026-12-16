@@ -4401,11 +4401,16 @@ async fn a_lead_with_no_pool_is_taken_over_by_another_connected_agent() {
         if let Some(row) = rows.iter().find(|row| row.n == 2 && row.asid.is_some()) {
             break row.clone();
         }
-        assert!(tokio::time::Instant::now() < deadline, "{rows:?}");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "attempts={rows:?}; run={:#?}; pending={:#?}",
+            store::read(&state.db, run_id.clone()).await.unwrap(),
+            kernel::store::pending(&state.db).await.unwrap()
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     assert_eq!(second.agent, "codex");
-    assert!(prompted(&codex_prompts, "Add a flag"));
+    until_prompted(&codex_prompts, "Add a flag").await;
 }
 
 #[tokio::test]
