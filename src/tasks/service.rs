@@ -2568,6 +2568,20 @@ impl TaskService {
         self.present_all(&tasks).await
     }
 
+    /// Home's bounded feed, filtered in the store before the limit. Completed
+    /// ancestors remain while a descendant needs attention; history is untouched.
+    pub(crate) async fn list_home(&self, limit: usize) -> anyhow::Result<Vec<TaskView>> {
+        let tasks = self
+            .store
+            .list(TaskFilter {
+                home: true,
+                limit,
+                ..Default::default()
+            })
+            .await?;
+        self.present_all(&tasks).await
+    }
+
     /// `root` and every task started from it or from its descendants, newest
     /// first; empty when `root` does not exist. For devices, who see every task.
     pub(crate) async fn tree(

@@ -183,6 +183,14 @@ impl TaskStore for SqliteTaskStore {
         Box::pin(self.db.call(move |c| {
             let mut sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE 1=1");
             let mut args: Vec<String> = Vec::new();
+            if filter.home {
+                sql.push_str(
+                    " AND (state != 'done' OR id IN (WITH RECURSIVE ancestors(id, parent_task_id) AS (\
+                     SELECT id, parent_task_id FROM tasks WHERE state NOT IN ('done', 'failed', 'cancelled') \
+                     UNION SELECT t.id, t.parent_task_id FROM tasks t JOIN ancestors a ON t.id = a.parent_task_id) \
+                     SELECT id FROM ancestors))",
+                );
+            }
             if let Some(owner) = &filter.created_by {
                 args.push(json_text(owner)?);
                 sql.push_str(&format!(" AND created_by = ?{}", args.len()));
@@ -1626,6 +1634,79 @@ mod tests {
         assert_eq!(read.label.as_deref(), Some("tests"));
         let counts = store.child_counts(vec![old.id.clone()]).await.unwrap();
         assert_eq!(counts[&old.id].total, 1);
+    }
+
+    #[tokio::test]
+    async fn home_filters_before_limit_and_retains_unfinished_descendant_ancestry() {
+        let store = SqliteTaskStore::new(temp_store("home"));
+        let mut open = task("device:phone");
+        open.state = TaskState::Working;
+        open.updated_ms = 1;
+        let open = store.insert(&open).await.unwrap();
+        let mut completed = task("device:phone");
+        completed.state = TaskState::Done;
+        completed.updated_ms = 2;
+        for _ in 0..105 {
+            completed.id = TaskId::new();
+            store.insert(&completed).await.unwrap();
+        }
+        let home = || TaskFilter {
+            home: true,
+            limit: 100,
+            ..Default::default()
+        };
+        let rows = store.list(home()).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, open.id);
+        assert_eq!(
+            store
+                .list(TaskFilter {
+                    limit: 200,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .len(),
+            106
+        );
+
+        // Even an already completed intermediate parent must not detach open work.
+        let mut parent = completed.clone();
+        parent.id = TaskId::new();
+        parent.parent = Some(completed.id.clone());
+        store.insert(&parent).await.unwrap();
+        let mut child = open.clone();
+        child.id = TaskId::new();
+        child.parent = Some(parent.id.clone());
+        store.insert(&child).await.unwrap();
+        let ids: std::collections::HashSet<_> = store
+            .list(home())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                open.id.clone(),
+                completed.id.clone(),
+                parent.id.clone(),
+                child.id.clone()
+            ]
+            .into()
+        );
+        store
+            .transition(&child.id, change(TaskState::Done))
+            .await
+            .unwrap();
+        let rows = store.list(home()).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, open.id);
+        assert_eq!(
+            store.get(&child.id).await.unwrap().unwrap().state,
+            TaskState::Done
+        );
     }
 
     /// root -> a -> a1, root -> b; another tree elsewhere.
