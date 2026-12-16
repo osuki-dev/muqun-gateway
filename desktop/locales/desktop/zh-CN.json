@@ -1654,5 +1654,15 @@
   "Draft saved locally. Update Gateway to sync across devices.": "草稿已保存在本机，升级 Gateway 后可跨设备同步。",
   "Draft saved locally. Waiting to reconnect.": "草稿已保存在本机，连接后会同步。",
   "Task update": "任务更新",
-  "Restore previous draft": "恢复上一个草稿"
+  "Restore previous draft": "恢复上一个草稿",
+  "Model configuration": "模型配置",
+  "Follow global settings": "跟随全局配置",
+  "Configure this orchestration": "本编排单独配置",
+  "Global model defaults": "全局默认模型",
+  "Lead pool · Plan & Review": "Lead 池 · 规划与审查",
+  "Bot pool · Execution": "Bot 池 · 执行",
+  "No models configured": "尚未配置模型",
+  "On quota exhaustion, switch in priority order within the effective pool only. If none is available, pause.": "额度耗尽时仅按当前生效池的顺序切换；全部不可用时暂停。",
+  "Uses the latest global Lead and Bot pools. Saving this choice removes the local override.": "使用全局最新的 Lead 和 Bot 池。保存此选项将清除本编排的独立配置。",
+  "Orchestration model pools saved": "编排模型池已保存"
 }

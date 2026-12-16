@@ -1,6 +1,7 @@
 mod decide;
 mod intake;
 mod kernel;
+mod pools;
 mod wire;
 
 use crate::orchestration::Phase;

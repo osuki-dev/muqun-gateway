@@ -2,6 +2,35 @@
 
 use super::*;
 
+#[derive(Clone, Copy)]
+enum PoolScope {
+    Global,
+    Run,
+}
+impl PoolScope {
+    fn prefs(self, s: &UiState) -> Option<&MaoPrefs> {
+        match self {
+            Self::Global => Some(&s.cfg.ui.mao),
+            Self::Run => s
+                .orchestration
+                .pool_editor
+                .as_ref()
+                .map(|editor| &editor.prefs),
+        }
+    }
+
+    fn save(self, s: &mut UiState, prefs: MaoPrefs) {
+        match self {
+            Self::Global => save_mao_prefs(s, prefs),
+            Self::Run => {
+                if let Some(editor) = s.orchestration.pool_editor.as_mut() {
+                    editor.prefs = prefs;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PoolTier {
     Shepherd,
@@ -38,25 +67,29 @@ impl PoolTier {
     }
 }
 
-fn add_tier_pool_entry(s: &mut UiState, tier: PoolTier, entry: MaoRoleConfig) {
-    let mut next = s.cfg.ui.mao.clone();
+fn add_tier_pool_entry(s: &mut UiState, scope: PoolScope, tier: PoolTier, entry: MaoRoleConfig) {
+    let Some(mut next) = scope.prefs(s).cloned() else {
+        return;
+    };
     let list = tier.vec_mut(&mut next);
     let already_exists = list.iter().any(|item| {
         item.agent == entry.agent && item.model == entry.model && item.machine == entry.machine
     });
     if !already_exists && list.len() < 12 {
         list.push(entry);
-        save_mao_prefs(s, next);
+        scope.save(s, next);
     }
     s.menu = None;
 }
 
-fn import_connected_agents_to_pool(s: &mut UiState) {
+fn import_connected_agents_to_pool(s: &mut UiState, scope: PoolScope) {
     let candidates: Vec<String> = usable_agents(s).into_iter().map(|a| a.id).collect();
     if candidates.is_empty() {
         return;
     }
-    let mut next = s.cfg.ui.mao.clone();
+    let Some(mut next) = scope.prefs(s).cloned() else {
+        return;
+    };
     for id in candidates {
         if next.agent_pool.len() >= 12 {
             break;
@@ -69,7 +102,7 @@ fn import_connected_agents_to_pool(s: &mut UiState) {
             });
         }
     }
-    save_mao_prefs(s, next);
+    scope.save(s, next);
 }
 
 /// Intelligently builds the two-tier `shepherd_pool` (strong lead & self-review)
@@ -174,22 +207,32 @@ pub fn apply_recommended_shepherd_pools(s: &mut UiState) {
     );
 }
 
-fn move_tier_pool_entry(s: &mut UiState, tier: PoolTier, idx: usize, delta: isize) {
-    let mut next = s.cfg.ui.mao.clone();
+fn move_tier_pool_entry(
+    s: &mut UiState,
+    scope: PoolScope,
+    tier: PoolTier,
+    idx: usize,
+    delta: isize,
+) {
+    let Some(mut next) = scope.prefs(s).cloned() else {
+        return;
+    };
     let list = tier.vec_mut(&mut next);
     let target = idx as isize + delta;
     if idx < list.len() && target >= 0 && (target as usize) < list.len() {
         list.swap(idx, target as usize);
-        save_mao_prefs(s, next);
+        scope.save(s, next);
     }
 }
 
-fn remove_tier_pool_entry(s: &mut UiState, tier: PoolTier, idx: usize) {
-    let mut next = s.cfg.ui.mao.clone();
+fn remove_tier_pool_entry(s: &mut UiState, scope: PoolScope, tier: PoolTier, idx: usize) {
+    let Some(mut next) = scope.prefs(s).cloned() else {
+        return;
+    };
     let list = tier.vec_mut(&mut next);
     if idx < list.len() {
         list.remove(idx);
-        save_mao_prefs(s, next);
+        scope.save(s, next);
     }
 }
 
@@ -200,7 +243,7 @@ fn agent_supports_remote_peer_session(agent: &str) -> bool {
     )
 }
 
-fn cycle_pool_entry_machine(s: &mut UiState, idx: usize) {
+fn cycle_pool_entry_machine(s: &mut UiState, scope: PoolScope, idx: usize) {
     let remote_names: Vec<String> = s
         .peers
         .iter()
@@ -210,13 +253,15 @@ fn cycle_pool_entry_machine(s: &mut UiState, idx: usize) {
     if remote_names.is_empty() {
         return;
     }
-    let mut next = s.cfg.ui.mao.clone();
+    let Some(mut next) = scope.prefs(s).cloned() else {
+        return;
+    };
     let Some(slot) = next.agent_pool.get_mut(idx) else {
         return;
     };
     if !agent_supports_remote_peer_session(&slot.agent) {
         slot.machine = None;
-        save_mao_prefs(s, next);
+        scope.save(s, next);
         s.notify(
             ToastLevel::Info,
             tr(
@@ -237,7 +282,7 @@ fn cycle_pool_entry_machine(s: &mut UiState, idx: usize) {
             }
         }
     };
-    save_mao_prefs(s, next);
+    scope.save(s, next);
 }
 
 fn default_tier_variant_for(
@@ -272,36 +317,48 @@ fn default_tier_variant_for(
 
 fn update_tier_pool_entry_model(
     s: &mut UiState,
+    scope: PoolScope,
     tier: PoolTier,
     idx: usize,
     model: Option<ModelRef>,
 ) {
-    let mut next = s.cfg.ui.mao.clone();
+    let Some(mut next) = scope.prefs(s).cloned() else {
+        return;
+    };
     if let Some(slot) = tier.vec_mut(&mut next).get_mut(idx) {
         slot.model = model;
-        save_mao_prefs(s, next);
+        scope.save(s, next);
     }
 }
 
-fn update_tier_pool_entry_agent(s: &mut UiState, tier: PoolTier, idx: usize, agent_id: String) {
+fn update_tier_pool_entry_agent(
+    s: &mut UiState,
+    scope: PoolScope,
+    tier: PoolTier,
+    idx: usize,
+    agent_id: String,
+) {
     ensure_reviewer_catalog(s, &agent_id);
     let recommended = match tier {
         PoolTier::Shepherd => preferred_strong_reviewer_model(s, &agent_id),
         PoolTier::Worker => preferred_fast_worker_model(s, &agent_id),
     };
-    let mut next = s.cfg.ui.mao.clone();
+    let Some(mut next) = scope.prefs(s).cloned() else {
+        return;
+    };
     if let Some(slot) = tier.vec_mut(&mut next).get_mut(idx) {
         slot.agent = agent_id;
         slot.model = recommended;
         if slot.machine.is_some() && !agent_supports_remote_peer_session(&slot.agent) {
             slot.machine = None;
         }
-        save_mao_prefs(s, next);
+        scope.save(s, next);
     }
 }
 
 fn tier_pool_add_menu(
     s: &UiState,
+    scope: PoolScope,
     k: &Kit,
     layer: &mut Vec<El>,
     tier: PoolTier,
@@ -390,6 +447,7 @@ fn tier_pool_add_menu(
         move |s| {
             add_tier_pool_entry(
                 s,
+                scope,
                 tier,
                 MaoRoleConfig {
                     agent: agent_for_default.clone(),
@@ -403,6 +461,7 @@ fn tier_pool_add_menu(
                 default_tier_variant_for(s, tier, &agent_for_model, &provider_id, &model_id);
             add_tier_pool_entry(
                 s,
+                scope,
                 tier,
                 MaoRoleConfig {
                     agent: agent_for_model.clone(),
@@ -418,6 +477,7 @@ fn tier_pool_add_menu(
         move |s, provider_id, model_id, variant| {
             add_tier_pool_entry(
                 s,
+                scope,
                 tier,
                 MaoRoleConfig {
                     agent: agent_for_variant.clone(),
@@ -435,6 +495,7 @@ fn tier_pool_add_menu(
 
 fn build_pool_tier_rows(
     s: &UiState,
+    scope: PoolScope,
     k: &Kit,
     layer: &mut Vec<El>,
     tier: PoolTier,
@@ -442,7 +503,10 @@ fn build_pool_tier_rows(
     allow_machine_cycle: bool,
 ) -> El {
     let language = s.cfg.general.language;
-    let entries = tier.slice(&s.cfg.ui.mao);
+    let Some(prefs) = scope.prefs(s) else {
+        return col();
+    };
+    let entries = tier.slice(prefs);
     let prefix = tier.key_prefix();
     let is_shepherd = tier == PoolTier::Shepherd;
     let mut pool_list = col().w_full().gap(6.0);
@@ -471,7 +535,7 @@ fn build_pool_tier_rows(
                 Button::new(tr_ref(language, "Import connected agents"))
                     .variant(ButtonVariant::Neutral)
                     .control_size(ControlSize::Small)
-                    .on_press(import_connected_agents_to_pool)
+                    .on_press(move |s: &mut UiState| import_connected_agents_to_pool(s, scope))
                     .build(k)
                     .key("settings-mao-pool-import"),
             );
@@ -553,7 +617,12 @@ fn build_pool_tier_rows(
             .as_ref()
             .map(|m| format_model_name(m, "Default", model_info_name))
             .unwrap_or_else(|| tr(language, "Agent default model"));
-        let mut sub_label = model_label;
+        let mut sub_label = item
+            .model
+            .as_ref()
+            .filter(|m| !m.provider_id.is_empty())
+            .map(|m| format!("{} · {model_label}", readable_catalog_id(&m.provider_id)))
+            .unwrap_or(model_label);
         if let Some(v) = item.model.as_ref().and_then(|m| m.variant.as_deref()) {
             sub_label.push_str(" · ");
             sub_label.push_str(&readable_catalog_id(v));
@@ -662,10 +731,10 @@ fn build_pool_tier_rows(
                 toggle_active_variant: true,
             },
             move |s, aid| {
-                update_tier_pool_entry_agent(s, tier, idx, aid);
+                update_tier_pool_entry_agent(s, scope, tier, idx, aid);
                 s.menu = Some(OpenMenu::MaoPoolRowModel { is_shepherd, idx });
             },
-            move |s| update_tier_pool_entry_model(s, tier, idx, None),
+            move |s| update_tier_pool_entry_model(s, scope, tier, idx, None),
             move |s, provider_id, model_id| {
                 let catalog = catalog_for_agent(s, &item_agent_m).map(|arc| arc.as_ref());
                 let mut picked = composer::choose_model(
@@ -678,7 +747,7 @@ fn build_pool_tier_rows(
                     picked.variant =
                         default_tier_variant_for(s, tier, &item_agent_m, &provider_id, &model_id);
                 }
-                update_tier_pool_entry_model(s, tier, idx, Some(picked));
+                update_tier_pool_entry_model(s, scope, tier, idx, Some(picked));
             },
             move |s, provider_id, model_id, variant| {
                 let catalog = catalog_for_agent(s, &item_agent_m2).map(|arc| arc.as_ref());
@@ -689,7 +758,7 @@ fn build_pool_tier_rows(
                     model_id,
                 );
                 picked.variant = variant;
-                update_tier_pool_entry_model(s, tier, idx, Some(picked));
+                update_tier_pool_entry_model(s, scope, tier, idx, Some(picked));
             },
         );
 
@@ -757,7 +826,7 @@ fn build_pool_tier_rows(
                     .variant(ButtonVariant::GhostMuted)
                     .control_size(ControlSize::Small)
                     .help(tr(language, "Computer"))
-                    .on_press(move |s: &mut UiState| cycle_pool_entry_machine(s, idx))
+                    .on_press(move |s: &mut UiState| cycle_pool_entry_machine(s, scope, idx))
                     .build(k)
                     .key(format!("{prefix}-machine-{idx}")),
             );
@@ -769,7 +838,9 @@ fn build_pool_tier_rows(
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Small)
                         .disabled(idx == 0)
-                        .on_press(move |s: &mut UiState| move_tier_pool_entry(s, tier, idx, -1))
+                        .on_press(move |s: &mut UiState| {
+                            move_tier_pool_entry(s, scope, tier, idx, -1)
+                        })
                         .build(k)
                         .key(format!("{prefix}-up-{idx}")),
                 )
@@ -778,7 +849,9 @@ fn build_pool_tier_rows(
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Small)
                         .disabled(idx + 1 >= total)
-                        .on_press(move |s: &mut UiState| move_tier_pool_entry(s, tier, idx, 1))
+                        .on_press(move |s: &mut UiState| {
+                            move_tier_pool_entry(s, scope, tier, idx, 1)
+                        })
                         .build(k)
                         .key(format!("{prefix}-down-{idx}")),
                 )
@@ -786,7 +859,9 @@ fn build_pool_tier_rows(
                     Button::new("×")
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut UiState| remove_tier_pool_entry(s, tier, idx))
+                        .on_press(move |s: &mut UiState| {
+                            remove_tier_pool_entry(s, scope, tier, idx)
+                        })
                         .build(k)
                         .key(format!("{prefix}-rm-{idx}")),
                 ),
@@ -853,21 +928,32 @@ pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     }
 
     let enabled = s.cfg.ui.mao.enabled;
-    let add_shepherd_btn =
-        tier_pool_add_menu(s, k, layer, PoolTier::Shepherd, "+ Add Strong Model");
-    let add_worker_btn = tier_pool_add_menu(s, k, layer, PoolTier::Worker, "+ Add Bot");
+    let add_shepherd_btn = tier_pool_add_menu(
+        s,
+        PoolScope::Global,
+        k,
+        layer,
+        PoolTier::Shepherd,
+        "+ Add Strong Model",
+    );
+    let add_worker_btn = tier_pool_add_menu(
+        s,
+        PoolScope::Global,
+        k,
+        layer,
+        PoolTier::Worker,
+        "+ Add Bot",
+    );
     let shepherd_empty = s.cfg.ui.mao.shepherd_pool.is_empty();
 
-    let shepherd_list = build_pool_tier_rows(
-        s,
+    let shepherd_list = build_pool_tier_rows(s, PoolScope::Global,
         k,
         layer,
         PoolTier::Shepherd,
         "Click \"Recommended setup\" above or \"+ Add Strong Model\" to choose your lead models (e.g. Antigravity Carbon, Codex Astra, Claude Opus).",
         false,
     );
-    let worker_list = build_pool_tier_rows(
-        s,
+    let worker_list = build_pool_tier_rows(s, PoolScope::Global,
         k,
         layer,
         PoolTier::Worker,
@@ -1053,4 +1139,38 @@ pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         )
         .child(super::bots_view::section(s, k, layer))
         .child(footer_options)
+}
+
+pub(super) fn scoped_pool_rows(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
+    let mut pools = col().w_full().gap(12.0);
+    for (tier, title, add) in [
+        (
+            PoolTier::Shepherd,
+            "Lead pool · Plan & Review",
+            "+ Add Strong Model",
+        ),
+        (PoolTier::Worker, "Bot pool · Execution", "+ Add Bot"),
+    ] {
+        pools = pools
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(text(tr_ref(s.cfg.general.language, title)).font(k.ty.small_medium))
+                    .child(el().grow(1.0))
+                    .child(tier_pool_add_menu(s, PoolScope::Run, k, layer, tier, add)),
+            )
+            .child(build_pool_tier_rows(
+                s,
+                PoolScope::Run,
+                k,
+                layer,
+                tier,
+                "No models configured",
+                tier == PoolTier::Worker,
+            ));
+    }
+    pools
 }

@@ -329,15 +329,7 @@ pub fn take_paste(s: &mut UiState, content: &rune::ClipboardContent) -> bool {
     if let Some(image) = content.image() {
         let token = s.next_token;
         stage_png(s, image.png().to_vec());
-        let count = insert_staged_image_pill(s, token);
-        let language = s.cfg.general.language;
-        let msg = format!(
-            "{} #{}",
-            crate::ui::copy::t(language, "Attached image"),
-            count
-        );
-        s.status = msg.clone();
-        s.toast(msg, None);
+        insert_staged_image_pill(s, token);
         return true;
     }
     false

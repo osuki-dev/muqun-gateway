@@ -48,6 +48,7 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     crate::orchestration::EVENTS_CAPABILITY,
     crate::orchestration::ATTENTION_CAPABILITY,
     crate::orchestration::SETTINGS_CAPABILITY,
+    crate::orchestration::SCOPED_POOLS_CAPABILITY,
     crate::orchestration::INTAKE_CAPABILITY,
     crate::orchestration::SESSION_SWITCH_CAPABILITY,
     crate::orchestration::CONTROL_V2_CAPABILITY,

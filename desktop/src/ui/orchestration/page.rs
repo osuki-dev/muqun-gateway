@@ -4,7 +4,7 @@ use super::*;
 
 // ---- Dashboard Page (Mode::Mao) -----------------------------------------------------------
 
-pub fn page_view(s: &UiState, k: &Kit, _layer: &mut Vec<El>) -> El {
+pub fn page_view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     let language = s.cfg.general.language;
     let card_w = rune::memo::layout_with("main", |r| r[2])
         .unwrap_or(1080.0)
@@ -14,7 +14,27 @@ pub fn page_view(s: &UiState, k: &Kit, _layer: &mut Vec<El>) -> El {
     // Session-centric grouping: 1 row per primary orchestrated session (`coder_asid`),
     // rather than creating a separate list row for every chat message.
     let groups = s.orchestration.grouped_sessions(s.orchestration.filter);
-    let body = if s.orchestration.runs.is_empty() {
+    let body = if s.orchestration.show_global_pools {
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(settings_card(s, k, layer))
+            .scroll(rune::ScrollSpec {
+                stick_bottom: false,
+            })
+            .scroll_bar(k)
+    } else if let Some(panel) = run_settings::panel(s, k, layer) {
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(panel)
+            .scroll(rune::ScrollSpec {
+                stick_bottom: false,
+            })
+            .scroll_bar(k)
+    } else if s.orchestration.runs.is_empty() {
         page_empty(s, k)
     } else if groups.is_empty() {
         col().w_full().grow(1.0).center().child(
@@ -32,6 +52,17 @@ pub fn page_view(s: &UiState, k: &Kit, _layer: &mut Vec<El>) -> El {
         .h_full()
         .min_h(0.0)
         .child(page_head(s, k, stacked))
+        .child(
+            Button::new(tr_ref(language, "Global model defaults"))
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut UiState| {
+                    s.orchestration.show_global_pools = !s.orchestration.show_global_pools;
+                    s.orchestration.pool_editor = None;
+                    s.menu = None;
+                })
+                .build(k),
+        )
         .children((!s.orchestration.runs.is_empty()).then(|| page_filters(s, k)))
         .child(body);
 
@@ -378,6 +409,7 @@ fn page_list(s: &UiState, k: &Kit, groups: &[(&MaoRun, usize)]) -> El {
                             .build(k),
                     ),
             );
+        card = card.child(run_settings::button(s, k, run));
         if progress.total > 0 {
             let mut line = tr(language, "Tasks completed: {done}/{total}")
                 .replace("{done}", &progress.done.to_string())

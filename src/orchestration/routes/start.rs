@@ -269,6 +269,18 @@ async fn start_run(
         request.shepherd_pool = stored.shepherd_pool;
         request.agent_pool = stored.agent_pool;
     }
+    if let Some(previous) = store::latest_for_caller(&state.db, request.asid.as_deref(), None)
+        .await
+        .map_err(internal)?
+    {
+        let local = crate::orchestration::pools::read(&state.db, &previous)
+            .await
+            .map_err(internal)?;
+        if local.independent {
+            request.shepherd_pool = local.shepherd_pool;
+            request.agent_pool = local.agent_pool;
+        }
+    }
     // In a session that already has messages its own agent leads, and the
     // run never moves to another one.
     let mut keeps_session = request.asid.is_some();

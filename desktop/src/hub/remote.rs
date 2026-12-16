@@ -1055,6 +1055,15 @@ impl SessionHub for RemoteHub {
                     }
                 }
                 super::OrchestrationRequest::Call { method, path, body } => {
+                    if path.ends_with("/pools")
+                        && !self
+                            .has_capability("agent_orchestration_scoped_pools_v1")
+                            .await?
+                    {
+                        return Err(HubError::Agent(AgentError::Unsupported(
+                            "Update Gateway to configure this orchestration's model pools".into(),
+                        )));
+                    }
                     let method = match method {
                         super::CallMethod::Get => Method::GET,
                         super::CallMethod::Post => Method::POST,

@@ -2090,6 +2090,9 @@ pub fn on_gateway_orchestration(
     ticket: u64,
     result: Result<serde_json::Value, crate::hub::OrchestrationError>,
 ) {
+    if super::run_settings::on_answer(s, ticket, &result) {
+        return;
+    }
     if super::bots::on_answer(s, ticket, &result) {
         return;
     }

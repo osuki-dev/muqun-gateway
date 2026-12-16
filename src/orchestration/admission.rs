@@ -235,10 +235,6 @@ pub(crate) async fn continuation_pool(
     asid: &str,
 ) -> Result<Option<Vec<ReviewerSpec>>, crate::tasks::service::TaskError> {
     use crate::tasks::service::TaskError;
-    let current = super::settings::read(&state.db).await?;
-    if current.rev == 0 {
-        return Ok(None);
-    }
     let run =
         match state.tasks.run_of(task).await? {
             Some(run_id) => Some(store::read(&state.db, run_id).await?.ok_or_else(|| {
@@ -246,6 +242,13 @@ pub(crate) async fn continuation_pool(
             })?),
             None => None,
         };
+    let current = match &run {
+        Some(run) => super::pools::effective(&state.db, run).await?,
+        None => super::pools::for_caller(&state.db, Some(asid), None).await?,
+    };
+    if current.rev == 0 {
+        return Ok(None);
+    }
     if run
         .as_ref()
         .is_some_and(|run| is_lead(run, &task.0, Some(asid)))
@@ -349,12 +352,14 @@ pub(crate) async fn admit(
         // A person can continue the Lead's conversation after a run ends.
         // Its next delegation is ordinary work, but the saved Bot selection
         // still applies; stale model arguments in its context are not settings.
-        let current = super::settings::read(&state.db).await.map_err(|_| {
-            Refusal::Pool(PoolRefusal::new(
-                PoolReason::Unplaced,
-                "Current Bot settings could not be read; no Bot was started".into(),
-            ))
-        })?;
+        let current = super::pools::for_caller(&state.db, caller_asid, parent_task_id)
+            .await
+            .map_err(|_| {
+                Refusal::Pool(PoolRefusal::new(
+                    PoolReason::Unplaced,
+                    "Current Bot settings could not be read; no Bot was started".into(),
+                ))
+            })?;
         if current.rev > 0 {
             let here = Here::of(state);
             let pool = if spec.tier == Some(Tier::Strong) {
@@ -372,6 +377,12 @@ pub(crate) async fn admit(
                 request.agent_id = Some(selected.agent.clone());
                 request.model = selected.model.clone();
                 request.variant = selected.variant.clone();
+            } else if current.rev & (1 << 63) != 0 {
+                return Err(Refusal::Pool(PoolRefusal::new(
+                    PoolReason::Unplaced,
+                    "No matching model is configured for this orchestration; no Bot was started"
+                        .into(),
+                )));
             }
         }
         return Ok(None);

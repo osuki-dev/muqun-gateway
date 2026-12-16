@@ -11,7 +11,7 @@ pub fn window_view(
 ) -> El {
     match surface {
         crate::plugin::PluginSlot::Page => page_view(s, k, layer),
-        _ => window_compact_view(s, k),
+        _ => window_compact_view(s, k, layer),
     }
 }
 
@@ -66,10 +66,20 @@ fn inspected_run(s: &UiState) -> Option<&MaoRun> {
     }
 }
 
-fn window_compact_view(s: &UiState, k: &Kit) -> El {
+fn window_compact_view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     let mut content = col().key("mao-window-body").w_full().gap(4.0);
     if let Some(run) = inspected_run(s) {
-        content = content.child(run_inspector(s, k, run, true));
+        if s.orchestration
+            .pool_editor
+            .as_ref()
+            .is_some_and(|editor| editor.run == run.id)
+        {
+            content = content.children(run_settings::panel(s, k, layer));
+        } else {
+            content = content
+                .child(run_settings::button(s, k, run))
+                .child(run_inspector(s, k, run, true));
+        }
     } else {
         content = content.child(page_empty(s, k));
     }

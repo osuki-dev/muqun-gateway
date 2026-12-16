@@ -28,6 +28,7 @@ CREATE TABLE orchestration_session_switches(agent TEXT NOT NULL, asid TEXT NOT N
   enabled INTEGER NOT NULL, updated_ms INTEGER NOT NULL, updated_by TEXT NOT NULL,
   PRIMARY KEY(agent, asid));
 ",
+        "CREATE TABLE orchestration_pool_overrides(agent TEXT NOT NULL, asid TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(agent, asid)); CREATE TABLE orchestration_pool_scopes(run_id TEXT PRIMARY KEY, agent TEXT NOT NULL, asid TEXT NOT NULL);",
     ],
 };
 
@@ -134,7 +135,7 @@ pub(crate) async fn for_dispatch(
     db: &SqliteStore,
     run: &super::Run,
 ) -> anyhow::Result<Option<super::Run>> {
-    let current = read(db).await?;
+    let current = super::pools::effective(db, run).await?;
     if current.rev == 0 {
         return Ok(None);
     }
@@ -228,6 +229,10 @@ pub(crate) async fn forget_session_switch(
     db.call(move |db| {
         db.execute(
             "DELETE FROM orchestration_session_switches WHERE agent=?1 AND asid=?2",
+            params![agent, asid],
+        )?;
+        db.execute(
+            "DELETE FROM orchestration_pool_overrides WHERE agent=?1 AND asid=?2",
             params![agent, asid],
         )?;
         Ok(())

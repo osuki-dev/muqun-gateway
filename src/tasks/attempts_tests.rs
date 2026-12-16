@@ -90,9 +90,31 @@ async fn delegated(in_run: bool) -> (AppState, TaskId, FakeCalls) {
     };
     state.tasks.notify(&id, &parent).await;
     if in_run {
-        state.tasks.assign_run(&id, "run-1").await.unwrap();
+        file_under_run(&state, &id).await;
     }
     (state, id, calls)
+}
+
+async fn file_under_run(state: &AppState, id: &TaskId) {
+    // Attempts refer to a persisted orchestration in production. Keep that
+    // record present so continuation can resolve its conversation's pools.
+    state
+        .db
+        .call(|db| {
+            let request = serde_json::json!({
+                "client_ref": "attempts", "goal": "fix the build", "cwd": "/work",
+                "coordinator": "opencode", "asid": "lead"
+            });
+            db.execute(
+                "INSERT OR IGNORE INTO orchestration_runs(id,owner,client_ref,request,created_ms)
+             VALUES('run-1','a','attempts',?1,0)",
+                [request.to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    state.tasks.assign_run(id, "run-1").await.unwrap();
 }
 
 struct FakeCalls {
@@ -436,7 +458,7 @@ async fn insert_bound(state: &AppState, asid: &str) -> TaskId {
             reopen_count: 0,
         })
         .await;
-    state.tasks.assign_run(&id, "run-1").await.unwrap();
+    file_under_run(state, &id).await;
     id
 }
 

@@ -1,11 +1,17 @@
 # Attachment drafts
 
+- Pasted images appear directly in the composer without a redundant success toast; upload failures still report an error.
+
+- User messages and their immediate send echoes render Markdown quotes, lists, emphasis, and links instead of escaping them as literal text. Code cards and attachment thumbnails remain available.
+
 - Drafts reconcile quietly across devices without merge prompts. New typing survives late sync replies; the displaced draft is kept locally and can be restored from the session menu. Saves remain debounced, failed sends retain their content, and unchanged drafts do not trigger writes.
 
 - Restore unsent image and file attachments with their session drafts, including inline image previews and images uploaded from another paired device. Attachment edits participate in revision conflicts, and delayed send receipts preserve later edits.
 - Include the destination in event connection failure diagnostics so a remote computer's timeout is distinguishable from the local Gateway.
 
 # Muqun Desktop preview
+
+- Shepherd Overview exposes the existing global model defaults and a per-orchestration model configuration editor. Local overrides use the same Lead/Bot pool controls, display provider identity, and save with revision checks without changing global defaults. Gateways without scoped-pool support show an upgrade explanation.
 
 - Route the close-pane shortcut to the active right-hand drawer instead of closing an unrelated session. Returning to a session restores normal pane closing.
 

@@ -3651,6 +3651,105 @@ async fn a_planned_attempt_uses_current_pools_but_replay_keeps_its_started_sessi
 }
 
 #[tokio::test]
+async fn quota_takeover_uses_only_the_scoped_pool_and_empty_scope_never_uses_global_fallback() {
+    let state = state();
+    state
+        .agent_runtime
+        .attach_for_test(agent("claude").manager())
+        .await;
+    state
+        .agent_runtime
+        .attach_for_test(agent("codex").manager())
+        .await;
+    let (run_id, lead) = start_pooled(&state, "scoped-quota").await;
+    state
+        .tasks
+        .end_live_attempt(&state, &lead, &AttemptEnd::Quota { resets_at_ms: None })
+        .await
+        .unwrap();
+    let run = store::read(&state.db, run_id).await.unwrap().unwrap();
+    let spec = |agent: &str| crate::orchestration::ReviewerSpec {
+        agent: agent.into(),
+        model: None,
+        variant: None,
+        machine: None,
+    };
+    crate::orchestration::settings::write(
+        &state.db,
+        crate::orchestration::settings::Patch {
+            shepherd_pool: Some(vec![spec("claude")]),
+            agent_pool: Some(vec![spec("claude")]),
+            ..Default::default()
+        },
+        "test",
+    )
+    .await
+    .unwrap();
+    crate::orchestration::pools::write(
+        &state.db,
+        &run,
+        crate::orchestration::pools::Patch {
+            base_rev: 0,
+            independent: true,
+            shepherd_pool: vec![spec("codex")],
+            agent_pool: vec![spec("codex")],
+        },
+    )
+    .await
+    .unwrap();
+    let answer = effect(
+        &state,
+        &run,
+        &format!("start/{}/2", lead.0),
+        kernel::types::Action::StartAttempt {
+            task_id: lead.0.clone(),
+            spec: spec("claude"),
+            takeover: true,
+            explicit: false,
+            note: None,
+            told: vec![],
+        },
+    )
+    .await;
+    assert!(
+        matches!(answer, kernel::types::ActionOutcome::Done { .. }),
+        "{answer:?}"
+    );
+    let rows = state.tasks.attempts(&lead).await.unwrap();
+    assert_eq!(rows.iter().find(|row| row.n == 2).unwrap().agent, "codex");
+    crate::orchestration::pools::write(
+        &state.db,
+        &run,
+        crate::orchestration::pools::Patch {
+            base_rev: 1,
+            independent: true,
+            shepherd_pool: vec![],
+            agent_pool: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    let picked = effect(
+        &state,
+        &run,
+        "pick-empty-scoped",
+        kernel::types::Action::PickCandidate {
+            task_id: lead.0,
+            tier: kernel::types::Tier::Strong,
+            exclude: vec![],
+        },
+    )
+    .await;
+    assert!(
+        matches!(
+            picked,
+            kernel::types::ActionOutcome::Picked { spec: None, .. }
+        ),
+        "{picked:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_final_review_retry_keeps_independence_after_pool_changes() {
     let state = state();
     state

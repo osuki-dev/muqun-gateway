@@ -9,6 +9,7 @@ pub(crate) mod handoff;
 pub(crate) mod intake;
 pub(crate) mod kernel;
 mod locks;
+mod pools;
 pub(crate) mod quality;
 pub mod router;
 mod routes;
@@ -38,6 +39,7 @@ pub(crate) const EVENTS_CAPABILITY: &str = "agent_orchestration_events_v1";
 pub(crate) const ATTENTION_CAPABILITY: &str = "agent_orchestration_attention_v1";
 /// `GET`/`PUT /api/orchestrations/settings` and the `orchestration.settings`
 /// frame.
+pub(crate) const SCOPED_POOLS_CAPABILITY: &str = "agent_orchestration_scoped_pools_v1";
 pub(crate) const SETTINGS_CAPABILITY: &str = "agent_orchestration_settings_v1";
 /// A start without `coordinator` is routed by the gateway (`routed`), and
 /// `POST /api/orchestrations/{id}/requirement` hands a running run more work.

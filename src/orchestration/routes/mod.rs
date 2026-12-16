@@ -7,6 +7,7 @@ mod bots;
 mod commands;
 mod control;
 mod intake;
+mod pools;
 mod start;
 mod tasks_view;
 mod write;
@@ -49,6 +50,10 @@ pub(crate) fn mount(router: Router<AppState>) -> Router<AppState> {
             get(read_settings).put(write_settings),
         )
         .route("/api/orchestrations/{id}", get(read))
+        .route(
+            "/api/orchestrations/{id}/pools",
+            get(pools::read).put(pools::write),
+        )
         .route("/api/orchestrations/{id}/approve", post(approve))
         .route("/api/orchestrations/{id}/rework", post(rework))
         .route("/api/orchestrations/{id}/cancel", post(cancel))

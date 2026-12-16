@@ -42,6 +42,7 @@ mod live;
 mod page;
 mod prefs;
 mod record_view;
+mod run_settings;
 mod scheduling_view;
 mod settings_view;
 mod window;
@@ -513,6 +514,9 @@ pub struct View {
     pub selected_run: Option<String>,
     pub filter: Filter,
     pub pool_add_agent: Option<String>,
+    pub pool_editor: Option<run_settings::Editor>,
+    pub pool_tickets: HashMap<u64, bool>,
+    pub show_global_pools: bool,
     pub reviewer_catalogs: HashMap<String, Arc<CatalogView>>,
     pub catalog_requests: HashMap<u64, String>,
     pub synced_computers: HashSet<String>,
@@ -638,6 +642,9 @@ impl Default for View {
             selected_run,
             filter: Filter::default(),
             pool_add_agent: None,
+            pool_editor: None,
+            pool_tickets: HashMap::new(),
+            show_global_pools: false,
             reviewer_catalogs: HashMap::new(),
             catalog_requests: HashMap::new(),
             synced_computers: HashSet::new(),

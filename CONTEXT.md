@@ -966,3 +966,16 @@ restart. Writes compare `base_rev`; an empty draft is a revisioned tombstone, so
 an offline device cannot resurrect sent text. A successful prompt receipt clears
 only the matching submitted draft, preserving subsequent typing. Draft routes
 never dispatch prompts, and attachment staging remains outside this capability.
+
+### Scoped orchestration pools
+
+`agent_orchestration_scoped_pools_v1` adds paired-device GET/PUT
+`/api/orchestrations/{id}/pools`. An unset or reset scope follows the latest
+Gateway settings. An independent scope replaces both ordered pools completely;
+an empty override never imports global candidates. Pool overrides are keyed by
+Lead agent and conversation, with a durable run-to-scope binding so Lead takeover
+does not move the configuration. PUT uses `base_rev`; conflicting edits return
+409 with the current configuration. `pools::effective` is shared by dispatch,
+continuation, review, and quota takeover. Historical run requests remain intact.
+Desktop reuses its pool picker with an explicit global/scoped editing target;
+scoped drafts are saved deliberately and never mutate global preferences.

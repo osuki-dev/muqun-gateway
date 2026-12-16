@@ -397,7 +397,7 @@ async fn select_attempt(
                 }
             }
         };
-        if crate::orchestration::settings::read(&state.db)
+        if crate::orchestration::pools::effective(&state.db, run)
             .await
             .map_err(|error| error.to_string())?
             .rev
@@ -424,7 +424,7 @@ async fn select_current_reviewer(
         let chosen =
             select_independent_reviewer(state, run, &current.request.shepherd_pool, &[], None)
                 .await?;
-        if crate::orchestration::settings::read(&state.db)
+        if crate::orchestration::pools::effective(&state.db, run)
             .await
             .map_err(|error| error.to_string())?
             .rev

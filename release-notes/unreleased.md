@@ -1,5 +1,7 @@
 # Gateway preview
 
+- Shepherd supports optional Lead-conversation model pools. An override replaces both global pools; new dispatch, warm Bot continuation, quota takeover, and review use the same effective configuration. Restoring inheritance follows the latest global pools. The additive `agent_orchestration_scoped_pools_v1` capability gates the editor on newer clients; older clients retain their existing endpoints. Restart Gateway after installing.
+
 - Continuing a conversation after its Shepherd run ends still uses the current saved Bot model and provider for new delegations and follow-ups. Restored live sessions are attributed by their exact tool calls; durable cross-agent children are included in child and descendant queries after restart.
 
 - Open registered report and attachment download links through the existing authenticated file viewer instead of interpreting Gateway API URLs as disk paths. Explicit handoffs are retained in the shared store across restarts; file availability and the original directory boundary are rechecked on every open. The bounded registry migrates automatically; no App upgrade is needed for these existing file endpoints.
