@@ -764,13 +764,13 @@ fn person(cx: &Tcx, id: &str, body: &str) -> El {
 
 /// Gateway task results belong between turns, not in the person's bubble.
 pub fn task_notice(cx: &Tcx, id: &str, body: &str) -> El {
+    let (source, body) = muqun_gateway::agents::ports::agent::split_task_notice_source(body);
     let k = cx.k;
     let open = cx.is_open(id, false);
     let header = row()
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(icon(&glyphs::WORKFLOW, 13.0).color(k.c.icon_muted))
         .child(
             text(cx.t("Task update"))
                 .font(k.ty.small_medium)
@@ -796,15 +796,40 @@ pub fn task_notice(cx: &Tcx, id: &str, body: &str) -> El {
             },
             k.c.icon_faint,
         ));
+    let badge = if let Some(source) = source {
+        k.interactive(
+            row()
+                .w(32.0)
+                .h(32.0)
+                .center()
+                .child(crate::ui::agents::mark(&source.agent_id, 18.0, k.dark)),
+        )
+        .key(format!("task-notice-session-{id}"))
+        .role("button")
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut crate::ui::UiState| {
+            s.open_session(&source.asid);
+        })
+    } else {
+        row()
+            .w(32.0)
+            .center()
+            .child(icon(&glyphs::WORKFLOW, 13.0).color(k.c.icon_muted))
+    };
     let mut card = plate(k, format!("task-notice-{id}")).gap(6.0).child(
-        k.interactive(header)
-            .key(format!("task-notice-toggle-{id}"))
-            .px(10.0)
-            .py(7.0)
-            .cursor(Cursor::Pointer)
-            .role("button")
-            .expanded(open)
-            .on_press(flip(cx.asid, id)),
+        row().w_full().center_y().child(badge).child(
+            k.interactive(header)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .key(format!("task-notice-toggle-{id}"))
+                .px(10.0)
+                .py(7.0)
+                .cursor(Cursor::Pointer)
+                .role("button")
+                .expanded(open)
+                .on_press(flip(cx.asid, id)),
+        ),
     );
     if open {
         card = card.child(col().w_full().px(12.0).pb(12.0).child(rich(cx, id, body)));

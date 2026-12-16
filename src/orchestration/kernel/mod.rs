@@ -255,6 +255,57 @@ pub(crate) fn submit_later(state: &AppState, run_id: &str, input: Input) {
     );
 }
 
+/// Observe successful ordinary chat without putting the kernel on the send
+/// path. The adapter owns delivery; this must never enqueue a second prompt.
+pub(crate) fn observe_lead_prompt(
+    state: &AppState,
+    agent: &str,
+    asid: &str,
+    text: &str,
+    receipt: Option<&str>,
+) {
+    let (state, agent, asid, text) = (
+        state.clone(),
+        agent.to_owned(),
+        asid.to_owned(),
+        text.to_owned(),
+    );
+    let reference = format!(
+        "native-prompt:{}",
+        receipt
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+    );
+    tokio::spawn(async move {
+        let run = match super::store::latest_for_caller(&state.db, Some(&asid), None).await {
+            Ok(Some(run))
+                if run.effective_coder().agent == agent
+                    && run.state.coder_asid.as_deref() == Some(&asid)
+                    && !super::attention::finished(&run) =>
+            {
+                run
+            }
+            Ok(_) => return,
+            Err(error) => {
+                tracing::warn!(%error, "could not observe accepted Lead chat");
+                return;
+            }
+        };
+        if let Err(error) = submit(
+            &state,
+            &run.id,
+            Input::LeadPromptAccepted { text },
+            Some(reference),
+        )
+        .await
+        {
+            // On a timeout the queued input still commits. Do not retry it or
+            // turn a successfully delivered chat message into a send error.
+            tracing::warn!(run_id = %run.id, ?error, "Lead chat observation did not acknowledge promptly");
+        }
+    });
+}
+
 /// Whether `lead_asid` is the Lead session of an unfinished, paused or
 /// frozen run, whose wake-ups are held.
 pub(crate) async fn holds_wakes(state: &AppState, lead_asid: &str) -> bool {

@@ -6792,8 +6792,20 @@ impl UiState {
         let is_current = computer == self.current_computer();
         for mut info in incoming {
             if let Some(preserved) = self.orchestration.preserved_titles.get(&info.asid.0) {
-                if !preserved.trim().is_empty() {
+                // A fresh session title is authoritative, including renames
+                // from another device. Preserve only against legacy internal
+                // orchestration labels, never against the Gateway's title.
+                let title = info.title.trim();
+                if title.is_empty()
+                    || title == info.asid.0
+                    || title.starts_with("[Shepherd ")
+                    || title.starts_with("[MAO ")
+                {
                     info.title = preserved.clone();
+                } else {
+                    self.orchestration
+                        .preserved_titles
+                        .insert(info.asid.0.clone(), title.to_string());
                 }
             }
             let model_key = (computer.clone(), info.asid.0.clone());

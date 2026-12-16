@@ -55,6 +55,20 @@ fn unfinished_run(rev: u64) -> serde_json::Value {
     run_on("local", rev, false)
 }
 
+fn legacy_requirement(s: &mut UiState, text: &str) {
+    let token = s.next_token;
+    s.next_token += 1;
+    s.pending_submit = Some((token, crate::ui::Slot::Session));
+    s.echo_sent("s1", token, text.into(), &[], None);
+    assert!(super::super::gateway::submit(
+        s,
+        "s1",
+        ShepherdMessage::new(token, text.into(), vec![], vec![], None),
+        true,
+        true
+    ));
+}
+
 fn type_and_send(s: &mut UiState, text: &str) {
     s.draft = crate::ui::composer::fresh(text);
     crate::ui::composer::submit_session(s);
@@ -137,43 +151,33 @@ const REVIEW_KEYS: [&str; 4] = [
 ];
 
 #[test]
-fn a_message_during_a_run_is_sent_as_a_requirement() {
-    let (mut s, mut rx) = shepherd_session("busy");
-    report(&mut s, "local", &[INTAKE]);
-    assert!(merge_gateway_run(&mut s, "local", &unfinished_run(3), None).is_some());
-    sent(&mut rx);
-
-    type_and_send(&mut s, "also handle the empty case");
-
-    let commands = sent(&mut rx);
-    assert!(submits(&commands).is_empty(), "no ordinary prompt");
-    let requests = orchestration_requests(&commands);
-    let [(ticket, OrchestrationRequest::Call { method, path, body })] = requests.as_slice() else {
-        panic!("expected exactly one call, got {requests:?}");
-    };
-    assert_eq!(*method, CallMethod::Post);
-    assert_eq!(path, "o_1/requirement");
-    let body = body.as_ref().expect("a body");
-    assert_eq!(body["text"], "also handle the empty case");
-    assert!(body["client_ref"].as_str().is_some_and(|r| !r.is_empty()));
-
-    // The run view it answers with is taken, and nothing more is sent.
-    on_gateway_orchestration(
-        &mut s,
-        "local",
-        *ticket,
-        Ok(serde_json::json!({"run": unfinished_run(4), "rev": 4})),
-    );
-    assert_eq!(
-        s.orchestration
-            .runs
-            .iter()
-            .find(|r| r.id == "o_1")
-            .map(|r| r.rev),
-        Some(4)
-    );
-    let after = sent(&mut rx);
-    assert!(orchestration_requests(&after).is_empty() && submits(&after).is_empty());
+fn lead_followups_use_the_native_prompt_path_with_or_without_a_capability_report() {
+    for status in ["idle", "busy"] {
+        for connected in [false, true] {
+            let (mut s, mut rx) = shepherd_session(status);
+            if connected {
+                report(&mut s, "local", &[INTAKE]);
+            }
+            assert!(merge_gateway_run(&mut s, "local", &unfinished_run(3), None).is_some());
+            sent(&mut rx);
+            type_and_send(&mut s, "also handle the empty case");
+            let commands = sent(&mut rx);
+            assert!(orchestration_requests(&commands).is_empty());
+            let submits = submits(&commands);
+            let [Command::Compose(ComposeCommand::Submit {
+                target: Target::Session(asid),
+                deliver: Deliver::Prompt(text),
+                delivery,
+                ..
+            })] = submits.as_slice()
+            else {
+                panic!("expected one prompt: {commands:?}");
+            };
+            assert_eq!(asid.0, "s1");
+            assert_eq!(text, "also handle the empty case");
+            assert!(delivery.is_none(), "preserve native steering");
+        }
+    }
 }
 
 #[test]
@@ -259,7 +263,7 @@ fn a_finished_run_turns_a_requirement_into_one_start() {
     report(&mut s, "local", &[INTAKE]);
     assert!(merge_gateway_run(&mut s, "local", &unfinished_run(3), None).is_some());
     sent(&mut rx);
-    type_and_send(&mut s, "also handle the empty case");
+    legacy_requirement(&mut s, "also handle the empty case");
     let [(ticket, _, requirement)] = requirement_calls(&sent(&mut rx)).try_into().unwrap();
 
     // The run finished meanwhile: 409 with the run as stored.
@@ -349,7 +353,7 @@ fn a_retried_requirement_goes_again_as_that_requirement_after_its_run_finished()
     report(&mut s, "local", &[INTAKE]);
     assert!(merge_gateway_run(&mut s, "local", &unfinished_run(3), None).is_some());
     sent(&mut rx);
-    type_and_send(&mut s, "also handle the empty case");
+    legacy_requirement(&mut s, "also handle the empty case");
     let token = last_token(&s);
     let [(ticket, path, first)] = requirement_calls(&sent(&mut rx)).try_into().unwrap();
 
@@ -470,7 +474,7 @@ fn a_route_the_gateway_lacks_falls_back_once() {
     assert!(switch_calls(&sent(&mut rx)).is_empty());
 
     // The requirement finds no route: the message starts work, once.
-    type_and_send(&mut s, "also handle the empty case");
+    legacy_requirement(&mut s, "also handle the empty case");
     let [(ticket, _, _)] = requirement_calls(&sent(&mut rx)).try_into().unwrap();
     on_gateway_orchestration(&mut s, "local", ticket, unsupported());
     let commands = sent(&mut rx);
@@ -481,7 +485,7 @@ fn a_route_the_gateway_lacks_falls_back_once() {
     );
 
     // The next message there starts work directly.
-    type_and_send(&mut s, "and the null case");
+    legacy_requirement(&mut s, "and the null case");
     let commands = sent(&mut rx);
     assert!(requirement_calls(&commands).is_empty() && submits(&commands).is_empty());
     assert_eq!(start_body(&commands).1["goal"], "and the null case");
@@ -721,7 +725,7 @@ fn a_refused_start_is_retried_once_on_the_other_route() {
 }
 
 #[test]
-fn a_requirement_for_a_session_on_another_computer_goes_to_that_computer() {
+fn a_remote_lead_followup_leaves_delivery_to_its_session_hub() {
     let (mut s, mut rx) = shepherd_session("busy");
     // `s1` lives on "mini"; this computer is shown.
     s.sessions.clear();
@@ -733,7 +737,7 @@ fn a_requirement_for_a_session_on_another_computer_goes_to_that_computer() {
 
     let message =
         ShepherdMessage::new(7, "also handle the empty case".into(), vec![], vec![], None);
-    assert!(submit_shepherd_message(&mut s, "s1", message, true));
+    assert!(!submit_shepherd_message(&mut s, "s1", message, true));
 
     let commands = sent(&mut rx);
     let calls: Vec<&str> = commands
@@ -747,7 +751,7 @@ fn a_requirement_for_a_session_on_another_computer_goes_to_that_computer() {
             _ => None,
         })
         .collect();
-    assert_eq!(calls, ["mini"]);
+    assert!(calls.is_empty());
     assert!(submits(&commands).is_empty());
 }
 
@@ -991,8 +995,8 @@ fn a_message_in_a_shepherd_session_taken_as_new_work_or_a_requirement_frees_the_
     );
     assert!(s.pending_submit.is_none());
 
-    // The next message becomes a requirement of that run.
-    type_and_send(&mut s, "also handle the empty case");
+    // A pending requirement from an older client still clears its send state.
+    legacy_requirement(&mut s, "also handle the empty case");
     let [(ticket, _, _)] = requirement_calls(&sent(&mut rx)).try_into().unwrap();
     on_gateway_orchestration(
         &mut s,

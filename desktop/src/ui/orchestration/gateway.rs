@@ -729,24 +729,37 @@ fn next_ticket(s: &mut UiState) -> u64 {
     ticket
 }
 
-/// Send a message typed in a Shepherd session. When this session's run
-/// offers a requirement and the route carries the whole message, the
-/// message becomes a requirement of that run, and the gateway decides
-/// whether it steers the Lead, waits for its next turn or queues. Otherwise
-/// it starts work, and the start's answer says how the gateway routed it.
-/// Until the session's computer reports what its gateway offers, the
-/// message waits. `false` when no gateway takes it: the caller sends it as
-/// an ordinary prompt.
+/// Ordinary follow-ups use the agent's prompt path, including a busy Lead.
+/// Orchestration commands must not gate chat delivery or send a second copy.
+/// New work can still start orchestration; explicit run actions and retries
+/// keep their recorded routing and request identity.
 pub fn submit_shepherd_message(
     s: &mut UiState,
     asid: &str,
     message: ShepherdMessage,
     busy: bool,
 ) -> bool {
+    if busy
+        || s.orchestration.runs.iter().any(|run| {
+            run.coder_asid == asid
+                && !matches!(
+                    run.phase,
+                    MaoPhase::Approved { .. } | MaoPhase::Failed { .. } | MaoPhase::Cancelled
+                )
+        })
+    {
+        return false;
+    }
     submit(s, asid, message, busy, false)
 }
 
-fn submit(s: &mut UiState, asid: &str, message: ShepherdMessage, busy: bool, retry: bool) -> bool {
+pub(super) fn submit(
+    s: &mut UiState,
+    asid: &str,
+    message: ShepherdMessage,
+    busy: bool,
+    retry: bool,
+) -> bool {
     if !plugin_enabled(s) || !gateway_dispatch_available(s) {
         return false;
     }
@@ -2919,14 +2932,6 @@ pub(super) fn merge_gateway_run(
                 .preserved_titles
                 .entry(coder_asid.clone())
                 .or_insert_with(|| orig.to_string());
-            if let Some(info) = s.sessions.iter_mut().find(|i| i.asid.0 == coder_asid) {
-                info.title = s
-                    .orchestration
-                    .preserved_titles
-                    .get(&coder_asid)
-                    .cloned()
-                    .unwrap_or_else(|| orig.to_string());
-            }
         }
     }
     if gw_run.is_active() {

@@ -464,60 +464,81 @@ async fn attachments_in_a_running_lead_session_use_plain_delivery_without_sendin
 }
 
 #[tokio::test]
-async fn a_repeated_requirement_start_never_becomes_a_run() {
+async fn lead_chat_bypasses_the_busy_run_and_repeated_routing_never_resends_it() {
     let state = state();
     let mut lead = with_a_message(FakeAgent::new("opencode").with_sessions(&[("s1", 1)]), "s1");
     lead.mcp = Some(Arc::new(Mutex::new(FakeMcp::default())));
     let prompts = lead.prompts.clone();
     state.agent_runtime.attach_for_test(lead.manager()).await;
-
     let mut first = routed_body("run-1", "Add a retry to the upload and verify it");
     first["asid"] = json!("s1");
     let (status, run) = call(&state, "token", "POST", "/api/orchestrations", first).await;
     assert_eq!(status, StatusCode::OK, "{run}");
-
+    let before = prompts.lock().unwrap().len();
+    let run_id = run["run"]["id"].as_str().unwrap();
+    // Holding the kernel lock reproduces a busy orchestrator. Chat routing
+    // must answer promptly and leave actual delivery to the normal adapter.
+    let held = crate::orchestration::locks::reconcile_lock(run_id)
+        .lock_owned()
+        .await;
     let mut more = routed_body("more-1", "Log every retry as well");
     more["asid"] = json!("s1");
-    let (first_status, _) =
-        call(&state, "token", "POST", "/api/orchestrations", more.clone()).await;
-    // Work text in a session with an unfinished run: a requirement, no run.
-    assert_eq!(run_count(&state).await, 1);
-    let cancel = format!(
-        "/api/orchestrations/{}/cancel",
-        run["run"]["id"].as_str().unwrap()
-    );
-    let (status, _) = call(&state, "token", "POST", &cancel, json!({})).await;
-    assert_eq!(status, StatusCode::OK);
-
-    // The run has finished; the repeat still goes to that run (whose kernel
-    // answers it), and never starts a new one.
-    let (status, again) = call(&state, "token", "POST", "/api/orchestrations", more.clone()).await;
-    assert_eq!(status, first_status, "{again}");
-    assert_ne!(again["routed"], "run", "{again}");
-    assert_eq!(run_count(&state).await, 1);
-    // The Lead's dispatch, and the requirement exactly once.
-    let told = || {
-        prompts
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|p| p.contains("Log every retry as well"))
-            .count()
-    };
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    while told() == 0 && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    for _ in 0..2 {
+        let (status, answer) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            call(&state, "token", "POST", "/api/orchestrations", more.clone()),
+        )
+        .await
+        .expect("chat routing waited for the run lock");
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer, json!({"routed": "plain"}));
     }
-    let prompts_now = prompts.lock().unwrap().clone();
-    assert_eq!(told(), 1, "{prompts_now:?}");
-    assert!(prompts_now.len() <= 2, "{prompts_now:?}");
-
-    let mut changed = more;
-    changed["goal"] = json!("Log only failed retries");
-    let (status, answer) = call(&state, "token", "POST", "/api/orchestrations", changed).await;
+    // The real HTTP prompt route can deliver while that same lock is held.
+    // Its receipt is observed later, once, without a second agent prompt.
+    use tower::ServiceExt;
+    let prompt = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/agent-sessions/s1/prompt")
+        .header("authorization", "Bearer token")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            json!({"text": "Log every retry as well", "client_ref": "followup-1"}).to_string(),
+        ))
+        .unwrap();
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        crate::agents::routes::mount(axum::Router::new())
+            .with_state(state.clone())
+            .oneshot(prompt),
+    )
+    .await
+    .expect("ordinary chat waited for orchestration")
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(prompts.lock().unwrap().len(), before + 1);
+    drop(held);
+    crate::orchestration::kernel::submit(
+        &state,
+        run_id,
+        crate::orchestration::kernel::types::Input::LeadPromptAccepted {
+            text: "Log every retry as well".into(),
+        },
+        Some("native-prompt:followup-1".into()),
+    )
+    .await
+    .unwrap();
+    let observed = crate::orchestration::store::read(&state.db, run_id.into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(observed.state.requirements.len(), 1);
+    assert!(observed.state.requirements[0].delivered);
+    assert_eq!(run_count(&state).await, 1);
+    assert_eq!(prompts.lock().unwrap().len(), before + 1);
+    more["goal"] = json!("Log only failed retries");
+    let (status, answer) = call(&state, "token", "POST", "/api/orchestrations", more).await;
     assert_eq!(status, StatusCode::CONFLICT, "{answer}");
     assert_eq!(answer["error"]["code"], "client_ref_conflict");
-    assert_eq!(run_count(&state).await, 1);
 }
 
 #[tokio::test]
@@ -813,54 +834,6 @@ async fn a_recorded_run_that_never_started_is_routed_afresh() {
     let now = recorded(&state.db, "owner", "stale-1").await.unwrap();
     assert_eq!(now.map(|recorded| recorded.routed), Some(Routed::Plain));
     assert_eq!(run_count(&state).await, 0);
-}
-
-#[tokio::test]
-async fn a_message_in_a_session_with_an_active_run_becomes_a_requirement() {
-    let state = state();
-    crate::orchestration::kernel::spawn(state.clone());
-    let mut lead = with_a_message(FakeAgent::new("opencode").with_sessions(&[("s1", 1)]), "s1");
-    lead.mcp = Some(Arc::new(Mutex::new(FakeMcp::default())));
-    let prompts = lead.prompts.clone();
-    state.agent_runtime.attach_for_test(lead.manager()).await;
-    let mut first = routed_body("run-msg-1", "Add a retry to the upload and verify it");
-    first["asid"] = json!("s1");
-    let (status, run) = call(&state, "token", "POST", "/api/orchestrations", first).await;
-    assert_eq!(status, StatusCode::OK, "{run}");
-    let run_id = run["run"]["id"].as_str().unwrap().to_owned();
-
-    let mut more = routed_body("more-msg-1", "Log every retry as well");
-    more["asid"] = json!("s1");
-    let (status, answer) = call(&state, "token", "POST", "/api/orchestrations", more).await;
-    assert!(status.is_success(), "{answer}");
-    assert_eq!(run_count(&state).await, 1);
-    // The run's Lead gets it, and the run counts it delivered.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        let stored = crate::orchestration::store::read(&state.db, run_id.clone())
-            .await
-            .unwrap()
-            .unwrap();
-        let delivered = stored
-            .state
-            .requirements
-            .iter()
-            .any(|req| req.text == "Log every retry as well" && req.delivered);
-        let sent = prompts
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|p| p.contains("Log every retry as well"));
-        if delivered && sent {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "{:?}",
-            stored.state.requirements
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
 }
 
 #[tokio::test]

@@ -261,10 +261,9 @@ pub(crate) async fn batch_message(
     let mut parts = Vec::with_capacity(children.len());
     for child in children {
         let message = message(state, child).await;
-        parts.push(markdown_result(
-            task_notice_body(&message).unwrap_or(&message),
-            per_item_budget,
-        ));
+        let body = task_notice_body(&message).unwrap_or(&message);
+        let (_, body) = crate::agents::ports::agent::split_task_notice_source(body);
+        parts.push(markdown_result(body, per_item_budget));
     }
     format!(
         "{TASK_NOTICE_PREFIX}{}",
@@ -452,7 +451,8 @@ pub(crate) async fn message(state: &AppState, child: &Task) -> String {
         TaskBinding::AgentSession { asid, .. }
             if matches!(child.state, TaskState::Done | TaskState::IdleUnconfirmed) =>
         {
-            super::service::full_answer(state, asid, child.created_ms).await
+            super::service::full_answer(state, asid, child.reopened_ms.unwrap_or(child.created_ms))
+                .await
         }
         _ => None,
     };
@@ -471,7 +471,21 @@ pub(crate) async fn message(state: &AppState, child: &Task) -> String {
         _ => ("could not finish", "it failed."),
     };
     let result = if result.is_empty() { fallback } else { &result };
-    format!("{TASK_NOTICE_PREFIX}{who} {how}:\n\n{result}")
+    let source = match &child.binding {
+        TaskBinding::AgentSession { agent_id, asid } => {
+            let source = crate::agents::ports::agent::TaskNoticeSource {
+                task_id: child.id.0.clone(),
+                agent_id: agent_id.clone(),
+                asid: asid.clone(),
+            };
+            format!(
+                "<!-- muqun-task-source {} -->\n\n",
+                serde_json::to_string(&source).expect("string fields serialize")
+            )
+        }
+        _ => String::new(),
+    };
+    format!("{TASK_NOTICE_PREFIX}{source}{who} {how}:\n\n{result}")
 }
 
 #[cfg(test)]
@@ -516,6 +530,52 @@ mod tests {
             requester_server_id: None,
             reopened_ms: None,
             reopen_count: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reopened_task_reports_this_round_instead_of_the_previous_answer() {
+        use crate::agents::domain::{AgentPart, TimelineItem, TimelineRole};
+        for answer_at in [50, 150] {
+            let app = test_state("admin", vec![]);
+            let agent = FakeAgent::new("opencode")
+                .with_sessions(&[("bot", 1)])
+                .with_timeline(vec![TimelineItem {
+                    id: "answer".into(),
+                    message_id: "message".into(),
+                    role: TimelineRole::Assistant,
+                    part: AgentPart::Text {
+                        text: "Detailed verification result".into(),
+                    },
+                    seq: 1,
+                    updated_ms: answer_at,
+                    ordinal: 1,
+                    attachments: None,
+                    image_assets: None,
+                    generation: None,
+                    origin: None,
+                }]);
+            app.agent_runtime.attach_for_test(agent.manager()).await;
+            let task = Task {
+                binding: TaskBinding::AgentSession {
+                    agent_id: "opencode".into(),
+                    asid: "bot".into(),
+                },
+                created_ms: 1,
+                reopened_ms: Some(100),
+                reopen_count: 1,
+                ..child(TaskState::Done, Some("Current round completed"))
+            };
+            let text = message(&app, &task).await;
+            let body = task_notice_body(&text).unwrap();
+            assert!(
+                body.ends_with(if answer_at < 100 {
+                    "Current round completed"
+                } else {
+                    "Detailed verification result"
+                }),
+                "{body}"
+            );
         }
     }
 

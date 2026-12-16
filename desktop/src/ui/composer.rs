@@ -3621,7 +3621,7 @@ pub(super) fn switch_mode(s: &mut UiState, mode: String) {
 }
 
 /// A pill-sized button that opens `menu` (toggling it).
-pub fn pill(k: &Kit, key: &str, label: String, open: bool, menu: OpenMenu) -> El {
+pub fn pill(s: &UiState, k: &Kit, key: &str, label: String, open: bool, menu: OpenMenu) -> El {
     let [c0, c1, _] = crate::theme::look::highlight_colors_for(k, k.dark);
     let e = Button::new(label)
         .variant(ButtonVariant::GhostMuted)
@@ -3641,7 +3641,7 @@ pub fn pill(k: &Kit, key: &str, label: String, open: bool, menu: OpenMenu) -> El
             [(0.0, c0.alpha(0.20)), (1.0, c1.alpha(0.14))],
         )
     } else {
-        e.fill(k.c.layer_01.alpha(0.55))
+        e.fill(k.c.layer_01.alpha(s.look().surface_alpha(0.55)))
     }
 }
 
@@ -3668,7 +3668,7 @@ pub fn model_menu(
         _ => "model",
     };
     let key = format!("{key}-{scope}");
-    let trigger = pill(k, &format!("{key}-pill"), label, open, kind);
+    let trigger = pill(s, k, &format!("{key}-pill"), label, open, kind);
     super::model_picker::popup(
         s, k, layer, &key, trigger, open, slot, agent_id, catalog, models, current, on_pick,
     )
@@ -3788,7 +3788,9 @@ pub(super) fn mode_label(id: &str, catalog_name: Option<&str>) -> String {
     super::labels::readable_catalog_id(id)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn effort_menu(
+    s: &UiState,
     k: &Kit,
     layer: &mut Vec<El>,
     scope: &str,
@@ -3803,6 +3805,7 @@ pub(super) fn effort_menu(
     let mut menu = Menu::new(format!("effort-{scope}"))
         .placement(rune_kit::Placement::TopStart)
         .trigger(pill(
+            s,
             k,
             "effort-pill",
             label,
@@ -4182,7 +4185,7 @@ pub(super) fn session_footer(
                 .px(12.0)
                 .py(0.0)
                 .radius(k.radius.lg)
-                .fill(k.c.layer_01.alpha(0.55))
+                .fill(k.c.layer_01.alpha(s.look().surface_alpha(0.55)))
                 .border(0.0, k.c.bg_accent.alpha(0.0))
         });
         footer = footer.child(super::parts::context::popover(s, k, layer, asid, trigger));

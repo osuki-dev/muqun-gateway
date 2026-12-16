@@ -2200,6 +2200,14 @@ async fn do_send_agent_prompt(
             _ => api_error(StatusCode::BAD_GATEWAY, "agent_error", &e.to_string()),
         })?;
 
+    crate::orchestration::kernel::observe_lead_prompt(
+        state,
+        manager.agent().kind(),
+        asid,
+        &body.text,
+        body.client_ref.as_deref().or(native_message_id.as_deref()),
+    );
+
     // The prompt is already with the agent: showing who sent it is best effort
     // and never turns an accepted prompt into an error.
     let origin = super::domain::MessageOrigin {

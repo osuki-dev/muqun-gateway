@@ -891,7 +891,7 @@ pub(crate) struct ReadArgs {
     /// "summary": the task as it stands. "timeline": its recent agent items. "commands" (no task_id): the named long-running commands you started with exec.run, running ones first. "run" (no task_id): the orchestration run you work in, summed up: goal, requirements, who is doing what, verification.
     #[serde(default = "summary")]
     pub what: What,
-    /// Timeline only: items after this cursor (from a previous read).
+    /// Reuse the cursor from the same task and what: timeline returns only newer items; summary returns unchanged:true until its content changes. Omit for a full read. Never reuse a summary cursor for timeline or vice versa.
     #[serde(default)]
     pub cursor: Option<u64>,
 }
@@ -2395,7 +2395,7 @@ impl MuqunMcp {
 
     #[tool(
         name = "tasks.read",
-        description = "Read a delegated task's summary or timeline. Omit task_id to check your own active Muqun task and user-named machines (mentions); what: \"commands\" lists the named commands you started with exec.run."
+        description = "Read a task's summary or timeline. Reuse its cursor on later reads to avoid repeating unchanged content. For several tasks use one tasks.wait(task_ids: [...]) first; read details only when needed, not each task repeatedly. Omit task_id to check your own active task; what: \"commands\" lists your named exec.run commands."
     )]
     async fn tasks_read(
         &self,
@@ -2453,15 +2453,34 @@ impl MuqunMcp {
         let id = TaskId(task_id);
         match state
             .tasks
-            .read(state, &self.by(), &id, what, args.cursor)
+            .read_observed(state, &self.by(), &id, what, args.cursor)
             .await
         {
             Err(TaskError::NotYours) => {}
-            Ok(mut read) => {
+            Ok((observed, mut read)) => {
+                // Reading a result answers its parent just like waiting does.
+                // A different session inspecting it must not silence the Lead.
+                if matches!(args.what, What::Summary)
+                    && crate::tasks::domain::REPORTED_STATES.contains(&observed.state)
+                {
+                    if let Some(target) = state.tasks.notice_of(&id).await {
+                        let call = lineage::Call {
+                            tool: "tasks.read",
+                            args: vec![("task_id", &id.0)],
+                        };
+                        if lineage::caller_session(state, &self.session, &call)
+                            .await
+                            .as_ref()
+                            == Some(&target)
+                        {
+                            state.tasks.told_task(&observed).await;
+                        }
+                    }
+                }
                 redact_json_strings(&mut read);
                 return Ok(ok(with_reminder(state, read, &id).await));
             }
-            read => return reply(read),
+            Err(error) => return reply(Err::<Value, _>(error)),
         }
         // Not one it created: the task this session works on, if it is that.
         let what_text = match args.what {
@@ -3343,6 +3362,77 @@ mod tests {
         assert!(error);
         assert_eq!(body["error"], "task_not_found", "{body}");
         assert!(body["message"].is_string());
+    }
+
+    #[tokio::test]
+    async fn summary_cursor_avoids_repeated_content_but_keeps_new_results() {
+        let mcp = MuqunMcp::new(test_state("admin", Vec::new()), session("%1"));
+        let id = TaskId(delegated(FakeAgent::new("opencode"), &mcp).await);
+        let read = |cursor| {
+            mcp.tasks_read(Parameters(ReadArgs {
+                task_id: Some(id.0.clone()),
+                what: What::Summary,
+                cursor,
+            }))
+        };
+        let (_, _, first) = answer(read(None).await);
+        let cursor = first["cursor"].as_u64().unwrap();
+        let (_, _, unchanged) = answer(read(Some(cursor)).await);
+        assert_eq!(unchanged["unchanged"], true);
+        assert!(unchanged.get("goal").is_none());
+        mcp.state
+            .tasks
+            .complete(&id, "Built and verified with all details", Outcome::Done)
+            .await
+            .unwrap();
+        let (_, _, changed) = answer(read(Some(cursor)).await);
+        assert_eq!(changed["state"], "done");
+        assert_eq!(changed["summary"], "Built and verified with all details");
+        assert!(changed.get("unchanged").is_none());
+        assert_ne!(changed["cursor"], first["cursor"]);
+        let (_, _, reread) = answer(read(None).await);
+        assert_eq!(changed, reread);
+    }
+
+    #[tokio::test]
+    async fn reading_a_report_acknowledges_only_its_actual_parent() {
+        use crate::tasks::domain::NoticeTarget;
+        let mcp = MuqunMcp::new(test_state("admin", Vec::new()), session("%1"));
+        let id = TaskId(delegated(FakeAgent::new("opencode"), &mcp).await);
+        mcp.state
+            .tasks
+            .complete(&id, "Built and verified", Outcome::Done)
+            .await
+            .unwrap();
+        for (pane, expected_pending) in [("%2", 1), ("%1", 0)] {
+            mcp.state
+                .tasks
+                .notify(
+                    &id,
+                    &NoticeTarget::Pane {
+                        session_id: "default".into(),
+                        pane_id: pane.into(),
+                    },
+                )
+                .await;
+            for _ in 0..2 {
+                let (error, _, body) = answer(
+                    mcp.tasks_read(Parameters(ReadArgs {
+                        task_id: Some(id.0.clone()),
+                        what: What::Summary,
+                        cursor: None,
+                    }))
+                    .await,
+                );
+                assert!(!error, "{body}");
+                assert_eq!(body["summary"], "Built and verified");
+                assert_eq!(body["state"], "done");
+                assert_eq!(
+                    mcp.state.tasks.pending_notices(0, 10).await.unwrap().len(),
+                    expected_pending
+                );
+            }
+        }
     }
 
     #[tokio::test]

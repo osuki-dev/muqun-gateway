@@ -2163,12 +2163,44 @@ fn orchestration_preserves_original_session_title_while_allowing_manual_rename()
     s.merge_sessions(vec![test_session(
         "orig-1",
         "claude",
-        "Any auto-generated title",
+        "[MAO Automated Rework · Round 2/2] Fix the styling for me",
     )]);
     assert_eq!(
         s.session_by_id("orig-1").map(|i| i.title.as_str()),
         Some("New title set by hand")
     );
+
+    // An App rename arrives through the normal session stream without the
+    // Desktop's local rename callback. Later legacy labels retain that name.
+    s.merge_sessions(vec![test_session("orig-1", "claude", "Order")]);
+    assert_eq!(s.session_by_id("orig-1").unwrap().title, "Order");
+    let update = serde_json::json!({
+        "id": "renamed-run",
+        "request": {
+            "goal": "Fix the styling for me", "coordinator": "claude", "cwd": "/tmp",
+            "reviewer": {"agent": "codex"}
+        },
+        "state": {
+            "mao_phase": "coding", "coder_asid": "orig-1",
+            "original_coder_title": "My original session title"
+        }
+    });
+    assert!(merge_gateway_run(&mut s, "local", &update, None).is_some());
+    assert_eq!(s.session_by_id("orig-1").unwrap().title, "Order");
+    let run = s
+        .orchestration
+        .runs
+        .iter()
+        .find(|run| run.id == "renamed-run")
+        .unwrap();
+    assert_eq!(session_display_title(&s, run), "Order");
+    assert_eq!(run.coder_asid, "orig-1");
+    s.merge_sessions(vec![test_session(
+        "orig-1",
+        "claude",
+        "[Shepherd Rework] Fix the styling for me",
+    )]);
+    assert_eq!(s.session_by_id("orig-1").unwrap().title, "Order");
 }
 
 #[test]

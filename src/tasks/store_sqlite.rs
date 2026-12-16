@@ -566,7 +566,7 @@ impl TaskStore for SqliteTaskStore {
         let (id, state, seq) = (task.id.0.clone(), task.state, task.seq);
         Box::pin(self.db.call(move |c| {
             c.execute(
-                "UPDATE task_notices SET told_state = ?2, told_seq = ?3, delivered_to_parent_ms = ?4 WHERE task_id = ?1",
+                "UPDATE task_notices SET told_state = ?2, told_seq = ?3, delivered_to_parent_ms = ?4 WHERE task_id = ?1 AND (told_seq IS NULL OR told_seq < ?3)",
                 params![id, enum_text(&state)?, seq as i64, at_ms as i64],
             )?;
             Ok(())
@@ -1548,6 +1548,38 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("not found"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_late_notice_ack_cannot_restore_an_already_delivered_result() {
+        let store = SqliteTaskStore::new(temp_store("late-notice-ack"));
+        let task = store.insert(&task("pane:a/b")).await.unwrap();
+        let target = NoticeTarget::Session {
+            agent_id: "codex".into(),
+            asid: "parent".into(),
+        };
+        store.set_notice(&task.id, &target).await.unwrap();
+        for step in [TaskState::Dispatching, TaskState::Working] {
+            store.transition(&task.id, change(step)).await.unwrap();
+        }
+        let blocked = store
+            .transition(&task.id, change(TaskState::Waiting))
+            .await
+            .unwrap();
+        store.mark_told(&blocked, now_ms()).await.unwrap();
+        store
+            .transition(&task.id, change(TaskState::Working))
+            .await
+            .unwrap();
+        let done = store
+            .transition(&task.id, change(TaskState::Done))
+            .await
+            .unwrap();
+        assert_eq!(store.pending_notices(0, 10).await.unwrap().len(), 1);
+        store.mark_told(&done, now_ms()).await.unwrap();
+        store.mark_told(&blocked, now_ms()).await.unwrap();
+        assert!(store.is_told(&done).await.unwrap());
+        assert!(store.pending_notices(0, 10).await.unwrap().is_empty());
     }
 
     /// A notice told before steps were recorded is not told again on upgrade.

@@ -37,8 +37,8 @@ fn routed(answer: ApiResult<Json<Value>>, how: &str) -> ApiResult<Json<Value>> {
 }
 
 /// `POST /api/orchestrations`. A body without `coordinator` leaves the
-/// routing to the gateway: in a session whose run is unfinished the message
-/// is a requirement for that run, a question is answered as a plain message
+/// routing to the gateway: in an existing Lead session the message
+/// is answered as a plain message, as is a question
 /// (`routed: "plain"`, no run), and anything else starts a run whose Lead is
 /// the first available entry of the Shepherd pool. A body that names its
 /// `coordinator` starts a run as it always did.
@@ -886,25 +886,23 @@ fn lead_unavailable() -> (StatusCode, Json<Value>) {
     )
 }
 
-/// How the gateway took a message it was not told how to take: a requirement
-/// for the unfinished run of its session, a plain message for a question, or
+/// How the gateway takes a message: ordinary chat for an existing Lead
+/// session or a question, otherwise
 /// a run. A body that names its `coordinator` always starts a run.
 async fn route(state: &AppState, request: &Start, picks_lead: bool) -> ApiResult<Routed> {
     if !picks_lead {
         return Ok(Routed::Run);
     }
     if let Some(asid) = request.asid.as_deref() {
-        let active = store::latest_for_caller(&state.db, Some(asid), None)
+        let existing = store::latest_for_caller(&state.db, Some(asid), None)
             .await
             .map_err(internal)?
             .filter(|run| !attention::finished(run));
-        if let Some(run) = active {
-            // A requirement carries text only; the client sends a message
-            // with attachments as an ordinary prompt instead.
-            if !request.attachments.is_empty() {
-                return Ok(Routed::Plain);
-            }
-            return Ok(Routed::Requirement(run.id));
+        if existing.is_some() {
+            // Chat is delivered by the adapter's normal queue/steer path.
+            // The run's lock, quota probes and final review cannot block it.
+            // Explicit requirement actions keep their separate route.
+            return Ok(Routed::Plain);
         }
         // A session can still be working after its run has settled. Continue
         // through the adapter's normal queue/steer path instead of attempting

@@ -1,5 +1,9 @@
 # Gateway preview
 
+- Lead conversation follow-ups use the native agent prompt channel while busy or idle. A busy orchestration no longer blocks chat delivery; explicit orchestration actions and already-issued request identities are preserved.
+- Reading a Bot result acknowledges only the result observed by its actual parent. Late acknowledgements cannot restore old notifications, and reused tasks report their current round. Summary reads accept an opaque cursor to avoid repeating unchanged details; parallel status checks use one batch wait.
+- Task update cards can open the originating local Agent session through a separate Agent icon while keeping report expansion independent. The additive `agent_task_notice_source_v1` capability preserves compatibility with older clients.
+
 - Desktop refreshes complete open-session state after reconnecting, including busy status, queued messages, and approvals even when the transcript has no new rows. This avoids keeping stale state across a Gateway restart; messages are not automatically resubmitted. Restart Desktop once after installing this fix.
 
 - Home Tasks shows only queued, starting, and running work. Waiting, paused, failed, cancelled, and completed tasks remain in Tasks history. Running children remain visible when a parent is hidden. Gateway filters before limiting the feed; App also handles older servers and cached rows. No native or dependency upgrade is required.

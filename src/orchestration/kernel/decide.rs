@@ -365,6 +365,22 @@ impl Step {
                 workspace_changed,
             } => self.resume(note.as_deref(), agent.as_ref(), *workspace_changed),
             Input::Requirement { text, lead_busy } => self.requirement(text, *lead_busy),
+            Input::LeadPromptAccepted { text } => {
+                if attention::finished_state(&self.state) {
+                    return "ignored";
+                }
+                self.state.requirements.push(Requirement {
+                    text: text.clone(),
+                    at_ms: self.now,
+                    delivered: true,
+                    tries: 0,
+                    sending: None,
+                    carrier: self.state.gates.lead_turns,
+                    into_turn: true,
+                });
+                self.invalidate_gate();
+                "lead_prompt_accepted"
+            }
             Input::Approve { .. } => {
                 self.state.gates.rejection = None;
                 self.state.mao_phase = Phase::Approved;

@@ -476,6 +476,11 @@ pub(crate) enum Input {
         text: String,
         lead_busy: bool,
     },
+    /// A normal user prompt already accepted by the Lead's native adapter.
+    /// Record its scope and invalidate old gates, never deliver it again.
+    LeadPromptAccepted {
+        text: String,
+    },
     Approve {
         /// The Lead tasks of the run that work on another computer, where
         /// nothing here can stop their turn: bound to one, or pinned to a

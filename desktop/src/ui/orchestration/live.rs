@@ -156,16 +156,8 @@ pub(super) fn gate_status_colors(k: &Kit, status: &'static str) -> (Color, Color
 
 pub(super) fn session_display_title(s: &UiState, run: &MaoRun) -> String {
     if !run.coder_asid.is_empty() && !run.coder_asid.starts_with("new-") {
-        if let Some(preserved) = s
-            .orchestration
-            .preserved_titles
-            .get(&run.coder_asid)
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|t| !t.is_empty() && *t != run.coder_asid)
-        {
-            return preserved.to_string();
-        }
+        // The live session includes renames made on App or another Desktop.
+        // A run's original title is only a fallback for legacy internal labels.
         if let Some(info) = s.session_by_id(&run.coder_asid) {
             let t = info.title.trim();
             if !t.is_empty()
@@ -175,6 +167,16 @@ pub(super) fn session_display_title(s: &UiState, run: &MaoRun) -> String {
             {
                 return t.to_string();
             }
+        }
+        if let Some(preserved) = s
+            .orchestration
+            .preserved_titles
+            .get(&run.coder_asid)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && *t != run.coder_asid)
+        {
+            return preserved.to_string();
         }
     }
     concise_excerpt(&run.goal, 64)

@@ -337,7 +337,7 @@ pub fn meter(s: &UiState, k: &Kit, asid: &str) -> Option<El> {
         .center_y()
         .px(10.0)
         .h(32.0)
-        .fill(k.c.layer_01.alpha(0.55))
+        .fill(k.c.layer_01.alpha(s.look().surface_alpha(0.55)))
         .border(0.0, k.c.bg_accent.alpha(0.0));
     let help = match usage(s, info) {
         Some((used, Some(limit))) => {

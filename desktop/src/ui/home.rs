@@ -912,6 +912,7 @@ fn start_pills(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
         {
             let levels = variants.iter().map(|v| v.id.clone()).collect::<Vec<_>>();
             line = line.child(composer::effort_menu(
+                s,
                 k,
                 layer,
                 "home",
@@ -956,6 +957,7 @@ fn start_pills(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
         let mut menu = rune_kit::Menu::new("start-mode")
             .placement(rune_kit::Placement::TopStart)
             .trigger(super::composer::pill(
+                s,
                 k,
                 "start-mode-pill",
                 label,

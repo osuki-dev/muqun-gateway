@@ -295,6 +295,36 @@ pub fn task_notice_body(text: &str) -> Option<&str> {
     text.strip_prefix(TASK_NOTICE_PREFIX)
 }
 
+/// Optional presentation metadata. It grants no authority; clients open the
+/// session through the same authenticated Gateway as the containing timeline.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct TaskNoticeSource {
+    pub task_id: String,
+    pub agent_id: String,
+    pub asid: String,
+}
+
+pub fn split_task_notice_source(body: &str) -> (Option<TaskNoticeSource>, &str) {
+    let Some(rest) = body.strip_prefix("<!-- muqun-task-source ") else {
+        return (None, body);
+    };
+    let Some((json, text)) = rest.split_once(" -->\n\n") else {
+        return (None, body);
+    };
+    let source = serde_json::from_str::<TaskNoticeSource>(json)
+        .ok()
+        .filter(|s| {
+            [&s.task_id, &s.agent_id, &s.asid].iter().all(|value| {
+                !value.is_empty()
+                    && value.len() <= 512
+                    && !value
+                        .chars()
+                        .any(|c| c.is_control() || matches!(c, '<' | '>'))
+            })
+        });
+    (source, text)
+}
+
 /// Prose used to reconcile a live user echo with the Gateway's submitted
 /// transcript: attachment path blocks and `[Image #N]` labels are ignored.
 pub fn prompt_display_body(text: &str) -> &str {
@@ -1044,5 +1074,33 @@ mod uploaded_suffix_tests {
         );
         let outside = root.join("../fc263af9-df7b-4438-a079-861883eee43f.jpg");
         assert!(gateway_upload_name(outside.to_str().unwrap()).is_none());
+    }
+}
+
+#[cfg(test)]
+mod task_notice_source_tests {
+    use super::*;
+    #[test]
+    fn task_notice_metadata_preserves_reports_without_trusting_invalid_targets() {
+        let source = TaskNoticeSource {
+            task_id: "t_1".into(),
+            agent_id: "codex".into(),
+            asid: "session-1".into(),
+        };
+        let report = "The task finished:\n\n## Verification\n- Passed";
+        let body = format!(
+            "<!-- muqun-task-source {} -->\n\n{report}",
+            serde_json::to_string(&source).unwrap()
+        );
+        assert_eq!(split_task_notice_source(&body), (Some(source), report));
+        assert_eq!(split_task_notice_source(report), (None, report));
+        for metadata in [
+            "broken",
+            "{}",
+            r#"{"task_id":"t","agent_id":"codex","asid":""}"#,
+        ] {
+            let body = format!("<!-- muqun-task-source {metadata} -->\n\n{report}");
+            assert_eq!(split_task_notice_source(&body), (None, report));
+        }
     }
 }

@@ -2154,7 +2154,7 @@ impl TaskService {
             TaskBinding::AgentSession { asid, .. }
                 if matches!(view.state, TaskState::Done | TaskState::IdleUnconfirmed) =>
             {
-                full_answer(state, asid, task.created_ms).await
+                full_answer(state, asid, view.reopened_ms.unwrap_or(task.created_ms)).await
             }
             _ => None,
         };
@@ -2302,6 +2302,7 @@ impl TaskService {
     /// `Summary`: the task as it stands. `Timeline`: the agent session's
     /// items after `cursor`, the last [`TIMELINE_PAGE`] of them, and the
     /// cursor to read on from.
+    #[cfg(test)]
     pub(crate) async fn read(
         &self,
         state: &AppState,
@@ -2310,8 +2311,24 @@ impl TaskService {
         what: ReadWhat,
         cursor: Option<u64>,
     ) -> Result<Value, TaskError> {
+        self.read_observed(state, by, id, what, cursor)
+            .await
+            .map(|(_, value)| value)
+    }
+
+    /// Keep the exact snapshot returned to an MCP reader, so acknowledging
+    /// that result cannot consume a newer completion that arrived meanwhile.
+    pub(crate) async fn read_observed(
+        &self,
+        state: &AppState,
+        by: &TaskPrincipal,
+        id: &TaskId,
+        what: ReadWhat,
+        cursor: Option<u64>,
+    ) -> Result<(Task, Value), TaskError> {
         let task = self.owned(by, id).await?;
-        self.read_task(state, task, what, cursor).await
+        let value = self.read_task(state, task.clone(), what, cursor).await?;
+        Ok((task, value))
     }
 
     /// [`read`](Self::read) of the task the caller is working on, which it
@@ -2336,7 +2353,22 @@ impl TaskService {
         cursor: Option<u64>,
     ) -> Result<Value, TaskError> {
         if what == ReadWhat::Summary {
-            return Ok(json!(self.present(&task).await));
+            use sha2::{Digest, Sha256};
+            let mut view = json!(self.present(&task).await);
+            // Include transient progress and child counts, not only task.seq.
+            // Keep the opaque cursor exact in JavaScript clients as well.
+            let digest = Sha256::digest(view.to_string().as_bytes());
+            let revision = (u64::from_be_bytes(digest[..8].try_into().expect("eight bytes"))
+                & ((1_u64 << 53) - 1))
+                | 1;
+            if cursor == Some(revision) {
+                return Ok(json!({
+                    "task_id": task.id.0, "state": task.state,
+                    "cursor": revision, "unchanged": true,
+                }));
+            }
+            view["cursor"] = json!(revision);
+            return Ok(view);
         }
         let TaskBinding::AgentSession { agent_id, asid } = &task.binding else {
             return Err(TaskError::NoTimeline);
@@ -4148,9 +4180,13 @@ fn newest_answer(items: &[TimelineItem], since_ms: u64) -> Option<u64> {
 /// The last assistant message of `asid`, in full; `None` when it cannot be read.
 pub(crate) async fn full_answer(state: &AppState, asid: &str, since_ms: u64) -> Option<String> {
     let manager = state.agent_runtime.manager_for_session(asid).await?;
+    let items: Vec<_> = summary_timeline(&manager, asid, since_ms)
+        .await
+        .into_iter()
+        .filter(|item| item.updated_ms == 0 || item.updated_ms >= since_ms)
+        .collect();
     // Never the child's marker: a parent quoting it would complete itself.
-    last_assistant_text(&summary_timeline(&manager, asid, since_ms).await)
-        .map(|text| super::transcript::without_any_marker(&text))
+    last_assistant_text(&items).map(|text| super::transcript::without_any_marker(&text))
 }
 
 fn command_error(error: anyhow::Error) -> TaskError {

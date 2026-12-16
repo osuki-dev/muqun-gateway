@@ -3349,6 +3349,32 @@ fn a_bot_waiting_for_the_person_outranks_a_quota_wait() {
 }
 
 #[test]
+fn accepted_native_chat_invalidates_final_review_without_sending_the_message_again() {
+    let mut state = running_run();
+    state.gates.verification = GateStatus::Passed;
+    state.gates.review = GateStatus::Running;
+    state.gates.review_task_id = Some("review-old".into());
+    let changed = decide(
+        &state,
+        &Input::LeadPromptAccepted {
+            text: "Also verify the empty case".into(),
+        },
+        25,
+    );
+    assert_eq!(changed.state.items, state.items);
+    assert_eq!(changed.state.requirements.len(), 1);
+    assert!(changed.state.requirements[0].delivered);
+    assert_eq!(
+        changed.state.requirements[0].text,
+        "Also verify the empty case"
+    );
+    assert_eq!(changed.state.gates.review, GateStatus::Pending);
+    assert_eq!(changed.state.gates.verification, GateStatus::Pending);
+    assert!(sends_to(&changed, "lead").is_empty());
+    assert!(!changed.state.accepted);
+}
+
+#[test]
 fn a_gate_that_keeps_going_stale_needs_the_person() {
     let mut state = gate_run(true, Some(spec("reviewer")));
     let mut last = decide(&state, &settled("lead", "done"), 10);

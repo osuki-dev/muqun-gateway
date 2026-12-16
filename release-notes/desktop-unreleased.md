@@ -1,3 +1,11 @@
+# Conversation continuity
+
+- Composer model, Git, permission, and context controls follow the configured surface opacity and Reduce transparency setting without fading their text or icons.
+- Session renames from App or another Desktop update the sidebar and orchestration views. A run's original title no longer overwrites the current session name.
+- Lead follow-ups use the normal agent message channel while a run is active, so orchestration activity cannot block chat. New work and explicit orchestration actions retain their normal flow.
+- Task update cards expose a separate Agent icon for opening the originating local session. Report expansion remains independent.
+- Reconnect refreshes complete session status, inbox and approvals; user messages are never automatically replayed.
+
 # Attachment drafts
 
 - Pasted images appear directly in the composer without a redundant success toast; upload failures still report an error.
@@ -140,6 +148,8 @@ Notes below about the terminal daemon describe earlier previews; that daemon no 
 - The sidebar now uses the active theme's surface and artwork. On macOS the main workspace lets the desktop show through, and Reduce transparency restores an opaque background.
 
 ## Compatibility and installation
+
+Gateway's bundled terminal remains herdr-core 0.1.22 (protocol generation 1). These Desktop changes add no terminal migration. Restart Desktop after installation; task-source links require an updated Gateway, while older Gateways retain report text and ordinary sessions.
 
 Linux x86_64 packages target the Ubuntu 24.04 glibc 2.39 baseline. macOS packages target Apple Silicon. The Linux embedded browser needs WebKitGTK 4.1. The macOS archive contains a Developer ID signed, notarized and stapled application. Existing users can install the verified preview with:
 

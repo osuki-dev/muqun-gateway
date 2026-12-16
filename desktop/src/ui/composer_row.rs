@@ -490,7 +490,9 @@ enum Face {
 
 /// A ghost pill that opens `menu` (toggling it). `label` is what assistive
 /// technology reads; `help` the tooltip.
+#[allow(clippy::too_many_arguments)]
 fn pill_button(
+    s: &UiState,
     k: &Kit,
     key: &str,
     face: Face,
@@ -524,12 +526,12 @@ fn pill_button(
             [(0.0, c0.alpha(0.20)), (1.0, c1.alpha(0.14))],
         );
     } else {
-        e = e.fill(k.c.layer_01.alpha(0.55));
+        e = e.fill(k.c.layer_01.alpha(s.look().surface_alpha(0.55)));
     }
     e
 }
 
-fn agent_chip(c: &Controls, k: &Kit) -> El {
+fn agent_chip(s: &UiState, c: &Controls, k: &Kit) -> El {
     if c.busy {
         let brand = super::agents::color(&c.agent_id, c.dark);
         let label = format!("{} · {}", c.agent_name, c.tr("Working"));
@@ -561,12 +563,12 @@ fn agent_chip(c: &Controls, k: &Kit) -> El {
         .min_w(ICON_PILL)
         .h(32.0)
         .radius(k.radius.lg)
-        .fill(k.c.layer_01.alpha(0.55))
+        .fill(k.c.layer_01.alpha(s.look().surface_alpha(0.55)))
         .center()
         .child(mark)
 }
 
-fn reload_model(k: &Kit, c: &Controls, label: String) -> El {
+fn reload_model(s: &UiState, k: &Kit, c: &Controls, label: String) -> El {
     Button::new(label)
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
@@ -582,7 +584,7 @@ fn reload_model(k: &Kit, c: &Controls, label: String) -> El {
         .px(12.0)
         .py(0.0)
         .radius(k.radius.lg)
-        .fill(k.c.layer_01.alpha(0.55))
+        .fill(k.c.layer_01.alpha(s.look().surface_alpha(0.55)))
         .border(0.0, k.c.bg_accent.alpha(0.0))
 }
 
@@ -600,7 +602,7 @@ fn model_chips(
     if f.model == ModelLook::Split {
         let mut line = line;
         line = line.child(if m.models.is_empty() {
-            reload_model(k, c, reload_label(m, f.model))
+            reload_model(s, k, c, reload_label(m, f.model))
         } else {
             model_menu(
                 s,
@@ -620,6 +622,7 @@ fn model_chips(
         });
         if !m.variants.is_empty() {
             line = line.child(effort_menu(
+                s,
                 k,
                 layer,
                 &c.asid.0,
@@ -640,9 +643,10 @@ fn model_chips(
         _ => Face::Glyph(&MODEL),
     };
     if m.models.is_empty() && m.variants.is_empty() {
-        return line.child(reload_model(k, c, reload_label(m, f.model)));
+        return line.child(reload_model(s, k, c, reload_label(m, f.model)));
     }
     let trigger = pill_button(
+        s,
         k,
         "model-pill",
         face,
@@ -783,7 +787,7 @@ fn permission_control(
                 .h(32.0)
                 .w(ICON_PILL)
                 .radius(k.radius.lg)
-                .fill(k.c.layer_01.alpha(0.55))
+                .fill(k.c.layer_01.alpha(s.look().surface_alpha(0.55)))
                 .center()
                 .child(
                     icon(summary.glyph, GLYPH)
@@ -794,6 +798,7 @@ fn permission_control(
     }
     let open = s.menu == Some(OpenMenu::Mode);
     let trigger = pill_button(
+        s,
         k,
         "mode-pill",
         Face::Glyph(summary.glyph),
@@ -863,7 +868,7 @@ fn branch_control(s: &UiState, c: &Controls, k: &Kit, _layer: &mut Vec<El>, f: F
             .h(32.0)
             .px(12.0)
             .radius(k.radius.lg)
-            .fill(k.c.layer_01.alpha(0.55))
+            .fill(k.c.layer_01.alpha(s.look().surface_alpha(0.55)))
             .child(icon(&super::icons::BRANCH, GLYPH).color(k.c.icon_muted))
             .child(text(display).font(k.ty.small).color(k.c.text_muted))
     } else {
@@ -890,7 +895,7 @@ fn branch_control(s: &UiState, c: &Controls, k: &Kit, _layer: &mut Vec<El>, f: F
             .px(12.0)
             .py(0.0)
             .radius(k.radius.lg)
-            .fill(k.c.layer_01.alpha(0.55))
+            .fill(k.c.layer_01.alpha(s.look().surface_alpha(0.55)))
             .border(0.0, k.c.bg_accent.alpha(0.0))
     };
     if let Some(pr) = c.git.as_ref().and_then(|g| g.pull_request.as_ref()) {
@@ -934,6 +939,7 @@ fn more_menu(s: &UiState, c: &Controls, k: &Kit, layer: &mut Vec<El>, f: Fold) -
     let open = s.menu == Some(OpenMenu::ComposerMore);
     let label = c.tr("More controls");
     let trigger = pill_button(
+        s,
         k,
         "composer-more-pill",
         Face::Glyph(&super::icons::MORE),
@@ -1027,7 +1033,7 @@ fn build(
         .shrink()
         .clip_soft(0.0);
     if !f.more_agent {
-        line = line.child(agent_chip(c, k));
+        line = line.child(agent_chip(s, c, k));
     }
     line = model_chips(s, c, catalog, k, layer, f, line);
     if !f.more_branch {

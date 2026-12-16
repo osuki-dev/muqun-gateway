@@ -33,7 +33,9 @@ pub(crate) const START_REF: &str = "start:";
 /// from outside refuses it.
 pub(crate) fn is_reserved_ref(value: &str) -> bool {
     let value = value.trim_start();
-    value.starts_with(RESERVED_REF) || value.starts_with(START_REF)
+    value.starts_with(RESERVED_REF)
+        || value.starts_with(START_REF)
+        || value.starts_with("native-prompt:")
 }
 
 /// The reference everything an effect creates for action `key` of run
