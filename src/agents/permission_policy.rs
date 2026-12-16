@@ -29,8 +29,12 @@ impl PermissionPolicy {
         if bypass.scope == super::auto_approve::BypassScope::Launch {
             return Ok(());
         }
-        if agent.auto_approve(asid).await? == Some(enabled) {
-            return Ok(());
+        match agent.auto_approve(asid).await {
+            Ok(None) => return Ok(()),
+            Ok(Some(current)) if current == enabled => return Ok(()),
+            Err(AgentError::Unsupported(_)) if enabled => return Ok(()),
+            Err(error) => return Err(error),
+            Ok(Some(_)) => {}
         }
         // Launch-only adapters cannot change a running process. The next idle
         // turn applies the preference; a follow-up must never kill that turn.
@@ -40,6 +44,10 @@ impl PermissionPolicy {
             return Ok(());
         }
         match agent.set_auto_approve(asid, enabled).await {
+            // A provider may support bypass generally but omit it from this
+            // session. Keep its native permission handling and allow ordinary
+            // chat; never fabricate approval or ignore a failed disable.
+            Err(AgentError::Unsupported(_)) if enabled => Ok(()),
             Err(AgentError::NotAvailable(message))
                 if matches!(agent.kind(), "grok" | "cursor" | "antigravity" | "fx")
                     && message.ends_with("is working; switch YOLO when it is idle") =>
@@ -107,6 +115,29 @@ mod tests {
             agent.deliveries.lock().unwrap().as_slice(),
             &[Some("steer".into()), Some("queue".into())]
         );
+    }
+
+    #[tokio::test]
+    async fn a_session_without_native_permission_control_still_receives_its_prompt() {
+        let agent = Arc::new(FakeAgent::new("claude"));
+        let prompts = PromptService::new(agent.clone());
+        prompts.permissions.set(true);
+        prompts
+            .send_prompt(
+                &AgentSessionId("native-permissions".into()),
+                "continue",
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(agent.prompts.lock().unwrap().len(), 1);
+        assert!(!agent
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call.starts_with("set_auto_approve:")));
     }
 
     #[tokio::test]
