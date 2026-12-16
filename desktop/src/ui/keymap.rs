@@ -2441,11 +2441,12 @@ mod tests {
         use rune::{Env, Key, Mods, Runtime};
         for plugin in ["mao", "sysinfo"] {
             let mut s = state();
+            s.cfg.plugins_disabled.retain(|id| id != plugin);
             let asid = s.selected.clone().unwrap();
             s.tiles = vec![
                 crate::ui::Tile::session(&asid),
-                crate::ui::Tile::session("two"),
-                crate::ui::Tile::session("three"),
+                crate::ui::Tile::session("s2"),
+                crate::ui::Tile::session("s3"),
             ];
             s.draft = rune::TextEdit::new("keep this draft");
             s.open_plugin_drawer(plugin);
@@ -2460,6 +2461,7 @@ mod tests {
                 .unwrap()
                 .rect;
             rt.pointer_move(rect[0] + rect[2] / 2.0, rect[1] + 80.0);
+            assert_eq!(rt.state.selected_dock_tab(), Some(plugin));
             let close = KeyEvent {
                 key: Key::Command('w'),
                 mods: Mods {
@@ -2470,7 +2472,8 @@ mod tests {
             };
             rt.key(close.clone());
             rt.frame(2.0);
-            assert!(!rt.state.right_open, "{plugin}");
+            assert_ne!(rt.state.selected_dock_tab(), Some(plugin));
+            assert!(!rt.state.dock_tabs.iter().any(|id| id == plugin));
             assert_eq!(rt.state.tiles.len(), 3);
             assert_eq!(rt.state.selected.as_deref(), Some(asid.as_str()));
             assert_eq!(rt.state.draft.text, "keep this draft");
@@ -2492,11 +2495,10 @@ mod tests {
                 !rt.state.dock_focused,
                 "{plugin}: main={main:?}, right={rect:?}"
             );
-            assert!(rt.state.right_open);
             rt.key(close);
             rt.frame(4.0);
             assert_eq!(rt.state.tiles.len(), 2);
-            assert_eq!(rt.state.selected.as_deref(), Some("two"));
+            assert_eq!(rt.state.selected.as_deref(), Some("s2"));
         }
     }
 
