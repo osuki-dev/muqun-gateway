@@ -196,11 +196,10 @@ pub(crate) async fn local(
             _ = refresh.tick() => { read = true; },
             event = events.recv() => match event {
                 Ok(TaskDomainEvent::Updated { task, .. }) => {
-                    // Completion can remove a row and uncover an older one.
-                    // Child changes can also add/remove completed ancestors.
+                    // Leaving a running state removes a row and uncovers an older one.
                     // Requery the authoritative projection rather than applying
                     // the page limit to an already truncated history snapshot.
-                    if task.state == crate::tasks::domain::TaskState::Done || task.parent_task_id.is_some() {
+                    if !matches!(task.state, crate::tasks::domain::TaskState::Queued | crate::tasks::domain::TaskState::Dispatching | crate::tasks::domain::TaskState::Working) {
                         read = true;
                         continue;
                     }

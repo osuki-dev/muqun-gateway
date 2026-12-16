@@ -1066,15 +1066,26 @@ async fn home_summary_is_sealed_bounded_and_does_not_replace_session_subscriptio
     assert_eq!(delta["tasks"][0]["title"], "t");
     assert!(delta["tasks"][0].get("goal").is_none());
     assert!(delta["tasks"][0].get("stdout_tail").is_none());
-    // Completion removes the Home row instead of retaining a Done result.
-    let mut completed = task_update(2);
-    if let TaskDomainEvent::Updated { task, .. } = &mut completed {
-        task.state = crate::tasks::domain::TaskState::Done;
+    // Non-running states all remove their Home row; resuming shows it again.
+    use crate::tasks::domain::TaskState;
+    for state in [
+        TaskState::Waiting,
+        TaskState::IdleUnconfirmed,
+        TaskState::Done,
+        TaskState::Failed,
+        TaskState::Cancelled,
+    ] {
+        let mut settled = task_update(2);
+        if let TaskDomainEvent::Updated { task, .. } = &mut settled {
+            task.state = state;
+        }
+        tasks.send(settled).unwrap();
+        let delta = app.recv(&mut client).await;
+        assert_eq!(delta["tasks"], json!([]));
+        assert_eq!(delta["removed"], json!(["task-1"]));
+        tasks.send(task_update(3)).unwrap();
+        assert_eq!(app.recv(&mut client).await["tasks"][0]["state"], "working");
     }
-    tasks.send(completed).unwrap();
-    let delta = app.recv(&mut client).await;
-    assert_eq!(delta["tasks"], json!([]));
-    assert_eq!(delta["removed"], json!(["task-1"]));
     app.send(&mut client, r#"{"t":"unsubscribe_home"}"#).await;
     runtime.publish_for_test(status_event("session", 1));
     // Worker shutdown may report source status, but never ends the session subscription.

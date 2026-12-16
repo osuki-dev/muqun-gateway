@@ -1,6 +1,7 @@
 # Gateway preview
 
-- Home task summaries exclude successful tasks before applying the result limit and remove them as they finish. Completed ancestors remain while their descendants are unfinished; the Tasks history remains available. Compatible with existing Apps, with no migration or herdr-core change. Restart Gateway after installing.
+- Home Tasks shows only queued, starting, and running work. Waiting, paused, failed, cancelled, and completed tasks remain in Tasks history. Running children remain visible when a parent is hidden. Gateway filters before limiting the feed; App also handles older servers and cached rows. No native or dependency upgrade is required.
+
 
 - Desktop keeps Shepherd model settings behind compact, labeled gear icons in the Overview and task headers. Per-conversation settings expand beside their task, and scoped configuration requests use the correct Gateway route instead of reporting an unsupported upgrade. Restart Desktop after installing; no Gateway migration or herdr-core change is required.
 

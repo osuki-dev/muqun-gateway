@@ -184,12 +184,7 @@ impl TaskStore for SqliteTaskStore {
             let mut sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE 1=1");
             let mut args: Vec<String> = Vec::new();
             if filter.home {
-                sql.push_str(
-                    " AND (state != 'done' OR id IN (WITH RECURSIVE ancestors(id, parent_task_id) AS (\
-                     SELECT id, parent_task_id FROM tasks WHERE state NOT IN ('done', 'failed', 'cancelled') \
-                     UNION SELECT t.id, t.parent_task_id FROM tasks t JOIN ancestors a ON t.id = a.parent_task_id) \
-                     SELECT id FROM ancestors))",
-                );
+                sql.push_str(" AND state IN ('queued', 'dispatching', 'working')");
             }
             if let Some(owner) = &filter.created_by {
                 args.push(json_text(owner)?);
@@ -1637,7 +1632,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn home_filters_before_limit_and_retains_unfinished_descendant_ancestry() {
+    async fn home_filters_before_limit_and_keeps_running_children_of_hidden_parents() {
         let store = SqliteTaskStore::new(temp_store("home"));
         let mut open = task("device:phone");
         open.state = TaskState::Working;
@@ -1646,7 +1641,14 @@ mod tests {
         let mut completed = task("device:phone");
         completed.state = TaskState::Done;
         completed.updated_ms = 2;
-        for _ in 0..105 {
+        for i in 0..105 {
+            completed.state = [
+                TaskState::Done,
+                TaskState::Failed,
+                TaskState::Cancelled,
+                TaskState::Waiting,
+                TaskState::IdleUnconfirmed,
+            ][i % 5];
             completed.id = TaskId::new();
             store.insert(&completed).await.unwrap();
         }
@@ -1670,8 +1672,9 @@ mod tests {
             106
         );
 
-        // Even an already completed intermediate parent must not detach open work.
+        // Running descendants remain available even when their ancestors are hidden.
         let mut parent = completed.clone();
+        parent.state = TaskState::Done;
         parent.id = TaskId::new();
         parent.parent = Some(completed.id.clone());
         store.insert(&parent).await.unwrap();
@@ -1686,16 +1689,7 @@ mod tests {
             .into_iter()
             .map(|t| t.id)
             .collect();
-        assert_eq!(
-            ids,
-            [
-                open.id.clone(),
-                completed.id.clone(),
-                parent.id.clone(),
-                child.id.clone()
-            ]
-            .into()
-        );
+        assert_eq!(ids, [open.id.clone(), child.id.clone()].into());
         store
             .transition(&child.id, change(TaskState::Done))
             .await

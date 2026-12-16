@@ -2568,8 +2568,7 @@ impl TaskService {
         self.present_all(&tasks).await
     }
 
-    /// Home's bounded feed, filtered in the store before the limit. Completed
-    /// ancestors remain while a descendant needs attention; history is untouched.
+    /// Home's running-task feed, filtered before the limit; history is untouched.
     pub(crate) async fn list_home(&self, limit: usize) -> anyhow::Result<Vec<TaskView>> {
         let tasks = self
             .store

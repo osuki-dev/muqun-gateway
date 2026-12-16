@@ -337,7 +337,7 @@ pub(crate) struct TaskChange {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TaskFilter {
-    /// Home omits successful tasks, retaining ancestors of unfinished work.
+    /// Home includes only queued, dispatching and working tasks.
     /// Applied before the page limit; normal history queries remain unchanged.
     pub home: bool,
     pub created_by: Option<TaskPrincipal>,
