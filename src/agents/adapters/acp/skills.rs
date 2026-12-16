@@ -40,10 +40,12 @@ pub const CLAUDE: SkillLayout = SkillLayout {
     claude_config: true,
 };
 
-/// Cursor CLI (`src/utils/skill-path-utils.ts` of the 2026.10 build): its
-/// own directories and every other agent's it reads.
-pub const CURSOR: SkillLayout = SkillLayout {
+/// Grok Build (`grok`, unified with the former Cursor CLI): its own skill
+/// directories plus the cross-agent and legacy `.cursor` skill folders it reads.
+pub const GROK: SkillLayout = SkillLayout {
     containers: &[
+        ".grok/skills",
+        ".grok/managed-skills",
         ".cursor/skills",
         ".cursor/skills-cursor",
         ".claude/skills",
@@ -308,8 +310,8 @@ mod tests {
                 ][..],
             ),
             (
-                "cursor",
-                &CURSOR,
+                "grok",
+                &GROK,
                 &[
                     "alpha",
                     "declared",

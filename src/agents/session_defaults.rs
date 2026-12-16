@@ -148,7 +148,12 @@ async fn choices(db: &SqliteStore, agent_id: &str, folder: Option<String>) -> Ve
 /// session gets one only when it asks and its own live mode list offers it
 /// (ACP `create_session`), never as a remembered default: before a session
 /// exists, the list it will offer is unknown.
-pub(crate) const ELEVATING_MODES: [&str; 3] = ["bypassPermissions", "auto", "yolo"];
+pub(crate) const ELEVATING_MODES: [&str; 4] = [
+    "bypassPermissions",
+    "auto",
+    "yolo",
+    "https://agentclientprotocol.com/protocol/session-modes#autopilot",
+];
 
 /// The catalog's defaults with the remembered choice in front: this folder's
 /// last, then this computer's last, then what the agent itself reported. A
@@ -170,13 +175,15 @@ fn pick_defaults(remembered: &[Choice], catalog: &AgentCatalog) -> CatalogDefaul
             .models
             .iter()
             .find(|m| m.provider_id == choice.provider_id && m.id == choice.model_id)?;
-        let variant = choice.variant.as_ref().filter(|variant| {
-            model
-                .variants
-                .iter()
-                .flatten()
-                .any(|offered| &offered.id == *variant)
-        });
+        let variant = choice
+            .variant
+            .as_ref()
+            .filter(|variant| match model.variants.as_deref() {
+                Some(listed) if !listed.is_empty() => {
+                    listed.iter().any(|offered| &offered.id == *variant)
+                }
+                _ => true,
+            });
         Some(ModelRef {
             variant: variant.cloned(),
             ..choice.clone()
@@ -197,9 +204,17 @@ fn pick_defaults(remembered: &[Choice], catalog: &AgentCatalog) -> CatalogDefaul
     CatalogDefaults { model, mode }
 }
 
-/// What was last written to the catalog cache per agent, so an unchanged
-/// list is not written again on every catalog read.
-static WRITTEN: Mutex<Vec<(String, String, u64)>> = Mutex::new(Vec::new());
+struct WrittenCatalog {
+    agent_id: String,
+    version: String,
+    fingerprint: u64,
+    models: Vec<ModelInfo>,
+}
+
+/// What was last written to the catalog cache per agent, with its merged
+/// per-model variants so repeated reads of an unchanged live catalog still
+/// fill in cached effort tiers for non-selected models without rewriting SQLite.
+static WRITTEN: Mutex<Vec<WrittenCatalog>> = Mutex::new(Vec::new());
 
 fn fingerprint(version: &str, models: &str) -> u64 {
     use std::hash::{Hash as _, Hasher as _};
@@ -258,10 +273,10 @@ pub(crate) async fn with_cached_models(
     let print = fingerprint(&version, &models);
     {
         let written = WRITTEN.lock().unwrap();
-        if written
-            .iter()
-            .any(|(agent, _, known)| agent == agent_id && *known == print)
-        {
+        if let Some(entry) = written.iter().find(|entry| {
+            entry.agent_id == agent_id && entry.version == version && entry.fingerprint == print
+        }) {
+            catalog.models = merge_variants(std::mem::take(&mut catalog.models), &entry.models);
             return;
         }
     }
@@ -279,10 +294,19 @@ pub(crate) async fn with_cached_models(
                     |row| row.get(0),
                 )
                 .optional()?;
-            let earlier: Vec<ModelInfo> = earlier
+            let mut earlier: Vec<ModelInfo> = earlier
                 .and_then(|text| serde_json::from_str(&text).ok())
                 .unwrap_or_default();
-            let models = serde_json::to_string(&merge_variants(fresh, &earlier))?;
+            for variants in earlier
+                .iter_mut()
+                .filter_map(|model| model.variants.as_mut())
+            {
+                crate::agents::domain::order_efforts(variants, |variant| {
+                    variant.reasoning_effort.as_deref()
+                });
+            }
+            let merged = merge_variants(fresh, &earlier);
+            let models = serde_json::to_string(&merged)?;
             db.execute(
                 "INSERT INTO agent_catalog_cache(agent_id, version, models, updated_ms)
                  VALUES(?1, ?2, ?3, ?4) ON CONFLICT(agent_id) DO UPDATE SET
@@ -290,14 +314,20 @@ pub(crate) async fn with_cached_models(
                  updated_ms = excluded.updated_ms",
                 rusqlite::params![agent, stored_version, models, at],
             )?;
-            Ok(())
+            Ok(merged)
         })
         .await;
     match stored {
-        Ok(()) => {
+        Ok(merged) => {
+            catalog.models = merged.clone();
             let mut written = WRITTEN.lock().unwrap();
-            written.retain(|(agent, _, _)| agent != agent_id);
-            written.push((agent_id.to_owned(), version, print));
+            written.retain(|entry| entry.agent_id != agent_id);
+            written.push(WrittenCatalog {
+                agent_id: agent_id.to_owned(),
+                version,
+                fingerprint: print,
+                models: merged,
+            });
         }
         Err(error) => tracing::debug!("agent catalog not cached: {error:#}"),
     }
@@ -496,13 +526,18 @@ mod tests {
         let mut offered = catalog();
         offered.modes = serde_json::from_value(serde_json::json!([
             {"id": "default", "name": "Manual"}, {"id": "plan", "name": "Plan"},
-            {"id": "auto", "name": "Auto"}, {"id": "bypassPermissions", "name": "Bypass"}
+            {"id": "auto", "name": "Auto"}, {"id": "bypassPermissions", "name": "Bypass"},
+            {"id": "https://agentclientprotocol.com/protocol/session-modes#autopilot", "name": "Autopilot"}
         ]))
         .unwrap();
         offered.defaults.mode = Some("default".into());
         for (remembered, want) in [
             (vec!["bypassPermissions"], "default"),
             (vec!["auto"], "default"),
+            (
+                vec!["https://agentclientprotocol.com/protocol/session-modes#autopilot"],
+                "default",
+            ),
             // The folder's elevating choice is passed over for the computer's.
             (vec!["bypassPermissions", "plan"], "plan"),
             (vec!["plan"], "plan"),
@@ -577,6 +612,67 @@ mod tests {
         assert!(discovered
             .iter()
             .all(|model| model.reasoning_effort_tiers == ["low", "high"]));
+    }
+
+    #[tokio::test]
+    async fn live_catalog_merges_cached_variants_in_memory_and_preserves_unlisted_variant_default()
+    {
+        let db = store();
+        let agent = format!("claude-live-{}", uuid::Uuid::new_v4());
+        let listed = |selected: &str| -> AgentCatalog {
+            let tiers = serde_json::json!([
+                {"id": "low", "reasoning_effort": "low"},
+                {"id": "high", "reasoning_effort": "high"}
+            ]);
+            let make = |id: &str| {
+                let mut m = serde_json::json!({"id": id, "name": id, "provider_id": "p"});
+                if id == selected {
+                    m["variants"] = tiers.clone();
+                }
+                m
+            };
+            serde_json::from_value(serde_json::json!({
+                "models": [make("opus"), make("haiku")],
+                "modes": [],
+                "mcp": []
+            }))
+            .unwrap()
+        };
+
+        // Session 1 selects opus -> caches opus's variants.
+        let mut s1 = listed("opus");
+        with_cached_models(&db, &agent, Some("2.1".into()), &mut s1).await;
+
+        // Session 2 selects haiku -> in-memory catalog immediately keeps opus's variants too,
+        // and a repeated call with the identical fingerprint (`WRITTEN` hit) still merges them.
+        let mut s2_first = listed("haiku");
+        with_cached_models(&db, &agent, Some("2.1".into()), &mut s2_first).await;
+        assert_eq!(s2_first.models[0].variants.as_ref().map(Vec::len), Some(2));
+        assert_eq!(s2_first.models[1].variants.as_ref().map(Vec::len), Some(2));
+
+        let mut s2_repeat = listed("haiku");
+        with_cached_models(&db, &agent, Some("2.1".into()), &mut s2_repeat).await;
+        assert_eq!(s2_repeat.models[0].variants.as_ref().map(Vec::len), Some(2));
+        assert_eq!(s2_repeat.models[1].variants.as_ref().map(Vec::len), Some(2));
+
+        // `pick_defaults` preserves `choice.variant` when `model.variants` is `None` or empty,
+        // stripping only when `model.variants` is non-empty and omits `variant`.
+        let mut uncached = catalog();
+        uncached.models.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "empty-vars",
+                "name": "Empty",
+                "provider_id": "p",
+                "variants": []
+            }))
+            .unwrap(),
+        );
+        for id in ["fast", "empty-vars"] {
+            let picked = pick_defaults(&[(Some(model(id, Some("high"))), None)], &uncached);
+            assert_eq!(picked.model, Some(model(id, Some("high"))), "{id}");
+        }
+        let stripped = pick_defaults(&[(Some(model("deep", Some("max"))), None)], &uncached);
+        assert_eq!(stripped.model, Some(model("deep", None)));
     }
 
     /// Before a session, the default is what the adapter runs unasked, not

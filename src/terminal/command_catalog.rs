@@ -21,7 +21,7 @@ const CATALOGS: &[(&str, &[&str])] = &[
     ("droid", &["droid"]),
     ("kilo", &["kilo"]),
     ("qwen", &["qwen"]),
-    ("cursor", &["cursor"]),
+    ("grok", &["grok", "cursor"]),
     ("antigravity-cli", &["antigravity", "agy"]),
 ];
 

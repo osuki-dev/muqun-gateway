@@ -29,6 +29,8 @@ pub enum AgentDomainEvent {
     TimelineUpsert {
         asid: AgentSessionId,
         items: Vec<TimelineItem>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        groups: Vec<TimelineItem>,
         seq: u64,
     },
     #[serde(rename = "agent.timeline.removed")]

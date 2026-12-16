@@ -19,17 +19,32 @@ pub(crate) struct Migration {
 
 /// Every domain that keeps rows in the shared store registers here.
 pub(crate) const ALL_MIGRATIONS: &[Migration] = &[
+    crate::agents::drafts::MIGRATION,
+    crate::agents::message_images::registry::MIGRATION,
     crate::agents::adapters::codex::native_sessions::MIGRATION,
     crate::agents::adapters::codex::native_sessions::PRESENTATION_MIGRATION,
+    crate::agents::adapters::acp::session::LAUNCH_BYPASS_MIGRATION,
+    crate::agents::adapters::acp::session_models::MIGRATION,
     crate::agents::runtime::SESSION_ROUTES_MIGRATION,
     crate::connectivity::replay_store::MIGRATION,
     crate::tasks::store_sqlite::MIGRATION,
+    crate::orchestration::MIGRATION,
     crate::mcp::tokens::MIGRATION,
+    crate::mcp::session_tokens::MIGRATION,
     crate::fleet::peers::MIGRATION,
     crate::fleet::home_grants::MIGRATION,
     crate::terminal::history_sqlite::MIGRATION,
     super::t3_credentials::MIGRATION,
     crate::agents::session_defaults::MIGRATION,
+    crate::agents::preview_cache::MIGRATION,
+    crate::agents::child_usage::MIGRATION,
+    crate::agents::adapters::inbox::MIGRATION,
+    crate::tasks::attempts::MIGRATION,
+    crate::orchestration::kernel::store::MIGRATION,
+    crate::mcp::run_tokens::MIGRATION,
+    crate::orchestration::settings::SESSIONS_MIGRATION,
+    crate::orchestration::bots::store::MIGRATION,
+    crate::mcp::hub::auth::MIGRATION,
 ];
 
 type Boxed = Box<dyn Any + Send>;
@@ -41,6 +56,9 @@ pub(crate) struct SqliteStore {
     /// blocking the tokio worker thread that sent it.
     commands: Option<mpsc::Sender<(Job, Reply)>>,
     worker: Option<std::thread::JoinHandle<()>>,
+    /// A test store's file, removed once the store is closed.
+    #[cfg(test)]
+    scratch: Option<std::path::PathBuf>,
 }
 
 impl SqliteStore {
@@ -70,7 +88,19 @@ impl SqliteStore {
         Ok(Arc::new(SqliteStore {
             commands: Some(tx),
             worker: Some(worker),
+            #[cfg(test)]
+            scratch: None,
         }))
+    }
+
+    /// A store for one test: its files are removed when the last handle is
+    /// dropped, so a test run does not keep a store for every test it ran.
+    #[cfg(test)]
+    pub(crate) fn open_scratch(path: &Path, migrations: &[Migration]) -> Arc<SqliteStore> {
+        let store = Self::open(path, None, migrations).expect("the test store opens");
+        let mut store = Arc::into_inner(store).expect("a new store has one handle");
+        store.scratch = Some(path.to_path_buf());
+        Arc::new(store)
     }
 
     /// Run `job` on the store thread and wait for its result.
@@ -102,6 +132,14 @@ impl Drop for SqliteStore {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+        #[cfg(test)]
+        if let Some(path) = self.scratch.take() {
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let mut file = path.clone().into_os_string();
+                file.push(suffix);
+                let _ = std::fs::remove_file(file);
+            }
+        }
     }
 }
 
@@ -125,6 +163,10 @@ fn open_connection(path: &Path, key: Option<&DbKey>) -> anyhow::Result<Connectio
     connection.busy_timeout(std::time::Duration::from_secs(1))?;
     connection.pragma_update(None, "journal_mode", "WAL")?;
     connection.pragma_update(None, "synchronous", "FULL")?;
+    // Bound SQLite's page cache (4 MiB) and disable mmap so large FTS5/store
+    // files (hundreds of MB) do not inflate process RSS.
+    connection.pragma_update(None, "cache_size", -4096)?;
+    connection.pragma_update(None, "mmap_size", 0)?;
     super::lock_down_secret_file(path)?;
     Ok(connection)
 }

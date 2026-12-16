@@ -1,16 +1,28 @@
+[workspace]
+resolver = "2"
+members = [".", "desktop"]
+
 [package]
 name = "muqun-gateway"
 version = "0.14.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Token-protected mobile gateway for Herdr and tmux terminal workspaces."
+description = "Token-protected mobile gateway for terminal workspaces and agent sessions."
 repository = "https://github.com/osuki-dev/muqun-gateway"
 readme = "README.md"
-keywords = ["terminal", "gateway", "tmux", "herdr", "tailscale"]
+keywords = ["terminal", "gateway", "agents", "pty", "tailscale"]
 categories = ["command-line-utilities"]
 
+[lib]
+name = "muqun_gateway"
+path = "src/lib.rs"
+
+[[bin]]
+name = "muqun-gateway"
+path = "src/main.rs"
+
 [dependencies]
-anyhow = "1.0.103"
+anyhow = "1.0.105"
 aes-gcm = "0.11.1"
 async-stream = "0.3.6"
 axum = { version = "0.8.9", features = ["multipart", "http2", "ws"] }
@@ -18,16 +30,16 @@ axum = { version = "0.8.9", features = ["multipart", "http2", "ws"] }
 # so the compression features are actually on.
 tower-http = { version = "0.7.1", features = ["compression-gzip", "compression-br"] }
 base64 = "0.23.1"
-clap = { version = "4.6.2", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
 crossterm = "0.29.0"
 dirs = "7.0.0"
 # Concurrent backend discovery and bounded, ordered pane enrichment without
 # spawning one task per RPC.
-futures = { version = "0.3.32", default-features = false, features = ["std"] }
+futures = { version = "0.3.34", default-features = false, features = ["std"] }
 hkdf = "0.13.0"
 hmac = "0.13.0"
 http-body-util = "0.1.5"
-indexmap = { version = "2.14.2", features = ["serde"] }
+indexmap = { version = "2.15.0", features = ["serde"] }
 # Authorized original-preserving image derivatives; no all-format/rayon/native codecs.
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 libc = "0.2.191"
@@ -37,19 +49,20 @@ libc = "0.2.191"
 qrcode = { version = "0.14.1", default-features = false }
 # Reqwest 0.13 gates query/form serialization separately; OpenCode uses queries
 # and T3 pairing exchanges use form bodies. Rustls validates platform trust roots.
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "query", "form", "rustls", "stream"] }
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["raw_value"] }
-sha2 = "0.11.1"
-tokio = { version = "1.53.3", features = ["fs", "macros", "net", "process", "rt-multi-thread", "io-util", "signal", "sync", "time"] }
-tokio-stream = "0.1.18"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "query", "form", "rustls", "stream", "system-proxy"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
+sha2 = "0.11.3"
+tokio = { version = "1.54.2", features = ["fs", "macros", "net", "process", "rt-multi-thread", "io-util", "signal", "sync", "time"] }
+tokio-stream = "0.1.19"
 # Structured logs for the agent engine: the SSE reader, the event mapper and
 # the OpenCode client all run unattended, and `eprintln!` left every failure
 # there indistinguishable from an idle stream.
-tracing = "0.1.41"
-tracing-subscriber = { version = "0.3.20", default-features = false, features = ["ansi", "env-filter", "fmt", "smallvec", "std", "tracing-log"] }
-unicode-segmentation = "1.13.3"
-uuid = { version = "1.29.0", features = ["v4"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["ansi", "env-filter", "fmt", "smallvec", "std", "tracing-log"] }
+unicode-segmentation = "1.14.0"
+unicode-width = "0.2"
+uuid = { version = "1.29.3", features = ["v4"] }
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
 # `rustls-tls-webpki-roots`: a linked peer at an `https://` URL is followed
 # over `wss://` (`fleet::peer_client::TaskFeed`), with rustls and bundled
@@ -59,21 +72,49 @@ tokio-tungstenite = { version = "0.30.0", default-features = false, features = [
 # the socket task, its ping timer and every subscription together. Already in
 # the tree through reqwest, so this adds no compiled crate.
 tokio-util = "0.7.20"
-rmcp = { version = "3.7.0", features = ["server", "transport-streamable-http-server", "macros"] }
-rusqlite = { version = "0.41.0", features = ["bundled-sqlcipher-vendored-openssl"] }
+rmcp = { version = "3.13.0", features = ["server", "transport-streamable-http-server", "macros"] }
+tempfile = "3.27"
+rusqlite = { version = "0.42.0", features = ["bundled-sqlcipher-vendored-openssl"] }
 hex = "0.4"
 # `ServiceExt::oneshot`: `/mcp` drives a per-request rmcp service with it, and
 # tests drive a Router. Already in the tree through axum.
 tower = { version = "0.5", default-features = false, features = ["util"] }
-toml = "1.1.8"
+toml = "1.2.3"
+# Bounded metadata-only recognition of legacy Word/Excel/PowerPoint uploads.
+cfb = { version = "0.16.0", default-features = false }
+
+[build-dependencies]
+# build.rs verifies the pinned herdr-core archive (herdr-core.pin) it embeds.
+sha2 = "0.11.3"
 
 [dev-dependencies]
-tokio = { version = "1.53.3", features = ["test-util"] }
+tokio = { version = "1.54.2", features = ["test-util"] }
 
 [profile.release]
-# The gateway ships as a single prebuilt binary per platform. Thin LTO and one
+# Gateway and Desktop ship as prebuilt binaries per platform. Thin LTO and one
 # codegen unit trade a slower release build for a smaller, faster artifact;
 # stripping drops the symbol tables nothing needs at runtime.
+opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# The desktop terminal's emulator is Zig code built by libghostty-vt-sys; in a
+# dev build without this it compiles in Zig's Debug mode, several times slower
+# at parsing a flood of output. Release-fast it, debug builds stay debuggable.
+[profile.dev.package.libghostty-vt-sys]
+debug = false
+opt-level = 3
+
+# Optional local override (not required for CI): point at a sibling checkout
+# with `cargo --config 'patch."https://github.com/ryuhzk/rune".rune.path="../rune/crates/rune"'`
+# (and the matching rune-kit path) while iterating on Rune itself.
+
+# Rune platform patches, pinned with the UI framework.
+[patch.crates-io]
+wgpu = { git = "https://github.com/ryuhzk/rune", rev = "093db24d49c81a238b810bf23144e9493ed0a5a8" }
+wgpu-hal = { git = "https://github.com/ryuhzk/rune", rev = "093db24d49c81a238b810bf23144e9493ed0a5a8" }
+naga = { git = "https://github.com/ryuhzk/rune", rev = "093db24d49c81a238b810bf23144e9493ed0a5a8" }
+winit = { git = "https://github.com/ryuhzk/rune", rev = "093db24d49c81a238b810bf23144e9493ed0a5a8" }
+sctk-adwaita = { git = "https://github.com/ryuhzk/rune", rev = "093db24d49c81a238b810bf23144e9493ed0a5a8" }
+parley_engine = { git = "https://github.com/ryuhzk/rune", rev = "093db24d49c81a238b810bf23144e9493ed0a5a8" }

@@ -6,10 +6,10 @@
 //! - The agent's own session registry, where it keeps one (Claude Code's
 //!   `sessions/<pid>.json`: `busy` while a turn or background subagent runs).
 //!   Cursor and Antigravity keep none; for them this signal is absent.
-//! - The child's process tree: any process not already there before the
-//!   session's first prompt (a script, a background command, an MCP server
-//!   started later) is work. Those present then (the agent itself, its
-//!   configured MCP servers) are not.
+//! - The child's process tree: any process not already there at the child's
+//!   first output (a script, a background command, an MCP server started
+//!   later) is work. Those present then (the agent itself, its configured
+//!   MCP servers, even when they come up after the first prompt) are not.
 //! - The session's native store, where the agent's store shows each write
 //!   (Claude Code's transcript, Cursor's and Antigravity's session
 //!   databases): written within the window is work.

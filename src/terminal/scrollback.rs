@@ -4605,7 +4605,7 @@ mod tests {
             ),
             String::new(),
             "─".repeat(100),
-            "❯ 做好了没".to_owned(),
+            "❯ done yet".to_owned(),
             "─".repeat(100),
             "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents".to_owned(),
             String::new(),
@@ -4642,7 +4642,7 @@ mod tests {
         );
         // The status region is at the bottom, once: no frozen copy of it in
         // the middle of the transcript.
-        for marker in ["✻ Swirling", "❯ 做好了没", "⏵⏵ bypass", "● main"] {
+        for marker in ["✻ Swirling", "❯ done yet", "⏵⏵ bypass", "● main"] {
             let at: Vec<usize> = rows
                 .iter()
                 .enumerate()
@@ -4747,7 +4747,7 @@ mod tests {
                     rows.push(String::new());
                 }
                 rows.push("─".repeat(100));
-                rows.push("❯ 做好了没".to_owned());
+                rows.push("❯ done yet".to_owned());
                 rows.push("─".repeat(100));
                 rows.push("  ⏵⏵ bypass permissions on (shift+tab to cycle)".to_owned());
                 rows.push(String::new());

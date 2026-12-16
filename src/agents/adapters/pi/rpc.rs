@@ -96,7 +96,7 @@ pub struct PiCommandLine {
 }
 
 /// What one child is started for.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PiLaunch {
     /// Resume this session file; `None` lets Pi create a new session in `cwd`.
     pub session_file: Option<PathBuf>,
@@ -109,6 +109,19 @@ pub struct PiLaunch {
     /// extension, so user extensions cannot slow or break it; without a
     /// session file it also passes `--no-session` so no session is written.
     pub no_extensions: bool,
+}
+
+/// `env` holds credentials (`MUQUN_MCP_TOKEN`): only its names are shown.
+impl std::fmt::Debug for PiLaunch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PiLaunch")
+            .field("session_file", &self.session_file)
+            .field("session_id", &self.session_id)
+            .field("cwd", &self.cwd)
+            .field("env", &self.env.iter().map(|(k, _)| k).collect::<Vec<_>>())
+            .field("no_extensions", &self.no_extensions)
+            .finish()
+    }
 }
 
 impl PiLaunch {
@@ -411,8 +424,10 @@ impl PiChild {
             let shared = shared.clone();
             let alive = alive.clone();
             let kill = kill.clone();
+            let recorded = crate::platform::helpers::Recorded::new(child.id());
             tokio::spawn(async move {
                 let status = wait_owned_child(&mut child, &kill).await;
+                drop(recorded);
                 alive.store(false, Ordering::SeqCst);
                 tracing::debug!(?pid, ?status, "pi exited");
                 let _ = tokio::time::timeout(DRAIN_GRACE, reader).await;
@@ -1235,7 +1250,7 @@ for raw in sys.stdin.buffer:
             eprintln!("python3 missing; skipping");
             return None;
         }
-        let dir = std::env::temp_dir().join(format!("muqun-pi-rpc-{}", uuid::Uuid::new_v4()));
+        let dir = crate::test_state_dir().join(format!("muqun-pi-rpc-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let dir = std::fs::canonicalize(&dir).unwrap();
         let binary = dir.join("pi");

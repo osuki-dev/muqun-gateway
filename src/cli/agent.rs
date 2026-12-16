@@ -13,7 +13,7 @@ use clap::Subcommand;
 use crate::agents::adapters::deepseek::DeepseekEndpoint;
 use crate::agents::adapters::t3::{T3Credential, T3Endpoint};
 use crate::agents::runtime::{binary_version, resolve_binary, DEFAULT_T3_URL};
-use crate::agents::{AgentRuntime, DeepseekConfig, T3Config};
+use crate::agents::{DeepseekConfig, T3Config};
 use crate::discovery::{AgentAvailability, AgentDiscoveryInfo};
 use crate::platform::service::SERVICE_LABEL;
 use crate::{
@@ -62,6 +62,8 @@ pub(crate) enum AgentCommand {
 
 #[derive(Subcommand)]
 pub(crate) enum SetupAgent {
+    /// Explain opt-in GitHub Copilot CLI setup without starting it.
+    Copilot,
     /// Give the gateway a T3 Code credential and enable T3.
     T3 {
         /// T3 server URL; defaults to `t3.url`, then http://127.0.0.1:3773.
@@ -101,8 +103,9 @@ pub(crate) enum SetupAgent {
     Claude,
     /// Explain Antigravity ACP setup without starting a session or changing credentials.
     Antigravity,
-    /// Explain Cursor ACP setup without starting a session or changing credentials.
-    Cursor,
+    /// Explain Grok Build ACP setup without starting a session or changing credentials.
+    #[clap(alias = "cursor")]
+    Grok,
 }
 
 pub(crate) async fn run_agent_command(
@@ -122,6 +125,10 @@ pub(crate) async fn run_agent_command(
         AgentCommand::Hide { agent } => set_visibility(&agent, true)?,
         AgentCommand::Show { agent } => set_visibility(&agent, false)?,
         AgentCommand::Setup { agent } => match agent {
+            SetupAgent::Copilot => {
+                println!("GitHub Copilot CLI is opt-in. Install Copilot CLI and configure its authentication yourself, then set copilot.enabled=true in config.json. Gateway reuses the existing CLI configuration and starts a private `copilot --acp --stdio --no-auto-update` child only when an explicit session operation needs it.");
+                println!("copilot.binary may name an absolute executable. Discovery checks the installed version, not model authentication. Gateway does not install, sign in, grant permissions, change Copilot settings or restart itself. Copilot's saved permissions remain in effect; Plan is not a sandbox and Autopilot requires owner authorization.");
+            }
             SetupAgent::T3 {
                 url,
                 token,
@@ -170,9 +177,9 @@ pub(crate) async fn run_agent_command(
                 println!("Antigravity support is enabled by default when agy is installed on PATH. Install Antigravity's CLI and sign in with your Google account by running `agy` once in a terminal on this host. Gateway opens a private `agy acp` child only when a session is opened, created or prompted, and reuses that login; listing sessions reads Antigravity's own index and starts nothing.");
                 println!("Set antigravity.enabled=false to disable it; antigravity.binary may name an absolute agy executable. Gateway never edits Antigravity's settings; its muqun tools are passed to each session directly. This command does not start agy, install packages, log in or restart Gateway.");
             }
-            SetupAgent::Cursor => {
-                println!("Cursor support is enabled by default when Cursor's CLI (`agent`) is installed on PATH. Sign in once with `agent login` in a terminal on this host. Gateway opens a private `agent acp` child only when a session is opened, created or prompted, checks the login with `agent status` first and never starts a sign-in itself; listing sessions reads Cursor's own ACP session folder and starts nothing.");
-                println!("Set cursor.enabled=false to disable it; cursor.binary may name an absolute `agent` executable. Gateway never edits Cursor's settings; its muqun tools are passed to each session directly. Chats started in Cursor's terminal UI are a separate store that ACP cannot open, so they are not listed. This command does not start Cursor, install packages, log in or restart Gateway.");
+            SetupAgent::Grok => {
+                println!("Grok Build support is enabled by default when Grok Build's CLI (`grok`) is installed on PATH. Sign in once with `grok login` in a terminal on this host. Gateway opens a private `grok agent stdio` child only when a session is opened, created or prompted, checks the login with `grok whoami` first and never starts a sign-in itself; listing sessions reads Grok Build's local session store and starts nothing.");
+                println!("Set grok.enabled=false to disable it; grok.binary may name an absolute `grok` executable. Gateway never edits Grok Build's settings; its muqun tools are passed to each session directly. This command does not start Grok Build, install packages, log in or restart Gateway.");
             }
             SetupAgent::Qoder => {
                 println!("Qoder CLI support is enabled by default when qodercli is installed on PATH. Configure and sign in to Qoder CLI on this host yourself. Gateway opens a private `qodercli --acp` child per session; discovery alone does not verify model authentication.");
@@ -302,25 +309,16 @@ async fn running_gateway_discovery(config: &Config) -> Option<serde_json::Value>
 /// Probe the agents from this shell, the way the gateway would, with
 /// nothing attached.
 async fn local_probe(config: &Config) -> anyhow::Result<Vec<AgentDiscoveryInfo>> {
-    let runtime = if config.agent_runtime.enabled {
-        AgentRuntime::with_local_configs(
-            config.opencode.clone(),
-            config.deepseek.clone(),
-            config.t3.clone(),
-            crate::agents::runtime::LocalAgentConfigs {
-                codex: config.codex.clone(),
-                fx: config.fx.clone(),
-                qoder: config.qoder.clone(),
-                antigravity: config.antigravity.clone(),
-                cursor: config.cursor.clone(),
-                pi: config.pi.clone(),
-                claude: config.claude.clone(),
-            },
-            Some(state_dir()?),
-        )
+    let state_directory = if config.agent_runtime.enabled {
+        Some(state_dir()?)
     } else {
-        AgentRuntime::disabled()
+        None
     };
+    let runtime = crate::agents::compose::build_runtime(
+        crate::agents::compose::RuntimeSettings::from_config(config),
+        config.agent_runtime.enabled,
+        state_directory,
+    );
     // The uncached probe: `discover_agents` gives up after a few seconds
     // and would report everything offline while a catalog is still loading.
     let mut agents = runtime.probe_agents().await.agents;
@@ -560,11 +558,19 @@ pub(crate) fn next_step(id: &str, status: &AgentAvailability) -> Option<&'static
         (NotInstalled, "antigravity") => "install Antigravity's agy and sign in by running `agy` once in a terminal",
         (Unconfigured, "antigravity") => "check antigravity.binary in config.json",
         (Offline | Unsupported, "antigravity") => "check that `agy --version` runs on this host",
-        (Disabled, "cursor") => "set `cursor.enabled` to true in config.json",
-        (NotInstalled, "cursor") => "install Cursor's CLI (`agent`) and run `agent login` once in a terminal",
-        (Unconfigured, "cursor") => "check cursor.binary in config.json",
-        (Offline | Unsupported, "cursor") => "check that `agent --version` runs on this host",
+        (Disabled, "grok" | "cursor") => "set `grok.enabled` to true in config.json",
+        (NotInstalled, "grok" | "cursor") => {
+            "install Grok Build's CLI (`grok`) and run `grok login` once in a terminal"
+        }
+        (Unconfigured, "grok" | "cursor") => "check grok.binary in config.json",
+        (Offline | Unsupported, "grok" | "cursor") => {
+            "check that `grok --version` runs on this host"
+        }
         (Disabled, "qoder") => "set `qoder.enabled` to true in config.json",
+        (Disabled, "copilot") => "set `copilot.enabled` to true in config.json",
+        (NotInstalled, "copilot") => "install GitHub Copilot CLI yourself, or set copilot.binary to its existing executable",
+        (Unconfigured, "copilot") => "check copilot.binary in config.json; configure Copilot authentication on this host yourself",
+        (Offline | Unsupported, "copilot") => "check Copilot CLI ACP support; sign in on this host if needed; failed prompts are never retried automatically",
         (NotInstalled, "qoder") => "install Qoder CLI yourself, set qoder.binary, or disable qoder.enabled",
         (Unconfigured, "qoder") => "check qoder.binary and configure Qoder CLI authentication on this host yourself",
         (Offline | Unsupported, "qoder") => "check Qoder CLI ACP support; failed prompts are never automatically retried",
@@ -1015,6 +1021,7 @@ pub(crate) fn apply_config_edit(
     path: &Path,
     edit: impl FnOnce(&mut Config),
 ) -> anyhow::Result<Config> {
+    let _writer = crate::platform::store::acquire_config_lock(path)?;
     let mut config = load_config(Some(path.to_string_lossy().into_owned()))?;
     let before = config.clone();
     edit(&mut config);
@@ -1145,7 +1152,7 @@ mod tests {
             {"id": "codex", "name": "Codex", "status": "unknown", "enabled": true},
             {"id": "antigravity", "name": "Antigravity", "status": "unconfigured", "enabled": true},
             {"id": "deepseek", "name": "DeepSeek", "status": "disabled", "enabled": false},
-            {"id": "cursor", "name": "Cursor", "status": "not_installed", "enabled": true},
+            {"id": "grok", "name": "Grok Build", "status": "not_installed", "enabled": true},
             {"id": "claude", "name": "Claude Code", "status": "not_installed", "enabled": true, "reason": "Node.js 22 or newer not found"},
             {"id": "pi", "name": "Pi", "status": "reachable", "enabled": true, "visibility": "hidden"},
             {"id": "future", "status": "a_state_from_a_newer_gateway", "enabled": true}
@@ -1165,7 +1172,7 @@ mod tests {
                 "Antigravity  needs setup  -        check antigravity.binary in config.json",
                 "DeepSeek     off          -        muqun-gateway agent setup deepseek",
                 "Hidden in the App: Pi  (muqun-gateway agent show <agent>)",
-                "Not installed: Cursor, Claude Code  (--all for details)",
+                "Not installed: Grok Build, Claude Code  (--all for details)",
                 "(from the running gateway)",
             ]
         );
@@ -1177,7 +1184,7 @@ mod tests {
             true,
             true,
         );
-        assert!(all.contains("Cursor       not installed"));
+        assert!(all.contains("Grok Build   not installed"));
         assert!(all.contains("Node.js 22 or newer not found; install Claude Code"));
         assert!(all.ends_with("(gateway not running: probed locally, sign-in not checked)"));
     }

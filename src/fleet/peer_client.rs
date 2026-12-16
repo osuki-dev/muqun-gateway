@@ -117,9 +117,10 @@ fn require_protected_transport(base: &str, sealed: bool) -> Result<(), PeerError
     }
 }
 
-/// The most a peer's answer may weigh. A sealed page of 200 task views is
-/// well under it; anything larger is not a gateway answering.
-const MAX_ANSWER_BYTES: usize = 4 << 20;
+/// The most a peer's answer may weigh. A sealed 2 MiB `files.transfer` pull
+/// chunk expands to ~4.74 MiB after JSON + encrypted envelope framing; 8 MiB
+/// gives headroom while still rejecting runaway responses.
+const MAX_ANSWER_BYTES: usize = 8 << 20;
 /// The longest error code kept from a peer's refusal.
 const MAX_CODE_LEN: usize = 64;
 
@@ -602,15 +603,41 @@ impl PeerClient {
 
     /// `GET /api/tasks/{id}`.
     pub(crate) async fn read_task(&self, id: &str) -> Result<RemoteTask, PeerError> {
+        self.read_task_detail(id).await.map(|(task, _)| task)
+    }
+
+    /// `GET /api/tasks/{id}`, returning the task view and any live `stdout_tail`
+    /// the peer attached (e.g. a running resident command).
+    pub(crate) async fn read_task_detail(
+        &self,
+        id: &str,
+    ) -> Result<(RemoteTask, Option<String>), PeerError> {
         let path = format!("/api/tasks/{}", path_segment(id)?);
         let answer = self.json(Method::GET, &path, None).await?;
-        remote(answer["task"].clone())
+        let task = remote(answer["task"].clone())?;
+        let stdout_tail = answer["stdout_tail"].as_str().map(str::to_owned);
+        Ok((task, stdout_tail))
     }
 
     /// `POST /api/tasks/{id}/cancel`: the task as the cancel left it.
     pub(crate) async fn cancel_task(&self, id: &str) -> Result<RemoteTask, PeerError> {
         let path = format!("/api/tasks/{}/cancel", path_segment(id)?);
         remote(self.json(Method::POST, &path, Some(&json!({}))).await?)
+    }
+
+    /// `POST /api/tasks/{id}/send`: steer or resume a delegated peer session.
+    pub(crate) async fn send_task(
+        &self,
+        id: &str,
+        message: &str,
+        delivery: Option<&str>,
+    ) -> Result<RemoteTask, PeerError> {
+        let path = format!("/api/tasks/{}/send", path_segment(id)?);
+        let mut body = json!({ "message": message });
+        if let Some(d) = delivery {
+            body["delivery"] = json!(d);
+        }
+        remote(self.json(Method::POST, &path, Some(&body)).await?)
     }
 
     /// `GET /api/ws`, then `{"t":"subscribe_tasks"}`: answers once B has
@@ -809,13 +836,33 @@ pub(crate) struct RemoteTask {
     /// name once it has one, else its goal's first sentence.
     #[serde(default)]
     pub title: Option<String>,
+    /// The model its session runs over there, as that computer reports it.
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub binding: Option<RemoteBinding>,
+}
+
+/// What a task over there reports of its binding: its agent, if it has a
+/// session.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct RemoteBinding {
+    #[serde(default)]
+    pub agent_id: Option<String>,
+}
+
+impl RemoteTask {
+    /// The agent of its session over there, if it reports one.
+    pub(crate) fn agent_id(&self) -> Option<String> {
+        self.binding.as_ref()?.agent_id.clone()
+    }
 }
 
 /// What a peer's task socket says.
 #[derive(Debug)]
 pub(crate) enum FeedItem {
     /// One of B's tasks changed; this is it now.
-    Task(RemoteTask),
+    Task(Box<RemoteTask>),
     /// B dropped task frames for this socket: read the mirrored tasks again.
     Resync,
 }
@@ -875,7 +922,7 @@ impl TaskFeed {
             let frame = self.next_plaintext().await?;
             match frame["t"].as_str() {
                 Some("task") => match remote(frame["data"].clone()) {
-                    Ok(task) => return Some(FeedItem::Task(task)),
+                    Ok(task) => return Some(FeedItem::Task(Box::new(task))),
                     // A view this side cannot read: the follower's poll
                     // fetches it.
                     Err(_) => return Some(FeedItem::Resync),
@@ -1433,7 +1480,7 @@ mod tests {
     async fn a_peer_reads_cancels_and_follows_its_tasks_in_either_transport() {
         for version in [Some(1), Some(2), None] {
             let sealed = version.is_some();
-            let herdr = FakeHerdr::start(vec!["$ "], None);
+            let herdr = FakeHerdr::start(vec!["$ "]);
             let mut mini = named(output_state(&herdr), "srv-mini", "mini");
             let mut device = test_peer_device("coding-1", "peer-token");
             if sealed {
@@ -1665,7 +1712,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
 
-        let herdr = FakeHerdr::start(vec!["$ "], None);
+        let herdr = FakeHerdr::start(vec!["$ "]);
         let coding = named(output_state(&herdr), "srv-coding", "coding");
         let mini = named(output_state(&herdr), "srv-mini", "mini");
         let mut device = test_peer_device("coding-1", "peer-token");
@@ -1795,7 +1842,7 @@ mod tests {
             .capabilities()
             .await
             .is_err());
-        let herdr = FakeHerdr::start(vec!["$ "], None);
+        let herdr = FakeHerdr::start(vec!["$ "]);
         let state = output_state(&herdr);
         state.peers.store_for_test(peer.clone()).await;
         let checked = state.peers.checked(&state, peer.clone()).await.unwrap();
@@ -1862,7 +1909,7 @@ mod tests {
             manifest: None,
             unauthorized: false,
         };
-        let herdr = FakeHerdr::start(vec!["$ "], None);
+        let herdr = FakeHerdr::start(vec!["$ "]);
         let state = output_state(&herdr);
         state.peers.store_for_test(peer.clone()).await;
         let checked = state.peers.checked(&state, peer).await.unwrap();

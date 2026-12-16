@@ -192,6 +192,25 @@ pub(crate) async fn connect_history(
         Some(identity),
         Some(parent),
         read_limit,
+        false,
+    )
+    .await?;
+    Ok(client)
+}
+
+#[cfg(unix)]
+pub(crate) async fn connect_prediction_sampler(
+    identity: &SharedIdentity,
+    parent: tokio_util::sync::CancellationToken,
+) -> Result<Arc<CodexClient>, AgentError> {
+    identity.verify()?;
+    let (client, _events) = connect_verified_limited(
+        identity.home.clone(),
+        identity.socket.clone(),
+        Some(identity),
+        Some(parent),
+        super::client::MAX_SHARED_READ_FRAME_BYTES,
+        true,
     )
     .await?;
     Ok(client)
@@ -210,6 +229,7 @@ pub(crate) async fn connect_verified(
         expected,
         parent,
         super::client::MAX_SHARED_READ_FRAME_BYTES,
+        false,
     )
     .await
 }
@@ -221,6 +241,7 @@ async fn connect_verified_limited(
     expected: Option<&SharedIdentity>,
     parent: Option<tokio_util::sync::CancellationToken>,
     read_limit: usize,
+    prediction_only: bool,
 ) -> Result<Connection, AgentError> {
     use std::os::unix::fs::MetadataExt;
     let before = std::fs::metadata(&socket_path)
@@ -258,8 +279,16 @@ async fn connect_verified_limited(
             tokio_tungstenite::client_async_with_config("ws://localhost/rpc", stream, Some(config))
                 .await
                 .map_err(|_| unavailable("Codex daemon handshake failed"))?;
-        let (mut client, events) =
-            CodexClient::from_websocket_with_parent(socket, home, socket_path, parent, read_limit);
+        let (mut client, events) = if prediction_only {
+            CodexClient::from_websocket_prediction_sampler(
+                socket,
+                home,
+                socket_path,
+                parent.expect("prediction sampler has a parent token"),
+            )
+        } else {
+            CodexClient::from_websocket_with_parent(socket, home, socket_path, parent, read_limit)
+        };
         Arc::get_mut(&mut client)
             .expect("new client has one owner")
             .shared_identity = Some(identity);

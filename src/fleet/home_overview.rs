@@ -56,28 +56,16 @@ fn session_row(row: AgentSessionInfo) -> Value {
     result
 }
 
-fn pane_rows(panes: Vec<crate::backend::Pane>, agents: &[crate::backend::Agent]) -> Vec<Value> {
+/// One row per terminal. herdr-core runs no agents of its own, so no row
+/// has one; the fields stay for the clients that read them.
+fn pane_rows(panes: Vec<crate::backend::Pane>) -> Vec<Value> {
     panes.into_iter().map(|pane| {
-        let agent = agents.iter().find(|agent| agent.pane_id == pane.id);
-        let label = agent.and_then(|a| a.display_agent.as_ref().or(a.kind.as_ref()));
         let name = pane.label.as_deref().filter(|s| !s.trim().is_empty())
             .or(pane.terminal_title.as_deref().filter(|s| !s.trim().is_empty()))
-            .or(label.map(String::as_str)).unwrap_or(pane.id.as_str());
-        let status = match agent.map(|a| &a.status) {
-            Some(crate::backend::AgentStatus::Working | crate::backend::AgentStatus::Starting) => "working",
-            Some(crate::backend::AgentStatus::Idle) => "idle",
-            Some(crate::backend::AgentStatus::Blocked) => "blocked",
-            Some(crate::backend::AgentStatus::Completed) => "done",
-            _ => "unknown",
-        };
+            .unwrap_or(pane.id.as_str());
         let mut row = json!({"id":pane.id.as_str(), "paneId":pane.id.as_str(), "name":bounded(name),
-            "status":status, "hasAgent":agent.is_some()});
-        if let Some(agent) = agent {
-            if let Some(id) = &agent.instance_id { row["instanceId"] = json!(id); }
-            if let Some(pid) = agent.shell_pid { row["shellPid"] = json!(pid); }
-            if let Some(pending) = agent.pending_user_input { row["pendingUserInput"] = json!(pending); }
-            if let Some(label) = label { row["agentLabel"] = json!(bounded(label)); }
-        } else if let Some(cwd) = pane.cwd { row["cwd"] = json!(cwd); }
+            "status":"unknown", "hasAgent":false});
+        if let Some(cwd) = pane.cwd { row["cwd"] = json!(cwd); }
         row
     }).collect()
 }
@@ -99,6 +87,7 @@ async fn collect(state: &AppState) -> Value {
         return Value::Null;
     }
     let mut sessions = Vec::new();
+    let mut child_sessions = Vec::new();
     let mut unavailable_providers = Vec::new();
     let mut unavailable_workspaces = Vec::new();
     let results = futures::future::join_all(managers.iter().map(|manager| async {
@@ -110,10 +99,16 @@ async fn collect(state: &AppState) -> Value {
     }))
     .await;
     for (manager, result) in managers.iter().zip(results) {
-        let Ok(Ok(rows)) = result else {
+        let Ok(Ok(mut rows)) = result else {
             unavailable_providers.push(manager.agent().kind().to_owned());
             continue;
         };
+        crate::agents::routes::apply_session_parent_links(state, &mut rows).await;
+        child_sessions.extend(rows.iter().filter_map(|row| {
+            row.parent_id.as_ref().map(
+                |parent| json!({"asid": row.asid.0, "agentId": row.agent_id, "parentId": parent}),
+            )
+        }));
         for row in rows
             .into_iter()
             .filter(|row| !row.deleted && row.parent_id.is_none())
@@ -132,27 +127,24 @@ async fn collect(state: &AppState) -> Value {
     let mut workspaces = Vec::new();
     let results = futures::future::join_all(state.config.sessions.iter().map(|session| async {
         let backend = crate::terminal_backend(session);
-        tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(backend.list_panes(), crate::backend_agents(session))
-        })
-        .await
+        tokio::time::timeout(Duration::from_secs(5), backend.list_panes()).await
     }))
     .await;
     for (session, result) in state.config.sessions.iter().zip(results) {
-        let Ok((Ok(panes), Ok(agents))) = result else {
+        let Ok(Ok(panes)) = result else {
             unavailable_workspaces.push(session.id.clone());
             continue;
         };
-        if panes.len() > MAX_PANES || agents.len() > MAX_PANES {
+        if panes.len() > MAX_PANES {
             unavailable_workspaces.push(session.id.clone());
             continue;
         }
         workspaces.push(json!({
             "sessionId": session.id,
-            "agents": pane_rows(panes, &agents),
+            "agents": pane_rows(panes),
         }));
     }
-    json!({"workspaces": workspaces, "sessions": sessions, "unavailableProviders": unavailable_providers, "unavailableWorkspaces": unavailable_workspaces})
+    json!({"workspaces": workspaces, "sessions": sessions, "childSessions": child_sessions, "unavailableProviders": unavailable_providers, "unavailableWorkspaces": unavailable_workspaces})
 }
 
 /// Independent topic on the authenticated agent socket. Slow discovery never blocks tasks.
@@ -221,6 +213,26 @@ pub(crate) async fn local(
 mod tests {
     use super::*;
     use crate::test_support::{test_state, FakeAgent};
+
+    #[tokio::test]
+    async fn overview_excludes_bots_linked_by_gateway_after_provider_refresh() {
+        let state = test_state("admin", vec![]);
+        let agent = FakeAgent::new("opencode").with_sessions(&[("lead", 1), ("bot", 2)]);
+        state.agent_runtime.attach_for_test(agent.manager()).await;
+        crate::orchestration::record_session_parent(
+            &state.db,
+            "bot".into(),
+            "lead".into(),
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+        let overview = collect(&state).await;
+        assert_eq!(overview["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(overview["sessions"][0]["asid"], "lead");
+        assert_eq!(overview["childSessions"][0]["asid"], "bot");
+    }
 
     #[tokio::test]
     async fn a_failed_provider_does_not_discard_healthy_provider_sessions() {

@@ -24,7 +24,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -83,7 +82,11 @@ struct LiveSession {
     tokens: Option<TokensUsage>,
     cost: Option<f64>,
     context_usage: Option<SessionContextUsage>,
-    native_usage: bool,
+    /// Pi's own lifetime total at its last read (`get_session_stats`), and
+    /// the live message total then; live usage since moves it on.
+    native_usage: Option<(TokensUsage, TokensUsage)>,
+    /// The total of the messages this process streamed.
+    live_tokens: TokensUsage,
     compacting: bool,
     failed: bool,
     /// Bytes of the file already seen, so the tail read is cheap.
@@ -111,7 +114,8 @@ impl LiveSession {
             tokens: None,
             cost: None,
             context_usage: None,
-            native_usage: false,
+            native_usage: None,
+            live_tokens: TokensUsage::default(),
             compacting: false,
             failed: false,
             offset: 0,
@@ -177,52 +181,26 @@ impl Live {
         }) else {
             return Ok(Vec::new());
         };
-        let Ok(mut file) = sessions::open_regular(&path).await else {
+        let Ok(file) = sessions::open_regular(&path).await else {
             return Ok(Vec::new());
         };
-        if file.seek(std::io::SeekFrom::Start(offset)).await.is_err() {
-            return Ok(Vec::new());
-        }
-        let mut bytes = Vec::new();
-        if let Err(error) = file
-            .take((sessions::MAX_SESSION_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)
-            .await
-        {
-            tracing::debug!(%error, "pi session tail unreadable");
-            return Ok(Vec::new());
-        }
-        if bytes.len() > sessions::MAX_SESSION_BYTES {
-            return Err(AgentError::Protocol(
-                "pi session tail exceeds byte limit".into(),
-            ));
-        }
-        if bytes
-            .split(|b| *b == b'\n')
-            .any(|line| line.len() > super::rpc::MAX_LINE_BYTES)
-        {
-            return Err(AgentError::Protocol(
-                "pi session entry exceeds record limit".into(),
-            ));
-        }
-        let Some(end) = bytes.iter().rposition(|b| *b == b'\n') else {
-            return Ok(Vec::new());
-        };
+        let file = file.into_std().await;
+        let (end, messages) =
+            tokio::task::spawn_blocking(move || super::history::appended_messages(file, offset))
+                .await
+                .map_err(|e| AgentError::Protocol(e.to_string()))?
+                .map_err(|e| AgentError::Protocol(e.to_string()))?;
         if self.with(asid, |s| {
-            if s.generation != generation {
+            if s.generation != generation || s.offset != offset {
                 return false;
             }
-            s.offset = offset + end as u64 + 1;
+            s.offset = end;
             true
         }) != Some(true)
         {
             return Ok(Vec::new());
         }
-        Ok(bytes[..end]
-            .split(|b| *b == b'\n')
-            .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-            .filter(|entry| entry.get("type").and_then(Value::as_str) == Some("message"))
-            .collect())
+        Ok(messages)
     }
 }
 
@@ -233,6 +211,13 @@ pub struct PiDriver {
     /// The child environment: the Muqun MCP variables when MCP is on, and
     /// `MUQUN_PI_APPROVALS` for the bundled extension.
     env: Vec<(String, String)>,
+    /// Sessions started in this process with their own credential: asid →
+    /// their own Muqun MCP variables, given to every child started for them
+    /// ([`PiDriver::session_env`]); dropped when the session is deleted.
+    scoped: Mutex<HashMap<String, Vec<(String, String)>>>,
+    /// The gateway store, which remembers scoped sessions across restarts.
+    /// Without it no session can be started with its own credential.
+    db: std::sync::OnceLock<Arc<crate::platform::store::sqlite::SqliteStore>>,
     idle_timeout: Duration,
     live: Arc<Live>,
     /// One child per session: two writes racing to start one must not both.
@@ -244,6 +229,11 @@ pub struct PiDriver {
     probed: Mutex<Option<(Instant, bool)>>,
     failed: std::sync::atomic::AtomicBool,
     history: Mutex<HashMap<String, HistoryCursor>>,
+    indexed_files: super::history::Histories,
+    limits_cache: super::account_limits::LimitsCache,
+    limits_epoch: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    limits_test: Mutex<Option<super::account_limits::TestOverrides>>,
     stop: CancellationToken,
 }
 
@@ -280,6 +270,8 @@ impl PiDriver {
             store: store.clone(),
             host: Arc::new(PiHost::new()),
             env,
+            scoped: Mutex::new(HashMap::new()),
+            db: std::sync::OnceLock::new(),
             idle_timeout,
             live: Arc::new(Live {
                 events,
@@ -295,7 +287,22 @@ impl PiDriver {
             probed: Mutex::new(None),
             failed: std::sync::atomic::AtomicBool::new(false),
             history: Mutex::new(HashMap::new()),
+            indexed_files: Default::default(),
+            limits_cache: tokio::sync::Mutex::new(None),
+            limits_epoch: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            limits_test: Mutex::new(None),
             stop: CancellationToken::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_limits_test_overrides(
+        &self,
+        overrides: super::account_limits::TestOverrides,
+    ) {
+        if let Ok(mut guard) = self.limits_test.lock() {
+            *guard = Some(overrides);
         }
     }
 
@@ -314,6 +321,131 @@ impl PiDriver {
         !self.stop.is_cancelled() && !self.failed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    fn has_muqun_mcp(&self) -> bool {
+        carries_mcp(&self.env)
+    }
+
+    /// A new session; `own`: its own Muqun MCP variables in place of the
+    /// driver-wide ones, kept for every later child of it in this process.
+    async fn create_with(
+        &self,
+        directory: Option<&str>,
+        model: Option<&ModelRef>,
+        own: Option<Vec<(String, String)>>,
+    ) -> Result<AgentSessionInfo, AgentError> {
+        self.ensure_open()?;
+        let _one = self.spawn_lock.lock().await;
+        self.ensure_open()?;
+        self.reserve_slot(None)?;
+        let dir = directory
+            .map(|d| d.trim().trim_end_matches('/'))
+            .filter(|d| !d.is_empty())
+            .ok_or_else(|| AgentError::InvalidRequest("a directory is required".into()))?;
+        if !Path::new(dir).is_dir() {
+            return Err(AgentError::WorkspaceMissing(dir.to_string()));
+        }
+        let launch = match &own {
+            Some(own) => self.launch_with(with_mcp(&self.env, own), None, Path::new(dir)),
+            None => self.launch(None, None, Path::new(dir)).await,
+        };
+        let child = Arc::new(PiChild::spawn(&self.cmd, &launch).await?);
+        let setup = async {
+            if let Some(model) = model {
+                self.apply_model(&child, model).await?;
+            }
+            let state = child.request(json!({"type": "get_state"})).await?;
+            let id = state
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| AgentError::Protocol("pi get_state has no sessionId".into()))?
+                .to_string();
+            let file = state
+                .get("sessionFile")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
+            let model = model_from_state(&state);
+            Ok::<_, AgentError>((id, file, model))
+        };
+        let created = tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => Err(AgentError::NotAvailable("pi runtime stopped".into())),
+            result = setup => result,
+        };
+        let (id, file, effective_model) = match created {
+            Ok(created) => created,
+            Err(error) => {
+                // Nothing is written before the first message, so a
+                // failed setup leaves no session behind.
+                child.close().await;
+                return Err(error);
+            }
+        };
+        let asid = AgentSessionId(id.clone());
+        if let Err(error) = self.ensure_open() {
+            child.close().await;
+            return Err(error);
+        }
+        let mut session = LiveSession::new(&asid, file, dir.to_string(), 0);
+        session.provisional = true;
+        session.model = effective_model;
+        if let Some(own) = own {
+            self.scoped.lock().unwrap().insert(id.clone(), own);
+        }
+        self.adopt(&asid, child, session);
+        let info = self
+            .live_only_info(&id)
+            .ok_or_else(|| AgentError::SessionNotFound(id.clone()))?;
+        Ok(info)
+    }
+
+    /// Attach the gateway store, so a session started with its own
+    /// credential never gets the driver-wide one after a restart.
+    pub(crate) fn attach_store(&self, db: Arc<crate::platform::store::sqlite::SqliteStore>) {
+        let _ = self.db.set(db);
+    }
+
+    /// The child environment for session `asid` (`None`: a new ordinary
+    /// session). A session started with its own credential gets that; one
+    /// the store says is isolated, or any session when there is no store or
+    /// it cannot answer, gets no Muqun MCP variables; only other sessions get
+    /// the driver-wide ones.
+    async fn session_env(&self, asid: Option<&str>) -> Vec<(String, String)> {
+        let Some(id) = asid else {
+            return self.env.clone();
+        };
+        if let Some(own) = self.scoped.lock().unwrap().get(id) {
+            return with_mcp(&self.env, own);
+        }
+        if self.isolated(id).await {
+            return with_mcp(&self.env, &[]);
+        }
+        self.env.clone()
+    }
+
+    /// Whether session `id` may not hold the driver-wide credential.
+    async fn isolated(&self, id: &str) -> bool {
+        if self.scoped.lock().unwrap().contains_key(id) {
+            return true;
+        }
+        // Without the store nothing proves the session is an ordinary one.
+        let Some(db) = self.db.get() else {
+            tracing::warn!("no store to tell whether a pi session is isolated; giving it no tools");
+            return true;
+        };
+        let asid = id.to_owned();
+        match db
+            .call(move |c| crate::mcp::session_tokens::session_isolated(c, super::KIND, &asid))
+            .await
+        {
+            Ok(isolated) => isolated,
+            Err(error) => {
+                tracing::warn!(%error, "could not read whether a pi session is isolated; giving it no tools");
+                true
+            }
+        }
+    }
+
     fn ensure_open(&self) -> Result<(), AgentError> {
         if self.is_connected() {
             Ok(())
@@ -328,8 +460,12 @@ impl PiDriver {
         self.host.shutdown_all().await;
     }
 
-    pub(crate) fn has_native_usage(&self, session_id: &str) -> bool {
-        self.live.with(session_id, |s| s.native_usage) == Some(true)
+    /// The session's token total and cost as last folded (`apply`).
+    pub(crate) fn live_usage(
+        &self,
+        session_id: &str,
+    ) -> Option<(Option<TokensUsage>, Option<f64>)> {
+        self.live.with(session_id, |s| (s.tokens.clone(), s.cost))
     }
 
     /// A lost event may be an approval or terminal state. Stop the runtime
@@ -503,12 +639,27 @@ impl PiDriver {
         changes
     }
 
-    fn launch(&self, session_file: Option<PathBuf>, cwd: &Path) -> PiLaunch {
+    /// A child for session `asid` (`None`: a new ordinary session).
+    async fn launch(
+        &self,
+        asid: Option<&str>,
+        session_file: Option<PathBuf>,
+        cwd: &Path,
+    ) -> PiLaunch {
+        self.launch_with(self.session_env(asid).await, session_file, cwd)
+    }
+
+    fn launch_with(
+        &self,
+        env: Vec<(String, String)>,
+        session_file: Option<PathBuf>,
+        cwd: &Path,
+    ) -> PiLaunch {
         PiLaunch {
             session_file,
             session_id: None,
             cwd: cwd.to_path_buf(),
-            env: self.env.clone(),
+            env,
             no_extensions: false,
         }
     }
@@ -584,14 +735,12 @@ impl PiDriver {
         if !cwd.is_dir() {
             return Err(AgentError::WorkspaceMissing(file.cwd.clone()));
         }
-        let entries = self.store.read_entries(&file).await?;
-        let history_len = mapper::timeline_from_entries(&sessions::active_branch(&entries)).len();
-        let offset = tokio::fs::metadata(&file.path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
-        let child =
-            Arc::new(PiChild::spawn(&self.cmd, &self.launch(Some(file.path.clone()), &cwd)).await?);
+        let (_, index, offset) = self.indexed_files.open(&file.path).await?;
+        let history_len = index.len();
+        let launch = self
+            .launch(Some(session_id), Some(file.path.clone()), &cwd)
+            .await;
+        let child = Arc::new(PiChild::spawn(&self.cmd, &launch).await?);
         if let Err(error) = self.ensure_open() {
             child.close().await;
             return Err(error);
@@ -612,9 +761,7 @@ impl PiDriver {
         }
         let asid = AgentSessionId(file.id.clone());
         let mut session = LiveSession::new(&asid, Some(file.path.clone()), file.cwd, history_len);
-        session.folder = session
-            .folder
-            .with_history_usage(&sessions::active_branch(&entries));
+        session.folder = session.folder.with_history_usage(index.usage.clone());
         session.offset = offset;
         session.created_ms = file.created_ms;
         self.adopt(&asid, child.clone(), session);
@@ -641,7 +788,7 @@ impl PiDriver {
         if !Path::new(&cwd).is_dir() {
             return Err(AgentError::WorkspaceMissing(cwd));
         }
-        let mut launch = self.launch(None, Path::new(&cwd));
+        let mut launch = self.launch(Some(id), None, Path::new(&cwd)).await;
         launch.session_id = Some(id.into());
         let child = Arc::new(PiChild::spawn(&self.cmd, &launch).await?);
         let restored = async {
@@ -718,6 +865,38 @@ impl PiDriver {
             ));
         }
         Ok(())
+    }
+
+    async fn history_page(
+        &self,
+        session_id: &str,
+        limit: usize,
+        before: Option<String>,
+        retained: Option<String>,
+    ) -> Result<(Vec<TimelineItem>, Option<String>), AgentError> {
+        let (file, index) = match self.store.find(session_id).await {
+            Ok(file) => {
+                let (file, index, _) = self.indexed_files.open(&file.path).await?;
+                (Some(file), index)
+            }
+            Err(AgentError::SessionNotFound(_)) if self.live.status(session_id).is_some() => {
+                (None, Arc::default())
+            }
+            Err(error) => return Err(error),
+        };
+        let live = self
+            .live
+            .with(session_id, |s| {
+                s.rows.retain(|r| !index.contains(&r.id));
+                s.rows.clone()
+            })
+            .unwrap_or_default();
+        let retained = retained.filter(|id| index.contains(id) || live.iter().any(|r| r.id == *id));
+        let rows =
+            tokio::task::spawn_blocking(move || index.page(file, live, before.as_deref(), limit))
+                .await
+                .map_err(|e| AgentError::Protocol(e.to_string()))??;
+        Ok((rows, retained))
     }
 
     fn prepare_history<'a>(
@@ -821,7 +1000,10 @@ impl PiDriver {
                 s.tokens = info.tokens.clone();
                 s.cost = info.cost;
                 s.context_usage = info.context_usage.clone();
-                s.native_usage = stats.get("tokens").is_some();
+                s.native_usage = stats
+                    .get("tokens")
+                    .and(info.tokens.clone())
+                    .map(|native| (native, s.live_tokens.clone()));
             });
         }
     }
@@ -979,9 +1161,13 @@ fn apply(session: &mut LiveSession, change: &LiveChange) {
         LiveChange::PermissionResolved(id) => session.pending.retain(|p| &p.id != id),
         LiveChange::Title(title) => session.title = Some(title.clone()),
         LiveChange::Usage { tokens, cost, .. } => {
-            if !session.native_usage {
-                session.tokens = Some(tokens.clone());
-                session.cost = *cost;
+            session.live_tokens = tokens.clone();
+            match &session.native_usage {
+                Some((native, at)) => session.tokens = Some(native.moved_on(at, tokens)),
+                None => {
+                    session.tokens = Some(tokens.clone());
+                    session.cost = *cost;
+                }
             }
         }
         LiveChange::Compaction { status, .. } => {
@@ -1253,6 +1439,30 @@ impl AgentPort for PiDriver {
         true
     }
 
+    fn account_limits(
+        &self,
+    ) -> AgentFuture<'_, crate::agents::domain::account_limits::AccountLimits> {
+        let epoch = self.limits_epoch.load(std::sync::atomic::Ordering::Relaxed);
+        Box::pin(async move {
+            #[cfg(test)]
+            let overrides = self.limits_test.lock().ok().and_then(|g| g.clone());
+            Ok(super::account_limits::read_account_limits(
+                &self.env,
+                &self.limits_cache,
+                epoch,
+                &self.stop,
+                #[cfg(test)]
+                overrides.as_ref(),
+            )
+            .await)
+        })
+    }
+
+    fn invalidate_account_limits(&self) {
+        self.limits_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn skills_listed(&self) -> bool {
         self.skills_listed
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -1284,6 +1494,23 @@ impl AgentPort for PiDriver {
     fn slash_commands_listed(&self) -> bool {
         self.commands_listed
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn adds_mcp_servers(&self) -> bool {
+        self.has_muqun_mcp()
+    }
+
+    fn mcp_server_connected<'a>(
+        &'a self,
+        name: &'a str,
+        _directory: Option<&'a str>,
+    ) -> AgentFuture<'a, bool> {
+        let connected = name == crate::mcp::hosts::SERVER_NAME && self.has_muqun_mcp();
+        Box::pin(async move { Ok(connected) })
+    }
+
+    fn takes_session_instructions(&self) -> bool {
+        false
     }
 
     /// Healthy while any child is alive: a failed probe makes the runtime
@@ -1384,66 +1611,47 @@ impl AgentPort for PiDriver {
         model: Option<&'a ModelRef>,
         _mode: Option<&'a str>,
     ) -> AgentFuture<'a, AgentSessionInfo> {
+        Box::pin(self.create_with(directory, model, None))
+    }
+
+    /// Each session runs in its own child, so its own credential goes into
+    /// that child's environment alone. Only with the store, which keeps such
+    /// a session from the driver-wide credential after a restart.
+    fn scoped_session_credentials(&self) -> bool {
+        self.db.get().is_some()
+    }
+
+    fn create_scoped_session<'a>(
+        &'a self,
+        directory: Option<&'a str>,
+        model: Option<&'a ModelRef>,
+        _mode: Option<&'a str>,
+        auto_approve: bool,
+        mcp_servers: &'a Value,
+    ) -> AgentFuture<'a, AgentSessionInfo> {
         Box::pin(async move {
-            self.ensure_open()?;
-            let _one = self.spawn_lock.lock().await;
-            self.ensure_open()?;
-            self.reserve_slot(None)?;
-            let dir = directory
-                .map(|d| d.trim().trim_end_matches('/'))
-                .filter(|d| !d.is_empty())
-                .ok_or_else(|| AgentError::InvalidRequest("a directory is required".into()))?;
-            if !Path::new(dir).is_dir() {
-                return Err(AgentError::WorkspaceMissing(dir.to_string()));
+            if !self.scoped_session_credentials() {
+                return Err(AgentError::Unsupported(
+                    "per-session MCP credentials".into(),
+                ));
             }
-            let child =
-                Arc::new(PiChild::spawn(&self.cmd, &self.launch(None, Path::new(dir))).await?);
-            let setup = async {
-                if let Some(model) = model {
-                    self.apply_model(&child, model).await?;
+            let own = scoped_env(mcp_servers)?;
+            let info = self.create_with(directory, model, Some(own)).await?;
+            if auto_approve {
+                if let Err(error) = self.set_auto_approve(&info.asid.0, true).await {
+                    tracing::warn!(%error, "could not turn on auto-approve for a scoped pi session");
                 }
-                let state = child.request(json!({"type": "get_state"})).await?;
-                let id = state
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty())
-                    .ok_or_else(|| AgentError::Protocol("pi get_state has no sessionId".into()))?
-                    .to_string();
-                let file = state
-                    .get("sessionFile")
-                    .and_then(Value::as_str)
-                    .map(PathBuf::from);
-                let model = model_from_state(&state);
-                Ok::<_, AgentError>((id, file, model))
-            };
-            let created = tokio::select! {
-                biased;
-                _ = self.stop.cancelled() => Err(AgentError::NotAvailable("pi runtime stopped".into())),
-                result = setup => result,
-            };
-            let (id, file, effective_model) = match created {
-                Ok(created) => created,
-                Err(error) => {
-                    // Nothing is written before the first message, so a
-                    // failed setup leaves no session behind.
-                    child.close().await;
-                    return Err(error);
-                }
-            };
-            let asid = AgentSessionId(id.clone());
-            if let Err(error) = self.ensure_open() {
-                child.close().await;
-                return Err(error);
             }
-            let mut session = LiveSession::new(&asid, file, dir.to_string(), 0);
-            session.provisional = true;
-            session.model = effective_model;
-            self.adopt(&asid, child, session);
-            let info = self
-                .live_only_info(&id)
-                .ok_or_else(|| AgentError::SessionNotFound(id.clone()))?;
             Ok(info)
         })
+    }
+
+    fn session_mcp_connected<'a>(
+        &'a self,
+        asid: &'a str,
+        _directory: Option<&'a str>,
+    ) -> AgentFuture<'a, bool> {
+        Box::pin(async move { Ok(carries_mcp(&self.session_env(Some(asid)).await)) })
     }
 
     fn get_session<'a>(&'a self, session_id: &'a str) -> AgentFuture<'a, AgentSessionInfo> {
@@ -1702,6 +1910,14 @@ impl AgentPort for PiDriver {
             if message_id.is_some() {
                 return Err(AgentError::Unsupported("fork at a message boundary".into()));
             }
+            // A fork of an isolated session would be a new session no task
+            // is bound to, and nothing durable could keep it from the
+            // driver-wide credential after a restart: refuse it.
+            if self.isolated(session_id).await {
+                return Err(AgentError::Unsupported(
+                    "forking a session that may not hold the shared credential".into(),
+                ));
+            }
             let _one = self.spawn_lock.lock().await;
             self.ensure_open()?;
             self.reserve_slot(None)?;
@@ -1739,32 +1955,7 @@ impl AgentPort for PiDriver {
         session_id: &'a str,
         limit: usize,
     ) -> AgentFuture<'a, Vec<TimelineItem>> {
-        Box::pin(async move {
-            let mut items = match self.store.find(session_id).await {
-                Ok(file) => {
-                    let entries = self.store.read_entries(&file).await?;
-                    mapper::timeline_from_entries(&sessions::active_branch(&entries))
-                }
-                Err(AgentError::SessionNotFound(_)) if self.live.status(session_id).is_some() => {
-                    Vec::new()
-                }
-                Err(error) => return Err(error),
-            };
-            // Rows the file already holds came from it; the rest are still
-            // streaming (or not yet re-keyed) and only the fold has them.
-            let live = self
-                .live
-                .with(session_id, |s| {
-                    s.rows
-                        .retain(|row| !items.iter().any(|item| item.id == row.id));
-                    s.rows.clone()
-                })
-                .unwrap_or_default();
-            items.extend(live);
-            items.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
-            let skip = items.len().saturating_sub(limit);
-            Ok(items.split_off(skip))
-        })
+        Box::pin(async move { Ok(self.history_page(session_id, limit, None, None).await?.0) })
     }
 
     fn prepare_timeline<'a>(
@@ -1779,14 +1970,8 @@ impl AgentPort for PiDriver {
                 .map_err(|_| AgentError::HistoryCursorLost)?
                 .get(session_id)
                 .cloned();
-            let mut items = self.get_timeline(session_id, usize::MAX).await?;
-            let retained = previous
-                .as_ref()
-                .and_then(|c| c.oldest.as_ref())
-                .filter(|id| items.iter().any(|r| &r.id == *id))
-                .cloned();
-            let start = items.len().saturating_sub(limit);
-            let tail = items.split_off(start);
+            let retained = previous.as_ref().and_then(|c| c.oldest.clone());
+            let (tail, retained) = self.history_page(session_id, limit, None, retained).await?;
             let oldest = retained.or_else(|| tail.first().map(|r| r.id.clone()));
             Ok(self.prepare_history(session_id, tail, previous, oldest))
         })
@@ -1805,17 +1990,12 @@ impl AgentPort for PiDriver {
                 .get(session_id)
                 .cloned()
                 .ok_or(AgentError::HistoryCursorLost)?;
-            let items = self.get_timeline(session_id, usize::MAX).await?;
-            let end = match &previous.oldest {
-                Some(id) => items
-                    .iter()
-                    .position(|r| &r.id == id)
-                    .ok_or(AgentError::HistoryCursorLost)?,
-                None if items.is_empty() => 0,
-                None => return Err(AgentError::HistoryCursorLost),
-            };
-            let start = end.saturating_sub(limit);
-            let page = items[start..end].to_vec();
+            let (page, _) = self
+                .history_page(session_id, limit, previous.oldest.clone(), None)
+                .await?;
+            if previous.oldest.is_none() && !page.is_empty() {
+                return Err(AgentError::HistoryCursorLost);
+            }
             let oldest = page
                 .first()
                 .map(|r| r.id.clone())
@@ -1852,12 +2032,16 @@ impl AgentPort for PiDriver {
             if let Ok(mut cursors) = self.history.lock() {
                 cursors.remove(session_id);
             }
-            match self.store.find(session_id).await {
+            let deleted = match self.store.find(session_id).await {
                 Ok(file) => self.store.delete(&file).await,
                 // A fresh session never written to disk is gone with its child.
                 Err(AgentError::SessionNotFound(_)) if was_live => Ok(()),
                 Err(error) => Err(error),
+            };
+            if deleted.is_ok() {
+                self.scoped.lock().unwrap().remove(session_id);
             }
+            deleted
         })
     }
 
@@ -1902,6 +2086,72 @@ impl AgentPort for PiDriver {
     }
 }
 
+const MCP_URL: &str = "MUQUN_MCP_URL";
+const MCP_TOKEN: &str = "MUQUN_MCP_TOKEN";
+
+/// Whether `env` gives a child the Muqun MCP server.
+fn carries_mcp(env: &[(String, String)]) -> bool {
+    let set = |name: &str| env.iter().any(|(k, v)| k == name && !v.is_empty());
+    set(MCP_URL) && set(MCP_TOKEN)
+}
+
+/// `env` with its Muqun MCP variables replaced by `own`.
+fn with_mcp(env: &[(String, String)], own: &[(String, String)]) -> Vec<(String, String)> {
+    env.iter()
+        .filter(|(k, _)| k != MCP_URL && k != MCP_TOKEN)
+        .chain(own)
+        .cloned()
+        .collect()
+}
+
+/// The child variables for a session's own `mcpServers`: none for an empty
+/// list, else exactly one `muqun` server with a URL and a bearer
+/// `Authorization` header and nothing else, which the bundled extension
+/// registers. Errors never repeat a value.
+fn scoped_env(servers: &Value) -> Result<Vec<(String, String)>, AgentError> {
+    let invalid = |what: &str| AgentError::InvalidRequest(format!("mcpServers: {what}"));
+    let servers = servers
+        .as_array()
+        .ok_or_else(|| invalid("must be a list"))?;
+    let server = match servers.as_slice() {
+        [] => return Ok(Vec::new()),
+        [server] => server,
+        _ => return Err(invalid("pi takes only the muqun server")),
+    };
+    if server.get("name").and_then(Value::as_str) != Some(crate::mcp::hosts::SERVER_NAME) {
+        return Err(invalid("pi takes only the muqun server"));
+    }
+    let url = server
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+        .ok_or_else(|| invalid("the muqun server needs an http URL"))?;
+    let token = match server
+        .get("headers")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+    {
+        Some([header])
+            if header
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| name.eq_ignore_ascii_case("authorization")) =>
+        {
+            header
+                .get("value")
+                .and_then(Value::as_str)
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .filter(|token| !token.is_empty() && !token.chars().any(char::is_whitespace))
+        }
+        _ => None,
+    }
+    .ok_or_else(|| invalid("the muqun server needs exactly one bearer Authorization header"))?;
+    Ok(vec![
+        (MCP_URL.to_owned(), url.to_owned()),
+        (MCP_TOKEN.to_owned(), token.to_owned()),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1912,7 +2162,9 @@ mod tests {
 import json, os, sys, uuid
 if "--version" in sys.argv:
     sys.exit(1)
-sid = sys.argv[sys.argv.index("--session-id") + 1] if "--session-id" in sys.argv else str(uuid.uuid4())
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "spawns.jsonl"), "a") as log:
+    log.write(json.dumps({"url": os.environ.get("MUQUN_MCP_URL"), "token": os.environ.get("MUQUN_MCP_TOKEN")}) + "\n")
+sid =sys.argv[sys.argv.index("--session-id") + 1] if "--session-id" in sys.argv else str(uuid.uuid4())
 model = {"provider": "example", "id": "default"}
 level = "medium"
 session_file = os.path.join(os.environ.get("PI_CODING_AGENT_SESSION_DIR", os.getcwd()), "2026-10-14T06-51-18-225Z_" + sid + ".jsonl")
@@ -1960,6 +2212,16 @@ for raw in sys.stdin.buffer:
     /// A driver over the stand-in and a scratch directory, or `None` when
     /// the host has no python3.
     fn fake_driver(idle_timeout: Duration) -> Option<(PiDriver, PathBuf)> {
+        fake_driver_with(idle_timeout, Vec::new(), true)
+    }
+
+    /// [`fake_driver`] whose children get `env` (the Muqun MCP variables),
+    /// with the gateway store in its directory when `store`.
+    fn fake_driver_with(
+        idle_timeout: Duration,
+        env: Vec<(String, String)>,
+        store: bool,
+    ) -> Option<(PiDriver, PathBuf)> {
         let python = std::process::Command::new("python3")
             .arg("--version")
             .output();
@@ -1967,7 +2229,7 @@ for raw in sys.stdin.buffer:
             eprintln!("python3 missing; skipping");
             return None;
         }
-        let dir = std::env::temp_dir().join(format!("muqun-pi-driver-{}", uuid::Uuid::new_v4()));
+        let dir = crate::test_state_dir().join(format!("muqun-pi-driver-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(dir.join("sessions")).unwrap();
         let binary = dir.join("pi");
         std::fs::write(&binary, FAKE_PI).unwrap();
@@ -1978,11 +2240,227 @@ for raw in sys.stdin.buffer:
             binary,
             extension: dir.join("muqun-extension.js"),
         };
-        let store = SessionStore::new(dir.join("sessions"));
-        Some((
-            PiDriver::new(cmd, store, true, idle_timeout, Vec::new()),
-            dir,
-        ))
+        let sessions = SessionStore::new(dir.join("sessions"));
+        let driver = PiDriver::new(cmd, sessions, true, idle_timeout, env);
+        if store {
+            driver.attach_store(
+                crate::platform::store::sqlite::SqliteStore::open(
+                    &dir.join("store.sqlite3"),
+                    None,
+                    crate::platform::store::sqlite::ALL_MIGRATIONS,
+                )
+                .unwrap(),
+            );
+        }
+        Some((driver, dir))
+    }
+
+    fn shared_mcp() -> Vec<(String, String)> {
+        vec![
+            (MCP_URL.to_string(), "http://127.0.0.1:1/mcp".to_string()),
+            (MCP_TOKEN.to_string(), "shared".to_string()),
+        ]
+    }
+
+    /// The MCP credential each child the fake started got, in start order.
+    fn spawned_tokens(dir: &Path) -> Vec<Value> {
+        std::fs::read_to_string(dir.join("spawns.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["token"].clone())
+            .collect()
+    }
+
+    /// Without the store nothing proves a session it did not start is an
+    /// ordinary one: its child gets no shared credential.
+    #[tokio::test]
+    async fn without_a_store_an_unknown_session_gets_no_shared_credential() {
+        let Some((driver, dir)) = fake_driver_with(Duration::from_secs(600), shared_mcp(), false)
+        else {
+            return;
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        std::fs::write(
+            dir.join("sessions")
+                .join(format!("2026-10-14T06-51-18-225Z_{id}.jsonl")),
+            format!("{}\n", json!({"type":"session", "id":id, "cwd":dir})),
+        )
+        .unwrap();
+        driver.prepare_selected_session(&id).await.unwrap();
+        assert!(!driver.session_mcp_connected(&id, None).await.unwrap());
+        driver.host.shutdown_all().await;
+        assert_eq!(spawned_tokens(&dir), [Value::Null]);
+    }
+
+    /// A fork of a session that may not hold the shared credential would
+    /// lose that mark at the next restart, so it is refused.
+    #[tokio::test]
+    async fn a_session_with_its_own_credential_is_never_forked() {
+        let Some((driver, dir)) = fake_driver_with(Duration::from_secs(600), shared_mcp(), true)
+        else {
+            return;
+        };
+        let own = json!([{"name":"muqun","url":"http://127.0.0.1:1/mcp",
+                          "headers":[{"name":"Authorization","value":"Bearer t-1"}]}]);
+        let scoped = driver
+            .create_scoped_session(dir.to_str(), None, None, false, &own)
+            .await
+            .unwrap();
+        assert!(matches!(
+            driver.fork_session(&scoped.asid.0, None).await,
+            Err(AgentError::Unsupported(_))
+        ));
+        driver.host.shutdown_all().await;
+        assert_eq!(spawned_tokens(&dir), [json!("t-1")]);
+    }
+
+    /// The MCP credential each child was started with, in start order: a
+    /// session started with its own gets it again whenever its child starts
+    /// anew, an ordinary one gets the driver-wide one, and after a restart a
+    /// session the store says is scoped gets none rather than the shared.
+    #[tokio::test]
+    async fn a_scoped_session_carries_only_its_own_credential() {
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _capture = tracing::subscriber::set_default(subscriber);
+
+        let url = "http://127.0.0.1:1/mcp";
+        let shared = vec![
+            ("MUQUN_MCP_URL".to_string(), url.to_string()),
+            ("MUQUN_MCP_TOKEN".to_string(), "shared".to_string()),
+        ];
+        let Some((driver, dir)) = fake_driver_with(Duration::from_secs(600), shared.clone(), true)
+        else {
+            return;
+        };
+        let db = driver.db.get().unwrap().clone();
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let cwd = project.to_str().unwrap();
+        let own = json!([{"name":"muqun","url":url,
+                          "headers":[{"name":"Authorization","value":"Bearer t-1"}]}]);
+        let scoped = driver
+            .create_scoped_session(Some(cwd), None, None, false, &own)
+            .await
+            .unwrap();
+        let ordinary = driver.create_session(Some(cwd), None, None).await.unwrap();
+        // Both children retire; selecting each starts it anew.
+        reap_once(&driver.host, &driver.live, Duration::ZERO).await;
+        for info in [&scoped, &ordinary] {
+            assert!(driver.host.get(&info.asid.0).is_none());
+            driver.prepare_selected_session(&info.asid.0).await.unwrap();
+        }
+        assert!(driver
+            .session_mcp_connected(&scoped.asid.0, None)
+            .await
+            .unwrap());
+
+        // A restart: only the store remembers which session was scoped.
+        driver.host.shutdown_all().await;
+        for info in [&scoped, &ordinary] {
+            std::fs::write(
+                dir.join("sessions")
+                    .join(format!("2026-10-14T06-51-18-225Z_{}.jsonl", info.asid.0)),
+                format!(
+                    "{}\n",
+                    json!({"type":"session", "id":info.asid.0, "cwd":cwd})
+                ),
+            )
+            .unwrap();
+        }
+        let asid = scoped.asid.0.clone();
+        db.call(move |c| {
+            c.execute(
+                "INSERT INTO task_scoped_sessions(agent_id, asid, task_id, created_ms) \
+                 VALUES('pi', ?1, 't_x', 0)",
+                [&asid],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let restarted = PiDriver::new(
+            driver.cmd.clone(),
+            SessionStore::new(dir.join("sessions")),
+            true,
+            Duration::from_secs(600),
+            shared,
+        );
+        restarted.attach_store(db);
+        for info in [&scoped, &ordinary] {
+            restarted
+                .prepare_selected_session(&info.asid.0)
+                .await
+                .unwrap();
+        }
+        assert!(!restarted
+            .session_mcp_connected(&scoped.asid.0, None)
+            .await
+            .unwrap());
+        restarted.host.shutdown_all().await;
+
+        let spawns: Vec<Value> = std::fs::read_to_string(dir.join("spawns.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let shared = json!({"url":url,"token":"shared"});
+        let own = json!({"url":url,"token":"t-1"});
+        let none = json!({"url":null,"token":null});
+        assert_eq!(
+            spawns,
+            [
+                own.clone(),
+                shared.clone(),
+                own,
+                shared.clone(),
+                none,
+                shared
+            ]
+        );
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(!log.contains("t-1"));
+    }
+
+    /// After Pi's own lifetime total has been read, a running turn's usage
+    /// still moves it on: only what was spent since that read is added.
+    #[test]
+    fn a_running_turn_moves_the_native_total_on() {
+        let usage = |input, output, cache_read| TokensUsage {
+            input,
+            output,
+            reasoning: None,
+            cache_read: Some(cache_read),
+            cache_write: None,
+            subagents: None,
+        };
+        let mut session = LiveSession::new(&AgentSessionId::from("s"), None, "/".into(), 0);
+        let live = |tokens: TokensUsage| LiveChange::Usage {
+            tokens,
+            cost: None,
+            total_tokens: 0,
+        };
+        apply(&mut session, &live(usage(10, 1, 100)));
+        // Stats read now: the whole session so far, earlier runs included.
+        session.native_usage = Some((usage(5000, 700, 90000), session.live_tokens.clone()));
+        apply(&mut session, &live(usage(25, 4, 400)));
+        assert_eq!(session.tokens, Some(usage(5015, 703, 90300)));
     }
 
     /// Only known blank identities may retire before native persistence.
@@ -2063,7 +2541,7 @@ for raw in sys.stdin.buffer:
     async fn real_pi_idle_exit_and_same_id_context_resume() {
         use std::os::unix::fs::PermissionsExt;
         let root =
-            std::env::temp_dir().join(format!("muqun-pi-idle-live-{}", uuid::Uuid::new_v4()));
+            crate::test_state_dir().join(format!("muqun-pi-idle-live-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join("sessions")).unwrap();
         let extension = root.join("muqun-extension.js");
         std::fs::write(&extension, mapper::EXTENSION_SOURCE).unwrap();
@@ -2185,7 +2663,7 @@ for raw in sys.stdin.buffer:
                 ))
             })
             .collect();
-        let root = std::env::temp_dir().join(format!(
+        let root = crate::test_state_dir().join(format!(
             "muqun-pi-production-profile-{}",
             uuid::Uuid::new_v4()
         ));
@@ -2753,6 +3231,79 @@ for raw in sys.stdin.buffer:
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, "native-entry");
         driver.shutdown_and_wait().await;
+    }
+
+    #[tokio::test]
+    async fn oversized_native_records_preserve_branch_rows_tool_results_and_fork_payloads() {
+        use std::io::Write;
+        let Some((driver, dir)) = fake_driver(Duration::from_secs(60)) else {
+            return;
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        let path = dir
+            .join("sessions")
+            .join(format!("2026-10-14T06-51-18-225Z_{id}.jsonl"));
+        let stamp = "2026-10-14T06:51:18.225Z";
+        let image = "X".repeat(super::super::rpc::MAX_LINE_BYTES + 1024);
+        let rows = [
+            json!({"type":"session","id":id,"cwd":dir,"timestamp":stamp,"version":3}),
+            json!({"type":"message","id":"first","timestamp":stamp,"message":{"role":"user","timestamp":1,"content":[{"type":"text","text":"Please inspect"},{"type":"image","data":image,"mimeType":"image/png"}]}}),
+            json!({"type":"message","id":"other","parentId":"first","message":{"role":"user","timestamp":2,"content":"not on active branch"}}),
+            json!({"type":"message","id":"answer","parentId":"first","message":{"role":"assistant","timestamp":3,"content":[{"type":"text","text":"Reading"},{"type":"toolCall","id":"read-tool","name":"read","arguments":{"path":"demo.png"}}],"usage":{"input":20,"output":2,"totalTokens":22}}}),
+            json!({"type":"message","id":"entry","timestamp":stamp,"parentId":"answer","message":{"role":"toolResult","toolCallId":"read-tool","isError":false,"content":[{"type":"text","text":"Done"},{"type":"image","data":image,"mimeType":"image/png"}],"details":{"size":123}}}),
+        ];
+        let mut out = std::fs::File::create(&path).unwrap();
+        for row in &rows {
+            serde_json::to_writer(&mut out, row).unwrap();
+            writeln!(out).unwrap();
+        }
+        drop(out);
+        assert!(std::fs::metadata(&path).unwrap().len() > 16 * 1024 * 1024);
+        let mut latest = driver.prepare_timeline(&id, 1).await.unwrap();
+        assert_eq!(latest.items[0].id, "answer:1");
+        let crate::agents::domain::AgentPart::Tool(tool) = &latest.items[0].part else {
+            panic!("tool row missing")
+        };
+        assert_eq!(tool.id, "read-tool");
+        assert_eq!(tool.output, Some(json!("Done\n[Large Pi image omitted]")));
+        assert_eq!(tool.metadata, Some(json!({"size":123})));
+        assert_eq!(
+            tool.content.as_ref().unwrap()[1]["text"],
+            "[Large Pi image omitted]"
+        );
+        latest.commit.take().unwrap()().unwrap();
+        assert_eq!(
+            driver
+                .load_earlier_timeline(&id, 10)
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "answer:0"]
+        );
+        let source_digest = std::fs::read(&path).unwrap();
+        let cloned = driver.fork_session(&id, None).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), source_digest);
+        let clone = driver.store.find(&cloned.asid.0).await.unwrap();
+        let copy = std::fs::read_to_string(&clone.path).unwrap();
+        let copied: Vec<Value> = copy
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            copied[1]["message"]["content"][1]["data"].as_str().unwrap(),
+            image
+        );
+        assert_eq!(
+            copied[4]["message"]["content"][1]["data"].as_str().unwrap(),
+            image
+        );
+        assert_eq!(copied[0]["parentSession"], json!(path));
+        let lease = driver.child_for(&id).await.unwrap();
+        drop(lease);
+        driver.host.shutdown_all().await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

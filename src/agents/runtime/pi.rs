@@ -219,12 +219,14 @@ pub(super) fn pi_features(approvals: bool) -> crate::discovery::AgentFeatures {
         // Attachments arrive as host paths in the prompt text.
         attachments: true,
         attachments_by_path: true,
+        prompt_suggestions: false,
         extra: std::collections::BTreeMap::from([
             ("sessionPagination".into(), serde_json::json!(false)),
             ("timelineEarlier".into(), serde_json::json!(true)),
             ("sessionRename".into(), serde_json::json!(true)),
             ("sessionDelete".into(), serde_json::json!(true)),
             ("sessionFork".into(), serde_json::json!(true)),
+            ("accountLimits".into(), serde_json::json!(true)),
             ("savedPermissions".into(), serde_json::json!(false)),
         ]),
     }
@@ -314,6 +316,11 @@ impl AgentRuntime {
             Duration::from_secs(self.pi.config.idle_timeout_secs.max(1)),
             env,
         ));
+        // Before any session is created or resumed: without the store the
+        // driver gives no session it did not start the shared credential.
+        if let Some(db) = self.store() {
+            driver.attach_store(db);
+        }
         if !self.pi.enabled() {
             driver.shutdown_and_wait().await;
             if let (Some(wiring), Some((env, previous))) = (self.mcp.get(), &minted) {

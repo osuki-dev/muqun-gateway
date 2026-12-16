@@ -180,7 +180,6 @@ mod tests {
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = reqwest::Client::builder()
-            .no_proxy()
             .timeout(std::time::Duration::from_secs(2))
             .build()
             .unwrap();
@@ -248,7 +247,6 @@ mod tests {
         }));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = reqwest::Client::builder()
-            .no_proxy()
             .timeout(std::time::Duration::from_secs(2))
             .build()
             .unwrap();

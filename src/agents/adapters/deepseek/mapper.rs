@@ -71,6 +71,7 @@ pub fn map_session(raw: &Value) -> Option<AgentSessionInfo> {
             let cache_read = tu.get("cacheReadTokens").and_then(Value::as_u64);
             let cache_write = tu.get("cacheWriteTokens").and_then(Value::as_u64);
             TokensUsage {
+                subagents: None,
                 input: uncached + cache_read.unwrap_or(0),
                 output,
                 reasoning: None,
@@ -124,6 +125,7 @@ pub fn map_session(raw: &Value) -> Option<AgentSessionInfo> {
         fork: None,
         time_idle: None,
         time_viewed: None,
+        prompt_suggestion: None,
         deleted: false,
         updated_ms: updated_at,
     })
@@ -425,6 +427,7 @@ pub fn apply_tool_result(call: &mut ToolCall, result: &ToolResult, completed_ms:
         call.error = result.error.clone();
     }
     call.time.completed = Some(completed_ms);
+    crate::agents::message_images::tool_media::normalize_tool_call(call);
 }
 
 fn message_role(role: &str) -> TimelineRole {
@@ -537,6 +540,7 @@ fn map_content_blocks(
             attachments: None,
             image_assets: None,
             generation: None,
+            origin: None,
         });
     }
     items
@@ -623,6 +627,7 @@ pub fn map_record(event: &Value) -> Vec<TimelineItem> {
                 attachments: None,
                 image_assets: None,
                 generation: None,
+                origin: None,
             }]
         }
         _ => Vec::new(),
@@ -792,6 +797,7 @@ pub fn map_usage(usage: &Value) -> Option<TokensUsage> {
     }
     let cache_read = usage.get("cacheReadTokens").and_then(Value::as_u64);
     Some(TokensUsage {
+        subagents: None,
         input: input.unwrap_or(0) + cache_read.unwrap_or(0),
         output: output.unwrap_or(0),
         reasoning: usage.get("reasoningTokens").and_then(Value::as_u64),

@@ -1,5 +1,7 @@
 # Build output
 /target
+# herdr-core archives fetched by build.rs / scripts/fetch-herdr-core.sh
+/vendor/herdr-core/
 
 # The gateway's own secrets live in the config/state dirs, never the repo,
 # but ignore any that get symlinked or copied in during local testing.
@@ -26,3 +28,6 @@ id_ed25519
 
 # Subagent-driven-development scratch workspace
 .superpowers/
+
+# Local documentation and design drafts, kept out of the repository
+/docs/

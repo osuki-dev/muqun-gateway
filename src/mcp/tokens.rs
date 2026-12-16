@@ -48,6 +48,15 @@ pub(crate) enum TokenBinding {
     Task {
         task_id: String,
     },
+    /// One attempt at one task of an orchestration run (`mcp::run_tokens`).
+    /// `role` is a `kernel::types::Role` in its wire spelling.
+    Run {
+        run_id: String,
+        task_id: String,
+        attempt: u32,
+        role: String,
+        agent_id: String,
+    },
 }
 
 impl TokenBinding {
@@ -60,6 +69,24 @@ impl TokenBinding {
             Self::Agent { agent_id } => format!("agent:{agent_id}"),
             Self::Runtime { agent_id } => format!("runtime:{agent_id}"),
             Self::Task { task_id } => format!("task:{task_id}"),
+            // Every attempt of a run's Lead owns what the Lead created, so a
+            // Lead that takes over can read and steer its predecessor's
+            // tasks. Any other role owns what its own task created in the
+            // run: a key of its own, so revoking a task's task-session
+            // tokens (`task:{id}`) when the task ends never takes a Bot's
+            // run token, which lives as long as its attempt.
+            Self::Run {
+                run_id,
+                task_id,
+                role,
+                ..
+            } => {
+                if role == "lead" {
+                    format!("run:{run_id}")
+                } else {
+                    format!("run:{run_id}\u{1f}task:{task_id}")
+                }
+            }
         }
     }
 }
@@ -135,9 +162,7 @@ pub(crate) trait AssistantTokenStore: Send + Sync {
     fn resolve<'a>(&'a self, token: &'a str) -> TaskFuture<'a, Resolved>;
     /// Whether a live token was revoked.
     fn revoke<'a>(&'a self, token_id: &'a str) -> TaskFuture<'a, bool>;
-    /// How many live tokens for `binding` were revoked. Only tests revoke
-    /// by binding today.
-    #[cfg(test)]
+    /// How many live tokens for `binding` were revoked.
     fn revoke_binding<'a>(&'a self, binding: &'a TokenBinding) -> TaskFuture<'a, usize>;
     /// How many live tokens were revoked.
     fn revoke_all<'a>(&'a self) -> TaskFuture<'a, usize>;

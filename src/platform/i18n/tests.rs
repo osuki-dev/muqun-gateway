@@ -6,7 +6,7 @@ fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
     for (name, value) in pairs {
         headers.insert(
             axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
-            HeaderValue::from_str(value).unwrap(),
+            HeaderValue::from_bytes(value.as_bytes()).unwrap(),
         );
     }
     headers

@@ -133,6 +133,12 @@ pub(crate) enum TaskBinding {
         peer_server_id: String,
         remote_task_id: String,
         peer_name: String,
+        /// The agent and model the delegation asked for there, when it
+        /// named them: how this computer knows who works on it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
 }
 
@@ -331,6 +337,9 @@ pub(crate) struct TaskChange {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TaskFilter {
+    /// Home includes only queued, dispatching and working tasks.
+    /// Applied before the page limit; normal history queries remain unchanged.
+    pub home: bool,
     pub created_by: Option<TaskPrincipal>,
     pub states: Option<Vec<TaskState>>,
     /// `0` means the store's default page size.
@@ -348,6 +357,10 @@ pub(crate) struct TaskFilter {
     pub pane: Option<(String, String)>,
     /// Only mirrors of tasks on this peer (`TaskBinding::Peer`).
     pub peer: Option<String>,
+    /// Only mirrors of tasks on any peer.
+    pub any_peer: bool,
+    /// Only tasks updated at or after this time (ms).
+    pub updated_since: Option<u64>,
 }
 
 /// `text` cut to at most `max` bytes on a char boundary, keeping the end.
@@ -512,11 +525,31 @@ mod tests {
 /// The session a delegation was asked from, where its result is told once
 /// it ends (`tasks::notices`): an agent service's session, or the pane a
 /// terminal agent runs in.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum NoticeTarget {
     Session { agent_id: String, asid: String },
     Pane { session_id: String, pane_id: String },
+}
+
+/// An untold notice row waiting to wake a parent session or pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingNotice {
+    pub task: Task,
+    pub target: NoticeTarget,
+    pub barrier_group: Option<String>,
+}
+
+/// Maximum byte length of a `barrier_group` identifier.
+pub(crate) const MAX_BARRIER_GROUP_BYTES: usize = 128;
+
+/// Whether `group` is a valid parallel barrier group key: trimmed non-empty,
+/// at most [`MAX_BARRIER_GROUP_BYTES`] bytes, and free of control characters.
+pub(crate) fn valid_barrier_group(group: &str) -> bool {
+    let trimmed = group.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= MAX_BARRIER_GROUP_BYTES
+        && !trimmed.chars().any(char::is_control)
 }
 
 /// The states a parent is told about: the child ended, or stopped and needs
