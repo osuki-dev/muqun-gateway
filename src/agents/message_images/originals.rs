@@ -705,7 +705,9 @@ async fn original_response(
     {
         return Err(unavailable());
     }
-    let image = state.message_images.served(&id).ok_or_else(unavailable)?;
+    let image = super::registered_file(&state, &id)
+        .await
+        .ok_or_else(unavailable)?;
     let permit = ADMISSION
         .clone()
         .acquire_owned()

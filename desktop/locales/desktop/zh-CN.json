@@ -1653,5 +1653,6 @@
   "Use other draft": "使用另一份草稿",
   "Draft saved locally. Update Gateway to sync across devices.": "草稿已保存在本机，升级 Gateway 后可跨设备同步。",
   "Draft saved locally. Waiting to reconnect.": "草稿已保存在本机，连接后会同步。",
-  "Task update": "任务更新"
+  "Task update": "任务更新",
+  "Restore previous draft": "恢复上一个草稿"
 }

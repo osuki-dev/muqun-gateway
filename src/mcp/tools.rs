@@ -1888,7 +1888,10 @@ impl MuqunMcp {
         };
         let mut by = by;
         let mut caller = lineage::caller_session(&self.state, &self.session, &call).await;
-        let caller_parent_asid = lineage::caller_asid(&self.state, &self.session, &call).await;
+        let caller_parent_asid = match &caller {
+            Some(crate::tasks::domain::NoticeTarget::Session { asid, .. }) => Some(asid.clone()),
+            _ => lineage::caller_asid(&self.state, &self.session, &call).await,
+        };
         let run_caller = super::run_tokens::run_caller(&self.state, &self.session, &call).await;
         let parent_task_id = by.parent.as_ref().map(|t| t.0.clone());
         let (view, run_id) = if let Some(reuse_id) = reuse_task_id {
@@ -1918,6 +1921,18 @@ impl MuqunMcp {
                 None => None,
             }
             .filter(|running| !running.model_id.trim().is_empty());
+            match admission::continuation(&self.state, &prev.id, &agent_id, &asid, running.as_ref())
+                .await
+            {
+                Ok(Some(selected)) if request.model.is_none() => {
+                    request.model = selected.model;
+                    if request.variant.is_none() {
+                        request.variant = selected.variant;
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => return Ok(task_error(error)),
+            }
             // A value that cannot be read is never taken for an allowed one:
             // the probe carries one no pool entry matches.
             const UNREAD: &str = "\u{0}unread";
@@ -1934,8 +1949,8 @@ impl MuqunMcp {
             if request.agent_id.is_none() {
                 request.agent_id = Some(agent_id);
             }
-            // The warm session keeps its agent, model and variant: the run's
-            // pools only decide whether it may be reached, not what it runs.
+            // Readable settings supply today's selection; legacy runs without
+            // saved settings still have their actual session judged by admission.
             let model = match (&request.model, running) {
                 (Some(model), _) => model.clone(),
                 (None, Some(running)) if running.provider_id.is_empty() => running.model_id,
@@ -1982,6 +1997,10 @@ impl MuqunMcp {
                 }
                 Err(refusal) => return Ok(admission_refusal(&refusal.into_text())),
             };
+            // Admission may canonicalize the provider to the current pool.
+            // Apply that exact selection to the session, not just the probe.
+            request.model = probe.model.filter(|value| value != UNREAD);
+            request.variant = probe.variant.filter(|value| value != UNREAD);
             self.as_run_lead(
                 run_id.as_deref(),
                 caller_parent_asid.as_deref(),
@@ -4920,6 +4939,115 @@ for line in sys.stdin:
             assert!(error, "{body}");
             assert_eq!(body["error"], "bots_cannot_delegate", "{body}");
             assert_eq!(run_task_ids(&state, &run).await, vec![lead.0, bot.0]);
+        }
+
+        #[tokio::test]
+        async fn warm_bots_follow_current_provider_before_reuse_or_send() {
+            use crate::agents::domain::ModelRef;
+            use crate::orchestration::settings;
+            for (reuse, refused_switch, busy, in_run) in [
+                (true, false, false, true),
+                (true, true, false, true),
+                (false, false, false, true),
+                (false, true, false, true),
+                (false, false, true, true),
+                (true, false, false, false),
+                (false, false, true, false),
+            ] {
+                let state = test_state("admin", Vec::new());
+                let mut agent = FakeAgent::new("opencode").with_sessions(&[(ASID, 1)]);
+                if busy {
+                    agent.sessions[0].status = AgentSessionStatus::Busy;
+                }
+                agent.sessions[0].model = Some(ModelRef {
+                    provider_id: "opencode".into(),
+                    model_id: "old-model".into(),
+                    variant: Some("low".into()),
+                });
+                if refused_switch {
+                    agent.switch_error =
+                        Some(crate::agents::ports::agent::AgentError::NotAvailable(
+                            "switch refused".into(),
+                        ));
+                }
+                let switched = agent.switched_with.clone();
+                let prompts = agent.prompts.clone();
+                state.agent_runtime.attach_for_test(agent.manager()).await;
+                let lead = pane_task(&state, "%7").await;
+                if in_run {
+                    store_run(
+                        &state,
+                        Setup {
+                            lead_task: Some(&lead.0),
+                            lead_asid: None,
+                            agent_pool: vec![spec("opencode")],
+                            shepherd_pool: Vec::new(),
+                            reviewer: None,
+                            phase: "coding",
+                            frozen: false,
+                        },
+                    )
+                    .await;
+                }
+                let mcp = MuqunMcp::new(state.clone(), session("%7"));
+                let (error, _, first) = answer(mcp.tasks_delegate(Parameters(goal("first"))).await);
+                assert!(!error, "{first}");
+                let id = TaskId(first["task_id"].as_str().unwrap().into());
+                state
+                    .tasks
+                    .complete(&id, "first done", Outcome::Done)
+                    .await
+                    .unwrap();
+                settings::write(
+                    &state.db,
+                    settings::Patch {
+                        enabled: Some(true),
+                        agent_pool: Some(vec![ReviewerSpec {
+                            agent: "opencode".into(),
+                            model: Some("opencode-go/new-model".into()),
+                            variant: Some("max".into()),
+                            machine: None,
+                        }]),
+                        ..Default::default()
+                    },
+                    "owner",
+                )
+                .await
+                .unwrap();
+                let before = prompts.lock().unwrap().len();
+                let (error, _, body) = if reuse {
+                    answer(
+                        mcp.tasks_delegate(Parameters(DelegateArgs {
+                            reuse_task_id: Some(id.0),
+                            ..goal("second")
+                        }))
+                        .await,
+                    )
+                } else {
+                    answer(
+                        mcp.tasks_send(Parameters(SendArgs {
+                            task_id: id.0,
+                            message: "second".into(),
+                            delivery: None,
+                            barrier_group: None,
+                        }))
+                        .await,
+                    )
+                };
+                assert_eq!(error, refused_switch, "reuse={reuse}, busy={busy}: {body}");
+                assert_eq!(
+                    switched.lock().unwrap().last(),
+                    Some(&ModelRef {
+                        provider_id: "opencode-go".into(),
+                        model_id: "new-model".into(),
+                        variant: Some("max".into()),
+                    })
+                );
+                assert_eq!(
+                    prompts.lock().unwrap().len(),
+                    before + usize::from(!refused_switch)
+                );
+            }
         }
 
         #[tokio::test]

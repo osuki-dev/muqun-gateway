@@ -2686,6 +2686,48 @@ impl TaskService {
                 }
                 let manager = session_manager(state, agent_id, asid).await?;
                 let session_id = AgentSessionId(asid.clone());
+                if let Some(pool) =
+                    crate::orchestration::admission::continuation_pool(state, id, agent_id, asid)
+                        .await?
+                {
+                    let info = manager.sessions().get_session(asid).await?;
+                    if let Some(selected) = crate::orchestration::admission::select_continuation(
+                        &pool,
+                        info.model.as_ref(),
+                    ) {
+                        if let Some(model) = selected.model.as_deref() {
+                            let mut catalog =
+                                manager.sessions().get_catalog(task.cwd.as_deref()).await?;
+                            crate::agents::session_defaults::with_cached_models(
+                                &state.db,
+                                agent_id,
+                                manager.version(),
+                                &mut catalog,
+                            )
+                            .await;
+                            let target = if catalog.models.is_empty() {
+                                crate::agents::session_defaults::unlisted_model(
+                                    agent_id,
+                                    model,
+                                    selected.variant.as_deref(),
+                                )
+                            } else {
+                                resolve_model(&catalog.models, model, selected.variant.as_deref())
+                                    .ok_or_else(|| TaskError::UnknownModel(model.into()))?
+                                    .map_err(|(wanted, offered)| TaskError::UnknownVariant {
+                                        wanted,
+                                        offered,
+                                    })?
+                            };
+                            if info.model.as_ref() != Some(&target) {
+                                manager
+                                    .sessions()
+                                    .switch_model(&session_id, &target)
+                                    .await?;
+                            }
+                        }
+                    }
+                }
                 if matches!(
                     task.state,
                     TaskState::Queued
@@ -4391,6 +4433,15 @@ pub(super) fn resolve_model(
                 })
             })
     });
+    // A provider-qualified selection must not become another provider when
+    // the selected provider disappears. Vendor-prefixed native model IDs
+    // (which themselves contain a slash) remain valid unqualified IDs.
+    if id.contains('/')
+        && qualified.is_none()
+        && !models.iter().any(|model| model.id.eq_ignore_ascii_case(id))
+    {
+        return None;
+    }
     let found = qualified.or_else(|| {
         let bare = id.rsplit_once('/').map(|(_, b)| b);
         models
@@ -4715,6 +4766,12 @@ mod tests {
 
     fn model(provider_id: &str, id: &str) -> ModelInfo {
         serde_json::from_value(json!({ "id": id, "name": id, "provider_id": provider_id })).unwrap()
+    }
+
+    #[test]
+    fn a_missing_selected_provider_never_falls_back_to_paid_api() {
+        let models = [model("opencode", "deepseek-v4.1-flash")];
+        assert!(resolve_model(&models, "opencode-go/deepseek-v4.1-flash", Some("max")).is_none());
     }
 
     #[test]
@@ -5434,9 +5491,13 @@ mod tests {
     /// `agent` attached, and a Working delegation by `assistant("a")` bound
     /// to its session [`ASID`], recorded without going through `delegate`.
     async fn tracked(agent: FakeAgent) -> (AppState, TaskId) {
+        tracked_since(agent, None).await
+    }
+
+    async fn tracked_since(agent: FakeAgent, since: Option<u64>) -> (AppState, TaskId) {
         let state = test_state("admin", Vec::new());
         state.agent_runtime.attach_for_test(agent.manager()).await;
-        let now = now_ms();
+        let now = since.unwrap_or_else(now_ms);
         let id = state
             .tasks
             .insert_for_test(&Task {
@@ -6272,8 +6333,10 @@ mod tests {
             item.updated_ms = ms;
             item
         };
-        // Written after the task began.
-        let now = now_ms() + 10_000;
+        // Fix the task and reply timestamps relative to one another. Database
+        // setup under a busy test runner must not make this turn look stale.
+        let started = now_ms();
+        let now = started + 1_000;
         let rows = [
             (
                 "the page lags the stream",
@@ -6301,7 +6364,7 @@ mod tests {
             ),
         ];
         for (name, page, streamed, summary) in rows {
-            let (state, id) = tracked(finished_agent(page)).await;
+            let (state, id) = tracked_since(finished_agent(page), Some(started)).await;
             let manager = state
                 .agent_runtime
                 .manager_for_agent("opencode")

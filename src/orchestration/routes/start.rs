@@ -271,7 +271,7 @@ async fn start_run(
     }
     // In a session that already has messages its own agent leads, and the
     // run never moves to another one.
-    let mut keeps_session = false;
+    let mut keeps_session = request.asid.is_some();
     if picks_lead {
         let (lead, keeps) = pick_lead(&state, &request).await?;
         keeps_session = keeps;
@@ -315,9 +315,6 @@ async fn start_run(
         variant: request.variant.clone(),
         machine: request.machine.clone(),
     };
-    if !lead_in_pool(&state, &request.shepherd_pool, &primary_coder) {
-        return Err(lead_pool_mismatch());
-    }
     // Probe existing session timestamp for Sticky-Parent warm-cache affinity.
     let mut session_updated_ms: Option<u64> = None;
     let mut original_coder_title: Option<String> = None;
@@ -897,6 +894,21 @@ async fn route(state: &AppState, request: &Start, picks_lead: bool) -> ApiResult
             }
             return Ok(Routed::Requirement(run.id));
         }
+        // A session can still be working after its run has settled. Continue
+        // through the adapter's normal queue/steer path instead of attempting
+        // to start a second orchestration and rejecting the person's message.
+        if let Some(manager) = state.agent_runtime.manager_for_session(asid).await {
+            if let Ok(Ok(info)) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                manager.sessions().get_session(asid),
+            )
+            .await
+            {
+                if info.status != crate::agents::AgentSessionStatus::Idle {
+                    return Ok(Routed::Plain);
+                }
+            }
+        }
     }
     if classify(&request.goal) == Intake::Conversational {
         return Ok(Routed::Plain);
@@ -904,48 +916,8 @@ async fn route(state: &AppState, request: &Start, picks_lead: bool) -> ApiResult
     Ok(Routed::Run)
 }
 
-fn lead_pool_mismatch() -> (StatusCode, Json<Value>) {
-    api_error(StatusCode::CONFLICT, "lead_pool_mismatch",
-        "This session's agent, model or reasoning setting is outside the Shepherd pool. Select a configured Lead before enabling orchestration.")
-}
-
-/// A configured strong pool applies to explicit and reused Leads as well as
-/// automatically selected ones. Empty pools retain the legacy start contract.
-fn lead_in_pool(state: &AppState, pool: &[ReviewerSpec], lead: &ReviewerSpec) -> bool {
-    pool.is_empty()
-        || pool.iter().any(|spec| {
-            let model_matches = spec.model.as_deref().is_none_or(|configured| {
-                lead.model.as_deref().is_some_and(|actual| {
-                    if configured.contains('/') && actual.contains('/') {
-                        configured.eq_ignore_ascii_case(actual)
-                    } else {
-                        configured
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or(configured)
-                            .eq_ignore_ascii_case(actual.rsplit('/').next().unwrap_or(actual))
-                    }
-                })
-            });
-            let machine_matches = if is_self_machine(state, spec.machine.as_deref()) {
-                is_self_machine(state, lead.machine.as_deref())
-            } else {
-                spec.machine == lead.machine
-            };
-            spec.agent.eq_ignore_ascii_case(&lead.agent)
-                && model_matches
-                && machine_matches
-                && spec.variant.as_deref().is_none_or(|variant| {
-                    lead.variant
-                        .as_deref()
-                        .is_some_and(|actual| variant.eq_ignore_ascii_case(actual))
-                })
-        })
-}
-
-/// Existing conversations keep their session only if its actual agent, model
-/// and reasoning setting belong to the configured strong pool. Never silently
-/// move their conversation to a different provider or promote a coding Bot.
+/// Existing sessions keep the person's selected agent, model and reasoning.
+/// Pools supply automatic choices, not restrictions on a person's selection.
 async fn pick_lead(state: &AppState, request: &Start) -> ApiResult<(ReviewerSpec, bool)> {
     if let Some(asid) = request.asid.as_deref() {
         if let Some(manager) = state.agent_runtime.manager_for_session(asid).await {
@@ -970,20 +942,6 @@ async fn pick_lead(state: &AppState, request: &Start) -> ApiResult<(ReviewerSpec
                 variant: model.and_then(|model| model.variant),
                 machine: None,
             };
-            if !lead_in_pool(state, &request.shepherd_pool, &lead) {
-                return Err(lead_pool_mismatch());
-            }
-            // Unknown (an error or no answer in time) counts as having
-            // messages: never move on a guess.
-            let has_messages = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                manager.agent().get_timeline(asid, 1),
-            )
-            .await
-            .map_or(true, |read| read.map_or(true, |items| !items.is_empty()));
-            if !has_messages {
-                return Ok((lead, false));
-            }
             if check_candidate_quota(state, &lead, true).await.is_err() {
                 return Err(lead_unavailable());
             }
@@ -1026,9 +984,7 @@ async fn pick_lead(state: &AppState, request: &Start) -> ApiResult<(ReviewerSpec
                 machine: request.machine.clone(),
             }
         };
-        if lead_in_pool(state, &request.shepherd_pool, &preferred)
-            && check_candidate_quota(state, &preferred, true).await.is_ok()
-        {
+        if check_candidate_quota(state, &preferred, true).await.is_ok() {
             return Ok((preferred, false));
         }
     }

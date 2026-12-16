@@ -131,6 +131,7 @@ const QUERY_PREFIXES: &[&str] = &[
     "研究一下",
     "解释",
     "总结",
+    "汇总",
 ];
 
 /// More signs of a question anywhere in the text, which only `classify` reads.

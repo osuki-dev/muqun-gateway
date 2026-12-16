@@ -213,6 +213,94 @@ fn frozen(run: &Run) -> bool {
     )
 }
 
+/// Resolve a Bot continuation from today's pool before any new prompt is sent.
+/// Existing Lead sessions keep their identity. A removed agent cannot silently
+/// continue on its old provider; changing agent requires a new session.
+pub(crate) async fn continuation(
+    state: &AppState,
+    task: &TaskId,
+    agent: &str,
+    asid: &str,
+    running: Option<&crate::agents::domain::ModelRef>,
+) -> Result<Option<ReviewerSpec>, crate::tasks::service::TaskError> {
+    Ok(continuation_pool(state, task, agent, asid)
+        .await?
+        .and_then(|pool| select_continuation(&pool, running)))
+}
+
+pub(crate) async fn continuation_pool(
+    state: &AppState,
+    task: &TaskId,
+    agent: &str,
+    asid: &str,
+) -> Result<Option<Vec<ReviewerSpec>>, crate::tasks::service::TaskError> {
+    use crate::tasks::service::TaskError;
+    let current = super::settings::read(&state.db).await?;
+    if current.rev == 0 {
+        return Ok(None);
+    }
+    let run =
+        match state.tasks.run_of(task).await? {
+            Some(run_id) => Some(store::read(&state.db, run_id).await?.ok_or_else(|| {
+                TaskError::InvalidRequest("The Bot's run could not be read".into())
+            })?),
+            None => None,
+        };
+    if run
+        .as_ref()
+        .is_some_and(|run| is_lead(run, &task.0, Some(asid)))
+    {
+        return Ok(None);
+    }
+    let spec = state.tasks.spec_of(task).await?.unwrap_or_default();
+    let review = spec.purpose == WorkPurpose::Review
+        || run.as_ref().is_some_and(|run| {
+            run.state
+                .items
+                .iter()
+                .any(|item| item.task_id == task.0 && item.role == Role::Review)
+        });
+    let pool = if review || spec.tier == Some(Tier::Strong) {
+        &current.shepherd_pool
+    } else {
+        &current.agent_pool
+    };
+    let here = Here::of(state);
+    let available: Vec<ReviewerSpec> = pool
+        .iter()
+        .filter(|entry| {
+            entry.agent.eq_ignore_ascii_case(agent) && here.bound(entry).allows(false, None)
+        })
+        .cloned()
+        .collect();
+    if available.is_empty() {
+        return Err(TaskError::InvalidRequest(
+            "This Bot's agent is not in the current pool; delegate a new Bot using the current configuration. No message was sent".into(),
+        ));
+    }
+    Ok(Some(available))
+}
+
+pub(crate) fn select_continuation(
+    available: &[ReviewerSpec],
+    running: Option<&crate::agents::domain::ModelRef>,
+) -> Option<ReviewerSpec> {
+    let selected = available
+        .iter()
+        .find(|entry| {
+            running.is_some_and(|model| {
+                entry.model.as_deref().is_none_or(|id| {
+                    id.eq_ignore_ascii_case(&format!("{}/{}", model.provider_id, model.model_id))
+                }) && entry
+                    .variant
+                    .as_deref()
+                    .is_none_or(|variant| Some(variant) == model.variant.as_deref())
+            })
+        })
+        .or_else(|| available.first());
+    selected.cloned()
+}
+
 /// Admit a delegation: the run it belongs to (`None` when it belongs to
 /// none), or why it is refused -- one of [`RUN_CLOSED`], [`RUN_PAUSED`],
 /// [`BOTS_CANNOT_DELEGATE`], or a sentence naming the agents the run's pools
@@ -257,6 +345,34 @@ pub(crate) async fn admit(
                 "Review delegation requires an active Shepherd run and its configured strong pool"
                     .into(),
             )));
+        }
+        // A person can continue the Lead's conversation after a run ends.
+        // Its next delegation is ordinary work, but the saved Bot selection
+        // still applies; stale model arguments in its context are not settings.
+        let current = super::settings::read(&state.db).await.map_err(|_| {
+            Refusal::Pool(PoolRefusal::new(
+                PoolReason::Unplaced,
+                "Current Bot settings could not be read; no Bot was started".into(),
+            ))
+        })?;
+        if current.rev > 0 {
+            let here = Here::of(state);
+            let pool = if spec.tier == Some(Tier::Strong) {
+                &current.shepherd_pool
+            } else {
+                &current.agent_pool
+            };
+            if let Some(selected) = pool.iter().find(|entry| {
+                request
+                    .agent_id
+                    .as_deref()
+                    .is_none_or(|agent| agent.eq_ignore_ascii_case(&entry.agent))
+                    && here.bound(entry).allows(remote, request.machine.as_deref())
+            }) {
+                request.agent_id = Some(selected.agent.clone());
+                request.model = selected.model.clone();
+                request.variant = selected.variant.clone();
+            }
         }
         return Ok(None);
     };
@@ -1039,6 +1155,49 @@ mod admission_tests {
             variant: None,
             machine: None,
         }
+    }
+
+    #[tokio::test]
+    async fn ordinary_delegation_uses_saved_bot_selection_instead_of_stale_context() {
+        let state = crate::test_state("admin", vec![]);
+        let selected = ReviewerSpec {
+            variant: Some("max".into()),
+            ..opencode()
+        };
+        super::super::settings::write(
+            &state.db,
+            super::super::settings::Patch {
+                enabled: Some(true),
+                agent_pool: Some(vec![selected.clone()]),
+                ..Default::default()
+            },
+            "test",
+        )
+        .await
+        .unwrap();
+        let mut request = DelegateRequest {
+            goal: "navigation regression".into(),
+            agent_id: Some("opencode".into()),
+            model: Some("opencode/deepseek-v4.1-flash-fast".into()),
+            variant: Some("high".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::admit(
+                &state,
+                None,
+                None,
+                None,
+                &mut request,
+                &WorkSpec::default(),
+                false
+            )
+            .await
+            .unwrap(),
+            None
+        );
+        assert_eq!(request.model, selected.model);
+        assert_eq!(request.variant, selected.variant);
     }
 
     /// An empty server id or label never names this computer, and a label

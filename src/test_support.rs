@@ -1276,6 +1276,8 @@ pub(crate) struct FakeAgent {
     pub preparation_log: Option<PreparationLog>,
     /// The model each `create_session` was asked for.
     pub created_with: Arc<Mutex<Vec<Option<agents::domain::ModelRef>>>>,
+    pub switched_with: Arc<Mutex<Vec<agents::domain::ModelRef>>>,
+    pub switch_error: Option<agents::ports::agent::AgentError>,
     /// The text of every prompt sent.
     pub prompts: Arc<Mutex<Vec<String>>>,
     /// The attachments every prompt carried.
@@ -1411,6 +1413,8 @@ impl FakeAgent {
             calls: Arc::default(),
             preparation_log: None,
             created_with: Arc::default(),
+            switched_with: Arc::default(),
+            switch_error: None,
             prompts: Arc::default(),
             attached: Arc::default(),
             deliveries: Arc::default(),
@@ -1839,9 +1843,15 @@ impl agents::ports::agent::AgentPort for FakeAgent {
     fn switch_model<'a>(
         &'a self,
         _session_id: &'a str,
-        _model: &'a agents::domain::ModelRef,
+        model: &'a agents::domain::ModelRef,
     ) -> agents::ports::agent::AgentFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            self.switched_with.lock().unwrap().push(model.clone());
+            match &self.switch_error {
+                Some(error) => Err(error.clone()),
+                None => Ok(()),
+            }
+        })
     }
     fn switch_mode<'a>(
         &'a self,

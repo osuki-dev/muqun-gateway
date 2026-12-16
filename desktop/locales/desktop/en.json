@@ -1653,5 +1653,6 @@
   "Use other draft": "Use other draft",
   "Draft saved locally. Update Gateway to sync across devices.": "Draft saved locally. Update Gateway to sync across devices.",
   "Draft saved locally. Waiting to reconnect.": "Draft saved locally. Waiting to reconnect.",
-  "Task update": "Task update"
+  "Task update": "Task update",
+  "Restore previous draft": "Restore previous draft"
 }

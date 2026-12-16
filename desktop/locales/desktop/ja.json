@@ -1653,5 +1653,6 @@
   "Use other draft": "別の下書きを使用",
   "Draft saved locally. Update Gateway to sync across devices.": "下書きはこの端末に保存済みです。端末間の同期には Gateway を更新してください。",
   "Draft saved locally. Waiting to reconnect.": "下書きはこの端末に保存済みです。接続すると同期します。",
-  "Task update": "タスク更新"
+  "Task update": "タスク更新",
+  "Restore previous draft": "前の下書きを復元"
 }

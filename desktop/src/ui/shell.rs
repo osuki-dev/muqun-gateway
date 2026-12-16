@@ -183,7 +183,21 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
             }
         }
     };
-    let mut main = col().key("main").w_full().h_full().min_h(0.0);
+    let mut main = col()
+        .key("main")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .on_any_press(|s: &mut UiState, _, p, _| {
+            if p.x >= 0.0 && p.y >= 0.0 && p.x < p.w && p.y < p.h {
+                s.dock_focused = false;
+            }
+        })
+        .on_hover_change(|s: &mut UiState, inside, _| {
+            if inside {
+                s.dock_focused = false;
+            }
+        });
     // Only single-session mode stays inside `y = TOOLBAR_HEIGHT..window_h`.
     // Every other mode lifts by `-TOOLBAR_HEIGHT` to `y = 0` and clips its own
     // full-height bounds; clipping `"main"` there would slice off the top
@@ -617,6 +631,16 @@ fn right_panel(
     }
     col()
         .key("right-frame")
+        .on_any_press(|s: &mut UiState, _, p, _| {
+            if p.x >= 0.0 && p.y >= 0.0 && p.x < p.w && p.y < p.h {
+                s.dock_focused = true;
+            }
+        })
+        .on_hover_change(|s: &mut UiState, inside, _| {
+            if inside {
+                s.dock_focused = true;
+            }
+        })
         .w_full()
         .h_full()
         .pl(side_gap)
@@ -827,6 +851,13 @@ fn session_more(s: &UiState, k: &Kit, layer: &mut Vec<El>, asid: &str, busy: boo
     let (rename_id, delete_id, pin_id) = (asid.to_string(), asid.to_string(), asid.to_string());
     let (fork_id, compact_id) = (asid.to_string(), asid.to_string());
     let pinned = s.cfg.general.pinned.iter().any(|p| p == asid);
+    let draft_key = s.session_draft_key(asid);
+    let has_recovery = s
+        .cfg
+        .general
+        .shared_drafts
+        .get(&draft_key)
+        .is_some_and(|memory| memory.recovery.is_some());
     Menu::new("session-more")
         .trigger(
             super::icons::header_button(&super::icons::MORE, tr_ref(language, "More"))
@@ -883,6 +914,14 @@ fn session_more(s: &UiState, k: &Kit, layer: &mut Vec<El>, asid: &str, busy: boo
             }),
         )
         .separator()
+        .item(
+            MenuItem::new(tr(language, "Restore previous draft"))
+                .disabled(!has_recovery)
+                .on_select(move |s: &mut UiState| {
+                    s.menu = None;
+                    s.restore_shared_draft(&draft_key);
+                }),
+        )
         .item(
             MenuItem::new(tr(language, "Delete session"))
                 .danger(true)

@@ -1,5 +1,12 @@
 # Gateway preview
 
+- Continuing a conversation after its Shepherd run ends still uses the current saved Bot model and provider for new delegations and follow-ups. Restored live sessions are attributed by their exact tool calls; durable cross-agent children are included in child and descendant queries after restart.
+
+- Open registered report and attachment download links through the existing authenticated file viewer instead of interpreting Gateway API URLs as disk paths. Explicit handoffs are retained in the shared store across restarts; file availability and the original directory boundary are rechecked on every open. The bounded registry migrates automatically; no App upgrade is needed for these existing file endpoints.
+
+- Warm Bot reuse and follow-up messages now apply the current model pool before sending. Provider-qualified models never silently fall back to a different provider, and failed model switches stop delivery. Model changes use the agent's normal session switching, including follow-ups to busy Bots.
+- Home overview, root session lists, and conversation snapshots now apply Gateway-owned Bot parent links consistently. The overview includes bounded child identities so updated Apps can remove stale standalone Bot entries without deleting conversations. Restart Gateway after updating; no data migration or bundled herdr-core change is required.
+
 - Recognize attachment envelopes in custom Gateway data directories and reconcile user echoes when MCP discovery instructions precede uploads, preventing duplicate user messages and exposing attachment previews consistently.
 - Keep injected MCP discovery instructions out of user message display for both plain text and attachments, consistently across Desktop and App.
 
@@ -13,7 +20,7 @@
 
 - Task-result notifications preserve Markdown paragraphs, lists, and code blocks while removing terminal control sequences. An explicit presentation marker lets clients show them as folded task updates instead of messages written by the person. Batch counts describe newly delivered results, not overall completion.
 
-- Configured Lead pools now also validate explicitly selected and reused sessions, including model and reasoning choices. An out-of-pool conversation is refused before dispatch rather than silently using a coding Bot as Lead.
+- Shepherd pools supply automatic defaults without restricting a person’s selected Lead model or reasoning effort. Existing sessions keep their selected configuration. Follow-ups to a still-busy session use normal message delivery after its run has ended, and progress summaries are treated as conversation instead of new work.
 
 ## Incremental Bot results and review
 

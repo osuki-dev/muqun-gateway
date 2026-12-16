@@ -640,6 +640,8 @@ pub struct UiState {
     pub sidebar: PaneState,
     pub right: PaneState,
     pub right_open: bool,
+    /// The right drawer, rather than a session tile, owns pane shortcuts.
+    pub dock_focused: bool,
     /// Target session binding for the Git and Activity panels (follow focus or pinned).
     pub panel_target: PanelTarget,
     /// The open dropdown or row menu.
@@ -1046,6 +1048,7 @@ impl UiState {
                 .range(240.0, panes::UNBOUNDED)
                 .with_width(cfg.ui.right()),
             right_open: false,
+            dock_focused: false,
             panel_target: PanelTarget::FollowFocused,
             menu: None,
             sessions: Vec::new(),
@@ -4912,6 +4915,10 @@ impl UiState {
     /// Give tile `i` the keyboard: its session or window becomes active,
     /// and the old focused tile keeps its state in its slot.
     pub fn focus_tile(&mut self, i: usize) {
+        self.dock_focused = self
+            .tiles
+            .get(i)
+            .is_some_and(|tile| tile.dock_key.is_some());
         if i >= self.tiles.len() {
             self.mode = Mode::Session;
             composer::restore_attachments(self);
@@ -5774,6 +5781,18 @@ impl UiState {
                 TileContent::Empty => self.tiles.push(Tile::empty()),
             }
         }
+        // Opening a restored session persists the current split. Install the
+        // saved tree first, otherwise that write replaces it with a fresh spiral.
+        let mut layout = self.cfg.ui.tile_layout.clone();
+        for (index, key) in self.cfg.ui.tiles.iter().enumerate().rev() {
+            if !saved.contains(key) {
+                layout = layout.and_then(|tree| dwindle::remove(tree, index));
+            }
+        }
+        self.tile_tree = layout
+            .filter(|tree| tree.fits(self.tiles.len()))
+            .unwrap_or_else(|| dwindle::build(self.tiles.len(), self.tile_grid));
+        self.focus = 0;
         let session_tiles: Vec<(String, String)> = self
             .tiles
             .iter()
@@ -5792,12 +5811,6 @@ impl UiState {
                 if !(asid == first_asid && comp == first_comp) && !asid.starts_with("new-") {
                     self.send_open_tile(Some(&comp), &asid);
                 }
-            }
-        }
-        // The saved tiling, when every saved pane came back.
-        if let Some(layout) = self.cfg.ui.tile_layout.clone() {
-            if saved.len() == self.cfg.ui.tiles.len() && layout.fits(self.tiles.len()) {
-                self.tile_tree = layout;
             }
         }
         self.focus_tile(0);
@@ -8761,6 +8774,13 @@ mod tests {
         let mut s = super::UiState::new(tx);
         s.tiles_restored = false;
         s.cfg.ui.tiles = vec!["session:left".into(), "session:right".into()];
+        let saved_layout = crate::config::TileNode::Split {
+            across: false,
+            ratio: 0.31,
+            a: Box::new(crate::config::TileNode::Leaf(1)),
+            b: Box::new(crate::config::TileNode::Leaf(0)),
+        };
+        s.cfg.ui.tile_layout = Some(saved_layout.clone());
         s.sessions = ["left", "right"]
             .into_iter()
             .map(|id| {
@@ -8787,6 +8807,8 @@ mod tests {
                 .collect()
         );
         assert_eq!(s.selected.as_deref(), Some("left"));
+        assert_eq!(s.tile_layout(), saved_layout);
+        assert_eq!(s.cfg.ui.tile_layout, Some(saved_layout));
     }
     use super::*;
 

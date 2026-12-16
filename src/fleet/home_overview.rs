@@ -87,6 +87,7 @@ async fn collect(state: &AppState) -> Value {
         return Value::Null;
     }
     let mut sessions = Vec::new();
+    let mut child_sessions = Vec::new();
     let mut unavailable_providers = Vec::new();
     let mut unavailable_workspaces = Vec::new();
     let results = futures::future::join_all(managers.iter().map(|manager| async {
@@ -98,10 +99,16 @@ async fn collect(state: &AppState) -> Value {
     }))
     .await;
     for (manager, result) in managers.iter().zip(results) {
-        let Ok(Ok(rows)) = result else {
+        let Ok(Ok(mut rows)) = result else {
             unavailable_providers.push(manager.agent().kind().to_owned());
             continue;
         };
+        crate::agents::routes::apply_session_parent_links(state, &mut rows).await;
+        child_sessions.extend(rows.iter().filter_map(|row| {
+            row.parent_id.as_ref().map(
+                |parent| json!({"asid": row.asid.0, "agentId": row.agent_id, "parentId": parent}),
+            )
+        }));
         for row in rows
             .into_iter()
             .filter(|row| !row.deleted && row.parent_id.is_none())
@@ -137,7 +144,7 @@ async fn collect(state: &AppState) -> Value {
             "agents": pane_rows(panes),
         }));
     }
-    json!({"workspaces": workspaces, "sessions": sessions, "unavailableProviders": unavailable_providers, "unavailableWorkspaces": unavailable_workspaces})
+    json!({"workspaces": workspaces, "sessions": sessions, "childSessions": child_sessions, "unavailableProviders": unavailable_providers, "unavailableWorkspaces": unavailable_workspaces})
 }
 
 /// Independent topic on the authenticated agent socket. Slow discovery never blocks tasks.
@@ -206,6 +213,26 @@ pub(crate) async fn local(
 mod tests {
     use super::*;
     use crate::test_support::{test_state, FakeAgent};
+
+    #[tokio::test]
+    async fn overview_excludes_bots_linked_by_gateway_after_provider_refresh() {
+        let state = test_state("admin", vec![]);
+        let agent = FakeAgent::new("opencode").with_sessions(&[("lead", 1), ("bot", 2)]);
+        state.agent_runtime.attach_for_test(agent.manager()).await;
+        crate::orchestration::record_session_parent(
+            &state.db,
+            "bot".into(),
+            "lead".into(),
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+        let overview = collect(&state).await;
+        assert_eq!(overview["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(overview["sessions"][0]["asid"], "lead");
+        assert_eq!(overview["childSessions"][0]["asid"], "bot");
+    }
 
     #[tokio::test]
     async fn a_failed_provider_does_not_discard_healthy_provider_sessions() {

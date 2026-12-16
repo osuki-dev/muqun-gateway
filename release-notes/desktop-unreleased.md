@@ -1,9 +1,17 @@
 # Attachment drafts
 
+- Drafts reconcile quietly across devices without merge prompts. New typing survives late sync replies; the displaced draft is kept locally and can be restored from the session menu. Saves remain debounced, failed sends retain their content, and unchanged drafts do not trigger writes.
+
 - Restore unsent image and file attachments with their session drafts, including inline image previews and images uploaded from another paired device. Attachment edits participate in revision conflicts, and delayed send receipts preserve later edits.
 - Include the destination in event connection failure diagnostics so a remote computer's timeout is distinguishable from the local Gateway.
 
 # Muqun Desktop preview
+
+- Route the close-pane shortcut to the active right-hand drawer instead of closing an unrelated session. Returning to a session restores normal pane closing.
+
+- Show outgoing messages immediately in the conversation, including follow-ups while an agent is working. Remove the separate sending strip above the composer; confirmed queued messages remain editable and failed sends retain Retry and Discard.
+
+- Restore saved pane order, split direction and proportions before opening session snapshots, so startup cannot overwrite the saved layout with a default arrangement.
 
 - Align macOS traffic lights with the shared toolbar height so the native window controls, Muqun mark and sidebar toggle share the same center line.
 

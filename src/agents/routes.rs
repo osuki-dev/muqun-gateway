@@ -987,7 +987,7 @@ fn drop_missing_directory_sessions(
     sessions.retain(|s| !session_directory_is_missing(s));
 }
 
-async fn apply_session_parent_links(
+pub(crate) async fn apply_session_parent_links(
     state: &AppState,
     sessions: &mut [crate::agents::domain::AgentSessionInfo],
 ) {
@@ -1009,6 +1009,59 @@ async fn apply_session_parent_links(
                 }
             }
         }
+    }
+}
+
+/// Provider parent filters cannot know about children delegated by another
+/// agent. Recover those exact sessions from the durable Gateway links instead
+/// of asking a provider to interpret a foreign parent id.
+async fn append_linked_children(
+    state: &AppState,
+    query: &SessionQuery,
+    agent_id: Option<&str>,
+    sessions: &mut Vec<crate::agents::domain::AgentSessionInfo>,
+) {
+    let Some(parent) = query.parent_id.as_deref().filter(|id| *id != "null") else {
+        return;
+    };
+    let Ok(links) = crate::orchestration::all_session_parents(&state.db).await else {
+        return;
+    };
+    let missing: Vec<_> = links
+        .iter()
+        .filter(|(child, owner)| {
+            owner.as_str() == parent && !sessions.iter().any(|s| s.asid.0 == **child)
+        })
+        .map(|(child, _)| child.clone())
+        .collect();
+    for child in missing {
+        let Ok(manager) = state
+            .agent_runtime
+            .request_manager_for_session(&child)
+            .await
+        else {
+            continue;
+        };
+        if agent_id.is_some_and(|id| id != manager.agent().kind()) {
+            continue;
+        }
+        let Ok(mut info) = manager.sessions().get_session(&child).await else {
+            continue;
+        };
+        if info.deleted
+            || query
+                .directory
+                .as_deref()
+                .is_some_and(|dir| info.directory.as_deref() != Some(dir))
+            || query
+                .search
+                .as_deref()
+                .is_some_and(|text| !info.title.to_lowercase().contains(&text.to_lowercase()))
+        {
+            continue;
+        }
+        info.parent_id = Some(parent.to_owned());
+        sessions.push(info);
     }
 }
 
@@ -1071,10 +1124,12 @@ async fn do_list_agent_sessions(
         }
     }
 
+    append_linked_children(state, query, agent_id, &mut sessions).await;
     // Hide internal ephemeral sessions and dead sessions whose working directory no longer exists on disk.
     sessions.retain(|s| !state.agent_runtime.is_ephemeral_session(&s.asid.0));
     drop_missing_directory_sessions(&mut sessions, query.directory.as_deref());
     apply_session_parent_links(state, &mut sessions).await;
+    sessions.retain(|session| query.keeps_parent(session.parent_id.as_deref()));
 
     // Sort newest first
     sessions.sort_by_key(|b| std::cmp::Reverse(b.updated_ms));
@@ -1202,6 +1257,7 @@ async fn socket_read_agent_session(
             .map_err(agent_error)?
     };
     let directory = snapshot.info.directory.clone();
+    apply_session_parent_links(state, std::slice::from_mut(&mut snapshot.info)).await;
     let plumbing = for_session(state, asid).await;
     hide_in_items(&mut snapshot.timeline, plumbing);
     if plumbing.task {
@@ -1550,6 +1606,7 @@ async fn project_history_window(
     already_filtered: bool,
 ) -> ApiResult<Json<Value>> {
     let snapshot = &mut window.snapshot;
+    apply_session_parent_links(state, std::slice::from_mut(&mut snapshot.info)).await;
     let plumbing = for_session(state, asid).await;
     if !already_filtered {
         hide_in_items(&mut snapshot.timeline, plumbing);
@@ -3588,6 +3645,8 @@ async fn list_agent_sessions_page(
         .retain(|s| !state.agent_runtime.is_ephemeral_session(&s.asid.0));
     drop_missing_directory_sessions(&mut page.data, query.directory.as_deref());
     apply_session_parent_links(&state, &mut page.data).await;
+    page.data
+        .retain(|session| session_query.keeps_parent(session.parent_id.as_deref()));
     for session in &page.data {
         state
             .agent_runtime
@@ -4259,7 +4318,7 @@ async fn do_list_agent_session_descendants(
             }))
             .await;
             for (kind, res) in results {
-                let list = match res {
+                let mut list = match res {
                     Ok(list) => list,
                     Err(e) => {
                         tracing::warn!(
@@ -4271,6 +4330,9 @@ async fn do_list_agent_session_descendants(
                         continue;
                     }
                 };
+                append_linked_children(state, &q, Some(kind), &mut list).await;
+                apply_session_parent_links(state, &mut list).await;
+                list.retain(|info| q.keeps_parent(info.parent_id.as_deref()));
                 any_success = true;
                 for session in list {
                     if !seen.insert(session.asid.0.clone()) {
@@ -6877,6 +6939,90 @@ mod tests {
             .oneshot(request.body(axum::body::Body::empty()).unwrap())
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn root_lists_and_snapshots_apply_gateway_owned_bot_parent_links() {
+        let state = state_with(vec![
+            FakeAgent::new("opencode").with_sessions(&[("lead", 1), ("bot", 2)])
+        ])
+        .await;
+        crate::orchestration::record_session_parent(
+            &state.db,
+            "bot".into(),
+            "lead".into(),
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+        let response = get_response(
+            state.clone(),
+            "/api/agent-sessions?roots=true",
+            device_headers(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["data"].as_array().unwrap().len(), 1, "{body}");
+        assert_eq!(body["data"][0]["asid"], "lead");
+        for uri in [
+            "/api/agent-sessions/lead/children",
+            "/api/agent-sessions/lead/descendants",
+        ] {
+            let response = get_response(state.clone(), uri, device_headers()).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = body_json(response).await;
+            let children = if uri.ends_with("descendants") {
+                &body["data"]["data"]
+            } else {
+                &body["data"]
+            };
+            assert_eq!(children.as_array().unwrap().len(), 1, "{uri}: {body}");
+            assert_eq!(children[0]["asid"], "bot");
+            assert_eq!(children[0]["parent_id"], "lead");
+        }
+        let response = get_response(state, "/api/agent-sessions/bot", device_headers()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(response).await["data"]["info"]["parent_id"],
+            "lead"
+        );
+    }
+
+    #[tokio::test]
+    async fn root_pages_apply_gateway_owned_bot_parent_links() {
+        use crate::agents::use_cases::session_service::tests::PageAgent;
+        let state = state_with(vec![]).await;
+        state
+            .agent_runtime
+            .attach_for_test(std::sync::Arc::new(
+                super::super::manager::AgentManager::for_test(std::sync::Arc::new(PageAgent::new(
+                    "opencode",
+                ))),
+            ))
+            .await;
+        crate::orchestration::record_session_parent(
+            &state.db,
+            "newer".into(),
+            "older".into(),
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+        let response = get_response(
+            state,
+            "/api/agent-sessions/page?agent_id=opencode&roots=true",
+            device_headers(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(
+            ids(&body["data"]["data"]),
+            [("older".into(), "opencode".into())]
+        );
     }
 
     #[tokio::test]

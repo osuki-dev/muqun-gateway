@@ -37,6 +37,7 @@ use crate::{
 
 mod originals;
 mod previews;
+pub(crate) mod registry;
 pub(crate) mod tool_media;
 mod versions;
 pub(crate) use originals::content as image_content;
@@ -72,6 +73,15 @@ struct Inner {
 #[derive(Default)]
 pub(crate) struct MessageImages {
     inner: Mutex<Inner>,
+}
+
+async fn registered_file(state: &AppState, id: &str) -> Option<ServedImage> {
+    if let Some(image) = state.message_images.served(id) {
+        return Some(image);
+    }
+    let image = registry::lookup(&state.db, id).await.ok()??;
+    state.message_images.remember_served(id, image.clone());
+    Some(image)
 }
 
 impl MessageImages {
@@ -753,6 +763,15 @@ pub(crate) async fn explicit_asset(
             "File is unavailable or outside the allowed file locations",
         )
     };
+    // Markdown may link to a URL returned by files.present instead of its
+    // host path. Resolve only a registered asset, then recheck its original
+    // fence and the normal explicit-open policy below.
+    let registered = if uri.starts_with("/api/") {
+        let id = asset_id_from_api(&uri).ok_or_else(not_found)?;
+        Some(registered_file(state, &id).await.ok_or_else(not_found)?)
+    } else {
+        None
+    };
     static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     let permit = READS.try_acquire().map_err(|_| {
         api_error(
@@ -764,6 +783,16 @@ pub(crate) async fn explicit_asset(
     let owned_root = root;
     let read = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let uri = match registered {
+            Some(image) => {
+                let path = std::fs::canonicalize(&image.path).ok()?;
+                if !path.starts_with(&image.root) {
+                    return None;
+                }
+                path.to_str()?.to_owned()
+            }
+            None => uri,
+        };
         let (path, fence) = if expected.is_none() {
             // A deliberate file open has the same account-home/cache policy
             // as the terminal's exact-path lookup. Passive image discovery
@@ -792,13 +821,21 @@ pub(crate) async fn explicit_asset(
         .unwrap_or_default();
     let (path, fence, name, kind, size) = resolved.ok_or_else(not_found)?;
     let id = asset_id(&path);
-    state.message_images.remember_served(
-        &id,
-        ServedImage {
-            path: path.clone(),
-            root: fence.clone(),
-        },
-    );
+    let served = ServedImage {
+        path: path.clone(),
+        root: fence.clone(),
+    };
+    registry::remember(&state.db, &id, &served)
+        .await
+        .map_err(|error| {
+            tracing::warn!("file handoff could not be retained: {error:#}");
+            api_error(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "file_storage_unavailable",
+                "File handoff could not be retained; try again",
+            )
+        })?;
+    state.message_images.remember_served(&id, served);
     let entry = AssetEntry {
         id,
         path,
@@ -1907,6 +1944,75 @@ mod tests {
         let local = call(headers).await.unwrap().0;
         assert_eq!(local["data"]["asset"]["name"], "report.txt");
         assert!(local["data"].get("file_source").is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn presented_report_download_links_resolve_without_treating_the_url_as_a_disk_path() {
+        use axum::extract::{Path as RoutePath, Query, State};
+        use axum::http::{HeaderMap, StatusCode};
+
+        let root = crate::test_support::asset_test_dir("report-download-link");
+        let mut state = crate::test_state("admin", vec![crate::test_device("phone", "token")]);
+        state.message_images.remember_root("session", root.to_str());
+        let path = root.join("report.pdf");
+        std::fs::write(&path, b"%PDF-1.7\nreport").unwrap();
+        let presented = explicit_asset(
+            &state,
+            path.to_string_lossy().into_owned(),
+            root.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+        // Restart-like cold memory retains only the shared database. Both a
+        // saved download and the App's metadata lookup must still work.
+        state.message_images = std::sync::Arc::new(MessageImages::default());
+        let downloaded = image_content(
+            State(state.clone()),
+            RoutePath((presented["id"].as_str().unwrap().into(), "download".into())),
+            crate::bearer_headers("token"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(downloaded.status(), StatusCode::OK);
+        assert_eq!(
+            axum::body::to_bytes(downloaded.into_body(), 1024)
+                .await
+                .unwrap(),
+            b"%PDF-1.7\nreport".as_slice()
+        );
+        state.message_images = std::sync::Arc::new(MessageImages::default());
+        state.message_images.remember_root("session", root.to_str());
+        let call = |uri: String, headers| {
+            file_source(
+                State(state.clone()),
+                RoutePath("session".into()),
+                Query(AudioAssetQuery { uri }),
+                headers,
+            )
+        };
+        let uri = presented["download_url"].as_str().unwrap().to_owned();
+        assert_eq!(
+            call(uri.clone(), HeaderMap::new()).await.unwrap_err().0,
+            StatusCode::UNAUTHORIZED
+        );
+        let headers = crate::bearer_headers("token");
+        let resolved = call(uri.clone(), headers.clone()).await.unwrap().0;
+        assert_eq!(resolved["data"]["asset"]["path"], presented["path"]);
+        assert_eq!(resolved["data"]["asset"]["kind"], "pdf");
+        assert_eq!(
+            call("/api/agent-images/unknown/download".into(), headers.clone())
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            call(uri, headers).await.unwrap_err().0,
+            StatusCode::NOT_FOUND
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

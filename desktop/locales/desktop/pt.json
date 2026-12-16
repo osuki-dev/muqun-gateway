@@ -1653,5 +1653,6 @@
   "Use other draft": "Usar outro rascunho",
   "Draft saved locally. Update Gateway to sync across devices.": "Rascunho salvo neste dispositivo. Atualize o Gateway para sincronizar entre dispositivos.",
   "Draft saved locally. Waiting to reconnect.": "Rascunho salvo neste dispositivo. Será sincronizado quando houver conexão.",
-  "Task update": "Atualização da tarefa"
+  "Task update": "Atualização da tarefa",
+  "Restore previous draft": "Restaurar rascunho anterior"
 }

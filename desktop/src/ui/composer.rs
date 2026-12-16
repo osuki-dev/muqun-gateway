@@ -4401,11 +4401,7 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     // Single tile: centered reading column (`FEED_MAX_W`). Multiple tiles:
     // 100% tile width with comfortable horizontal padding matching the feed.
     let full_width = s.has_multiple_visible_tiles();
-    let mut deck = col()
-        .key("composer-deck")
-        .w_full()
-        .gap(6.0)
-        .children(super::session_drafts::notice(s, k));
+    let mut deck = col().key("composer-deck").w_full().gap(6.0);
     if !full_width {
         deck = deck.max_w(super::timeline::FEED_MAX_W);
     }

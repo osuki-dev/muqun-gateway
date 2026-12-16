@@ -1937,23 +1937,15 @@ impl TaskService {
         if existing {
             if let Some(target_model) = model {
                 if existing_model.as_ref() != Some(target_model) {
-                    if let Err(error) = manager.sessions().switch_model(&asid, target_model).await {
-                        tracing::debug!(
-                            %error,
-                            agent_id,
-                            asid = %asid.0,
-                            "model switch not applied for existing task session"
-                        );
-                    } else {
-                        crate::agents::session_defaults::record(
-                            &state.db,
-                            agent_id,
-                            cwd,
-                            Some(target_model),
-                            effective_mode,
-                        )
-                        .await;
-                    }
+                    manager.sessions().switch_model(&asid, target_model).await?;
+                    crate::agents::session_defaults::record(
+                        &state.db,
+                        agent_id,
+                        cwd,
+                        Some(target_model),
+                        effective_mode,
+                    )
+                    .await;
                 }
             }
         }

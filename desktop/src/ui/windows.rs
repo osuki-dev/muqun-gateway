@@ -422,6 +422,7 @@ impl UiState {
         }
         self.quick_notes_edit.focused = plugin_id == "quicknotes";
         self.active_plugin_drawer = Some(plugin_id.to_owned());
+        self.dock_focused = true;
         self.right_open = true;
         self.right.set_open(true);
         if let Some(i) = self.docked_tile_index(plugin_id) {
@@ -450,6 +451,7 @@ impl UiState {
     }
 
     pub fn close_plugin_drawer(&mut self) {
+        self.dock_focused = false;
         if let Some(i) = self
             .selected_dock_tab()
             .and_then(|id| self.docked_tile_index(id))

@@ -1704,6 +1704,14 @@ pub fn run(s: &mut UiState, action: Action, ev: &KeyEvent, tx: &mut Tx) -> bool 
         A::ToggleTileZoom => s.toggle_tile_zoom(),
         A::ToggleTilePop => s.toggle_tile_pop(),
         A::EqualizeTiles => s.equalize_tiles(),
+        A::RemoveSplit if s.dock_focused && s.selected_dock_tab().is_some() => {
+            let id = s.selected_dock_tab().unwrap().to_owned();
+            if id == "terminal" {
+                s.close_terminal();
+            } else {
+                s.close_plugin_dock_tab(&id);
+            }
+        }
         A::RemoveSplit if s.in_split() => s.close_tile(s.focus),
         A::FocusPane => {
             let n = ['1', '2', '3', '4']
@@ -2426,6 +2434,70 @@ mod tests {
         assert!(rt.state.active_tile_inline_panel().is_none());
         assert_eq!(rt.state.tiles.len(), 2);
         assert_eq!(rt.state.draft.text, "pending");
+    }
+
+    #[test]
+    fn close_shortcut_targets_the_used_drawer_and_returns_to_sessions_after_leaving_it() {
+        use rune::{Env, Key, Mods, Runtime};
+        for plugin in ["mao", "sysinfo"] {
+            let mut s = state();
+            let asid = s.selected.clone().unwrap();
+            s.tiles = vec![
+                crate::ui::Tile::session(&asid),
+                crate::ui::Tile::session("two"),
+                crate::ui::Tile::session("three"),
+            ];
+            s.draft = rune::TextEdit::new("keep this draft");
+            s.open_plugin_drawer(plugin);
+            let mut rt = Runtime::new(s, super::super::view, (1440.0, 900.0), Env::new(true, 1.0));
+            rt.on_key = Some(super::super::on_key);
+            rt.frame(0.0);
+            rt.frame(1.0);
+            let rect = rt
+                .elements()
+                .into_iter()
+                .find(|node| node.key.as_deref() == Some("right-frame"))
+                .unwrap()
+                .rect;
+            rt.pointer_move(rect[0] + rect[2] / 2.0, rect[1] + 80.0);
+            let close = KeyEvent {
+                key: Key::Command('w'),
+                mods: Mods {
+                    ctrl: true,
+                    cmd: crate::platform::is_macos(),
+                    ..Mods::default()
+                },
+            };
+            rt.key(close.clone());
+            rt.frame(2.0);
+            assert!(!rt.state.right_open, "{plugin}");
+            assert_eq!(rt.state.tiles.len(), 3);
+            assert_eq!(rt.state.selected.as_deref(), Some(asid.as_str()));
+            assert_eq!(rt.state.draft.text, "keep this draft");
+
+            rt.state.open_plugin_drawer(plugin);
+            rt.frame(3.0);
+            rt.frame(3.5);
+            let main = rt
+                .elements()
+                .into_iter()
+                .find(|node| node.key.as_deref() == Some("main"))
+                .unwrap()
+                .rect;
+            rt.pointer_move(main[0] + 30.0, main[1] + 80.0);
+            rt.pointer_down(main[0] + 30.0, main[1] + 80.0);
+            rt.pointer_up(main[0] + 30.0, main[1] + 80.0);
+            rt.frame(3.6);
+            assert!(
+                !rt.state.dock_focused,
+                "{plugin}: main={main:?}, right={rect:?}"
+            );
+            assert!(rt.state.right_open);
+            rt.key(close);
+            rt.frame(4.0);
+            assert_eq!(rt.state.tiles.len(), 2);
+            assert_eq!(rt.state.selected.as_deref(), Some("two"));
+        }
     }
 
     #[test]

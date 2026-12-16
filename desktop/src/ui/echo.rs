@@ -366,9 +366,8 @@ impl UiState {
     pub(super) fn pending_queue_echoes(&self, asid: &str) -> impl Iterator<Item = &Echo> {
         let timeline = self.timelines.get(asid);
         self.echoes_of(asid).iter().filter(move |echo| {
-            echo.delivery.is_some()
-                && echo.state != EchoState::Failed
-                && !(echo.delivery == Some(BusyDelivery::Steer) && echo.state == EchoState::Sent)
+            echo.delivery == Some(BusyDelivery::Queue)
+                && echo.state == EchoState::Sent
                 && !echo
                     .inbox_id
                     .as_ref()
@@ -402,9 +401,13 @@ impl UiState {
     }
 
     pub fn timeline_echoes(&self, asid: &str) -> impl Iterator<Item = &Echo> {
-        self.echoes_of(asid)
-            .iter()
-            .filter(|echo| echo.delivery.is_none() || echo.state == EchoState::Failed)
+        self.echoes_of(asid).iter().filter(move |echo| {
+            echo.state == EchoState::Failed
+                || ((echo.delivery.is_none()
+                    || echo.state == EchoState::Sending
+                    || echo.delivery == Some(BusyDelivery::Steer))
+                    && echo.inbox_id.is_none())
+        })
     }
 
     /// Send a failed echo again, as it was.
@@ -556,18 +559,7 @@ pub fn view(cx: &Tcx, echo: &Echo) -> El {
     }
     let note = |words: &str, color| text(words.to_string()).font(k.ty.caption()).color(color);
     let status = match echo.state {
-        EchoState::Sending => Some(
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    crate::ui::art::ActivityMark::Compact
-                        .build(k)
-                        .key("echo-spin"),
-                )
-                .child(note(cx.t("Sending…"), k.c.text_faint)),
-        ),
-        EchoState::Sent => None,
+        EchoState::Sending | EchoState::Sent => None,
         EchoState::Failed => {
             let asid = cx.asid.to_string();
             let token = echo.token;
@@ -740,7 +732,7 @@ mod tests {
     }
 
     #[test]
-    fn held_prompt_has_only_an_editable_receipt_until_delivery() {
+    fn outgoing_prompt_moves_from_timeline_to_editable_inbox_without_duplication() {
         use crate::model::compose::InboxItem;
         use muqun_gateway::agents::AgentDomainEvent;
         for mode in [BusyDelivery::Queue, BusyDelivery::Steer] {
@@ -754,7 +746,8 @@ mod tests {
                 .or_default()
                 .replace(vec![user("previous", text)]);
             s.echo_sent(&asid.0, 42, text.into(), &[], Some(mode));
-            assert_eq!(s.timeline_echoes(&asid.0).count(), 0);
+            assert_eq!(s.timeline_echoes(&asid.0).count(), 1);
+            assert_eq!(s.pending_queue_echoes(&asid.0).count(), 0);
             let inbox_item =
                 serde_json::json!({"id":"m-next", "payload":{"text":text}, "delivery":mode.wire()});
             let inbox = |items, seq| AgentDomainEvent::InboxChanged {
@@ -858,9 +851,11 @@ mod tests {
             &[image],
             Some(BusyDelivery::Steer),
         );
-        assert_eq!(state.pending_queue_echoes("live").count(), 1);
+        assert_eq!(state.pending_queue_echoes("live").count(), 0);
+        assert_eq!(state.timeline_echoes("live").count(), 1);
         assert!(state.echo_submitted(1, true));
         assert_eq!(state.pending_queue_echoes("live").count(), 0);
+        assert_eq!(state.timeline_echoes("live").count(), 1);
     }
 
     #[test]

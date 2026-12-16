@@ -1,12 +1,11 @@
 //! Cross-device composer drafts. UI state never performs network or disk I/O.
-use super::{copy::tr_ref, UiState};
+use super::UiState;
 use crate::{
     config::ConfigEdit,
     model::{commands::Command, draft::DraftMemory},
 };
 use muqun_gateway::agents::drafts::DraftAttachment;
-use rune::{col, row, text, El, Tx};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use rune::Tx;
 use std::{
     collections::HashMap,
     time::{Duration, Instant},
@@ -25,6 +24,7 @@ struct Job {
     next: Instant,
     reading: bool,
     in_flight: bool,
+    sent_edit_ms: u64,
     supported: Option<bool>,
     offline: bool,
 }
@@ -56,6 +56,7 @@ impl UiState {
             next: Instant::now(),
             reading: true,
             in_flight: false,
+            sent_edit_ms: 0,
             supported: None,
             offline: false,
         });
@@ -222,6 +223,7 @@ impl UiState {
                 continue;
             }
             job.in_flight = true;
+            job.sent_edit_ms = memory.edited_ms;
             let write = if job.reading || job.supported != Some(true) {
                 None
             } else {
@@ -278,7 +280,12 @@ impl UiState {
         if written.is_some() && !answer.conflict {
             memory.acknowledge(answer.draft);
         } else {
-            memory.receive(answer.draft);
+            let editing = memory.edited_ms != job.sent_edit_ms;
+            if editing {
+                memory.receive_while_editing(answer.draft, true);
+            } else {
+                memory.receive(answer.draft);
+            }
         }
         if memory.write().is_some() {
             job.next = Instant::now() + Duration::from_millis(1500);
@@ -339,79 +346,16 @@ impl UiState {
             }
         }
     }
-    fn choose_shared_draft(&mut self, key: &str, remote: bool) {
+    pub(crate) fn restore_shared_draft(&mut self, key: &str) {
         let Some(mut memory) = self.cfg.general.shared_drafts.get(key).cloned() else {
             return;
         };
-        let Some(other) = memory.conflict.take() else {
-            return;
-        };
-        let local = memory.text().to_owned();
-        let files = memory.attachments().to_vec();
-        memory.base = Some(other);
-        memory.pending = None;
-        memory.pending_attachments = None;
-        if !remote {
-            memory.edit_content(local, files);
-        }
+        memory.restore();
         self.apply_shared_draft(key, memory);
         if let Some(job) = self.draft_sync.jobs.get_mut(key) {
-            job.next = Instant::now();
+            job.next = Instant::now() + Duration::from_millis(1500);
         }
     }
-}
-
-pub(crate) fn notice(s: &UiState, k: &Kit) -> Option<El> {
-    let key = s.session_draft_key(s.selected.as_deref()?);
-    let memory = s.cfg.general.shared_drafts.get(&key)?;
-    let lang = s.cfg.general.language;
-    if let Some(other) = &memory.conflict {
-        let mine = key.clone();
-        let theirs = key.clone();
-        return Some(
-            col()
-                .w_full()
-                .gap(4.0)
-                .child(
-                    text(tr_ref(
-                        lang,
-                        "Another device changed this draft. Choose which version to keep.",
-                    ))
-                    .font(k.ty.caption())
-                    .color(k.c.warning.fg)
-                    .wrap(),
-                )
-                .child(
-                    text(other.text.chars().take(250).collect::<String>())
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .wrap(),
-                )
-                .child(
-                    row()
-                        .gap(8.0)
-                        .child(
-                            Button::new(tr_ref(lang, "Keep my draft"))
-                                .variant(ButtonVariant::Neutral)
-                                .control_size(ControlSize::Small)
-                                .on_press(move |s: &mut UiState| {
-                                    s.choose_shared_draft(&mine, false)
-                                })
-                                .build(k),
-                        )
-                        .child(
-                            Button::new(tr_ref(lang, "Use other draft"))
-                                .variant(ButtonVariant::Neutral)
-                                .control_size(ControlSize::Small)
-                                .on_press(move |s: &mut UiState| {
-                                    s.choose_shared_draft(&theirs, true)
-                                })
-                                .build(k),
-                        ),
-                ),
-        );
-    }
-    None
 }
 
 // The Gateway normalizes MIME and size after saving. That acknowledgement

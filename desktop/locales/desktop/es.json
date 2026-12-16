@@ -1653,5 +1653,6 @@
   "Use other draft": "Usar el otro borrador",
   "Draft saved locally. Update Gateway to sync across devices.": "Borrador guardado en este dispositivo. Actualiza Gateway para sincronizar entre dispositivos.",
   "Draft saved locally. Waiting to reconnect.": "Borrador guardado en este dispositivo. Se sincronizará al conectarse.",
-  "Task update": "Actualización de tarea"
+  "Task update": "Actualización de tarea",
+  "Restore previous draft": "Restaurar el borrador anterior"
 }

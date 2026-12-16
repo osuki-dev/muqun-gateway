@@ -1653,5 +1653,6 @@
   "Use other draft": "Utiliser l’autre brouillon",
   "Draft saved locally. Update Gateway to sync across devices.": "Brouillon enregistré sur cet appareil. Mettez Gateway à jour pour synchroniser entre appareils.",
   "Draft saved locally. Waiting to reconnect.": "Brouillon enregistré sur cet appareil. Il sera synchronisé à la connexion.",
-  "Task update": "Mise à jour de tâche"
+  "Task update": "Mise à jour de tâche",
+  "Restore previous draft": "Restaurer le brouillon précédent"
 }

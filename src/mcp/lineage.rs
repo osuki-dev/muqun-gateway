@@ -223,8 +223,26 @@ pub(crate) async fn caller_session(
         }
     };
     let manager = state.agent_runtime.manager_for_agent(agent_id).await?;
+    // Restored provider sessions need not have an in-memory task subscription.
+    // Include their live turns, but attribute only an exact observed tool call.
+    let provider_busy: Vec<String> = manager
+        .sessions()
+        .list_sessions(&crate::agents::domain::SessionQuery::default())
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|info| {
+            !info.deleted && info.status == crate::agents::domain::AgentSessionStatus::Busy
+        })
+        .map(|info| info.asid.0)
+        .collect();
     for attempt in 0..=SETTLE_TRIES {
-        let busy = state.tasks.busy_sessions();
+        let mut busy = state.tasks.busy_sessions();
+        for asid in &provider_busy {
+            if !busy.contains(asid) {
+                busy.push(asid.clone());
+            }
+        }
         let probes = busy.iter().map(|asid| async {
             session_items(&manager, asid)
                 .await
@@ -259,6 +277,9 @@ pub(crate) async fn caller_asid(
     session: &AssistantSession,
     call: &Call<'_>,
 ) -> Option<String> {
+    if let Some(NoticeTarget::Session { asid, .. }) = caller_session(state, session, call).await {
+        return Some(asid);
+    }
     let agent_id = match &session.binding {
         TokenBinding::Run { .. } => {
             return super::run_tokens::caller_session(state, session)
@@ -860,6 +881,45 @@ mod tests {
                 "runtime notifications require the same exact call evidence: {name}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn restored_busy_sessions_are_attributed_by_exact_call_without_a_task_subscription() {
+        let state = test_state("admin", Vec::new());
+        let mut agent = FakeAgent::new("opencode");
+        for asid in ["ses_parent", "ses_other"] {
+            let mut info = fake_session(asid, 1);
+            info.status = crate::agents::domain::AgentSessionStatus::Busy;
+            agent.sessions.push(info);
+        }
+        agent.session_timelines.insert(
+            "ses_parent".into(),
+            calling(
+                "muqun_tasks_delegate",
+                "running",
+                json!({"goal": "new work"}),
+            ),
+        );
+        agent.session_timelines.insert(
+            "ses_other".into(),
+            calling(
+                "muqun_tasks_delegate",
+                "running",
+                json!({"goal": "other work"}),
+            ),
+        );
+        state.agent_runtime.attach_for_test(agent.manager()).await;
+        assert!(state.tasks.busy_sessions().is_empty());
+        let token = agent_token();
+        assert_eq!(
+            caller_asid(&state, &token, &delegate("new work"))
+                .await
+                .as_deref(),
+            Some("ses_parent")
+        );
+        assert!(caller_asid(&state, &token, &delegate("unknown work"))
+            .await
+            .is_none());
     }
 
     #[tokio::test]

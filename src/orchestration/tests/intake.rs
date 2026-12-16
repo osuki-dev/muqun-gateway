@@ -382,6 +382,8 @@ fn classify_tells_questions_from_work() {
     for (text, expected) in [
         ("what does this function do?", Conversational),
         ("explain the retry loop in the uploader", Conversational),
+        ("汇总进度", Conversational),
+        ("汇总进度并修复剩余问题", Work),
         ("can you fix the login redirect?", Work),
         ("the login page is blank after a refresh", Work),
         (long_question.as_str(), Work),
@@ -862,7 +864,7 @@ async fn a_message_in_a_session_with_an_active_run_becomes_a_requirement() {
 }
 
 #[tokio::test]
-async fn configured_strong_pool_rejects_coding_models_and_reasoning_overrides_before_dispatch() {
+async fn session_model_and_reasoning_overrides_are_not_restricted_by_pool_defaults() {
     for (model, variant) in [("fast", "high"), ("strong", "low")] {
         for explicit in [false, true] {
             let state = state();
@@ -886,10 +888,39 @@ async fn configured_strong_pool_rejects_coding_models_and_reasoning_overrides_be
                 body["variant"] = json!(variant);
             }
             let (status, answer) = call(&state, "token", "POST", "/api/orchestrations", body).await;
-            assert_eq!(status, StatusCode::CONFLICT, "{answer}");
-            assert_eq!(answer["error"]["code"], "lead_pool_mismatch");
-            assert_eq!(run_count(&state).await, 0);
-            assert!(prompts.lock().unwrap().is_empty());
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert_eq!(run_count(&state).await, 1);
+            let id = answer["run"]["id"].as_str().unwrap();
+            let run = crate::orchestration::store::read(&state.db, id.into())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                run.request.model.as_deref(),
+                Some(format!("provider/{model}").as_str())
+            );
+            assert_eq!(run.request.variant.as_deref(), Some(variant));
+            assert_eq!(run.state.coder_asid.as_deref(), Some("s1"));
+            assert_eq!(prompts.lock().unwrap().len(), 1);
         }
     }
+}
+
+#[tokio::test]
+async fn a_busy_session_continues_normally_after_its_run_has_ended() {
+    let state = state();
+    let mut lead = FakeAgent::new("opencode").with_sessions(&[("s1", 1)]);
+    lead.sessions[0].status = crate::agents::AgentSessionStatus::Busy;
+    let prompts = lead.prompts.clone();
+    state.agent_runtime.attach_for_test(lead.manager()).await;
+    let mut body = routed_body("busy-followup", "Continue the remaining implementation");
+    body["asid"] = json!("s1");
+    let (status, answer) = call(&state, "token", "POST", "/api/orchestrations", body).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer, json!({"routed": "plain"}));
+    assert_eq!(run_count(&state).await, 0);
+    assert!(
+        prompts.lock().unwrap().is_empty(),
+        "the client delivers the prompt once"
+    );
 }
