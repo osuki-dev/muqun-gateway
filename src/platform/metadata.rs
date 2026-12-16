@@ -67,6 +67,8 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     // `GET /api/agents/config`, `PATCH /api/agents/{kind}/config`
     // (CONTEXT.md, "Agent configuration").
     "agent_config_v1",
+    "agent_global_permissions_v1",
+    "home_session_groups_v1",
     // `GET /api/agent-catalog?agent_id=&directory=` fills `defaults` (model,
     // mode, effort) from the choice last made in that folder, then on this
     // computer; ACP agents list their last session's models before one opens.

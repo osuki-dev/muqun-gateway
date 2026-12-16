@@ -1,5 +1,5 @@
 //! The session composer's control row: agent, model and effort, branch,
-//! permission mode and auto-approve. It folds one step at a time to fit the
+//! and Git context. It folds one step at a time to fit the
 //! card it sits in (the card's own width, not the window's): labels become
 //! icons, model and effort join into one chip, and last the least needed
 //! controls move into a "…" menu, so the row stays one line beside the
@@ -8,43 +8,17 @@
 use rune::{icon, row, text, El, Icon};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Menu, MenuItem};
 
-use super::composer::{
-    catalog_models, effort_menu, mode_label, model_menu, switch_mode, switch_model,
-};
+use super::composer::{catalog_models, effort_menu, model_menu, switch_mode, switch_model};
 use super::copy::tr_ref;
-use super::labels::{bare_catalog_id, readable_catalog_id};
+use super::labels::readable_catalog_id;
 use super::parts::glyphs;
 use super::{OpenMenu, UiState};
 use crate::config::Language;
-use crate::model::commands::Command;
-use crate::model::compose::{BranchInfo, ComposeCommand};
+use crate::model::compose::BranchInfo;
 
 // ---- glyphs (from `desktop/assets/glyphs`) ----
 
-use super::icons::catalog::{
-    COMPOSER_APPROVAL_ALWAYS as AUTO_APPROVE, LOCKED as LOCK, PROCESSOR as MODEL, SHIELD,
-    TRUSTED as SHIELD_CHECK,
-};
-
-/// A permission mode's glyph, and whether it is the risky one (bypass:
-/// everything runs unasked) that takes the warning tone.
-fn mode_glyph(id: &str) -> (&'static Icon, bool) {
-    let id = bare_catalog_id(id).to_ascii_lowercase();
-    if ["bypass", "yolo", "danger", "full-access", "full_access"]
-        .iter()
-        .any(|w| id.contains(w))
-    {
-        (&glyphs::TRUST_WARNING, true)
-    } else if id.contains("plan") {
-        (&glyphs::TASK_LIST, false)
-    } else if id.contains("dontask") || id.contains("read") || id.contains("deny") {
-        (&LOCK, false)
-    } else if id.contains("accept") || id.contains("auto") {
-        (&SHIELD_CHECK, false)
-    } else {
-        (&SHIELD, false)
-    }
-}
+use super::icons::catalog::PROCESSOR as MODEL;
 
 // ---- metrics ------------------------------------------------------------------------
 
@@ -88,7 +62,6 @@ struct Fold {
     model: ModelLook,
     branch_icon: bool,
     more_branch: bool,
-    more_mode: bool,
     more_agent: bool,
 }
 
@@ -96,14 +69,12 @@ const FULL: Fold = Fold {
     model: ModelLook::Split,
     branch_icon: false,
     more_branch: false,
-    more_mode: false,
     more_agent: false,
 };
 
 /// The steps, in the order the row gives them up: words before meaning;
-/// the permission icon is the last to leave, after the agent, which the pane's
-/// header names anyway.
-const FOLDS: [fn(&mut Fold); 8] = [
+/// the agent icon is the last to leave; the pane header still names it.
+const FOLDS: [fn(&mut Fold); 7] = [
     |f| f.model = ModelLook::Joined,
     |f| f.branch_icon = true,
     |f| f.model = ModelLook::Name,
@@ -111,7 +82,6 @@ const FOLDS: [fn(&mut Fold); 8] = [
     |f| f.more_branch = true,
     |f| f.model = ModelLook::Icon,
     |f| f.more_agent = true,
-    |f| f.more_mode = true,
 ];
 
 fn fold_at(level: usize) -> Fold {
@@ -132,20 +102,6 @@ struct ModelChip {
     current: Option<muqun_gateway::agents::ModelRef>,
 }
 
-struct ModeChoice {
-    id: String,
-    label: String,
-    description: Option<String>,
-}
-
-struct PermissionSummary {
-    glyph: &'static Icon,
-    label: String,
-    #[cfg_attr(not(test), allow(dead_code))]
-    warn: bool,
-    help: String,
-}
-
 /// The open session's controls, read once per frame.
 pub struct Controls {
     language: Language,
@@ -155,31 +111,10 @@ pub struct Controls {
     model: Option<ModelChip>,
     branch: Option<(String, BranchInfo)>,
     git: Option<super::ResolvedSessionGit>,
-    modes: Vec<ModeChoice>,
-    mode: Option<String>,
     asid: muqun_gateway::agents::AgentSessionId,
-    auto_on: bool,
-    auto_visible: bool,
-    auto_applies: String,
     busy: bool,
-}
-
-/// Show a separate approval toggle section only when discovery offers a live
-/// session control that is not already represented by the session's mode menu.
-fn standalone_approval(feature: Option<&serde_json::Value>, modes: &[ModeChoice]) -> bool {
-    let Some(feature) = feature.filter(|f| f["scope"] == "session") else {
-        return false;
-    };
-    let Some(native) = feature["native"].as_str().filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    !modes.iter().any(|choice| {
-        let id = bare_catalog_id(&choice.id);
-        id == native
-            || feature["modeIds"]
-                .as_array()
-                .is_some_and(|aliases| aliases.iter().any(|alias| alias.as_str() == Some(id)))
-    })
+    modes: Vec<muqun_gateway::agents::ModeInfo>,
+    mode: Option<String>,
 }
 
 impl Controls {
@@ -237,35 +172,6 @@ impl Controls {
             };
             (cwd, merged)
         });
-        let modes: Vec<ModeChoice> = catalog
-            .map(|c| {
-                c.catalog
-                    .modes
-                    .iter()
-                    .filter(|m| super::labels::selectable_mode(m))
-                    .map(|m| ModeChoice {
-                        id: m.id.clone(),
-                        label: mode_label(&m.id, Some(m.name.as_str())),
-                        description: m
-                            .description
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|d| !d.is_empty())
-                            .map(str::to_owned),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let auto_feature = s
-            .agents_for_session(asid)
-            .iter()
-            .find(|a| a.id == info.agent_id)
-            .and_then(|a| a.features.extra.get("autoApprove"));
-        let auto_visible = standalone_approval(auto_feature, &modes);
-        let auto_applies = auto_feature
-            .and_then(|f| f["applies"].as_str())
-            .unwrap_or("")
-            .to_owned();
         Some(Controls {
             language: s.cfg.general.language,
             dark: s.dark,
@@ -274,85 +180,30 @@ impl Controls {
             model,
             branch,
             git,
-            modes,
-            mode: info.mode.clone(),
             asid: info.asid.clone(),
-            auto_visible,
-            auto_applies,
-            auto_on: s.auto_approve.get(&info.asid.0).copied().unwrap_or(false),
             busy: s.session_busy(asid),
+            // OpenCode personas (build/plan/custom agents) are workflow choices,
+            // independent of the Gateway-owned permission preference.
+            modes: if info.agent_id == "opencode" {
+                catalog
+                    .map(|view| {
+                        view.catalog
+                            .modes
+                            .iter()
+                            .filter(|mode| super::labels::selectable_mode(mode))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            },
+            mode: info.mode.clone(),
         })
     }
 
     fn tr(&self, en: &'static str) -> &'static str {
         tr_ref(self.language, en)
-    }
-
-    /// The current mode's id (as the catalogue spells it) and label.
-    fn current_mode(&self) -> Option<(String, String)> {
-        let mode = self.mode.as_ref()?;
-        Some(
-            self.modes
-                .iter()
-                .find(|m| m.id == *mode || bare_catalog_id(&m.id) == mode.as_str())
-                .map(|m| (m.id.clone(), m.label.clone()))
-                .unwrap_or_else(|| (mode.clone(), mode_label(mode, None))),
-        )
-    }
-
-    fn has_permission_control(&self) -> bool {
-        self.auto_visible || self.modes.len() > 1 || self.mode.is_some()
-    }
-
-    fn permission_interactive(&self) -> bool {
-        self.auto_visible || self.modes.len() > 1
-    }
-
-    fn permission_summary(&self) -> PermissionSummary {
-        if self.auto_visible {
-            let mode_prefix = (self.modes.len() > 1)
-                .then(|| self.current_mode().map(|(_, label)| label))
-                .flatten();
-            if self.auto_on {
-                let help = match &mode_prefix {
-                    Some(mode) => format!("{mode} · {}", auto_help(self)),
-                    None => auto_help(self),
-                };
-                return PermissionSummary {
-                    glyph: &AUTO_APPROVE,
-                    label: self.tr("Auto-approve").to_string(),
-                    warn: true,
-                    help,
-                };
-            }
-            if self.modes.len() < 2 {
-                return PermissionSummary {
-                    glyph: &SHIELD,
-                    label: self.tr("Ask").to_string(),
-                    warn: false,
-                    help: auto_help(self),
-                };
-            }
-        }
-        let (id, label) = self
-            .current_mode()
-            .unwrap_or_else(|| (String::new(), self.tr("Mode").to_string()));
-        let (glyph, warn) = mode_glyph(&id);
-        let help = if self.auto_visible {
-            format!(
-                "{} {label} · {}",
-                self.tr("Permission mode:"),
-                auto_help(self)
-            )
-        } else {
-            format!("{} {label}", self.tr("Permission mode:"))
-        };
-        PermissionSummary {
-            glyph,
-            label,
-            warn,
-            help,
-        }
     }
 
     fn branch_text(&self, compact: bool) -> Option<&str> {
@@ -367,9 +218,7 @@ impl Controls {
 
     /// Whether anything goes into the "…" menu at `f`.
     fn has_more(&self, f: Fold) -> bool {
-        (f.more_branch && self.branch.is_some())
-            || (f.more_mode && self.has_permission_control())
-            || f.more_agent
+        (f.more_branch && self.branch.is_some()) || f.more_agent || self.modes.len() > 1
     }
 
     /// The row's width at fold `f`, as it will lay out.
@@ -432,9 +281,6 @@ impl Controls {
                 let pr_label = format!("#{}", pr.number);
                 items.push(text_w(&pr_label, btn_font) + PILL_PAD);
             }
-        }
-        if !f.more_mode && self.has_permission_control() {
-            items.push(ICON_PILL);
         }
         if self.has_more(f) {
             items.push(ICON_PILL);
@@ -671,173 +517,6 @@ fn model_chips(
     ))
 }
 
-fn mode_items(menu: Menu, c: &Controls, k: &Kit) -> Menu {
-    let current = c.current_mode().map(|(id, _)| id);
-    let mut menu = menu;
-    for choice in &c.modes {
-        let (glyph, warn) = mode_glyph(&choice.id);
-        let pick = choice.id.clone();
-        let mut item = MenuItem::new(choice.label.clone())
-            .lead(icon(glyph, GLYPH).color(if warn {
-                k.c.warning.icon
-            } else {
-                k.c.icon_muted
-            }))
-            .checked(current.as_deref() == Some(choice.id.as_str()))
-            .on_select(move |s: &mut UiState| switch_mode(s, pick.clone()));
-        if let Some(desc) = &choice.description {
-            item = item.description(desc.clone());
-        } else if warn {
-            item = item.description(c.tr("Nothing asks first"));
-        }
-        menu = menu.item(item);
-    }
-    menu
-}
-
-fn auto_timing(c: &Controls) -> &'static str {
-    match c.auto_applies.as_str() {
-        "next_turn" => c.tr("Applies to the next turn"),
-        "restart_when_idle" => c.tr("Restarts this session when idle"),
-        _ => c.tr("Applies to this session"),
-    }
-}
-
-fn auto_items(menu: Menu, c: &Controls, k: &Kit) -> Menu {
-    let (on, asid) = (c.auto_on, c.asid.clone());
-    let asid_off = asid.clone();
-    let restart_blocked = c.busy && c.auto_applies == "restart_when_idle";
-    let ask_desc = if restart_blocked {
-        c.tr("Wait for the current turn to finish").to_string()
-    } else {
-        c.tr("Ask before running tools or editing files")
-            .to_string()
-    };
-    let auto_desc = if restart_blocked {
-        format!(
-            "{} · {}",
-            c.tr("Wait for the current turn to finish"),
-            auto_timing(c)
-        )
-    } else {
-        format!("{} · {}", c.tr("Nothing asks first"), auto_timing(c))
-    };
-    menu.item(
-        MenuItem::new(c.tr("Ask before acting"))
-            .lead(icon(&SHIELD, GLYPH).color(k.c.icon_muted))
-            .description(ask_desc)
-            .checked(!on)
-            .disabled(restart_blocked)
-            .on_select(move |s: &mut UiState| {
-                s.menu = None;
-                if on {
-                    set_auto(s, &asid_off, false);
-                }
-            }),
-    )
-    .item(
-        MenuItem::new(c.tr("Auto-approve"))
-            .lead(icon(&AUTO_APPROVE, GLYPH).color(k.c.warning.icon))
-            .description(auto_desc)
-            .checked(on)
-            .disabled(restart_blocked)
-            .on_select(move |s: &mut UiState| {
-                s.menu = None;
-                if !on {
-                    set_auto(s, &asid, true);
-                }
-            }),
-    )
-}
-
-fn permission_items(menu: Menu, c: &Controls, k: &Kit) -> Menu {
-    let mut menu = menu;
-    let has_modes = c.modes.len() > 1;
-    if has_modes {
-        menu = mode_items(menu.group_label(c.tr("Permission mode")), c, k);
-        if c.auto_visible {
-            menu = menu.separator();
-        }
-    }
-    if c.auto_visible {
-        menu = auto_items(menu.group_label(c.tr("Permissions")), c, k);
-    }
-    menu
-}
-
-fn permission_control(
-    s: &UiState,
-    c: &Controls,
-    k: &Kit,
-    layer: &mut Vec<El>,
-    _f: Fold,
-) -> Option<El> {
-    if !c.has_permission_control() {
-        return None;
-    }
-    let summary = c.permission_summary();
-    if !c.permission_interactive() {
-        // Nothing to switch to: show a quiet icon-only indicator with tooltip.
-        return Some(
-            row()
-                .key("mode")
-                .role("image")
-                .label(summary.label)
-                .help(summary.help)
-                .h(32.0)
-                .w(ICON_PILL)
-                .radius(k.radius.lg)
-                .fill(k.c.layer_01.alpha(s.look().surface_alpha(0.55)))
-                .center()
-                .child(
-                    icon(summary.glyph, GLYPH)
-                        .color(k.c.icon_muted)
-                        .a11y_hidden(),
-                ),
-        );
-    }
-    let open = s.menu == Some(OpenMenu::Mode);
-    let trigger = pill_button(
-        s,
-        k,
-        "mode-pill",
-        Face::Glyph(summary.glyph),
-        summary.label,
-        Some(summary.help),
-        open,
-        OpenMenu::Mode,
-    );
-    let menu = Menu::new(format!("mode-{}", c.asid.0))
-        .placement(rune_kit::Placement::TopStart)
-        .trigger(trigger)
-        .open(open)
-        .min_width(240.0)
-        .max_width(400.0)
-        .on_close(|s: &mut UiState| s.menu = None);
-    Some(permission_items(menu, c, k).build(k, layer))
-}
-
-fn set_auto(s: &mut UiState, asid: &muqun_gateway::agents::AgentSessionId, on: bool) {
-    s.send(Command::Compose(ComposeCommand::SetAutoApprove {
-        asid: asid.clone(),
-        enabled: on,
-    }));
-}
-
-fn auto_help(c: &Controls) -> String {
-    format!(
-        "{} · {} · {} · {}",
-        c.agent_name,
-        c.tr("Auto-approve"),
-        if c.auto_on {
-            c.tr("Enabled")
-        } else {
-            c.tr("Disabled")
-        },
-        auto_timing(c)
-    )
-}
-
 fn branch_control(s: &UiState, c: &Controls, k: &Kit, _layer: &mut Vec<El>, f: Fold) -> Option<El> {
     let label = c.branch_text(f.branch_icon)?.to_string();
     let display = label.clone();
@@ -971,22 +650,6 @@ fn more_menu(s: &UiState, c: &Controls, k: &Kit, layer: &mut Vec<El>, f: Fold) -
                 .disabled(true),
         );
     }
-    if f.more_mode && c.permission_interactive() {
-        menu = permission_items(section(menu), c, k);
-    } else if f.more_mode {
-        if let Some((id, label)) = c.current_mode() {
-            let (glyph, warn) = mode_glyph(&id);
-            menu = section(menu).item(
-                MenuItem::new(label)
-                    .lead(icon(glyph, GLYPH).color(if warn {
-                        k.c.warning.icon
-                    } else {
-                        k.c.icon_muted
-                    }))
-                    .disabled(true),
-            );
-        }
-    }
     if let (true, Some((_, info))) = (f.more_branch, c.branch.as_ref()) {
         if s.plugins.is_active("git", &s.cfg.plugins_disabled) {
             let target_asid = c.asid.0.clone();
@@ -1012,6 +675,24 @@ fn more_menu(s: &UiState, c: &Controls, k: &Kit, layer: &mut Vec<El>, f: Fold) -
                         }),
                 );
             }
+        }
+    }
+    if c.modes.len() > 1 {
+        menu = section(menu);
+        for choice in &c.modes {
+            let pick = choice.id.clone();
+            let label = if choice.name.trim().is_empty() {
+                readable_catalog_id(&choice.id)
+            } else {
+                choice.name.clone()
+            };
+            menu = menu.item(
+                MenuItem::new(label)
+                    .checked(c.mode.as_deref().is_some_and(|mode| {
+                        mode == choice.id || mode == super::labels::bare_catalog_id(&choice.id)
+                    }))
+                    .on_select(move |s: &mut UiState| switch_mode(s, pick.clone())),
+            );
         }
     }
     menu.build(k, layer)
@@ -1041,11 +722,6 @@ fn build(
             line = line.child(b);
         }
     }
-    if !f.more_mode {
-        if let Some(m) = permission_control(s, c, k, layer, f) {
-            line = line.child(m);
-        }
-    }
     if c.has_more(f) {
         line = line.child(more_menu(s, c, k, layer, f));
     }
@@ -1068,38 +744,6 @@ pub fn own_line(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn choice(id: &str, label: &str) -> ModeChoice {
-        ModeChoice {
-            id: id.into(),
-            label: label.into(),
-            description: None,
-        }
-    }
-
-    #[test]
-    fn approval_control_requires_capability_and_deduplicates_offered_modes() {
-        use serde_json::json;
-        let modes = vec![choice("bypassPermissions[]", "Bypass")];
-        let feature =
-            json!({"scope":"session", "native":"yolo", "modeIds":["yolo","bypassPermissions"]});
-        assert!(!standalone_approval(Some(&feature), &modes));
-        assert!(standalone_approval(
-            Some(&feature),
-            &[choice("plan", "Plan")]
-        ));
-        assert!(!standalone_approval(None, &[]));
-        assert!(!standalone_approval(
-            Some(&json!({"scope":"launch", "native":"flag"})),
-            &[]
-        ));
-        assert!(!standalone_approval(Some(&json!({"scope":"session"})), &[]));
-        // Older gateways have no alias list; their exact native mode still deduplicates.
-        assert!(!standalone_approval(
-            Some(&json!({"scope":"session", "native":"bypassPermissions"})),
-            &modes
-        ));
-    }
 
     fn claude() -> Controls {
         let efforts = vec!["low".into(), "medium".into(), "high".into()];
@@ -1129,41 +773,10 @@ mod tests {
                 },
             )),
             git: None,
-            modes: [
-                "default",
-                "acceptEdits",
-                "plan",
-                "dontAsk",
-                "bypassPermissions",
-            ]
-            .iter()
-            .map(|m| choice(m, &readable_catalog_id(m)))
-            .collect(),
-            mode: Some("bypassPermissions".into()),
             asid: muqun_gateway::agents::AgentSessionId("s".into()),
-            auto_on: true,
-            auto_visible: false,
-            auto_applies: "immediate".into(),
             busy: false,
-        }
-    }
-
-    fn antigravity(auto_on: bool) -> Controls {
-        Controls {
-            language: Language::En,
-            dark: false,
-            agent_id: "antigravity".into(),
-            agent_name: "Antigravity".into(),
-            model: None,
-            branch: None,
-            git: None,
-            modes: vec![],
-            mode: Some("default".into()),
-            asid: muqun_gateway::agents::AgentSessionId("ag".into()),
-            auto_on,
-            auto_visible: true,
-            auto_applies: "restart_when_idle".into(),
-            busy: false,
+            modes: Vec::new(),
+            mode: None,
         }
     }
 
@@ -1172,22 +785,9 @@ mod tests {
     #[test]
     fn narrower_room_never_unfolds() {
         let k = Kit::neutral(false);
-        for c in [claude(), antigravity(false), antigravity(true)] {
-            let widths: Vec<f32> = (0..=FOLDS.len()).map(|l| c.width(&k, fold_at(l))).collect();
-            assert!(widths.windows(2).all(|w| w[1] <= w[0]), "{widths:?}");
-        }
-    }
-
-    #[test]
-    fn single_mode_auto_approve_agent_shows_clear_unified_permission_label() {
-        let off = antigravity(false).permission_summary();
-        assert_eq!(off.label, "Ask");
-        assert!(!off.warn);
-
-        let on = antigravity(true).permission_summary();
-        assert_eq!(on.label, "Auto-approve");
-        assert!(on.warn);
-        assert!(on.help.contains("Restarts this session when idle"));
+        let c = claude();
+        let widths: Vec<f32> = (0..=FOLDS.len()).map(|l| c.width(&k, fold_at(l))).collect();
+        assert!(widths.windows(2).all(|w| w[1] <= w[0]), "{widths:?}");
     }
 
     #[test]

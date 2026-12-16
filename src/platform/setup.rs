@@ -98,6 +98,7 @@ pub(crate) fn setup(
             sessions: Vec::new(),
             agent_commands: BTreeMap::new(),
             agent_visibility: BTreeMap::new(),
+            agent_auto_approve: BTreeMap::new(),
             allow_remote_auto_approve: true,
             rich_agent_pushes: false,
             opencode: agents::OpencodeConfig::default(),

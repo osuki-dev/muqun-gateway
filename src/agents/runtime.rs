@@ -359,6 +359,8 @@ pub struct AgentRuntime {
     copilot: copilot::CopilotState,
     manager: RwLock<Option<Arc<AgentManager>>>,
     managers: RwLock<BTreeMap<String, Arc<AgentManager>>>,
+    permission_defaults: std::sync::RwLock<BTreeMap<String, bool>>,
+    pub(crate) config_writes: tokio::sync::Mutex<()>,
     session_routes: RwLock<SessionRoutes>,
     /// Internal / ephemeral session IDs (such as temporary AI Commit helpers)
     /// hidden from session listings, WebSocket streams, search, and push notices.
@@ -684,6 +686,8 @@ impl AgentRuntime {
             copilot: local.copilot,
             manager: RwLock::new(None),
             managers: RwLock::new(BTreeMap::new()),
+            permission_defaults: std::sync::RwLock::new(BTreeMap::new()),
+            config_writes: tokio::sync::Mutex::new(()),
             session_routes: RwLock::new(SessionRoutes::default()),
             ephemeral_sessions: std::sync::RwLock::new(std::collections::HashSet::new()),
             discovery_cache: RwLock::new(None),
@@ -2029,15 +2033,37 @@ impl AgentRuntime {
         }
     }
 
+    pub(crate) fn initialize_permissions(&self, values: BTreeMap<String, bool>) {
+        *self.permission_defaults.write().unwrap() = values;
+    }
+
+    pub(crate) async fn configure_permissions(&self, kind: &str, enabled: bool) {
+        let managers = self.managers.write().await;
+        self.permission_defaults
+            .write()
+            .unwrap()
+            .insert(kind.to_owned(), enabled);
+        if let Some(manager) = managers.get(kind) {
+            manager.configure_permissions(enabled);
+        }
+    }
+
     /// Register a freshly connected manager under its agent id and let the
     /// preference order decide whether it is now the primary. Every attach
     /// path ends here.
     async fn install(&self, agent_id: &str, manager: AgentManager, origin: AgentOrigin) {
-        let replaced = self
-            .managers
-            .write()
-            .await
-            .insert(agent_id.to_string(), Arc::new(manager));
+        let replaced = {
+            let mut managers = self.managers.write().await;
+            let enabled = self
+                .permission_defaults
+                .read()
+                .unwrap()
+                .get(agent_id)
+                .copied()
+                .unwrap_or(true);
+            manager.configure_permissions(enabled);
+            managers.insert(agent_id.to_string(), Arc::new(manager))
+        };
         if let Some(old) = replaced {
             old.shutdown();
         }

@@ -43,6 +43,7 @@ pub(crate) fn test_config(token: &str) -> Config {
         }],
         agent_commands: BTreeMap::new(),
         agent_visibility: BTreeMap::new(),
+        agent_auto_approve: BTreeMap::new(),
         allow_remote_auto_approve: true,
         rich_agent_pushes: false,
         opencode: agents::OpencodeConfig::default(),
@@ -1242,6 +1243,7 @@ mod tests {
 type PreparationLog = Arc<Mutex<Vec<(bool, String)>>>;
 
 pub(crate) struct FakeAgent {
+    pub auto_approve_state: Arc<Mutex<Option<bool>>>,
     pub kind: &'static str,
     pub sessions: Vec<agents::domain::AgentSessionInfo>,
     pub failing: bool,
@@ -1396,6 +1398,7 @@ impl FakeAgent {
     pub fn new(kind: &'static str) -> Self {
         Self {
             kind,
+            auto_approve_state: Arc::default(),
             sessions: Vec::new(),
             failing: false,
             catalog: Default::default(),
@@ -1539,18 +1542,28 @@ impl agents::ports::agent::AgentPort for FakeAgent {
         self.scoped.is_some()
     }
 
-    /// Recorded as `set_auto_approve:{session}:{enabled}`, then refused as
-    /// the trait's default does.
+    fn auto_approve<'a>(
+        &'a self,
+        _id: &'a str,
+    ) -> agents::ports::agent::AgentFuture<'a, Option<bool>> {
+        Box::pin(async move { Ok(*self.auto_approve_state.lock().unwrap()) })
+    }
+
     fn set_auto_approve<'a>(
         &'a self,
         session_id: &'a str,
         enabled: bool,
     ) -> agents::ports::agent::AgentFuture<'a, ()> {
         self.record(&format!("set_auto_approve:{session_id}:{enabled}"));
-        Box::pin(async {
-            Err(agents::ports::agent::AgentError::Unsupported(
-                "session auto-approve".into(),
-            ))
+        Box::pin(async move {
+            let mut state = self.auto_approve_state.lock().unwrap();
+            if state.is_none() {
+                return Err(agents::ports::agent::AgentError::Unsupported(
+                    "session auto-approve".into(),
+                ));
+            }
+            *state = Some(enabled);
+            Ok(())
         })
     }
 

@@ -46,9 +46,24 @@ fn bounded(text: &str) -> String {
 }
 
 fn session_row(row: AgentSessionInfo) -> Value {
+    let project = row.directory.as_deref().map(|directory| {
+        let path = std::path::Path::new(directory);
+        path.ancestors()
+            .find(|parent| parent.join(".git").exists())
+            .unwrap_or(path)
+            .to_string_lossy()
+            .into_owned()
+    });
+    let branch = row.git_info.as_ref().and_then(|git| git.branch.clone());
     let mut result = json!({"asid":row.asid, "agentId":row.agent_id,
         "title":bounded(&row.title), "status":row.status,
         "directory":row.directory.unwrap_or_default(), "updatedMs":row.updated_ms});
+    if let Some(project) = project {
+        result["projectRoot"] = json!(project);
+    }
+    if let Some(branch) = branch {
+        result["branch"] = json!(branch);
+    }
     if let Some(terminal) = row.runtime.and_then(|runtime| runtime.terminal) {
         result["terminal"] = json!({"sessionId":terminal.session_id, "paneId":terminal.pane_id,
             "instanceId":terminal.instance_id});
@@ -124,6 +139,17 @@ async fn collect(state: &AppState) -> Value {
             .then_with(|| a["asid"].as_str().cmp(&b["asid"].as_str()))
     });
     sessions.truncate(MAX_SESSIONS);
+    if let Ok(parents) = crate::orchestration::all_session_parents(&state.db).await {
+        for session in &mut sessions {
+            if let Some(asid) = session["asid"].as_str() {
+                let count = parents
+                    .values()
+                    .filter(|parent| parent.as_str() == asid)
+                    .count();
+                session["childCount"] = json!(count);
+            }
+        }
+    }
     let mut workspaces = Vec::new();
     let results = futures::future::join_all(state.config.sessions.iter().map(|session| async {
         let backend = crate::terminal_backend(session);
@@ -231,6 +257,7 @@ mod tests {
         let overview = collect(&state).await;
         assert_eq!(overview["sessions"].as_array().unwrap().len(), 1);
         assert_eq!(overview["sessions"][0]["asid"], "lead");
+        assert_eq!(overview["sessions"][0]["childCount"], 1);
         assert_eq!(overview["childSessions"][0]["asid"], "bot");
     }
 

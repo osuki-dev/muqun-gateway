@@ -19,11 +19,13 @@ pub struct RuntimeSettings {
     pub deepseek: DeepseekConfig,
     pub t3: T3Config,
     pub local: LocalAgentConfigs,
+    pub auto_approve: std::collections::BTreeMap<String, bool>,
 }
 
 impl RuntimeSettings {
     pub(crate) fn from_config(config: &crate::Config) -> Self {
         Self {
+            auto_approve: config.agent_auto_approve.clone(),
             opencode: config.opencode.clone(),
             deepseek: config.deepseek.clone(),
             t3: config.t3.clone(),
@@ -50,13 +52,15 @@ pub fn build_runtime(
     if !enabled {
         return AgentRuntime::disabled();
     }
-    AgentRuntime::with_local_configs(
+    let runtime = AgentRuntime::with_local_configs(
         settings.opencode,
         settings.deepseek,
         settings.t3,
         settings.local,
         state_dir,
-    )
+    );
+    runtime.initialize_permissions(settings.auto_approve);
+    runtime
 }
 
 /// Whether the shared SQLite store is encrypted at rest. Mirrors

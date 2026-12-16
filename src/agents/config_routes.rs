@@ -7,8 +7,8 @@
 //! admin token only in cleartext mode, where it already acts as the App).
 //! A linked computer's token, an agent's MCP token and the admin token in the
 //! default encrypted mode are refused. Secrets are write-only and never
-//! logged. Changes are written under the cross-process config lock and apply
-//! when the gateway next starts.
+//! logged. Changes are written under the cross-process config lock. Agent
+//! permissions apply to subsequent deliveries/launches; other fields need a restart.
 //!
 //! Trust boundary: a path is checked when it is stored (absolute, no `..`, an
 //! executable file); what it names at launch is the owner's filesystem's, as
@@ -103,6 +103,12 @@ fn stored(config: &Config, kind: &str) -> Option<Map<String, Value>> {
         map.entry(field.to_string()).or_insert(Value::Null);
     }
     map.retain(|key, _| fields(kind).contains(&key.as_str()));
+    if super::auto_approve::native_bypass(kind).is_some() {
+        map.insert(
+            "auto_approve".into(),
+            json!(config.agent_auto_approve.get(kind).copied().unwrap_or(true)),
+        );
+    }
     Some(map)
 }
 
@@ -111,7 +117,10 @@ fn parse<T: DeserializeOwned>(map: Map<String, Value>) -> Result<T, String> {
 }
 
 /// Put `map` back as `kind`'s block.
-fn replace(config: &mut Config, kind: &str, map: Map<String, Value>) -> Result<(), String> {
+fn replace(config: &mut Config, kind: &str, mut map: Map<String, Value>) -> Result<(), String> {
+    if let Some(value) = map.remove("auto_approve").and_then(|value| value.as_bool()) {
+        config.agent_auto_approve.insert(kind.to_owned(), value);
+    }
     match kind {
         "opencode" => config.opencode = parse(map)?,
         "deepseek" => config.deepseek = parse(map)?,
@@ -268,11 +277,13 @@ fn valid_package(text: &str) -> bool {
 
 /// `value` checked as `field` of `kind`, as it will be stored.
 fn checked(kind: &str, field: &str, value: &Value) -> Result<Value, (StatusCode, Json<Value>)> {
-    if !fields(kind).contains(&field) {
+    if (field == "auto_approve" && super::auto_approve::native_bypass(kind).is_none())
+        || (field != "auto_approve" && !fields(kind).contains(&field))
+    {
         return Err(invalid(field, "not a field of this agent"));
     }
     match field {
-        "enabled" | "autostart" => value
+        "auto_approve" | "enabled" | "autostart" => value
             .as_bool()
             .map(Value::Bool)
             .ok_or_else(|| invalid(field, "must be true or false")),
@@ -400,7 +411,10 @@ pub(crate) async fn patch_config(
         let value = checked(&kind, &field, &value)?;
         changes.push((field, value));
     }
+    let _update = state.agent_runtime.config_writes.lock().await;
     let path = config_file(&state)?.to_owned();
+    let restart_required = changes.iter().any(|(field, _)| field != "auto_approve");
+    let updated_kind = kind.clone();
     let stored = tokio::task::spawn_blocking(move || -> ApiResult<Map<String, Value>> {
         let _writer = crate::platform::store::acquire_config_lock(&path).map_err(|_| {
             api_error(
@@ -449,8 +463,13 @@ pub(crate) async fn patch_config(
         )
     })??;
     let mut stored = stored;
-    // Agent runtimes read their block once, at start.
-    stored.insert("restart_required".into(), json!(true));
+    if let Some(enabled) = stored.get("auto_approve").and_then(Value::as_bool) {
+        state
+            .agent_runtime
+            .configure_permissions(&updated_kind, enabled)
+            .await;
+    }
+    stored.insert("restart_required".into(), json!(restart_required));
     Ok(Json(Value::Object(stored)))
 }
 
@@ -519,6 +538,51 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+
+    #[tokio::test]
+    async fn agent_permissions_default_to_approve_and_persist_without_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, path) = state_with_file(dir.path());
+        let (_, before) = call(&state, "GET", "/api/agents/config", "app-token", None).await;
+        assert_eq!(before["agents"]["codex"]["auto_approve"], true);
+        let revision = before["agents"]["codex"]["revision"].clone();
+        let (status, saved) = call(
+            &state,
+            "PATCH",
+            "/api/agents/codex/config",
+            "app-token",
+            Some(json!({"revision": revision, "auto_approve": false})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["auto_approve"], false);
+        assert_eq!(saved["restart_required"], false);
+        let reloaded = read_config(&path).unwrap();
+        assert_eq!(reloaded.agent_auto_approve.get("codex"), Some(&false));
+        assert_eq!(stored(&reloaded, "claude").unwrap()["auto_approve"], true);
+        let (status, _) = call(
+            &state,
+            "PATCH",
+            "/api/agents/codex/config",
+            "app-token",
+            Some(json!({"revision": revision, "auto_approve": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = call(
+            &state,
+            "PATCH",
+            "/api/agents/codex/config",
+            "peer-token",
+            Some(json!({"auto_approve": true})),
+        )
+        .await;
+        assert!(status.is_client_error());
+        assert_eq!(
+            read_config(&path).unwrap().agent_auto_approve.get("codex"),
+            Some(&false)
+        );
     }
 
     #[tokio::test]
