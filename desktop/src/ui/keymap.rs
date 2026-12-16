@@ -2465,8 +2465,9 @@ mod tests {
             let close = KeyEvent {
                 key: Key::Command('w'),
                 mods: Mods {
-                    ctrl: true,
-                    cmd: crate::platform::is_macos(),
+                    ctrl: !crate::platform::is_macos(),
+                    logo: crate::platform::is_macos(),
+                    cmd: true,
                     ..Mods::default()
                 },
             };

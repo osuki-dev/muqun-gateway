@@ -812,7 +812,7 @@ pub struct TerminalAccessLocation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentConfigSave {
     /// Stored; it applies after the gateway restarts.
-    Saved,
+    Saved { restart_required: bool },
     /// `400 invalid_field`: the gateway's words, about `field` when it names one.
     Invalid {
         field: Option<String>,

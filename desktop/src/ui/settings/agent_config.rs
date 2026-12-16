@@ -57,8 +57,10 @@ impl AgentConfigView {
         self.invalid.remove(kind);
         self.superseded.remove(kind);
         match result {
-            Ok(AgentConfigSave::Saved) => {
-                self.restart.insert(kind.to_owned());
+            Ok(AgentConfigSave::Saved { restart_required }) => {
+                if restart_required {
+                    self.restart.insert(kind.to_owned());
+                }
                 return true;
             }
             Ok(AgentConfigSave::Invalid {
@@ -108,6 +110,7 @@ const APPROVALS: &[(Option<&str>, &str)] = &[(Some("ask"), "Ask"), (Some("never"
 
 /// The fields in the order they are shown, with their titles.
 const FIELDS: &[(&str, &str)] = &[
+    ("auto_approve", "Auto-approve"),
     ("enabled", "Enabled"),
     ("autostart", "Start with the Gateway"),
     ("binary", "Program"),
@@ -498,7 +501,12 @@ mod tests {
             view.refused.get("pi").map(String::as_str),
             Some("only the owner")
         );
-        assert!(view.apply_written("pi", Ok(AgentConfigSave::Saved)));
+        assert!(view.apply_written(
+            "pi",
+            Ok(AgentConfigSave::Saved {
+                restart_required: true
+            })
+        ));
         assert!(view.refused.is_empty() && view.superseded.is_empty());
         assert!(view.restart.contains("pi"));
     }

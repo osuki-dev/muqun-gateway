@@ -421,6 +421,18 @@ impl EventContext {
 }
 
 impl AgentManager {
+    pub(crate) fn permission_default(&self) -> bool {
+        self.session_service
+            .permissions
+            .configured()
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn configure_permissions(&self, enabled: bool) {
+        self.session_service.permissions.set(enabled);
+        self.agent.set_default_auto_approve(enabled);
+    }
+
     /// Attempt to discover and initialize available agents (such as OpenCode V2).
     pub async fn discover() -> Option<Self> {
         let endpoint = OpencodeEndpoint::discover().await?;
@@ -481,12 +493,13 @@ impl AgentManager {
         shutdown_handle: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         mirror.publish_history_to(events_tx.clone());
+        let mut sessions = SessionService::with_memory_mirror(agent.clone(), mirror.clone());
+        let mut prompts = PromptService::new(agent.clone());
+        sessions.permissions = Arc::default();
+        prompts.permissions = sessions.permissions.clone();
         Self {
-            session_service: Arc::new(SessionService::with_memory_mirror(
-                agent.clone(),
-                mirror.clone(),
-            )),
-            prompt_service: Arc::new(PromptService::new(agent.clone())),
+            session_service: Arc::new(sessions),
+            prompt_service: Arc::new(prompts),
             interaction_service: Arc::new(InteractionService::new(agent.clone(), mirror.clone())),
             account_limits: AccountLimitsCache::default(),
             agent,

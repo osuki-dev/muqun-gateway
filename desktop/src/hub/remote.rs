@@ -1288,7 +1288,9 @@ impl SessionHub for RemoteHub {
                 .await?;
             let code = json.pointer("/error/code").and_then(Value::as_str);
             Ok(match (status, code) {
-                (200..=299, _) => super::AgentConfigSave::Saved,
+                (200..=299, _) => super::AgentConfigSave::Saved {
+                    restart_required: json["restart_required"].as_bool().unwrap_or(true),
+                },
                 (409, Some("config_changed")) => super::AgentConfigSave::Changed,
                 (400, Some("invalid_field")) => super::AgentConfigSave::Invalid {
                     field: json
@@ -6092,7 +6094,9 @@ mod tests {
             hub.set_agent_config("pi", change("enabled", json!(false)), Some("r1".into()))
                 .await
                 .unwrap(),
-            crate::hub::AgentConfigSave::Saved
+            crate::hub::AgentConfigSave::Saved {
+                restart_required: true
+            }
         );
         assert_eq!(
             writes.lock().unwrap()[0],

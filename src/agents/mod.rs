@@ -14,6 +14,7 @@ pub mod drafts;
 pub mod handoff;
 pub mod manager;
 pub mod message_images;
+pub(crate) mod permission_policy;
 pub mod ports;
 pub(crate) mod preview_cache;
 pub(crate) mod routes;

@@ -76,6 +76,9 @@ pub(crate) struct Config {
     /// starting. Omitted when empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) agent_visibility: BTreeMap<String, String>,
+    /// Global native permission preference per agent. Missing entries auto-approve.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) agent_auto_approve: BTreeMap<String, bool>,
     /// Let a paired phone put a session into its agent's own bypass mode
     /// (`POST /api/agent-sessions/{asid}/auto-approve` with `enabled: true`),
     /// after which that agent asks the owner nothing. On by default; the

@@ -3778,16 +3778,6 @@ pub fn catalog_models(view: &crate::hub::CatalogView) -> Vec<(String, String, St
         .collect()
 }
 
-pub(super) fn mode_label(id: &str, catalog_name: Option<&str>) -> String {
-    if let Some(name) = catalog_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != id)
-    {
-        return name.to_string();
-    }
-    super::labels::readable_catalog_id(id)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn effort_menu(
     s: &UiState,

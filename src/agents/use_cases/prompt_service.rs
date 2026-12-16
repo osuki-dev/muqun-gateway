@@ -6,11 +6,15 @@ use crate::agents::ports::agent::{append_attachment_paths, AgentError, AgentPort
 
 pub struct PromptService {
     agent: Arc<dyn AgentPort>,
+    pub(crate) permissions: Arc<crate::agents::permission_policy::PermissionPolicy>,
 }
 
 impl PromptService {
     pub fn new(agent: Arc<dyn AgentPort>) -> Self {
-        Self { agent }
+        Self {
+            agent,
+            permissions: Arc::default(),
+        }
     }
 
     pub async fn send_prompt(
@@ -46,6 +50,7 @@ impl PromptService {
         attachments: &[String],
         delivery: Option<&str>,
     ) -> Result<Option<String>, AgentError> {
+        self.permissions.apply(self.agent.as_ref(), &asid.0).await?;
         // All adapters receive the same intent. Providers with a native inbox
         // own their queue; Codex implements that contract in its adapter.
         if attachments.is_empty() {

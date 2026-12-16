@@ -979,3 +979,22 @@ does not move the configuration. PUT uses `base_rev`; conflicting edits return
 continuation, review, and quota takeover. Historical run requests remain intact.
 Desktop reuses its pool picker with an explicit global/scoped editing target;
 scoped drafts are saved deliberately and never mutate global preferences.
+
+### Gateway-owned agent permissions and Home groups
+
+`agent_global_permissions_v1` exposes `auto_approve` in the existing owner-only
+agent configuration GET/PATCH endpoints for adapters with a native permission
+control. The default is true, stored in `agent_auto_approve` by agent kind.
+Permission-only writes accept a revision for conflict detection and do not require a Gateway
+restart. Every subsequent delivery applies the current preference; launch-only
+adapters apply it on their next launch or idle restart. Busy launch-only sessions
+continue without interruption. DeepSeek has no native blanket permission control
+and therefore does not advertise an editable permission preference. There is no
+per-session permission endpoint or composer permission selector.
+
+`home_session_groups_v1` adds `projectRoot`, `branch`, and `childCount` to Home
+session metadata. Project roots follow the nearest Git ancestor, as Desktop does.
+Bot counts come from durable session-parent links, including historical tasks;
+Home's running-task filter must not determine session lineage. Clients expand
+children through the existing authenticated children endpoint, scoped to the
+session's Gateway, and preserve unavailable children in the displayed group count.

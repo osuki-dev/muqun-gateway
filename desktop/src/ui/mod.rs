@@ -4800,9 +4800,6 @@ impl UiState {
         }
         use crate::model::compose::ComposeCommand as C;
         self.request_session_catalog(info);
-        self.send(Command::Compose(C::AutoApprove {
-            asid: info.asid.clone(),
-        }));
         if !self.is_remote_session() {
             if let Some(cwd) = info.directory.clone() {
                 self.send(Command::Compose(C::Branch { cwd }));
