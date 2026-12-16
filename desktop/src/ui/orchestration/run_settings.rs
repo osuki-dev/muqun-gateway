@@ -51,7 +51,7 @@ fn request(s: &mut UiState, write: bool) {
     editor.ticket = Some(ticket);
     editor.error = None;
     let computer = editor.computer.clone();
-    let path = format!("api/orchestrations/{}/pools", editor.run);
+    let path = format!("{}/pools", editor.run);
     s.orchestration.pool_tickets.insert(ticket, write);
     s.send(Command::Orchestration {
         computer,
@@ -126,12 +126,25 @@ pub(super) fn on_answer(
 
 pub(super) fn button(s: &UiState, k: &Kit, run: &MaoRun) -> El {
     let id = run.id.clone();
-    Button::new(tr_ref(s.cfg.general.language, "Model configuration"))
-        .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Small)
-        .on_press(move |s: &mut UiState| open(s, &id))
-        .build(k)
-        .key(format!("mao-pools-open-{}", run.id))
+    icons::header_button(
+        &icons::SETTINGS,
+        tr_ref(s.cfg.general.language, "Model configuration"),
+    )
+    .control_size(ControlSize::Small)
+    .on_press(move |s: &mut UiState| {
+        if s.orchestration
+            .pool_editor
+            .as_ref()
+            .is_some_and(|editor| editor.run == id)
+        {
+            s.orchestration.pool_editor = None;
+            s.menu = None;
+        } else {
+            open(s, &id);
+        }
+    })
+    .build(k)
+    .key(format!("mao-pools-open-{}", run.id))
 }
 
 pub(super) fn panel(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
@@ -147,7 +160,13 @@ pub(super) fn panel(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
         .unwrap_or_default();
     let mut card = col().key("mao-scoped-pools").w_full().gap(10.0).padding(12.0)
         .radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak)
-        .child(text(format!("{} · {title}", tr_ref(language, "Model configuration"))).font(k.ty.small_medium).wrap())
+        .child(row().w_full().gap(8.0).center_y()
+            .child(text(format!("{} · {title}", tr_ref(language, "Model configuration")))
+                .font(k.ty.small_medium).color(k.c.text_base).truncate().grow(1.0).min_w(0.0))
+            .child(icons::header_button(k.glyph.close, tr_ref(language, "Close"))
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut UiState| { s.orchestration.pool_editor = None; s.menu = None; })
+                .build(k)))
         .child(row().gap(8.0).flex_wrap().children([
             Button::new(tr_ref(language, "Follow global settings"))
                 .variant(if !editor.independent { ButtonVariant::Submit } else { ButtonVariant::Neutral })
@@ -190,13 +209,6 @@ pub(super) fn panel(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
                 .disabled(busy)
                 .on_press(|s: &mut UiState| request(s, false))
                 .build(k),
-            Button::new(tr_ref(language, "Close"))
-                .variant(ButtonVariant::GhostMuted)
-                .on_press(|s: &mut UiState| {
-                    s.orchestration.pool_editor = None;
-                    s.menu = None;
-                })
-                .build(k),
         ]),
     );
     Some(card)
@@ -205,6 +217,70 @@ pub(super) fn panel(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn editor_load_and_save_reach_the_scoped_gateway_route() {
+        use crate::hub::{LocalGateway, RemoteHub, SessionHub};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let hub = RemoteHub::for_gateway(LocalGateway {
+                url: format!("http://{}", listener.local_addr().unwrap()),
+                token: "test-token".into(), device_id: None, transport_key: None,
+            }).unwrap();
+            let server = tokio::spawn(async move {
+                for expected in ["GET /api/meta ", "GET /api/orchestrations/run-1/pools ", "PUT /api/orchestrations/run-1/pools "] {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut bytes = Vec::new();
+                    let mut chunk = [0; 4096];
+                    let (head, len) = loop {
+                        let n = socket.read(&mut chunk).await.unwrap();
+                        assert!(n > 0);
+                        bytes.extend_from_slice(&chunk[..n]);
+                        if let Some(at) = bytes.windows(4).position(|v| v == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&bytes[..at]).to_lowercase();
+                            let len = headers.lines().find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+                            break (at + 4, len);
+                        }
+                    };
+                    while bytes.len() < head + len {
+                        let n = socket.read(&mut chunk).await.unwrap();
+                        assert!(n > 0);
+                        bytes.extend_from_slice(&chunk[..n]);
+                    }
+                    assert!(String::from_utf8_lossy(&bytes).starts_with(expected));
+                    if expected.starts_with("PUT") {
+                        let sent: serde_json::Value = serde_json::from_slice(&bytes[head..]).unwrap();
+                        assert_eq!(sent["base_rev"], 9);
+                        assert_eq!(sent["independent"], true);
+                    }
+                    let body = if expected.contains("/api/meta") {
+                        serde_json::json!({"capabilities":["agent_orchestration_preview_v1","agent_orchestration_scoped_pools_v1"]})
+                    } else {
+                        serde_json::json!({"rev":9,"independent":true,"shepherd_pool":[],"agent_pool":[]})
+                    }.to_string();
+                    socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                }
+            });
+            let (tx, mut rx) = crate::model::commands::channel();
+            let mut s = UiState::new(tx);
+            s.orchestration.runs.push(MaoRun { id: "run-1".into(), ..Default::default() });
+            open(&mut s, "run-1");
+            for write in [false, true] {
+                if write { request(&mut s, true); }
+                let (ticket, request) = loop {
+                    if let Command::Orchestration { ticket, request, .. } = rx.try_recv().expect("editor request") {
+                        break (ticket, request);
+                    }
+                };
+                let answer = hub.orchestration(request).await.unwrap();
+                assert!(on_answer(&mut s, ticket, &Ok(answer)));
+                assert!(s.orchestration.pool_editor.as_ref().unwrap().loaded);
+            }
+            server.await.unwrap();
+        }).await.expect("scoped settings round trip");
+    }
 
     #[test]
     fn late_scoped_settings_answers_cannot_replace_another_runs_editor_or_global_pools() {

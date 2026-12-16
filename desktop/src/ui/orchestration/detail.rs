@@ -603,6 +603,7 @@ pub(super) fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -
                         .min_w(120.0),
                 )
                 .children(turn_nav)
+                .child(run_settings::button(s, k, run))
                 .children(compact.then(|| {
                     Button::new(format!("{} ↗", tr_ref(language, "Overview")))
                         .variant(ButtonVariant::GhostMuted)

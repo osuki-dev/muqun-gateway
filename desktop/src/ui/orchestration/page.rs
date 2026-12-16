@@ -24,16 +24,6 @@ pub fn page_view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                 stick_bottom: false,
             })
             .scroll_bar(k)
-    } else if let Some(panel) = run_settings::panel(s, k, layer) {
-        col()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .child(panel)
-            .scroll(rune::ScrollSpec {
-                stick_bottom: false,
-            })
-            .scroll_bar(k)
     } else if s.orchestration.runs.is_empty() {
         page_empty(s, k)
     } else if groups.is_empty() {
@@ -43,7 +33,7 @@ pub fn page_view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .color(k.c.text_muted),
         )
     } else {
-        page_list(s, k, &groups)
+        page_list(s, k, &groups, layer)
     };
 
     let page = col()
@@ -52,17 +42,6 @@ pub fn page_view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         .h_full()
         .min_h(0.0)
         .child(page_head(s, k, stacked))
-        .child(
-            Button::new(tr_ref(language, "Global model defaults"))
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut UiState| {
-                    s.orchestration.show_global_pools = !s.orchestration.show_global_pools;
-                    s.orchestration.pool_editor = None;
-                    s.menu = None;
-                })
-                .build(k),
-        )
         .children((!s.orchestration.runs.is_empty()).then(|| page_filters(s, k)))
         .child(body);
 
@@ -78,19 +57,33 @@ pub fn page_view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
 
 fn page_head(s: &UiState, k: &Kit, stacked: bool) -> El {
     let language = s.cfg.general.language;
-    let controls = row().gap(8.0).center_y().flex_wrap().child(
-        Button::new(tr_ref(language, "New task"))
-            .variant(ButtonVariant::Submit)
-            .control_size(ControlSize::Small)
-            .on_press(|s: &mut UiState| {
-                if !s.cfg.ui.mao.enabled {
-                    toggle_enabled(s, Slot::Start);
-                }
-                s.go(Mode::Home);
-            })
-            .build(k)
-            .key("mao-page-new"),
-    );
+    let controls = row()
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            icons::header_button(&icons::SETTINGS, tr_ref(language, "Global model defaults"))
+                .on_press(|s: &mut UiState| {
+                    s.orchestration.show_global_pools = !s.orchestration.show_global_pools;
+                    s.orchestration.pool_editor = None;
+                    s.menu = None;
+                })
+                .build(k)
+                .key("mao-global-pools"),
+        )
+        .child(
+            Button::new(tr_ref(language, "New task"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut UiState| {
+                    if !s.cfg.ui.mao.enabled {
+                        toggle_enabled(s, Slot::Start);
+                    }
+                    s.go(Mode::Home);
+                })
+                .build(k)
+                .key("mao-page-new"),
+        );
 
     let line = if stacked { col() } else { row().center_y() };
     line.key("mao-head")
@@ -135,7 +128,7 @@ fn page_filters(s: &UiState, k: &Kit) -> El {
             if attention {
                 k.c.warning.icon.alpha(0.18)
             } else {
-                k.c.layer_02.alpha(0.85)
+                k.c.text_base.alpha(0.10)
             }
         } else if attention {
             k.c.warning.icon.alpha(0.10)
@@ -344,7 +337,7 @@ fn reason(run: &MaoRun, language: Language) -> String {
     }
 }
 
-fn page_list(s: &UiState, k: &Kit, groups: &[(&MaoRun, usize)]) -> El {
+fn page_list(s: &UiState, k: &Kit, groups: &[(&MaoRun, usize)], layer: &mut Vec<El>) -> El {
     let language = s.cfg.general.language;
     let now = now_ms();
     let mut rows = col().key("mao-rows").w_full().padding(24.0).gap(12.0);
@@ -407,9 +400,9 @@ fn page_list(s: &UiState, k: &Kit, groups: &[(&MaoRun, usize)]) -> El {
                                 BadgeVariant::Subtle
                             })
                             .build(k),
-                    ),
+                    )
+                    .child(run_settings::button(s, k, run)),
             );
-        card = card.child(run_settings::button(s, k, run));
         if progress.total > 0 {
             let mut line = tr(language, "Tasks completed: {done}/{total}")
                 .replace("{done}", &progress.done.to_string())
@@ -484,6 +477,13 @@ fn page_list(s: &UiState, k: &Kit, groups: &[(&MaoRun, usize)]) -> El {
                 ),
         );
         rows = rows.child(card);
+        if s.orchestration
+            .pool_editor
+            .as_ref()
+            .is_some_and(|editor| editor.run == run.id)
+        {
+            rows = rows.children(run_settings::panel(s, k, layer));
+        }
     }
     col()
         .key("mao-list-scroll")

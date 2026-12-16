@@ -1,5 +1,7 @@
 # Gateway preview
 
+- Desktop keeps Shepherd model settings behind compact, labeled gear icons in the Overview and task headers. Per-conversation settings expand beside their task, and scoped configuration requests use the correct Gateway route instead of reporting an unsupported upgrade. Restart Desktop after installing; no Gateway migration or herdr-core change is required.
+
 - Shepherd supports optional Lead-conversation model pools. An override replaces both global pools; new dispatch, warm Bot continuation, quota takeover, and review use the same effective configuration. Restoring inheritance follows the latest global pools. The additive `agent_orchestration_scoped_pools_v1` capability gates the editor on newer clients; older clients retain their existing endpoints. Restart Gateway after installing.
 
 - Continuing a conversation after its Shepherd run ends still uses the current saved Bot model and provider for new delegations and follow-ups. Restored live sessions are attributed by their exact tool calls; durable cross-agent children are included in child and descendant queries after restart.

@@ -76,9 +76,7 @@ fn window_compact_view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         {
             content = content.children(run_settings::panel(s, k, layer));
         } else {
-            content = content
-                .child(run_settings::button(s, k, run))
-                .child(run_inspector(s, k, run, true));
+            content = content.child(run_inspector(s, k, run, true));
         }
     } else {
         content = content.child(page_empty(s, k));
