@@ -4371,6 +4371,7 @@ async fn the_list_does_not_wait_for_a_run_something_holds() {
 #[tokio::test]
 async fn a_lead_with_no_pool_is_taken_over_by_another_connected_agent() {
     let state = state();
+    let workspace = tempfile::tempdir().unwrap();
     let codex = agent("codex");
     let codex_prompts = codex.prompts.clone();
     state
@@ -4379,7 +4380,16 @@ async fn a_lead_with_no_pool_is_taken_over_by_another_connected_agent() {
         .await;
     state.agent_runtime.attach_for_test(codex.manager()).await;
     // A start that names no pool.
-    let (run_id, lead) = started(&state, "Add a flag").await;
+    // Handoff inspects the workspace: never scan other tests' repositories in /tmp.
+    kernel::spawn(state.clone());
+    let mut req = request();
+    req.cwd = workspace.path().to_string_lossy().into_owned();
+    req.goal = "Add a flag".into();
+    req.coordinator = "claude".into();
+    let (status, body) = call(&state, "token", "POST", "/api/orchestrations", json!(req)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let run_id = body["run"]["id"].as_str().unwrap().to_owned();
+    let lead = TaskId(body["run"]["task_id"].as_str().unwrap().to_owned());
     until(&state, &run_id, "the Lead is an item", |run| {
         item(run, &lead)["role"] == "lead"
     })
