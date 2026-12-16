@@ -4892,7 +4892,12 @@ impl Core {
         }
         let mut read_all = true;
         for asid in &targets {
-            if !self.is_open(asid) || self.catch_up(asid).await {
+            // A timeline delta cannot reconcile status, inbox or approvals.
+            // In particular, a restarted Gateway can have no new rows while
+            // the Desktop still holds the previous process's Busy state.
+            // Explicit resync/focus reads must refresh the complete session;
+            // ordinary live timeline events retain their incremental path.
+            if !self.is_open(asid) {
                 continue;
             }
             match within(PANE_READ_TIMEOUT, self.hub.snapshot(asid)).await {
@@ -7297,6 +7302,38 @@ mod tests {
             Update::Error(UiError { unreachable: true, message, .. })
                 if message.starts_with("Could not reach computer")
         )));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_refreshes_session_state_even_when_the_timeline_has_no_new_rows() {
+        let fake = quiet_fake_hub();
+        let core = core_with_fake_hub(fake.clone());
+        *core.state().active.lock().unwrap() = Some(id("pane"));
+        core.state()
+            .last_seq
+            .lock()
+            .unwrap()
+            .insert("pane".into(), 50);
+        // The restarted Gateway has no timeline delta, but the old Busy state
+        // and pending inbox are no longer authoritative.
+        core.resync(None).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let snapshots: Vec<_> = core
+            .inbox
+            .take()
+            .into_iter()
+            .filter_map(|update| {
+                if let Update::Snapshot(snapshot) = update {
+                    Some(snapshot)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].info.status, AgentSessionStatus::Idle);
+        assert!(snapshots[0].inbox.is_empty());
+        assert_eq!(core.state().last_seq.lock().unwrap().get("pane"), Some(&1));
     }
 
     #[tokio::test(start_paused = true)]

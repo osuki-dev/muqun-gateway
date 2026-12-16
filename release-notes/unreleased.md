@@ -1,5 +1,7 @@
 # Gateway preview
 
+- Desktop refreshes complete open-session state after reconnecting, including busy status, queued messages, and approvals even when the transcript has no new rows. This avoids keeping stale state across a Gateway restart; messages are not automatically resubmitted. Restart Desktop once after installing this fix.
+
 - Home Tasks shows only queued, starting, and running work. Waiting, paused, failed, cancelled, and completed tasks remain in Tasks history. Running children remain visible when a parent is hidden. Gateway filters before limiting the feed; App also handles older servers and cached rows. No native or dependency upgrade is required.
 
 
