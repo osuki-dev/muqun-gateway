@@ -1664,5 +1664,10 @@
   "No models configured": "尚未配置模型",
   "On quota exhaustion, switch in priority order within the effective pool only. If none is available, pause.": "额度耗尽时仅按当前生效池的顺序切换；全部不可用时暂停。",
   "Uses the latest global Lead and Bot pools. Saving this choice removes the local override.": "使用全局最新的 Lead 和 Bot 池。保存此选项将清除本编排的独立配置。",
-  "Orchestration model pools saved": "编排模型池已保存"
+  "Orchestration model pools saved": "编排模型池已保存",
+  "Reading the Shepherd settings of {computer}…": "正在读取 {computer} 的 Shepherd 设置…",
+  "The Gateway on {computer} cannot keep its own Shepherd settings, so orchestration started there uses this computer's. Update that Gateway to set them separately.": "{computer} 上的 Gateway 无法单独保存 Shepherd 设置，在那里启动的编排会使用本机的设置。升级该 Gateway 后即可单独设置。",
+  "Shepherd is not set up on {computer} yet.": "{computer} 还没有设置 Shepherd。",
+  "These settings are saved on {computer} and apply to orchestration started there.": "这些设置保存在 {computer} 上，在那里启动的编排都使用它们。",
+  "Use this computer's settings": "沿用本机设置"
 }

@@ -54,11 +54,106 @@ pub(super) fn parse_role_slice_json(entries: &[serde_json::Value]) -> Vec<MaoRol
         .collect()
 }
 
-/// The gateway whose Shepherd settings `cfg.ui.mao` mirrors: this computer's
-/// own, whichever computer is shown. Reads, the seed, edits and frames
-/// concern it alone; any other gateway is never read, so it is never written,
-/// its frames are not taken, and starts there carry the pools.
-pub(super) const SETTINGS_GATEWAY: &str = "local";
+/// This computer, the one Desktop runs on.
+pub(super) const THIS_COMPUTER: &str = "local";
+
+/// The computer shown, normalized.
+pub(super) fn shown_computer(s: &UiState) -> String {
+    crate::config::normalize_active_computer(s.current_computer())
+}
+
+/// The gateway whose Shepherd settings `cfg.ui.mao` mirrors: the shown
+/// computer's, or this computer's while the shown one's gateway keeps none
+/// (an older gateway, which gets this computer's pools with each start).
+/// Reads, edits and frames of any other gateway update what is held of it,
+/// never what is shown.
+pub(super) fn settings_gateway(s: &UiState) -> String {
+    let shown = shown_computer(s);
+    if s.orchestration.settings_unsupported.contains(&shown) {
+        THIS_COMPUTER.to_string()
+    } else {
+        shown
+    }
+}
+
+/// Where the Shepherd settings shown come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SettingsSource {
+    /// The shown computer's gateway keeps them, at `rev` (0: never set).
+    Shown { rev: u64 },
+    /// The shown computer's settings are not read yet.
+    Reading,
+    /// The shown computer's gateway keeps none: this computer's are used.
+    ThisComputer,
+}
+
+pub(super) fn settings_source(s: &UiState) -> SettingsSource {
+    let shown = shown_computer(s);
+    if s.orchestration.settings_unsupported.contains(&shown) {
+        return SettingsSource::ThisComputer;
+    }
+    match s.orchestration.settings.get(&shown) {
+        Some(gateway) => SettingsSource::Shown { rev: gateway.rev },
+        None => SettingsSource::Reading,
+    }
+}
+
+/// This computer's settings as held: the shown ones while they are its,
+/// otherwise the last heard from its gateway.
+fn this_computers_fields(s: &UiState) -> Option<SettingsFields> {
+    if settings_gateway(s) == THIS_COMPUTER {
+        Some(settings_body(&s.cfg.ui.mao))
+    } else {
+        s.orchestration
+            .settings
+            .get(THIS_COMPUTER)
+            .map(GatewaySettings::shown)
+    }
+}
+
+/// Whether `fields` are those of a gateway that never had settings.
+fn never_set(fields: &SettingsFields) -> bool {
+    serde_json::Value::Object(fields.clone())
+        == serde_json::json!({"enabled": false, "shepherd_pool": [], "agent_pool": []})
+}
+
+/// This computer's settings when they say anything: what another computer
+/// that never had settings can take.
+pub(super) fn this_computers_settings(s: &UiState) -> Option<SettingsFields> {
+    this_computers_fields(s).filter(|fields| !never_set(fields))
+}
+
+/// Give the shown computer, which never had settings, this computer's. An
+/// entry this computer runs on that computer runs there on itself.
+pub(super) fn take_this_computers_settings(s: &mut UiState) {
+    let target = shown_computer(s);
+    if target == THIS_COMPUTER || settings_source(s) != (SettingsSource::Shown { rev: 0 }) {
+        return;
+    }
+    let Some(mut fields) = this_computers_settings(s) else {
+        return;
+    };
+    let name = s.computer_name(&target);
+    for key in ["shepherd_pool", "agent_pool"] {
+        if let Some(pool) = fields.get_mut(key).and_then(|v| v.as_array_mut()) {
+            for entry in pool.iter_mut().filter_map(|e| e.as_object_mut()) {
+                if entry.get("machine").and_then(|m| m.as_str()) == Some(name.as_str()) {
+                    entry.remove("machine");
+                }
+            }
+        }
+    }
+    send_settings_edit(s, &target, fields);
+}
+
+/// Another computer is shown: its Shepherd settings show at once when they
+/// are held, and are read when they are not.
+pub fn on_computer_shown(s: &mut UiState) {
+    super::bots::on_computer_shown(s);
+    let key = settings_gateway(s);
+    show_gateway_settings(s, &key);
+    ensure_settings_read(s);
+}
 
 /// An `orchestration.settings` frame: taken when it is newer than what is
 /// held, from a gateway whose settings were read.
@@ -76,8 +171,12 @@ pub fn on_gateway_settings(s: &mut UiState, computer: &str, settings: serde_json
     }
 }
 
-/// Show `computer`'s settings, with the edits it has not answered yet.
+/// Show `computer`'s settings, with the edits it has not answered yet, when
+/// they are the ones `cfg.ui.mao` mirrors.
 fn show_gateway_settings(s: &mut UiState, computer: &str) {
+    if computer != settings_gateway(s) {
+        return;
+    }
     let Some(target) = s
         .orchestration
         .settings
@@ -108,32 +207,35 @@ fn show_gateway_settings(s: &mut UiState, computer: &str) {
     }
 }
 
-/// Read the Shepherd settings when the gateway they live on (re)connects or
-/// resyncs.
+/// Read the Shepherd settings of this computer or the shown one when its
+/// gateway (re)connects or resyncs; no other gateway's are read.
 fn request_settings_read(s: &mut UiState, computer: &str) {
-    if crate::config::normalize_active_computer(computer) == SETTINGS_GATEWAY {
-        s.orchestration.settings_unsupported = false;
+    let key = crate::config::normalize_active_computer(computer);
+    if key == THIS_COMPUTER || key == shown_computer(s) {
         send_settings(
             s,
-            SETTINGS_GATEWAY,
+            &key,
             SettingsTicket::Read,
             crate::hub::OrchestrationRequest::SettingsRead,
         );
     }
 }
 
-/// Make sure a read of this computer's gateway settings is on its way (at
-/// app start, and for an edit made before they were read).
+/// Make sure the settings of this computer and of the shown one are read or
+/// on their way (at app start, on a switch, and for an edit made before they
+/// were read).
 pub fn ensure_settings_read(s: &mut UiState) {
-    let reading = s
-        .orchestration
-        .settings_tickets
-        .values()
-        .any(|(computer, kind)| {
-            computer == SETTINGS_GATEWAY && matches!(kind, SettingsTicket::Read)
-        });
-    if !reading {
-        request_settings_read(s, SETTINGS_GATEWAY);
+    for key in [THIS_COMPUTER.to_string(), shown_computer(s)] {
+        let held = s.orchestration.settings.contains_key(&key)
+            || s.orchestration.settings_unsupported.contains(&key);
+        let reading = s
+            .orchestration
+            .settings_tickets
+            .values()
+            .any(|(computer, kind)| *computer == key && matches!(kind, SettingsTicket::Read));
+        if !held && !reading {
+            request_settings_read(s, &key);
+        }
     }
 }
 
@@ -149,8 +251,14 @@ fn on_settings_answer(
     match (ticket, result) {
         (SettingsTicket::Read, Ok(settings)) => {
             let local = settings_body(&s.cfg.ui.mao);
-            let never_written =
-                serde_json::json!({"enabled": false, "shepherd_pool": [], "agent_pool": []});
+            // Whether `cfg.ui.mao` mirrors this gateway once it is known to
+            // keep settings.
+            let mirrored = {
+                let shown = shown_computer(s);
+                key == shown
+                    || (key == THIS_COMPUTER
+                        && s.orchestration.settings_unsupported.contains(&shown))
+            };
             let gateway = s.orchestration.settings.entry(key.clone()).or_default();
             // Requests are ordered, revisions are not: a read sent before
             // the latest write answer taken knows less than it. A read sent
@@ -159,14 +267,20 @@ fn on_settings_answer(
             if number < gateway.written_by || !gateway.hear(&settings, true) {
                 return;
             }
-            s.orchestration.settings_unsupported = false;
-            let mut unread = std::mem::take(&mut s.orchestration.settings_unread);
-            if gateway.rev == 0
+            s.orchestration.settings_unsupported.remove(&key);
+            let mut unread = s
+                .orchestration
+                .settings_unread
+                .remove(&key)
+                .unwrap_or_default();
+            if key == THIS_COMPUTER
+                && mirrored
+                && gateway.rev == 0
                 && gateway.writing.is_none()
-                && serde_json::Value::Object(local.clone()) != never_written
+                && !never_set(&local)
             {
-                // A gateway that never had settings takes this computer's,
-                // edits made before the read included.
+                // This computer's gateway, never having had settings, takes
+                // the ones Desktop kept, edits made before the read included.
                 write_settings(s, &key, local);
                 return;
             }
@@ -174,19 +288,22 @@ fn on_settings_answer(
             unread.retain(|k, v| gateway.fields.get(k) != Some(v));
             if unread.is_empty() {
                 show_gateway_settings(s, &key);
-            } else if gateway.writing.is_some() {
-                gateway.held.extend(unread);
             } else {
-                write_settings(s, &key, unread);
+                send_settings_edit(s, &key, unread);
             }
         }
         (SettingsTicket::Read, Err(err)) => {
-            // The edits made before the read stay local values.
-            s.orchestration.settings_unread.clear();
-            // A gateway without the settings keeps the pools in each start.
+            // The edits made before the read stay shown values.
+            s.orchestration.settings_unread.remove(&key);
+            // A gateway without the settings gets this computer's pools in
+            // each start, and shows them.
             if err.unsupported {
                 s.orchestration.settings.remove(&key);
-                s.orchestration.settings_unsupported = true;
+                s.orchestration.settings_unsupported.insert(key.clone());
+                if key == shown_computer(s) && key != THIS_COMPUTER {
+                    show_gateway_settings(s, THIS_COMPUTER);
+                    ensure_settings_read(s);
+                }
             }
         }
         (SettingsTicket::Write, Ok(answer)) => {
@@ -224,9 +341,10 @@ fn on_settings_answer(
             if let Some(gateway) = s.orchestration.settings.get_mut(&key) {
                 gateway.writing = None;
                 gateway.held.clear();
-                // A gateway that never had settings has nothing to go back
-                // to; the next connect offers this computer's again.
-                if gateway.rev > 0 {
+                // This computer's gateway, never having had settings, keeps
+                // Desktop's: the next connect offers them again. Any other
+                // goes back to what it holds.
+                if gateway.rev > 0 || key != THIS_COMPUTER {
                     show_gateway_settings(s, &key);
                 }
             }
@@ -239,12 +357,12 @@ fn on_settings_answer(
     }
 }
 
-fn build_shepherd_pool_json(s: &UiState) -> Vec<serde_json::Value> {
-    build_role_slice_json(&s.cfg.ui.mao.shepherd_pool)
-}
-
-fn build_pool_json(s: &UiState) -> Vec<serde_json::Value> {
-    build_role_slice_json(&s.cfg.ui.mao.agent_pool)
+/// This computer's Shepherd and Bot pools, for a start on a gateway that
+/// keeps no settings of its own.
+fn this_computers_pools(s: &UiState) -> (serde_json::Value, serde_json::Value) {
+    let mut fields = this_computers_fields(s).unwrap_or_else(|| settings_body(&s.cfg.ui.mao));
+    let mut pool = |key: &str| fields.remove(key).unwrap_or_else(|| serde_json::json!([]));
+    (pool("shepherd_pool"), pool("agent_pool"))
 }
 
 pub(super) fn first_healthy_shepherd_entry(s: &UiState) -> Option<MaoRoleConfig> {
@@ -1311,8 +1429,7 @@ fn send_start(s: &mut UiState, start: StartTarget, mut message: ShepherdMessage)
         dispatch(s, computer, again.request, route, message);
         return true;
     }
-    let shepherd_pool_json = build_shepherd_pool_json(s);
-    let pool_json = build_pool_json(s);
+    let (shepherd_pool_json, pool_json) = this_computers_pools(s);
 
     let mut body = serde_json::json!({
         "client_ref": message.client_ref,
@@ -1361,23 +1478,10 @@ fn send_start(s: &mut UiState, start: StartTarget, mut message: ShepherdMessage)
     if !message.computer_ids.is_empty() {
         body["computer_ids"] = serde_json::json!(message.computer_ids);
     }
-    // A gateway holding written Shepherd settings uses its own pools; one at
-    // `rev` 0 (not yet seeded, or the seed failed) would use empty ones.
-    let gateway_pools = s
-        .orchestration
-        .settings
-        .get(&computer)
-        .is_some_and(|gateway| gateway.rev >= 1);
-    // Another computer's gateway gets this computer's pools, empty ones too,
-    // so its own stored pools never apply; the hub leaves empty pools out
-    // for a gateway that keeps none.
-    let own_gateway = computer == SETTINGS_GATEWAY;
-    if !gateway_pools && (!own_gateway || !shepherd_pool_json.is_empty()) {
-        body["shepherd_pool"] = serde_json::Value::Array(shepherd_pool_json);
-    }
-    if !gateway_pools && (!own_gateway || !pool_json.is_empty()) {
-        body["agent_pool"] = serde_json::Value::Array(pool_json);
-    }
+    // A gateway that keeps Shepherd settings uses its own pools: the hub
+    // leaves these out for it. An older one gets this computer's.
+    body["shepherd_pool"] = shepherd_pool_json;
+    body["agent_pool"] = pool_json;
     if let Some(mode) = start.mode.as_deref() {
         body["mode"] = serde_json::json!(mode);
     }

@@ -961,19 +961,18 @@ impl SessionHub for RemoteHub {
                             obj.remove("shepherd_pool");
                         }
                     }
-                    if !self
+                    let keeps_settings = self
                         .has_capability("agent_orchestration_settings_v1")
                         .await
-                        .unwrap_or(false)
-                    {
-                        // A gateway that keeps no pools of its own gets
-                        // only the ones that name an agent.
-                        if let Some(obj) = body.as_object_mut() {
-                            obj.retain(|key, value| {
-                                !(matches!(key.as_str(), "shepherd_pool" | "agent_pool")
-                                    && value.as_array().is_some_and(Vec::is_empty))
-                            });
-                        }
+                        .unwrap_or(false);
+                    // A gateway that keeps Shepherd settings uses its own
+                    // pools; one that keeps none gets only the pools sent
+                    // that name an agent.
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.retain(|key, value| {
+                            !(matches!(key.as_str(), "shepherd_pool" | "agent_pool")
+                                && (keeps_settings || value.as_array().is_some_and(Vec::is_empty)))
+                        });
                     }
                     self.call(Method::POST, &["api", "orchestrations"], &[], Some(body))
                         .await
@@ -5493,7 +5492,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_start_pools_reach_only_a_gateway_that_keeps_pools() {
+    async fn start_pools_reach_only_a_gateway_that_keeps_no_settings() {
         let start = json!({
             "goal": "Fix it",
             "shepherd_pool": [],
@@ -5533,7 +5532,11 @@ mod tests {
             json!({"goal": "Fix it", "agent_pool": [{"agent": "codex"}]}),
             "an older gateway gets the body it got before"
         );
-        assert_eq!(sent[1], start);
+        assert_eq!(
+            sent[1],
+            json!({"goal": "Fix it"}),
+            "a gateway that keeps settings uses its own pools"
+        );
     }
 
     #[tokio::test]

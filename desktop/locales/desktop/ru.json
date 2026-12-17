@@ -1654,5 +1654,10 @@
   "Draft saved locally. Update Gateway to sync across devices.": "Черновик сохранён на этом устройстве. Обновите Gateway для синхронизации между устройствами.",
   "Draft saved locally. Waiting to reconnect.": "Черновик сохранён на этом устройстве. Синхронизация начнётся при подключении.",
   "Task update": "Обновление задачи",
-  "Restore previous draft": "Восстановить предыдущий черновик"
+  "Restore previous draft": "Восстановить предыдущий черновик",
+  "Reading the Shepherd settings of {computer}…": "Чтение настроек Shepherd с {computer}…",
+  "The Gateway on {computer} cannot keep its own Shepherd settings, so orchestration started there uses this computer's. Update that Gateway to set them separately.": "Gateway на {computer} не может хранить собственные настройки Shepherd, поэтому запущенная там оркестрация использует настройки этого компьютера. Обновите этот Gateway, чтобы настраивать их отдельно.",
+  "Shepherd is not set up on {computer} yet.": "Shepherd на {computer} ещё не настроен.",
+  "These settings are saved on {computer} and apply to orchestration started there.": "Эти настройки хранятся на {computer} и применяются к запущенной там оркестрации.",
+  "Use this computer's settings": "Использовать настройки этого компьютера"
 }

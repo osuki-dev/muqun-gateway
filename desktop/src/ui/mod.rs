@@ -2379,6 +2379,7 @@ impl UiState {
         }
         let id = crate::config::normalize_active_computer(&id);
         let prev = self.current_computer().to_string();
+        let shown_changed = prev != id;
         let stay_in_settings = self.mode == Mode::Settings;
         let mut pending_receipts = Vec::new();
         let mut restored_dock_selection = None;
@@ -2513,6 +2514,9 @@ impl UiState {
         self.agent_inputs.clear();
         self.agent_settings = Default::default();
         self.agent_config = Default::default();
+        if shown_changed {
+            orchestration::on_computer_shown(self);
+        }
         self.mcp_hub.reset_for_switch();
         self.gateway_update = crate::platform::update::GatewayStatus::Idle;
         if self.mode == Mode::Settings {
@@ -6755,9 +6759,9 @@ impl UiState {
                 });
                 self.refresh_start_catalog();
             }
-            // This computer's Shepherd settings, whichever computer is shown.
+            // The Shepherd settings of this computer and of the one shown.
             orchestration::ensure_settings_read(self);
-            orchestration::bots::ensure_local_read(self);
+            orchestration::bots::ensure_shown_read(self);
         } else if !self.start_agent.is_empty()
             && self.start_catalog.is_none()
             && self.start_catalog_request == 0

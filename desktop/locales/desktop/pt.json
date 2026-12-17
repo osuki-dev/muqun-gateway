@@ -1654,5 +1654,10 @@
   "Draft saved locally. Update Gateway to sync across devices.": "Rascunho salvo neste dispositivo. Atualize o Gateway para sincronizar entre dispositivos.",
   "Draft saved locally. Waiting to reconnect.": "Rascunho salvo neste dispositivo. Será sincronizado quando houver conexão.",
   "Task update": "Atualização da tarefa",
-  "Restore previous draft": "Restaurar rascunho anterior"
+  "Restore previous draft": "Restaurar rascunho anterior",
+  "Reading the Shepherd settings of {computer}…": "A ler as definições do Shepherd de {computer}…",
+  "The Gateway on {computer} cannot keep its own Shepherd settings, so orchestration started there uses this computer's. Update that Gateway to set them separately.": "O Gateway em {computer} não consegue guardar as suas próprias definições do Shepherd, por isso a orquestração iniciada lá usa as deste computador. Atualize esse Gateway para as definir separadamente.",
+  "Shepherd is not set up on {computer} yet.": "O Shepherd ainda não está configurado em {computer}.",
+  "These settings are saved on {computer} and apply to orchestration started there.": "Estas definições estão guardadas em {computer} e aplicam-se à orquestração iniciada lá.",
+  "Use this computer's settings": "Usar as definições deste computador"
 }

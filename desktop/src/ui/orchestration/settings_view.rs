@@ -632,10 +632,16 @@ fn build_pool_tier_rows(
             sub_label.push_str(tr_ref(language, "Quota limited"));
         }
         let has_remote_peers = allow_machine_cycle && s.peers.iter().any(|p| !p.current);
-        let machine_badge = item
-            .machine
-            .clone()
-            .unwrap_or_else(|| tr(language, "This computer"));
+        // An entry without a machine runs on the computer whose settings
+        // these are: another computer's are named after it.
+        let machine_badge = item.machine.clone().unwrap_or_else(|| {
+            let shown = shown_computer(s);
+            if matches!(scope, PoolScope::Global) && shown != THIS_COMPUTER {
+                s.computer_name(&shown)
+            } else {
+                tr(language, "This computer")
+            }
+        });
 
         let row_menu_kind = OpenMenu::MaoPoolRowModel { is_shepherd, idx };
         let row_picker_open = s.menu == Some(row_menu_kind);
@@ -928,6 +934,11 @@ pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     }
 
     let enabled = s.cfg.ui.mao.enabled;
+    // Another computer's settings not read yet are not shown: what is held
+    // still belongs to the computer shown before. This computer's own show
+    // what Desktop kept until they are read.
+    let reading =
+        shown_computer(s) != THIS_COMPUTER && settings_source(s) == SettingsSource::Reading;
     let add_shepherd_btn = tier_pool_add_menu(
         s,
         PoolScope::Global,
@@ -1016,7 +1027,9 @@ pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                         )
                         .child(beta_badge),
                 )
-                .child(
+                .child(if reading {
+                    el()
+                } else {
                     Button::new(tr_ref(language, "Recommended setup"))
                         .variant(if shepherd_empty {
                             ButtonVariant::Neutral
@@ -1026,8 +1039,8 @@ pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                         .control_size(ControlSize::Small)
                         .on_press(apply_recommended_shepherd_pools)
                         .build(k)
-                        .key("settings-mao-recommended"),
-                )
+                        .key("settings-mao-recommended")
+                })
                 .child(
                     Button::new(tr_ref(language, "Refresh quotas"))
                         .variant(ButtonVariant::GhostMuted)
@@ -1063,7 +1076,10 @@ pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             .wrap()
             .w_full(),
         )
-        .child(
+        .child(source_note(s, k))
+        .child(if reading {
+            el()
+        } else {
             col()
                 .w_full()
                 .gap(6.0)
@@ -1098,9 +1114,11 @@ pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                         )
                         .child(add_shepherd_btn),
                 )
-                .child(shepherd_list),
-        )
-        .child(
+                .child(shepherd_list)
+        })
+        .child(if reading {
+            el()
+        } else {
             col()
                 .w_full()
                 .gap(6.0)
@@ -1135,10 +1153,74 @@ pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                         )
                         .child(add_worker_btn),
                 )
-                .child(worker_list),
-        )
-        .child(super::bots_view::section(s, k, layer))
+                .child(worker_list)
+        })
+        .child(if reading {
+            el()
+        } else {
+            super::bots_view::section(s, k, layer)
+        })
         .child(footer_options)
+}
+
+/// Which computer the settings shown belong to, when another computer is
+/// shown: its own, still being read, or this computer's for a gateway that
+/// keeps none. A computer never set up can take this computer's.
+fn source_note(s: &UiState, k: &Kit) -> El {
+    let shown = shown_computer(s);
+    if shown == THIS_COMPUTER {
+        return el();
+    }
+    let language = s.cfg.general.language;
+    let name = s.computer_name(&shown);
+    let line = |key: &str| tr(language, key).replace("{computer}", &name);
+    let (message, offer) = match settings_source(s) {
+        SettingsSource::Reading => (line("Reading the Shepherd settings of {computer}…"), false),
+        SettingsSource::ThisComputer => (
+            line(
+                "The Gateway on {computer} cannot keep its own Shepherd settings, so orchestration started there uses this computer's. Update that Gateway to set them separately.",
+            ),
+            false,
+        ),
+        SettingsSource::Shown { rev: 0 } if this_computers_settings(s).is_some() => (
+            line("Shepherd is not set up on {computer} yet."),
+            true,
+        ),
+        SettingsSource::Shown { .. } => (
+            line("These settings are saved on {computer} and apply to orchestration started there."),
+            false,
+        ),
+    };
+    let mut note = row()
+        .key("settings-mao-source")
+        .w_full()
+        .gap(8.0)
+        .px(10.0)
+        .py(8.0)
+        .center_y()
+        .flex_wrap()
+        .radius(k.radius.md)
+        .fill(k.c.layer_02.alpha(0.6))
+        .child(icon(&glyphs::COMPUTER, 14.0).color(k.c.icon_muted))
+        .child(
+            text(message)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .grow(1.0)
+                .min_w(160.0),
+        );
+    if offer {
+        note = note.child(
+            Button::new(tr_ref(language, "Use this computer's settings"))
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(take_this_computers_settings)
+                .build(k)
+                .key("settings-mao-take-local"),
+        );
+    }
+    note
 }
 
 pub(super) fn scoped_pool_rows(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {

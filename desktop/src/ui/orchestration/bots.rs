@@ -89,7 +89,7 @@ pub struct Bots {
     pub by_computer: HashMap<String, Listing>,
     /// Requests in flight, with the computer each went to.
     pub tickets: HashMap<u64, (String, BotTicket)>,
-    /// Settings edits this computer's (`SETTINGS_GATEWAY`) Bots.
+    /// Settings edits the shown computer's Bots.
     pub draft: Option<Draft>,
     /// Where a keystroke lands when the draft closed before it arrived.
     pub spare: TextEdit,
@@ -210,15 +210,23 @@ pub(super) fn on_feed(s: &mut UiState, computer: &str) {
     );
 }
 
-/// This computer's Bots, read once when nothing is known of them yet (at
-/// app start, whichever computer is shown). Fire-and-forget.
-pub(crate) fn ensure_local_read(s: &mut UiState) {
+/// The shown computer's Bots, read once when nothing is known of them yet
+/// (at app start and on a switch). Fire-and-forget.
+pub(crate) fn ensure_shown_read(s: &mut UiState) {
+    let shown = shown_computer(s);
     if matches!(
-        s.orchestration.bots.by_computer.get(SETTINGS_GATEWAY),
+        s.orchestration.bots.by_computer.get(&shown),
         None | Some(Listing::Unknown)
     ) {
-        on_feed(s, SETTINGS_GATEWAY);
+        on_feed(s, &shown);
     }
+}
+
+/// Another computer is shown: an edit open on the one left is dropped, and
+/// the shown one's Bots are read when nothing is known of them.
+pub(super) fn on_computer_shown(s: &mut UiState) {
+    close_draft(s);
+    ensure_shown_read(s);
 }
 
 /// This computer's Bots, or none while they are not known.
@@ -288,7 +296,7 @@ fn take_read(s: &mut UiState, computer: &str, ticket: u64, fresh: Vec<MaoBot>) {
     }
     bots.by_computer
         .insert(computer.to_string(), Listing::Listed(list));
-    if computer == SETTINGS_GATEWAY {
+    if computer == shown_computer(s) {
         orphan_draft(s);
     }
 }
@@ -297,7 +305,7 @@ fn take_read(s: &mut UiState, computer: &str, ticket: u64, fresh: Vec<MaoBot>) {
 /// as a new Bot, with the person's text.
 fn orphan_draft(s: &mut UiState) {
     let gone = match s.orchestration.bots.draft.as_ref() {
-        Some(Draft { id: Some(id), .. }) => !is_listed(s, SETTINGS_GATEWAY, id),
+        Some(Draft { id: Some(id), .. }) => !is_listed(s, &shown_computer(s), id),
         _ => false,
     };
     if let Some(draft) = s.orchestration.bots.draft.as_mut().filter(|_| gone) {
@@ -515,9 +523,9 @@ pub(super) fn begin_new(s: &mut UiState) {
     );
 }
 
-/// Open the editor on this computer's Bot `id`.
+/// Open the editor on the shown computer's Bot `id`.
 pub(super) fn begin_edit(s: &mut UiState, id: &str) {
-    let Some(bot) = listed(s, SETTINGS_GATEWAY).iter().find(|b| b.id == id) else {
+    let Some(bot) = listed(s, &shown_computer(s)).iter().find(|b| b.id == id) else {
         return;
     };
     let draft = Draft {
@@ -567,7 +575,8 @@ pub(super) fn save(s: &mut UiState) {
         }
         (None, _) => (BotTicket::Create, CallMethod::Post, "bots".to_string()),
     };
-    let ticket = send_call(s, SETTINGS_GATEWAY, kind, method, path, Some(body));
+    let shown = shown_computer(s);
+    let ticket = send_call(s, &shown, kind, method, path, Some(body));
     if let Some(draft) = s.orchestration.bots.draft.as_mut() {
         draft.saving = true;
         draft.ticket = Some(ticket);
@@ -575,13 +584,10 @@ pub(super) fn save(s: &mut UiState) {
     }
 }
 
-/// Delete this computer's Bot `id`, on the revision shown.
+/// Delete the shown computer's Bot `id`, on the revision shown.
 pub(super) fn delete(s: &mut UiState, id: &str) {
-    let Some(rev) = listed(s, SETTINGS_GATEWAY)
-        .iter()
-        .find(|b| b.id == id)
-        .map(|b| b.rev)
-    else {
+    let shown = shown_computer(s);
+    let Some(rev) = listed(s, &shown).iter().find(|b| b.id == id).map(|b| b.rev) else {
         return;
     };
     let deleting = s
@@ -595,7 +601,7 @@ pub(super) fn delete(s: &mut UiState, id: &str) {
     }
     send_call(
         s,
-        SETTINGS_GATEWAY,
+        &shown,
         BotTicket::Delete { id: id.to_string() },
         CallMethod::Post,
         format!("bots/{id}/delete"),
@@ -686,10 +692,12 @@ mod tests {
     }
 
     #[test]
-    fn saving_a_new_bot_goes_to_this_computers_gateway_and_lists_the_answer() {
+    fn saving_a_new_bot_goes_to_the_shown_computers_gateway_and_lists_the_answer() {
         let (mut s, mut rx) = state();
         show_computer(&mut s, "studio");
-        list_local(&mut s, &mut rx, json!([]));
+        on_feed(&mut s, "studio");
+        let [(_, ticket, _)]: [Sent; 1] = sent(&mut rx).try_into().unwrap();
+        answer(&mut s, ticket, Ok(json!({ "bots": [] })));
         begin_new(&mut s);
         type_into(&mut s, "Ada", "Reviews Rust.");
         s.orchestration.bots.draft.as_mut().unwrap().spec = Some(spec("claude", "opus"));
@@ -706,20 +714,20 @@ mod tests {
         else {
             panic!("expected one create")
         };
-        assert_eq!((computer.as_str(), path.as_str()), ("local", "bots"));
+        assert_eq!((computer.as_str(), path.as_str()), ("studio", "bots"));
         assert_eq!(
             body.unwrap(),
             json!({"name":"Ada","role":"Reviews Rust.","spec":{"agent":"claude","model":"opus"},"fallback":[]})
         );
         answer(&mut s, ticket, Ok(ada(1, "Reviews Rust.")));
         assert_eq!(
-            listed(&s, "local")
+            listed(&s, "studio")
                 .iter()
                 .map(|b| b.name.as_str())
                 .collect::<Vec<_>>(),
             ["Ada"]
         );
-        assert!(listed(&s, "studio").is_empty());
+        assert!(listed(&s, "local").is_empty());
         assert!(s.orchestration.bots.draft.is_none());
     }
 
