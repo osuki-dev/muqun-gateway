@@ -1198,9 +1198,12 @@ async fn delegate(state: &AppState, token: &str) -> TaskId {
 
 /// A person's session seated as a run's Lead keeps what it delegated with
 /// the shared credential before: the load that gives it the Lead's key
-/// hands that work to the key, open or finished, under the Lead task and
-/// its run, with its notice target kept. Another session's work under the same shared key
-/// stays where it is. The key survives the token's next rotation.
+/// hands that work to the key, open or finished, with its notice target
+/// kept. It stays outside the run, with no parent: a run that ends cancels
+/// every open task filed under it, and this work was never the run's (the
+/// run of 2026-12-18 that failed its first dispatch cancelled a Bot the
+/// session had started before it). Another session's work under the same
+/// shared key stays where it is. The key survives the token's next rotation.
 #[tokio::test]
 async fn a_session_seated_as_lead_keeps_what_it_delegated_before() {
     let state = with_agent().await;
@@ -1237,11 +1240,13 @@ async fn a_session_seated_as_lead_keeps_what_it_delegated_before() {
     .await;
     assert_ne!(error.as_deref(), Some("task_not_found"), "{body}");
     let moved = state.tasks.get_for_test(&earlier).await;
-    assert_eq!(moved.parent, Some(lead));
+    assert_eq!(moved.parent, None, "it is not the Lead task's work");
     assert_eq!(moved.seq, seq, "nothing is told again");
-    assert_eq!(
-        state.tasks.run_of(&earlier).await.unwrap().as_deref(),
-        Some(RUN)
+    assert_eq!(state.tasks.run_of(&earlier).await.unwrap(), None);
+    let of_run = state.tasks.tasks_of_run(RUN).await.unwrap();
+    assert!(
+        of_run.iter().all(|task| task.task_id != earlier.0),
+        "the end of the run cancels what is filed under it: not this"
     );
     assert_eq!(
         state.tasks.notice_of(&earlier).await,
@@ -1296,11 +1301,6 @@ async fn a_released_lead_session_keeps_what_it_delegated() {
     for task in [&earlier, &child] {
         assert!(reads(&state, &again, task).await);
     }
-    assert_eq!(
-        state.tasks.get_for_test(&earlier).await.parent,
-        Some(lead),
-        "the parent it was given first stays"
-    );
 }
 
 /// A Lead seated in another run before any load released it from the one

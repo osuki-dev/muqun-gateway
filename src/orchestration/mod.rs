@@ -23,7 +23,7 @@ pub(crate) mod workspace;
 
 use kernel::types::{Gates, Hold, Item, Outgoing, Requirement};
 pub(crate) use routes::{mount, spawn_reconciler};
-pub(crate) use store::{all_session_parents, bind_root, record_session_parent, MIGRATION};
+pub(crate) use store::{all_session_parents, record_session_parent, MIGRATION};
 pub(crate) const CAPABILITY: &str = "agent_orchestration_preview_v1";
 pub(crate) const POOL_CAPABILITY: &str = "agent_orchestration_pool_v1";
 pub(crate) const ROUTER_CAPABILITY: &str = "agent_orchestration_router_v1";
