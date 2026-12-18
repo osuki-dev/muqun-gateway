@@ -1594,6 +1594,14 @@ impl agents::ports::agent::AgentPort for FakeAgent {
         Box::pin(async { Ok(()) })
     }
 
+    fn refresh_session_credentials<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> agents::ports::agent::AgentFuture<'a, ()> {
+        self.record(&format!("refresh_credentials {session_id}"));
+        Box::pin(async { Ok(()) })
+    }
+
     fn add_mcp_server<'a>(
         &'a self,
         _name: &'a str,

@@ -7763,6 +7763,79 @@ mod inbox_tests {
         driver.shutdown().await;
     }
 
+    struct RestartingProvider;
+    impl AcpProvider for RestartingProvider {
+        const KIND: &'static str = "fx";
+        const LABEL: &'static str = "Restarting";
+        const ARGS: &'static [&'static str] = &["acp"];
+        const REQUIRE_MESSAGE_ID: bool = true;
+        const MODEL_SELECTION: bool = true;
+        const STEERING: bool = true;
+        const SYSTEM_PROMPT: bool = true;
+        fn recovery_snapshot<'a>(
+            binary: &'a str,
+            directory: &'a str,
+            id: &'a str,
+            stop: &'a CancellationToken,
+        ) -> AgentFuture<'a, NativeSnapshot> {
+            crate::agents::adapters::fx::driver::FxProvider::recovery_snapshot(
+                binary, directory, id, stop,
+            )
+        }
+    }
+
+    /// A session being restarted with new instructions holds `busy` and
+    /// runs no turn: the agent is rebuilding it and refuses a steer
+    /// (Claude Code: -32002, session not found). A prompt sent meanwhile
+    /// waits for the restart and starts its own turn. It was steered, and a
+    /// run's first prompt to a session it took over failed that way.
+    #[tokio::test]
+    async fn a_prompt_sent_while_the_session_restarts_waits_and_starts_a_turn() {
+        let fixture = Fixture::new().await;
+        let (tx, _) = broadcast::channel(256);
+        let mirror = Arc::new(MemoryMirror::for_agent("fx"));
+        let driver = AcpDriver::<RestartingProvider>::new(
+            fixture
+                .directory
+                .join("mock-fx")
+                .to_string_lossy()
+                .into_owned(),
+            fixture.directory.to_string_lossy().into_owned(),
+            mirror.clone(),
+            tx,
+        );
+        driver.set_session_store(|| None);
+        let info = driver.create_session(None, None, None).await.unwrap();
+        let id = info.asid.0.clone();
+        std::fs::write(fixture.directory.join("slow-resume"), "").unwrap();
+        let restart = tokio::spawn({
+            let (driver, id) = (driver.clone(), id.clone());
+            async move {
+                driver
+                    .set_session_instruction(&id, "muqun-task", "You work on a task.")
+                    .await
+            }
+        });
+        until("the restart reached the agent", async || {
+            fixture.directory.join("resume-started").exists()
+        })
+        .await;
+        driver.send_prompt(&id, "goal", &[], None).await.unwrap();
+        assert!(restart.await.unwrap().unwrap());
+        until("the prompt started a turn", async || {
+            received(&fixture, &id) == ["goal"]
+                && driver.get_session(&id).await.unwrap().status == AgentSessionStatus::Idle
+        })
+        .await;
+        let methods = fixture.methods();
+        assert!(
+            !methods.contains(&"_session/steering".into()),
+            "{methods:?}"
+        );
+        assert!(driver.get_inbox(&id).await.unwrap().is_empty());
+        driver.shutdown().await;
+    }
+
     /// Idle, every delivery is an ordinary prompt. During a turn, a prompt
     /// with no stated delivery is the agent's own mid-turn input, the same
     /// as "steer": steered into the turn (after what was queued before it)
