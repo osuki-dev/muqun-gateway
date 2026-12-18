@@ -298,6 +298,57 @@ async fn a_finished_runs_credentials_are_refused() {
     until_refused(&state, &bot_token, "the Bot's credential").await;
 }
 
+/// A run takes over a session that is still open for an earlier task (a
+/// failed run's Lead task a later message reopened, or a run still live when
+/// the person starts another): the earlier task is closed as superseded, but
+/// its end must not strip the instruction the session was just given for the
+/// new task, nor restart the agent's session under the prompt being sent.
+/// Claude Code answered that prompt with -32002 and the run failed at its
+/// first dispatch. The session is given the new run's credential in order,
+/// before the prompt.
+#[tokio::test]
+async fn a_run_that_takes_over_a_session_with_an_open_task_dispatches_in_order() {
+    let state = state();
+    crate::tasks::driver::spawn_instruction_cleanup(state.clone());
+    // The session the first run opens is one the agent can be asked about.
+    let claude = agent("claude").with_sessions(&[("claude_new", 1)]);
+    let calls = claude.calls.clone();
+    state.agent_runtime.attach_for_test(claude.manager()).await;
+    let (first_run, first_lead) = started(&state, "Add a flag").await;
+    let asid = shown(&state, &first_run).await["run"]["state"]["coder_asid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut req = request();
+    req.client_ref = format!("wire-{}", uuid::Uuid::new_v4());
+    req.goal = "Document the flag".into();
+    req.coordinator = "claude".into();
+    req.asid = Some(asid.clone());
+    let (status, body) = call(&state, "token", "POST", "/api/orchestrations", json!(req)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let second_lead = TaskId(body["run"]["task_id"].as_str().unwrap().to_owned());
+    assert_ne!(second_lead, first_lead);
+    let now = state.tasks.task(&second_lead).await.unwrap().unwrap();
+    assert_eq!(now.state, TaskState::Working, "{:?}", now.summary);
+    let superseded = state.tasks.task(&first_lead).await.unwrap().unwrap();
+    assert_eq!(superseded.state, TaskState::Done);
+    // The cleanup has seen the superseded task's end.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let calls = calls.lock().unwrap().clone();
+    let at = |call: &str| calls.iter().rposition(|made| made == call);
+    assert_eq!(
+        at(&format!("remove_instruction {asid} muqun-task")),
+        None,
+        "{calls:?}"
+    );
+    let refreshed = at(&format!("refresh_credentials {asid}")).expect("credential refreshed");
+    let prompted = calls
+        .iter()
+        .rposition(|made| made.starts_with("send_prompt"))
+        .expect("prompt sent");
+    assert!(refreshed < prompted, "{calls:?}");
+}
+
 #[tokio::test]
 async fn a_stopped_runs_credentials_are_refused() {
     let state = state();
