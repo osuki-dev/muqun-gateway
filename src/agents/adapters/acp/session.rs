@@ -403,6 +403,9 @@ pub struct Authenticate {
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
 const RETIREMENT_TIMEOUT: Duration = Duration::from_secs(15);
+/// A prompt reservation met a turn already running in the session. Not an
+/// agent failure: the prompt belongs to that running turn.
+const SESSION_BUSY: &str = "ACP session is already processing a turn";
 // At most 8 MiB of serialized dormant info, plus bounded map/index overhead.
 const MAX_DORMANT_SESSIONS: usize = 512;
 const MAX_DORMANT_INFO_BYTES: usize = 16 * 1024;
@@ -2909,9 +2912,7 @@ impl<P: AcpProvider> AcpDriver<P> {
                             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                             .is_err()
                     {
-                        return Err(AgentError::NotAvailable(
-                            "ACP session is already processing a turn".into(),
-                        ));
+                        return Err(AgentError::NotAvailable(SESSION_BUSY.into()));
                     }
                     if explicit_prepare {
                         session.state.lock().await.last_activity = tokio::time::Instant::now();
@@ -2938,9 +2939,7 @@ impl<P: AcpProvider> AcpDriver<P> {
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
         {
-            return Err(AgentError::NotAvailable(
-                "ACP session is already processing a turn".into(),
-            ));
+            return Err(AgentError::NotAvailable(SESSION_BUSY.into()));
         }
         Ok(session)
     }
@@ -4330,103 +4329,114 @@ impl<P: AcpProvider> AcpDriver<P> {
         // A prompt with no stated delivery is the agent's own mid-turn input,
         // the same as "steer": steered into the running turn where the agent
         // does that, else the next prompt the turn's end sends.
-        let queued = match delivery {
-            None | Some("auto" | "steer") => {
-                let session = self.retained(id);
-                if let Some(session) = &session {
-                    // Idle retirement holds `busy` while it inspects the
-                    // session, and so does a restart with new instructions
-                    // or credentials; neither is a turn. Wait for it to end,
-                    // as `activate` does: a retired generation queues
-                    // nothing, and a session being restarted takes no steer.
-                    drop(session.retirement.lock().await);
-                }
-                let running = session.filter(|session| {
-                    session.connected.load(Ordering::Acquire)
-                        && session.busy.load(Ordering::Acquire)
-                });
-                let is_command = native_command || text.trim_start().starts_with('/');
-                match running {
-                    Some(session) if session.supports_any_steering::<P>() && !is_command => {
-                        let prepared = operations::prompt_parts(
-                            text,
-                            attachments,
-                            session.prompt_capabilities,
-                        )
-                        .await?;
-                        if self
-                            .steer_queued_and_prompt(&session, id, &prepared)
-                            .await?
-                        {
-                            return Ok(());
-                        }
-                        // Either the turn ended meanwhile (`enqueue` returns
-                        // `Ok(false)` and starts a new turn) or the session is
-                        // temporarily blocked on a pending permission/form or
-                        // turn setup (`enqueue` holds it as `Delivery::Steer`).
-                        Some(Delivery::Steer)
+        loop {
+            let queued = match delivery {
+                None | Some("auto" | "steer") => {
+                    let session = self.retained(id);
+                    if let Some(session) = &session {
+                        // Idle retirement holds `busy` while it inspects the
+                        // session, and so does a restart with new instructions
+                        // or credentials; neither is a turn. Wait for it to end,
+                        // as `activate` does: a retired generation queues
+                        // nothing, and a session being restarted takes no steer.
+                        drop(session.retirement.lock().await);
                     }
-                    // A native command, or an agent without steering: it goes
-                    // first when the turn ends (`enqueue` sends it now when
-                    // no turn runs).
-                    Some(_) => Some(Delivery::Steer),
-                    None => None,
-                }
-            }
-            Some(mode) => Some(Delivery::parse(mode).ok_or_else(|| {
-                AgentError::InvalidRequest("delivery must be steer or queue".into())
-            })?),
-        };
-        // Prompts left queued by a turn that did not end normally (stopped,
-        // failed, or across a Gateway restart) still go first: a new one waits behind them.
-        let queued = queued.or_else(|| self.has_queued(id).then_some(Delivery::Queue));
-        if let Some(delivery) = queued {
-            if self
-                .enqueue(id, text, attachments, native_command, delivery)
-                .await?
-            {
-                if let Some(session) = self.retained(id) {
-                    let mut state = session.state.lock().await;
-                    if state.info.prompt_suggestion.take().is_some() {
-                        let asid = state.info.asid.clone();
-                        if let Some((seq, info)) =
-                            self.mirror.set_prompt_suggestion(&asid, None).await
-                        {
-                            Self::emit(
-                                &self.mirror,
-                                &self.tx,
-                                AgentDomainEvent::SessionUpdated {
-                                    asid,
-                                    info: Box::new(info),
-                                    seq,
-                                },
-                            );
+                    let running = session.filter(|session| {
+                        session.connected.load(Ordering::Acquire)
+                            && session.busy.load(Ordering::Acquire)
+                    });
+                    let is_command = native_command || text.trim_start().starts_with('/');
+                    match running {
+                        Some(session) if session.supports_any_steering::<P>() && !is_command => {
+                            let prepared = operations::prompt_parts(
+                                text,
+                                attachments,
+                                session.prompt_capabilities,
+                            )
+                            .await?;
+                            if self
+                                .steer_queued_and_prompt(&session, id, &prepared)
+                                .await?
+                            {
+                                return Ok(());
+                            }
+                            // Either the turn ended meanwhile (`enqueue` returns
+                            // `Ok(false)` and starts a new turn) or the session is
+                            // temporarily blocked on a pending permission/form or
+                            // turn setup (`enqueue` holds it as `Delivery::Steer`).
+                            Some(Delivery::Steer)
                         }
+                        // A native command, or an agent without steering: it goes
+                        // first when the turn ends (`enqueue` sends it now when
+                        // no turn runs).
+                        Some(_) => Some(Delivery::Steer),
+                        None => None,
                     }
                 }
-                return Ok(());
+                Some(mode) => Some(Delivery::parse(mode).ok_or_else(|| {
+                    AgentError::InvalidRequest("delivery must be steer or queue".into())
+                })?),
+            };
+            // Prompts left queued by a turn that did not end normally (stopped,
+            // failed, or across a Gateway restart) still go first: a new one waits behind them.
+            let queued = queued.or_else(|| self.has_queued(id).then_some(Delivery::Queue));
+            if let Some(delivery) = queued {
+                if self
+                    .enqueue(id, text, attachments, native_command, delivery)
+                    .await?
+                {
+                    if let Some(session) = self.retained(id) {
+                        let mut state = session.state.lock().await;
+                        if state.info.prompt_suggestion.take().is_some() {
+                            let asid = state.info.asid.clone();
+                            if let Some((seq, info)) =
+                                self.mirror.set_prompt_suggestion(&asid, None).await
+                            {
+                                Self::emit(
+                                    &self.mirror,
+                                    &self.tx,
+                                    AgentDomainEvent::SessionUpdated {
+                                        asid,
+                                        info: Box::new(info),
+                                        seq,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                // Nothing runs: it starts now, as an idle OpenCode session
+                // delivers a queued prompt at once.
             }
-            // Nothing runs: it starts now, as an idle OpenCode session
-            // delivers a queued prompt at once.
+            let session = match self.activate(id, false, true).await {
+                Ok(session) => session,
+                // Another prompt began a turn after the busy check above:
+                // this one joined the session just too late to steer it in
+                // that pass. Go around and deliver it into the running turn
+                // (or queue it behind the turn), as any busy session takes
+                // it; a busy session is not an unavailable agent.
+                Err(AgentError::NotAvailable(message)) if message == SESSION_BUSY => continue,
+                Err(error) => return Err(error),
+            };
+            let mut admission = Admission {
+                busy: &session.busy,
+                handed_off: false,
+            };
+            let prompt = Self::prepare(&session, text, attachments, native_command).await?;
+            Self::start_turn(
+                &session,
+                &self.mirror,
+                &self.tx,
+                &self.binary,
+                &self.inspection,
+                &self.stop,
+                &prompt,
+            )
+            .await?;
+            admission.handed_off = true;
+            return Ok(());
         }
-        let session = self.activate(id, false, true).await?;
-        let mut admission = Admission {
-            busy: &session.busy,
-            handed_off: false,
-        };
-        let prompt = Self::prepare(&session, text, attachments, native_command).await?;
-        Self::start_turn(
-            &session,
-            &self.mirror,
-            &self.tx,
-            &self.binary,
-            &self.inspection,
-            &self.stop,
-            &prompt,
-        )
-        .await?;
-        admission.handed_off = true;
-        Ok(())
     }
 
     async fn prepare(
@@ -6567,9 +6577,7 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
             {
-                return Err(AgentError::NotAvailable(
-                    "ACP session is already processing a turn".into(),
-                ));
+                return Err(AgentError::NotAvailable(SESSION_BUSY.into()));
             }
             let mut admission = Admission {
                 busy: &session.busy,
@@ -7724,6 +7732,76 @@ mod inbox_tests {
                 binary, directory, id, stop,
             )
         }
+    }
+
+    /// Two dispatches reach an idle session together: the run's first Lead
+    /// prompt checks the session while it is idle, another prompt (a Bot
+    /// result notice) starts a turn first, and reserving the session then
+    /// finds it busy. The loser used to fail with "ACP session is already
+    /// processing a turn", failing the Lead task and the run. It now joins
+    /// the turn it lost to (steered in, else queued and sent when it ends).
+    #[tokio::test]
+    async fn a_dispatch_that_loses_the_idle_race_joins_the_turn_and_is_not_refused() {
+        let fixture = Fixture::new().await;
+        let (tx, _) = broadcast::channel(256);
+        let mirror = Arc::new(MemoryMirror::for_agent("fx"));
+        let driver = AcpDriver::<SteeringProvider>::new(
+            fixture
+                .directory
+                .join("mock-fx")
+                .to_string_lossy()
+                .into_owned(),
+            fixture.directory.to_string_lossy().into_owned(),
+            mirror.clone(),
+            tx,
+        );
+        driver.set_session_store(|| None);
+        let info = driver.create_session(None, None, None).await.unwrap();
+        let id = info.asid.0.clone();
+        // Hold session activation so both prompts pass their idle check
+        // before either can reserve the session; the mutex serves them in
+        // order, so the first starts a turn and the second meets it busy.
+        let blocked = driver.mutations.lock().await;
+        let first = tokio::spawn({
+            let (driver, id) = (driver.clone(), id.clone());
+            async move { driver.send_prompt(&id, "approval", &[], None).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let dispatch = tokio::spawn({
+            let (driver, id) = (driver.clone(), id.clone());
+            async move { driver.send_prompt(&id, "dispatch", &[], None).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(blocked);
+        first.await.unwrap().unwrap();
+        let dispatched = dispatch.await.unwrap();
+        until("the turn asks for permission", async || {
+            !driver
+                .get_pending_permissions(&id)
+                .await
+                .unwrap()
+                .is_empty()
+        })
+        .await;
+        let permission = driver.get_pending_permissions(&id).await.unwrap();
+        driver
+            .reply_permission(&id, &permission[0].id, PermissionDecision::Allow, None)
+            .await
+            .unwrap();
+        until("the running turn ended", async || {
+            driver.get_session(&id).await.unwrap().status == AgentSessionStatus::Idle
+        })
+        .await;
+        if dispatched.is_ok() {
+            until("the raced dispatch was delivered", async || {
+                received(&fixture, &id) == ["approval", "dispatch"]
+            })
+            .await;
+        }
+        driver.shutdown().await;
+        dispatched.expect("a busy session must not refuse the dispatch");
+        assert_eq!(received(&fixture, &id), ["approval", "dispatch"]);
+        assert!(driver.get_inbox(&id).await.unwrap().is_empty());
     }
 
     /// A turn the agent holds open (Claude Code waiting on background
