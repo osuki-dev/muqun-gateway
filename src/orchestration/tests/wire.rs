@@ -675,6 +675,121 @@ async fn a_takeover_starts_a_new_attempt_on_the_same_task_with_the_handoff() {
     assert!(attempts[1]["end_reason"].is_null());
 }
 
+/// Work a person's session asked for before a run seated it as Lead is
+/// handed to the Lead's key at the session's next load, and is still no
+/// part of the run: stopping the run cancels the Lead and the Bot the Lead
+/// delegated in it, and leaves the earlier work running, readable by the
+/// session whichever key it calls with afterwards.
+#[tokio::test]
+async fn stop_leaves_the_work_the_lead_session_asked_for_before_the_run() {
+    use crate::tasks::domain::{NoticeTarget, Task, TaskBinding, TaskKind};
+    let state = state();
+    let claude = agent("claude");
+    let codex = agent("codex");
+    state.agent_runtime.attach_for_test(claude.manager()).await;
+    state.agent_runtime.attach_for_test(codex.manager()).await;
+    let (run_id, lead) = started(&state, "Add a flag").await;
+    let asid = shown(&state, &run_id).await["run"]["state"]["coder_asid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let shared = TaskPrincipal {
+        kind: PrincipalKind::Assistant,
+        id: "runtime:claude".into(),
+    };
+    let earlier = state
+        .tasks
+        .insert_for_test(&Task {
+            id: TaskId::new(),
+            kind: TaskKind::Delegation,
+            goal: "asked for before the run".into(),
+            cwd: Some("/work".into()),
+            binding: TaskBinding::AgentSession {
+                agent_id: "codex".into(),
+                asid: "earlier-bot".into(),
+            },
+            state: TaskState::Working,
+            summary: None,
+            exit_code: None,
+            created_by: shared.clone(),
+            created_ms: 1_700_000_000_000,
+            updated_ms: 1_700_000_000_000,
+            seq: 1,
+            parent: None,
+            origin: TaskOrigin::Agent,
+            label: None,
+            requester_name: None,
+            session_title: None,
+            mentions: Vec::new(),
+            client_ref: None,
+            requester_server_id: None,
+            reopened_ms: None,
+            reopen_count: 0,
+        })
+        .await;
+    let told = NoticeTarget::Session {
+        agent_id: "claude".into(),
+        asid: asid.clone(),
+    };
+    state.tasks.notify(&earlier, &told).await;
+    // The load that gives the session its Lead credential.
+    assert!(
+        crate::mcp::run_tokens::servers_for_session(&state.db, "claude", &asid)
+            .await
+            .is_some()
+    );
+    let lead_key = TaskPrincipal {
+        kind: PrincipalKind::Assistant,
+        id: format!("run:{run_id}"),
+    };
+    assert!(state.tasks.owned(&lead_key, &earlier).await.is_ok());
+    let bot = delegate_bot(&state, &lead, "Write the flag's test").await;
+    until(&state, &run_id, "the Bot is an item", |run| {
+        item(run, &bot)["role"] == "bot"
+    })
+    .await;
+    let run = shown(&state, &run_id).await;
+    assert!(
+        item(&run, &earlier).is_null(),
+        "the earlier work is no item of the run: {run}"
+    );
+    let (status, body) = call(
+        &state,
+        "token",
+        "POST",
+        &format!("/api/orchestrations/{run_id}/cancel"),
+        Value::Null,
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while state.tasks.task(&bot).await.unwrap().unwrap().state != TaskState::Cancelled {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the run's Bot is cancelled with it"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let kept = state.tasks.task(&earlier).await.unwrap().unwrap();
+    assert_eq!(kept.state, TaskState::Working, "{:?}", kept.summary);
+    assert_eq!(kept.parent, None);
+    assert_eq!(state.tasks.run_of(&earlier).await.unwrap(), None);
+    assert_eq!(state.tasks.notice_of(&earlier).await, Some(told));
+    // The run is over: the session's next load releases it, and the work
+    // goes back to the shared key it calls with from then on.
+    assert!(
+        crate::mcp::run_tokens::servers_for_session(&state.db, "claude", &asid)
+            .await
+            .is_none()
+    );
+    assert!(state.tasks.owned(&shared, &earlier).await.is_ok());
+    assert!(matches!(
+        state.tasks.owned(&lead_key, &earlier).await,
+        Err(crate::tasks::service::TaskError::NotYours)
+    ));
+}
+
 #[tokio::test]
 async fn stop_cancels_the_runs_tasks_and_ends_its_attempts() {
     let state = state();
