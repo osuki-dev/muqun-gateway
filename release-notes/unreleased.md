@@ -3,6 +3,7 @@
 - Lead conversation follow-ups use the native agent prompt channel while busy or idle. A busy orchestration no longer blocks chat delivery; explicit orchestration actions and already-issued request identities are preserved.
 - Reading a Bot result acknowledges only the result observed by its actual parent. Late acknowledgements cannot restore old notifications, and reused tasks report their current round. Summary reads accept an opaque cursor to avoid repeating unchanged details; parallel status checks use one batch wait.
 - Task update cards can open the originating local Agent session through a separate Agent icon while keeping report expansion independent. The additive `agent_task_notice_source_v1` capability preserves compatibility with older clients.
+- Starting an orchestration in a Claude Code session that was still open for an earlier task no longer fails at its first message with "ACP request rejected (code -32002)". The earlier task's end used to remove the instruction just given for the new one and restart the session while the message was being sent; the message now waits for a restart, the instruction stays, and the session receives the new run's tool credential before the message.
 
 - Desktop refreshes complete open-session state after reconnecting, including busy status, queued messages, and approvals even when the transcript has no new rows. This avoids keeping stale state across a Gateway restart; messages are not automatically resubmitted. Restart Desktop once after installing this fix.
 
