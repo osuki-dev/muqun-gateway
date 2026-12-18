@@ -1458,6 +1458,13 @@ impl TaskService {
                 .ok_or(TaskError::LineageUnresolved)?;
             match task.forwarding_ancestry() {
                 super::domain::ForwardingAncestry::Parent(parent) => next = Some(parent.clone()),
+                super::domain::ForwardingAncestry::LeadOf(run) => {
+                    next = Some(
+                        self.lead_task_of_run(run)
+                            .await
+                            .ok_or(TaskError::LineageUnresolved)?,
+                    )
+                }
                 super::domain::ForwardingAncestry::Local => return Ok(()),
                 super::domain::ForwardingAncestry::Remote => {
                     return Err(TaskError::DelegationLoop(machine.to_owned()))

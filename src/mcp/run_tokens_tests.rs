@@ -1212,6 +1212,19 @@ async fn a_session_seated_as_lead_keeps_what_it_delegated_before() {
     let finished = delegated_from(&state, "person-asid", TaskState::Done).await;
     let others = delegated_from(&state, "other-asid", TaskState::Working).await;
     let lead = run_task(&state, "person-asid", TaskState::Working, 0).await;
+    // The start records the Lead task on its run.
+    let lead_id = lead.0.clone();
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "UPDATE orchestration_runs SET task_id = ?1 WHERE id = ?2",
+                rusqlite::params![lead_id, RUN],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
     seat_existing(&state, RUN, &lead, "person-asid").await;
     assert!(
         reads(&state, &shared, &earlier).await,
@@ -1252,12 +1265,47 @@ async fn a_session_seated_as_lead_keeps_what_it_delegated_before() {
         state.tasks.notice_of(&earlier).await,
         Some(told("person-asid"))
     );
+    let (earlier_id, restored_id) = (earlier.0.clone(), earlier.0.clone());
     let local_root = state
         .db
         .call(|c| crate::tasks::store_sqlite::runtime_registration_allowed(c, AGENT))
         .await
         .unwrap();
-    assert!(local_root, "its ancestry still ends at a local owner");
+    assert!(
+        local_root,
+        "its ancestry ends at the Lead task's local owner"
+    );
+    // The key's shape alone is no local owner: the same work under the Lead
+    // key of a run that is not stored withholds the owner credential.
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "UPDATE tasks SET created_by = ?1 WHERE id = ?2",
+                rusqlite::params![r#"{"kind":"assistant","id":"run:o_unknown"}"#, earlier_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let unattributed = state
+        .db
+        .call(|c| crate::tasks::store_sqlite::runtime_registration_allowed(c, AGENT))
+        .await
+        .unwrap();
+    assert!(!unattributed, "an unknown run gives no local owner");
+    let lead_key = serde_json::to_string(&moved.created_by).unwrap();
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "UPDATE tasks SET created_by = ?1 WHERE id = ?2",
+                rusqlite::params![lead_key, restored_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
 
     assert!(!reads(&state, &first, &others).await);
     assert!(reads(&state, &shared, &others).await);

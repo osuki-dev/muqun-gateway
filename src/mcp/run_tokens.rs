@@ -387,7 +387,7 @@ fn assistant(binding: &TokenBinding) -> TaskPrincipal {
 /// (`task_notices`). The owner key alone never selects a task, since every
 /// session of an agent shares its runtime key. Parent and run stay as they
 /// are: a task the session asked for before a run seated it has neither,
-/// and under the Lead's key it still ends at a local owner
+/// and under the Lead's key it ends where the run's Lead task does
 /// (`Task::forwarding_ancestry`). Neither `seq` nor `updated_ms` moves, so
 /// nothing is told again.
 fn rebind_session_tasks(
