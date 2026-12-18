@@ -4335,8 +4335,10 @@ impl<P: AcpProvider> AcpDriver<P> {
                 let session = self.retained(id);
                 if let Some(session) = &session {
                     // Idle retirement holds `busy` while it inspects the
-                    // session; that is not a turn. Wait for its decision, as
-                    // `activate` does: a retired generation queues nothing.
+                    // session, and so does a restart with new instructions
+                    // or credentials; neither is a turn. Wait for it to end,
+                    // as `activate` does: a retired generation queues
+                    // nothing, and a session being restarted takes no steer.
                     drop(session.retirement.lock().await);
                 }
                 let running = session.filter(|session| {
@@ -5031,14 +5033,25 @@ impl<P: AcpProvider> AcpDriver<P> {
             return Ok(());
         }
         let _mutation = self.mutations.lock().await;
+        let busy = || {
+            AgentError::NotAvailable(
+                "the session is busy; its instructions apply at its next start".into(),
+            )
+        };
+        // The restart holds `busy` but is not a turn, and the agent has no
+        // session to steer into while it rebuilds it (Claude Code answers
+        // `_session/steering` with -32002 then). A prompt sent meanwhile
+        // waits here for the restart to end (`submit_prompt`), as it does
+        // for idle retirement, and then starts its own turn.
+        let Ok(_restart) = session.retirement.try_lock() else {
+            return Err(busy());
+        };
         if session
             .busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return Err(AgentError::NotAvailable(
-                "the session is busy; its instructions apply at its next start".into(),
-            ));
+            return Err(busy());
         }
         let admission = Admission {
             busy: &session.busy,
@@ -6191,6 +6204,9 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
             }
             Ok(())
         })
+    }
+    fn refresh_session_credentials<'a>(&'a self, id: &'a str) -> AgentFuture<'a, ()> {
+        Box::pin(self.restart_with_instructions(id))
     }
     fn get_catalog<'a>(&'a self, directory: Option<&'a str>) -> AgentFuture<'a, AgentCatalog> {
         Box::pin(async move { self.available_catalog(directory).await })
