@@ -167,7 +167,11 @@ pub(super) async fn commit_lead(
 /// bind) under the run. A task filed under another run keeps it, and the
 /// tasks under it are not entered, the root included. Tasks inserted later inherit the run from
 /// their parent.
-fn bind_root(tx: &rusqlite::Transaction<'_>, run_id: &str, task_id: &str) -> rusqlite::Result<()> {
+pub(crate) fn bind_root(
+    tx: &rusqlite::Transaction<'_>,
+    run_id: &str,
+    task_id: &str,
+) -> rusqlite::Result<()> {
     tx.execute(
         "WITH RECURSIVE tree(id) AS \
            (SELECT id FROM tasks WHERE id = ?2 AND (run_id IS NULL OR run_id = ?1) \

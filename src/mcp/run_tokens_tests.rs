@@ -166,6 +166,17 @@ async fn run_task(
     task_state: TaskState,
     reopen_count: u64,
 ) -> TaskId {
+    run_task_in(state, RUN, asid, task_state, reopen_count).await
+}
+
+/// A delegation to session `asid`, filed under `run`, which is live.
+async fn run_task_in(
+    state: &AppState,
+    run: &str,
+    asid: &str,
+    task_state: TaskState,
+    reopen_count: u64,
+) -> TaskId {
     let task = Task {
         id: TaskId::new(),
         kind: TaskKind::Delegation,
@@ -196,9 +207,9 @@ async fn run_task(
         reopened_ms: (reopen_count > 0).then_some(1_700_000_000_000),
         reopen_count,
     };
-    live_run(state, RUN).await;
+    live_run(state, run).await;
     let id = state.tasks.insert_for_test(&task).await;
-    state.tasks.assign_run(&id, RUN).await.unwrap();
+    state.tasks.assign_run(&id, run).await.unwrap();
     claimed(state, &id, 1, asid).await;
     id
 }
@@ -1067,4 +1078,248 @@ async fn tokens_never_reach_the_log() {
     for secret in [&token, &bot_token, &fresh] {
         assert!(!log.contains(secret.as_str()), "a token reached the log");
     }
+}
+
+/// The agent's shared runtime credential, as its driver hands every
+/// ordinary session of it.
+async fn shared_token(state: &AppState) -> String {
+    state
+        .mcp_tokens
+        .issue(
+            TokenBinding::Runtime {
+                agent_id: AGENT.into(),
+            },
+            "claude (native sessions)".into(),
+            crate::mcp::tokens::NO_EXPIRY,
+        )
+        .await
+        .unwrap()
+        .token
+}
+
+/// A delegation session `asid` asked for with the shared runtime credential,
+/// as `tasks.delegate` stores it: owned by the runtime key, with no parent,
+/// its end told to `asid`.
+async fn delegated_from(state: &AppState, asid: &str, task_state: TaskState) -> TaskId {
+    let task = Task {
+        id: TaskId::new(),
+        kind: TaskKind::Delegation,
+        goal: format!("work {asid} asked for"),
+        cwd: Some("/work".into()),
+        binding: TaskBinding::AgentSession {
+            agent_id: AGENT.into(),
+            asid: format!("{asid}-child"),
+        },
+        state: task_state,
+        summary: None,
+        exit_code: None,
+        created_by: TaskPrincipal {
+            kind: PrincipalKind::Assistant,
+            id: format!("runtime:{AGENT}"),
+        },
+        created_ms: 1_700_000_000_000,
+        updated_ms: 1_700_000_000_000,
+        seq: 1,
+        parent: None,
+        origin: TaskOrigin::Agent,
+        label: None,
+        requester_name: None,
+        session_title: None,
+        mentions: Vec::new(),
+        client_ref: None,
+        requester_server_id: None,
+        reopened_ms: None,
+        reopen_count: 0,
+    };
+    let id = state.tasks.insert_for_test(&task).await;
+    state.tasks.notify(&id, &told(asid)).await;
+    id
+}
+
+fn told(asid: &str) -> NoticeTarget {
+    NoticeTarget::Session {
+        agent_id: AGENT.into(),
+        asid: asid.into(),
+    }
+}
+
+/// Attempt 1 of Lead task `task` of run `run`, as the start records a
+/// person's existing session for it: without a token.
+async fn seat_existing(state: &AppState, run: &str, task: &TaskId, asid: &str) {
+    let binding = TokenBinding::Run {
+        run_id: run.into(),
+        task_id: task.0.clone(),
+        attempt: 1,
+        role: "lead".into(),
+        agent_id: AGENT.into(),
+    };
+    record(state, asid, &binding, None).await.unwrap();
+    // What a gateway that serves `/mcp` knows before any session loads.
+    remember_endpoint(state);
+}
+
+/// The session's next load: the token it is given then.
+async fn load(state: &AppState, asid: &str) -> String {
+    token_of(
+        &servers_for_session(&state.db, AGENT, asid)
+            .await
+            .expect("a Lead of a live run gets a token at load"),
+    )
+}
+
+/// Whether `token` reads `task`; any other refusal than "not yours" fails.
+async fn reads(state: &AppState, token: &str, task: &TaskId) -> bool {
+    let (_, error, body) = call(
+        state,
+        token,
+        "tasks.read",
+        json!({ "task_id": task.0, "what": "summary" }),
+    )
+    .await;
+    match error.as_deref() {
+        None => true,
+        Some("task_not_found") => false,
+        Some(other) => panic!("{other}: {body}"),
+    }
+}
+
+/// What a Lead delegates through `token`.
+async fn delegate(state: &AppState, token: &str) -> TaskId {
+    let (_, error, body) = call(
+        state,
+        token,
+        "tasks.delegate",
+        json!({ "goal": "write the parser", "agent_id": AGENT, "cwd": "/tmp" }),
+    )
+    .await;
+    assert_eq!(error, None, "{body}");
+    TaskId(answer(&body)["task_id"].as_str().unwrap().to_owned())
+}
+
+/// A person's session seated as a run's Lead keeps what it delegated with
+/// the shared credential before: the load that gives it the Lead's key
+/// hands that work to the key, open or finished, under the Lead task and
+/// its run, with its notice target kept. Another session's work under the same shared key
+/// stays where it is. The key survives the token's next rotation.
+#[tokio::test]
+async fn a_session_seated_as_lead_keeps_what_it_delegated_before() {
+    let state = with_agent().await;
+    let shared = shared_token(&state).await;
+    let earlier = delegated_from(&state, "person-asid", TaskState::Working).await;
+    let finished = delegated_from(&state, "person-asid", TaskState::Done).await;
+    let others = delegated_from(&state, "other-asid", TaskState::Working).await;
+    let lead = run_task(&state, "person-asid", TaskState::Working, 0).await;
+    seat_existing(&state, RUN, &lead, "person-asid").await;
+    assert!(
+        reads(&state, &shared, &earlier).await,
+        "until its next load the session calls with the shared key"
+    );
+
+    let seq = state.tasks.get_for_test(&earlier).await.seq;
+    let first = load(&state, "person-asid").await;
+    for task in [&earlier, &finished] {
+        assert!(reads(&state, &first, task).await);
+    }
+    let (_, error, body) = call(
+        &state,
+        &first,
+        "tasks.wait",
+        json!({ "task_id": finished.0, "timeout_s": 1 }),
+    )
+    .await;
+    assert_eq!(error, None, "{body}");
+    let (_, error, body) = call(
+        &state,
+        &first,
+        "tasks.send",
+        json!({ "task_id": earlier.0, "message": "cover the empty input too" }),
+    )
+    .await;
+    assert_ne!(error.as_deref(), Some("task_not_found"), "{body}");
+    let moved = state.tasks.get_for_test(&earlier).await;
+    assert_eq!(moved.parent, Some(lead));
+    assert_eq!(moved.seq, seq, "nothing is told again");
+    assert_eq!(
+        state.tasks.run_of(&earlier).await.unwrap().as_deref(),
+        Some(RUN)
+    );
+    assert_eq!(
+        state.tasks.notice_of(&earlier).await,
+        Some(told("person-asid"))
+    );
+    let local_root = state
+        .db
+        .call(|c| crate::tasks::store_sqlite::runtime_registration_allowed(c, AGENT))
+        .await
+        .unwrap();
+    assert!(local_root, "its ancestry still ends at a local owner");
+
+    assert!(!reads(&state, &first, &others).await);
+    assert!(reads(&state, &shared, &others).await);
+    assert_eq!(state.tasks.get_for_test(&others).await.parent, None);
+    assert_eq!(state.tasks.run_of(&others).await.unwrap(), None);
+
+    let second = load(&state, "person-asid").await;
+    assert!(!live(&state, &first).await);
+    assert!(reads(&state, &second, &earlier).await);
+}
+
+/// A run that is over gives its Lead's session back to the shared key at
+/// its next load, and what the session asked for, before the run and as its
+/// Lead, goes back with it; a later run with the same session as Lead takes
+/// it again.
+#[tokio::test]
+async fn a_released_lead_session_keeps_what_it_delegated() {
+    const NEXT: &str = "o_next-run";
+    let state = with_agent().await;
+    let shared = shared_token(&state).await;
+    let earlier = delegated_from(&state, "person-asid", TaskState::Working).await;
+    let lead = run_task(&state, "person-asid", TaskState::Working, 0).await;
+    seat_existing(&state, RUN, &lead, "person-asid").await;
+    let first = load(&state, "person-asid").await;
+    let child = delegate(&state, &first).await;
+    assert!(!reads(&state, &shared, &child).await);
+
+    set_phase(&state, RUN, "approved").await;
+    revoke_run(&state, RUN).await.unwrap();
+    assert_eq!(
+        servers_for_session(&state.db, AGENT, "person-asid").await,
+        None
+    );
+    for task in [&earlier, &child] {
+        assert!(reads(&state, &shared, task).await);
+    }
+
+    let next = run_task_in(&state, NEXT, "person-asid", TaskState::Working, 0).await;
+    seat_existing(&state, NEXT, &next, "person-asid").await;
+    let again = load(&state, "person-asid").await;
+    for task in [&earlier, &child] {
+        assert!(reads(&state, &again, task).await);
+    }
+    assert_eq!(
+        state.tasks.get_for_test(&earlier).await.parent,
+        Some(lead),
+        "the parent it was given first stays"
+    );
+}
+
+/// A Lead seated in another run before any load released it from the one
+/// that is over: the new record hands that run's work back to the shared
+/// key, so the new Lead key takes it at the next load.
+#[tokio::test]
+async fn a_lead_seated_again_before_a_load_keeps_its_work() {
+    const NEXT: &str = "o_next-run";
+    let state = with_agent().await;
+    let shared = shared_token(&state).await;
+    let lead = run_task(&state, "person-asid", TaskState::Working, 0).await;
+    seat_existing(&state, RUN, &lead, "person-asid").await;
+    let first = load(&state, "person-asid").await;
+    let child = delegate(&state, &first).await;
+    set_phase(&state, RUN, "approved").await;
+
+    let next = run_task_in(&state, NEXT, "person-asid", TaskState::Working, 0).await;
+    seat_existing(&state, NEXT, &next, "person-asid").await;
+    assert!(reads(&state, &shared, &child).await);
+    let again = load(&state, "person-asid").await;
+    assert!(reads(&state, &again, &child).await);
 }

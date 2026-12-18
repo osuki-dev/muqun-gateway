@@ -23,6 +23,16 @@
 //! - a deleted agent session takes its token and its record with it
 //!   ([`session_deleted`]).
 //!
+//! Task ownership follows a person's session that a run seats as its Lead
+//! (`owner_key` changes from the shared `runtime:` key to `run:`): the load
+//! that gives it its first Lead token also hands it, in the same
+//! transaction, the tasks it asked for under the shared key, filed under
+//! the Lead task and the run ([`rotate`]); the load after the run is over
+//! hands what it asked for as Lead back to the shared key ([`rotate`], or
+//! [`record`] when a later run seats it first). A task is the session's
+//! when its end is told to that session (`task_notices`), never by owner key
+//! alone.
+//!
 //! Whether a run is live is told afresh at every use ([`run_liveness`]):
 //! `Live` (a phase known to be in progress), `Over` (a finished phase, or
 //! the run is gone) or `Unknown` (anything else, or the store cannot say).
@@ -48,7 +58,9 @@ use super::lineage::Call;
 use super::tokens::{AssistantSession, IssuedToken, TokenBinding, NO_EXPIRY};
 use crate::orchestration::kernel::types::Role;
 use crate::platform::store::sqlite::{Migration, SqliteStore};
-use crate::tasks::domain::{now_ms, Task, TaskId, TaskState};
+use crate::tasks::domain::{
+    now_ms, NoticeTarget, PrincipalKind, Task, TaskId, TaskPrincipal, TaskState,
+};
 use crate::tasks::service::TaskError;
 use crate::AppState;
 
@@ -349,6 +361,76 @@ fn insert_token(
     Ok((token, token_id))
 }
 
+/// The owner key a person's session of `agent` delegates under before a
+/// run seats it: the shared runtime credential the agent driver hands every
+/// such session (`agents::runtime::acp_muqun_mcp_servers`). Not the legacy
+/// `agent:` key: work without a parent under it has no local owner root
+/// (`Task::forwarding_ancestry`), and filing it under a Lead would give it
+/// one.
+fn shared_owner(agent: &str) -> TaskPrincipal {
+    assistant(&TokenBinding::Runtime {
+        agent_id: agent.to_owned(),
+    })
+}
+
+fn assistant(binding: &TokenBinding) -> TaskPrincipal {
+    TaskPrincipal {
+        kind: PrincipalKind::Assistant,
+        id: binding.owner_key(),
+    }
+}
+
+/// Hand to `to` the tasks owned by `from` that session `asid` of
+/// `agent` asked for: the ones whose end is told to that session
+/// (`task_notices`). The owner key alone never selects a task, since every
+/// session of an agent shares its runtime key. With `lead`, a task with no
+/// parent is filed under that Lead task too, as a delegation the session
+/// makes as Lead is (`tools::as_run_lead`): its ancestry then still ends at
+/// a local owner (`Task::forwarding_ancestry` does not take a run key for
+/// one). Neither `seq` nor `updated_ms` moves, so nothing is told again.
+fn rebind_session_tasks(
+    c: &Connection,
+    agent: &str,
+    asid: &str,
+    from: &TaskPrincipal,
+    to: &TaskPrincipal,
+    lead: Option<&str>,
+) -> anyhow::Result<()> {
+    let target = serde_json::to_string(&NoticeTarget::Session {
+        agent_id: agent.to_owned(),
+        asid: asid.to_owned(),
+    })?;
+    c.execute(
+        "UPDATE tasks SET created_by = ?1, parent_task_id = CASE \
+           WHEN ?4 IS NOT NULL AND parent_task_id IS NULL AND id IS NOT ?4 THEN ?4 \
+           ELSE parent_task_id END \
+         WHERE created_by = ?2 AND EXISTS(SELECT 1 FROM task_notices \
+           WHERE task_notices.task_id = tasks.id AND task_notices.target = ?3)",
+        params![
+            serde_json::to_string(to)?,
+            serde_json::to_string(from)?,
+            target,
+            lead
+        ],
+    )?;
+    Ok(())
+}
+
+/// Session `asid` of `agent`, the Lead of run `run_id` that is over, is
+/// ordinary again: what it asked for as that Lead goes back to the shared
+/// runtime key it now calls with, so it can still read and wait on it. Its
+/// parent and its run stay: that is where the work was done.
+fn release_lead_tasks(c: &Connection, agent: &str, asid: &str, run_id: &str) -> anyhow::Result<()> {
+    let lead = assistant(&TokenBinding::Run {
+        run_id: run_id.to_owned(),
+        task_id: String::new(),
+        attempt: 0,
+        role: role_text(Role::Lead),
+        agent_id: agent.to_owned(),
+    });
+    rebind_session_tasks(c, agent, asid, &lead, &shared_owner(agent), None)
+}
+
 /// Mint the token for one attempt: the token as issued and the MCP server
 /// entry that carries it. Refused, in the same transaction that stores the
 /// token, unless the run is live, the attempt has not ended, and `task_id`
@@ -473,6 +555,25 @@ pub(crate) async fn record(
                 }
                 tx.commit()?;
                 anyhow::bail!("the run, the attempt or the token cannot be recorded");
+            }
+            // The session led a run that is over and was never loaded since
+            // (which would have released it): what it asked for there goes
+            // back to the shared key before this record forgets that run.
+            let before: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT run_id, role FROM run_session_credentials \
+                     WHERE agent_id = ?1 AND asid = ?2",
+                    params![agent_id, asid],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((before, before_role)) = before {
+                if before != run_id
+                    && before_role == role_text(Role::Lead)
+                    && run_liveness(&tx, &before) == Liveness::Over
+                {
+                    release_lead_tasks(&tx, &agent_id, &asid, &before)?;
+                }
             }
             tx.execute(
                 "UPDATE assistant_tokens SET revoked_ms = ?1 WHERE revoked_ms IS NULL \
@@ -745,8 +846,16 @@ fn rotate(c: &mut Connection, agent: &str, asid: &str, can_mint: bool) -> anyhow
     let Some((run_id, task_id, attempt, role, previous)) = row else {
         return Ok(Rotated::NotRun);
     };
+    let leads = role == role_text(Role::Lead);
     match run_liveness(&tx, &run_id) {
-        Liveness::Over => return Ok(Rotated::Released),
+        Liveness::Over => {
+            // It calls with the shared credential from this load on.
+            if leads {
+                release_lead_tasks(&tx, agent, asid, &run_id)?;
+                tx.commit()?;
+            }
+            return Ok(Rotated::Released);
+        }
         Liveness::Unknown => return Ok(Rotated::NoTools),
         Liveness::Live => {}
     }
@@ -760,6 +869,30 @@ fn rotate(c: &mut Connection, agent: &str, asid: &str, can_mint: bool) -> anyhow
         role,
         agent_id: agent.to_owned(),
     };
+    if leads {
+        // A person's session seated as Lead delegated under the shared key
+        // until this load; from now on it calls as the run's Lead. What it
+        // asked for moves with it, in the transaction that gives it the new
+        // key, so one of the two keys always owns that work. Filed under the
+        // Lead task, it is filed under the run as well, as the start files
+        // what was delegated under a Lead before the run bound it
+        // (`orchestration::bind_root`): a restart would file it so anyway.
+        let TokenBinding::Run {
+            run_id, task_id, ..
+        } = &binding
+        else {
+            unreachable!("a run binding was built above");
+        };
+        rebind_session_tasks(
+            &tx,
+            agent,
+            asid,
+            &shared_owner(agent),
+            &assistant(&binding),
+            Some(task_id),
+        )?;
+        crate::orchestration::bind_root(&tx, run_id, task_id)?;
+    }
     let (token, token_id) = insert_token(&tx, &binding, agent, now)?;
     if let Some(previous) = previous {
         tx.execute(
