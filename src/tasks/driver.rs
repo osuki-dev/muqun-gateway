@@ -150,11 +150,18 @@ pub(crate) fn spawn_instruction_cleanup(state: AppState) {
 }
 
 /// Remove the task instruction from the session an ended task was bound to,
-/// where its agent keeps such instructions.
+/// where its agent keeps such instructions. A session that already works on
+/// a newer task keeps it: the instruction there is that task's (one key per
+/// session), set when it was dispatched (`TaskService::open_session`), and
+/// removing it would also restart the agent's session under the prompt
+/// being sent to it.
 pub(crate) async fn drop_task_instruction(state: &AppState, binding: &TaskBinding) {
     let TaskBinding::AgentSession { agent_id, asid } = binding else {
         return;
     };
+    if state.tasks.session_has_open_task(asid).await {
+        return;
+    }
     let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await else {
         return;
     };

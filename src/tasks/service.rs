@@ -1902,7 +1902,22 @@ impl TaskService {
                 .await?;
             }
             if existing.is_some() {
-                self.supersede_older_session_tasks(&asid.0, &task.id).await;
+                let closed = self.supersede_older_session_tasks(&asid.0, &task.id).await;
+                // The session was working for an earlier task, maybe as an
+                // earlier run's Lead with that run's credential, which the
+                // seating above revoked. Its live process is given the
+                // credential it is recorded for now before the prompt, in
+                // order: the superseded task's end no longer restarts it
+                // (`driver::drop_task_instruction`).
+                if closed > 0 && seat.is_some() && manager.agent().scoped_session_credentials() {
+                    if let Err(error) = manager.agent().refresh_session_credentials(&asid.0).await {
+                        tracing::warn!(
+                            task = %task.id.0,
+                            %error,
+                            "the run session keeps the credential it was started with"
+                        );
+                    }
+                }
             }
             self.bind_session(&asid.0, &task.id);
             if let Some(title) = initial_session_title.as_deref() {
@@ -3437,6 +3452,11 @@ impl TaskService {
             }
         }
         closed
+    }
+
+    /// Whether an open task is bound to agent session `asid`.
+    pub(crate) async fn session_has_open_task(&self, asid: &str) -> bool {
+        self.open_task_for(asid).await.is_some()
     }
 
     /// The newest open task bound to agent session `asid`, if any.
