@@ -1,5 +1,8 @@
 # Latest fixes
 
+- Handoff messages retain their collapsible context card in conversation bubbles, including messages received from another session. Raw handoff tags and the full transferred context are no longer expanded by default.
+- Code Mode tool cards recognize interrupted, cancelled, aborted and timed-out calls as terminal states instead of leaving them marked as running. Restart Desktop to load these rendering changes; existing Gateway and App endpoints remain compatible.
+
 - LazyGit detailed commit graphs now draw their commit circles, merge nodes and connecting lines in terminal cells instead of showing missing-glyph boxes. Desktop also bundles Nerd Fonts symbols for ordinary terminal icons, so each viewing computer no longer needs those fonts installed. Terminal colors continue to follow the Desktop theme.
 - Grouped Bot rows follow their computer's live session status, including start and stop events, without reopening the group. Bots remain under their main conversation; the separate Delegated fallback group is removed.
 - Queued-message chips fit short content and use the available width before truncating. Full content remains available in the editor and on hover.
