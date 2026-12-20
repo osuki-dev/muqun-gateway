@@ -29,6 +29,7 @@ pub struct SessionService {
     /// port because nothing else implements them.
     memory: Option<Arc<crate::agents::adapters::memory_mirror::MemoryMirror>>,
     refresh_slots: tokio::sync::Semaphore,
+    pub(crate) permissions: Arc<crate::agents::permission_policy::PermissionPolicy>,
 }
 
 impl SessionService {
@@ -46,6 +47,7 @@ impl SessionService {
             mirror,
             memory: None,
             refresh_slots: tokio::sync::Semaphore::new(4),
+            permissions: Arc::default(),
         }
     }
 
@@ -59,6 +61,7 @@ impl SessionService {
             mirror: mirror.clone(),
             memory: Some(mirror),
             refresh_slots: tokio::sync::Semaphore::new(4),
+            permissions: Arc::default(),
         }
     }
 
@@ -160,6 +163,7 @@ impl SessionService {
         mode: Option<&str>,
         auto_approve: bool,
     ) -> Result<AgentSessionInfo, AgentError> {
+        let auto_approve = self.permissions.configured().unwrap_or(auto_approve);
         let mut info = self
             .agent
             .create_session_with_auto_approve(directory, model, mode, auto_approve)
@@ -184,6 +188,7 @@ impl SessionService {
         auto_approve: bool,
         mcp_servers: &serde_json::Value,
     ) -> Result<AgentSessionInfo, AgentError> {
+        let auto_approve = self.permissions.configured().unwrap_or(auto_approve);
         let mut info = self
             .agent
             .create_scoped_session(directory, model, mode, auto_approve, mcp_servers)

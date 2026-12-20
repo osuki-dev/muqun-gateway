@@ -1924,16 +1924,6 @@ impl TaskService {
             )
             .await;
         }
-        if auto_approve && existing {
-            if let Err(error) = manager.agent().set_auto_approve(&asid.0, true).await {
-                tracing::debug!(
-                    %error,
-                    agent_id,
-                    asid = %asid.0,
-                    "auto-approve not applied for orchestration session"
-                );
-            }
-        }
         if existing {
             if let Some(target_model) = model {
                 if existing_model.as_ref() != Some(target_model) {

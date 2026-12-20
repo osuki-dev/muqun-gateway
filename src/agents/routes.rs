@@ -287,13 +287,6 @@ impl SwitchModeBody {
     }
 }
 
-/// `POST .../auto-approve`: put the session into the agent's own bypass
-/// mode, or take it back out.
-#[derive(Debug, Deserialize)]
-pub struct AutoApproveBody {
-    pub enabled: bool,
-}
-
 /// `POST .../model` accepts both `{"model": {...}}` (what the app sends) and a
 /// bare `ModelRef` (what this route used to require). Accepting only the bare
 /// form made every model switch fail with 422.
@@ -606,10 +599,6 @@ pub fn mount(router: Router<AppState>) -> Router<AppState> {
             get(history_group_global),
         )
         .route("/api/agent-sessions/{asid}/mode", post(switch_mode_global))
-        .route(
-            "/api/agent-sessions/{asid}/auto-approve",
-            get(get_auto_approve_global).post(set_auto_approve_global),
-        )
         .route("/api/agent-files", get(find_agent_files_root_global))
         .route(
             "/api/agent-sessions/{asid}/files",
@@ -850,7 +839,7 @@ async fn warm_agent(
         auto_approve: None,
     });
     let manager = agent_manager_or_err(&state, &agent_id).await?;
-    let auto_approve = body.auto_approve == Some(true);
+    let auto_approve = manager.permission_default();
     refuse_remote_elevation(&state, &headers, auto_approve)?;
     let dir = validate_session_directory(body.directory.as_deref())?;
     tokio::spawn(async move {
@@ -1915,50 +1904,6 @@ async fn do_switch_mode(
 /// `{enabled, native}`: the agent's own session permission bypass setting
 /// and its native name. A bypass is never remembered as a
 /// session default (`session_defaults::ELEVATING_MODES`).
-async fn auto_approve_state(
-    manager: &super::manager::AgentManager,
-    asid: &str,
-) -> ApiResult<Json<Value>> {
-    let native = crate::agents::auto_approve::native_bypass(manager.agent().kind())
-        .map(|bypass| bypass.native);
-    let enabled = manager
-        .agent()
-        .auto_approve(asid)
-        .await
-        .map_err(agent_error)?;
-    Ok(Json(content_envelope(json!({
-        "enabled": enabled,
-        "native": native,
-    }))))
-}
-
-async fn do_get_auto_approve(
-    state: &AppState,
-    asid: &str,
-    headers: &HeaderMap,
-) -> ApiResult<Json<Value>> {
-    require_device(state, headers)?;
-    let manager = session_manager_or_err(state, asid).await?;
-    auto_approve_state(&manager, asid).await
-}
-
-async fn do_set_auto_approve(
-    state: &AppState,
-    asid: &str,
-    enabled: bool,
-    headers: &HeaderMap,
-) -> ApiResult<Json<Value>> {
-    require_device(state, headers)?;
-    refuse_remote_elevation(state, headers, enabled)?;
-    let manager = session_manager_or_err(state, asid).await?;
-    manager
-        .agent()
-        .set_auto_approve(asid, enabled)
-        .await
-        .map_err(agent_error)?;
-    auto_approve_state(&manager, asid).await
-}
-
 /// Putting an agent into a mode where it stops asking is the owner's
 /// choice, made in config.json on this computer or through the local desktop app
 /// authenticated via `local-client.json`, never from a remote device.
@@ -3713,23 +3658,6 @@ async fn switch_mode_global(
     Json(body): Json<SwitchModeBody>,
 ) -> ApiResult<Json<Value>> {
     do_switch_mode(&state, &asid, &body.into_mode(), &headers).await
-}
-
-async fn get_auto_approve_global(
-    State(state): State<AppState>,
-    Path(asid): Path<String>,
-    headers: HeaderMap,
-) -> ApiResult<Json<Value>> {
-    do_get_auto_approve(&state, &asid, &headers).await
-}
-
-async fn set_auto_approve_global(
-    State(state): State<AppState>,
-    Path(asid): Path<String>,
-    headers: HeaderMap,
-    Json(body): Json<AutoApproveBody>,
-) -> ApiResult<Json<Value>> {
-    do_set_auto_approve(&state, &asid, body.enabled, &headers).await
 }
 
 async fn find_agent_files_root_global(
@@ -6105,12 +6033,6 @@ mod tests {
             let forbidden = |result: ApiResult<Json<Value>>| {
                 result.err().map(|refusal| refusal.0) == Some(StatusCode::FORBIDDEN)
             };
-            let switched = do_set_auto_approve(&state, &asid, enabled, &device_headers()).await;
-            assert_eq!(
-                forbidden(switched),
-                refused,
-                "switch allowed={allowed} enabled={enabled}"
-            );
             let mode = if enabled { "bypassPermissions" } else { "plan" };
             let moded = do_switch_mode(&state, &asid, mode, &device_headers()).await;
             assert_eq!(forbidden(moded), refused, "mode allowed={allowed} {mode}");
@@ -6144,20 +6066,6 @@ mod tests {
             .unwrap()
             .to_owned();
         let autopilot = "https://agentclientprotocol.com/protocol/session-modes#autopilot";
-        assert_eq!(
-            do_set_auto_approve(&state, &asid, true, &device_headers())
-                .await
-                .unwrap_err()
-                .0,
-            StatusCode::FORBIDDEN
-        );
-        assert_ne!(
-            do_set_auto_approve(&state, &asid, false, &device_headers())
-                .await
-                .err()
-                .map(|refusal| refusal.0),
-            Some(StatusCode::FORBIDDEN)
-        );
         let refusal = do_switch_mode(&state, &asid, autopilot, &device_headers())
             .await
             .unwrap_err();

@@ -1,6 +1,8 @@
 # Conversation continuity
 
-- Composer model, Git, permission, and context controls follow the configured surface opacity and Reduce transparency setting without fading their text or icons.
+- Agent permission preferences now live in Settings → Agents and default to Auto-approve. Gateway stores one preference per agent; permission-only changes apply on subsequent turns or launches without restarting the Gateway. The composer permission selector is removed, while OpenCode workflow modes remain available in its menu. Update Gateway for `agent_global_permissions_v1`, then restart Desktop once. No App migration or bundled herdr-core update is required (herdr-core remains 0.1.22).
+- The close-pane regression check uses the native Command modifier on macOS and Control on Linux, preserving focused drawer closing on both platforms.
+- Composer model, Git, and context controls follow the configured surface opacity and Reduce transparency setting without fading their text or icons.
 - Session renames from App or another Desktop update the sidebar and orchestration views. A run's original title no longer overwrites the current session name.
 - Lead follow-ups use the normal agent message channel while a run is active, so orchestration activity cannot block chat. New work and explicit orchestration actions retain their normal flow.
 - Task update cards expose a separate Agent icon for opening the originating local session. Report expansion remains independent.

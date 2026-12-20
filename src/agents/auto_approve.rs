@@ -1,11 +1,9 @@
 //! Each agent's own "auto-approve everything" control, by agent kind.
 //!
-//! The App's auto-approve switch is a request to put the agent itself into
-//! its native bypass mode for one session -- never an App-side rule that
-//! answers prompts on the agent's behalf. What that mode is, and whether it
-//! can be switched on a live session, differs per agent; this table states
-//! it, discovery advertises it (`features.autoApprove`), and the adapters
-//! implement the session-scoped ones (`AgentPort::set_auto_approve`).
+//! The Gateway owns one preference per agent, defaulting to auto-approve.
+//! Settings changes apply through the agent's native control on subsequent
+//! deliveries or launches. Neither App nor Desktop answers prompts on the
+//! agent's behalf. Discovery describes the adapter's native capabilities.
 use serde_json::{json, Value};
 
 /// Where the agent's bypass control lives.

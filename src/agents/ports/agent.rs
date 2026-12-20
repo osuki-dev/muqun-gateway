@@ -345,6 +345,9 @@ pub fn prompt_display_body(text: &str) -> &str {
 }
 
 pub trait AgentPort: Send + Sync {
+    /// Gateway-wide preference for future launches. Session adapters use the policy service.
+    fn set_default_auto_approve(&self, _enabled: bool) {}
+
     /// Agent identifier (e.g. "opencode", "claude")
     fn kind(&self) -> &'static str;
 

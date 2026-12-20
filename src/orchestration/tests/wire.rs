@@ -2007,7 +2007,20 @@ async fn an_attempt_that_ended_while_the_gateway_was_down_is_reported_after_the_
     let codex = agent("codex");
     state.agent_runtime.attach_for_test(claude.manager()).await;
     state.agent_runtime.attach_for_test(codex.manager()).await;
-    let (run_id, lead) = start_pooled(&state, "ended-while-down").await;
+    // Takeover gathers workspace changes. Keep that work in this fixture's
+    // repository, not the shared temp root containing other tests' repositories.
+    let workspace = repo();
+    let mut req = pooled_request("ended-while-down");
+    req.cwd = workspace.path().to_string_lossy().into_owned();
+    kernel::spawn(state.clone());
+    let (status, body) = call(&state, "token", "POST", "/api/orchestrations", json!(req)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let run_id = body["run"]["id"].as_str().unwrap().to_owned();
+    let lead = TaskId(body["run"]["task_id"].as_str().unwrap().to_owned());
+    until(&state, &run_id, "the Lead is an item", |run| {
+        item(run, &lead)["role"] == "lead"
+    })
+    .await;
     // The ledger ended the Lead's attempt; the gateway stopped before the
     // kernel heard of it.
     state

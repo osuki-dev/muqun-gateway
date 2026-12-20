@@ -180,3 +180,9 @@ Back up the Gateway store before upgrading, particularly from an older stable re
 - The built-in terminal always uses Gateway's own private socket. A `socket_path` on a terminal session in `config.json` is ignored and removed the next time the config is written. If Gateway's own terminal server is still running at that older path with open terminals, they stay reachable there until they are closed; then Gateway moves to its own socket. Nothing is stopped.
 - Agents are told to start anything that must keep running (dev servers, watchers, daemons, long builds) with `exec.run`, which now takes an optional `name` and `ready` text: it returns once the server is up, and `tasks.wait`, `tasks.cancel` and `tasks.read(what: "commands")` find it by name later. What an agent starts in the background of its own shell is stopped when Gateway restarts or updates; a Terminal is not.
 - Codex's header helper no longer leaves an MCP credential live for every connection it ever made: only the newest 32 stay valid, so the token list no longer grows into the hundreds.
+
+- Move native agent permission preferences to Settings → Agents, with Gateway-owned
+  Auto-approve defaults. Remove session permission selectors; busy follow-ups keep
+  their active run. Adapters without native blanket approval do not expose a switch.
+- Advertise Home project roots and durable Bot counts so App can display the same
+  project / main session / Bot grouping as Desktop. Updated App required for grouping.

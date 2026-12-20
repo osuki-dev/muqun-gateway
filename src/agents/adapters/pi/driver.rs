@@ -205,6 +205,7 @@ impl Live {
 }
 
 pub struct PiDriver {
+    permission_default: std::sync::atomic::AtomicU8,
     cmd: PiCommandLine,
     store: SessionStore,
     host: Arc<PiHost>,
@@ -266,6 +267,7 @@ impl PiDriver {
         ));
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         Self {
+            permission_default: std::sync::atomic::AtomicU8::new(0),
             cmd,
             store: store.clone(),
             host: Arc::new(PiHost::new()),
@@ -651,10 +653,20 @@ impl PiDriver {
 
     fn launch_with(
         &self,
-        env: Vec<(String, String)>,
+        mut env: Vec<(String, String)>,
         session_file: Option<PathBuf>,
         cwd: &Path,
     ) -> PiLaunch {
+        let preference = self
+            .permission_default
+            .load(std::sync::atomic::Ordering::Acquire);
+        if preference != 0 {
+            env.retain(|(key, _)| key != "MUQUN_PI_APPROVALS");
+            env.push((
+                "MUQUN_PI_APPROVALS".into(),
+                if preference == 2 { "never" } else { "ask" }.into(),
+            ));
+        }
         PiLaunch {
             session_file,
             session_id: None,
@@ -1431,6 +1443,13 @@ fn model_from_state(state: &Value) -> Option<ModelRef> {
 }
 
 impl AgentPort for PiDriver {
+    fn set_default_auto_approve(&self, enabled: bool) {
+        self.permission_default.store(
+            if enabled { 2 } else { 1 },
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
     fn kind(&self) -> &'static str {
         super::KIND
     }

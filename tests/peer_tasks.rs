@@ -410,11 +410,14 @@ async fn an_agent_goal_runs_on_a_linked_computer_with_a_task_bound_credential() 
     assert_eq!(done["summary"], "done on b", "{done}");
 
     // On B: a session of its own, whose credential did only what its task needed.
-    let log = b.acp_log();
-    let child = log
-        .iter()
-        .find(|entry| entry["event"] == "child")
-        .unwrap_or_else(|| panic!("{}", b.diagnostics()));
+    // Completion can reach A before B's adapter records the subsequent
+    // revoked-credential probe. Wait for that evidence independently.
+    let child = eventually("the completed credential probes on B", 60, async || {
+        b.acp_log()
+            .into_iter()
+            .find(|entry| entry["event"] == "child")
+    })
+    .await;
     let probes = &child["probes"];
     assert_eq!(
         probes["tools"]["tools"],
