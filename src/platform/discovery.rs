@@ -543,6 +543,7 @@ pub(crate) async fn build_discovery(state: &AppState, _sealed: bool, authenticat
             }
         }
     }
+    let chunked_available_bytes = crate::platform::chunked_uploads::available_upload_bytes();
     json!({
         "transport_versions": crate::connectivity::transport::SUPPORTED_VERSIONS,
         "ok": true,
@@ -570,8 +571,9 @@ pub(crate) async fn build_discovery(state: &AppState, _sealed: bool, authenticat
             "chunked": {
                 "chunkBytes": crate::platform::chunked_uploads::CHUNK_BYTES,
                 "resumable": true,
-                "maxBytes": crate::platform::chunked_uploads::MAX_CHUNKED_FILE_BYTES,
-                "maxVideoBytes": crate::platform::chunked_uploads::MAX_CHUNKED_VIDEO_BYTES,
+                "maxBytes": chunked_available_bytes,
+                "maxVideoBytes": chunked_available_bytes,
+                "storageLimited": true,
                 "maxConcurrentPerDevice": crate::platform::chunked_uploads::MAX_CHUNKED_PER_DEVICE,
             },
         },

@@ -1,5 +1,7 @@
 # Gateway preview
 
+- Resumable uploads no longer have a fixed 1 GiB file limit. Admission uses available filesystem storage after reserving unfinished transfers; discovery reports that capacity for every supported file type. Disk-full writes retain the last acknowledged offset and report insufficient storage. Chunk sizes and concurrent requests remain bounded. Existing Apps keep their upload endpoints; restart Gateway to apply the new policy.
+
 - Desktop queued-message chips fit short content and truncate only at the available width. Full text remains available on hover and in the editor, and edit/cancel actions stay beside the message. Delivery labels distinguish queued, sending-next and sent states without changing message delivery.
 
 - Remove the cumulative 1 GiB / 4,096-file limits on durable image originals and acquired versions. New images remain admissible as storage grows, and repeated reads reuse verified content without deleting history. Individual inline decoding, preview generation and concurrent work remain bounded. Desktop Settings → Storage can inspect Gateway original/upload/cache usage and clear generated previews through the optional `gateway_storage_v1` capability. Original images, uploaded attachments and conversations are retained. Existing App endpoints remain compatible; restart Gateway and Desktop after installation.
@@ -23,7 +25,7 @@
 - Remove the obsolete result-command execution path from the verification planner. Only declared checks are executable; Bot-reported checks remain evidence handled by the orchestration kernel.
 
 - Unify file delivery across native and ACP agents: uploaded documents and large files remain checked local references, without an additional 64 MiB adapter rejection. Native image embedding stays bounded and falls back to the file reference.
-- Advertise a shared 1 GiB chunked-file ceiling and `uploads.chunked.resumable`. Device-owned checkpoints preserve acknowledged offsets and completed receipts through Gateway restarts, with 30-minute idle expiry. Existing multipart limits and older App behavior remain unchanged.
+- Advertise `uploads.chunked.resumable`. Device-owned checkpoints preserve acknowledged offsets and completed receipts through Gateway restarts, with 30-minute idle expiry. Existing multipart limits and older App behavior remain unchanged.
 - Accept common ZIP/7z/RAR/gzip/tar archives and MP3/WAV/FLAC/Ogg/M4A audio alongside Office, PDF, text, images and video. Large Word/Excel/PowerPoint containers use bounded metadata reads rather than loading the entire file. Restart Gateway to load these changes; no bundled herdr-core change or data migration is required.
 
 - Lead conversation follow-ups use the native agent prompt channel while busy or idle. A busy orchestration no longer blocks chat delivery; explicit orchestration actions and already-issued request identities are preserved.

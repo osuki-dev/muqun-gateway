@@ -304,8 +304,11 @@ identifier remains only for migration compatibility.
     automatic update polling, downgrades or history database.
   - `metadata.rs`: capabilities, health metadata, and session liveness ordering.
   - `uploads.rs`, `assets.rs`: phone uploads and the workspace asset index.
-    Upload admission owns file-type and size policy. Chunked files share a 1 GiB
-    ceiling; `uploads.chunked.resumable` enables device-owned checkpoint reads.
+    Upload admission owns file-type and size policy. Chunked files use available
+    filesystem capacity after unfinished-transfer reservations, with exact JSON
+    integer sizes and bounded chunks. Discovery advertises the capacity snapshot
+    with `uploads.chunked.storageLimited`; admission rechecks under the registry
+    lock. `uploads.chunked.resumable` enables device-owned checkpoint reads.
     Private checkpoints survive Gateway restarts for 30 minutes of inactivity.
     Agent delivery validates uploaded paths and regular files uniformly; protocol
     inline budgets may select a file reference but must not reject an accepted

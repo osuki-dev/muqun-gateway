@@ -32,9 +32,9 @@ use crate::{api_error, require_device, ApiResult, AppState};
 /// is also the route's plaintext body limit: a sealed chunk of this size is
 /// about 14 MiB on the wire and is the most one request holds in memory.
 pub(crate) const CHUNK_BYTES: usize = 8 * 1024 * 1024;
-/// Shared chunked-file ceiling, independent of the selected agent or file type.
-pub(crate) const MAX_CHUNKED_FILE_BYTES: u64 = 1024 * 1024 * 1024;
-pub(crate) const MAX_CHUNKED_VIDEO_BYTES: u64 = MAX_CHUNKED_FILE_BYTES;
+/// Largest byte count the JSON/JavaScript clients can represent exactly.
+/// Admission is constrained by available filesystem capacity, not a file quota.
+const MAX_EXACT_FILE_BYTES: u64 = (1u64 << 53) - 1;
 /// Unfinished uploads one device may have open at once.
 pub(crate) const MAX_CHUNKED_PER_DEVICE: usize = 2;
 /// An upload that has seen no chunk for this long is abandoned and swept.
@@ -61,6 +61,46 @@ struct Chunked {
 }
 
 static REGISTRY: Mutex<Option<HashMap<String, Chunked>>> = Mutex::new(None);
+
+fn unreserved_bytes(uploads: &HashMap<String, Chunked>, available: u64) -> u64 {
+    let reserved = uploads
+        .values()
+        .filter(|upload| {
+            upload.done.is_none()
+                && (upload.in_flight || upload.touched.elapsed() < CHUNKED_IDLE_TTL)
+        })
+        .fold(0u64, |total, upload| {
+            total.saturating_add(upload.size.saturating_sub(upload.received))
+        });
+    available.saturating_sub(reserved).min(MAX_EXACT_FILE_BYTES)
+}
+
+/// Discovery reports a snapshot; creation checks again while reserving its slot.
+pub(crate) fn available_upload_bytes() -> u64 {
+    let Ok(available) = ensure_uploads_dir().and_then(|dir| Ok(fs2::available_space(dir)?)) else {
+        return 0;
+    };
+    with_registry(|uploads| unreserved_bytes(uploads, available))
+}
+
+fn insufficient_storage(available: u64) -> (StatusCode, Json<Value>) {
+    let (status, Json(mut body)) = api_error(
+        StatusCode::INSUFFICIENT_STORAGE,
+        "insufficient_storage",
+        "not enough available Gateway storage; free space and retry",
+    );
+    body["available_bytes"] = json!(available);
+    (status, Json(body))
+}
+
+fn storage_write_error(err: std::io::Error) -> (StatusCode, Json<Value>) {
+    if err.kind() == std::io::ErrorKind::StorageFull {
+        insufficient_storage(0)
+    } else {
+        tracing::warn!("upload storage write failed: {err}");
+        failed()
+    }
+}
 
 fn registry() -> MutexGuard<'static, Option<HashMap<String, Chunked>>> {
     let mut guard = REGISTRY.lock().unwrap_or_else(|p| p.into_inner());
@@ -242,7 +282,7 @@ async fn create(
             "the file is empty",
         ));
     }
-    let maximum = MAX_CHUNKED_FILE_BYTES;
+    let maximum = MAX_EXACT_FILE_BYTES;
     if request.size > maximum {
         return Err(too_large(maximum));
     }
@@ -258,6 +298,23 @@ async fn create(
             }
             keep
         });
+        expired
+    });
+    // Release abandoned disk bytes even when the new request is refused.
+    for id in expired_ids {
+        remove_partial(&id);
+    }
+    with_registry(|uploads| {
+        let available = ensure_uploads_dir()
+            .and_then(|dir| Ok(fs2::available_space(dir)?))
+            .map_err(|err| {
+                tracing::warn!("could not inspect upload storage: {err:#}");
+                failed()
+            })?;
+        let available = unreserved_bytes(uploads, available);
+        if request.size > available {
+            return Err(insufficient_storage(available));
+        }
         let mine = uploads
             .values()
             .filter(|upload| upload.device_id == device_id && upload.done.is_none())
@@ -285,11 +342,8 @@ async fn create(
                 done: None,
             },
         );
-        Ok(expired)
+        Ok(())
     })?;
-    for id in expired_ids {
-        remove_partial(&id);
-    }
 
     let dir = match ensure_uploads_dir() {
         Ok(dir) => dir,
@@ -463,10 +517,7 @@ async fn put_chunk(
             return Err(api_error(StatusCode::PAYLOAD_TOO_LARGE, code, message));
         }
         hasher.update(&data);
-        file.write_all(&data).await.map_err(|err| {
-            tracing::warn!("failed to write a chunk: {err}");
-            failed()
-        })?;
+        file.write_all(&data).await.map_err(storage_write_error)?;
     }
     if taken == 0 {
         return Err(api_error(
@@ -475,7 +526,7 @@ async fn put_chunk(
             "the chunk is empty",
         ));
     }
-    file.sync_data().await.map_err(|_| failed())?;
+    file.sync_data().await.map_err(storage_write_error)?;
     drop(file);
 
     let answer = with_registry(|uploads| {
@@ -643,11 +694,11 @@ async fn complete(
 }
 
 /// What the finished file is, by the single-shot route's own rules: not an
-/// executable, a type the gateway stores, and within that type's ceiling.
+/// executable and a type the gateway stores. Size was reserved at creation.
 fn judge(
     partial: &FsPath,
     name: &str,
-    size: u64,
+    _size: u64,
 ) -> Result<super::uploads::UploadKind, (StatusCode, Json<Value>)> {
     let head = crate::read_asset_head(partial);
     if crate::looks_executable(&head) {
@@ -664,10 +715,6 @@ fn judge(
             "supported images, videos, audio, archives, office documents, PDF, and UTF-8 text are accepted",
         ));
     };
-    let maximum = MAX_CHUNKED_FILE_BYTES;
-    if size > maximum {
-        return Err(too_large(maximum));
-    }
     Ok(kind)
 }
 
@@ -852,6 +899,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn files_over_one_gib_can_complete_without_buffering_or_copying_the_whole_file() {
+        let token = "large-storage-fixture";
+        let app = app(&[token]);
+        let size = (1u64 << 30) + 1024;
+        let (status, opened) = open(&app, token, "large.mp4", size).await;
+        assert_eq!(status, StatusCode::OK);
+        let id = opened["uploadId"].as_str().unwrap();
+        let partial = partial_path(id).unwrap();
+        // Sparse on-disk fixture exercises completion above the old quota without
+        // allocating a GiB in the test runner or filling the developer's disk.
+        std::fs::write(&partial, mp4(64)).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&partial)
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+        with_registry(|uploads| {
+            let upload = uploads.get_mut(id).unwrap();
+            upload.received = size;
+            save_checkpoint(id, upload).unwrap();
+        });
+        let (status, stored) = send(
+            &app,
+            "POST",
+            &format!("{CHUNKED_PATH}/{id}/complete"),
+            token,
+            vec![],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let path = stored["path"].as_str().unwrap();
+        assert_eq!(std::fs::metadata(path).unwrap().len(), size);
+        assert_eq!(stored["size"], size);
+        std::fs::remove_file(path).unwrap();
+        send(
+            &app,
+            "DELETE",
+            &format!("{CHUNKED_PATH}/{id}"),
+            token,
+            vec![],
+        )
+        .await;
+
+        let (status, expired) = open(&app, token, "abandoned.pdf", 64).await;
+        assert_eq!(status, StatusCode::OK);
+        let expired_id = expired["uploadId"].as_str().unwrap();
+        let expired_partial = partial_path(expired_id).unwrap();
+        let expired_checkpoint = checkpoint_path(expired_id).unwrap();
+        with_registry(|uploads| {
+            uploads.get_mut(expired_id).unwrap().touched = Instant::now() - CHUNKED_IDLE_TTL;
+        });
+        let (status, refused) = open(&app, token, "too-much.pdf", MAX_EXACT_FILE_BYTES).await;
+        assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(refused["error"]["code"], "insufficient_storage");
+        assert!(refused["available_bytes"].as_u64().unwrap() < MAX_EXACT_FILE_BYTES);
+        assert!(!expired_partial.exists());
+        assert!(!expired_checkpoint.exists());
+    }
+
+    #[test]
+    fn capacity_accounts_for_remaining_bytes_and_releases_completed_or_expired_reservations() {
+        let upload = Chunked {
+            device_id: "capacity-fixture".into(),
+            name: "a.pdf".into(),
+            size: 1000,
+            received: 200,
+            next_index: 1,
+            last: None,
+            in_flight: false,
+            touched: Instant::now(),
+            done: None,
+        };
+        let mut uploads = HashMap::from([("a".into(), upload.clone()), ("b".into(), upload)]);
+        assert_eq!(unreserved_bytes(&uploads, 2000), 400);
+        uploads.get_mut("a").unwrap().received = 700;
+        // The filesystem already lost these 500 written bytes: do not count them twice.
+        assert_eq!(unreserved_bytes(&uploads, 1500), 400);
+        uploads.get_mut("a").unwrap().done = Some(json!({}));
+        assert_eq!(unreserved_bytes(&uploads, 1500), 700);
+        uploads.get_mut("b").unwrap().touched = Instant::now() - CHUNKED_IDLE_TTL;
+        assert_eq!(unreserved_bytes(&uploads, 1500), 1500);
+        uploads.get_mut("b").unwrap().in_flight = true;
+        assert_eq!(unreserved_bytes(&uploads, 1500), 700);
+        assert_eq!(unreserved_bytes(&uploads, 100), 0);
+        assert_eq!(
+            storage_write_error(std::io::ErrorKind::StorageFull.into()).0,
+            StatusCode::INSUFFICIENT_STORAGE
+        );
+    }
+
+    #[tokio::test]
     async fn restart_recovers_committed_chunks_and_repeats_a_lost_completion_receipt() {
         let token = "resume-fixture";
         let app = app(&[token]);
@@ -961,16 +1100,16 @@ mod tests {
         let app = app(&[a, b]);
         let video = mp4(1_000);
 
-        // Refused when the upload is opened: past the ceiling of its kind.
+        // Reject counts that cannot round-trip through JSON clients, and empty files.
         for (name, size) in [
-            ("big.mp4", MAX_CHUNKED_VIDEO_BYTES + 1),
-            ("photo.png", MAX_CHUNKED_FILE_BYTES + 1),
+            ("big.mp4", MAX_EXACT_FILE_BYTES + 1),
+            ("photo.png", MAX_EXACT_FILE_BYTES + 1),
             ("empty.mp4", 0),
         ] {
             let (status, _) = open(&app, a, name, size).await;
             assert_ne!(status, StatusCode::OK, "{name}");
         }
-        let (status, ok) = open(&app, a, "big.mp4", MAX_CHUNKED_VIDEO_BYTES).await;
+        let (status, ok) = open(&app, a, "big.mp4", (1 << 30) + 1).await;
         assert_eq!(status, StatusCode::OK);
         send(
             &app,
