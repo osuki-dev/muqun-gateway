@@ -287,12 +287,17 @@ impl McpConfig {
 pub(crate) struct FleetConfig {
     #[serde(default = "default_true")]
     pub(crate) accept_delegations: bool,
+    /// Additional canonical directories in which linked computers may start
+    /// commands. Owner configuration only; empty preserves the home-only default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) command_roots: Vec<std::path::PathBuf>,
 }
 
 impl Default for FleetConfig {
     fn default() -> Self {
         Self {
             accept_delegations: true,
+            command_roots: Vec::new(),
         }
     }
 }

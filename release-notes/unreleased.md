@@ -1,5 +1,7 @@
 # Gateway preview
 
+- Allow owners to authorize external command workspaces with `muqun-gateway peers allow-directory`, including home symlinks to external SSDs. Linked computers retain their home-only default until configured; canonical path checks retain boundaries around authorized roots. Restart Gateway after changing the setting. Existing App endpoints and the bundled herdr-core are unchanged; macOS file-access authorization is still required.
+
 - Desktop renders the terminal branch-drawing characters used by LazyGit detailed commit graphs. Commit circles, merge nodes and branch connections no longer appear as missing-font boxes, including on remote viewers; the existing theme and bundled Nerd Font icons are preserved. Restart Desktop to apply this rendering fix. Gateway, herdr-core and App protocols are unchanged.
 
 - Desktop bundles the Nerd Fonts symbols-only face for terminal icons, including LazyGit's commit, branch and worktree glyphs. Icons load on demand without requiring fonts on each viewing computer. Theme colors and normal text fonts are unchanged. Restart Desktop to load the bundled font; no Gateway restart or App update is needed.

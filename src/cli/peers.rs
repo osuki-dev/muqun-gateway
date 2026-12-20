@@ -29,6 +29,14 @@ pub(crate) enum PeersCommand {
     List,
     /// Unlink a computer by name (it is told to forget this one too).
     Remove { name: String },
+    /// Allow linked computers to start commands in this directory and its
+    /// children (including external disks). Applies after Gateway restart.
+    AllowDirectory { path: std::path::PathBuf },
+    /// Remove a stored command root, using its canonical absolute path.
+    /// Works even when the disk is disconnected. Applies after Gateway restart.
+    DisallowDirectory { path: std::path::PathBuf },
+    /// List additional command roots authorized on this computer.
+    Directories,
 }
 
 /// The refusal's message, or the status when it has none.
@@ -56,6 +64,44 @@ fn listed(config: &crate::Config) -> anyhow::Result<Vec<Value>> {
 pub(crate) async fn run(command: PeersCommand) -> anyhow::Result<()> {
     let config = crate::load_config(None)?;
     match command {
+        PeersCommand::Directories => {
+            for root in &config.fleet.command_roots {
+                println!("{}", root.display());
+            }
+        }
+        PeersCommand::AllowDirectory { path } => {
+            let root = path
+                .canonicalize()
+                .context("directory is missing or inaccessible")?;
+            anyhow::ensure!(root.is_dir(), "path is not a directory");
+            anyhow::ensure!(
+                root.parent().is_some(),
+                "choose a workspace, not the filesystem root"
+            );
+            crate::platform::store::edit_config(
+                &crate::platform::store::config_file_path(None)?,
+                |config| {
+                    if !config.fleet.command_roots.contains(&root) {
+                        config.fleet.command_roots.push(root.clone());
+                    }
+                },
+            )?;
+            println!("Allowed command root: {}. Restart Gateway to apply. macOS file access permissions still apply.", root.display());
+        }
+        PeersCommand::DisallowDirectory { path } => {
+            anyhow::ensure!(
+                path.is_absolute(),
+                "use the absolute path shown by peers directories"
+            );
+            crate::platform::store::edit_config(
+                &crate::platform::store::config_file_path(None)?,
+                |config| config.fleet.command_roots.retain(|root| root != &path),
+            )?;
+            println!(
+                "Removed command root: {}. Restart Gateway to apply.",
+                path.display()
+            );
+        }
         PeersCommand::Link { url, name } => {
             let url = url.trim().trim_end_matches('/').to_owned();
             // This computer's own name would make `machine` ambiguous to the

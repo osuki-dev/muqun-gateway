@@ -545,7 +545,8 @@ async fn create(
 /// here -- a visible pane, a row in this computer's ledger -- and answer
 /// with the task view, its exit code and output tail once it ended within
 /// `timeout_s`, else its handle. Another computer's command (`exec.run`
-/// with `machine`) runs only in a directory inside this computer's home.
+/// with `machine`) runs inside this computer's home or an owner-configured
+/// `fleet.command_roots` directory.
 async fn create_command(
     state: &AppState,
     caller: Caller,
@@ -587,14 +588,17 @@ async fn create_command(
     let cwd = requested_directory(Some(body.cwd.as_deref().unwrap_or("~")))?
         .ok_or_else(invalid_request)?;
     let peer = caller.kind == DeviceKind::Gateway;
-    if peer {
-        let home = dirs::home_dir().and_then(|home| home.canonicalize().ok());
-        if !home.is_some_and(|home| std::path::Path::new(&cwd).starts_with(home)) {
-            return Err(refused(
-                "invalid_directory",
-                "Another computer's command runs only inside this computer's home",
-            ));
-        }
+    if peer
+        && !crate::fleet::command_directories::allows(
+            std::path::Path::new(&cwd),
+            dirs::home_dir().as_deref(),
+            &state.config.fleet.command_roots,
+        )
+    {
+        return Err(refused(
+            "invalid_directory",
+            "Working directory is outside this computer's home and configured fleet.command_roots; the owner can allow it with muqun-gateway peers allow-directory",
+        ));
     }
     let principal = caller_principal(&caller);
     if let Some(ref name) = body.name {
@@ -953,6 +957,78 @@ mod tests {
 
     fn state() -> AppState {
         test_state("admin", vec![test_device("d1", "device")])
+    }
+
+    /// Exercise peer admission and the actual shell cwd on an isolated core.
+    #[cfg(all(unix, herdr_core_embedded))]
+    #[tokio::test]
+    async fn peer_command_uses_an_authorized_external_workspace_through_a_symlink() {
+        use crate::terminal::backend::herdr_core::test_core::TestCore;
+        let core = TestCore::start();
+        // TMPDIR may itself be under home. This fixture must actually be
+        // outside home to exercise the peer's default directory boundary.
+        let scratch = tempfile::tempdir_in("/tmp").unwrap();
+        let base = scratch.path().canonicalize().unwrap();
+        let external = base.join("T7/Work");
+        let alias = base.join("home/Work");
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&external, &alias).unwrap();
+        let mut state = test_state(
+            "admin",
+            vec![crate::test_support::test_peer_device("mini", "peer-token")],
+        );
+        state.config.sessions[0].socket_path = core.socket().to_string_lossy().into_owned();
+        async fn run(state: &AppState, cwd: &std::path::Path, token: &str) -> (StatusCode, Value) {
+            let response = mount(Router::new())
+                .with_state(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/tasks")
+                        .header("authorization", format!("Bearer {token}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "kind": "command", "cwd": cwd,
+                                "command": "pwd -P > cwd-result; cat cwd-result", "timeout_s": 30
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap())
+        }
+        let (status, body) = run(&state, &alias, "peer-token").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_directory");
+        assert!(!external.join("cwd-result").exists());
+
+        state.config.fleet.command_roots.push(external.clone());
+        let (status, _) = run(&state, &alias, "unknown-token").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, body) = run(&state, &alias, "peer-token").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["exit_code"], 0, "{body}");
+        assert_eq!(
+            std::fs::read_to_string(external.join("cwd-result"))
+                .unwrap()
+                .trim(),
+            external.to_str().unwrap()
+        );
+
+        let (status, body) = run(&state, &base, "peer-token").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        state.peers.set_accepts_delegations(false).unwrap();
+        let (status, body) = run(&state, &alias, "peer-token").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"]["code"], "delegations_disabled");
     }
 
     #[tokio::test]

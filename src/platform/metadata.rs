@@ -235,6 +235,8 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     // and tasks another computer opened (`origin: "peer"`,
     // `requested_by.kind == "gateway"`).
     "fleet_peers",
+    // Owner-configured additional roots for peer command working directories.
+    "peer_command_roots_v1",
     // `GET /api/pty/ws`: interactive remote PTY WebSocket for paired
     // Desktop/App devices (Unix hosts only).
     #[cfg(unix)]

@@ -527,7 +527,7 @@ pub(crate) struct GitSyncArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct ExecRunArgs {
-    /// Absolute working directory on this computer; with machine, a directory on that computer inside its home ("~" allowed).
+    /// Absolute working directory on this computer; with machine, a directory on that computer inside its home or an owner-configured fleet.command_roots entry ("~" allowed).
     pub cwd: String,
     /// Shell command, run as `sh -c <command>`.
     pub command: String,

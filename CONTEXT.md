@@ -524,6 +524,33 @@ instruction; source/fixture evidence does not replace the required acceptance.
 
 ## Configuration and deployment
 
+### External command workspaces
+
+Linked computers may start commands inside the receiving user's home or an
+additional canonical root in `fleet.command_roots`. On the receiving computer,
+`muqun-gateway peers allow-directory ~/Work` resolves the link and persists its
+actual directory, for example `/Volumes/T7/Dev/Work`. Restart Gateway to apply.
+`peers directories` lists the stored roots;
+`peers disallow-directory /Volumes/T7/Dev/Work` removes one even while offline.
+Existing Apps and peers keep the same endpoint and home-only default.
+`peer_command_roots_v1` advertises support; older Gateways need an upgrade.
+Before downgrading, remove all extra roots with `peers disallow-directory` so
+the optional `command_roots` key is omitted; older config readers reject it.
+
+Admission canonicalizes the requested directory and checks component boundaries.
+A symlink inside an allowed tree cannot admit a target outside it. A stored root
+that is missing or now resolves elsewhere grants nothing. Roots authorize
+locations, not volume identities: another disk mounted at the same path is not
+distinguished. This is an initial-directory policy, not a shell sandbox. The
+paired-peer identity and accept-work switch still apply.
+
+This does not change macOS privacy permissions or filesystem ownership. A macOS
+removable-volume permission dialog is separate from `invalid_directory`, which
+identifies Gateway's policy refusal. No TCC database, Full Disk Access, or system
+protection setting is modified.
+
+### Configuration paths
+
 Standalone config defaults to `~/.config/muqun-gateway`; mutable state defaults
 to `~/.local/share/muqun-gateway`. An install that predates the muqun-gateway
 rename is migrated once, automatically, the first time either directory is
