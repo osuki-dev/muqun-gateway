@@ -907,6 +907,12 @@ pub trait SessionHub: Send + Sync {
     ) -> HubFuture<'_, Option<muqun_gateway::platform::update_progress::Progress>> {
         Box::pin(async { Ok(None) })
     }
+    fn gateway_storage(
+        &self,
+        _clear_cache: bool,
+    ) -> HubFuture<'_, Option<muqun_gateway::platform::storage_usage::StorageReport>> {
+        Box::pin(async { Ok(None) })
+    }
     /// Trigger `POST /api/system/update` when the connected Gateway advertises
     /// [`REMOTE_GATEWAY_UPDATE_CAPABILITY`]; returns `Ok(None)` when unsupported.
     fn trigger_self_update<'a>(

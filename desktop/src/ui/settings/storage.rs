@@ -10,6 +10,99 @@ use crate::model::storage::human;
 use crate::ui::copy::tr_ref;
 use crate::ui::UiState;
 
+fn gateway_computer(s: &UiState) -> String {
+    crate::config::normalize_active_computer(&s.cfg.current_computer)
+}
+
+pub(super) fn refresh_gateway(s: &mut UiState, clear_cache: bool) {
+    let computer_id = gateway_computer(s);
+    s.gateway_storage.remove(&computer_id);
+    s.send(Command::GatewayStorage {
+        computer_id,
+        clear_cache,
+    });
+}
+
+fn gateway_group(s: &UiState, k: &Kit) -> El {
+    let language = s.cfg.general.language;
+    let computer = gateway_computer(s);
+    let title = format!(
+        "Gateway · {}",
+        if computer == "local" {
+            tr_ref(language, "on this computer")
+        } else {
+            &computer
+        }
+    );
+    let result = s.gateway_storage.get(&computer);
+    let mut rows = Vec::new();
+    let mut clearable = false;
+    match result {
+        Some(Ok(Some(report))) => {
+            clearable = report.cache_bytes > 0;
+            for (key, label, detail, bytes) in [
+                (
+                    "gateway-originals",
+                    "Original images",
+                    "Saved originals remain available in conversations.",
+                    report.originals_bytes,
+                ),
+                (
+                    "gateway-uploads",
+                    "Attachments",
+                    "Copies of files and pictures you attached to prompts.",
+                    report.uploads_bytes,
+                ),
+                (
+                    "gateway-cache",
+                    "Preview cache",
+                    "Generated thumbnails and previews. Safe to rebuild.",
+                    report.cache_bytes,
+                ),
+            ] {
+                rows.push(row(
+                    k,
+                    key,
+                    tr_ref(language, label),
+                    tr_ref(language, detail),
+                    text(human(bytes)).font(k.ty.ui_medium).color(k.c.text_base),
+                ));
+            }
+        }
+        _ => {
+            let detail = match result {
+                Some(Ok(None)) => tr_ref(language, "Update this Gateway to manage its storage."),
+                Some(Err(error)) => error.as_str(),
+                _ => tr_ref(language, "Loading…"),
+            };
+            rows.push(row(k, "gateway-storage-status", "Gateway", detail, el()));
+        }
+    }
+    rows.push(row(
+        k,
+        "gateway-storage-actions",
+        tr_ref(language, "Clean up"),
+        tr_ref(
+            language,
+            "Originals, attachments and conversations are kept.",
+        ),
+        hrow()
+            .gap(8.0)
+            .child(
+                super::button(tr_ref(language, "Refresh"))
+                    .on_press(|s: &mut UiState| refresh_gateway(s, false))
+                    .build(k),
+            )
+            .child(
+                super::button(tr_ref(language, "Clear Gateway preview cache"))
+                    .disabled(!clearable)
+                    .on_press(|s: &mut UiState| refresh_gateway(s, true))
+                    .build(k),
+            ),
+    ));
+    group(k, "gateway-storage", &title, rows)
+}
+
 /// A kind's swatch: a dot in the legend, a run of the bar.
 fn dot(color: Color) -> El {
     el().size(8.0, 8.0).radius(4.0).fill(color).a11y_hidden()
@@ -176,5 +269,6 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
                     .key("storage-clear"),
             )],
         ),
+        gateway_group(s, k),
     ]
 }

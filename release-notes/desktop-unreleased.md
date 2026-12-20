@@ -1,5 +1,11 @@
 # Conversation continuity
 
+- Settings → Storage separates Desktop caches from the selected Gateway's original images, uploads and preview cache. The Gateway cache action only removes rebuildable previews; originals and conversations remain intact. Requires `gateway_storage_v1`; older Gateways show an upgrade explanation.
+
+- Delayed draft updates that only normalize attachment names or MIME metadata no longer restore attachments already cleared after sending. New typing and attachment picks remain intact.
+
+- Video, audio, PDF and Office files open directly in the computer's default application. Remote documents are downloaded to a local copy before opening, and a repeated download response does not open another window. Images retain the built-in zoom preview; text and code retain the configured editor preference.
+
 - Dependencies: Rune now uses official upstream commit `c40a8870bebdf2c13d7ab08a0a1b2b86fae3ec33`; the private fork and downstream renderer patches are removed. Compatible Rust dependencies and the WebView helper lockfile are refreshed. Desktop SDK development tools use TypeScript 7.1.2 and Bun types 1.5.0.
 - Bundled herdr-core is updated to 0.1.23 (protocol generation 1). Kept terminal programs that provide resume metadata can resume after core shutdown or reboot. Existing App endpoints remain compatible; restart Gateway and Desktop after installation.
 

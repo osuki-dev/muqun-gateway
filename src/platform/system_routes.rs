@@ -43,6 +43,35 @@ pub(crate) fn mount(router: Router<AppState>) -> Router<AppState> {
         .route("/api/system/update", get(get_update).post(post_update))
         .route("/api/system/restart", post(post_restart))
         .route("/api/system/update/progress/{id}", get(get_update_progress))
+        .route("/api/system/storage", get(get_storage))
+        .route("/api/system/storage/clear-cache", post(clear_storage_cache))
+}
+
+async fn storage_response(state: AppState, headers: HeaderMap, clear: bool) -> Response {
+    if let Err(error) = require_pairing_manager(&state, &headers) {
+        return error.into_response();
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        let root = crate::state_dir().map_err(std::io::Error::other)?;
+        super::storage_usage::inspect_in(&root, clear)
+    })
+    .await;
+    match result {
+        Ok(Ok(report)) => Json(json!({"storage": report})).into_response(),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error":"storage_unavailable"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_storage(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    storage_response(state, headers, false).await
+}
+
+async fn clear_storage_cache(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    storage_response(state, headers, true).await
 }
 
 #[derive(Deserialize)]
@@ -644,6 +673,8 @@ mod tests {
         state.system_ops = Some(Arc::new(MockOps::ready_update("0.14.1", Channel::Stable)));
 
         for (method, uri, body) in [
+            ("GET", "/api/system/storage", None),
+            ("POST", "/api/system/storage/clear-cache", None),
             ("GET", "/api/system/update", None),
             (
                 "GET",

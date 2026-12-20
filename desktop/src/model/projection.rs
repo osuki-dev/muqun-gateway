@@ -1364,6 +1364,7 @@ impl Core {
                     | Command::RunLocalGatewayControl(_)
                     | Command::ScanStorage
                     | Command::ClearStorage
+                    | Command::GatewayStorage { .. }
                     | Command::PluginPackage(..)
                     | Command::ProbeRuntimes
                     | Command::InstallManagedRuntime(_)
@@ -2655,6 +2656,21 @@ impl Core {
                 if let Ok(report) = tokio::task::spawn_blocking(super::storage::scan).await {
                     self.inbox.push(Update::Storage(report));
                 }
+            }
+            Command::GatewayStorage {
+                computer_id,
+                clear_cache,
+            } => {
+                let result = match self.resolve_hub_for_computer(&computer_id).await {
+                    Some(hub) => hub.gateway_storage(clear_cache).await.map_err(|error| {
+                        crate::model::inbox::clean_error_message(&error.to_string())
+                    }),
+                    None => Err("Gateway is not connected".into()),
+                };
+                self.inbox.push(Update::GatewayStorage {
+                    computer_id,
+                    result,
+                });
             }
             Command::ClearStorage => {
                 let cleared = tokio::task::spawn_blocking(|| {

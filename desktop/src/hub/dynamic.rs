@@ -308,6 +308,13 @@ impl SessionHub for DynamicHub {
         let active = self.active();
         Box::pin(async move { active.gateway_update_progress(id).await })
     }
+    fn gateway_storage(
+        &self,
+        clear_cache: bool,
+    ) -> HubFuture<'_, Option<muqun_gateway::platform::storage_usage::StorageReport>> {
+        let active = self.active();
+        Box::pin(async move { active.gateway_storage(clear_cache).await })
+    }
     fn trigger_self_update<'a>(
         &'a self,
         channel: Option<&'a str>,

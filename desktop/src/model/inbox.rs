@@ -300,6 +300,10 @@ pub enum Update {
     },
     /// What the desktop keeps on disk, by folder (`Command::ScanStorage`).
     Storage(crate::model::storage::StorageReport),
+    GatewayStorage {
+        computer_id: String,
+        result: Result<Option<muqun_gateway::platform::storage_usage::StorageReport>, String>,
+    },
     /// The link to the gateway went down (why) or came back (`None`).
     HubLink(Option<String>),
     /// The answer to `Command::Search` `generation`.
@@ -567,6 +571,7 @@ impl Inbox {
                     | Update::Theme(_)
                     | Update::Voice(_)
                     | Update::Storage(_)
+                    | Update::GatewayStorage { .. }
                     | Update::Runtimes(_)
                     | Update::PluginPackageProgress(..)
                     | Update::PluginPackage(..)

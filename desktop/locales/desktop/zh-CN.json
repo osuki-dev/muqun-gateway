@@ -1672,5 +1672,12 @@
   "Use this computer's settings": "沿用本机设置",
   "lazygit is unavailable": "尚未检测到 lazygit",
   "Install lazygit": "安装 lazygit",
-  "Reconnecting…": "正在重新连接…"
+  "Reconnecting…": "正在重新连接…",
+  "Original images": "原始图片",
+  "Saved originals remain available in conversations.": "保留的原图可继续在会话中访问。",
+  "Preview cache": "预览缓存",
+  "Generated thumbnails and previews. Safe to rebuild.": "自动生成的缩略图和预览，可重新生成。",
+  "Update this Gateway to manage its storage.": "更新此 Gateway 后可管理其存储。",
+  "Originals, attachments and conversations are kept.": "保留原图、附件和会话。",
+  "Clear Gateway preview cache": "清理 Gateway 预览缓存"
 }

@@ -401,6 +401,10 @@ pub enum Command {
     ScanStorage,
     /// Delete the rebuildable caches (theme previews, gallery index), then measure again.
     ClearStorage,
+    GatewayStorage {
+        computer_id: String,
+        clear_cache: bool,
+    },
     /// Delegate `goal` as a task (`agent` / `cwd` default on the gateway).
     CreateTask {
         goal: String,

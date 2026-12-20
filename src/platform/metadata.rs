@@ -244,6 +244,7 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     // settings readback.
     "remote_gateway_update_v1",
     "gateway_update_progress_v1",
+    "gateway_storage_v1",
     // `AgentFeatures.promptSuggestions` and `AgentSessionInfo.prompt_suggestion`:
     // predicted next-step user prompts for Claude Code and Codex sessions,
     // streamed via `agent.session.updated` and cleared on submission.

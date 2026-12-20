@@ -1835,6 +1835,24 @@ fn tasks_fleet_mcp_paths() -> Vec<(&'static str, Value)> {
             }),
         ),
         (
+            "/api/system/storage",
+            json!({"get": {
+                "summary": "Inspect Gateway original image, upload and rebuildable preview bytes. Requires gateway_storage_v1 and pairing-manager authorization.",
+                "responses": json_ok("Storage usage", json!({"type":"object","properties":{"storage":{"type":"object","properties":{
+                    "originals_bytes":{"type":"integer","minimum":0},
+                    "uploads_bytes":{"type":"integer","minimum":0},
+                    "cache_bytes":{"type":"integer","minimum":0}
+                }}}}))
+            }}),
+        ),
+        (
+            "/api/system/storage/clear-cache",
+            json!({"post": {
+                "summary": "Clear generated Gateway image previews only; retain original images, uploads and conversations. Requires gateway_storage_v1 and pairing-manager authorization.",
+                "responses": json_ok("Storage usage after cleanup", json!({"type":"object"}))
+            }}),
+        ),
+        (
             "/api/system/update",
             json!({
                 "get": {

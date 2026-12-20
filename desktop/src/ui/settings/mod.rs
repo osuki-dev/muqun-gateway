@@ -152,7 +152,10 @@ pub(super) fn open(s: &mut UiState, tab: SettingsTab) {
         SettingsTab::McpHub => s.refresh_mcp_upstreams(),
         SettingsTab::Themes => s.send(Command::ThemeRefresh),
         SettingsTab::Plugins => s.refresh_runtimes(),
-        SettingsTab::Storage => s.send(Command::ScanStorage),
+        SettingsTab::Storage => {
+            s.send(Command::ScanStorage);
+            storage::refresh_gateway(s, false);
+        }
         _ => {}
     }
 }

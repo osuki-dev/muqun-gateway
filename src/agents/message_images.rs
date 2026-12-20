@@ -37,6 +37,7 @@ use crate::{
 
 mod originals;
 mod previews;
+pub(crate) use previews::maintain_cache;
 pub(crate) mod registry;
 pub(crate) mod tool_media;
 mod versions;

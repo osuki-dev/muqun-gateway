@@ -12,19 +12,8 @@ use super::originals::{metadata_etag, open_fenced, original_store, publish_origi
 use super::ServedImage;
 
 const MAX_REGISTRATIONS: usize = 256;
-// No eviction of acquired originals: reject additional copies, never delete a
-// user's only remaining version. Existing inline-original retention is unchanged.
-const MAX_STORE_BYTES: u64 = 1024 * 1024 * 1024;
-const MAX_STORE_FILES: usize = 4096;
-#[derive(Clone, Copy)]
-struct StoreLimits {
-    bytes: u64,
-    files: usize,
-}
-const STORE_LIMITS: StoreLimits = StoreLimits {
-    bytes: MAX_STORE_BYTES,
-    files: MAX_STORE_FILES,
-};
+// Acquired originals remain conversation data. There is no cumulative cache
+// quota or automatic eviction of the user's only remaining original.
 static VERSIONS: Mutex<VecDeque<Version>> = Mutex::new(VecDeque::new());
 
 #[derive(Clone)]
@@ -84,33 +73,6 @@ impl Drop for Pending {
     }
 }
 
-fn capacity(
-    root: &Path,
-    additional: u64,
-    additional_files: usize,
-    limits: StoreLimits,
-) -> Result<(), &'static str> {
-    let mut total = additional;
-    let mut count = additional_files;
-    for entry in std::fs::read_dir(root).map_err(|_| "original_storage_unavailable")? {
-        let metadata =
-            std::fs::symlink_metadata(entry.map_err(|_| "original_storage_unavailable")?.path())
-                .map_err(|_| "original_storage_unavailable")?;
-        if metadata.is_file() {
-            total = total.saturating_add(metadata.len());
-            count = count.saturating_add(1);
-        }
-        if total > limits.bytes || count > limits.files {
-            return Err("image_version_storage_full");
-        }
-    }
-    if total > limits.bytes || count > limits.files {
-        Err("image_version_storage_full")
-    } else {
-        Ok(())
-    }
-}
-
 fn source_unchanged(
     file: &std::fs::File,
     source: &ServedImage,
@@ -136,15 +98,7 @@ pub(super) fn acquire(
     let mut registry = VERSIONS
         .lock()
         .map_err(|_| "original_storage_unavailable")?;
-    acquire_with_store(
-        id,
-        source,
-        file,
-        metadata,
-        &mut registry,
-        None,
-        STORE_LIMITS,
-    )
+    acquire_with_store(id, source, file, metadata, &mut registry, None)
 }
 
 fn acquire_with_store(
@@ -154,7 +108,6 @@ fn acquire_with_store(
     metadata: std::fs::Metadata,
     registry: &mut VecDeque<Version>,
     store: Option<PathBuf>,
-    limits: StoreLimits,
 ) -> Result<Version, &'static str> {
     let fingerprint = metadata_etag(&metadata);
     if let Some(index) = registry
@@ -196,7 +149,7 @@ fn acquire_with_store(
                 (ServedImage { path, root }, Some(verified))
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
-                copy_new(&mut file, source, &metadata, &scanned, &root, limits)?,
+                copy_new(&mut file, source, &metadata, &scanned, &root)?,
                 None,
             ),
             Err(_) => return Err("original_storage_unavailable"),
@@ -318,11 +271,9 @@ fn copy_new(
     metadata: &std::fs::Metadata,
     first: &Scanned,
     root: &Path,
-    limits: StoreLimits,
 ) -> Result<ServedImage, &'static str> {
     let fingerprint = metadata_etag(metadata);
     source_unchanged(file, source, &fingerprint)?;
-    capacity(root, metadata.len(), 1, limits)?; // includes the entire bounded staging file
     let pending = Pending(root.join(format!("{}.pending", uuid::Uuid::new_v4())));
     let mut options = std::fs::OpenOptions::new();
     options.create_new(true).write(true);
@@ -344,12 +295,7 @@ fn copy_new(
         .map_err(|_| "original_storage_unavailable")?;
     drop(output);
     // A concurrent inline original may have completed the identical object.
-    // Reuse it only after full verification; otherwise recheck actual staging
-    // usage before adding a permanent object. No unbounded temporary allowance.
-    let path = root.join(format!("{}.{}", first.digest, first.extension()));
-    if !path.exists() {
-        capacity(root, 0, 0, limits)?;
-    }
+    // Reuse it only after full verification, without overwriting old bytes.
     let path = publish_original(
         &pending.0,
         root,
@@ -689,115 +635,61 @@ mod tests {
     }
 
     #[test]
-    fn existing_digest_reregisters_at_byte_and_file_capacity_without_a_second_copy() {
-        // The production acquisition helper, real files and the real capacity
-        // policy, with only its private fixture limits reduced (no fake renderer).
-        for file_limited in [false, true] {
-            let scratch = workspace();
-            let source_path = scratch.0.join("existing.png");
-            let mut source_file = std::fs::File::create(&source_path).unwrap();
-            source_file.write_all(&png()).unwrap();
-            source_file.set_len(64 * 1024).unwrap();
-            drop(source_file);
-            let store = scratch.0.join("objects");
-            super::super::originals::private_dir(&store).unwrap();
-            let source = ServedImage {
-                path: source_path.clone(),
-                root: scratch.0.clone(),
-            };
-            let size = std::fs::metadata(&source_path).unwrap().len();
-            let limits = if file_limited {
-                StoreLimits {
-                    bytes: size * 4,
-                    files: 1,
-                }
-            } else {
-                StoreLimits {
-                    bytes: size + 1024,
-                    files: 8,
-                }
-            };
-            let mut registry = VecDeque::new();
-            let file = open_fenced(&source.path, &source.root).unwrap();
-            let metadata = file.metadata().unwrap();
-            let first = acquire_with_store(
-                "capacity-fixture",
-                &source,
-                file,
-                metadata,
-                &mut registry,
-                Some(store.clone()),
-                limits,
-            )
+    fn original_versions_survive_large_history_and_reregister_without_copying() {
+        let scratch = workspace();
+        let source_path = scratch.0.join("existing.png");
+        std::fs::write(&source_path, png()).unwrap();
+        let store = scratch.0.join("objects");
+        super::super::originals::private_dir(&store).unwrap();
+        // A sparse historical file reproduces the former cumulative limit
+        // without allocating a GiB of RAM or writing a GiB of test data.
+        let history = store.join("historical-original");
+        std::fs::File::create(&history)
+            .unwrap()
+            .set_len(1024 * 1024 * 1024)
             .unwrap();
-            assert_eq!(file_digest(&first.object.path), first.digest);
-            assert_eq!(
-                capacity(&store, size, 1, limits),
-                Err("image_version_storage_full")
-            );
-            let original_path = first.object.path.clone();
-            let original_stamp = metadata_etag(&std::fs::metadata(&original_path).unwrap());
-            // Restart/eviction drops registration, but not the immutable object.
-            registry.clear();
-            let file = open_fenced(&source.path, &source.root).unwrap();
-            let metadata = file.metadata().unwrap();
-            let refreshed = acquire_with_store(
-                "capacity-fixture",
-                &source,
-                file,
-                metadata,
-                &mut registry,
-                Some(store.clone()),
-                limits,
-            )
-            .unwrap();
-            assert_eq!(refreshed.digest, first.digest);
-            assert_eq!(refreshed.descriptor(), first.descriptor());
-            assert_eq!(refreshed.object.path, original_path);
-            assert_eq!(
-                metadata_etag(&std::fs::metadata(&original_path).unwrap()),
-                original_stamp
-            );
-            assert_eq!(std::fs::read_dir(&store).unwrap().count(), 1); // no second file or temporary space needed
-            assert_eq!(
-                file_digest(&refreshed.object.path),
-                file_digest(&source_path)
-            );
-            // Genuinely new bytes still require capacity; no old object/source
-            // may be removed and no partial/new version is published on 507.
-            let mut change = std::fs::OpenOptions::new()
-                .write(true)
-                .open(&source_path)
-                .unwrap();
-            change.seek(std::io::SeekFrom::Start(32 * 1024)).unwrap();
-            change.write_all(b"new content needs admission").unwrap();
-            change
-                .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(1))
-                .unwrap();
-            drop(change);
-            let new_digest = file_digest(&source_path);
-            assert_ne!(new_digest, first.digest);
-            let file = open_fenced(&source.path, &source.root).unwrap();
-            let metadata = file.metadata().unwrap();
-            assert!(matches!(
-                acquire_with_store(
-                    "capacity-fixture",
-                    &source,
-                    file,
-                    metadata,
-                    &mut registry,
-                    Some(store.clone()),
-                    limits
-                ),
-                Err("image_version_storage_full")
-            ));
-            assert_eq!(file_digest(&source_path), new_digest);
-            assert_eq!(file_digest(&original_path), first.digest);
-            assert!(!store.join(format!("{new_digest}.png")).exists());
-            assert_eq!(std::fs::read_dir(&store).unwrap().count(), 1);
-            assert_eq!(registry.len(), 1);
-            assert!(refreshed.open().is_ok());
-        }
+        let source = ServedImage {
+            path: source_path.clone(),
+            root: scratch.0.clone(),
+        };
+        let mut registry = VecDeque::new();
+        let file = open_fenced(&source.path, &source.root).unwrap();
+        let metadata = file.metadata().unwrap();
+        let first = acquire_with_store(
+            "history-fixture",
+            &source,
+            file,
+            metadata,
+            &mut registry,
+            Some(store.clone()),
+        )
+        .unwrap();
+        let stamp = metadata_etag(&std::fs::metadata(&first.object.path).unwrap());
+        registry.clear();
+        let file = open_fenced(&source.path, &source.root).unwrap();
+        let metadata = file.metadata().unwrap();
+        let refreshed = acquire_with_store(
+            "history-fixture",
+            &source,
+            file,
+            metadata,
+            &mut registry,
+            Some(store.clone()),
+        )
+        .unwrap();
+        assert_eq!(refreshed.descriptor(), first.descriptor());
+        assert_eq!(refreshed.object.path, first.object.path);
+        assert_eq!(
+            metadata_etag(&std::fs::metadata(&first.object.path).unwrap()),
+            stamp
+        );
+        assert_eq!(
+            file_digest(&refreshed.object.path),
+            file_digest(&source_path)
+        );
+        assert_eq!(std::fs::read_dir(&store).unwrap().count(), 2);
+        assert!(history.exists());
+        assert!(refreshed.open().is_ok());
     }
 
     #[test]
@@ -828,17 +720,7 @@ mod tests {
         // streaming digest must independently catch changed bytes before publish.
         let current = file.metadata().unwrap();
         assert!(matches!(
-            copy_new(
-                &mut file,
-                &source,
-                &current,
-                &first,
-                &store,
-                StoreLimits {
-                    bytes: 1024 * 1024,
-                    files: 8
-                }
-            ),
+            copy_new(&mut file, &source, &current, &first, &store,),
             Err("image_source_changed")
         ));
         assert!(std::fs::read_dir(&store).unwrap().next().is_none());
@@ -846,20 +728,8 @@ mod tests {
     }
 
     #[test]
-    fn quota_and_changed_source_never_publish_partial_or_delete_originals() {
+    fn changed_source_never_publishes_partial_or_deletes_originals() {
         let scratch = workspace();
-        let store = scratch.0.join("quota");
-        std::fs::create_dir(&store).unwrap();
-        let only = store.join("only-original");
-        std::fs::File::create(&only)
-            .unwrap()
-            .set_len(MAX_STORE_BYTES)
-            .unwrap();
-        assert_eq!(
-            capacity(&store, 1, 1, STORE_LIMITS),
-            Err("image_version_storage_full")
-        );
-        assert_eq!(std::fs::metadata(&only).unwrap().len(), MAX_STORE_BYTES);
         let root = original_store().unwrap();
         let path = scratch.0.join("changing.bin");
         let mut file = std::fs::File::create(&path).unwrap();

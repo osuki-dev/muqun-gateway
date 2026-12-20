@@ -26,6 +26,7 @@ pub(crate) mod server;
 pub(crate) mod service;
 pub(crate) mod setup;
 pub(crate) mod state_lock;
+pub mod storage_usage;
 pub(crate) mod store;
 pub(crate) mod system_routes;
 pub(crate) mod update;

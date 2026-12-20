@@ -908,6 +908,10 @@ pub struct UiState {
     pub agents_seen: bool,
     /// What the desktop keeps on disk (Settings → Storage), once scanned.
     pub storage: Option<crate::model::storage::StorageReport>,
+    pub gateway_storage: std::collections::BTreeMap<
+        String,
+        Result<Option<muqun_gateway::platform::storage_usage::StorageReport>, String>,
+    >,
     /// The terminal panel on the right (`ui/terminal_panel.rs`).
     pub term: terminal_panel::TermPanel,
     /// What the status icon last showed (`ui/tray.rs`).
@@ -1228,6 +1232,7 @@ impl UiState {
             timeline_search: TimelineSearch::default(),
             agents_seen: false,
             storage: None,
+            gateway_storage: Default::default(),
             viewer: None,
             file_lookup: None,
             file_lookup_attempts: 0,
@@ -6198,6 +6203,12 @@ impl UiState {
                     }
                 }
                 Update::Storage(report) => self.storage = Some(report),
+                Update::GatewayStorage {
+                    computer_id,
+                    result,
+                } => {
+                    self.gateway_storage.insert(computer_id, result);
+                }
                 Update::MediaReady => {
                     // Placeholders become pictures: rows measure again.
                     for tl in self.timelines.values_mut() {

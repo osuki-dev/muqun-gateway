@@ -1151,6 +1151,29 @@ impl SessionHub for RemoteHub {
             Ok(progress.filter(|p| p.operation_id == id))
         })
     }
+    fn gateway_storage(
+        &self,
+        clear_cache: bool,
+    ) -> HubFuture<'_, Option<muqun_gateway::platform::storage_usage::StorageReport>> {
+        Box::pin(async move {
+            if !self.has_capability("gateway_storage_v1").await? {
+                return Ok(None);
+            }
+            let value = if clear_cache {
+                self.call(
+                    Method::POST,
+                    &["api", "system", "storage", "clear-cache"],
+                    &[],
+                    None,
+                )
+                .await?
+            } else {
+                self.call(Method::GET, &["api", "system", "storage"], &[], None)
+                    .await?
+            };
+            decode(value.get("storage").cloned().unwrap_or(Value::Null)).map(Some)
+        })
+    }
 
     fn trigger_self_update<'a>(
         &'a self,

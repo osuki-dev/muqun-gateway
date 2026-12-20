@@ -73,26 +73,9 @@ pub(super) fn original_store() -> Result<PathBuf, &'static str> {
 }
 
 const MAX_INLINE_ORIGINAL_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_INLINE_STORE_BYTES: u64 = 1024 * 1024 * 1024;
-const MAX_INLINE_STORE_FILES: usize = 4096;
-
-fn inline_store_has_capacity(root: &Path, additional: u64) -> Result<(), &'static str> {
-    let mut total = additional;
-    let mut count = 1usize;
-    for entry in std::fs::read_dir(root).map_err(|_| "original_storage_unavailable")? {
-        let metadata =
-            std::fs::symlink_metadata(entry.map_err(|_| "original_storage_unavailable")?.path())
-                .map_err(|_| "original_storage_unavailable")?;
-        if metadata.is_file() {
-            total = total.saturating_add(metadata.len());
-            count = count.saturating_add(1);
-        }
-        if total > MAX_INLINE_STORE_BYTES || count > MAX_INLINE_STORE_FILES {
-            return Err("original_storage_full");
-        }
-    }
-    Ok(())
-}
+// Originals are durable conversation data, not an evictable cache. Only each
+// inline decode and concurrent admission are bounded; historical totals do not
+// reject new images. Filesystem write failures leave no published partial file.
 
 fn inline_original_in(
     source: &str,
@@ -111,7 +94,6 @@ fn inline_original_in(
         return Err("inline_source_too_large");
     }
     private_dir(root).map_err(|_| "original_storage_unavailable")?;
-    inline_store_has_capacity(root, estimated_bytes)?;
     let staging = root.join(format!("{}.pending", uuid::Uuid::new_v4()));
     let result = (|| {
         let mut options = std::fs::OpenOptions::new();
@@ -1133,6 +1115,33 @@ mod tests {
         );
         attach(&state, "session-twelve", Some(root), &mut items).await;
         assert_eq!(items[0].image_assets.as_ref().unwrap().len(), 12);
+    }
+
+    #[test]
+    fn inline_images_remain_readable_and_deduplicated_beyond_historical_quotas() {
+        let root = tempfile::tempdir().unwrap();
+        let history = root.path().join("history");
+        std::fs::File::create(&history)
+            .unwrap()
+            .set_len(1024 * 1024 * 1024)
+            .unwrap();
+        for index in 0..4096 {
+            std::fs::write(root.path().join(format!("old-{index}")), []).unwrap();
+        }
+        let original = png(20, 30, 42);
+        let source = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&original)
+        );
+        let mut budget = RESPONSE_WORK_BYTES;
+        let (path, _) = inline_original_in(&source, &mut budget, root.path()).unwrap();
+        let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let (again, _) = inline_original_in(&source, &mut budget, root.path()).unwrap();
+        assert_eq!(again, path);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::metadata(path).unwrap().modified().unwrap(), stamp);
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 4098);
+        assert!(history.exists());
     }
 
     #[tokio::test]

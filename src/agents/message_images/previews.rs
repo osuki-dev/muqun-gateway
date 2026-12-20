@@ -15,6 +15,34 @@ const MAX_CACHE_FILES: usize = 256;
 // with no unbounded map of locks. Runs only inside the bounded blocking worker.
 static CACHE: Mutex<()> = Mutex::new(());
 
+/// Inspect or remove only generated derivatives while excluding active writers.
+pub(crate) fn maintain_cache(dir: &Path, clear: bool) -> std::io::Result<u64> {
+    let _transaction = CACHE
+        .lock()
+        .map_err(|_| std::io::Error::other("image cache lock failed"))?;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut bytes = 0u64;
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_name().to_str().is_some_and(cache_name) {
+            continue;
+        }
+        let metadata = std::fs::symlink_metadata(entry.path())?;
+        if metadata.is_file() {
+            if clear {
+                std::fs::remove_file(entry.path())?;
+            } else {
+                bytes = bytes.saturating_add(metadata.len());
+            }
+        }
+    }
+    Ok(bytes)
+}
+
 fn cache_dir() -> Option<PathBuf> {
     let parent = crate::state_dir().ok()?.join("message-images");
     private_dir(&parent).ok()?;

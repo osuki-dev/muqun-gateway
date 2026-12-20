@@ -1662,5 +1662,12 @@
   "Use this computer's settings": "Use this computer's settings",
   "lazygit is unavailable": "lazygit is unavailable",
   "Install lazygit": "Install lazygit",
-  "Reconnecting…": "Reconnecting…"
+  "Reconnecting…": "Reconnecting…",
+  "Original images": "Original images",
+  "Saved originals remain available in conversations.": "Saved originals remain available in conversations.",
+  "Preview cache": "Preview cache",
+  "Generated thumbnails and previews. Safe to rebuild.": "Generated thumbnails and previews. Safe to rebuild.",
+  "Update this Gateway to manage its storage.": "Update this Gateway to manage its storage.",
+  "Originals, attachments and conversations are kept.": "Originals, attachments and conversations are kept.",
+  "Clear Gateway preview cache": "Clear Gateway preview cache"
 }
