@@ -55,7 +55,8 @@ Use this playbook before launching commands or sub-tasks on this computer or lin
 ## 2. Prefer `exec.run` for commands and short scripts
 - When you only need to run a shell command, check status, run tests, or inspect files on a linked computer, call `exec.run(machine=...)` first — do **not** spin up a full coding agent with `tasks.delegate`.
 - `exec.run` runs in a Terminal the user can watch, records output and can be interrupted. It runs outside your host's sandbox and approval rules: the host approves only the `exec.run` call itself.
-- Fall back to your own SSH only if the target computer is not linked or `exec.run` cannot handle the case (interactive TUI session or directory outside home), and state why.
+- Fall back to your own SSH only if the target computer is not linked or `exec.run` cannot handle the case (interactive TUI session), and state why.
+- An external working directory must be authorized on the receiving computer with `muqun-gateway peers allow-directory <path>` and a Gateway restart. A symlink under home does not grant access by itself. macOS removable-volume permissions still apply.
 
 ## 3. Delegate to an agent only when reasoning/editing is needed
 - Use `tasks.delegate` when the target machine needs an autonomous coding agent to explore, edit code, iterate on failures, or synthesize findings. It starts an agent session there; on a linked computer only agents that give each session its own credential take the goal (Claude Code, Cursor, Antigravity, Copilot, Qoder, FX).

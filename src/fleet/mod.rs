@@ -1,5 +1,6 @@
 //! This machine's capability manifest: identity, the discovery planes, a small
 //! toolchain probe and what the machine is suitable for.
+pub(crate) mod command_directories;
 pub(crate) mod manifest;
 pub(crate) mod mirror;
 pub(crate) mod peer_client;
