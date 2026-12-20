@@ -6,10 +6,8 @@ use serde_json::{json, Value};
 
 use super::inbox::file_entry;
 use crate::agents::ports::agent::{append_attachment_paths, AgentError, AttachmentMode};
-use crate::agents::use_cases::prompt_service::checked_attachments;
-use crate::platform::uploads::{
-    sniff_upload_kind, sniff_video_upload_kind, MAX_UPLOAD_BYTES, MAX_VIDEO_UPLOAD_BYTES,
-};
+use crate::agents::use_cases::prompt_service::{checked_attachments, open_attachment};
+use crate::platform::uploads::{sniff_upload_kind, sniff_video_upload_kind, MAX_UPLOAD_BYTES};
 
 const MAX_ATTACHMENTS: usize = 16;
 
@@ -75,34 +73,14 @@ fn upload_parts(
     let mut documents = Vec::new();
     let mut files = Vec::new();
     for path in checked {
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
-        let file = options
-            .open(&path)
-            .map_err(|_| invalid("upload is unreadable"))?;
-        let metadata = file
-            .metadata()
-            .map_err(|_| invalid("upload is unreadable"))?;
-        if !metadata.is_file()
-            || metadata.len() == 0
-            || metadata.len() > MAX_VIDEO_UPLOAD_BYTES as u64
-        {
-            return Err(invalid(
-                "uploads must be regular nonempty files of at most 64 MiB",
-            ));
-        }
+        let (file, length) = open_attachment(Path::new(&path))?;
         let mut head = Vec::new();
         file.take(8 * 1024)
             .read_to_end(&mut head)
             .map_err(|_| invalid("upload is unreadable"))?;
         match sniff_upload_kind(&head).map(|kind| kind.mime) {
             Some(mime @ ("image/png" | "image/jpeg" | "image/webp" | "image/gif"))
-                if metadata.len() <= MAX_UPLOAD_BYTES as u64 =>
+                if length <= MAX_UPLOAD_BYTES as u64 =>
             {
                 files.push(file_entry(&path, Some(mime)));
                 // The verified daemon/private app-server is on the same host.
@@ -205,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_upload_parts_refuse_external_unreadable_oversized_and_unsupported_inputs() {
+    fn codex_upload_parts_refuse_external_unreadable_inputs_and_forward_large_uploads() {
         let mut files = Files::new();
         let root = crate::ensure_uploads_dir().unwrap();
         let outside = files.add(&crate::state_dir().unwrap(), "png", b"\x89PNG\r\n\x1a\n");
@@ -215,12 +193,17 @@ mod tests {
             .write(true)
             .open(&oversized_video)
             .unwrap()
-            .set_len(MAX_VIDEO_UPLOAD_BYTES as u64 + 1)
+            .set_len(crate::platform::uploads::MAX_VIDEO_UPLOAD_BYTES as u64 + 1)
             .unwrap();
+        let large = upload_input("inspect", std::slice::from_ref(&oversized_video), &root).unwrap();
+        assert_eq!(large.len(), 1);
+        assert!(large[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&oversized_video));
         for bad in [
             outside.clone(),
             empty,
-            oversized_video,
             "https://example.test/x.png".into(),
             "data:image/png;base64,eA==".into(),
             format!("file://{outside}"),

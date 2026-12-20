@@ -10,12 +10,12 @@ pub(super) const CFB_MAGIC: &[u8; 8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1";
 // Limit metadata work independently of the upload size. Documents are not
 // extracted or decoded; only the directory and a few format-specific headers
 // are read. cfb validates sector bounds, cycles and directory relationships.
-struct Probe<'a> {
-    cursor: Cursor<&'a [u8]>,
+struct Probe<R> {
+    cursor: R,
     remaining: usize,
 }
 
-impl Read for Probe<'_> {
+impl<R: Read> Read for Probe<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.remaining == 0 {
             return Err(io::Error::other("Office metadata probe limit"));
@@ -27,15 +27,15 @@ impl Read for Probe<'_> {
     }
 }
 
-impl Seek for Probe<'_> {
+impl<R: Seek> Seek for Probe<R> {
     fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
         self.cursor.seek(from)
     }
 }
 
-type Compound<'a> = cfb::CompoundFile<Probe<'a>>;
+type Compound<R> = cfb::CompoundFile<Probe<R>>;
 
-fn prefix<const N: usize>(file: &mut Compound<'_>, name: &str) -> Option<[u8; N]> {
+fn prefix<const N: usize, R: Read + Seek>(file: &mut Compound<R>, name: &str) -> Option<[u8; N]> {
     let mut header = [0; N];
     file.open_stream(name).ok()?.read_exact(&mut header).ok()?;
     Some(header)
@@ -53,10 +53,14 @@ pub(super) fn sniff(bytes: &[u8]) -> Option<UploadKind> {
     if bytes.len() > MAX_UPLOAD_BYTES || !bytes.starts_with(CFB_MAGIC) {
         return None;
     }
+    sniff_reader(Cursor::new(bytes))
+}
+
+pub(super) fn sniff_reader<R: Read + Seek>(reader: R) -> Option<UploadKind> {
     let mut file = cfb::OpenOptions::new()
         .max_buffer_size(512)
         .open_with(Probe {
-            cursor: Cursor::new(bytes),
+            cursor: reader,
             remaining: 4 * 1024 * 1024,
         })
         .ok()?;
@@ -80,7 +84,7 @@ pub(super) fn sniff(bytes: &[u8]) -> Option<UploadKind> {
     if word {
         // [MS-DOC] FibBase: wIdent, nFib and fWhichTblStm. The header is
         // plaintext even for a password-protected legacy document.
-        let fib = prefix::<32>(&mut file, "/WordDocument")?;
+        let fib = prefix::<32, _>(&mut file, "/WordDocument")?;
         let version = u16_at(&fib, 2);
         if u16_at(&fib, 0) != 0xa5ec || !(0x0065..=0x0112).contains(&version) {
             return None;
@@ -106,7 +110,7 @@ pub(super) fn sniff(bytes: &[u8]) -> Option<UploadKind> {
         } else {
             "/Book"
         };
-        let bof = prefix::<8>(&mut file, name)?;
+        let bof = prefix::<8, _>(&mut file, name)?;
         let record_len = u16_at(&bof, 2);
         if u16_at(&bof, 0) != 0x0809
             || !matches!(u16_at(&bof, 4), 0x0500 | 0x0600)
@@ -123,7 +127,7 @@ pub(super) fn sniff(bytes: &[u8]) -> Option<UploadKind> {
     }
     // [MS-PPT] CurrentUserAtom points at the most recent UserEditAtom. Check
     // both headers instead of assuming the document's first record type.
-    let current = prefix::<28>(&mut file, "/Current User")?;
+    let current = prefix::<28, _>(&mut file, "/Current User")?;
     if u16_at(&current, 0) != 0
         || u16_at(&current, 2) != 0x0ff6
         || u32_at(&current, 4) < 20

@@ -173,7 +173,7 @@ impl UploadRefusal {
             Self::Empty => "the file field is empty".into(),
             Self::Executable => "executables and scripts are not accepted".into(),
             Self::Unsupported => {
-                "only supported images, videos, office documents, PDF, and UTF-8 text are accepted"
+                "supported images, videos, audio, archives, office documents, PDF, and UTF-8 text are accepted"
                     .into()
             }
             Self::TooLarge { max_mib } => format!("this file may be at most {max_mib} MiB"),
@@ -201,6 +201,7 @@ pub fn store_upload(client_name: &str, bytes: &[u8]) -> Result<StoredUpload, Upl
     let Some(kind) = sniff_upload_kind(bytes)
         .or_else(|| sniff_video_upload_kind(bytes))
         .or_else(|| sniff_office_upload_kind(bytes))
+        .or_else(|| sniff_common_file(bytes))
         .or_else(|| sniff_document_upload_kind(bytes, client_name))
     else {
         return Err(UploadRefusal::Unsupported);
@@ -384,24 +385,93 @@ pub(crate) fn sniff_upload_file(path: &FsPath, name: &str) -> Option<UploadKind>
     if let Some(kind) = sniff_video_upload_kind(&head) {
         return Some(kind);
     }
-    // Office containers need bounded metadata beyond the head (ZIP directory
-    // or CFB sectors). Bound the read itself, including files changing on disk.
-    if office_container(&head) {
-        use std::io::Read as _;
-        let mut whole = Vec::new();
-        std::fs::File::open(path)
-            .ok()?
-            .take((MAX_UPLOAD_BYTES + 1) as u64)
-            .read_to_end(&mut whole)
-            .ok()?;
-        if whole.len() > MAX_UPLOAD_BYTES {
-            return None;
-        }
-        if let Some(kind) = sniff_office_upload_kind(&whole) {
+    if head.starts_with(office_uploads::CFB_MAGIC) {
+        if let Some(kind) = office_uploads::sniff_reader(std::fs::File::open(path).ok()?) {
             return Some(kind);
         }
+    } else if head.starts_with(ZIP_LOCAL_HEADER) {
+        if let Some(probe) = zip_metadata_probe(path) {
+            if let Some(kind) = sniff_office_upload_kind(&probe) {
+                return Some(kind);
+            }
+            if zip_entry_names(&probe).is_some() {
+                return Some(UploadKind {
+                    extension: "zip",
+                    mime: "application/zip",
+                });
+            }
+        }
     }
+    if let Some(kind) = sniff_common_file(&head) {
+        return Some(kind);
+    }
+
     sniff_document_upload_kind(&head, name)
+}
+
+/// Read ZIP directory metadata, not the compressed file payload. The existing
+/// bounded directory validator then serves both small and large Office files.
+fn zip_metadata_probe(path: &FsPath) -> Option<Vec<u8>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    if size < 22 {
+        return None;
+    }
+    let mut head = vec![0; size.min(8192) as usize];
+    file.read_exact(&mut head).ok()?;
+    let tail_len = size.min(65557) as usize;
+    file.seek(SeekFrom::End(-(tail_len as i64))).ok()?;
+    let mut tail = vec![0; tail_len];
+    file.read_exact(&mut tail).ok()?;
+    let eocd = (0..=tail_len - 22)
+        .rev()
+        .find(|i| tail.get(*i..*i + 4) == Some(ZIP_END_HEADER.as_slice()))?;
+    let central_size = zip_u32(&tail, eocd + 12)? as usize;
+    let central_offset = zip_u32(&tail, eocd + 16)? as u64;
+    if central_size > 4 * 1024 * 1024
+        || central_offset.checked_add(central_size as u64)? > size - tail_len as u64 + eocd as u64
+    {
+        return None;
+    }
+    file.seek(SeekFrom::Start(central_offset)).ok()?;
+    let offset = head.len();
+    head.resize(offset + central_size, 0);
+    file.read_exact(&mut head[offset..]).ok()?;
+    let end = head.len();
+    head.extend_from_slice(&tail[eocd..]);
+    head[end + 16..end + 20].copy_from_slice(&(offset as u32).to_le_bytes());
+    Some(head)
+}
+
+/// Files commonly exchanged with a coding assistant are stored as bytes;
+/// recognition does not extract archives, execute scripts, or decode audio.
+fn sniff_common_file(bytes: &[u8]) -> Option<UploadKind> {
+    let (extension, mime) = if bytes.starts_with(b"PK\x03\x04") && zip_entry_names(bytes).is_some()
+    {
+        ("zip", "application/zip")
+    } else if bytes.starts_with(b"7z\xbc\xaf\x27\x1c") {
+        ("7z", "application/x-7z-compressed")
+    } else if bytes.starts_with(b"Rar!\x1a\x07") {
+        ("rar", "application/vnd.rar")
+    } else if bytes.starts_with(b"\x1f\x8b\x08") {
+        ("gz", "application/gzip")
+    } else if bytes.get(257..262) == Some(b"ustar") {
+        ("tar", "application/x-tar")
+    } else if bytes.starts_with(b"ID3") {
+        ("mp3", "audio/mpeg")
+    } else if bytes.starts_with(b"fLaC") {
+        ("flac", "audio/flac")
+    } else if bytes.starts_with(b"OggS") {
+        ("ogg", "audio/ogg")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") {
+        ("wav", "audio/wav")
+    } else if bytes.get(4..8) == Some(b"ftyp") && bytes.get(8..12) == Some(b"M4A ") {
+        ("m4a", "audio/mp4")
+    } else {
+        return None;
+    };
+    Some(UploadKind { extension, mime })
 }
 
 /// The body limit is enforced by the framework while the body streams, so an
@@ -1344,7 +1414,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_office_round_trips_through_multipart_and_chunked_http() {
+    async fn documents_archives_and_audio_round_trip_through_multipart_and_chunked_http() {
         use tower::ServiceExt as _;
         let token = "office-upload-device";
         let app = super::mount(Router::new())
@@ -1358,8 +1428,21 @@ mod tests {
                 .body(Body::from(bytes))
                 .unwrap()
         };
-        for extension in ["doc", "xls", "ppt"] {
-            let bytes = office_uploads::fixture(extension);
+        for (extension, bytes) in [
+            ("doc", office_uploads::fixture("doc")),
+            ("xls", office_uploads::fixture("xls")),
+            ("ppt", office_uploads::fixture("ppt")),
+            (
+                "docx",
+                test_zip(&[
+                    ("[Content_Types].xml", b"types"),
+                    ("_rels/.rels", b"rels"),
+                    ("word/document.xml", b"document"),
+                ]),
+            ),
+            ("zip", test_zip(&[("notes.txt", b"notes")])),
+            ("wav", b"RIFF\x24\x00\x00\x00WAVEfmt fixture".to_vec()),
+        ] {
             for chunked in [false, true] {
                 let response = if chunked {
                     let opened = app
@@ -1554,10 +1637,19 @@ mod tests {
     }
 
     #[test]
-    fn binary_documents_and_archives_are_refused() {
+    fn archives_are_not_misclassified_as_office_and_malformed_documents_are_refused() {
         let ordinary_zip = test_zip(&[("hello.txt", b"hello")]);
         assert!(sniff_office_upload_kind(&ordinary_zip).is_none());
         assert!(sniff_document_upload_kind(&ordinary_zip, "archive.zip").is_none());
+        let stored = store_upload("archive.zip", &ordinary_zip).unwrap();
+        assert_eq!(stored.mime, "application/zip");
+        assert_eq!(
+            sniff_stored_upload(&stored.path, &stored.stored_name)
+                .unwrap()
+                .mime,
+            stored.mime
+        );
+        std::fs::remove_file(stored.path).unwrap();
         let ambiguous = test_zip(&[
             ("[Content_Types].xml", b"types"),
             ("_rels/.rels", b"rels"),
@@ -1576,6 +1668,32 @@ mod tests {
         // A filename can preserve a useful extension only after the bytes have
         // passed the text probe; it cannot disguise an archive as source.
         assert!(sniff_document_upload_kind(b"PK\x03\x04", "archive.ts").is_none());
+    }
+
+    #[test]
+    fn large_office_files_are_classified_using_bounded_directory_metadata() {
+        let payload = vec![0; MAX_UPLOAD_BYTES + 1];
+        let bytes = test_zip(&[
+            ("[Content_Types].xml", b"types"),
+            ("_rels/.rels", b"rels"),
+            ("word/document.xml", b"document"),
+            ("word/media/payload.bin", &payload),
+        ]);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("large.docx");
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            sniff_upload_file(&path, "large.docx").unwrap().extension,
+            "docx"
+        );
+        let probe = super::zip_metadata_probe(&path).unwrap();
+        assert!(probe.len() < 16384);
+        // The small multipart route still refuses this file before buffering
+        // more; chunked admission is what grants the larger file budget.
+        assert!(matches!(
+            store_upload("large.docx", &bytes),
+            Err(UploadRefusal::TooLarge { .. })
+        ));
     }
 
     #[test]
