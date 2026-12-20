@@ -14,7 +14,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use axum::body::Bytes;
 use axum::extract::rejection::QueryRejection;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::{get, post};
@@ -42,6 +42,7 @@ pub(crate) fn mount(router: Router<AppState>) -> Router<AppState> {
     router
         .route("/api/system/update", get(get_update).post(post_update))
         .route("/api/system/restart", post(post_restart))
+        .route("/api/system/update/progress/{id}", get(get_update_progress))
 }
 
 #[derive(Deserialize)]
@@ -114,6 +115,7 @@ struct PreparedCommand {
     exe: std::path::PathBuf,
     args: Vec<String>,
     log_file: std::fs::File,
+    operation_id: Option<uuid::Uuid>,
 }
 
 fn prepare_detached_command(args: Vec<String>) -> anyhow::Result<PreparedCommand> {
@@ -129,6 +131,7 @@ fn prepare_detached_command(args: Vec<String>) -> anyhow::Result<PreparedCommand
         exe,
         args,
         log_file,
+        operation_id: None,
     })
 }
 
@@ -142,6 +145,9 @@ fn spawn_prepared_command(
         .context("failed to duplicate log file descriptor")?;
     let mut direct = std::process::Command::new(&prepared.exe);
     direct.args(&prepared.args);
+    if let Some(id) = prepared.operation_id {
+        direct.env(super::update_progress::ENV, id.to_string());
+    }
     let action = prepared.args.first().map_or("action", String::as_str);
     let unit = super::scope::unique_unit_name(&format!("muqun-gateway-{action}"));
     let mut command = super::scope::detached_unit(&direct, &unit, placement);
@@ -182,6 +188,7 @@ async fn schedule_detached_command(
     state: &AppState,
     args: Vec<String>,
     claim: InFlightOpClaim,
+    operation_id: Option<uuid::Uuid>,
 ) -> anyhow::Result<()> {
     #[cfg(test)]
     if let Some(ops) = &state.system_ops {
@@ -190,27 +197,40 @@ async fn schedule_detached_command(
         return res;
     }
     let _ = state;
-    let prepared = tokio::task::spawn_blocking(move || prepare_detached_command(args))
+    let mut prepared = tokio::task::spawn_blocking(move || prepare_detached_command(args))
         .await
         .map_err(|err| anyhow::anyhow!("detached command setup failed: {err}"))??;
+    prepared.operation_id = operation_id;
     tokio::spawn(async move {
         let _claim = claim;
         tokio::time::sleep(DETACHED_SPAWN_DELAY).await;
         let args_desc = prepared.args.join(" ");
+        let reporter = operation_id.and_then(super::update_progress::Reporter::for_operation);
+        if let Some(r) = &reporter {
+            r.report(super::update_progress::Phase::Checking, 0, 0);
+        }
+        let failed = || {
+            if let Some(r) = &reporter {
+                r.report(super::update_progress::Phase::Failed, 0, 0);
+            }
+        };
         match spawn_prepared_command(prepared, &super::scope::Placement::detect()) {
             Ok(mut child) => match child.wait().await {
                 Ok(status) if !status.success() => {
+                    failed();
                     tracing::warn!(
                         "detached `{args_desc}` exited with {status}; inspect {}",
                         crate::LOG_FILE
                     );
                 }
                 Err(error) => {
+                    failed();
                     tracing::warn!("failed waiting on detached `{args_desc}`: {error}");
                 }
                 Ok(_) => {}
             },
             Err(error) => {
+                failed();
                 tracing::error!("failed to spawn detached `{args_desc}`: {error:#}");
             }
         }
@@ -287,6 +307,17 @@ fn parse_optional_json<T: Default + serde::de::DeserializeOwned>(bytes: &[u8]) -
         return Some(T::default());
     }
     serde_json::from_slice(bytes).ok()
+}
+
+async fn get_update_progress(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<uuid::Uuid>,
+) -> Response {
+    if let Err(refusal) = require_pairing_manager(&state, &headers) {
+        return refusal.into_response();
+    }
+    Json(json!({"progress": super::update_progress::read(id)})).into_response()
 }
 
 /// `GET /api/system/update`: inspect update availability, local preflight, and live activity.
@@ -383,7 +414,8 @@ async fn post_update(State(state): State<AppState>, headers: HeaderMap, body: By
         "--channel".to_owned(),
         preflight.channel.name().to_owned(),
     ];
-    if let Err(error) = schedule_detached_command(&state, args, claim).await {
+    let operation_id = uuid::Uuid::new_v4();
+    if let Err(error) = schedule_detached_command(&state, args, claim, Some(operation_id)).await {
         return preflight_failed_response(&format!("{error:#}"));
     }
     (
@@ -391,6 +423,7 @@ async fn post_update(State(state): State<AppState>, headers: HeaderMap, body: By
         Json(json!({
             "accepted": true,
             "status": "updating",
+            "operation_id": operation_id,
             "current_version": preflight.current_version,
             "target_version": preflight.latest_version,
             "channel": preflight.channel.name(),
@@ -423,7 +456,9 @@ async fn post_restart(State(state): State<AppState>, headers: HeaderMap, body: B
     let Some(claim) = InFlightOpClaim::try_acquire(&state.system_op_in_flight) else {
         return operation_in_progress_response();
     };
-    if let Err(error) = schedule_detached_command(&state, vec!["restart".to_owned()], claim).await {
+    if let Err(error) =
+        schedule_detached_command(&state, vec!["restart".to_owned()], claim, None).await
+    {
         return preflight_failed_response(&format!("{error:#}"));
     }
     (
@@ -610,6 +645,11 @@ mod tests {
 
         for (method, uri, body) in [
             ("GET", "/api/system/update", None),
+            (
+                "GET",
+                "/api/system/update/progress/00000000-0000-0000-0000-000000000001",
+                None,
+            ),
             ("POST", "/api/system/update", Some(json!({}))),
             ("POST", "/api/system/restart", Some(json!({}))),
         ] {
@@ -937,6 +977,7 @@ mod tests {
             json!({
                 "accepted": true,
                 "status": "updating",
+                "operation_id": body["operation_id"],
                 "current_version": "0.14.0",
                 "target_version": "0.14.1-preview.4",
                 "channel": "preview",
@@ -1045,6 +1086,7 @@ mod tests {
         );
 
         let prepared = PreparedCommand {
+            operation_id: None,
             exe: std::path::PathBuf::from("/bin/sh"),
             args: vec!["-c".to_owned(), "sleep 0.5".to_owned()],
             log_file,

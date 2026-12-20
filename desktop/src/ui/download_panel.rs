@@ -19,7 +19,7 @@ pub(super) struct DownloadPanel<'a> {
 }
 // A luminous travelling band is clipped inside the measured portion of the track.
 // Indeterminate phases use a moving segment instead of inventing a percentage.
-fn meter(k: &Kit, ratio: Option<f32>, motion: bool, label: &str) -> El {
+pub(super) fn meter(k: &Kit, ratio: Option<f32>, motion: bool, label: &str) -> El {
     let accent = k.c.bg_accent;
     let tail = accent.mix(k.c.bg_base, 0.30);
     let tip = accent.mix(k.c.white, 0.42);

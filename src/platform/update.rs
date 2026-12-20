@@ -618,6 +618,11 @@ async fn download(
     hash: [u8; 32],
     file: &mut File,
 ) -> Result<()> {
+    let reporter = super::update_progress::Reporter::from_env();
+    if let Some(r) = &reporter {
+        r.report(super::update_progress::Phase::Downloading, 0, asset.size);
+    }
+    let mut last_report = std::time::Instant::now();
     let mut response = response(client, url, MAX_BINARY).await?;
     let mut size = 0_u64;
     let mut digest = Sha256::new();
@@ -633,6 +638,15 @@ async fn download(
         );
         digest.update(&chunk);
         file.write_all(&chunk)?;
+        if last_report.elapsed() >= Duration::from_millis(250) || size == asset.size {
+            if let Some(r) = &reporter {
+                r.report(super::update_progress::Phase::Downloading, size, asset.size);
+            }
+            last_report = std::time::Instant::now();
+        }
+    }
+    if let Some(r) = &reporter {
+        r.report(super::update_progress::Phase::Verifying, size, asset.size);
     }
     anyhow::ensure!(size == asset.size, "binary download is truncated");
     anyhow::ensure!(
@@ -822,6 +836,8 @@ async fn apply_install(plan: Plan, bootstrap: bool) -> Result<String> {
     // image remains executable at `exe` until atomic replacement and is retained
     // as an exact hard-link backup through readiness/rollback.
     tokio::task::spawn_blocking(move || {
+        let reporter = super::update_progress::Reporter::from_env();
+        if let Some(r) = &reporter { r.report(super::update_progress::Phase::Installing, 0, 0); }
         let _update_lock = _update_lock;
         let controller = if bootstrap {
             Controller::acquire_for_bootstrap()?
@@ -833,7 +849,10 @@ async fn apply_install(plan: Plan, bootstrap: bool) -> Result<String> {
         anyhow::ensure!(now.dev() == before.dev() && now.ino() == before.ino() && now.len() == before.len() && now.mtime() == before.mtime(),
             "installed binary changed during download; check again");
         ensure_running_executable(&exe)?;
-        install(&exe, &temporary.0, &backup, controller.was_running, |action| controller.control(action))?;
+        install(&exe, &temporary.0, &backup, controller.was_running, |action| {
+            if let Some(r) = &reporter { r.report(super::update_progress::Phase::Restarting, 0, 0); }
+            controller.control(action)
+        })?;
         Ok(format!("Updated to {}. SHA-256 verified: {}. {} Pairing/config and terminal tasks unchanged. Reopen manage to load the new UI.", plan.tag, binary.sha256,
             if controller.was_running { "Gateway restarted through its previous owner." } else { "Gateway remains stopped." }))
     }).await.context("update transaction worker failed")?

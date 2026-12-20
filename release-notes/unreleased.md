@@ -1,5 +1,12 @@
 # Gateway preview
 
+- Dependencies: Rune now uses official upstream commit `c40a8870bebdf2c13d7ab08a0a1b2b86fae3ec33`; the private fork and downstream renderer patches are removed. Compatible Rust dependencies and the WebView helper lockfile are refreshed. Desktop SDK development tools use TypeScript 7.1.2 and Bun types 1.5.0.
+- Bundled herdr-core is updated to 0.1.23 (protocol generation 1). Kept terminal programs that provide resume metadata can resume after core shutdown or reboot. Existing App endpoints remain compatible; restart Gateway and Desktop after installation.
+
+- Desktop shows real Gateway update download bytes and percentage, followed by verification, installation and reconnect phases. Progress is scoped to the accepted operation and available for local and linked computers through `gateway_update_progress_v1`. Older Gateways keep the existing indeterminate update state; restart both applications to enable detailed progress. No herdr-core or App migration is required.
+- Missing lazygit now has an official installation-guide link in the built-in Git panel, labeled with the target computer. The panel remains usable while lazygit is unavailable.
+- The sidebar no longer creates a separate Delegated group. Bots follow their visible main conversation; children without a visible parent remain accessible as regular project sessions and return to their parent when it becomes available.
+
 - MCP entry registration follows each adapter's declared launch/runtime contract instead of a provider-name allowlist. ACP and Pi readiness observes the selected live session; explicit prompt preparation can restore a dormant session without replaying a message.
 - Remote orchestration reads the peer's declared `scopedSessionCredentials` capability, including Pi, instead of rejecting every adapter outside the legacy list. An explicit denial takes precedence; peers without the new field retain their existing supported adapters.
 - Pi resumes live orchestration sessions with the same durable scoped-credential lifecycle as ACP. Readiness checks do not rotate credentials, and a credential refresh refuses to interrupt active work or another session. T3 is unchanged. These local changes require a Gateway restart after installation; existing App endpoints and the bundled herdr-core version are unchanged.

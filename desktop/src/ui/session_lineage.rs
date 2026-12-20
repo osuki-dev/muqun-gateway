@@ -369,10 +369,7 @@ impl<'a> LineageIndex<'a> {
     /// Lead is gone or on a computer outside the scope, or older lineage
     /// names a root that is gone (or none at all). `top` holds the
     /// `(computer, asid)` of every main session in the scope.
-    pub(super) fn delegated(
-        &self,
-        top: &HashSet<(String, String)>,
-    ) -> Vec<(String, AgentSessionInfo)> {
+    fn ungrouped(&self, top: &HashSet<(String, String)>) -> Vec<(String, &'a AgentSessionInfo)> {
         let scope = self.s.sidebar_computer();
         let in_scope = |c: &str| scope == "all" || scope == c;
         let listed = |c: &str, r: &str| top.contains(&(c.to_owned(), r.to_owned()));
@@ -384,7 +381,7 @@ impl<'a> LineageIndex<'a> {
                 continue;
             }
             if seen.insert((comp, asid)) {
-                out.push((comp.to_owned(), info.clone()));
+                out.push((comp.to_owned(), info));
             }
         }
         // Members running on a computer outside the scope, whose Lead's
@@ -401,10 +398,16 @@ impl<'a> LineageIndex<'a> {
             }
             if !self.home(cc, child).is_some_and(|(c, r)| listed(c, r)) && seen.insert((cc, child))
             {
-                out.push((cc.to_owned(), info.clone()));
+                out.push((cc.to_owned(), info));
             }
         }
-        self.sort_children(&mut out);
+        out.sort_by_key(|(computer, info)| {
+            (
+                std::cmp::Reverse(info.updated_ms),
+                info.asid.0.clone(),
+                computer.clone(),
+            )
+        });
         out
     }
 
@@ -584,6 +587,12 @@ impl<'a> LineageIndex<'a> {
                 }
             }
         }
+        let roots = out
+            .iter()
+            .filter(|(_, info)| !info.deleted)
+            .map(|(computer, info)| (computer.clone(), info.asid.0.clone()))
+            .collect();
+        out.extend(self.ungrouped(&roots));
         out
     }
 
@@ -1184,7 +1193,7 @@ mod tests {
     }
 
     #[test]
-    fn older_configs_and_explicit_role_metadata_do_not_promote_a_child_after_sparse_updates() {
+    fn unparented_children_keep_role_metadata_and_remain_accessible_after_sparse_updates() {
         let mut state = state();
         state.cfg = serde_json::from_value(json!({})).unwrap();
         let mut child = info("uuid-looking-child");
@@ -1193,22 +1202,29 @@ mod tests {
         state.merge_sessions(vec![info("uuid-looking-child")]);
         state.selected = Some("uuid-looking-child".into());
         state.cfg.general.pinned.push("uuid-looking-child".into());
-        assert!(!sessions::listed(&state).contains(&"uuid-looking-child".into()));
+        assert!(sessions::listed(&state).contains(&"uuid-looking-child".into()));
+        assert!(state.is_subagent_session(
+            state
+                .sessions
+                .iter()
+                .find(|s| s.asid.0 == "uuid-looking-child")
+                .unwrap()
+        ));
         assert_eq!(state.sidebar_root("uuid-looking-child"), None);
-        // Subagent mode/role/name hides subagents for ALL agents, not only Codex.
+        // Unparented children remain accessible for every adapter.
         let mut non_codex_sub = info("opencode-subagent");
         non_codex_sub.agent_id = "opencode".into();
         non_codex_sub.mode = Some("subagent".into());
         state.merge_sessions(vec![non_codex_sub]);
         state.selected = Some("opencode-subagent".into());
-        assert!(!sessions::listed(&state).contains(&"opencode-subagent".into()));
+        assert!(sessions::listed(&state).contains(&"opencode-subagent".into()));
 
         let mut claude_named_sub = info("claude-named-subagent");
         claude_named_sub.agent_id = "claude".into();
         claude_named_sub.agent_name = Some("researcher".into());
         state.merge_sessions(vec![claude_named_sub]);
         state.selected = Some("claude-named-subagent".into());
-        assert!(!sessions::listed(&state).contains(&"claude-named-subagent".into()));
+        assert!(sessions::listed(&state).contains(&"claude-named-subagent".into()));
     }
 
     #[test]
@@ -1421,9 +1437,9 @@ mod tests {
             .push(run("local", "lead", json!([bot("t1", "bot")])));
 
         assert_eq!(sessions::listed(&state), vec!["lead", "other"]);
-        assert_eq!(sessions::delegated_and_count(&state).1, 2);
+        assert_eq!(sessions::count(&state), 2);
         state.sidebar_all_sessions = true;
-        assert_eq!(sessions::delegated_and_count(&state).1, 2);
+        assert_eq!(sessions::count(&state), 2);
 
         // Once the other session is newer than the Bot, it leads again.
         state.sidebar_all_sessions = false;
@@ -1603,13 +1619,13 @@ mod tests {
         assert_eq!(ids("lead"), vec!["bot"]);
         assert!(ids("other-root").is_empty());
         // A Lead that is itself a child is drawn under its own parent, its
-        // Bot with it, and nothing goes to "Delegated".
+        // Bot with it, without a duplicate top-level Bot.
         assert_eq!(ids("parent"), vec!["bot-2", "lead-2"]);
-        assert!(sessions::delegated_and_count(&state).0.is_empty());
+        assert!(!sessions::listed(&state).contains(&"bot-2".to_string()));
     }
 
     #[test]
-    fn delegated_sessions_without_a_main_session_share_one_group() {
+    fn children_without_a_visible_parent_remain_in_the_regular_project_list() {
         let now = super::super::now_ms();
         let mut state = fresh(vec![
             at("lead", now),
@@ -1630,17 +1646,17 @@ mod tests {
         // Older lineage naming a root that is gone.
         state.remember_subagent_context("old-child", Some("deleted-root"));
 
-        assert_eq!(sessions::listed(&state), vec!["lead"]);
-        let (mut members, count) = sessions::delegated_and_count(&state);
-        members.sort();
+        let mut listed = sessions::listed(&state);
+        listed.sort();
+        assert_eq!(listed, vec!["lead", "old-child", "orphan-bot"]);
+        assert_eq!(sessions::count(&state), 3);
+        // Once its parent is available, the orphan returns to that group once.
+        state.sessions.push(at("deleted-lead", now));
+        assert!(!sessions::listed(&state).contains(&"orphan-bot".to_string()));
         assert_eq!(
-            members,
-            vec![
-                ("local".to_string(), "old-child".to_string()),
-                ("local".to_string(), "orphan-bot".to_string()),
-            ]
+            sessions::group_of(&state, "local", "deleted-lead").0.len(),
+            1
         );
-        assert_eq!(count, 1);
     }
 
     #[test]
@@ -1675,17 +1691,11 @@ mod tests {
                 )],
                 "{scope}"
             );
-            assert!(
-                sessions::delegated_and_count(&state).0.is_empty(),
-                "{scope}"
-            );
         }
         // Seen from the Bot's computer alone, its Lead is not in the list.
         state.cfg.sidebar_computer = "mini".into();
-        assert_eq!(sessions::listed(&state), vec!["mini-own"]);
-        assert_eq!(
-            sessions::delegated_and_count(&state).0,
-            vec![("mini".to_string(), "remote-bot".to_string())]
-        );
+        let mut listed = sessions::listed(&state);
+        listed.sort();
+        assert_eq!(listed, vec!["mini-own", "remote-bot"]);
     }
 }

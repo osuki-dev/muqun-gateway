@@ -913,6 +913,7 @@ mod tests {
     #[test]
     #[ignore = "requires live Wayland/X11 display, WebKitGTK, and Vulkan GPU"]
     fn live_dmabuf_native_surface_end_to_end() {
+        use rune::wgpu;
         use std::io::Read as _;
         use std::net::TcpListener;
 

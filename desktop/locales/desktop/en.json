@@ -1659,5 +1659,8 @@
   "The Gateway on {computer} cannot keep its own Shepherd settings, so orchestration started there uses this computer's. Update that Gateway to set them separately.": "The Gateway on {computer} cannot keep its own Shepherd settings, so orchestration started there uses this computer's. Update that Gateway to set them separately.",
   "Shepherd is not set up on {computer} yet.": "Shepherd is not set up on {computer} yet.",
   "These settings are saved on {computer} and apply to orchestration started there.": "These settings are saved on {computer} and apply to orchestration started there.",
-  "Use this computer's settings": "Use this computer's settings"
+  "Use this computer's settings": "Use this computer's settings",
+  "lazygit is unavailable": "lazygit is unavailable",
+  "Install lazygit": "Install lazygit",
+  "Reconnecting…": "Reconnecting…"
 }

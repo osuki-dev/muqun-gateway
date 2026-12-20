@@ -1,6 +1,9 @@
 # Conversation continuity
 
-- Agent permission preferences now live in Settings → Agents and default to Auto-approve. Gateway stores one preference per agent; permission-only changes apply on subsequent turns or launches without restarting the Gateway. The composer permission selector is removed, while OpenCode workflow modes remain available in its menu. Update Gateway for `agent_global_permissions_v1`, then restart Desktop once. No App migration or bundled herdr-core update is required (herdr-core remains 0.1.22).
+- Dependencies: Rune now uses official upstream commit `c40a8870bebdf2c13d7ab08a0a1b2b86fae3ec33`; the private fork and downstream renderer patches are removed. Compatible Rust dependencies and the WebView helper lockfile are refreshed. Desktop SDK development tools use TypeScript 7.1.2 and Bun types 1.5.0.
+- Bundled herdr-core is updated to 0.1.23 (protocol generation 1). Kept terminal programs that provide resume metadata can resume after core shutdown or reboot. Existing App endpoints remain compatible; restart Gateway and Desktop after installation.
+
+- Agent permission preferences now live in Settings → Agents and default to Auto-approve. Gateway stores one preference per agent; permission-only changes apply on subsequent turns or launches without restarting the Gateway. The composer permission selector is removed, while OpenCode workflow modes remain available in its menu. Update Gateway for `agent_global_permissions_v1`, then restart Desktop once. No App migration or bundled herdr-core update is required (this permission change itself does not require a core migration).
 - The close-pane regression check uses the native Command modifier on macOS and Control on Linux, preserving focused drawer closing on both platforms.
 - Composer model, Git, and context controls follow the configured surface opacity and Reduce transparency setting without fading their text or icons.
 - Session renames from App or another Desktop update the sidebar and orchestration views. A run's original title no longer overwrites the current session name.

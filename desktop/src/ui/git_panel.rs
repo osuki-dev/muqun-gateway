@@ -2217,6 +2217,35 @@ pub(crate) fn view_for_session(
         .min_h(0.0);
     if !inline {
         root = root.child(target_session_bar(s, k, layer, "git"));
+        if s.git_lazygit_unavailable_on.as_deref() == Some(comp.as_str()) {
+            let message = format!(
+                "{} · {}",
+                t("lazygit is unavailable"),
+                s.computer_name(&comp)
+            );
+            root = root.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .px(12.0)
+                    .py(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(
+                        text(message)
+                            .grow(1.0)
+                            .wrap()
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                    )
+                    .child(super::settings::link_button(
+                        k,
+                        "lazygit-install-guide",
+                        t("Install lazygit"),
+                        "https://github.com/jesseduffield/lazygit#installation",
+                    )),
+            );
+        }
     }
 
     if asid.is_empty() {

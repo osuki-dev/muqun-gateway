@@ -7,6 +7,7 @@
 //! reduce motion or reduce transparency. [`Fx::animating`] is true only while
 //! a drawn layer moves on its own, so an idle window stays idle.
 
+use rune::wgpu;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 

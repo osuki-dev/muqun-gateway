@@ -438,6 +438,10 @@ pub enum Update {
         tool: String,
         result: Result<crate::hub::McpToolCallResult, String>,
     },
+    RemoteGatewayProgress {
+        computer_id: String,
+        progress: muqun_gateway::platform::update_progress::Progress,
+    },
     /// Remote Gateway administrative inspection completed.
     RemoteComputerInspected {
         computer_id: String,
@@ -569,6 +573,7 @@ impl Inbox {
                     | Update::RuntimeInstalled { .. }
                     | Update::ComputerPairingRequested { .. }
                     | Update::ComputerPairingOutcome { .. }
+                    | Update::RemoteGatewayProgress { .. }
                     | Update::RemoteComputerInspected { .. }
                     | Update::RemoteComputerAction { .. }
                     | Update::OrchestrationSettingsAnswer { .. }

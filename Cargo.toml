@@ -62,7 +62,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["ansi", "env-filter", "fmt", "smallvec", "std", "tracing-log"] }
 unicode-segmentation = "1.14.0"
 unicode-width = "0.2"
-uuid = { version = "1.29.3", features = ["v4"] }
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
 # `rustls-tls-webpki-roots`: a linked peer at an `https://` URL is followed
 # over `wss://` (`fleet::peer_client::TaskFeed`), with rustls and bundled
@@ -106,15 +106,4 @@ strip = true
 debug = false
 opt-level = 3
 
-# Optional local override (not required for CI): point at a sibling checkout
-# with `cargo --config 'patch."https://github.com/ryuhzk/rune".rune.path="../rune/crates/rune"'`
-# (and the matching rune-kit path) while iterating on Rune itself.
-
-# Rune platform patches, pinned with the UI framework.
-[patch.crates-io]
-wgpu = { git = "https://github.com/ryuhzk/rune", rev = "093db24d49c81a238b810bf23144e9493ed0a5a8" }
-wgpu-hal = { git = "https://github.com/ryuhzk/rune", rev = "093db24d49c81a238b810bf23144e9493ed0a5a8" }
-naga = { git = "https://github.com/ryuhzk/rune", rev = "093db24d49c81a238b810bf23144e9493ed0a5a8" }
-winit = { git = "https://github.com/ryuhzk/rune", rev = "093db24d49c81a238b810bf23144e9493ed0a5a8" }
-sctk-adwaita = { git = "https://github.com/ryuhzk/rune", rev = "093db24d49c81a238b810bf23144e9493ed0a5a8" }
-parley_engine = { git = "https://github.com/ryuhzk/rune", rev = "093db24d49c81a238b810bf23144e9493ed0a5a8" }
+# Rune is pinned directly to upstream; its current native backends need no crates.io patches.

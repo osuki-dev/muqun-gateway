@@ -186,12 +186,32 @@ pub(crate) async fn dispatch(cli: Cli) -> anyhow::Result<()> {
             println!("{}", crate::platform::update::bootstrap_preview().await?);
         }
         Command::Update { check, channel } => {
+            use crate::platform::update_progress::{Phase, Reporter};
+            let reporter = Reporter::from_env();
+            if let Some(r) = &reporter {
+                r.report(Phase::Checking, 0, 0);
+            }
+            let result: anyhow::Result<()> = async {
             let plan = crate::platform::update::check_channel(channel).await?;
             println!("{}", plan.summary());
             if !check && plan.available() {
                 println!("Verifying download before downtime. Running Gateway will restart; terminal tasks and pairings stay unchanged.");
                 println!("{}", crate::platform::update::apply(plan).await?);
             }
+            Ok(())
+            }.await;
+            if let Some(r) = &reporter {
+                r.report(
+                    if result.is_ok() {
+                        Phase::Complete
+                    } else {
+                        Phase::Failed
+                    },
+                    0,
+                    0,
+                );
+            }
+            result?;
         }
         Command::Service { command } => run_service_command(command)?,
         Command::Commands { command } => match command {

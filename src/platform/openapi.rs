@@ -1820,6 +1820,21 @@ fn tasks_fleet_mcp_paths() -> Vec<(&'static str, Value)> {
             }),
         ),
         (
+            "/api/system/update/progress/{id}",
+            json!({
+                "get": {
+                    "summary": "Read a detached update's phase and byte progress. Requires gateway_update_progress_v1 and pairing-manager authorization. The id is operation_id from POST /api/system/update; unknown operations return null.",
+                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+                    "responses": json_ok("Current progress or null", json!({"type": "object", "properties": {"progress": {"type": ["object", "null"], "properties": {
+                        "operation_id": {"type": "string", "format": "uuid"},
+                        "phase": {"type": "string", "enum": ["checking", "downloading", "verifying", "installing", "restarting", "complete", "failed"]},
+                        "received": {"type": "integer", "minimum": 0},
+                        "total": {"type": "integer", "minimum": 0}
+                    }}}}))
+                }
+            }),
+        ),
+        (
             "/api/system/update",
             json!({
                 "get": {

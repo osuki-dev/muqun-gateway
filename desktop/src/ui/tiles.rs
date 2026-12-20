@@ -1504,13 +1504,21 @@ fn tile(
             }
         });
     body = look.panel(k, body, radius);
+    let mut outline = None;
     if !floating {
         let (radii, sides) =
             super::shell::docked_panel_corners(place.inner_edges, split_gap, k.radius.lg);
         if split_gap > 1.0 {
             body = body.corners(radii).clip_corners(radii);
             if sides.iter().any(|&w| w > 0.0) {
-                body = body.border_sides(sides, k.c.border_muted);
+                // Keep decorative borders outside the content clip. Rune clips
+                // bordered containers to their inner edge, which trims the header.
+                outline = Some(
+                    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                        .corners(radii)
+                        .border_sides(sides, k.c.border_muted)
+                        .a11y_hidden(),
+                );
             }
         } else {
             body = body.clip_soft(0.0);
@@ -1668,6 +1676,7 @@ fn tile(
             .opacity_motion(look.focus_fade())
             .a11y_hidden(),
     );
+    body = body.children(outline);
     let tile_gpu_aura = floating && split_focus && look.glass && super::fx::fx_enabled();
     if tile_gpu_aura {
         let [c0, _, _] = look.highlight_colors(k);

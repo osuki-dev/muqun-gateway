@@ -12,6 +12,62 @@ use crate::platform::update::{self, GatewayStatus, Status};
 use crate::ui::copy::{tr, tr_ref};
 use crate::ui::UiState;
 
+pub(super) fn gateway_progress(
+    s: &UiState,
+    k: &Kit,
+    progress: Option<&muqun_gateway::platform::update_progress::Progress>,
+) -> El {
+    use muqun_gateway::platform::update_progress::Phase;
+    let language = s.cfg.general.language;
+    let label = match progress.map(|p| &p.phase) {
+        Some(Phase::Checking) => "Checking…",
+        Some(Phase::Downloading) => "Downloading…",
+        Some(Phase::Verifying) => "Verifying…",
+        Some(Phase::Installing) => "Installing…",
+        Some(Phase::Restarting | Phase::Complete) => "Reconnecting…",
+        Some(Phase::Failed) => "Gateway update failed",
+        None => "Updating Gateway…",
+    };
+    let label = tr(language, label);
+    let (ratio, detail) = match progress {
+        Some(p) if p.phase == Phase::Downloading && p.total > 0 => {
+            let received = p.received.min(p.total);
+            (
+                Some((received as f64 / p.total as f64) as f32),
+                format!(
+                    "{} / {} · {}%",
+                    crate::model::viewer::human_size(received),
+                    crate::model::viewer::human_size(p.total),
+                    u128::from(received) * 100 / u128::from(p.total)
+                ),
+            )
+        }
+        _ => (None, String::new()),
+    };
+    col()
+        .w_full()
+        .gap(8.0)
+        .px(12.0)
+        .py(12.0)
+        .child(
+            hrow()
+                .w_full()
+                .child(
+                    text(&label)
+                        .grow(1.0)
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
+                )
+                .child(text(detail).font(k.ty.mono).color(k.c.text_muted)),
+        )
+        .child(crate::ui::download_panel::meter(
+            k,
+            ratio,
+            !(s.cfg.appearance.reduced_motion || s.system_reduced_motion.get()),
+            &label,
+        ))
+}
+
 impl UiState {
     pub(in crate::ui) fn check_desktop_update(&mut self) {
         self.start_desktop_update_check(false);
@@ -59,6 +115,7 @@ impl UiState {
             _ => return,
         };
         self.gateway_update = GatewayStatus::Installing {
+            progress: None,
             version: version.clone(),
         };
         self.send(crate::model::commands::Command::InstallGatewayUpdate { version, channel });
@@ -493,6 +550,19 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
             )),
     );
     let mut update_rows = vec![update_row, gateway_row];
+    if !is_remote {
+        if let GatewayStatus::Installing { progress, .. } = &s.gateway_update {
+            update_rows.push(gateway_progress(s, k, progress.as_ref()));
+        }
+    } else if remote_state
+        .is_some_and(|rs| rs.lifecycle != super::remote_computer::RemoteLifecycleState::Idle)
+    {
+        update_rows.push(gateway_progress(
+            s,
+            k,
+            remote_state.and_then(|rs| rs.update_progress.as_ref()),
+        ));
+    }
     if let Some(rs) = remote_state {
         if rs.inspection.as_ref().is_some_and(|i| i.upgrade_required) {
             update_rows.push(super::remote_computer::manual_upgrade_banner(
@@ -772,6 +842,7 @@ mod tests {
         assert_eq!(
             rt.state.gateway_update,
             GatewayStatus::Installing {
+                progress: None,
                 version: "0.14.1-preview.35".into(),
             }
         );

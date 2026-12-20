@@ -1659,5 +1659,8 @@
   "The Gateway on {computer} cannot keep its own Shepherd settings, so orchestration started there uses this computer's. Update that Gateway to set them separately.": "{computer} 上的 Gateway 無法單獨儲存 Shepherd 設定，在那裡啟動的編排會使用本機的設定。升級該 Gateway 後即可單獨設定。",
   "Shepherd is not set up on {computer} yet.": "{computer} 還沒有設定 Shepherd。",
   "These settings are saved on {computer} and apply to orchestration started there.": "這些設定儲存在 {computer} 上，在那裡啟動的編排都使用它們。",
-  "Use this computer's settings": "沿用本機設定"
+  "Use this computer's settings": "沿用本機設定",
+  "lazygit is unavailable": "尚未偵測到 lazygit",
+  "Install lazygit": "安裝 lazygit",
+  "Reconnecting…": "正在重新連線…"
 }

@@ -927,6 +927,7 @@ pub struct UiState {
     /// to return focus to when a popped floating Git / `lazygit` window closes.
     pub last_session_focus: Option<(String, String)>,
     pub git_return_session: Option<(String, String)>,
+    pub git_lazygit_unavailable_on: Option<String>,
     /// Active shortcut recording target in `Settings → Shortcuts`.
     pub recording_key: Option<keymap::RecordingTarget>,
     /// Sink for any overlay `TextInput` during its exit transition after close.
@@ -1242,6 +1243,7 @@ impl UiState {
             leader_group: None,
             last_session_focus: None,
             git_return_session: None,
+            git_lazygit_unavailable_on: None,
             recording_key: None,
             closed_edit: TextEdit::new(""),
             tray_shown: None,
@@ -4591,6 +4593,7 @@ impl UiState {
         };
 
         if let Some(cmd) = lazygit_cmd {
+            self.git_lazygit_unavailable_on = None;
             self.close_other_popped_lazygit_windows(remote_computer.as_deref(), &repo_cwd);
             if let Some(origin) = origin_session {
                 self.last_session_focus = Some(origin.clone());
@@ -4600,6 +4603,11 @@ impl UiState {
             return true;
         }
 
+        self.git_lazygit_unavailable_on = Some(
+            remote_computer
+                .clone()
+                .unwrap_or_else(|| self.current_computer().to_owned()),
+        );
         // 3. Fallback when `lazygit` is not installed: toggle or open the
         //    built-in Git Workbench as a unified floating window (`•••  ✕`).
         if let Some(i) = self.tile_of_plugin("git") {
@@ -6526,6 +6534,19 @@ impl UiState {
                 ),
                 Update::OrchestrationSettings { computer, settings } => {
                     orchestration::on_gateway_settings(self, &computer, settings)
+                }
+                Update::RemoteGatewayProgress {
+                    computer_id,
+                    progress,
+                } => {
+                    if let Some(state) = self.remote_computers.get_mut(&computer_id) {
+                        if state.update_operation_id == Some(progress.operation_id)
+                            && state.lifecycle
+                                == settings::remote_computer::RemoteLifecycleState::Updating
+                        {
+                            state.update_progress = Some(progress);
+                        }
+                    }
                 }
                 Update::RemoteComputerInspected {
                     computer_id,

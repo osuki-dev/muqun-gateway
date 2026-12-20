@@ -301,6 +301,13 @@ impl SessionHub for DynamicHub {
         Box::pin(async move { active.gateway_meta_probe().await })
     }
 
+    fn gateway_update_progress(
+        &self,
+        id: uuid::Uuid,
+    ) -> HubFuture<'_, Option<muqun_gateway::platform::update_progress::Progress>> {
+        let active = self.active();
+        Box::pin(async move { active.gateway_update_progress(id).await })
+    }
     fn trigger_self_update<'a>(
         &'a self,
         channel: Option<&'a str>,

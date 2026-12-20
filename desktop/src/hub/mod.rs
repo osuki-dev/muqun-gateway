@@ -84,6 +84,7 @@ pub struct RemoteBusyConflict {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteGatewayOpResult {
     Accepted {
+        operation_id: Option<uuid::Uuid>,
         status: String,
         current_version: Option<String>,
         target_version: Option<String>,
@@ -898,6 +899,12 @@ pub trait SessionHub: Send + Sync {
     }
     /// Current `(gateway_version, generation)` from `GET /api/meta`, when connected.
     fn gateway_meta_probe(&self) -> HubFuture<'_, Option<(Option<String>, Option<String>)>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn gateway_update_progress(
+        &self,
+        _id: uuid::Uuid,
+    ) -> HubFuture<'_, Option<muqun_gateway::platform::update_progress::Progress>> {
         Box::pin(async { Ok(None) })
     }
     /// Trigger `POST /api/system/update` when the connected Gateway advertises

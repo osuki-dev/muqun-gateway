@@ -29,6 +29,7 @@ pub(crate) mod state_lock;
 pub(crate) mod store;
 pub(crate) mod system_routes;
 pub(crate) mod update;
+pub mod update_progress;
 pub(crate) mod uploads;
 pub(crate) mod vcs_routes;
 pub(crate) mod video;

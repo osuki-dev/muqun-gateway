@@ -45,6 +45,8 @@ pub(crate) struct RemoteComputerState {
     pub channel_override: Option<String>,
     pub action_busy: bool,
     pub lifecycle: RemoteLifecycleState,
+    pub update_operation_id: Option<uuid::Uuid>,
+    pub update_progress: Option<muqun_gateway::platform::update_progress::Progress>,
     pub pre_action_generation: Option<String>,
     pub busy_confirm: Option<RemoteBusyConfirm>,
     pub action_error: Option<String>,
@@ -352,7 +354,13 @@ impl UiState {
                         _ => None,
                     };
                     match op {
-                        RemoteGatewayOpResult::Accepted { target_version, .. } => {
+                        RemoteGatewayOpResult::Accepted {
+                            target_version,
+                            operation_id,
+                            ..
+                        } => {
+                            state.update_operation_id = operation_id;
+                            state.update_progress = None;
                             state.lifecycle = if is_restart {
                                 RemoteLifecycleState::Restarting
                             } else {
@@ -897,6 +905,14 @@ pub(super) fn groups(s: &UiState, k: &Kit, id: &str) -> Vec<El> {
             lifecycle_btns,
         ));
 
+        if state.lifecycle != RemoteLifecycleState::Idle {
+            update_rows.push(super::about::gateway_progress(
+                s,
+                k,
+                state.update_progress.as_ref(),
+            ));
+        }
+
         if let Some(blocker) = &upd.blocker_reason {
             if !blocker.trim().is_empty() {
                 update_rows.push(status(
@@ -1392,6 +1408,7 @@ mod tests {
                 },
                 result: Ok(RemoteActionOutcome::GatewayOp(
                     RemoteGatewayOpResult::Accepted {
+                        operation_id: None,
                         status: "updating".into(),
                         current_version: Some("0.14.2".into()),
                         target_version: Some("0.14.3".into()),

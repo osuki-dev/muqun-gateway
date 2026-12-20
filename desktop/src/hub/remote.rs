@@ -1133,6 +1133,25 @@ impl SessionHub for RemoteHub {
         })
     }
 
+    fn gateway_update_progress(
+        &self,
+        id: uuid::Uuid,
+    ) -> HubFuture<'_, Option<muqun_gateway::platform::update_progress::Progress>> {
+        Box::pin(async move {
+            let json = self
+                .call(
+                    Method::GET,
+                    &["api", "system", "update", "progress", &id.to_string()],
+                    &[],
+                    None,
+                )
+                .await?;
+            let progress: Option<muqun_gateway::platform::update_progress::Progress> =
+                decode(json.get("progress").cloned().unwrap_or(Value::Null))?;
+            Ok(progress.filter(|p| p.operation_id == id))
+        })
+    }
+
     fn trigger_self_update<'a>(
         &'a self,
         channel: Option<&'a str>,
@@ -3863,6 +3882,10 @@ fn parse_gateway_op_result(
             .map(str::to_owned);
         if accepted {
             return Ok(super::RemoteGatewayOpResult::Accepted {
+                operation_id: json
+                    .get("operation_id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse().ok()),
                 status: op_status,
                 current_version,
                 target_version,
@@ -6380,6 +6403,7 @@ mod tests {
         assert_eq!(
             accepted,
             crate::hub::RemoteGatewayOpResult::Accepted {
+                operation_id: None,
                 status: "updating".into(),
                 current_version: Some("0.14.1".into()),
                 target_version: Some("0.14.2".into()),

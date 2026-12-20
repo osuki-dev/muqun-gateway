@@ -221,13 +221,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
         .child(sessions::view(s, k, layer).w_full().grow(1.0).min_h(0.0));
     let mut split = SplitView::new(main)
         .sidebar(&s.sidebar, super::sidebar_pane, sidebar)
-        .sidebar_padding(6.0, 6.0 + side_gap)
-        .sidebar_leading(home_brand(
-            s,
-            k,
-            &look,
-            crate::platform::titlebar_inset(cx.titlebar_inset()),
-        ));
+        .sidebar_padding(6.0, 6.0 + side_gap);
     // Home has no toolbar of its own; its card still starts on the
     // sidebar's top row, as every page's does.
     // Settings, Inbox and Tasks have none either: their panes take the
@@ -369,7 +363,13 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
                     })
                     .flatten(),
             )
-            .child(split.build(&chrome));
+            .child(split.build(&chrome))
+            .children(sidebar_brand(
+                s,
+                k,
+                &look,
+                crate::platform::titlebar_inset(cx.titlebar_inset()),
+            ));
         return root.on_layout(|s: &mut UiState, r| s.fits.window = r[2]);
     }
     let stage = el().key("window-stage").w_full().h_full().fill(k.c.bg_deep);
@@ -389,7 +389,13 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
                 .then(|| card_floor(s, k, window, right_w, main_alpha))
                 .flatten(),
         )
-        .child(split.build(&chrome));
+        .child(split.build(&chrome))
+        .children(sidebar_brand(
+            s,
+            k,
+            &look,
+            crate::platform::titlebar_inset(cx.titlebar_inset()),
+        ));
     // The window's width bounds the right-hand panes (`UiState::fit_panes`).
     root.on_layout(|s: &mut UiState, r| s.fits.window = r[2])
 }
@@ -688,6 +694,22 @@ pub(super) fn panel_backdrop(s: &UiState, k: &Kit, panel_key: &str) -> Option<El
 
 /// Mark + name in the sidebar title bar; press returns to Home. The mark
 /// carries a soft accent glow: the one lit thing in the chrome.
+/// The app owns its brand affordance; keep the upstream shell unmodified.
+fn sidebar_brand(s: &UiState, k: &Kit, look: &Look, lights: f32) -> Option<El> {
+    if !s.sidebar.is_open() && !s.sidebar.is_peeking() {
+        return None;
+    }
+    let band = rune::memo::layout_with("sidebar-titlebar", |r| r).unwrap_or([
+        0.0,
+        0.0,
+        s.sidebar.shown_width(),
+        48.0,
+    ]);
+    Some(
+        home_brand(s, k, look, lights).absolute(band[0] + lights, band[1] + (band[3] - 20.0) / 2.0),
+    )
+}
+
 fn home_brand(s: &UiState, k: &Kit, look: &Look, lights: f32) -> El {
     let language = s.cfg.general.language;
     // Keep a fixed cross-size: the titlebar row stretches children to its full

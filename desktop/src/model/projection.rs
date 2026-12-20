@@ -737,6 +737,12 @@ struct SecondaryConnection {
     agents_loaded: bool,
 }
 
+#[derive(Clone)]
+struct RemoteUpdateTarget {
+    version: Option<String>,
+    operation_id: Option<uuid::Uuid>,
+}
+
 struct Core {
     connection: Mutex<crate::hub::ConnectionContext>,
     local_hub: Option<Arc<dyn SessionHub>>,
@@ -2508,9 +2514,14 @@ impl Core {
                     Err(err) => (Err(err), None),
                 };
                 let accepted_target = match &result {
-                    Ok(crate::hub::RemoteGatewayOpResult::Accepted { target_version, .. }) => {
-                        Some(target_version.clone())
-                    }
+                    Ok(crate::hub::RemoteGatewayOpResult::Accepted {
+                        target_version,
+                        operation_id,
+                        ..
+                    }) => Some(RemoteUpdateTarget {
+                        version: target_version.clone(),
+                        operation_id: *operation_id,
+                    }),
                     _ => None,
                 };
                 self.inbox.push(Update::RemoteComputerAction {
@@ -2526,7 +2537,7 @@ impl Core {
                         computer_id,
                         channel,
                         pre_generation,
-                        expected_version,
+                        Some(expected_version),
                         epoch,
                     ));
                 }
@@ -5069,28 +5080,10 @@ impl Core {
         computer_id: String,
         channel: Option<String>,
         pre_generation: Option<String>,
-        expected_version: Option<String>,
+        expected_version: Option<RemoteUpdateTarget>,
         epoch: u64,
     ) {
-        const REMOTE_UPDATE_POLL_DELAYS: [Duration; 17] = [
-            Duration::from_secs(2),
-            Duration::from_secs(2),
-            Duration::from_secs(3),
-            Duration::from_secs(3),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-        ];
+        const REMOTE_UPDATE_POLL_DELAYS: [Duration; 120] = [Duration::from_secs(3); 120];
         const REMOTE_RESTART_POLL_DELAYS: [Duration; 9] = [
             Duration::from_secs(1),
             Duration::from_secs(2),
@@ -5123,7 +5116,7 @@ impl Core {
         computer_id: String,
         channel: Option<String>,
         pre_generation: Option<String>,
-        expected_version: Option<String>,
+        expected_version: Option<RemoteUpdateTarget>,
         epoch: u64,
         delays: &[Duration],
     ) {
@@ -5136,10 +5129,28 @@ impl Core {
                 return;
             }
             let result = match self.remote_gateway_for(&computer_id) {
-                Ok(hub) => hub
-                    .inspect_computer_admin(&computer_id, channel.as_deref(), true)
-                    .await
-                    .map_err(|err| crate::model::inbox::clean_error_message(&err.to_string())),
+                Ok(hub) => {
+                    if let Some(id) = expected_version.as_ref().and_then(|t| t.operation_id) {
+                        if let Ok(Some(progress)) = hub.gateway_update_progress(id).await {
+                            if progress.phase
+                                == muqun_gateway::platform::update_progress::Phase::Failed
+                            {
+                                self.inbox.push(Update::RemoteComputerInspected {
+                                    computer_id,
+                                    result: Err("Gateway update failed; check gateway.log".into()),
+                                });
+                                return;
+                            }
+                            self.inbox.push(Update::RemoteGatewayProgress {
+                                computer_id: computer_id.clone(),
+                                progress,
+                            });
+                        }
+                    }
+                    hub.inspect_computer_admin(&computer_id, channel.as_deref(), true)
+                        .await
+                        .map_err(|err| crate::model::inbox::clean_error_message(&err.to_string()))
+                }
                 Err(err) => Err(err),
             };
             let last = idx + 1 >= delays.len();
@@ -5148,7 +5159,10 @@ impl Core {
                     let transitioned = match (&pre_generation, &insp.generation) {
                         (Some(pre), Some(cur)) => cur != pre,
                         _ => {
-                            if let Some(exp) = &expected_version {
+                            if let Some(exp) = expected_version
+                                .as_ref()
+                                .and_then(|target| target.version.as_ref())
+                            {
                                 insp.gateway_version.as_deref() == Some(exp.as_str())
                                     || saw_disconnect
                             } else {
@@ -5192,32 +5206,7 @@ impl Core {
         version: String,
         channel: String,
     ) -> Option<crate::platform::update::GatewayStatus> {
-        const LOCAL_UPDATE_POLL_DELAYS: [Duration; 24] = [
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-            Duration::from_secs(2),
-            Duration::from_secs(2),
-            Duration::from_secs(3),
-            Duration::from_secs(3),
-            Duration::from_secs(3),
-            Duration::from_secs(3),
-            Duration::from_secs(4),
-            Duration::from_secs(4),
-            Duration::from_secs(4),
-            Duration::from_secs(4),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-        ];
+        const LOCAL_UPDATE_POLL_DELAYS: [Duration; 180] = [Duration::from_secs(2); 180];
         self.install_local_gateway_via_hub_with_delays(version, channel, &LOCAL_UPDATE_POLL_DELAYS)
             .await
     }
@@ -5283,7 +5272,11 @@ impl Core {
                 channel,
                 error: reason,
             }),
-            RemoteGatewayOpResult::Accepted { target_version, .. } => {
+            RemoteGatewayOpResult::Accepted {
+                target_version,
+                operation_id,
+                ..
+            } => {
                 let expected = target_version
                     .as_deref()
                     .unwrap_or(&version)
@@ -5295,6 +5288,24 @@ impl Core {
 
                 for (idx, delay) in delays.iter().enumerate() {
                     tokio::time::sleep(*delay).await;
+                    if let Some(id) = operation_id {
+                        if let Ok(Some(progress)) = self.hub.gateway_update_progress(id).await {
+                            if progress.phase
+                                == muqun_gateway::platform::update_progress::Phase::Failed
+                            {
+                                return Some(GatewayStatus::InstallFailed {
+                                    version,
+                                    channel,
+                                    error: "Gateway update failed; check gateway.log".into(),
+                                });
+                            }
+                            self.inbox
+                                .push(Update::GatewayUpdate(GatewayStatus::Installing {
+                                    version: expected.clone(),
+                                    progress: Some(progress),
+                                }));
+                        }
+                    }
                     match self.hub.gateway_meta_probe().await {
                         Ok(Some((cur_ver, cur_gen))) => {
                             let cleaned_cur = cur_ver
@@ -6480,7 +6491,10 @@ mod tests {
             "mini".into(),
             None,
             Some("gen-old".into()),
-            Some("0.14.2".into()),
+            Some(RemoteUpdateTarget {
+                version: Some("0.14.2".into()),
+                operation_id: None,
+            }),
             epoch,
             &[Duration::from_millis(10), Duration::from_millis(35)],
         )
@@ -8557,10 +8571,13 @@ mod tests {
                             assert_eq!(parsed["confirm_busy"], true);
                             (
                                 202,
-                                r#"{"accepted":true,"status":"updating","current_version":"0.14.1-preview.55","target_version":"0.14.1-preview.56","channel":"preview"}"#
+                                r#"{"accepted":true,"operation_id":"00000000-0000-0000-0000-000000000123","status":"updating","current_version":"0.14.1-preview.55","target_version":"0.14.1-preview.56","channel":"preview"}"#
                                     .to_owned(),
                             )
                         }
+                        ("GET", "/api/system/update/progress/00000000-0000-0000-0000-000000000123") => (
+                            200, r#"{"progress":{"operation_id":"00000000-0000-0000-0000-000000000123","phase":"downloading","received":1024,"total":2048}}"#.to_owned()
+                        ),
                         _ => (404, "{}".to_owned()),
                     };
                     let resp = format!(
@@ -8600,6 +8617,10 @@ mod tests {
             )
             .await;
 
+        assert!(core.inbox.take().iter().any(|u| matches!(u,
+            Update::GatewayUpdate(crate::platform::update::GatewayStatus::Installing { progress: Some(p), .. })
+                if p.received == 1024 && p.total == 2048
+        )));
         assert_eq!(post_hits.load(Ordering::SeqCst), 1);
         assert_eq!(
             status,

@@ -81,6 +81,7 @@ pub enum GatewayStatus {
     },
     Installing {
         version: String,
+        progress: Option<muqun_gateway::platform::update_progress::Progress>,
     },
     Updated {
         version: String,
