@@ -1654,5 +1654,10 @@
   "Draft saved locally. Update Gateway to sync across devices.": "草稿已儲存在本機，升級 Gateway 後可跨裝置同步。",
   "Draft saved locally. Waiting to reconnect.": "草稿已儲存在本機，連線後會同步。",
   "Task update": "任務更新",
-  "Restore previous draft": "還原上一份草稿"
+  "Restore previous draft": "還原上一份草稿",
+  "Reading the Shepherd settings of {computer}…": "正在讀取 {computer} 的 Shepherd 設定…",
+  "The Gateway on {computer} cannot keep its own Shepherd settings, so orchestration started there uses this computer's. Update that Gateway to set them separately.": "{computer} 上的 Gateway 無法單獨儲存 Shepherd 設定，在那裡啟動的編排會使用本機的設定。升級該 Gateway 後即可單獨設定。",
+  "Shepherd is not set up on {computer} yet.": "{computer} 還沒有設定 Shepherd。",
+  "These settings are saved on {computer} and apply to orchestration started there.": "這些設定儲存在 {computer} 上，在那裡啟動的編排都使用它們。",
+  "Use this computer's settings": "沿用本機設定"
 }

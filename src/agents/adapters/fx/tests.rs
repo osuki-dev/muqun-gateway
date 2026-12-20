@@ -267,7 +267,14 @@ for line in sys.stdin:
                 update(active,{'sessionUpdate':'usage_update','used':20482,'size':128000})
                 usage={'inputTokens':21608,'outputTokens':73,'totalTokens':21681,'thoughtTokens':53,'cachedReadTokens':0,'cachedWriteTokens':21598}
             reply(message['id'],{'stopReason':'end_turn','usage':usage})
+    elif method=='session/resume':
+        if os.path.exists('slow-resume'):
+            with open('resume-started','w') as f:f.write('ready')
+            time.sleep(0.3)
+        reply(message['id'],config)
     elif method=='_session/steering':
+        if os.path.exists('slow-resume'):
+            send({'jsonrpc':'2.0','id':message['id'],'error':{'code':-32002,'message':'Session not found'}});continue
         if pending is None:reply(message['id'],{'outcome':'promptRequired'});continue
         data=read(); data[active].append(['steer-'+str(turn),params['prompt'][0]['text'],True])
         write(data)

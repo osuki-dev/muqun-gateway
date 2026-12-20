@@ -258,10 +258,10 @@ pub(super) fn variants_for_model(
     tiers
 }
 
-/// Save an edit of the MAO preferences. When this computer's gateway holds
-/// the Shepherd settings, a change of the switch or a pool is also written
-/// there, whichever computer is shown, one write at a time; the edit shows
-/// at once.
+/// Save an edit of the MAO preferences. A change of the switch or a pool is
+/// also written to the gateway whose settings are shown (the shown
+/// computer's, or this computer's while the shown one keeps none), one write
+/// at a time; the edit shows at once.
 pub(super) fn save_mao_prefs(s: &mut UiState, prefs: MaoPrefs) {
     let shown = settings_body(&s.cfg.ui.mao);
     let mut changed = settings_body(&prefs);
@@ -275,18 +275,30 @@ pub(super) fn save_mao_prefs(s: &mut UiState, prefs: MaoPrefs) {
     if changed.is_empty() {
         return;
     }
-    let Some(gateway) = s.orchestration.settings.get_mut(SETTINGS_GATEWAY) else {
+    let target = settings_gateway(s);
+    if s.orchestration.settings.contains_key(&target) {
+        send_settings_edit(s, &target, changed);
+    } else if !s.orchestration.settings_unsupported.contains(&target) {
         // Not read yet: keep the edit for the read's answer.
-        if !s.orchestration.settings_unsupported {
-            s.orchestration.settings_unread.extend(changed);
-            ensure_settings_read(s);
-        }
+        s.orchestration
+            .settings_unread
+            .entry(target)
+            .or_default()
+            .extend(changed);
+        ensure_settings_read(s);
+    }
+}
+
+/// Write `changed` to `computer`'s gateway, or hold it until the write in
+/// flight is answered.
+pub(super) fn send_settings_edit(s: &mut UiState, computer: &str, changed: SettingsFields) {
+    let Some(gateway) = s.orchestration.settings.get_mut(computer) else {
         return;
     };
     if gateway.writing.is_some() {
         gateway.held.extend(changed);
     } else {
-        write_settings(s, SETTINGS_GATEWAY, changed);
+        write_settings(s, computer, changed);
     }
 }
 

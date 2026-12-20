@@ -1654,5 +1654,10 @@
   "Draft saved locally. Update Gateway to sync across devices.": "초안을 이 기기에 저장했습니다. 기기 간 동기화를 위해 Gateway를 업데이트하세요.",
   "Draft saved locally. Waiting to reconnect.": "초안을 이 기기에 저장했습니다. 연결되면 동기화합니다.",
   "Task update": "작업 업데이트",
-  "Restore previous draft": "이전 초안 복원"
+  "Restore previous draft": "이전 초안 복원",
+  "Reading the Shepherd settings of {computer}…": "{computer}의 Shepherd 설정을 읽는 중…",
+  "The Gateway on {computer} cannot keep its own Shepherd settings, so orchestration started there uses this computer's. Update that Gateway to set them separately.": "{computer}의 Gateway는 Shepherd 설정을 따로 저장할 수 없어, 그곳에서 시작한 오케스트레이션은 이 컴퓨터의 설정을 사용합니다. 따로 설정하려면 해당 Gateway를 업데이트하세요.",
+  "Shepherd is not set up on {computer} yet.": "{computer}에는 아직 Shepherd가 설정되지 않았습니다.",
+  "These settings are saved on {computer} and apply to orchestration started there.": "이 설정은 {computer}에 저장되며 그곳에서 시작한 오케스트레이션에 적용됩니다.",
+  "Use this computer's settings": "이 컴퓨터의 설정 사용"
 }

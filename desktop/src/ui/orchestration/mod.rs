@@ -526,12 +526,12 @@ pub struct View {
     /// Computers whose gateway holds the Shepherd settings
     /// (`agent_orchestration_settings_v1`), and what is known of them.
     pub settings: HashMap<String, GatewaySettings>,
-    /// Edits made before this computer's gateway settings were read: sent
-    /// (or seeded) when the read answers, kept local if it fails.
-    pub settings_unread: SettingsFields,
-    /// This computer's gateway said it has no Shepherd settings; edits stay
-    /// local without asking again until its feed reconnects.
-    pub settings_unsupported: bool,
+    /// Edits made before a gateway's settings were read, by computer: sent
+    /// (or seeded) when the read answers, kept shown if it fails.
+    pub settings_unread: HashMap<String, SettingsFields>,
+    /// Computers whose gateway said it has no Shepherd settings, until its
+    /// feed reconnects: this computer's are shown and sent in their starts.
+    pub settings_unsupported: HashSet<String>,
     /// Settings requests in flight, by ticket, with the computer each went to.
     pub settings_tickets: HashMap<u64, (String, SettingsTicket)>,
     pub enabled_sessions: HashSet<String>,
@@ -650,8 +650,8 @@ impl Default for View {
             synced_computers: HashSet::new(),
             live_computers: HashSet::new(),
             settings: HashMap::new(),
-            settings_unread: SettingsFields::new(),
-            settings_unsupported: false,
+            settings_unread: HashMap::new(),
+            settings_unsupported: HashSet::new(),
             settings_tickets: HashMap::new(),
             enabled_sessions,
             gateway_start_tokens: HashMap::new(),

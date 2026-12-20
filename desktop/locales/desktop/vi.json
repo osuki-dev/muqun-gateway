@@ -1654,5 +1654,10 @@
   "Draft saved locally. Update Gateway to sync across devices.": "Bản nháp đã lưu trên thiết bị này. Cập nhật Gateway để đồng bộ giữa các thiết bị.",
   "Draft saved locally. Waiting to reconnect.": "Bản nháp đã lưu trên thiết bị này. Sẽ đồng bộ khi kết nối.",
   "Task update": "Cập nhật tác vụ",
-  "Restore previous draft": "Khôi phục bản nháp trước"
+  "Restore previous draft": "Khôi phục bản nháp trước",
+  "Reading the Shepherd settings of {computer}…": "Đang đọc cài đặt Shepherd của {computer}…",
+  "The Gateway on {computer} cannot keep its own Shepherd settings, so orchestration started there uses this computer's. Update that Gateway to set them separately.": "Gateway trên {computer} không thể lưu cài đặt Shepherd riêng, nên điều phối bắt đầu ở đó dùng cài đặt của máy tính này. Hãy cập nhật Gateway đó để cài đặt riêng.",
+  "Shepherd is not set up on {computer} yet.": "Shepherd chưa được thiết lập trên {computer}.",
+  "These settings are saved on {computer} and apply to orchestration started there.": "Các cài đặt này được lưu trên {computer} và áp dụng cho điều phối bắt đầu ở đó.",
+  "Use this computer's settings": "Dùng cài đặt của máy tính này"
 }

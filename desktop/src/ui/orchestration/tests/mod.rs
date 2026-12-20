@@ -1464,11 +1464,53 @@ fn another_clients_frame_does_not_wipe_an_edit_in_flight() {
     assert_eq!(s.cfg.ui.mao.agent_pool, vec![theirs]);
 }
 
+/// The orchestration requests sent since the last call, with the computer
+/// each went to.
+fn orchestration_requests(
+    rx: &mut crate::model::commands::CommandReceiver,
+) -> Vec<(String, u64, crate::hub::OrchestrationRequest)> {
+    let mut out = Vec::new();
+    while let Ok(cmd) = rx.try_recv() {
+        if let Command::Orchestration {
+            computer,
+            ticket,
+            request,
+        } = cmd
+        {
+            out.push((computer, ticket, request));
+        }
+    }
+    out
+}
+
+/// Show `computer`, as a switch in the sidebar does.
+fn show(s: &mut UiState, computer: &str) {
+    s.cfg.current_computer = computer.into();
+    on_computer_shown(s);
+}
+
+/// Answer the settings read sent to `computer` with `answer`.
+fn answer_settings_read(
+    s: &mut UiState,
+    sent: &[(String, u64, crate::hub::OrchestrationRequest)],
+    computer: &str,
+    answer: Result<serde_json::Value, crate::hub::OrchestrationError>,
+) {
+    let (_, ticket, _) = sent
+        .iter()
+        .find(|(to, _, r)| {
+            to == computer && matches!(r, crate::hub::OrchestrationRequest::SettingsRead)
+        })
+        .unwrap_or_else(|| panic!("no settings read went to {computer}: {sent:?}"));
+    on_gateway_orchestration(s, computer, *ticket, answer);
+}
+
 #[test]
-fn another_computers_gateway_leaves_the_settings_local() {
+fn the_shown_computers_settings_are_shown_and_edited_there() {
     let (mut s, mut rx) = gateway_ui();
     let lead = shepherd_entry("codex", "gpt-6", Some("high"));
     let worker = shepherd_entry("opencode", "glm-9", None);
+    let theirs = shepherd_entry("claude", "opus-9", Some("max"));
     connect_with_settings(
         &mut s,
         &mut rx,
@@ -1479,68 +1521,156 @@ fn another_computers_gateway_leaves_the_settings_local() {
             std::slice::from_ref(&worker),
         ),
     );
-    s.cfg.current_computer = "mini".into();
-    report(&mut s, "mini", &[]);
 
-    on_gateway_feed(&mut s, "mini", true);
-    assert!(settings_requests(&mut rx).is_empty());
+    show(&mut s, "mini");
+    assert_eq!(settings_source(&s), SettingsSource::Reading);
+    let sent = orchestration_requests(&mut rx);
+    answer_settings_read(
+        &mut s,
+        &sent,
+        "mini",
+        Ok(settings_json(9, false, std::slice::from_ref(&theirs), &[])),
+    );
+    assert_eq!(settings_source(&s), SettingsSource::Shown { rev: 9 });
+    assert!(!s.cfg.ui.mao.enabled);
+    assert_eq!(s.cfg.ui.mao.shepherd_pool, vec![theirs.clone()]);
+    assert!(s.cfg.ui.mao.agent_pool.is_empty());
 
-    on_gateway_settings(&mut s, "mini", settings_json(9, false, &[], &[]));
+    // This computer's gateway changing meanwhile leaves the shown settings.
+    on_gateway_settings(
+        &mut s,
+        "local",
+        settings_json(3, true, std::slice::from_ref(&lead), &[]),
+    );
+    assert_eq!(s.cfg.ui.mao.shepherd_pool, vec![theirs.clone()]);
+
+    let mut edit = s.cfg.ui.mao.clone();
+    edit.enabled = true;
+    save_mao_prefs(&mut s, edit);
+    let sent = orchestration_requests(&mut rx);
+    let [(to, _, crate::hub::OrchestrationRequest::SettingsWrite(body))] = sent.as_slice() else {
+        panic!("expected one settings write, got {sent:?}");
+    };
+    assert_eq!(to, "mini");
+    assert_eq!(body, &serde_json::json!({"enabled": true, "base_rev": 9}));
+
+    // Back on this computer, its settings show at once, as last heard.
+    show(&mut s, "local");
     assert!(s.cfg.ui.mao.enabled);
     assert_eq!(s.cfg.ui.mao.shepherd_pool, vec![lead]);
-    assert_eq!(s.cfg.ui.mao.agent_pool, vec![worker]);
-
-    assert!(dispatch_gateway_start(
-        &mut s,
-        "new-9",
-        9,
-        "Fix it",
-        "/tmp",
-        "codex",
-        None,
-        None,
-        None,
-        &[],
-    ));
-    let mut body = None;
-    while let Ok(cmd) = rx.try_recv() {
-        if let Command::Orchestration {
-            request: crate::hub::OrchestrationRequest::Start(payload),
-            ..
-        } = cmd
-        {
-            body = Some(payload);
-        }
-    }
-    let body = body.expect("expected an orchestration start");
-    assert!(body.get("shepherd_pool").is_some(), "{body}");
-    assert!(body.get("agent_pool").is_some(), "{body}");
+    assert!(s.cfg.ui.mao.agent_pool.is_empty());
+    on_gateway_settings(&mut s, "mini", settings_json(10, false, &[], &[]));
+    assert!(s.cfg.ui.mao.enabled);
 }
 
 #[test]
-fn an_edit_while_another_computer_is_shown_goes_to_this_computers_gateway() {
+fn a_shown_computer_whose_gateway_keeps_no_settings_shows_and_edits_this_computers() {
     let (mut s, mut rx) = gateway_ui();
+    let lead = shepherd_entry("codex", "gpt-6", Some("high"));
     let worker = shepherd_entry("opencode", "glm-9", None);
-    let mut gateway = settings_json(2, true, &[], &[]);
-    connect_with_settings(&mut s, &mut rx, gateway.clone());
-    s.cfg.current_computer = "mini".into();
+    connect_with_settings(
+        &mut s,
+        &mut rx,
+        settings_json(2, true, std::slice::from_ref(&lead), &[]),
+    );
+    show(&mut s, "mini");
+    let sent = orchestration_requests(&mut rx);
+    answer_settings_read(
+        &mut s,
+        &sent,
+        "mini",
+        Err(crate::hub::OrchestrationError {
+            message: "This Gateway needs the Shepherd settings update".into(),
+            uncertain: false,
+            unsupported: true,
+        }),
+    );
+    assert_eq!(settings_source(&s), SettingsSource::ThisComputer);
+    assert!(s.cfg.ui.mao.enabled);
+    assert_eq!(s.cfg.ui.mao.shepherd_pool, vec![lead]);
 
     let mut edit = s.cfg.ui.mao.clone();
     edit.agent_pool = vec![worker.clone()];
     save_mao_prefs(&mut s, edit);
-    let writes = serve_this_computers_gateway(&mut s, &mut rx, &mut gateway);
+    let sent = orchestration_requests(&mut rx);
+    let [(to, _, crate::hub::OrchestrationRequest::SettingsWrite(body))] = sent.as_slice() else {
+        panic!("expected one settings write, got {sent:?}");
+    };
+    assert_eq!(to, "local");
     assert_eq!(
-        writes,
-        vec![serde_json::json!({
+        body,
+        &serde_json::json!({
             "agent_pool": build_role_slice_json(std::slice::from_ref(&worker)),
             "base_rev": 2,
-        })]
+        })
     );
+}
 
-    // Back on this computer, a fresh read shows what the gateway holds.
-    s.cfg.current_computer = "local".into();
-    assert!(connect_with_settings(&mut s, &mut rx, gateway).is_empty());
-    assert_eq!(s.cfg.ui.mao.agent_pool, vec![worker]);
+#[test]
+fn a_computer_never_set_up_can_take_this_computers_settings() {
+    let (mut s, mut rx) = gateway_ui();
+    let lead = shepherd_entry("codex", "gpt-6", Some("high"));
+    let worker = shepherd_entry("opencode", "glm-9", None);
+    // This computer runs one Bot on "mini": there, it runs on itself.
+    let on_mini = MaoRoleConfig {
+        machine: Some("mini".into()),
+        ..shepherd_entry("claude", "opus-9", None)
+    };
+    let on_itself = MaoRoleConfig {
+        machine: None,
+        ..on_mini.clone()
+    };
+    connect_with_settings(
+        &mut s,
+        &mut rx,
+        settings_json(
+            2,
+            true,
+            std::slice::from_ref(&lead),
+            &[worker.clone(), on_mini.clone()],
+        ),
+    );
+    show(&mut s, "mini");
+    let sent = orchestration_requests(&mut rx);
+    answer_settings_read(&mut s, &sent, "mini", Ok(settings_json(0, false, &[], &[])));
+    assert!(
+        orchestration_requests(&mut rx).is_empty(),
+        "nothing is written to it unasked"
+    );
+    assert!(!s.cfg.ui.mao.enabled);
+    assert!(s.cfg.ui.mao.shepherd_pool.is_empty());
+    assert!(this_computers_settings(&s).is_some());
+
+    take_this_computers_settings(&mut s);
+    let sent = orchestration_requests(&mut rx);
+    let [(to, ticket, crate::hub::OrchestrationRequest::SettingsWrite(body))] = sent.as_slice()
+    else {
+        panic!("expected one settings write, got {sent:?}");
+    };
+    assert_eq!(to, "mini");
+    assert_eq!(
+        body,
+        &serde_json::json!({
+            "enabled": true,
+            "shepherd_pool": build_role_slice_json(std::slice::from_ref(&lead)),
+            "agent_pool": build_role_slice_json(&[worker.clone(), on_itself.clone()]),
+            "base_rev": 0,
+        })
+    );
+    on_gateway_orchestration(
+        &mut s,
+        "mini",
+        *ticket,
+        Ok(settings_json(
+            1,
+            true,
+            std::slice::from_ref(&lead),
+            &[worker.clone(), on_itself.clone()],
+        )),
+    );
+    assert_eq!(settings_source(&s), SettingsSource::Shown { rev: 1 });
+    assert!(s.cfg.ui.mao.enabled);
+    assert_eq!(s.cfg.ui.mao.agent_pool, vec![worker, on_itself]);
 }
 
 /// Answer the settings requests sent so far as this computer's gateway
@@ -1594,7 +1724,6 @@ fn serve_this_computers_gateway(
 #[test]
 fn an_edit_made_before_the_settings_were_read_goes_out_on_the_rev_read() {
     let (mut s, mut rx) = gateway_ui();
-    s.cfg.current_computer = "mini".into();
     let lead = shepherd_entry("codex", "gpt-6", Some("high"));
     let worker = shepherd_entry("opencode", "glm-9", None);
     let mut gateway = settings_json(3, true, std::slice::from_ref(&lead), &[]);
@@ -1617,7 +1746,6 @@ fn an_edit_made_before_the_settings_were_read_goes_out_on_the_rev_read() {
 
     // A gateway that never had settings gets the edit with the seed.
     let (mut s, mut rx) = gateway_ui();
-    s.cfg.current_computer = "mini".into();
     let mut gateway = settings_json(0, false, &[], &[]);
     let mut edit = s.cfg.ui.mao.clone();
     edit.agent_pool = vec![worker.clone()];
@@ -1662,7 +1790,7 @@ fn a_read_sent_before_a_taken_write_answer_is_ignored() {
         Ok(settings_json(2, false, &[], &[])),
     );
     assert!(s.cfg.ui.mao.enabled);
-    assert_eq!(s.orchestration.settings[SETTINGS_GATEWAY].rev, 3);
+    assert_eq!(s.orchestration.settings[THIS_COMPUTER].rev, 3);
 
     // A read sent later wins even with a lower `rev` (a reset database).
     let fresh_read = read(&mut s, &mut rx);
@@ -1673,7 +1801,7 @@ fn a_read_sent_before_a_taken_write_answer_is_ignored() {
         Ok(settings_json(1, false, &[], &[])),
     );
     assert!(!s.cfg.ui.mao.enabled);
-    assert_eq!(s.orchestration.settings[SETTINGS_GATEWAY].rev, 1);
+    assert_eq!(s.orchestration.settings[THIS_COMPUTER].rev, 1);
 }
 
 #[test]
@@ -1728,8 +1856,34 @@ fn a_settings_edit_the_gateway_never_got_restores_the_previous_value() {
     assert!(s.cfg.ui.mao.shepherd_pool.is_empty());
 }
 
+/// The body of an orchestration start dispatched now.
+fn start_body(
+    s: &mut UiState,
+    rx: &mut crate::model::commands::CommandReceiver,
+) -> serde_json::Value {
+    assert!(dispatch_gateway_start(
+        s,
+        "new-7",
+        7,
+        "Refactor auth middleware",
+        "/tmp",
+        "codex",
+        None,
+        None,
+        None,
+        &[],
+    ));
+    orchestration_requests(rx)
+        .into_iter()
+        .find_map(|(_, _, request)| match request {
+            crate::hub::OrchestrationRequest::Start(body) => Some(body),
+            _ => None,
+        })
+        .expect("expected an orchestration start")
+}
+
 #[test]
-fn a_gateway_without_settings_keeps_pools_local_and_in_the_start_body() {
+fn a_gateway_without_settings_keeps_edits_local_until_it_has_them() {
     let (mut s, mut rx) = gateway_ui();
     let lead = shepherd_entry("codex", "gpt-6", Some("high"));
     let refused = |unsupported: bool| crate::hub::OrchestrationError {
@@ -1747,33 +1901,6 @@ fn a_gateway_without_settings_keeps_pools_local_and_in_the_start_body() {
             .expect("the settings are read on connect");
         on_gateway_orchestration(s, "local", ticket, Err(err));
     };
-    let start_pools = |s: &mut UiState, rx: &mut crate::model::commands::CommandReceiver| {
-        assert!(dispatch_gateway_start(
-            s,
-            "new-8",
-            8,
-            "Fix it",
-            "/tmp",
-            "codex",
-            None,
-            None,
-            None,
-            &[],
-        ));
-        let mut body = None;
-        while let Ok(cmd) = rx.try_recv() {
-            if let Command::Orchestration {
-                request: crate::hub::OrchestrationRequest::Start(payload),
-                ..
-            } = cmd
-            {
-                body = Some(payload);
-            }
-        }
-        body.expect("expected an orchestration start")
-            .get("shepherd_pool")
-            .is_some()
-    };
 
     read_refused(&mut s, &mut rx, refused(true));
     let mut edit = s.cfg.ui.mao.clone();
@@ -1781,7 +1908,10 @@ fn a_gateway_without_settings_keeps_pools_local_and_in_the_start_body() {
     save_mao_prefs(&mut s, edit);
     assert!(settings_requests(&mut rx).is_empty());
     assert_eq!(s.cfg.ui.mao.shepherd_pool, vec![lead.clone()]);
-    assert!(start_pools(&mut s, &mut rx));
+    assert_eq!(
+        start_body(&mut s, &mut rx)["shepherd_pool"],
+        serde_json::json!(build_role_slice_json(std::slice::from_ref(&lead)))
+    );
 
     // A gateway that held settings and lost them after an update.
     connect_with_settings(
@@ -1789,70 +1919,22 @@ fn a_gateway_without_settings_keeps_pools_local_and_in_the_start_body() {
         &mut rx,
         settings_json(4, true, std::slice::from_ref(&lead), &[]),
     );
-    assert!(!start_pools(&mut s, &mut rx));
+    assert_eq!(settings_source(&s), SettingsSource::Shown { rev: 4 });
     read_refused(&mut s, &mut rx, refused(false));
-    assert!(!start_pools(&mut s, &mut rx), "a passing refusal keeps it");
+    assert_eq!(
+        settings_source(&s),
+        SettingsSource::Shown { rev: 4 },
+        "a passing refusal keeps it"
+    );
     read_refused(&mut s, &mut rx, refused(true));
-    assert!(start_pools(&mut s, &mut rx));
+    assert_eq!(settings_source(&s), SettingsSource::ThisComputer);
 }
 
 #[test]
-fn start_body_leaves_pools_to_the_gateway() {
-    let start_body = |s: &mut UiState, rx: &mut crate::model::commands::CommandReceiver| {
-        assert!(dispatch_gateway_start(
-            s,
-            "new-7",
-            7,
-            "Refactor auth middleware",
-            "/tmp",
-            "codex",
-            None,
-            None,
-            None,
-            &[],
-        ));
-        let mut body = None;
-        while let Ok(cmd) = rx.try_recv() {
-            if let Command::Orchestration {
-                request: crate::hub::OrchestrationRequest::Start(payload),
-                ..
-            } = cmd
-            {
-                body = Some(payload);
-            }
-        }
-        body.expect("expected an orchestration start")
-    };
+fn a_start_carries_this_computers_pools_whichever_computer_is_shown() {
     let lead = shepherd_entry("codex", "gpt-6", Some("high"));
     let worker = shepherd_entry("opencode", "glm-9", None);
-
-    let (mut s, mut rx) = gateway_ui();
-    s.cfg.ui.mao.shepherd_pool = vec![lead.clone()];
-    s.cfg.ui.mao.agent_pool = vec![worker.clone()];
-    let body = start_body(&mut s, &mut rx);
-    assert!(body.get("shepherd_pool").is_some());
-    assert!(body.get("agent_pool").is_some());
-
-    // A gateway still at `rev` 0 (the seed failed) would use empty pools.
-    let seed = connect_with_settings(&mut s, &mut rx, settings_json(0, false, &[], &[]));
-    let [(ticket, _)] = seed.as_slice() else {
-        panic!("expected the seed write, got {seed:?}");
-    };
-    on_gateway_orchestration(
-        &mut s,
-        "local",
-        *ticket,
-        Err(crate::hub::OrchestrationError {
-            message: "bad request".into(),
-            uncertain: false,
-            unsupported: false,
-        }),
-    );
-    assert_eq!(s.cfg.ui.mao.shepherd_pool, vec![lead.clone()]);
-    let body = start_body(&mut s, &mut rx);
-    assert!(body.get("shepherd_pool").is_some(), "{body}");
-    assert!(body.get("agent_pool").is_some(), "{body}");
-
+    let theirs = shepherd_entry("claude", "opus-9", Some("max"));
     let (mut s, mut rx) = gateway_ui();
     connect_with_settings(
         &mut s,
@@ -1864,24 +1946,31 @@ fn start_body_leaves_pools_to_the_gateway() {
             std::slice::from_ref(&worker),
         ),
     );
-    let body = start_body(&mut s, &mut rx);
-    assert!(body.get("shepherd_pool").is_none(), "{body}");
-    assert!(body.get("agent_pool").is_none(), "{body}");
-    assert!(body.get("reviewer").is_some());
-
-    // Another computer's gateway gets this computer's pools even when
-    // both are empty, so its own stored pools do not apply.
-    let (mut s, mut rx) = gateway_ui();
-    s.cfg.current_computer = "mini".into();
+    show(&mut s, "mini");
     report(&mut s, "mini", &[]);
+    let sent = orchestration_requests(&mut rx);
+    answer_settings_read(
+        &mut s,
+        &sent,
+        "mini",
+        Ok(settings_json(5, true, std::slice::from_ref(&theirs), &[])),
+    );
+    assert_eq!(s.cfg.ui.mao.shepherd_pool, vec![theirs]);
+
+    // The hub leaves them out for a gateway that keeps its own; for an
+    // older one they are this computer's, never another computer's.
     let body = start_body(&mut s, &mut rx);
-    assert_eq!(body["shepherd_pool"], serde_json::json!([]), "{body}");
-    assert_eq!(body["agent_pool"], serde_json::json!([]), "{body}");
-    // This computer's gateway without settings: empty pools stay out.
-    s.cfg.current_computer = "local".into();
-    let body = start_body(&mut s, &mut rx);
-    assert!(body.get("shepherd_pool").is_none(), "{body}");
-    assert!(body.get("agent_pool").is_none(), "{body}");
+    assert_eq!(
+        body["shepherd_pool"],
+        serde_json::json!(build_role_slice_json(std::slice::from_ref(&lead))),
+        "{body}"
+    );
+    assert_eq!(
+        body["agent_pool"],
+        serde_json::json!(build_role_slice_json(std::slice::from_ref(&worker))),
+        "{body}"
+    );
+    assert!(body.get("reviewer").is_some());
 }
 
 #[test]

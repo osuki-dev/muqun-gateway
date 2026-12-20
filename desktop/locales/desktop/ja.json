@@ -1654,5 +1654,10 @@
   "Draft saved locally. Update Gateway to sync across devices.": "下書きはこの端末に保存済みです。端末間の同期には Gateway を更新してください。",
   "Draft saved locally. Waiting to reconnect.": "下書きはこの端末に保存済みです。接続すると同期します。",
   "Task update": "タスク更新",
-  "Restore previous draft": "前の下書きを復元"
+  "Restore previous draft": "前の下書きを復元",
+  "Reading the Shepherd settings of {computer}…": "{computer} の Shepherd 設定を読み込み中…",
+  "The Gateway on {computer} cannot keep its own Shepherd settings, so orchestration started there uses this computer's. Update that Gateway to set them separately.": "{computer} の Gateway は Shepherd 設定を個別に保存できないため、そこで開始したオーケストレーションはこのコンピュータの設定を使います。個別に設定するにはその Gateway を更新してください。",
+  "Shepherd is not set up on {computer} yet.": "{computer} ではまだ Shepherd が設定されていません。",
+  "These settings are saved on {computer} and apply to orchestration started there.": "これらの設定は {computer} に保存され、そこで開始したオーケストレーションに適用されます。",
+  "Use this computer's settings": "このコンピュータの設定を使う"
 }

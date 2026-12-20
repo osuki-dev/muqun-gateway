@@ -189,6 +189,18 @@ impl TaskService {
     }
 
     /// Every task of run `run_id`, in all states, oldest first.
+    /// The Lead task of run `run_id`; `None` when the run has none or
+    /// cannot be read.
+    pub(crate) async fn lead_task_of_run(&self, run_id: &str) -> Option<TaskId> {
+        let run_id = run_id.to_owned();
+        self.sql()
+            .ok()?
+            .call(move |c| super::store_sqlite::lead_task_of_run(c, &run_id))
+            .await
+            .ok()
+            .flatten()
+    }
+
     pub(crate) async fn tasks_of_run(&self, run_id: &str) -> Result<Vec<TaskView>, TaskError> {
         let run_id = run_id.to_owned();
         let ids: Vec<String> = self
@@ -2054,6 +2066,15 @@ impl TaskService {
                     Ok(Some(parent)) => next = parent,
                     _ => return false,
                 },
+                ForwardingAncestry::LeadOf(run) => {
+                    let Some(lead) = self.lead_task_of_run(run).await else {
+                        return false;
+                    };
+                    match self.store.get(&lead).await {
+                        Ok(Some(lead)) => next = lead,
+                        _ => return false,
+                    }
+                }
                 ForwardingAncestry::Local | ForwardingAncestry::Unknown => return false,
             }
         }

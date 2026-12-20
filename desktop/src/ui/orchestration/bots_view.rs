@@ -482,10 +482,11 @@ fn editor(s: &UiState, k: &Kit, layer: &mut Vec<El>, draft: &Draft) -> El {
         .child(actions)
 }
 
-/// The Bots part of the Shepherd card: nothing unless this computer's
+/// The Bots part of the Shepherd card: nothing unless the shown computer's
 /// gateway listed its Bots.
 pub(super) fn section(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
-    let Some(Listing::Listed(list)) = s.orchestration.bots.by_computer.get(SETTINGS_GATEWAY) else {
+    let Some(Listing::Listed(list)) = s.orchestration.bots.by_computer.get(&shown_computer(s))
+    else {
         return el();
     };
     let language = s.cfg.general.language;

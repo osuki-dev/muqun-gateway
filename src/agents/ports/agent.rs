@@ -627,6 +627,16 @@ pub trait AgentPort: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Give the live, idle session `session_id` the MCP credential it is
+    /// recorded for now (`mcp::run_tokens::session_servers`), where the agent
+    /// gives one session its own ([`Self::scoped_session_credentials`]): the
+    /// process keeps the servers it was started with, so a credential that
+    /// was replaced reaches it only through a restart. A session that is not
+    /// live takes it at its next start. Nothing for any other agent.
+    fn refresh_session_credentials<'a>(&'a self, _session_id: &'a str) -> AgentFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Revert session to a previous message and roll back file changes
     fn revert_session<'a>(
         &'a self,

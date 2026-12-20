@@ -222,20 +222,36 @@ impl Requested {
 /// Stored ancestry evidence used by forwarding and runtime registration.
 pub(crate) enum ForwardingAncestry<'a> {
     Parent(&'a TaskId),
+    /// Handed to the Lead of this run with no parent: it ends where that
+    /// run's Lead task ends.
+    LeadOf(&'a str),
     Local,
     Remote,
     Unknown,
 }
 
 impl Task {
+    /// A task with no parent ends at a local owner when a device asked for
+    /// it, or an assistant with the shared `runtime:` key. Under a run's
+    /// Lead key (`run:{run_id}`, the key without a task part) it is what a
+    /// person's session asked for before the run seated it as Lead
+    /// (`mcp::run_tokens`), kept outside the run: the key's shape proves
+    /// nothing about where it came from, so it ends where that run's Lead
+    /// task ends, as the Lead's own delegations do through their parent.
     pub(crate) fn forwarding_ancestry(&self) -> ForwardingAncestry<'_> {
+        let assistant = self.created_by.kind == PrincipalKind::Assistant;
+        let lead_of = self
+            .created_by
+            .id
+            .strip_prefix("run:")
+            .filter(|run| assistant && !run.contains('\u{1f}'));
         if self.origin == TaskOrigin::Peer || self.created_by.kind == PrincipalKind::Gateway {
             ForwardingAncestry::Remote
         } else if let Some(parent) = &self.parent {
             ForwardingAncestry::Parent(parent)
-        } else if self.created_by.kind == PrincipalKind::Assistant
-            && !self.created_by.id.starts_with("runtime:")
-        {
+        } else if let Some(run) = lead_of {
+            ForwardingAncestry::LeadOf(run)
+        } else if assistant && !self.created_by.id.starts_with("runtime:") {
             ForwardingAncestry::Unknown
         } else {
             ForwardingAncestry::Local

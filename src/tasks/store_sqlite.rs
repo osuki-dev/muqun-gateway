@@ -910,6 +910,18 @@ fn restricted_ledger_sessions(
     Ok(out)
 }
 
+/// The Lead task of run `run_id`, if the run is stored and has one.
+pub(crate) fn lead_task_of_run(c: &Connection, run_id: &str) -> anyhow::Result<Option<TaskId>> {
+    let lead: Option<Option<String>> = c
+        .query_row(
+            "SELECT task_id FROM orchestration_runs WHERE id = ?1",
+            [run_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(lead.flatten().map(TaskId))
+}
+
 /// `None` when the task resolves to a local owner root.
 fn restriction(c: &Connection, mut task: Task) -> anyhow::Result<Option<Restriction>> {
     let mut visited = std::collections::HashSet::new();
@@ -928,6 +940,16 @@ fn restriction(c: &Connection, mut task: Task) -> anyhow::Result<Option<Restrict
                     return Ok(Some(Restriction::Unattributed));
                 };
                 task = parent;
+            }
+            super::domain::ForwardingAncestry::LeadOf(run) => {
+                let lead = match lead_task_of_run(c, run)? {
+                    Some(lead) => load(c, &lead)?,
+                    None => None,
+                };
+                let Some(lead) = lead else {
+                    return Ok(Some(Restriction::Unattributed));
+                };
+                task = lead;
             }
         }
     }
