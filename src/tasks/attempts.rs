@@ -342,8 +342,8 @@ impl TaskService {
             end_reason: None,
             end_requested: None,
         };
-        match self.claim(&claim).await? {
-            Claim::Taken => {}
+        let mut start = match self.claim(state, &claim, spec.role.is_some()).await? {
+            Claim::Taken(start) => start,
             // Another caller's number, or an old one: not this caller's to
             // revoke.
             Claim::Used => {
@@ -361,18 +361,10 @@ impl TaskService {
                     TaskError::InvalidRequest("another attempt at this task is starting".into());
                 return Err(error);
             }
-        }
-        // From here attempt `n` is this caller's: every way out that is not
-        // a started attempt is a failed start.
-        let limit = call_limit();
-        let mut start = StartGuard {
-            state: state.clone(),
-            row: claim.clone(),
-            // Revoking what was never minted revokes nothing.
-            minted: spec.role.is_some(),
-            session: None,
-            armed: true,
         };
+        // The claim already owns its cleanup guard, including while the
+        // database reply is in flight and this caller can be cancelled.
+        let limit = call_limit();
         if !crate::fleet::manifest::is_self(
             spec.machine.as_deref(),
             &state.config.server_id,
@@ -2259,8 +2251,15 @@ impl TaskService {
     /// Claim attempt `row.n` (no session yet) for an open task. A number
     /// not past every number used is refused untouched; one refused
     /// because the task ended or another attempt is starting is spent.
-    async fn claim(&self, row: &AttemptRow) -> Result<Claim, TaskError> {
+    async fn claim(
+        &self,
+        state: &AppState,
+        row: &AttemptRow,
+        minted: bool,
+    ) -> Result<Claim, TaskError> {
         let row = row.clone();
+        let app_state = state.clone();
+        let runtime = tokio::runtime::Handle::current();
         Ok(self
             .sql()?
             .call(move |c| {
@@ -2292,7 +2291,17 @@ impl TaskService {
                 } else {
                     insert(&tx, &row)?;
                     tx.commit()?;
-                    return Ok(Claim::Taken);
+                    // Dropping the database reply must undo this claim too.
+                    // The store worker is outside Tokio, so retain the
+                    // caller's runtime for cleanup there.
+                    return Ok(Claim::Taken(Box::new(StartGuard {
+                        state: app_state,
+                        runtime,
+                        row,
+                        minted,
+                        session: None,
+                        armed: true,
+                    })));
                 };
                 insert(&tx, &row)?;
                 tx.execute(
@@ -2604,7 +2613,7 @@ pub(crate) struct EndedAttempt {
 
 /// How claiming an attempt's number went.
 enum Claim {
-    Taken,
+    Taken(Box<StartGuard>),
     /// The number is not past every number used: another caller's, or old.
     Used,
     /// The task has ended (or is gone); the number is spent.
@@ -2628,6 +2637,7 @@ pub(crate) enum SessionEnd<'a> {
 /// it), it fails the start in the background.
 struct StartGuard {
     state: AppState,
+    runtime: tokio::runtime::Handle,
     row: AttemptRow,
     minted: bool,
     session: Option<AgentSessionId>,
@@ -2653,16 +2663,13 @@ impl Drop for StartGuard {
         if !self.armed {
             return;
         }
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
         let (state, row, session, minted) = (
             self.state.clone(),
             self.row.clone(),
             self.session.take(),
             self.minted,
         );
-        runtime.spawn(async move {
+        self.runtime.spawn(async move {
             state
                 .tasks
                 .undo_start(&state, &row, session.as_ref(), minted)

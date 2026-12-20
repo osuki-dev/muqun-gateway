@@ -463,6 +463,9 @@ fn sanitize_waited(waited: &mut crate::tasks::service::Waited) -> Vec<String> {
         let (clean, _) = super::reducer::redact_secrets(summary);
         *summary = clean;
     }
+    if let Some(ref mut progress) = waited.task.progress {
+        *progress = super::reducer::redact_secrets(progress).0;
+    }
     key_errors
 }
 
@@ -1268,6 +1271,23 @@ pub(crate) fn builtin_tool_previews() -> Vec<super::hub::UpstreamToolPreview> {
 
 #[tool_router(router = tool_router)]
 impl MuqunMcp {
+    async fn acknowledge_wait(
+        &self,
+        view: &crate::tasks::service::TaskView,
+        caller: Option<&crate::tasks::domain::NoticeTarget>,
+    ) {
+        if !crate::tasks::domain::REPORTED_STATES.contains(&view.state) {
+            return;
+        }
+        let id = TaskId(view.task_id.clone());
+        let Some(target) = self.state.tasks.notice_of(&id).await else {
+            return;
+        };
+        if caller == Some(&target) {
+            self.state.tasks.told_view(view).await;
+        }
+    }
+
     /// The handler for `session`, serving the tools `scope` allows.
     pub(crate) fn serving(
         state: AppState,
@@ -2165,7 +2185,7 @@ impl MuqunMcp {
 
     #[tool(
         name = "tasks.send",
-        description = "Send a message directly to a delegated Bot session by task_id (mid-turn steering update while it is working, or review rework / follow-up instructions to resume its warm session without losing context). Works across local and linked computers."
+        description = "Send a message to a delegated Bot session by task_id (mid-turn update, or follow-up to resume its warm session). Success means accepted by the session adapter, possibly queued; it does not confirm the Bot has read or acted on it. Works across local and linked computers."
     )]
     async fn tasks_send(
         &self,
@@ -2231,6 +2251,7 @@ impl MuqunMcp {
         Parameters(args): Parameters<WaitArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let slice = wait_slice(args.timeout_s);
+        let task_ids_arg = args.task_ids.as_ref().map(|ids| json!(ids).to_string());
         let batch_ids: Vec<String> = args
             .task_ids
             .unwrap_or_default()
@@ -2248,6 +2269,13 @@ impl MuqunMcp {
             if batch_ids.len() > 16 {
                 return Ok(invalid("task_ids accepts at most 16 tasks per call"));
             }
+            // Attribute the original batch once, while its tool call is
+            // running, rather than probing every session again for each result.
+            let call = lineage::Call {
+                tool: "tasks.wait",
+                args: vec![("task_ids", task_ids_arg.as_deref().unwrap_or("[]"))],
+            };
+            let caller = lineage::caller_session(&self.state, &self.session, &call).await;
             let wait_for = args.wait_for.unwrap_or_default();
             let by = self.by();
             let tasks = &self.state.tasks;
@@ -2305,8 +2333,7 @@ impl MuqunMcp {
             for (raw_id, res) in results {
                 match res {
                     Ok(mut waited) => {
-                        let id = TaskId(raw_id.clone());
-                        tasks.told(&id, waited.task.state).await;
+                        self.acknowledge_wait(&waited.task, caller.as_ref()).await;
                         let key_errors = sanitize_waited(&mut waited);
                         let settled = waited.task.state.is_terminal()
                             || matches!(
@@ -2321,7 +2348,12 @@ impl MuqunMcp {
                             "task_id": waited.task.task_id,
                             "state": waited.task.state,
                             "summary": waited.task.summary,
+                            "updated_ms": waited.task.updated_ms,
                         });
+                        if let Some(progress) = waited.task.progress {
+                            entry["progress"] = json!(progress);
+                            entry["progress_updated_ms"] = json!(waited.task.progress_updated_ms);
+                        }
                         if let Some(code) = waited.task.exit_code {
                             entry["exit_code"] = json!(code);
                         }
@@ -2374,11 +2406,19 @@ impl MuqunMcp {
             return Ok(invalid("either task_id, task_ids or name must be provided"));
         };
         let id = TaskId(raw_id);
+        let call = lineage::Call {
+            tool: "tasks.wait",
+            args: match args.name.as_deref() {
+                Some(name) => vec![("name", name)],
+                None => vec![("task_id", args.task_id.as_deref().unwrap_or(&id.0))],
+            },
+        };
+        let caller = lineage::caller_session(&self.state, &self.session, &call).await;
         let tasks = &self.state.tasks;
         let waited = tasks.wait(&self.state, &self.by(), &id, slice).await;
         // What a wait answers is not told again into the caller's session.
         if let Ok(waited) = &waited {
-            tasks.told(&id, waited.task.state).await;
+            self.acknowledge_wait(&waited.task, caller.as_ref()).await;
         }
         Ok(match waited {
             Ok(mut waited) => {
@@ -2573,7 +2613,7 @@ impl MuqunMcp {
         // Another session under the same token is not that parent.
         if let (Ok(view), Some(caller)) = (&cancelled, caller) {
             if self.state.tasks.notice_of(&id).await.as_ref() == Some(&caller) {
-                self.state.tasks.told(&id, view.state).await;
+                self.state.tasks.told_view(view).await;
             }
         }
         reply(cancelled)
@@ -2790,7 +2830,14 @@ fn task_to_mcp_detailed(task: &crate::tasks::domain::Task) -> DetailedTask {
             );
             TaskPayload::Working
         }
-        TaskState::Done | TaskState::IdleUnconfirmed => {
+        TaskState::IdleUnconfirmed => {
+            base = base.with_status_message(match summary_opt {
+                Some(summary) => format!("Stopped without completion confirmation: {summary}"),
+                None => "Stopped without completion confirmation".into(),
+            });
+            TaskPayload::Working
+        }
+        TaskState::Done => {
             let mut obj = JsonObject::new();
             obj.insert("task_id".into(), json!(task.id.0));
             obj.insert("state".into(), json!(task.state));
@@ -3051,7 +3098,10 @@ pub(crate) fn instructions_for(
                  never in the background of your own shell tool: Muqun Gateway stops those \
                  when it restarts or updates, while an exec.run Terminal keeps running. Find \
                  it again with tasks.read(what: \"commands\"), read it with tasks.wait(name) \
-                 and stop it with tasks.cancel(name). Use hub.search_tools and hub.call_tool to discover \
+                 and stop it with tasks.cancel(name). Restarting Gateway can interrupt this \
+                 agent session and its in-flight MCP calls; a kept Terminal does not keep \
+                 the agent session alive. Save progress before an authorized restart. \
+                 Use hub.search_tools and hub.call_tool to discover \
                  and invoke external MCP servers configured in Muqun's unified MCP Hub. \
                  Detailed playbooks are published as Skills over MCP (skill://muqun/... \
                  or skills.read). Discover tools and use the returned schemas; never guess API routes, \
@@ -3365,6 +3415,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn protocol_task_does_not_complete_an_unconfirmed_idle_bot() {
+        let mcp = MuqunMcp::new(test_state("admin", Vec::new()), session("%1"));
+        let id = TaskId(delegated(FakeAgent::new("opencode"), &mcp).await);
+        let mut task = mcp.state.tasks.get_for_test(&id).await;
+        task.state = crate::tasks::domain::TaskState::IdleUnconfirmed;
+        task.summary = Some("Still needs verification".into());
+        let unconfirmed = task_to_mcp_detailed(&task);
+        assert!(matches!(unconfirmed.payload, TaskPayload::Working));
+        task.state = crate::tasks::domain::TaskState::Done;
+        assert!(matches!(
+            task_to_mcp_detailed(&task).payload,
+            TaskPayload::Completed { .. }
+        ));
+    }
+
+    #[tokio::test]
     async fn summary_cursor_avoids_repeated_content_but_keeps_new_results() {
         let mcp = MuqunMcp::new(test_state("admin", Vec::new()), session("%1"));
         let id = TaskId(delegated(FakeAgent::new("opencode"), &mcp).await);
@@ -3395,36 +3461,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reading_a_report_acknowledges_only_its_actual_parent() {
+    async fn reading_or_waiting_acknowledges_only_the_actual_parent() {
         use crate::tasks::domain::NoticeTarget;
-        let mcp = MuqunMcp::new(test_state("admin", Vec::new()), session("%1"));
-        let id = TaskId(delegated(FakeAgent::new("opencode"), &mcp).await);
-        mcp.state
-            .tasks
-            .complete(&id, "Built and verified", Outcome::Done)
-            .await
-            .unwrap();
-        for (pane, expected_pending) in [("%2", 1), ("%1", 0)] {
+        for mode in ["wait", "batch", "read"] {
+            let mcp = MuqunMcp::new(test_state("admin", Vec::new()), session("%1"));
+            let id = TaskId(delegated(FakeAgent::new("opencode"), &mcp).await);
             mcp.state
                 .tasks
-                .notify(
-                    &id,
-                    &NoticeTarget::Pane {
-                        session_id: "default".into(),
-                        pane_id: pane.into(),
-                    },
-                )
-                .await;
-            for _ in 0..2 {
-                let (error, _, body) = answer(
+                .complete(&id, "Built and verified", Outcome::Done)
+                .await
+                .unwrap();
+            for (pane, expected_pending) in [("%2", 1), ("%1", 0)] {
+                mcp.state
+                    .tasks
+                    .notify(
+                        &id,
+                        &NoticeTarget::Pane {
+                            session_id: "default".into(),
+                            pane_id: pane.into(),
+                        },
+                    )
+                    .await;
+                let response = if mode == "read" {
                     mcp.tasks_read(Parameters(ReadArgs {
                         task_id: Some(id.0.clone()),
                         what: What::Summary,
                         cursor: None,
                     }))
-                    .await,
-                );
+                    .await
+                } else {
+                    mcp.tasks_wait(Parameters(WaitArgs {
+                        task_id: (mode == "wait").then(|| id.0.clone()),
+                        task_ids: (mode == "batch").then(|| vec![id.0.clone()]),
+                        name: None,
+                        timeout_s: Some(1),
+                        wait_for: None,
+                    }))
+                    .await
+                };
+                let (error, _, body) = answer(response);
                 assert!(!error, "{body}");
+                let body = if mode == "batch" {
+                    &body["tasks"][0]
+                } else {
+                    &body
+                };
                 assert_eq!(body["summary"], "Built and verified");
                 assert_eq!(body["state"], "done");
                 assert_eq!(
@@ -4454,6 +4535,15 @@ for line in sys.stdin:
             .await;
         let mcp = MuqunMcp::new(state, sess);
 
+        mcp.state
+            .tasks
+            .note_progress(
+                &mcp.state,
+                &working_id,
+                "Checking with Bearer fake-secret-123456789",
+            )
+            .await;
+
         // wait_for = "any" returns immediately as soon as the done task settles.
         let (error, _, body) = answer(
             mcp.tasks_wait(Parameters(WaitArgs {
@@ -4470,6 +4560,11 @@ for line in sys.stdin:
         assert_eq!(body["total"], 2);
         assert_eq!(body["settled_count"], 1);
         assert_eq!(body["all_settled"], false);
+        let working = &body["tasks"][0];
+        assert_eq!(working["task_id"], working_id.0);
+        assert_eq!(working["progress"], "Checking with Bearer [REDACTED]");
+        assert!(working["progress_updated_ms"].as_u64().unwrap() >= now);
+        assert_eq!(working["updated_ms"], now);
         let done_entry = body["tasks"]
             .as_array()
             .unwrap()

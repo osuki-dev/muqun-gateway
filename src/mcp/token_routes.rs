@@ -72,6 +72,7 @@ async fn revoke(
         .await
         .map_err(store_unavailable)?
     {
+        tracing::info!(token_id = %id, source = "device_api", "MCP credential revocation requested");
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(api_error(

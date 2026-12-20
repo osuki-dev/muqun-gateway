@@ -1379,6 +1379,7 @@ fn task_view(
 ) -> crate::tasks::service::TaskView {
     crate::tasks::service::TaskView {
         task_id: id.into(),
+        seq: 1,
         state,
         kind: TaskKind::Delegation,
         goal: "bounded work".into(),
@@ -1396,6 +1397,7 @@ fn task_view(
         requested_by: None,
         children: Default::default(),
         progress: None,
+        progress_updated_ms: None,
         peer_reachable: None,
         peer_last_seen_ms: None,
         mentions: Vec::new(),

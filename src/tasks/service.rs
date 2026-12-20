@@ -215,6 +215,7 @@ struct WaitingOn {
 #[derive(Default)]
 struct LiveLine {
     line: String,
+    updated_ms: u64,
     /// The line last published, and when.
     published: Option<String>,
     at: Option<Instant>,
@@ -282,6 +283,9 @@ pub(crate) struct RequestedBy {
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct TaskView {
     pub task_id: String,
+    /// Internal ledger revision, used to acknowledge only the result read.
+    #[serde(skip)]
+    pub seq: u64,
     pub state: TaskState,
     pub kind: TaskKind,
     /// The delegated goal, or the command line of a command task.
@@ -311,6 +315,9 @@ pub(crate) struct TaskView {
     /// and once the task has ended.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress: Option<String>,
+    /// When this progress line changed, rather than the last ledger transition.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress_updated_ms: Option<u64>,
     /// A mirror's computer answered within the last two minutes; absent on
     /// every task that is not a mirror (§10.12).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -964,6 +971,7 @@ impl TaskService {
                 return;
             }
             entry.line = line;
+            entry.updated_ms = now_ms();
             match entry.at {
                 Some(at) if at.elapsed() < PROGRESS_EVERY => {
                     if entry.armed {
@@ -1035,18 +1043,25 @@ impl TaskService {
         self.store().publish(&task).await;
     }
 
-    fn progress_of(&self, task: &Task) -> Option<String> {
+    fn progress_of(&self, task: &Task) -> Option<(String, u64)> {
         if task.state.is_terminal() {
             return None;
         }
         let live = self.live.lock().ok()?;
         let line = (!paused(task.state))
-            .then(|| live.lines.get(&task.id).map(|entry| entry.line.clone()))
+            .then(|| {
+                live.lines
+                    .get(&task.id)
+                    .map(|entry| (entry.line.clone(), entry.updated_ms))
+            })
             .flatten();
         // Its own turn is over (or quiet) while a child it delegated works.
         line.or_else(|| {
             live.waiting_on.get(&task.id).map(|waiting| {
-                waiting_line(&waiting.who, now_ms().saturating_sub(waiting.since_ms))
+                (
+                    waiting_line(&waiting.who, now_ms().saturating_sub(waiting.since_ms)),
+                    waiting.since_ms,
+                )
             })
         })
     }
@@ -1233,6 +1248,19 @@ impl TaskService {
         if cleared {
             if let Ok(Some(parent)) = self.store.get(&parent).await {
                 self.store().publish(&parent).await;
+            }
+        }
+    }
+
+    /// A wait/cancel response acknowledges its exact revision, never a
+    /// later completion of a task that was reopened while it was in flight.
+    pub(crate) async fn told_view(&self, view: &TaskView) {
+        if !REPORTED_STATES.contains(&view.state) {
+            return;
+        }
+        if let Ok(Some(task)) = self.store.get(&TaskId(view.task_id.clone())).await {
+            if task.seq == view.seq {
+                self.told_task(&task).await;
             }
         }
     }
@@ -1910,13 +1938,9 @@ impl TaskService {
                 // order: the superseded task's end no longer restarts it
                 // (`driver::drop_task_instruction`).
                 if closed > 0 && seat.is_some() && manager.agent().scoped_session_credentials() {
-                    if let Err(error) = manager.agent().refresh_session_credentials(&asid.0).await {
-                        tracing::warn!(
-                            task = %task.id.0,
-                            %error,
-                            "the run session keeps the credential it was started with"
-                        );
-                    }
+                    // Seating can revoke the previous credential. A failed
+                    // refresh must not dispatch work with that stale identity.
+                    manager.agent().refresh_session_credentials(&asid.0).await?;
                 }
             }
             self.bind_session(&asid.0, &task.id);
@@ -2199,6 +2223,11 @@ impl TaskService {
     ) -> Result<TaskView, TaskError> {
         // Subscribe before reading the session, so nothing falls between.
         let mut events = state.agent_runtime.subscribe_events();
+        let mut task_events = self.events.subscribe();
+        task = self.store.get(&task.id).await?.ok_or(TaskError::NotFound)?;
+        if task.state.is_terminal() {
+            return Ok(self.present(&task).await);
+        }
         let manager = session_manager(state, agent_id, asid).await?;
         let since = task.reopened_ms.unwrap_or(task.created_ms);
         let mut pending: VecDeque<_> = snapshot(&manager, asid, since, task.state).await?.into();
@@ -2206,14 +2235,33 @@ impl TaskService {
         loop {
             let event = match pending.pop_front() {
                 Some(event) => event,
-                None => match tokio::time::timeout_at(deadline, events.recv()).await {
-                    Ok(Ok(event)) => event,
+                None => tokio::select! {
+                    // Explicit completion/cancellation can arrive without an
+                    // agent status change. The ledger is authoritative.
+                    update = task_events.recv() => {
+                        match update {
+                            Ok(TaskDomainEvent::Updated { task: updated, .. })
+                                if updated.task_id == task.id.0 => {}
+                            Err(RecvError::Lagged(_)) => {}
+                            Err(RecvError::Closed) => return self.own_view(&task.id).await,
+                            _ => continue,
+                        }
+                        task = self.store.get(&task.id).await?.ok_or(TaskError::NotFound)?;
+                        if task.state.is_terminal() || paused(task.state) {
+                            return Ok(self.present(&task).await);
+                        }
+                        continue;
+                    }
+                    event = events.recv() => match event {
+                    Ok(event) => event,
                     // Skipped events may have held the busy spell: ask again.
-                    Ok(Err(RecvError::Lagged(_))) => {
+                    Err(RecvError::Lagged(_)) => {
                         pending.extend(snapshot(&manager, asid, since, task.state).await?);
                         continue;
                     }
-                    Ok(Err(RecvError::Closed)) | Err(_) => return Ok(self.present(&task).await),
+                    Err(RecvError::Closed) => return self.own_view(&task.id).await,
+                    },
+                    _ = tokio::time::sleep_until(deadline) => return self.own_view(&task.id).await,
                 },
             };
             let to = match step(&event, asid) {
@@ -2826,7 +2874,7 @@ impl TaskService {
                     self.note_progress(
                         state,
                         &updated.id,
-                        &format!("Message delivered ({delivery_mode})"),
+                        &format!("Message accepted for delivery ({delivery_mode})"),
                     )
                     .await;
                     Ok(self.present(&updated).await)
@@ -3105,6 +3153,7 @@ impl TaskService {
     /// line and title, and a mirror's computer's presence.
     fn presented(&self, task: &Task, children: ChildCounts) -> TaskView {
         let view = Self::view(task, children);
+        let (progress, progress_updated_ms) = self.progress_of(task).unzip();
         let (peer_reachable, peer_last_seen_ms) = match &task.binding {
             TaskBinding::Peer { peer_id, .. } => {
                 let (reachable, seen) = self.presence.of(peer_id, now_ms());
@@ -3113,7 +3162,8 @@ impl TaskService {
             _ => (None, None),
         };
         TaskView {
-            progress: self.progress_of(task),
+            progress,
+            progress_updated_ms,
             title: self.title_of(task).unwrap_or(view.title),
             peer_reachable,
             peer_last_seen_ms,
@@ -3157,6 +3207,7 @@ impl TaskService {
         let label = effective_label(task);
         TaskView {
             task_id: task.id.0.clone(),
+            seq: task.seq,
             state: task.state,
             kind: task.kind,
             goal: task.goal.clone(),
@@ -3174,6 +3225,7 @@ impl TaskService {
             requested_by,
             children,
             progress: None,
+            progress_updated_ms: None,
             peer_reachable: None,
             peer_last_seen_ms: None,
             mentions: task.mentions.clone(),
@@ -5114,6 +5166,75 @@ mod tests {
             .map(|waited| waited.task)
             .unwrap();
         assert_eq!(again.state, TaskState::Working);
+    }
+
+    #[tokio::test]
+    async fn wait_observes_completion_without_an_agent_status_event() {
+        let (state, id) = delegated(FakeAgent::new("opencode")).await;
+        let waiting = {
+            let (state, id) = (state.clone(), id.clone());
+            tokio::spawn(async move {
+                state
+                    .tasks
+                    .wait(&state, &assistant("a"), &id, Duration::from_secs(5))
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        state
+            .tasks
+            .complete(&id, "Verified and finished", Outcome::Done)
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("task completion must wake its waiter without an agent event")
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.task.state, TaskState::Done);
+        assert_eq!(
+            result.task.summary.as_deref(),
+            Some("Verified and finished")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_old_wait_response_does_not_acknowledge_a_reopened_completion() {
+        let (state, id) = delegated(FakeAgent::new("opencode")).await;
+        state
+            .tasks
+            .notify(
+                &id,
+                &NoticeTarget::Session {
+                    agent_id: "opencode".into(),
+                    asid: "parent".into(),
+                },
+            )
+            .await;
+        state
+            .tasks
+            .complete(&id, "first result", Outcome::Done)
+            .await
+            .unwrap();
+        let before = state.tasks.get_for_test(&id).await;
+        let old_view = state.tasks.present(&before).await;
+        state
+            .tasks
+            .reopen_with_note(&before, None, Some(now_ms()))
+            .await
+            .unwrap();
+        state
+            .tasks
+            .complete(&id, "second result", Outcome::Done)
+            .await
+            .unwrap();
+        state.tasks.told_view(&old_view).await;
+        let pending = state.tasks.pending_notices(0, 10).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        let current = state.tasks.own_view(&id).await.unwrap();
+        assert_eq!(current.summary.as_deref(), Some("second result"));
+        state.tasks.told_view(&current).await;
+        assert!(state.tasks.pending_notices(0, 10).await.unwrap().is_empty());
     }
 
     /// Two waiters on one task: the one that loses the race to record the

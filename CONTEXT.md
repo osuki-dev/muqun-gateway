@@ -959,6 +959,20 @@ instruction channels carry the briefing when supported; the fallback appendix
 is removed from served history, live events and pending inbox rows. The directory
 contains only permitted enabled service names, never transport credentials.
 
+`AgentPort::mcp_registration` declares how the shared entry reaches an adapter:
+runtime registration, a host credential helper, or startup/session wiring.
+External Hub servers remain Gateway-owned; they are not registered separately
+with each Agent. ACP and Pi readiness reads inspect the current live session,
+while explicit prompt preparation may restore a dormant session. Only a real
+session launch/credential refresh resolves `run_tokens::session_servers`, which
+rotates the durable run credential; status polling must never call it. Pi uses
+the same run ledger as ACP and protects active children during a refresh.
+
+Fleet manifests declare `features.scopedSessionCredentials`; the compact peer
+manifest carries it as `scopedSessionCredentials`. Remote orchestration honors
+an explicit true or false before the legacy adapter fallback for older peers.
+The receiving Gateway still enforces scoped-session support before dispatch.
+
 `agent_session_drafts_v1` exposes revisioned text drafts at
 `/api/agents/{agent_id}/sessions/{asid}/draft`. Gateway SQLite stores the shared
 baseline; App MMKV and Desktop UI state retain local edits and conflicts across

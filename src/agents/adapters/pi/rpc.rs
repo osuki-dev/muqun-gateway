@@ -210,6 +210,7 @@ impl Drop for PendingGuard<'_> {
 /// One `pi --mode rpc` process.
 pub struct PiChild {
     pid: Option<u32>,
+    mcp_configured: bool,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     shared: Arc<Shared>,
     next_id: AtomicU64,
@@ -438,6 +439,7 @@ impl PiChild {
 
         Ok(Self {
             pid,
+            mcp_configured: super::driver::carries_mcp(&launch.env),
             stdin: tokio::sync::Mutex::new(Some(stdin)),
             shared,
             next_id: AtomicU64::new(1),
@@ -447,6 +449,10 @@ impl PiChild {
             kill,
             exited,
         })
+    }
+
+    pub(super) fn mcp_configured(&self) -> bool {
+        self.mcp_configured
     }
 
     /// Send a command, await its `response` (matched by `id`), 60 s timeout.
@@ -1087,6 +1093,23 @@ impl PiHost {
 
     pub fn remove(&self, asid: &str) -> Option<Arc<PiChild>> {
         self.children.lock().ok()?.remove(asid)
+    }
+
+    /// Explicit credential refresh may replace only this idle child. The same
+    /// activity guard as retirement protects turns, leased calls and jobs.
+    pub(super) fn take_idle(&self, asid: &str) -> Result<Option<Arc<PiChild>>, AgentError> {
+        let mut children = self
+            .children
+            .lock()
+            .map_err(|_| AgentError::NotAvailable("pi child registry unavailable".into()))?;
+        if let Some(child) = children.get(asid) {
+            if child.is_alive() && !child.retire_if_idle(Duration::ZERO, None) {
+                return Err(AgentError::NotAvailable(
+                    "Pi session is active; credentials were not reloaded".into(),
+                ));
+            }
+        }
+        Ok(children.remove(asid))
     }
 
     pub(super) fn activity_stamps(&self) -> HashMap<String, Instant> {

@@ -228,6 +228,7 @@ pub(super) fn pi_features(approvals: bool) -> crate::discovery::AgentFeatures {
             ("sessionFork".into(), serde_json::json!(true)),
             ("accountLimits".into(), serde_json::json!(true)),
             ("savedPermissions".into(), serde_json::json!(false)),
+            ("scopedSessionCredentials".into(), serde_json::json!(true)),
         ]),
     }
 }

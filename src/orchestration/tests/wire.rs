@@ -350,6 +350,62 @@ async fn a_run_that_takes_over_a_session_with_an_open_task_dispatches_in_order()
 }
 
 #[tokio::test]
+async fn a_takeover_does_not_prompt_after_credential_refresh_fails() {
+    let state = state();
+    let mut claude = agent("claude").with_sessions(&[("claude_new", 1)]);
+    claude.credential_refresh_error = Some(crate::agents::ports::agent::AgentError::RequestFailed(
+        "credential refresh refused".into(),
+    ));
+    let calls = claude.calls.clone();
+    state.agent_runtime.attach_for_test(claude.manager()).await;
+    let (first_run, _) =
+        tokio::time::timeout(Duration::from_secs(10), started(&state, "Add a flag"))
+            .await
+            .expect("the original run must start");
+    let asid = shown(&state, &first_run).await["run"]["state"]["coder_asid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let before = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|made| made.starts_with("send_prompt"))
+        .count();
+    let mut req = request();
+    req.client_ref = format!("wire-{}", uuid::Uuid::new_v4());
+    req.goal = "Document the flag".into();
+    req.coordinator = "claude".into();
+    req.asid = Some(asid.clone());
+    let (status, body) = tokio::time::timeout(
+        Duration::from_secs(10),
+        call(&state, "token", "POST", "/api/orchestrations", json!(req)),
+    )
+    .await
+    .expect("a failed refresh must return without hanging the request");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let second_lead = TaskId(body["run"]["task_id"].as_str().unwrap().to_owned());
+    let failed = state.tasks.task(&second_lead).await.unwrap().unwrap();
+    assert_eq!(failed.state, TaskState::Failed);
+    assert!(failed
+        .summary
+        .as_deref()
+        .unwrap_or_default()
+        .contains("credential refresh refused"));
+    let made = calls.lock().unwrap();
+    assert!(made
+        .iter()
+        .any(|call| call == &format!("refresh_credentials {asid}")));
+    assert_eq!(
+        made.iter()
+            .filter(|made| made.starts_with("send_prompt"))
+            .count(),
+        before,
+        "a failed credential refresh must not send the takeover prompt: {status} {body}"
+    );
+}
+
+#[tokio::test]
 async fn a_stopped_runs_credentials_are_refused() {
     let state = state();
     let claude = agent("claude");

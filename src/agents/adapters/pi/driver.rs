@@ -414,6 +414,23 @@ impl PiDriver {
         let Some(id) = asid else {
             return self.env.clone();
         };
+        if let Some(db) = self.db.get() {
+            use crate::mcp::run_tokens::{session_servers, RunSession};
+            match session_servers(db, super::KIND, id).await {
+                RunSession::NotRun => {}
+                RunSession::Released => {
+                    self.scoped.lock().unwrap().remove(id);
+                }
+                RunSession::NoTools => {
+                    self.scoped.lock().unwrap().remove(id);
+                    return with_mcp(&self.env, &[]);
+                }
+                RunSession::Fresh(servers) => {
+                    self.scoped.lock().unwrap().remove(id);
+                    return with_mcp(&self.env, &scoped_env(&servers).unwrap_or_default());
+                }
+            }
+        }
         if let Some(own) = self.scoped.lock().unwrap().get(id) {
             return with_mcp(&self.env, own);
         }
@@ -1499,6 +1516,9 @@ impl AgentPort for PiDriver {
     fn adds_mcp_servers(&self) -> bool {
         self.has_muqun_mcp()
     }
+    fn mcp_registration(&self) -> crate::agents::ports::agent::McpRegistration {
+        crate::agents::ports::agent::McpRegistration::Startup
+    }
 
     fn mcp_server_connected<'a>(
         &'a self,
@@ -1651,7 +1671,40 @@ impl AgentPort for PiDriver {
         asid: &'a str,
         _directory: Option<&'a str>,
     ) -> AgentFuture<'a, bool> {
-        Box::pin(async move { Ok(carries_mcp(&self.session_env(Some(asid)).await)) })
+        // Observe the running child. Resolving its next launch environment can
+        // rotate a run credential and must never be done by a readiness read.
+        Box::pin(async move {
+            Ok(self
+                .host
+                .get(asid)
+                .is_some_and(|child| child.mcp_configured()))
+        })
+    }
+
+    fn refresh_session_credentials<'a>(&'a self, asid: &'a str) -> AgentFuture<'a, ()> {
+        Box::pin(async move {
+            let one = self.spawn_lock.lock().await;
+            self.ensure_open()?;
+            let Some(child) = self.host.take_idle(asid)? else {
+                return Ok(());
+            };
+            let mut closing = self.host.hold_probe(child.clone());
+            child.close().await;
+            closing.finish();
+            drop(one);
+            // Native same-ID resume only; this never resubmits a prompt.
+            self.child_for(asid).await?;
+            Ok(())
+        })
+    }
+
+    fn refresh_session_mcp<'a>(&'a self, asid: &'a str) -> AgentFuture<'a, bool> {
+        Box::pin(async move {
+            // Prompt preparation may restore a dormant child. A status read
+            // alone must not start it, rotate its credential, or send a prompt.
+            self.prepare_selected_session(asid).await?;
+            self.session_mcp_connected(asid, None).await
+        })
     }
 
     fn get_session<'a>(&'a self, session_id: &'a str) -> AgentFuture<'a, AgentSessionInfo> {
@@ -2090,7 +2143,7 @@ const MCP_URL: &str = "MUQUN_MCP_URL";
 const MCP_TOKEN: &str = "MUQUN_MCP_TOKEN";
 
 /// Whether `env` gives a child the Muqun MCP server.
-fn carries_mcp(env: &[(String, String)]) -> bool {
+pub(super) fn carries_mcp(env: &[(String, String)]) -> bool {
     let set = |name: &str| env.iter().any(|(k, v)| k == name && !v.is_empty());
     set(MCP_URL) && set(MCP_TOKEN)
 }
@@ -2292,6 +2345,74 @@ for raw in sys.stdin.buffer:
         assert_eq!(spawned_tokens(&dir), [Value::Null]);
     }
 
+    #[tokio::test]
+    async fn run_credentials_refresh_only_on_resume_without_replaying_or_touching_another_session()
+    {
+        use crate::mcp::tokens::Resolved;
+        let Some((driver, dir)) = fake_driver_with(Duration::from_secs(600), shared_mcp(), false)
+        else {
+            return;
+        };
+        let state = crate::test_state("synthetic-admin", Vec::new());
+        driver.attach_store(state.db.clone());
+        let session = driver
+            .create_session(dir.to_str(), None, None)
+            .await
+            .unwrap();
+        let id = &session.asid.0;
+        let issued = crate::test_support::seat_run_session(&state, "pi", id).await;
+        let other = driver
+            .create_session(dir.to_str(), None, None)
+            .await
+            .unwrap();
+        let untouched = driver.host.get(&other.asid.0).unwrap();
+        let old = driver.host.get(id).unwrap();
+
+        // An in-flight operation must not be interrupted, nor may an observation
+        // rotate a credential behind the currently running child's back.
+        let lease = driver.host.lease(id).unwrap();
+        assert!(driver.refresh_session_credentials(id).await.is_err());
+        for _ in 0..3 {
+            assert!(driver.session_mcp_connected(id, None).await.unwrap());
+        }
+        assert!(matches!(
+            state.mcp_tokens.resolve(&issued.token).await.unwrap(),
+            Resolved::Live(_)
+        ));
+        assert!(old.is_alive());
+        drop(lease);
+
+        driver.refresh_session_credentials(id).await.unwrap();
+        assert!(!old.is_alive());
+        assert!(Arc::ptr_eq(
+            &untouched,
+            &driver.host.get(&other.asid.0).unwrap()
+        ));
+        assert!(matches!(
+            state.mcp_tokens.resolve(&issued.token).await.unwrap(),
+            Resolved::Invalid
+        ));
+        let spawns = spawned_tokens(&dir);
+        assert_eq!(spawns.len(), 3);
+        let fresh = spawns.last().unwrap().as_str().unwrap();
+        for _ in 0..3 {
+            assert!(driver.session_mcp_connected(id, None).await.unwrap());
+        }
+        assert!(matches!(
+            state.mcp_tokens.resolve(fresh).await.unwrap(),
+            Resolved::Live(_)
+        ));
+
+        let commands: Vec<Value> = std::fs::read_to_string(dir.join("commands.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|row| serde_json::from_str(row).unwrap())
+            .collect();
+        assert!(!commands.iter().any(|cmd| cmd["type"] == "prompt"));
+        driver.host.shutdown_all().await;
+        assert!(!driver.session_mcp_connected(id, None).await.unwrap());
+    }
+
     /// A fork of a session that may not hold the shared credential would
     /// lose that mark at the next restart, so it is refused.
     #[tokio::test]
@@ -2364,7 +2485,11 @@ for raw in sys.stdin.buffer:
         reap_once(&driver.host, &driver.live, Duration::ZERO).await;
         for info in [&scoped, &ordinary] {
             assert!(driver.host.get(&info.asid.0).is_none());
-            driver.prepare_selected_session(&info.asid.0).await.unwrap();
+            assert!(!driver
+                .session_mcp_connected(&info.asid.0, None)
+                .await
+                .unwrap());
+            assert!(driver.refresh_session_mcp(&info.asid.0).await.unwrap());
         }
         assert!(driver
             .session_mcp_connected(&scoped.asid.0, None)

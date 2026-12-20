@@ -110,7 +110,7 @@ pub(crate) async fn prepare_session_agent(
     agent: &dyn AgentPort,
     directory: Option<&str>,
 ) -> Result<(), crate::agents::ports::agent::AgentError> {
-    use crate::agents::ports::agent::AgentError;
+    use crate::agents::ports::agent::{AgentError, McpRegistration};
     if !enabled(config) || !agent.adds_mcp_servers() {
         return Err(AgentError::InvalidRequest(
             "Computer tools are unavailable for this agent".into(),
@@ -119,30 +119,12 @@ pub(crate) async fn prepare_session_agent(
     // Serialize mutations within a provider, without letting an unavailable
     // provider stall registration for a different one.
     static CODEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    static DEEPSEEK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     static OTHER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let registering = match agent.kind() {
-        "codex" => &CODEX,
-        "deepseek" => &DEEPSEEK,
-        _ => &OTHER,
-    };
-    let _one = registering.lock().await;
     // DSH, Pi, and ACP agents receive the Muqun MCP server from their launch
     // overlay, child environment, or session `mcpServers` list. There is no
     // supported runtime registration RPC. Never mint a useless token or
     // restart a user's adopted service while preparing a message.
-    if matches!(
-        agent.kind(),
-        "deepseek"
-            | "claude"
-            | "antigravity"
-            | "grok"
-            | "cursor"
-            | "copilot"
-            | "fx"
-            | "qoder"
-            | "pi"
-    ) {
+    if agent.mcp_registration() == McpRegistration::Startup {
         return if agent.mcp_server_connected(SERVER_NAME, directory).await? {
             Ok(())
         } else if agent.kind() == "deepseek" {
@@ -153,7 +135,12 @@ pub(crate) async fn prepare_session_agent(
             ))
         };
     }
-    if agent.kind() == "codex" {
+    let registering = match agent.mcp_registration() {
+        McpRegistration::HostHelper => &CODEX,
+        _ => &OTHER,
+    };
+    let _one = registering.lock().await;
+    if agent.mcp_registration() == McpRegistration::HostHelper {
         let url = super::local_url(&config.listen);
         let server = json!({
             "url": url,
@@ -323,6 +310,26 @@ mod tests {
                 .await
                 .unwrap();
         }
+        assert!(state.mcp_tokens.list().await.unwrap().is_empty());
+        assert_eq!(mcp.lock().unwrap().added, 0);
+    }
+
+    #[tokio::test]
+    async fn startup_registration_is_an_adapter_contract_not_a_provider_allowlist() {
+        let state = test_state("synthetic-admin", Vec::new());
+        let mut agent = FakeAgent::new("new-startup-provider");
+        agent.mcp_registration = crate::agents::ports::agent::McpRegistration::Startup;
+        let mcp = std::sync::Arc::new(std::sync::Mutex::new(FakeMcp::default()));
+        agent.mcp = Some(mcp.clone());
+        assert!(
+            prepare_session_agent(&state.config, state.mcp_tokens.as_ref(), &agent, None)
+                .await
+                .is_err()
+        );
+        mcp.lock().unwrap().connected = true;
+        prepare_session_agent(&state.config, state.mcp_tokens.as_ref(), &agent, None)
+            .await
+            .unwrap();
         assert!(state.mcp_tokens.list().await.unwrap().is_empty());
         assert_eq!(mcp.lock().unwrap().added, 0);
     }

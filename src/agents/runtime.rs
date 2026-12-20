@@ -1362,10 +1362,16 @@ impl AgentRuntime {
         mut found: crate::discovery::AgentPlaneDiscovery,
     ) -> crate::discovery::AgentPlaneDiscovery {
         for agent in &mut found.agents {
-            let supported = self
-                .manager_for_agent(&agent.id)
-                .await
+            let manager = self.manager_for_agent(&agent.id).await;
+            let supported = manager
+                .as_ref()
                 .is_some_and(|manager| manager.agent().adds_mcp_servers());
+            if let Some(manager) = manager {
+                agent.features.extra.insert(
+                    "scopedSessionCredentials".into(),
+                    serde_json::json!(manager.agent().scoped_session_credentials()),
+                );
+            }
             agent
                 .features
                 .extra
@@ -2219,8 +2225,11 @@ async fn settle_agent_tokens(
         std::slice::from_ref(&minted.token_id)
     };
     for id in doomed {
-        if let Err(err) = tokens.revoke(id).await {
-            tracing::warn!("could not revoke an agent MCP token: {err}");
+        match tokens.revoke(id).await {
+            Ok(true) => tracing::info!(token_id = %id, replacement_id = %minted.token_id,
+                started, reason = "runtime_start_settled", "revoked agent MCP credential"),
+            Ok(false) => {}
+            Err(err) => tracing::warn!("could not revoke an agent MCP token: {err}"),
         }
     }
 }
@@ -2870,6 +2879,7 @@ fn acp_features() -> crate::discovery::AgentFeatures {
             // Rules an "always" answer leaves behind are the agent's own.
             ("savedPermissions", false),
             ("computerTools", false),
+            ("scopedSessionCredentials", true),
         ]
         .into_iter()
         .map(|(key, supported)| (key.into(), serde_json::json!(supported)))

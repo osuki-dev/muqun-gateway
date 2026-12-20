@@ -67,6 +67,8 @@ pub(crate) struct CompactAgent {
     pub version: Option<String>,
     pub modes: Vec<String>,
     pub model_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scoped_session_credentials: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,6 +115,11 @@ impl Manifest {
                         }
                     }
                     CompactAgent {
+                        scoped_session_credentials: agent
+                            .features
+                            .extra
+                            .get("scopedSessionCredentials")
+                            .and_then(Value::as_bool),
                         model_count,
                         models,
                         modes: agent.modes.into_iter().map(|mode| mode.id).collect(),
@@ -177,6 +184,12 @@ pub(crate) fn compact_json(full: Value) -> Value {
         .iter()
         .map(|agent| {
             let mut compact = pick(agent, &["id", "kind", "status", "version"]);
+            if let Some(supported) = agent
+                .pointer("/features/scopedSessionCredentials")
+                .and_then(Value::as_bool)
+            {
+                compact["scopedSessionCredentials"] = supported.into();
+            }
             let modes = list(&agent["modes"])
                 .iter()
                 .map(|mode| scalar(&mode["id"]))
