@@ -8,6 +8,9 @@
 //!   assistant started by `exec.run`).
 //! - **Task-bound token**: the immutable task selected by the authenticated
 //!   launch helper, even when a shared daemon has no task-pane ancestry.
+//! - **Run-bound token** (`run_tokens`): its task in the run, while
+//!   `run_tokens::bound_task` holds; the calling session is the one the
+//!   token was recorded as handed to, never guessed.
 //! - **Agent-bound token** (the agent service the gateway runs; every one of
 //!   its sessions shares the token): among the open delegations to that
 //!   agent, the one whose session is running this very call right now -- its
@@ -49,6 +52,7 @@ const SETTLE_STEP: std::time::Duration = std::time::Duration::from_millis(100);
 /// the same tool, as the caller sent them.
 pub(crate) struct Call<'a> {
     pub tool: &'a str,
+    /// String arguments, except `task_ids`, which is the original JSON array.
     pub args: Vec<(&'a str, &'a str)>,
 }
 
@@ -83,7 +87,10 @@ pub(crate) async fn requested(
     }
     let origin = match (&session.binding, &parent) {
         (
-            TokenBinding::Agent { .. } | TokenBinding::Runtime { .. } | TokenBinding::Task { .. },
+            TokenBinding::Agent { .. }
+            | TokenBinding::Runtime { .. }
+            | TokenBinding::Task { .. }
+            | TokenBinding::Run { .. },
             _,
         )
         | (_, Some(_)) => TaskOrigin::Agent,
@@ -133,11 +140,13 @@ async fn bound_parent(
 ) -> Result<Option<TaskId>, crate::tasks::service::TaskError> {
     use crate::tasks::service::TaskError;
     match binding {
-        TokenBinding::Task { task_id } => super::issue::task_authority(state, task_id)
-            .await
-            .map_err(|_| TaskError::LineageUnresolved)?
-            .map(|task| Some(task.id))
-            .ok_or(TaskError::LineageUnresolved),
+        TokenBinding::Task { .. } | TokenBinding::Run { .. } => {
+            super::run_tokens::bound_task(state, binding)
+                .await
+                .map_err(|_| TaskError::LineageUnresolved)?
+                .map(|task| Some(task.id))
+                .ok_or(TaskError::LineageUnresolved)
+        }
         TokenBinding::Pane {
             session_id,
             pane_id,
@@ -186,44 +195,138 @@ pub(crate) async fn caller_session(
                 pane_id: pane_id.clone(),
             })
         }
-        TokenBinding::Agent { agent_id } => agent_id,
-        // Shared runtime calls always return a task handle. Do not guess an
-        // unsolicited notification destination by reading unrelated sessions.
-        TokenBinding::Runtime { .. } => return None,
+        // Notification routing requires the exact running call below, even
+        // for an owner-level runtime credential. Authority remains independent
+        // of this best-effort attribution; a merely busy session is no proof.
+        TokenBinding::Agent { agent_id } | TokenBinding::Runtime { agent_id } => agent_id,
+        // A run session is told where it was recorded as working; its
+        // task's binding may name an earlier attempt's session.
+        TokenBinding::Run { .. } => {
+            let (agent_id, asid) = super::run_tokens::caller_session(state, session).await?;
+            return Some(NoticeTarget::Session { agent_id, asid });
+        }
         TokenBinding::Task { task_id } => {
             let task = super::issue::task_authority(state, task_id).await.ok()??;
-            let TaskBinding::Pane {
-                session_id,
-                pane_id,
-                ..
-            } = task.binding
-            else {
-                return None;
+            return match task.binding {
+                TaskBinding::Pane {
+                    session_id,
+                    pane_id,
+                    ..
+                } => Some(NoticeTarget::Pane {
+                    session_id,
+                    pane_id,
+                }),
+                TaskBinding::AgentSession { agent_id, asid } => {
+                    Some(NoticeTarget::Session { agent_id, asid })
+                }
+                _ => None,
             };
-            return Some(NoticeTarget::Pane {
-                session_id,
-                pane_id,
-            });
         }
     };
     let manager = state.agent_runtime.manager_for_agent(agent_id).await?;
-    let busy = state.tasks.busy_sessions();
-    let probes = busy.iter().map(|asid| async {
-        session_items(&manager, asid)
-            .await
-            .iter()
-            .any(|item| runs(item, call))
-    });
-    let running = join_all(probes).await;
-    let mut fits = busy
+    // Restored provider sessions need not have an in-memory task subscription.
+    // Include their live turns, but attribute only an exact observed tool call.
+    let provider_busy: Vec<String> = manager
+        .sessions()
+        .list_sessions(&crate::agents::domain::SessionQuery::default())
+        .await
+        .unwrap_or_default()
         .into_iter()
-        .zip(running)
-        .filter_map(|(asid, running)| running.then_some(asid));
-    match (fits.next(), fits.next()) {
-        (Some(asid), None) => Some(NoticeTarget::Session {
-            agent_id: agent_id.clone(),
-            asid,
-        }),
+        .filter(|info| {
+            !info.deleted && info.status == crate::agents::domain::AgentSessionStatus::Busy
+        })
+        .map(|info| info.asid.0)
+        .collect();
+    for attempt in 0..=SETTLE_TRIES {
+        let mut busy = state.tasks.busy_sessions();
+        for asid in &provider_busy {
+            if !busy.contains(asid) {
+                busy.push(asid.clone());
+            }
+        }
+        let probes = busy.iter().map(|asid| async {
+            session_items(&manager, asid)
+                .await
+                .iter()
+                .any(|item| runs(item, call))
+        });
+        let running = join_all(probes).await;
+        let mut fits = busy
+            .into_iter()
+            .zip(running)
+            .filter_map(|(asid, running)| running.then_some(asid));
+        match (fits.next(), fits.next()) {
+            (Some(asid), None) => {
+                return Some(NoticeTarget::Session {
+                    agent_id: agent_id.clone(),
+                    asid,
+                })
+            }
+            (Some(_), Some(_)) => return None,
+            _ if attempt < SETTLE_TRIES => tokio::time::sleep(SETTLE_STEP).await,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Resolve the calling agent session id (`asid`) when unambiguous, so child
+/// sessions started via `tasks.delegate` can be grouped under their parent
+/// session in the UI even when `TokenBinding::Runtime` is shared across sessions.
+pub(crate) async fn caller_asid(
+    state: &AppState,
+    session: &AssistantSession,
+    call: &Call<'_>,
+) -> Option<String> {
+    if let Some(NoticeTarget::Session { asid, .. }) = caller_session(state, session, call).await {
+        return Some(asid);
+    }
+    let agent_id = match &session.binding {
+        TokenBinding::Run { .. } => {
+            return super::run_tokens::caller_session(state, session)
+                .await
+                .map(|(_, asid)| asid);
+        }
+        TokenBinding::Task { task_id } => {
+            let task = super::issue::task_authority(state, task_id).await.ok()??;
+            return match task.binding {
+                TaskBinding::AgentSession { asid, .. } => Some(asid),
+                _ => None,
+            };
+        }
+        TokenBinding::Agent { agent_id } | TokenBinding::Runtime { agent_id } => agent_id,
+        TokenBinding::Pane { .. } => return None,
+    };
+    let manager = state.agent_runtime.manager_for_agent(agent_id).await?;
+    let busy = state.tasks.busy_sessions();
+    if !busy.is_empty() {
+        let probes = busy.iter().map(|asid| async {
+            session_items(&manager, asid)
+                .await
+                .iter()
+                .any(|item| runs(item, call))
+        });
+        let running = join_all(probes).await;
+        let mut fits = busy
+            .into_iter()
+            .zip(running)
+            .filter_map(|(asid, ok)| ok.then_some(asid));
+        if let (Some(asid), None) = (fits.next(), fits.next()) {
+            return Some(asid);
+        }
+    }
+    // Fallback: if this agent currently has exactly one Busy session, it is
+    // unambiguously the session invoking this MCP call right now.
+    let list = manager
+        .sessions()
+        .list_sessions(&crate::agents::domain::SessionQuery::default())
+        .await
+        .ok()?;
+    let mut busy_sessions = list
+        .into_iter()
+        .filter(|s| !s.deleted && s.status == crate::agents::domain::AgentSessionStatus::Busy);
+    match (busy_sessions.next(), busy_sessions.next()) {
+        (Some(only), None) => Some(only.asid.0),
         _ => None,
     }
 }
@@ -245,15 +348,21 @@ fn runs(item: &TimelineItem, call: &Call<'_>) -> bool {
     };
     part.state == ToolCallStatus::Running
         && names_tool(&name, call.tool)
-        && call
-            .args
-            .iter()
-            .all(|(key, value)| args.get(*key).and_then(|v| v.as_str()) == Some(*value))
+        && call.args.iter().all(|(key, value)| {
+            if *key == "task_ids" {
+                serde_json::from_str::<serde_json::Value>(value)
+                    .ok()
+                    .filter(|expected| expected.is_array())
+                    .is_some_and(|expected| args.get(*key) == Some(&expected))
+            } else {
+                args.get(*key).and_then(|v| v.as_str()) == Some(*value)
+            }
+        })
 }
 
 async fn parent_of(state: &AppState, binding: &TokenBinding, call: &Call<'_>) -> Option<TaskId> {
-    if let TokenBinding::Task { task_id } = binding {
-        return super::issue::task_authority(state, task_id)
+    if let TokenBinding::Task { .. } | TokenBinding::Run { .. } = binding {
+        return super::run_tokens::bound_task(state, binding)
             .await
             .ok()?
             .map(|task| task.id);
@@ -273,7 +382,7 @@ async fn finished_parent(
     call: &Call<'_>,
 ) -> Option<TaskId> {
     let (TokenBinding::Agent { agent_id } | TokenBinding::Runtime { agent_id }) = binding else {
-        return finished_pane_parent(state, binding).await;
+        return None;
     };
     let candidates = state
         .tasks
@@ -295,40 +404,6 @@ async fn finished_parent(
     let manager = state.agent_runtime.manager_for_agent(agent_id).await?;
     manager.sessions().get_session(asid).await.ok()?;
     Some(task.id)
-}
-
-/// A terminal agent can make its first tool call before the pane observer
-/// sees the new turn. Keep that command under the same still-live assignment,
-/// including its peer-origin one-hop restriction, without treating the tool
-/// call itself as evidence that the assignment reopened.
-async fn finished_pane_parent(state: &AppState, binding: &TokenBinding) -> Option<TaskId> {
-    let TokenBinding::Pane {
-        session_id,
-        pane_id,
-    } = binding
-    else {
-        return None;
-    };
-    let tasks = state
-        .tasks
-        .open_tasks(TaskFilter {
-            pane: Some((session_id.clone(), pane_id.clone())),
-            limit: 1,
-            ..Default::default()
-        })
-        .await
-        .ok()?;
-    let task = tasks.first()?;
-    if task.kind != TaskKind::Delegation
-        || !matches!(
-            task.state,
-            crate::tasks::domain::TaskState::Done | crate::tasks::domain::TaskState::Failed
-        )
-        || !crate::tasks::pane_agent::same_live_job(task).await
-    {
-        return None;
-    }
-    Some(task.id.clone())
 }
 
 /// The open delegation `session` works on, for `tasks.complete` (`call`):
@@ -365,8 +440,8 @@ pub(crate) async fn own_task(
 
 /// The open tasks `binding` could be calling from (see the module docs).
 async fn fitting(state: &AppState, binding: &TokenBinding, call: &Call<'_>) -> Vec<Task> {
-    if let TokenBinding::Task { task_id } = binding {
-        return super::issue::task_authority(state, task_id)
+    if let TokenBinding::Task { .. } | TokenBinding::Run { .. } = binding {
+        return super::run_tokens::bound_task(state, binding)
             .await
             .ok()
             .flatten()
@@ -386,7 +461,9 @@ async fn fitting(state: &AppState, binding: &TokenBinding, call: &Call<'_>) -> V
             agent_id: Some(agent_id.clone()),
             ..open(MAX_CANDIDATES)
         },
-        TokenBinding::Task { .. } => unreachable!("task authority resolved above"),
+        TokenBinding::Task { .. } | TokenBinding::Run { .. } => {
+            unreachable!("task authority resolved above")
+        }
     };
     let candidates = match state.tasks.open_tasks(filter).await {
         Ok(tasks) => tasks,
@@ -396,7 +473,9 @@ async fn fitting(state: &AppState, binding: &TokenBinding, call: &Call<'_>) -> V
         }
     };
     match binding {
-        TokenBinding::Pane { .. } | TokenBinding::Task { .. } => candidates,
+        TokenBinding::Pane { .. } | TokenBinding::Task { .. } | TokenBinding::Run { .. } => {
+            candidates
+        }
         TokenBinding::Agent { agent_id } | TokenBinding::Runtime { agent_id } => {
             calling(state, agent_id, candidates, call).await
         }
@@ -560,7 +639,34 @@ mod tests {
             attachments: None,
             image_assets: None,
             generation: None,
+            origin: None,
         }]
+    }
+
+    #[test]
+    fn batch_wait_attribution_matches_the_original_array() {
+        let items = calling(
+            "muqun_tasks_wait",
+            "running",
+            json!({"task_ids": ["t1", "t2"]}),
+        );
+        for (ids, expected) in [
+            (r#"["t1", "t2"]"#, true),
+            (r#"["t1", "t3"]"#, false),
+            (r#"["t1"]"#, false),
+            (r#""t1""#, false),
+        ] {
+            assert_eq!(
+                runs(
+                    &items[0],
+                    &Call {
+                        tool: "tasks.wait",
+                        args: vec![("task_ids", ids)],
+                    }
+                ),
+                expected
+            );
+        }
     }
 
     fn agent_token() -> AssistantSession {
@@ -798,7 +904,104 @@ mod tests {
                 asid: "ses_parent".into(),
             });
             assert_eq!(told, expected, "{name}");
+            let mut runtime = agent_token();
+            runtime.binding = TokenBinding::Runtime {
+                agent_id: "opencode".into(),
+            };
+            assert_eq!(
+                caller_session(&state, &runtime, &call).await,
+                expected,
+                "runtime notifications require the same exact call evidence: {name}"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn restored_busy_sessions_are_attributed_by_exact_call_without_a_task_subscription() {
+        let state = test_state("admin", Vec::new());
+        let mut agent = FakeAgent::new("opencode");
+        for asid in ["ses_parent", "ses_other"] {
+            let mut info = fake_session(asid, 1);
+            info.status = crate::agents::domain::AgentSessionStatus::Busy;
+            agent.sessions.push(info);
+        }
+        agent.session_timelines.insert(
+            "ses_parent".into(),
+            calling(
+                "muqun_tasks_delegate",
+                "running",
+                json!({"goal": "new work"}),
+            ),
+        );
+        agent.session_timelines.insert(
+            "ses_other".into(),
+            calling(
+                "muqun_tasks_delegate",
+                "running",
+                json!({"goal": "other work"}),
+            ),
+        );
+        state.agent_runtime.attach_for_test(agent.manager()).await;
+        assert!(state.tasks.busy_sessions().is_empty());
+        let token = agent_token();
+        assert_eq!(
+            caller_asid(&state, &token, &delegate("new work"))
+                .await
+                .as_deref(),
+            Some("ses_parent")
+        );
+        assert!(caller_asid(&state, &token, &delegate("unknown work"))
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn notification_waits_for_the_calling_turn_event() {
+        let state = state_with(&[(
+            "ses_parent",
+            calling(
+                "muqun_exec_run",
+                "running",
+                json!({"command": "sleep 40", "cwd": "/w"}),
+            ),
+        )])
+        .await;
+        let report = async {
+            tokio::time::sleep(SETTLE_STEP).await;
+            state
+                .tasks
+                .follow(
+                    &state,
+                    &crate::agents::domain::AgentDomainEvent::StatusChanged {
+                        asid: AgentSessionId("ses_parent".into()),
+                        status: crate::agents::domain::AgentSessionStatus::Busy,
+                        error: None,
+                        seq: 1,
+                    },
+                )
+                .await;
+        };
+        let mut token = agent_token();
+        token.binding = TokenBinding::Runtime {
+            agent_id: "opencode".into(),
+        };
+        let call = run("sleep 40", "/w");
+        let (target, ()) = tokio::join!(caller_session(&state, &token, &call), report);
+        assert_eq!(
+            target,
+            Some(NoticeTarget::Session {
+                agent_id: "opencode".into(),
+                asid: "ses_parent".into(),
+            })
+        );
+        assert_eq!(
+            caller_asid(&state, &token, &call).await.as_deref(),
+            Some("ses_parent")
+        );
+        assert_eq!(
+            caller_session(&state, &token, &run("unrelated", "/w")).await,
+            None
+        );
     }
 
     #[tokio::test]
@@ -1065,8 +1268,11 @@ mod tests {
     fn a_host_s_prefixed_tool_name_still_names_the_tool() {
         for name in [
             "tasks.delegate",
+            "tasks_delegate",
             "muqun_tasks_delegate",
+            "mcp_muqun_tasks_delegate",
             "mcp__muqun__tasks.delegate",
+            "mcp__muqun__tasks_delegate",
             "muqun.tasks.delegate",
         ] {
             assert!(names_tool(name, "tasks.delegate"), "{name}");
@@ -1074,5 +1280,6 @@ mod tests {
         assert!(!names_tool("muqun_tasks_wait", "tasks.delegate"));
         assert!(!names_tool("muqun_mytasks_delegate_x", "tasks.delegate"));
         assert!(names_tool("muqun_exec_run", "exec.run"));
+        assert!(names_tool("mcp_muqun_exec_run", "exec.run"));
     }
 }

@@ -41,8 +41,31 @@ pub enum AcpRetirement {
     NotIdle,
 }
 
+/// A request that got no result: the Gateway's own sentence for it, and the
+/// agent's JSON-RPC `error` when the agent refused it. The error is read by
+/// the adapter for typed signals only: it is never shown, logged or printed
+/// (`Debug` shows the sentence alone).
+pub struct Rejected {
+    pub text: String,
+    pub error: Option<Value>,
+}
+
+impl std::fmt::Debug for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Rejected")
+            .field("text", &self.text)
+            .finish()
+    }
+}
+
+impl From<String> for Rejected {
+    fn from(text: String) -> Self {
+        Self { text, error: None }
+    }
+}
+
 struct Reply {
-    sender: oneshot::Sender<Result<Value, String>>,
+    sender: oneshot::Sender<Result<Value, Rejected>>,
     arm_work_guard: bool,
 }
 
@@ -50,6 +73,7 @@ struct State {
     provider: &'static str,
     process_id: Option<u32>,
     safe_error_message: SafeErrorMessage,
+    on_rpc_error: Option<RpcErrorHook>,
     pending: Mutex<HashMap<u64, Reply>>,
     server_requests: Mutex<HashMap<String, usize>>,
     next_id: AtomicU64,
@@ -71,6 +95,7 @@ fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 pub(crate) type SafeErrorMessage = fn(&Value) -> Option<&'static str>;
+pub(crate) type RpcErrorHook = Arc<dyn Fn(&Value) + Send + Sync>;
 
 fn no_safe_error_message(_: &Value) -> Option<&'static str> {
     None
@@ -97,7 +122,7 @@ impl State {
         }
         self.cancel.cancel();
         for (_, reply) in pending.drain() {
-            let _ = reply.sender.send(Err(self.disconnected()));
+            let _ = reply.sender.send(Err(self.disconnected().into()));
         }
         locked(&self.server_requests).clear();
         let _ = self.events.send(AcpEvent::Disconnected {
@@ -153,7 +178,7 @@ pub struct AcpClient {
 pub struct AcpRequest {
     state: Arc<State>,
     id: u64,
-    reply: Option<oneshot::Receiver<Result<Value, String>>>,
+    reply: Option<oneshot::Receiver<Result<Value, Rejected>>>,
 }
 
 impl AcpRequest {
@@ -164,17 +189,17 @@ impl AcpRequest {
     /// A prompt's turn lasts as long as the agent works: it ends with the
     /// agent's answer, a cancel or the process exiting, never with a timeout
     /// that would kill the agent in the middle of a long turn.
-    pub async fn wait_for_turn(mut self) -> Result<Value, String> {
+    pub async fn wait_for_turn(mut self) -> Result<Value, Rejected> {
         let reply = self.reply.take().expect("request waited once");
         reply
             .await
-            .unwrap_or_else(|_| Err(self.state.disconnected()))
+            .unwrap_or_else(|_| Err(self.state.disconnected().into()))
     }
 
     pub async fn wait_with_timeout(mut self, timeout: Duration) -> Result<Value, String> {
         let reply = self.reply.take().expect("request waited once");
         match tokio::time::timeout(timeout, reply).await {
-            Ok(Ok(result)) => result,
+            Ok(Ok(result)) => result.map_err(|rejected| rejected.text),
             Ok(Err(_)) => Err(self.state.disconnected()),
             Err(_) => {
                 self.state.stop("request_timeout");
@@ -226,6 +251,27 @@ impl AcpClient {
         provider: &'static str,
         safe_error_message: SafeErrorMessage,
     ) -> Result<Arc<Self>, String> {
+        Self::spawn_with_env_and_error_hook(
+            binary,
+            args,
+            env,
+            cwd,
+            provider,
+            safe_error_message,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn spawn_with_env_and_error_hook(
+        binary: &str,
+        args: &[&str],
+        env: &[(String, String)],
+        cwd: &str,
+        provider: &'static str,
+        safe_error_message: SafeErrorMessage,
+        on_rpc_error: Option<RpcErrorHook>,
+    ) -> Result<Arc<Self>, String> {
         if !std::path::Path::new(cwd).is_absolute() {
             return Err(format!(
                 "{provider} ACP requires an absolute working directory"
@@ -234,13 +280,22 @@ impl AcpClient {
         let mut command = Command::new(binary);
         command.args(args).current_dir(cwd);
         command.envs(env.iter().map(|(name, value)| (name, value)));
-        Self::spawn_command(command, provider, safe_error_message)
+        Self::spawn_command_with_error_hook(command, provider, safe_error_message, on_rpc_error)
     }
 
     fn spawn_command(
+        command: Command,
+        provider: &'static str,
+        safe_error_message: SafeErrorMessage,
+    ) -> Result<Arc<Self>, String> {
+        Self::spawn_command_with_error_hook(command, provider, safe_error_message, None)
+    }
+
+    fn spawn_command_with_error_hook(
         mut command: Command,
         provider: &'static str,
         safe_error_message: SafeErrorMessage,
+        on_rpc_error: Option<RpcErrorHook>,
     ) -> Result<Arc<Self>, String> {
         use std::process::Stdio;
         command
@@ -255,6 +310,7 @@ impl AcpClient {
             .map_err(|_| format!("Could not start {provider} ACP"))?;
         #[cfg(unix)]
         let process_group = child.id().and_then(|pid| i32::try_from(pid).ok());
+        let recorded = crate::platform::helpers::Recorded::new(child.id());
         let mut stdin = child
             .stdin
             .take()
@@ -272,6 +328,7 @@ impl AcpClient {
             provider,
             process_id: child.id(),
             safe_error_message,
+            on_rpc_error,
             pending: Mutex::new(HashMap::new()),
             server_requests: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
@@ -383,6 +440,8 @@ impl AcpClient {
 
         let lifecycle = state.clone();
         tokio::spawn(async move {
+            // Recorded until this task has killed and reaped the group.
+            let _recorded = recorded;
             #[cfg(unix)]
             if let Some(group) = process_group {
                 let (still_owned, exit_observed) = tokio::select! {
@@ -455,6 +514,10 @@ impl AcpClient {
 
     pub fn is_running(&self) -> bool {
         !self.state.exited.is_cancelled()
+    }
+
+    pub fn has_pending_server_requests(&self) -> bool {
+        !locked(&self.state.server_requests).is_empty()
     }
 
     /// Initial native load replay is history, not work owned by this child.
@@ -651,8 +714,14 @@ impl AcpClient {
         ))
     }
 
-    pub async fn shutdown(&self) {
+    /// Stop admitting work immediately, including from a cancelled caller's
+    /// drop guard. The process owner still reaps the child asynchronously.
+    pub(super) fn request_shutdown(&self) {
         self.state.stop(LOCAL_SHUTDOWN);
+    }
+
+    pub async fn shutdown(&self) {
+        self.request_shutdown();
         let _ = tokio::time::timeout(WRITE_TIMEOUT, self.state.exited.cancelled()).await;
     }
 }
@@ -861,7 +930,12 @@ async fn dispatch(
                 return Err(state.disconnected());
             };
             // Form questions reach only clients that advertised them.
-            if !matches!(method, "session/request_permission" | "elicitation/create") {
+            // `cursor/update_todos` is Cursor's checklist extension (request or
+            // notification); the session layer answers and projects it.
+            if !matches!(
+                method,
+                "session/request_permission" | "elicitation/create" | "cursor/update_todos"
+            ) {
                 return send_packet(state, outgoing, json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not supported by Muqun Gateway"}})).await;
             }
             {
@@ -902,7 +976,13 @@ async fn dispatch(
         let result = match (value.get("result"), value.get("error")) {
             (Some(result), None) => Ok(result.clone()),
             (None, Some(error)) if error.get("code").and_then(Value::as_i64).is_some() => {
-                Err(rpc_error(state, error))
+                if let Some(ref hook) = state.on_rpc_error {
+                    hook(error);
+                }
+                Err(Rejected {
+                    text: rpc_error(state, error),
+                    error: Some(error.clone()),
+                })
             }
             _ => {
                 state.stop("invalid_jsonrpc_response");
@@ -1381,6 +1461,33 @@ mod tests {
         let error = client.request("initialize", json!({})).await.unwrap_err();
         assert!(error.starts_with("FX ACP request rejected (code -32000)"));
         assert!(!error.contains("secret"));
+        client.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_turn_carries_the_agents_typed_error_beside_the_redacted_sentence() {
+        let client = fake(
+            r#"
+            IFS= read -r request
+            printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"secret-native-token","data":{"errorKind":"rate_limit"}}}'
+            IFS= read -r hold
+        "#,
+        );
+        let request = client
+            .start_request("session/prompt", json!({}))
+            .await
+            .unwrap();
+        let rejected = request.wait_for_turn().await.unwrap_err();
+        assert!(rejected
+            .text
+            .starts_with("FX ACP request rejected (code -32603)"));
+        assert!(!rejected.text.contains("secret"));
+        assert_eq!(
+            rejected.error.as_ref().unwrap()["data"]["errorKind"],
+            "rate_limit"
+        );
+        assert!(!format!("{rejected:?}").contains("secret"));
         client.shutdown().await;
     }
 

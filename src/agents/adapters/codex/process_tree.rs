@@ -408,7 +408,7 @@ mod tests {
         let mut unreadable = 0;
         for _ in 0..60 {
             let mut child = std::process::Command::new("/bin/sh")
-                .args(["-c", "exec /bin/sleep 0.05"])
+                .args(["-c", "exec /bin/sleep 5"])
                 .spawn()
                 .unwrap();
             let pid = child.id();
@@ -416,6 +416,7 @@ mod tests {
             while std::time::Instant::now() < end {
                 unreadable += usize::from(identity(pid).is_none());
             }
+            let _ = child.kill();
             child.wait().unwrap();
         }
         assert_eq!(unreadable, 0, "identity() lost a live process mid-exec");

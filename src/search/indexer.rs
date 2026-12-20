@@ -47,7 +47,11 @@ pub(crate) fn spawn(state: AppState) {
         use tokio::sync::broadcast::error::RecvError;
         loop {
             match events.recv().await {
-                Ok(event) => observe(&listener.search, &event),
+                Ok(event) => {
+                    if !listener.agent_runtime.is_ephemeral_session(&event.asid().0) {
+                        observe(&listener.search, &event);
+                    }
+                }
                 // Missed events are what the next catch-up pass is for.
                 Err(RecvError::Lagged(_)) => continue,
                 Err(RecvError::Closed) => break,
@@ -205,10 +209,13 @@ impl Worker {
             .store(total - pending.len(), Ordering::Relaxed);
         pending.sort_by_key(|p| std::cmp::Reverse(p.2.updated_ms));
         let count = pending.len();
-        for (source, agent, meta, stamp) in pending {
+        for (idx, (source, agent, meta, stamp)) in pending.into_iter().enumerate() {
             self.index(source, &agent, meta, Some(&stamp)).await;
             progress.done.fetch_add(1, Ordering::Relaxed);
             self.flush().await;
+            if (idx + 1) % 8 == 0 {
+                crate::platform::server::trim_allocator();
+            }
         }
         if count > 0 {
             // A transcript read is a burst of allocation; give it back.

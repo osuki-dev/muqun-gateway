@@ -244,19 +244,58 @@ mod tests {
         }
         let too_many = vec![image.to_string_lossy().into_owned(); 17];
         assert!(upload_parts("prompt", &too_many, &uploads, caps).is_err());
-        let oversize = uploads.join("oversize.png");
-        let mut bytes = png();
-        bytes.resize(4 * 1024 * 1024, 0);
-        std::fs::write(&oversize, bytes).unwrap();
-        assert!(upload_parts(
+        let large_image = uploads.join("large.png");
+        std::fs::write(&large_image, png()).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&large_image)
+            .unwrap()
+            .set_len(6 * 1024 * 1024)
+            .unwrap();
+        let mixed_large = upload_parts(
             "prompt",
             &[
                 image.to_string_lossy().into_owned(),
-                oversize.to_string_lossy().into_owned()
+                large_image.to_string_lossy().into_owned(),
             ],
             &uploads,
-            caps
+            caps,
         )
-        .is_err());
+        .unwrap();
+        let cmd = PiPrompt::from_parts(mixed_large)
+            .command("prompt", None)
+            .unwrap();
+        assert_eq!(cmd["images"].as_array().unwrap().len(), 1);
+        assert!(cmd["message"]
+            .as_str()
+            .unwrap()
+            .contains(large_image.to_str().unwrap()));
+
+        let oversize = uploads.join("oversize.png");
+        std::fs::write(&oversize, png()).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&oversize)
+            .unwrap()
+            .set_len(crate::platform::uploads::MAX_VIDEO_UPLOAD_BYTES as u64 + 1)
+            .unwrap();
+        let prepared = upload_parts(
+            "prompt",
+            &[
+                image.to_string_lossy().into_owned(),
+                oversize.to_string_lossy().into_owned(),
+            ],
+            &uploads,
+            caps,
+        )
+        .unwrap();
+        let cmd = PiPrompt::from_parts(prepared)
+            .command("prompt", None)
+            .unwrap();
+        assert_eq!(cmd["images"].as_array().unwrap().len(), 1);
+        assert!(cmd["message"]
+            .as_str()
+            .unwrap()
+            .contains(oversize.to_str().unwrap()));
     }
 }

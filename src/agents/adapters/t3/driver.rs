@@ -417,6 +417,7 @@ impl AgentPort for T3Driver {
                         fork: None,
                         time_idle: None,
                         time_viewed: None,
+                        prompt_suggestion: None,
                         deleted: false,
                         updated_ms: std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
@@ -915,7 +916,13 @@ mod tests {
                     mirror,
                 );
             let window = service
-                .history_window(&crate::agents::domain::AgentSessionId(id), None, true)
+                .history_window(
+                    &crate::agents::domain::AgentSessionId(id),
+                    None,
+                    true,
+                    100,
+                    None,
+                )
                 .await
                 .expect("selected child full history window");
             eprintln!("selected window rows: {}", window.snapshot.timeline.len());

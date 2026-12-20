@@ -81,6 +81,8 @@ pub struct DeepseekDriver {
     cursors: std::sync::Mutex<HistoryCursors>,
     skills_available: AtomicBool,
     commands_available: AtomicBool,
+    #[cfg(test)]
+    balance_override: Option<(String, String)>,
 }
 
 impl DeepseekDriver {
@@ -91,6 +93,8 @@ impl DeepseekDriver {
             cursors: std::sync::Mutex::new(HistoryCursors::default()),
             skills_available: AtomicBool::new(false),
             commands_available: AtomicBool::new(false),
+            #[cfg(test)]
+            balance_override: None,
         }
     }
 
@@ -106,6 +110,7 @@ impl DeepseekDriver {
             cursors: std::sync::Mutex::new(HistoryCursors::default()),
             skills_available: AtomicBool::new(false),
             commands_available: AtomicBool::new(false),
+            balance_override: None,
         }
     }
 
@@ -305,6 +310,15 @@ impl AgentPort for DeepseekDriver {
     fn adds_mcp_servers(&self) -> bool {
         true
     }
+    fn mcp_registration(&self) -> crate::agents::ports::agent::McpRegistration {
+        crate::agents::ports::agent::McpRegistration::Startup
+    }
+
+    /// It takes MCP servers at runtime but keeps no per-session
+    /// instruction, so a task's sentence never waits for one.
+    fn takes_session_instructions(&self) -> bool {
+        false
+    }
 
     fn mcp_server_connected<'a>(
         &'a self,
@@ -324,7 +338,21 @@ impl AgentPort for DeepseekDriver {
     }
 
     fn kind(&self) -> &'static str {
-        "deepseek"
+        super::KIND
+    }
+
+    fn account_limits(
+        &self,
+    ) -> AgentFuture<'_, crate::agents::domain::account_limits::AccountLimits> {
+        #[cfg(test)]
+        if let Some((ref url, ref key)) = self.balance_override {
+            let url = url.clone();
+            let key = key.clone();
+            return Box::pin(async move {
+                Ok(super::account_limits::read_account_limits(Some((&url, &key))).await)
+            });
+        }
+        Box::pin(async { Ok(super::account_limits::read_account_limits(None).await) })
     }
 
     fn probe(&self) -> AgentFuture<'_, bool> {
@@ -398,6 +426,7 @@ impl AgentPort for DeepseekDriver {
             if let Some(limit) = query.limit {
                 sessions.truncate(limit);
             }
+            super::child_usage::roll_up(&raw_sessions, &mut sessions).await;
             Ok(sessions)
         })
     }
@@ -455,6 +484,7 @@ impl AgentPort for DeepseekDriver {
                 fork: None,
                 time_idle: None,
                 time_viewed: None,
+                prompt_suggestion: None,
                 deleted: false,
                 updated_ms: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -470,10 +500,11 @@ impl AgentPort for DeepseekDriver {
             // authoritative inventory can establish ownership across agents.
             let summaries = self.client.list_sessions(&SessionQuery::default()).await?;
             let mut summary = summaries
-                .into_iter()
+                .iter()
                 .find(|item| {
                     item.get("sessionId").and_then(serde_json::Value::as_str) == Some(session_id)
                 })
+                .cloned()
                 .ok_or_else(|| AgentError::SessionNotFound(session_id.to_string()))?;
             match self.client.get_projections(session_id).await {
                 Ok(projections) => summary["projections"] = projections,
@@ -482,8 +513,10 @@ impl AgentPort for DeepseekDriver {
                     tracing::debug!(target: "deepseek", "projections failed; using session summary: {e}");
                 }
             }
-            mapper::map_session(&summary)
-                .ok_or_else(|| AgentError::Protocol("session summary is unreadable".to_string()))
+            let mut info = mapper::map_session(&summary)
+                .ok_or_else(|| AgentError::Protocol("session summary is unreadable".to_string()))?;
+            super::child_usage::roll_up(&summaries, std::slice::from_mut(&mut info)).await;
+            Ok(info)
         })
     }
 
@@ -850,6 +883,7 @@ impl AgentPort for DeepseekDriver {
                 fork: None,
                 time_idle: None,
                 time_viewed: None,
+                prompt_suggestion: None,
                 deleted: false,
                 updated_ms: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -1401,6 +1435,7 @@ mod tests {
             cursors: std::sync::Mutex::new(HistoryCursors::default()),
             skills_available: AtomicBool::new(false),
             commands_available: AtomicBool::new(false),
+            balance_override: None,
         };
         let seq_of = |item: &TimelineItem| item.seq;
         // A limit the message count never reaches: the bytes end the walk.

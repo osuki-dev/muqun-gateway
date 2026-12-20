@@ -160,7 +160,7 @@ pub(crate) async fn local(
             })
             .await;
         if read {
-            let Ok(list) = state.tasks.list_for(None, None, MAX_TASKS).await else {
+            let Ok(list) = state.tasks.list_home(MAX_TASKS).await else {
                 return;
             };
             tasks = list
@@ -196,13 +196,20 @@ pub(crate) async fn local(
             _ = refresh.tick() => { read = true; },
             event = events.recv() => match event {
                 Ok(TaskDomainEvent::Updated { task, .. }) => {
+                    // Leaving a running state removes a row and uncovers an older one.
+                    // Requery the authoritative projection rather than applying
+                    // the page limit to an already truncated history snapshot.
+                    if !matches!(task.state, crate::tasks::domain::TaskState::Queued | crate::tasks::domain::TaskState::Dispatching | crate::tasks::domain::TaskState::Working) {
+                        read = true;
+                        continue;
+                    }
                     let next = Summary::from(*task);
                     if tasks.get(&next.task_id).is_none_or(|old| old.updated_ms <= next.updated_ms) {
                         tasks.insert(next.task_id.clone(), next);
                         trim(&mut tasks);
                     }
                 }
-                Ok(TaskDomainEvent::Deleted { task_id, .. }) => { tasks.remove(&task_id); }
+                Ok(TaskDomainEvent::Deleted { .. }) => { read = true; }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => { snapshot = true; read = true; },
                 Err(_) => return,
             }

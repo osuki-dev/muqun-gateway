@@ -5,18 +5,35 @@ use serde::{Deserialize, Serialize};
 
 use super::{MemoryMirror, SessionState};
 use crate::agents::{
-    domain::{AgentSessionId, TimelineItem},
+    domain::{
+        count_visible_blocks, slice_wire_bytes, take_newest_blocks, AgentSessionId, TimelineItem,
+    },
     ports::{agent::AgentError, mirror::AgentSessionSnapshot},
 };
 
-const WINDOW_ROWS: usize = 100;
-const PAGE_ROWS: usize = 80;
+/// Default visible timeline blocks served by `GET .../timeline/window`.
+pub(crate) const WINDOW_ROWS: usize = 100;
+/// Maximum `limit` (visible blocks) accepted by `GET .../timeline/window`.
+pub(crate) const MAX_WINDOW_LIMIT: usize = 500;
+/// Hard ceiling on raw `TimelineItem`s returned in one initial window so a
+/// multi-thousand-call tool loop stays strictly bounded on the wire.
+pub(crate) const MAX_WINDOW_RAW_ROWS: usize = 800;
+/// Target visible timeline blocks served per `POST .../timeline/page`.
+pub(crate) const PAGE_ROWS: usize = 80;
+/// Hard ceiling on raw `TimelineItem`s returned in one older history page.
+pub(crate) const MAX_PAGE_RAW_ROWS: usize = 600;
 
 #[derive(Serialize)]
 pub(crate) struct HistoryWindow {
     #[serde(flatten)]
     pub snapshot: AgentSessionSnapshot,
     pub history_cursor: Option<String>,
+    #[serde(skip)]
+    pub unchanged: bool,
+    /// Omit `history_cursor` from JSON when serving an uninitialized preview tail
+    /// so clients do not mistake a partial cold preview for an exhausted history.
+    #[serde(skip)]
+    pub omit_cursor: bool,
 }
 
 #[derive(Serialize)]
@@ -33,21 +50,32 @@ struct Cursor {
     epoch: String,
     generation: u64,
     anchor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_revision: Option<u64>,
 }
 
 impl SessionState {
     fn cursor(&self, item: &TimelineItem) -> String {
+        self.encode_cursor(item, None)
+    }
+
+    fn encode_cursor(&self, item: &TimelineItem, snapshot_revision: Option<u64>) -> String {
+        self.encode_cursor_id(&item.id, snapshot_revision)
+    }
+
+    fn encode_cursor_id(&self, anchor_id: &str, snapshot_revision: Option<u64>) -> String {
         let cursor = Cursor {
             session: self.info.asid.0.clone(),
             epoch: self.history_epoch.clone(),
             generation: self.history_removal_generation,
-            anchor: item.id.clone(),
+            anchor: anchor_id.to_owned(),
+            snapshot_revision,
         };
         // This concrete struct contains only strings and an integer.
         URL_SAFE_NO_PAD.encode(serde_json::to_vec(&cursor).expect("history cursor is serializable"))
     }
 
-    fn anchor(&self, encoded: &str) -> Result<&TimelineItem, AgentError> {
+    fn decode_cursor(&self, encoded: &str) -> Result<Cursor, AgentError> {
         if encoded.len() > 4096 {
             return Err(AgentError::HistoryCursorLost);
         }
@@ -62,6 +90,10 @@ impl SessionState {
         {
             return Err(AgentError::HistoryCursorLost);
         }
+        Ok(cursor)
+    }
+
+    fn anchor(&self, cursor: &Cursor) -> Result<&TimelineItem, AgentError> {
         self.timeline
             .get(&cursor.anchor)
             .or_else(|| {
@@ -78,10 +110,16 @@ impl MemoryMirror {
         &self,
         asid: &AgentSessionId,
         cursor: Option<&str>,
+        limit: usize,
+        if_seq: Option<u64>,
     ) -> Result<HistoryWindow, AgentError> {
         let sessions = self.sessions.read().await;
         let state = sessions.get(asid).ok_or(AgentError::HistoryCursorLost)?;
-        let rows: Vec<_> = match cursor {
+        let decoded = cursor.map(|value| state.decode_cursor(value)).transpose()?;
+        // Older-page backfills may change rows without a public event sequence.
+        let unchanged = if_seq == Some(state.current_seq)
+            && decoded.as_ref().and_then(|c| c.snapshot_revision) == Some(state.snapshot_state_seq);
+        let rows: Vec<_> = match decoded.as_ref() {
             Some(cursor) => {
                 let anchor = state.anchor(cursor)?;
                 // A retained frontier permits paging, but cannot reconstruct a
@@ -89,16 +127,23 @@ impl MemoryMirror {
                 if !state.timeline.contains_key(&anchor.id) {
                     return Err(AgentError::HistoryCursorLost);
                 }
-                state.timeline.from(anchor).collect()
+                if unchanged {
+                    Vec::new()
+                } else {
+                    state.timeline.from(anchor).collect()
+                }
             }
-            None => {
-                let mut rows: Vec<_> = state.timeline.ordered().rev().take(WINDOW_ROWS).collect();
-                rows.reverse();
-                rows
-            }
+            None => take_newest_blocks(state.timeline.ordered().rev(), limit, MAX_WINDOW_RAW_ROWS),
         };
         Ok(HistoryWindow {
-            history_cursor: rows.first().map(|row| state.cursor(row)),
+            unchanged,
+            omit_cursor: false,
+            history_cursor: if unchanged {
+                cursor.map(str::to_owned)
+            } else {
+                rows.first()
+                    .map(|row| state.encode_cursor(row, Some(state.snapshot_state_seq)))
+            },
             snapshot: AgentSessionSnapshot {
                 info: state.info.clone(),
                 timeline: rows.iter().map(|row| (*row).clone()).collect(),
@@ -117,11 +162,8 @@ impl MemoryMirror {
         cursor: &str,
     ) -> Result<TimelineItem, AgentError> {
         let sessions = self.sessions.read().await;
-        Ok(sessions
-            .get(asid)
-            .ok_or(AgentError::HistoryCursorLost)?
-            .anchor(cursor)?
-            .clone())
+        let state = sessions.get(asid).ok_or(AgentError::HistoryCursorLost)?;
+        Ok(state.anchor(&state.decode_cursor(cursor)?)?.clone())
     }
 
     /// A provider may backfill a newly discovered row on either side of the
@@ -138,7 +180,7 @@ impl MemoryMirror {
     ) -> Result<HistoryPage, AgentError> {
         let sessions = self.sessions.read().await;
         let state = sessions.get(asid).ok_or(AgentError::HistoryCursorLost)?;
-        if state.cursor(boundary) != cursor {
+        if state.decode_cursor(cursor)?.anchor != boundary.id {
             return Err(AgentError::HistoryCursorLost);
         }
         let boundary = state.timeline.get(&boundary.id).unwrap_or(boundary);
@@ -169,25 +211,23 @@ impl MemoryMirror {
         let state = sessions.get(asid).ok_or(AgentError::HistoryCursorLost)?;
         // A fetch can advance the retained frontier. Check the epoch/removal
         // boundary against a token for the old row without requiring retention.
-        if state.cursor(boundary) != cursor {
+        if state.decode_cursor(cursor)?.anchor != boundary.id {
             return Err(AgentError::HistoryCursorLost);
         }
         let boundary = state.timeline.get(&boundary.id).unwrap_or(boundary);
-        let mut rows: Vec<_> = state
-            .timeline
-            .before(boundary)
-            .rev()
-            .take(PAGE_ROWS)
-            .collect();
-        rows.reverse();
+        let mut rows = take_newest_blocks(
+            state.timeline.before(boundary).rev(),
+            PAGE_ROWS,
+            MAX_PAGE_RAW_ROWS,
+        );
         if !fetched.is_empty() {
             rows.extend(fetched.iter().filter(|row| {
                 !state.timeline.contains_key(&row.id) && row.sort_key() < boundary.sort_key()
             }));
             // Only the bounded page and any uncached provider rows participate.
             rows.sort_unstable_by_key(|row| row.sort_key());
+            rows = take_newest_blocks(rows.iter().copied().rev(), PAGE_ROWS, MAX_PAGE_RAW_ROWS);
         }
-        let rows = &rows[rows.len().saturating_sub(PAGE_ROWS)..];
         Ok(HistoryPage {
             history_cursor: rows
                 .first()
@@ -196,6 +236,319 @@ impl MemoryMirror {
             exhausted: exhausted && rows.is_empty(),
             items: rows.iter().map(|row| (*row).clone()).collect(),
         })
+    }
+
+    /// `(raw_items, visible_blocks, total_wire_bytes)` diagnostics so
+    /// `SessionService` can detect when a raw provider batch collapsed into a
+    /// handful of folded tool-call rows and fetch another bounded chunk.
+    pub(crate) async fn retained_density(
+        &self,
+        asid: &AgentSessionId,
+    ) -> Option<(usize, usize, usize)> {
+        let sessions = self.sessions.read().await;
+        let state = sessions.get(asid)?;
+        let raw_len = state.timeline.len();
+        let visible = count_visible_blocks(state.timeline.ordered());
+        let bytes = slice_wire_bytes(state.timeline.ordered());
+        Some((raw_len, visible, bytes))
+    }
+
+    /// Whether `cursor`'s oldest page item already sits at the very start of
+    /// retained mirror history (meaning no older cached rows remain above it).
+    pub(crate) async fn page_reaches_oldest_retained(
+        &self,
+        asid: &AgentSessionId,
+        oldest_page_item_id: &str,
+    ) -> bool {
+        let sessions = self.sessions.read().await;
+        let Some(state) = sessions.get(asid) else {
+            return true;
+        };
+        let reached = state
+            .timeline
+            .ordered()
+            .next()
+            .is_none_or(|first| first.id == oldest_page_item_id);
+        reached
+    }
+
+    /// `(raw_items, grouped_blocks, oldest_visible_is_activity)` diagnostics
+    /// for `agent_timeline_groups_v1` window pre-paging.
+    pub(crate) async fn grouped_density(
+        &self,
+        asid: &AgentSessionId,
+        plumbing: crate::tasks::transcript::Plumbing,
+    ) -> Option<(usize, usize, bool)> {
+        use crate::agents::domain::{display_class, TimelineDisplayClass};
+        let sessions = self.sessions.read().await;
+        let state = sessions.get(asid)?;
+        let raw_len = state.timeline.len();
+        if plumbing.task {
+            let mut cleaned: Vec<TimelineItem> = state.timeline.ordered().cloned().collect();
+            crate::tasks::transcript::hide_in_items(&mut cleaned, plumbing);
+            let blocks = count_visible_blocks(&cleaned);
+            let oldest_is_activity = cleaned
+                .iter()
+                .map(display_class)
+                .find(|c| *c != TimelineDisplayClass::Invisible)
+                .is_some_and(|c| c == TimelineDisplayClass::Activity);
+            return Some((raw_len, blocks, oldest_is_activity));
+        }
+        let visible_iter = || {
+            state
+                .timeline
+                .ordered()
+                .filter(|item| !crate::tasks::transcript::is_always_hidden_row(item))
+        };
+        let blocks = count_visible_blocks(visible_iter());
+        let oldest_is_activity = visible_iter()
+            .map(display_class)
+            .find(|c| *c != TimelineDisplayClass::Invisible)
+            .is_some_and(|c| c == TimelineDisplayClass::Activity);
+        Some((raw_len, blocks, oldest_is_activity))
+    }
+
+    pub(crate) async fn history_window_grouped(
+        &self,
+        asid: &AgentSessionId,
+        cursor: Option<&str>,
+        limit: usize,
+        if_seq: Option<u64>,
+        exhausted: bool,
+        plumbing: crate::tasks::transcript::Plumbing,
+    ) -> Result<HistoryWindow, AgentError> {
+        use crate::agents::domain::{
+            group_timeline_items, item_wire_bytes, raw_anchor_id, AgentPart, HARD_MAX_SLICE_BYTES,
+        };
+        let sessions = self.sessions.read().await;
+        let state = sessions.get(asid).ok_or(AgentError::HistoryCursorLost)?;
+        let decoded = cursor.map(|value| state.decode_cursor(value)).transpose()?;
+        let unchanged = if_seq == Some(state.current_seq)
+            && decoded.as_ref().and_then(|c| c.snapshot_revision) == Some(state.snapshot_state_seq);
+        let perms: Vec<_> = state.permissions.values().cloned().collect();
+
+        let (mut blocks, history_cursor) = match decoded.as_ref() {
+            Some(decoded_cursor) => {
+                let anchor = state.anchor(decoded_cursor)?;
+                if !state.timeline.contains_key(&anchor.id) {
+                    return Err(AgentError::HistoryCursorLost);
+                }
+                if unchanged {
+                    (Vec::new(), cursor.map(str::to_owned))
+                } else {
+                    let blocks = if plumbing.task {
+                        let mut cleaned: Vec<TimelineItem> =
+                            state.timeline.from(anchor).cloned().collect();
+                        crate::tasks::transcript::hide_in_items(&mut cleaned, plumbing);
+                        group_timeline_items(&cleaned, &perms)
+                    } else {
+                        group_timeline_items(
+                            state
+                                .timeline
+                                .from(anchor)
+                                .filter(|i| !crate::tasks::transcript::is_always_hidden_row(i)),
+                            &perms,
+                        )
+                    };
+                    let oldest_anchor = blocks
+                        .first()
+                        .map(raw_anchor_id)
+                        .unwrap_or(anchor.id.as_str());
+                    let next_cursor =
+                        state.encode_cursor_id(oldest_anchor, Some(state.snapshot_state_seq));
+                    (blocks, Some(next_cursor))
+                }
+            }
+            None => {
+                let mut grouped = if plumbing.task {
+                    let mut cleaned: Vec<TimelineItem> =
+                        state.timeline.ordered().cloned().collect();
+                    crate::tasks::transcript::hide_in_items(&mut cleaned, plumbing);
+                    group_timeline_items(&cleaned, &perms)
+                } else {
+                    group_timeline_items(
+                        state
+                            .timeline
+                            .ordered()
+                            .filter(|i| !crate::tasks::transcript::is_always_hidden_row(i)),
+                        &perms,
+                    )
+                };
+                if grouped.len() > limit {
+                    grouped.drain(..grouped.len() - limit);
+                } else if !exhausted
+                    && grouped.len() > 1
+                    && matches!(grouped[0].part, AgentPart::ToolGroup(_))
+                {
+                    grouped.remove(0);
+                }
+                trim_blocks_to_wire_budget(&mut grouped, HARD_MAX_SLICE_BYTES, item_wire_bytes);
+                let next_cursor = grouped.first().map(|first| {
+                    state.encode_cursor_id(raw_anchor_id(first), Some(state.snapshot_state_seq))
+                });
+                (grouped, next_cursor)
+            }
+        };
+
+        if unchanged {
+            blocks.clear();
+        }
+        Ok(HistoryWindow {
+            unchanged,
+            omit_cursor: false,
+            history_cursor,
+            snapshot: AgentSessionSnapshot {
+                info: state.info.clone(),
+                timeline: blocks,
+                permissions: perms,
+                forms: state.forms.values().cloned().collect(),
+                inbox: state.inbox.clone(),
+                seq: state.current_seq,
+            },
+        })
+    }
+
+    /// Build a grouped older history page strictly before `boundary`.
+    /// Returns `(page, total_grouped_before_boundary, oldest_before_is_group)`.
+    pub(crate) async fn history_page_grouped(
+        &self,
+        asid: &AgentSessionId,
+        cursor: &str,
+        boundary: &TimelineItem,
+        fetched: &[TimelineItem],
+        exhausted: bool,
+        plumbing: crate::tasks::transcript::Plumbing,
+    ) -> Result<(HistoryPage, usize, bool), AgentError> {
+        use crate::agents::domain::{
+            build_tool_group_from_refs, display_class, item_wire_bytes, raw_anchor_id, AgentPart,
+            TimelineDisplayClass, HARD_MAX_SLICE_BYTES,
+        };
+        let mut sessions = self.sessions.write().await;
+        let state = sessions
+            .get_mut(asid)
+            .ok_or(AgentError::HistoryCursorLost)?;
+        if state.decode_cursor(cursor)?.anchor != boundary.id {
+            return Err(AgentError::HistoryCursorLost);
+        }
+        let boundary_key = state
+            .timeline
+            .get(&boundary.id)
+            .unwrap_or(boundary)
+            .sort_key();
+        let boundary_owned = state.timeline.get(&boundary.id).unwrap_or(boundary).clone();
+        let perms: Vec<_> = state.permissions.values().cloned().collect();
+
+        let cleaned_storage: Vec<TimelineItem>;
+        let raw_refs: Vec<&TimelineItem> = if plumbing.task {
+            let mut raw: Vec<TimelineItem> =
+                state.timeline.before(&boundary_owned).cloned().collect();
+            for row in fetched {
+                if !state.timeline.contains_key(&row.id) && row.sort_key() < boundary_key {
+                    raw.push(row.clone());
+                }
+            }
+            raw.sort_unstable_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+            crate::tasks::transcript::hide_in_items(&mut raw, plumbing);
+            cleaned_storage = raw;
+            cleaned_storage.iter().collect()
+        } else {
+            let mut refs: Vec<&TimelineItem> = state
+                .timeline
+                .before(&boundary_owned)
+                .filter(|i| !crate::tasks::transcript::is_always_hidden_row(i))
+                .collect();
+            if !fetched.is_empty() {
+                refs.extend(fetched.iter().filter(|row| {
+                    !state.timeline.contains_key(&row.id)
+                        && row.sort_key() < boundary_key
+                        && !crate::tasks::transcript::is_always_hidden_row(row)
+                }));
+                refs.sort_unstable_by_key(|row| row.sort_key());
+            }
+            refs
+        };
+
+        // Collapse strictly-before-boundary items; none of these are the live
+        // session tail because `boundary` sits after them.
+        let mut grouped = Vec::new();
+        let mut run: Vec<&TimelineItem> = Vec::new();
+        for &item in &raw_refs {
+            match display_class(item) {
+                TimelineDisplayClass::Invisible => {}
+                TimelineDisplayClass::Activity => run.push(item),
+                TimelineDisplayClass::Standalone => {
+                    if !run.is_empty() {
+                        if let Some(group) = build_tool_group_from_refs(&run, &perms, false) {
+                            grouped.push(group);
+                        }
+                        run.clear();
+                    }
+                    grouped.push(item.clone());
+                }
+            }
+        }
+        if !run.is_empty() {
+            if let Some(group) = build_tool_group_from_refs(&run, &perms, false) {
+                grouped.push(group);
+            }
+        }
+
+        let total_grouped = grouped.len();
+        let oldest_is_group = grouped
+            .first()
+            .is_some_and(|b| matches!(b.part, AgentPart::ToolGroup(_)));
+
+        if grouped.len() > PAGE_ROWS {
+            grouped.drain(..grouped.len() - PAGE_ROWS);
+        } else if !exhausted && grouped.len() > 1 && oldest_is_group {
+            grouped.remove(0);
+        }
+        trim_blocks_to_wire_budget(&mut grouped, HARD_MAX_SLICE_BYTES, item_wire_bytes);
+
+        let next_cursor = if let Some(first) = grouped.first() {
+            let anchor_id = raw_anchor_id(first);
+            if !state.timeline.contains_key(anchor_id) {
+                if let Some(&raw_anchor) = raw_refs.iter().find(|r| r.id == anchor_id) {
+                    state.history_frontier = Some(raw_anchor.clone());
+                }
+            }
+            state.encode_cursor_id(anchor_id, None)
+        } else {
+            cursor.to_owned()
+        };
+
+        Ok((
+            HistoryPage {
+                history_cursor: Some(next_cursor),
+                exhausted: exhausted && grouped.is_empty(),
+                items: grouped,
+            },
+            total_grouped,
+            oldest_is_group,
+        ))
+    }
+}
+
+fn trim_blocks_to_wire_budget(
+    blocks: &mut Vec<TimelineItem>,
+    max_bytes: usize,
+    wire_bytes: fn(&TimelineItem) -> usize,
+) {
+    if blocks.len() <= 1 {
+        return;
+    }
+    let mut kept_from = blocks.len();
+    let mut bytes = 0usize;
+    for (idx, item) in blocks.iter().enumerate().rev() {
+        let next = bytes.saturating_add(wire_bytes(item));
+        if kept_from < blocks.len() && next > max_bytes {
+            break;
+        }
+        bytes = next;
+        kept_from = idx;
+    }
+    if kept_from > 0 {
+        blocks.drain(..kept_from);
     }
 }
 
@@ -220,6 +573,7 @@ mod tests {
             attachments: None,
             image_assets: None,
             generation: None,
+            origin: None,
         }
     }
 
@@ -239,7 +593,10 @@ mod tests {
     #[tokio::test]
     async fn warm_entry_and_independent_readers_page_without_gaps_or_duplicates() {
         let (mirror, id) = fixture(1683).await;
-        let entry = mirror.history_window(&id, None).await.unwrap();
+        let entry = mirror
+            .history_window(&id, None, WINDOW_ROWS, None)
+            .await
+            .unwrap();
         assert_eq!(entry.snapshot.timeline.len(), 100);
         assert_eq!(entry.snapshot.timeline[0].id, row(1583).id);
         let first_cursor = entry.history_cursor.unwrap();
@@ -275,14 +632,14 @@ mod tests {
         assert_eq!(second.items[0].id, row(1503).id);
         mirror.upsert_timeline_items(&id, vec![row(1683)]).await;
         let resync = mirror
-            .history_window(&id, second.history_cursor.as_deref())
+            .history_window(&id, second.history_cursor.as_deref(), WINDOW_ROWS, None)
             .await
             .unwrap();
         assert_eq!(resync.snapshot.timeline.first().unwrap().id, row(1503).id);
         assert_eq!(resync.snapshot.timeline.last().unwrap().id, row(1683).id);
         assert_eq!(
             mirror
-                .history_window(&id, None)
+                .history_window(&id, None, WINDOW_ROWS, None)
                 .await
                 .unwrap()
                 .snapshot
@@ -296,7 +653,7 @@ mod tests {
     async fn cursors_reject_cross_session_gateway_recreation_removal_and_malformed_input() {
         let (mirror, id) = fixture(200).await;
         let cursor = mirror
-            .history_window(&id, None)
+            .history_window(&id, None, WINDOW_ROWS, None)
             .await
             .unwrap()
             .history_cursor
@@ -391,11 +748,31 @@ mod tests {
     #[tokio::test]
     async fn provider_backfill_after_the_boundary_is_not_lost_on_first_traversal() {
         let (mirror, id) = fixture(200).await;
-        let entry = mirror.history_window(&id, None).await.unwrap();
+        let entry = mirror
+            .history_window(&id, None, WINDOW_ROWS, None)
+            .await
+            .unwrap();
         let cursor = entry.history_cursor.unwrap();
         let boundary = mirror.history_boundary(&id, &cursor).await.unwrap();
         let mut discovered = row(150);
         discovered.id = "newly-discovered-canonical-row".into();
+        let gate = mirror.history_gate(&id).await;
+        let revision = mirror.history_read_revision(&id).await.unwrap();
+        mirror
+            .accept_earlier_window_history(&id, &gate, revision, vec![discovered.clone()], None)
+            .await
+            .unwrap();
+        let caught_up = mirror
+            .history_window(&id, Some(&cursor), 40, Some(entry.snapshot.seq))
+            .await
+            .unwrap();
+        assert_eq!(caught_up.snapshot.seq, entry.snapshot.seq);
+        assert!(!caught_up.unchanged);
+        assert!(caught_up
+            .snapshot
+            .timeline
+            .iter()
+            .any(|r| r.id == discovered.id));
         let page = mirror
             .fetched_history_page(
                 &id,
@@ -424,7 +801,10 @@ mod tests {
     ) {
         use crate::agents::ports::agent::HistoryCommit;
         let (mirror, id) = fixture(1000).await;
-        let initial = mirror.history_window(&id, None).await.unwrap();
+        let initial = mirror
+            .history_window(&id, None, WINDOW_ROWS, None)
+            .await
+            .unwrap();
         let revision = mirror.snapshot_read_revision(&id).await;
         let mut fresh = row(950);
         fresh.part = AgentPart::Text {
@@ -471,7 +851,7 @@ mod tests {
             &fresh
         );
         let resynced = mirror
-            .history_window(&id, initial.history_cursor.as_deref())
+            .history_window(&id, initial.history_cursor.as_deref(), WINDOW_ROWS, None)
             .await
             .unwrap();
         assert!(resynced
@@ -521,5 +901,310 @@ mod tests {
             mirror.get_snapshot(&id).await.unwrap().timeline,
             all.timeline
         );
+    }
+
+    #[tokio::test]
+    async fn folded_activity_runs_preserve_full_turns_across_window_and_pages() {
+        use crate::agents::domain::{ToolCall, ToolCallStatus, ToolTime};
+        use serde_json::json;
+
+        let mirror = MemoryMirror::for_agent("antigravity");
+        let id = AgentSessionId("tool-heavy-session".into());
+        mirror
+            .update_session(crate::test_support::fake_session("tool-heavy-session", 1))
+            .await;
+
+        let mut items = Vec::new();
+        let mut idx = 0usize;
+        // 35 completed turns (each: user prompt + 10 tool/reasoning rows + assistant reply = 3 blocks)
+        // followed by 1 active turn (user prompt + 41 tool calls + 15 reasoning rows = 2 blocks).
+        // Total visible blocks = 35 * 3 + 2 = 107 blocks (647 raw items).
+        for turn in 0..35 {
+            items.push(TimelineItem {
+                id: format!("item-{idx:06}"),
+                message_id: format!("msg-{idx:06}"),
+                role: TimelineRole::User,
+                part: AgentPart::Text {
+                    text: format!("user prompt {turn}"),
+                },
+                seq: 0,
+                updated_ms: 1,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            });
+            idx += 1;
+            for step in 0..10 {
+                let part = if step % 3 == 0 {
+                    AgentPart::Reasoning {
+                        text: "thinking".into(),
+                        duration_ms: None,
+                    }
+                } else {
+                    AgentPart::Tool(ToolCall {
+                        id: format!("call-{idx}"),
+                        name: "edit_file".into(),
+                        title: None,
+                        input: json!({}),
+                        output: None,
+                        content: None,
+                        metadata: None,
+                        state: ToolCallStatus::Completed,
+                        status: ToolCallStatus::Completed,
+                        error: None,
+                        child_session_id: None,
+                        background: false,
+                        input_partial: None,
+                        truncated: false,
+                        time: ToolTime::default(),
+                    })
+                };
+                items.push(TimelineItem {
+                    id: format!("item-{idx:06}"),
+                    message_id: format!("msg-{idx:06}"),
+                    role: TimelineRole::Assistant,
+                    part,
+                    seq: 0,
+                    updated_ms: 1,
+                    ordinal: 0,
+                    attachments: None,
+                    image_assets: None,
+                    generation: None,
+                    origin: None,
+                });
+                idx += 1;
+            }
+            items.push(TimelineItem {
+                id: format!("item-{idx:06}"),
+                message_id: format!("msg-{idx:06}"),
+                role: TimelineRole::Assistant,
+                part: AgentPart::Text {
+                    text: format!("assistant reply {turn}"),
+                },
+                seq: 0,
+                updated_ms: 1,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            });
+            idx += 1;
+        }
+
+        // Active final turn with 41 tool calls + 15 reasoning items (56 activity items):
+        items.push(TimelineItem {
+            id: format!("item-{idx:06}"),
+            message_id: format!("msg-{idx:06}"),
+            role: TimelineRole::User,
+            part: AgentPart::Text {
+                text: "Fixing UI Styles And Worktree".into(),
+            },
+            seq: 0,
+            updated_ms: 1,
+            ordinal: 0,
+            attachments: None,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        });
+        idx += 1;
+        for step in 0..56 {
+            let part = if step < 15 {
+                AgentPart::Reasoning {
+                    text: "thinking".into(),
+                    duration_ms: None,
+                }
+            } else {
+                AgentPart::Tool(ToolCall {
+                    id: format!("call-{idx}"),
+                    name: "edit".into(),
+                    title: None,
+                    input: json!({}),
+                    output: None,
+                    content: None,
+                    metadata: None,
+                    state: ToolCallStatus::Completed,
+                    status: ToolCallStatus::Completed,
+                    error: None,
+                    child_session_id: None,
+                    background: false,
+                    input_partial: None,
+                    truncated: false,
+                    time: ToolTime::default(),
+                })
+            };
+            items.push(TimelineItem {
+                id: format!("item-{idx:06}"),
+                message_id: format!("msg-{idx:06}"),
+                role: TimelineRole::Assistant,
+                part,
+                seq: 0,
+                updated_ms: 1,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            });
+            idx += 1;
+        }
+        let total_raw = items.len();
+        mirror.upsert_timeline_items(&id, items).await;
+        mirror.mark_history_initialized(&id).await;
+
+        // App requests limit=40: must receive 40 visible blocks (well over 40 raw rows),
+        // including the active turn's user prompt AND multiple preceding turns!
+        let entry = mirror.history_window(&id, None, 40, None).await.unwrap();
+        assert_eq!(count_visible_blocks(&entry.snapshot.timeline), 40);
+        assert!(entry.snapshot.timeline.len() > 150);
+        assert!(entry.snapshot.timeline.iter().any(|row| {
+            matches!(&row.part, AgentPart::Text { text } if text == "Fixing UI Styles And Worktree")
+        }));
+
+        // Page all the way to the beginning with zero gaps and zero duplicates.
+        let mut seen: HashSet<_> = entry
+            .snapshot
+            .timeline
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+        let mut cursor = entry.history_cursor.unwrap();
+        loop {
+            let boundary = mirror.history_boundary(&id, &cursor).await.unwrap();
+            let page = mirror
+                .history_page(&id, &cursor, &boundary, &[], false)
+                .await
+                .unwrap();
+            if page.items.is_empty() {
+                break;
+            }
+            for item in &page.items {
+                assert!(seen.insert(item.id.clone()), "duplicate row {}", item.id);
+            }
+            cursor = page.history_cursor.unwrap();
+        }
+        assert_eq!(seen.len(), total_raw);
+    }
+
+    #[tokio::test]
+    async fn acp_native_reload_truncates_outputs_and_keeps_pages_within_ws_budget() {
+        use crate::agents::domain::{ToolCall, ToolCallStatus, ToolTime, HARD_MAX_SLICE_BYTES};
+        use serde_json::json;
+
+        let mirror = MemoryMirror::for_agent("antigravity");
+        let id = AgentSessionId("acp-session".into());
+        let info = crate::test_support::fake_session("acp-session", 1);
+        let revision = mirror.native_reload_revision(&id).await;
+
+        let mut timeline = Vec::new();
+        let huge_output = "o".repeat(180 * 1024);
+        let large_input = "i".repeat(32 * 1024);
+        timeline.push(TimelineItem {
+            id: "item-000000".into(),
+            message_id: "msg-000000".into(),
+            role: TimelineRole::User,
+            part: AgentPart::Text {
+                text: "oldest prompt".into(),
+            },
+            seq: 0,
+            updated_ms: 1,
+            ordinal: 0,
+            attachments: None,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        });
+        for i in 1..=150 {
+            timeline.push(TimelineItem {
+                id: format!("item-{i:06}"),
+                message_id: format!("msg-{i:06}"),
+                role: TimelineRole::Assistant,
+                part: AgentPart::Tool(ToolCall {
+                    id: format!("call-{i}"),
+                    name: "run_command".into(),
+                    title: Some("Run tests".into()),
+                    input: json!({ "CommandLine": large_input }),
+                    output: Some(json!(huge_output)),
+                    content: Some(json!([{ "type": "text", "text": huge_output }])),
+                    metadata: None,
+                    state: ToolCallStatus::Completed,
+                    status: ToolCallStatus::Completed,
+                    error: None,
+                    child_session_id: None,
+                    background: false,
+                    input_partial: None,
+                    truncated: false,
+                    time: ToolTime::default(),
+                }),
+                seq: 0,
+                updated_ms: 1,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            });
+        }
+        for i in 151..=180 {
+            timeline.push(row(i));
+        }
+        let total = timeline.len();
+        let accepted = mirror
+            .replace_native_snapshot(
+                AgentSessionSnapshot {
+                    info,
+                    timeline,
+                    permissions: Vec::new(),
+                    forms: Vec::new(),
+                    inbox: Vec::new(),
+                    seq: 0,
+                },
+                revision,
+            )
+            .await
+            .unwrap();
+        assert!(accepted);
+
+        let entry = mirror.history_window(&id, None, 25, None).await.unwrap();
+        assert!(serde_json::to_string(&entry).unwrap().len() <= HARD_MAX_SLICE_BYTES + 64 * 1024);
+
+        let mut seen: HashSet<_> = entry
+            .snapshot
+            .timeline
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+        let mut cursor = entry.history_cursor.unwrap();
+        loop {
+            let boundary = mirror.history_boundary(&id, &cursor).await.unwrap();
+            let page = mirror
+                .history_page(&id, &cursor, &boundary, &[], true)
+                .await
+                .unwrap();
+            let wire_len = serde_json::to_string(&page).unwrap().len();
+            assert!(
+                wire_len <= HARD_MAX_SLICE_BYTES + 128 * 1024,
+                "page wire_len={wire_len} must stay well below the 16 MiB WebSocket budget"
+            );
+            if page.items.is_empty() {
+                assert!(page.exhausted);
+                break;
+            }
+            for item in &page.items {
+                if let AgentPart::Tool(ref call) = item.part {
+                    assert!(
+                        call.truncated,
+                        "replace_native_snapshot must truncate oversized tool output"
+                    );
+                    assert!(call.content.is_none());
+                }
+                assert!(seen.insert(item.id.clone()));
+            }
+            cursor = page.history_cursor.unwrap();
+        }
+        assert_eq!(seen.len(), total);
     }
 }

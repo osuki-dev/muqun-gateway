@@ -4,13 +4,38 @@ use std::sync::Arc;
 use crate::agents::domain::AgentSessionId;
 use crate::agents::ports::agent::{append_attachment_paths, AgentError, AgentPort, AttachmentMode};
 
+/// Delivery checks ownership and file readiness, not a second provider-specific
+/// upload limit. Upload admission owns type/size policy; adapters bound only
+/// bytes they inline into their native protocol.
+pub(crate) fn open_attachment(path: &Path) -> Result<(std::fs::File, u64), AgentError> {
+    let invalid =
+        || AgentError::InvalidRequest("upload must be a readable nonempty regular file".into());
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|_| invalid())?;
+    let metadata = file.metadata().map_err(|_| invalid())?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err(invalid());
+    }
+    Ok((file, metadata.len()))
+}
+
 pub struct PromptService {
     agent: Arc<dyn AgentPort>,
+    pub(crate) permissions: Arc<crate::agents::permission_policy::PermissionPolicy>,
 }
 
 impl PromptService {
     pub fn new(agent: Arc<dyn AgentPort>) -> Self {
-        Self { agent }
+        Self {
+            agent,
+            permissions: Arc::default(),
+        }
     }
 
     pub async fn send_prompt(
@@ -20,8 +45,9 @@ impl PromptService {
         attachments: &[String],
         delivery: Option<&str>,
     ) -> Result<(), AgentError> {
-        self.send_presented(asid, text, None, attachments, delivery)
+        self.send_with_receipt(asid, text, text, attachments, delivery)
             .await
+            .map(|_| ())
     }
 
     pub async fn send_prompt_with_display(
@@ -32,30 +58,26 @@ impl PromptService {
         attachments: &[String],
         delivery: Option<&str>,
     ) -> Result<(), AgentError> {
-        self.send_presented(asid, text, Some(display_text), attachments, delivery)
+        self.send_with_receipt(asid, text, display_text, attachments, delivery)
             .await
+            .map(|_| ())
     }
 
-    async fn send_presented(
+    pub(crate) async fn send_with_receipt(
         &self,
         asid: &AgentSessionId,
         text: &str,
-        display: Option<&str>,
+        display: &str,
         attachments: &[String],
         delivery: Option<&str>,
-    ) -> Result<(), AgentError> {
+    ) -> Result<Option<String>, AgentError> {
+        self.permissions.apply(self.agent.as_ref(), &asid.0).await?;
         // All adapters receive the same intent. Providers with a native inbox
         // own their queue; Codex implements that contract in its adapter.
         if attachments.is_empty() {
             return self
                 .agent
-                .send_prompt_with_display(
-                    &asid.0,
-                    text,
-                    display.unwrap_or(text),
-                    attachments,
-                    delivery,
-                )
+                .send_prompt_with_receipt(&asid.0, text, display, attachments, delivery)
                 .await;
         }
         let uploads = crate::uploads_dir()
@@ -65,25 +87,13 @@ impl PromptService {
         if mode != AttachmentMode::ByPath {
             return self
                 .agent
-                .send_prompt_with_display(
-                    &asid.0,
-                    text,
-                    display.unwrap_or(text),
-                    &checked,
-                    delivery,
-                )
+                .send_prompt_with_receipt(&asid.0, text, display, &checked, delivery)
                 .await;
         }
         let text = append_attachment_paths(text, &checked);
-        let visible = display.map(|text| append_attachment_paths(text, &checked));
+        let visible = append_attachment_paths(display, &checked);
         self.agent
-            .send_prompt_with_display(
-                &asid.0,
-                &text,
-                visible.as_deref().unwrap_or(&text),
-                &[],
-                delivery,
-            )
+            .send_prompt_with_receipt(&asid.0, &text, &visible, &[], delivery)
             .await
     }
 
@@ -115,6 +125,11 @@ pub(crate) fn checked_attachments(
     attachments: &[String],
     uploads: &Path,
 ) -> Result<Vec<String>, AgentError> {
+    if attachments.len() > 16 {
+        return Err(AgentError::InvalidRequest(
+            "at most 16 uploads are allowed".into(),
+        ));
+    }
     let refuse = |path: &str| {
         AgentError::InvalidRequest(format!(
             "attachment is not a file uploaded to this gateway: {path}"
@@ -144,9 +159,10 @@ pub(crate) fn checked_attachments(
                 root = Some(uploads.canonicalize().map_err(|_| refuse(raw))?);
             }
             let resolved = path.canonicalize().map_err(|_| refuse(raw))?;
-            if root.as_ref().is_none_or(|root| !resolved.starts_with(root)) || !resolved.is_file() {
+            if root.as_ref().is_none_or(|root| !resolved.starts_with(root)) {
                 return Err(refuse(raw));
             }
+            open_attachment(&resolved)?;
             Ok(resolved.to_string_lossy().into_owned())
         })
         .collect()
@@ -215,6 +231,9 @@ mod tests {
             text,
             format!("look\n\nAttached files (on this host):\n- {one}\n- {two}")
         );
+        let (body, paths) = crate::agents::ports::agent::split_attachment_paths(&text);
+        assert_eq!(body, "look");
+        assert_eq!(paths, vec![one.as_str(), two.as_str()]);
     }
 
     #[test]

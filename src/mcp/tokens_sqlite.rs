@@ -62,6 +62,8 @@ impl AssistantTokenStore for SqliteTokenStore {
                 ],
             )?;
             tx.commit()?;
+            tracing::info!(token_id = %session.token_id, binding = ?session.binding,
+                "issued MCP credential");
             Ok(IssuedToken { token, session })
         }))
     }
@@ -81,10 +83,13 @@ impl AssistantTokenStore for SqliteTokenStore {
                 )
                 .optional()?;
             let Some(row) = row else {
+                tracing::debug!(reason = "unknown", "refused MCP credential");
                 return Ok(Resolved::Invalid);
             };
             let row = row?;
             if row.revoked_ms.is_some() {
+                tracing::debug!(token_id = %row.id, binding = ?row.binding,
+                    revoked_ms = row.revoked_ms, reason = "revoked", "refused MCP credential");
                 return Ok(Resolved::Invalid);
             }
             if row.expires_ms.is_some_and(|expires| expires as i64 <= now) {
@@ -111,31 +116,41 @@ impl AssistantTokenStore for SqliteTokenStore {
                 &format!("UPDATE assistant_tokens SET revoked_ms = ?1 WHERE id = ?2 AND {LIVE}"),
                 params![now, token_id, now],
             )?;
+            if changed > 0 {
+                tracing::info!(%token_id, reason = "revoke_id", "revoked MCP credential");
+            }
             Ok(changed > 0)
         }))
     }
 
-    #[cfg(test)]
     fn revoke_binding<'a>(&'a self, binding: &'a TokenBinding) -> TaskFuture<'a, usize> {
         let owner_key = binding.owner_key();
         Box::pin(self.db.call(move |c| {
             let now = now_ms() as i64;
-            Ok(c.execute(
+            let changed = c.execute(
                 &format!(
                     "UPDATE assistant_tokens SET revoked_ms = ?1 WHERE owner_key = ?2 AND {LIVE}"
                 ),
                 params![now, owner_key, now],
-            )?)
+            )?;
+            if changed > 0 {
+                tracing::info!(%owner_key, changed, reason = "revoke_binding", "revoked MCP credentials");
+            }
+            Ok(changed)
         }))
     }
 
     fn revoke_all<'a>(&'a self) -> TaskFuture<'a, usize> {
         Box::pin(self.db.call(move |c| {
             let now = now_ms() as i64;
-            Ok(c.execute(
+            let changed = c.execute(
                 &format!("UPDATE assistant_tokens SET revoked_ms = ?1 WHERE {LIVE}"),
                 params![now, now],
-            )?)
+            )?;
+            if changed > 0 {
+                tracing::info!(changed, reason = "revoke_all", "revoked MCP credentials");
+            }
+            Ok(changed)
         }))
     }
 
@@ -189,7 +204,11 @@ mod tests {
         SqliteStore::open(
             &crate::test_state_dir().join(format!("{name}-{}.sqlite3", uuid::Uuid::new_v4())),
             None,
-            &[crate::tasks::store_sqlite::MIGRATION, MIGRATION],
+            &[
+                crate::tasks::store_sqlite::MIGRATION,
+                MIGRATION,
+                crate::mcp::session_tokens::MIGRATION,
+            ],
         )
         .unwrap()
     }

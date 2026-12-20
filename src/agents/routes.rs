@@ -17,7 +17,10 @@ use super::domain::{AgentSessionId, ModelRef, PermissionDecision, SessionQuery};
 use super::message_images;
 use super::ports::mirror::SessionMirrorPort;
 use crate::platform::git;
-use crate::platform::vcs_routes::{self, VcsDiscardBody, VcsFileQuery};
+use crate::platform::vcs_routes::{
+    self, VcsAiCommitBody, VcsAiCommitOutcome, VcsCheckoutBody, VcsCommitBody, VcsCommitsQuery,
+    VcsDiscardBody, VcsFileQuery, VcsPrsQuery, VcsStageBody, VcsSyncBody,
+};
 use crate::tasks::transcript::{for_session, hide_in_event, hide_in_inbox, hide_in_items};
 use crate::terminal::routes::git_error;
 use crate::{
@@ -183,9 +186,71 @@ pub struct ViewSessionBody {
     pub idle: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct AgentEventsQuery {
     pub after: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_bool_param")]
+    pub grouped: bool,
+}
+
+pub(crate) fn deserialize_bool_param<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct BoolParamVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for BoolParamVisitor {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a boolean, 0/1, or true/false string")
+        }
+
+        fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(v)
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            match v {
+                0 => Ok(false),
+                1 => Ok(true),
+                other => Err(E::invalid_value(
+                    serde::de::Unexpected::Unsigned(other),
+                    &self,
+                )),
+            }
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            match v {
+                0 => Ok(false),
+                1 => Ok(true),
+                other => Err(E::invalid_value(
+                    serde::de::Unexpected::Signed(other),
+                    &self,
+                )),
+            }
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "" | "0" | "false" | "no" => Ok(false),
+                "1" | "true" | "yes" => Ok(true),
+                _ => Err(E::invalid_value(serde::de::Unexpected::Str(v), &self)),
+            }
+        }
+    }
+
+    deserializer.deserialize_any(BoolParamVisitor)
 }
 
 #[derive(Debug, Deserialize)]
@@ -198,6 +263,8 @@ pub struct AgentVcsDiffQuery {
 pub struct AgentFilesQuery {
     pub agent_id: Option<String>,
     pub query: Option<String>,
+    #[serde(default)]
+    pub offset: Option<usize>,
     pub limit: Option<usize>,
     pub directory: Option<String>,
 }
@@ -220,13 +287,6 @@ impl SwitchModeBody {
     }
 }
 
-/// `POST .../auto-approve`: put the session into the agent's own bypass
-/// mode, or take it back out.
-#[derive(Debug, Deserialize)]
-pub struct AutoApproveBody {
-    pub enabled: bool,
-}
-
 /// `POST .../model` accepts both `{"model": {...}}` (what the app sends) and a
 /// bare `ModelRef` (what this route used to require). Accepting only the bare
 /// form made every model switch fail with 422.
@@ -247,12 +307,23 @@ impl SwitchModelBody {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct WarmAgentBody {
+    pub directory: Option<String>,
+    #[serde(default)]
+    pub auto_approve: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct CreateAgentSessionBody {
     pub directory: Option<String>,
     pub model: Option<ModelRef>,
     pub mode: Option<String>,
     #[serde(default)]
     pub agent_id: Option<String>,
+    #[serde(default)]
+    pub auto_approve: Option<bool>,
+    #[serde(default)]
+    pub ephemeral: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -357,11 +428,12 @@ pub struct ReplyFormBody {
 }
 
 pub fn mount(router: Router<AppState>) -> Router<AppState> {
-    super::ws_routes::mount(router)
+    super::ws_routes::mount(super::drafts::mount(router))
         .route(
             "/api/agents/{agent_id}/account-limits",
             get(get_account_limits),
         )
+        .route("/api/agents/{agent_id}/warm", post(warm_agent))
         .route(
             "/api/agent-sessions/{asid}/audio-asset",
             get(message_images::audio_asset),
@@ -404,6 +476,7 @@ pub fn mount(router: Router<AppState>) -> Router<AppState> {
             "/api/agents/{agent_id}/sessions/{asid}/prepare",
             post(prepare_agent_session_scoped),
         )
+        .route("/api/agent-attention", get(read_agent_attention))
         .route("/api/agent-sessions/{asid}/fork", post(fork_agent_session))
         .route(
             "/api/agents/{agent_id}/sessions/{asid}/fork",
@@ -521,11 +594,11 @@ pub fn mount(router: Router<AppState>) -> Router<AppState> {
             "/api/agent-sessions/{asid}/timeline/page",
             post(history_page_global),
         )
-        .route("/api/agent-sessions/{asid}/mode", post(switch_mode_global))
         .route(
-            "/api/agent-sessions/{asid}/auto-approve",
-            get(get_auto_approve_global).post(set_auto_approve_global),
+            "/api/agent-sessions/{asid}/timeline/groups/{group_id}",
+            get(history_group_global),
         )
+        .route("/api/agent-sessions/{asid}/mode", post(switch_mode_global))
         .route("/api/agent-files", get(find_agent_files_root_global))
         .route(
             "/api/agent-sessions/{asid}/files",
@@ -534,6 +607,10 @@ pub fn mount(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/agent-sessions/{asid}/prompt",
             post(send_agent_prompt_global).layer(large_body()),
+        )
+        .route(
+            "/api/agent-sessions/{asid}/handoff",
+            post(handoff_agent_session_global).layer(large_body()),
         )
         .route(
             "/api/agent-sessions/{asid}/interrupt",
@@ -571,6 +648,36 @@ pub fn mount(router: Router<AppState>) -> Router<AppState> {
             "/api/agent-sessions/{asid}/vcs/discard",
             post(discard_agent_vcs_file),
         )
+        .route(
+            "/api/agent-sessions/{asid}/vcs/overview",
+            get(get_agent_vcs_overview),
+        )
+        .route(
+            "/api/agent-sessions/{asid}/vcs/stage",
+            post(stage_agent_vcs_files),
+        )
+        .route(
+            "/api/agent-sessions/{asid}/vcs/unstage",
+            post(unstage_agent_vcs_files),
+        )
+        .route(
+            "/api/agent-sessions/{asid}/vcs/checkout",
+            post(checkout_agent_vcs),
+        )
+        .route(
+            "/api/agent-sessions/{asid}/vcs/commit",
+            post(commit_agent_vcs),
+        )
+        .route(
+            "/api/agent-sessions/{asid}/vcs/ai-commit",
+            post(ai_commit_agent_vcs),
+        )
+        .route("/api/agent-sessions/{asid}/vcs/sync", post(sync_agent_vcs))
+        .route(
+            "/api/agent-sessions/{asid}/vcs/commits",
+            get(get_agent_vcs_commits),
+        )
+        .route("/api/agent-sessions/{asid}/vcs/prs", get(get_agent_vcs_prs))
         .route(
             "/api/agent-sessions/{asid}/abort",
             post(interrupt_agent_session_global),
@@ -622,6 +729,10 @@ pub fn mount(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/sessions/{session_id}/agent-sessions/{asid}/prompt",
             post(send_agent_prompt_legacy).layer(large_body()),
+        )
+        .route(
+            "/api/sessions/{session_id}/agent-sessions/{asid}/handoff",
+            post(handoff_agent_session_legacy).layer(large_body()),
         )
         .route(
             "/api/sessions/{session_id}/agent-sessions/{asid}/interrupt",
@@ -681,16 +792,89 @@ pub fn mount(router: Router<AppState>) -> Router<AppState> {
 // Core implementation functions (pure OpenCode, zero herdr/tmux dependency)
 // ---------------------------------------------------------------------------
 
+fn validate_session_directory(directory: Option<&str>) -> ApiResult<Option<String>> {
+    let expanded = expand_directory_param(directory);
+    match expanded.as_deref() {
+        Some(dir) if !dir.trim().is_empty() => {
+            let p = std::path::Path::new(dir.trim());
+            if !p.is_absolute() {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_directory",
+                    "Working directory must be an absolute path",
+                ));
+            }
+            let canonical = std::fs::canonicalize(p).map_err(|e| {
+                api_error(
+                    StatusCode::BAD_REQUEST,
+                    "directory_not_found",
+                    &format!("Directory does not exist or is inaccessible: {e}"),
+                )
+            })?;
+            if !canonical.is_dir() {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "not_a_directory",
+                    "Specified path is not a directory",
+                ));
+            }
+            Ok(Some(canonical.to_string_lossy().to_string()))
+        }
+        // The App shows `~/` for a session it opens without naming a folder,
+        // so that is the folder it gets. Left as `None`, OpenCode used its own
+        // cwd and DeepSeek Harness refused the relative "." outright.
+        _ => Ok(dirs::home_dir().map(|home| home.to_string_lossy().to_string())),
+    }
+}
+
+async fn warm_agent(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+    headers: HeaderMap,
+    body: Option<Json<WarmAgentBody>>,
+) -> ApiResult<Json<Value>> {
+    require_device(&state, &headers)?;
+    let body = body.map(|Json(b)| b).unwrap_or(WarmAgentBody {
+        directory: None,
+        auto_approve: None,
+    });
+    let manager = agent_manager_or_err(&state, &agent_id).await?;
+    let auto_approve = manager.permission_default();
+    refuse_remote_elevation(&state, &headers, auto_approve)?;
+    let dir = validate_session_directory(body.directory.as_deref())?;
+    tokio::spawn(async move {
+        let _ = manager
+            .agent()
+            .warm_session(dir.as_deref(), auto_approve)
+            .await;
+    });
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Default, Deserialize)]
+struct AccountLimitsQuery {
+    #[serde(default)]
+    refresh: Option<String>,
+}
+
+impl AccountLimitsQuery {
+    fn force_refresh(&self) -> bool {
+        self.refresh
+            .as_deref()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+    }
+}
+
 async fn get_account_limits(
     State(state): State<AppState>,
     Path(agent_id): Path<String>,
+    Query(query): Query<AccountLimitsQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     require_device(&state, &headers)?;
     let manager = agent_manager_or_err(&state, &agent_id).await?;
     let snapshot = manager
-        .agent()
-        .account_limits()
+        .account_limits(query.force_refresh())
         .await
         .map_err(agent_error)?;
     let mut response = Json(snapshot).into_response();
@@ -745,6 +929,129 @@ async fn managers_for_read(
         ));
     }
     Ok(all_managers)
+}
+
+/// Device-authenticated, retained request metadata. Never starts an agent and
+/// never sends question bodies, command arguments, or transcript content.
+async fn read_agent_attention(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    require_device(&state, &headers)?;
+    let managers = managers_for_read(&state, None).await?;
+    let mut pending = Vec::new();
+    for manager in managers {
+        pending.extend(manager.sessions().pending_snapshots().await);
+    }
+    Ok(Json(content_envelope(json!(pending))))
+}
+
+fn session_directory_is_missing(info: &crate::agents::domain::AgentSessionInfo) -> bool {
+    if matches!(
+        info.status,
+        crate::agents::domain::AgentSessionStatus::Busy
+            | crate::agents::domain::AgentSessionStatus::Retry
+    ) {
+        return false;
+    }
+    let Some(dir) = info
+        .directory
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+    else {
+        return false;
+    };
+    let path = std::path::Path::new(dir);
+    path.is_absolute() && !path.is_dir()
+}
+
+fn drop_missing_directory_sessions(
+    sessions: &mut Vec<crate::agents::domain::AgentSessionInfo>,
+    explicit_directory: Option<&str>,
+) {
+    if cfg!(test) || explicit_directory.is_some() {
+        return;
+    }
+    sessions.retain(|s| !session_directory_is_missing(s));
+}
+
+pub(crate) async fn apply_session_parent_links(
+    state: &AppState,
+    sessions: &mut [crate::agents::domain::AgentSessionInfo],
+) {
+    if sessions.is_empty() {
+        return;
+    }
+    if let Ok(links) = crate::orchestration::all_session_parents(&state.db).await {
+        if links.is_empty() {
+            return;
+        }
+        for info in sessions {
+            let has_parent = info
+                .parent_id
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty() && p.trim() != "null");
+            if !has_parent {
+                if let Some(parent) = links.get(&info.asid.0) {
+                    info.parent_id = Some(parent.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Provider parent filters cannot know about children delegated by another
+/// agent. Recover those exact sessions from the durable Gateway links instead
+/// of asking a provider to interpret a foreign parent id.
+async fn append_linked_children(
+    state: &AppState,
+    query: &SessionQuery,
+    agent_id: Option<&str>,
+    sessions: &mut Vec<crate::agents::domain::AgentSessionInfo>,
+) {
+    let Some(parent) = query.parent_id.as_deref().filter(|id| *id != "null") else {
+        return;
+    };
+    let Ok(links) = crate::orchestration::all_session_parents(&state.db).await else {
+        return;
+    };
+    let missing: Vec<_> = links
+        .iter()
+        .filter(|(child, owner)| {
+            owner.as_str() == parent && !sessions.iter().any(|s| s.asid.0 == **child)
+        })
+        .map(|(child, _)| child.clone())
+        .collect();
+    for child in missing {
+        let Ok(manager) = state
+            .agent_runtime
+            .request_manager_for_session(&child)
+            .await
+        else {
+            continue;
+        };
+        if agent_id.is_some_and(|id| id != manager.agent().kind()) {
+            continue;
+        }
+        let Ok(mut info) = manager.sessions().get_session(&child).await else {
+            continue;
+        };
+        if info.deleted
+            || query
+                .directory
+                .as_deref()
+                .is_some_and(|dir| info.directory.as_deref() != Some(dir))
+            || query
+                .search
+                .as_deref()
+                .is_some_and(|text| !info.title.to_lowercase().contains(&text.to_lowercase()))
+        {
+            continue;
+        }
+        info.parent_id = Some(parent.to_owned());
+        sessions.push(info);
+    }
 }
 
 async fn do_list_agent_sessions(
@@ -806,6 +1113,13 @@ async fn do_list_agent_sessions(
         }
     }
 
+    append_linked_children(state, query, agent_id, &mut sessions).await;
+    // Hide internal ephemeral sessions and dead sessions whose working directory no longer exists on disk.
+    sessions.retain(|s| !state.agent_runtime.is_ephemeral_session(&s.asid.0));
+    drop_missing_directory_sessions(&mut sessions, query.directory.as_deref());
+    apply_session_parent_links(state, &mut sessions).await;
+    sessions.retain(|session| query.keeps_parent(session.parent_id.as_deref()));
+
     // Sort newest first
     sessions.sort_by_key(|b| std::cmp::Reverse(b.updated_ms));
 
@@ -836,69 +1150,56 @@ async fn do_create_agent_session(
     };
     refuse_remote_elevation(
         state,
-        body.mode.as_deref().is_some_and(|mode| {
-            crate::agents::auto_approve::is_elevating(manager.agent().kind(), mode)
-        }),
+        headers,
+        body.auto_approve == Some(true)
+            || body.mode.as_deref().is_some_and(|mode| {
+                crate::agents::auto_approve::is_elevating(manager.agent().kind(), mode)
+            }),
     )?;
 
-    let directory = expand_directory_param(body.directory.as_deref());
-    let validated_dir = match directory.as_deref() {
-        Some(dir) if !dir.trim().is_empty() => {
-            let p = std::path::Path::new(dir.trim());
-            if !p.is_absolute() {
-                return Err(api_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_directory",
-                    "Working directory must be an absolute path",
-                ));
-            }
-            let canonical = std::fs::canonicalize(p).map_err(|e| {
-                api_error(
-                    StatusCode::BAD_REQUEST,
-                    "directory_not_found",
-                    &format!("Directory does not exist or is inaccessible: {e}"),
-                )
-            })?;
-            if !canonical.is_dir() {
-                return Err(api_error(
-                    StatusCode::BAD_REQUEST,
-                    "not_a_directory",
-                    "Specified path is not a directory",
-                ));
-            }
-            Some(canonical.to_string_lossy().to_string())
-        }
-        // The App shows `~/` for a session it opens without naming a folder,
-        // so that is the folder it gets. Left as `None`, OpenCode used its own
-        // cwd and DeepSeek Harness refused the relative "." outright.
-        _ => dirs::home_dir().map(|home| home.to_string_lossy().to_string()),
-    };
+    let validated_dir = validate_session_directory(body.directory.as_deref())?;
 
+    if crate::mcp::inject::enabled(&state.config) && manager.agent().adds_mcp_servers() {
+        crate::mcp::inject::prepare_session_agent(
+            &state.config,
+            state.mcp_tokens.as_ref(),
+            manager.agent().as_ref(),
+            validated_dir.as_deref(),
+        )
+        .await
+        .map_err(agent_error)?;
+    }
     let session = manager
         .sessions()
-        .create_session(
+        .create_session_with_auto_approve(
             validated_dir.as_deref(),
             body.model.as_ref(),
             body.mode.as_deref(),
+            body.auto_approve == Some(true),
         )
         .await
         .map_err(|e| api_error(StatusCode::BAD_GATEWAY, "agent_error", &e.to_string()))?;
 
+    if body.ephemeral {
+        state.agent_runtime.mark_ephemeral_session(&session.asid.0);
+    }
     state
         .agent_runtime
         .record_session_route(&session.asid.0, manager.agent().kind())
         .await;
     // Only what the App named; a session created without a choice changes
-    // nothing remembered. The new session's model list is kept too.
-    super::session_defaults::after_create(
-        &state.db,
-        &manager,
-        &session.asid.0,
-        validated_dir.as_deref(),
-        body.model.as_ref(),
-        body.mode.as_deref(),
-    )
-    .await;
+    // nothing remembered. Ephemeral helper sessions never overwrite user defaults.
+    if !body.ephemeral {
+        super::session_defaults::after_create(
+            &state.db,
+            &manager,
+            &session.asid.0,
+            validated_dir.as_deref(),
+            body.model.as_ref(),
+            body.mode.as_deref(),
+        )
+        .await;
+    }
 
     Ok(Json(content_envelope(json!(session))))
 }
@@ -945,6 +1246,7 @@ async fn socket_read_agent_session(
             .map_err(agent_error)?
     };
     let directory = snapshot.info.directory.clone();
+    apply_session_parent_links(state, std::slice::from_mut(&mut snapshot.info)).await;
     let plumbing = for_session(state, asid).await;
     hide_in_items(&mut snapshot.timeline, plumbing);
     if plumbing.task {
@@ -952,7 +1254,9 @@ async fn socket_read_agent_session(
     }
     message_images::attach_to_items(state, asid, directory.as_deref(), &mut snapshot.timeline)
         .await;
+    dedupe_redundant_tool_content(&mut snapshot.timeline);
     message_images::attach_to_inbox(state, asid, &mut snapshot.inbox).await;
+    state.preview_cache.maybe_save(&state.db, &snapshot);
 
     // A session the reader is sitting on is polled and mostly unchanged; the
     // whole snapshot is the expensive thing to send twice.
@@ -963,18 +1267,37 @@ async fn socket_read_agent_session(
 /// exact HTTP projection, including hidden internal rows and image attachment.
 pub(crate) async fn socket_history(
     state: &AppState,
-    asid: &str,
-    operation: &str,
-    refresh: bool,
-    after: u64,
-    cursor: Option<&str>,
+    request: &super::ws_routes::HistoryRequest,
 ) -> ApiResult<Json<Value>> {
-    match operation {
-        "window" => socket_history_window(state, asid, cursor, refresh).await,
-        "page" => socket_history_page(state, asid, cursor).await,
-        "snapshot" => socket_read_agent_session(state, asid, refresh).await,
+    let asid = &request.asid;
+    let cursor = request.cursor.as_deref();
+    match request.operation.as_str() {
+        "window" => {
+            read_history_window(
+                state,
+                asid,
+                HistoryWindowQuery {
+                    cursor: request.cursor.clone(),
+                    refresh: request.refresh,
+                    retained: request.retained,
+                    limit: request.limit,
+                    if_seq: request.if_seq,
+                    grouped: request.grouped,
+                },
+            )
+            .await
+        }
+        "page" => socket_history_page_grouped(state, asid, cursor, request.grouped).await,
+        "group" => {
+            socket_timeline_group(state, asid, request.group_id.as_deref().unwrap_or_default())
+                .await
+        }
+        "snapshot" => socket_read_agent_session(state, asid, request.refresh).await,
         "earlier" => socket_load_earlier_timeline(state, asid).await,
-        "delta" => socket_get_agent_session_timeline(state, asid, after).await,
+        "delta" => {
+            socket_get_agent_session_timeline_grouped(state, asid, request.after, request.grouped)
+                .await
+        }
         _ => Err(api_error(
             StatusCode::BAD_REQUEST,
             "invalid_operation",
@@ -985,9 +1308,17 @@ pub(crate) async fn socket_history(
 
 #[derive(Default, Deserialize)]
 struct HistoryWindowQuery {
+    limit: Option<usize>,
+    if_seq: Option<u64>,
     cursor: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bool_param")]
     refresh: bool,
+    /// Answer only from what the mirror already holds: never read the agent,
+    /// never start or wake it.
+    #[serde(default, deserialize_with = "deserialize_bool_param")]
+    retained: bool,
+    #[serde(default, deserialize_with = "deserialize_bool_param")]
+    grouped: bool,
 }
 
 async fn history_window_global(
@@ -997,7 +1328,46 @@ async fn history_window_global(
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     require_device(&state, &headers)?;
-    socket_history_window(&state, &asid, query.cursor.as_deref(), query.refresh).await
+    read_history_window(&state, &asid, query).await
+}
+
+async fn read_history_window(
+    state: &AppState,
+    asid: &str,
+    query: HistoryWindowQuery,
+) -> ApiResult<Json<Value>> {
+    use super::adapters::memory_mirror::history_window::{MAX_WINDOW_LIMIT, WINDOW_ROWS};
+    let limit = query.limit.unwrap_or(WINDOW_ROWS);
+    if !(1..=MAX_WINDOW_LIMIT).contains(&limit)
+        || (query.if_seq.is_some() && query.cursor.is_none())
+    {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_window",
+            "Use a limit from 1 to 500 and a cursor with if_seq",
+        ));
+    }
+    if query.retained {
+        return retained_history_window_grouped(
+            state,
+            asid,
+            query.cursor.as_deref(),
+            limit,
+            query.if_seq,
+            query.grouped,
+        )
+        .await;
+    }
+    socket_history_window_grouped(
+        state,
+        asid,
+        query.cursor.as_deref(),
+        query.refresh,
+        limit,
+        query.if_seq,
+        query.grouped,
+    )
+    .await
 }
 
 async fn history_page_global(
@@ -1007,7 +1377,16 @@ async fn history_page_global(
     Json(query): Json<HistoryWindowQuery>,
 ) -> ApiResult<Json<Value>> {
     require_device(&state, &headers)?;
-    socket_history_page(&state, &asid, query.cursor.as_deref()).await
+    socket_history_page_grouped(&state, &asid, query.cursor.as_deref(), query.grouped).await
+}
+
+async fn history_group_global(
+    State(state): State<AppState>,
+    Path((asid, group_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    require_device(&state, &headers)?;
+    socket_timeline_group(&state, &asid, &group_id).await
 }
 
 fn validate_history_cursor(cursor: Option<&str>) -> ApiResult<()> {
@@ -1021,45 +1400,236 @@ fn validate_history_cursor(cursor: Option<&str>) -> ApiResult<()> {
     Ok(())
 }
 
+#[cfg(test)]
 async fn socket_history_window(
     state: &AppState,
     asid: &str,
     cursor: Option<&str>,
     refresh: bool,
+    limit: usize,
+    if_seq: Option<u64>,
+) -> ApiResult<Json<Value>> {
+    socket_history_window_grouped(state, asid, cursor, refresh, limit, if_seq, false).await
+}
+
+async fn socket_history_window_grouped(
+    state: &AppState,
+    asid: &str,
+    cursor: Option<&str>,
+    refresh: bool,
+    limit: usize,
+    if_seq: Option<u64>,
+    grouped: bool,
 ) -> ApiResult<Json<Value>> {
     validate_history_cursor(cursor)?;
     let manager = session_manager_or_err(state, asid).await?;
     if !manager.agent().supports_earlier_timeline() {
         // Providers without older paging must retain the complete cached
         // snapshot; otherwise opening a bounded window would hide history.
-        return socket_read_agent_session(state, asid, refresh).await;
+        if !grouped {
+            return socket_read_agent_session(state, asid, refresh).await;
+        }
+        let id = AgentSessionId(asid.to_string());
+        let mut snapshot = if refresh {
+            manager
+                .sessions()
+                .refresh_snapshot(&id)
+                .await
+                .map_err(agent_error)?
+        } else {
+            manager
+                .sessions()
+                .get_snapshot(&id)
+                .await
+                .map_err(agent_error)?
+        };
+        state.preview_cache.maybe_save(&state.db, &snapshot);
+        let plumbing = for_session(state, asid).await;
+        hide_in_items(&mut snapshot.timeline, plumbing);
+        if plumbing.task {
+            hide_in_inbox(&mut snapshot.inbox);
+        }
+        snapshot.timeline =
+            super::domain::group_timeline_items(&snapshot.timeline, &snapshot.permissions);
+        let window = super::adapters::memory_mirror::history_window::HistoryWindow {
+            snapshot,
+            history_cursor: None,
+            unchanged: false,
+            omit_cursor: false,
+        };
+        return project_history_window(state, asid, window, true).await;
     }
-    let mut window = manager
+    let plumbing = for_session(state, asid).await;
+    let session_id = AgentSessionId(asid.to_owned());
+    let window = manager
         .sessions()
-        .history_window(&AgentSessionId(asid.to_owned()), cursor, refresh)
+        .history_window_with_options(
+            &session_id,
+            cursor,
+            refresh,
+            limit,
+            if_seq,
+            grouped,
+            plumbing,
+        )
         .await
         .map_err(agent_error)?;
-    let snapshot = &mut window.snapshot;
+    if grouped {
+        if let Some(raw_snapshot) = manager.sessions().retained_snapshot(&session_id).await {
+            state.preview_cache.maybe_save(&state.db, &raw_snapshot);
+        }
+    } else {
+        state.preview_cache.maybe_save(&state.db, &window.snapshot);
+    }
+    project_history_window(state, asid, window, grouped).await
+}
+
+/// A peek at what the Gateway already retains for a session. A session the
+/// mirror has no history for is `404 not_retained`; answering it must not
+/// start the agent or read its transcript.
+#[cfg(test)]
+async fn retained_history_window(
+    state: &AppState,
+    asid: &str,
+    cursor: Option<&str>,
+    limit: usize,
+    if_seq: Option<u64>,
+) -> ApiResult<Json<Value>> {
+    retained_history_window_grouped(state, asid, cursor, limit, if_seq, false).await
+}
+
+async fn retained_history_window_grouped(
+    state: &AppState,
+    asid: &str,
+    cursor: Option<&str>,
+    limit: usize,
+    if_seq: Option<u64>,
+    grouped: bool,
+) -> ApiResult<Json<Value>> {
+    validate_history_cursor(cursor)?;
+    let not_retained = || {
+        api_error(
+            StatusCode::NOT_FOUND,
+            "not_retained",
+            "The Gateway holds no history for this session",
+        )
+    };
     let plumbing = for_session(state, asid).await;
-    hide_in_items(&mut snapshot.timeline, plumbing);
+    let session_id = AgentSessionId(asid.to_owned());
+    let (window, already_filtered) =
+        if let Some(manager) = state.agent_runtime.retained_manager(asid).await {
+            let pageable = manager.agent().supports_earlier_timeline();
+            let limit = if pageable { limit } else { usize::MAX };
+            match manager
+                .sessions()
+                .retained_window_with_options(&session_id, cursor, limit, if_seq, grouped, plumbing)
+                .await
+                .map_err(agent_error)?
+            {
+                Some(mut window) => {
+                    if !pageable {
+                        window.history_cursor = None;
+                    }
+                    (window, grouped)
+                }
+                None if cursor.is_none() => {
+                    let mut snapshot = match state.preview_cache.load(&state.db, asid).await {
+                        Some(snapshot) => snapshot,
+                        None => manager
+                            .sessions()
+                            .preview_snapshot(&session_id)
+                            .await
+                            .ok_or_else(not_retained)?,
+                    };
+                    if grouped {
+                        hide_in_items(&mut snapshot.timeline, plumbing);
+                        snapshot.timeline = super::domain::group_timeline_items(
+                            &snapshot.timeline,
+                            &snapshot.permissions,
+                        );
+                    }
+                    let omit_cursor = pageable && !snapshot.timeline.is_empty();
+                    (
+                        super::adapters::memory_mirror::history_window::HistoryWindow {
+                            snapshot,
+                            history_cursor: None,
+                            unchanged: false,
+                            omit_cursor,
+                        },
+                        grouped,
+                    )
+                }
+                None => return Err(not_retained()),
+            }
+        } else if cursor.is_none() {
+            let mut snapshot = state
+                .preview_cache
+                .load(&state.db, asid)
+                .await
+                .ok_or_else(not_retained)?;
+            if grouped {
+                hide_in_items(&mut snapshot.timeline, plumbing);
+                snapshot.timeline =
+                    super::domain::group_timeline_items(&snapshot.timeline, &snapshot.permissions);
+            }
+            let omit_cursor = !snapshot.timeline.is_empty();
+            (
+                super::adapters::memory_mirror::history_window::HistoryWindow {
+                    snapshot,
+                    history_cursor: None,
+                    unchanged: false,
+                    omit_cursor,
+                },
+                grouped,
+            )
+        } else {
+            return Err(not_retained());
+        };
+    project_history_window(state, asid, window, already_filtered).await
+}
+
+async fn project_history_window(
+    state: &AppState,
+    asid: &str,
+    mut window: super::adapters::memory_mirror::history_window::HistoryWindow,
+    already_filtered: bool,
+) -> ApiResult<Json<Value>> {
+    let snapshot = &mut window.snapshot;
+    apply_session_parent_links(state, std::slice::from_mut(&mut snapshot.info)).await;
+    let plumbing = for_session(state, asid).await;
+    if !already_filtered {
+        hide_in_items(&mut snapshot.timeline, plumbing);
+    }
     if plumbing.task {
         hide_in_inbox(&mut snapshot.inbox);
     }
-    message_images::attach_to_items(
-        state,
-        asid,
-        snapshot.info.directory.as_deref(),
-        &mut snapshot.timeline,
-    )
-    .await;
-    message_images::attach_to_inbox(state, asid, &mut snapshot.inbox).await;
-    Ok(Json(content_envelope(json!(window))))
+    message_images::attach_window(state, asid, snapshot).await;
+    dedupe_redundant_tool_content(&mut snapshot.timeline);
+    let mut data = json!(window);
+    if window.omit_cursor {
+        data.as_object_mut().unwrap().remove("history_cursor");
+    }
+    if window.unchanged {
+        data.as_object_mut().unwrap().remove("timeline");
+        data["unchanged"] = json!(true);
+    }
+    Ok(Json(content_envelope(data)))
 }
 
+#[cfg(test)]
 async fn socket_history_page(
     state: &AppState,
     asid: &str,
     cursor: Option<&str>,
+) -> ApiResult<Json<Value>> {
+    socket_history_page_grouped(state, asid, cursor, false).await
+}
+
+async fn socket_history_page_grouped(
+    state: &AppState,
+    asid: &str,
+    cursor: Option<&str>,
+    grouped: bool,
 ) -> ApiResult<Json<Value>> {
     validate_history_cursor(cursor)?;
     let cursor = cursor.ok_or_else(|| {
@@ -1070,14 +1640,109 @@ async fn socket_history_page(
         )
     })?;
     let manager = session_manager_or_err(state, asid).await?;
+    let plumbing = for_session(state, asid).await;
     let mut page = manager
         .sessions()
-        .history_page(&AgentSessionId(asid.to_owned()), cursor)
+        .history_page_with_options(&AgentSessionId(asid.to_owned()), cursor, grouped, plumbing)
         .await
         .map_err(agent_error)?;
-    hide_in_items(&mut page.items, for_session(state, asid).await);
+    if !grouped {
+        hide_in_items(&mut page.items, plumbing);
+    }
     message_images::attach_to_items(state, asid, None, &mut page.items).await;
+    dedupe_redundant_tool_content(&mut page.items);
     Ok(Json(content_envelope(json!(page))))
+}
+
+async fn socket_timeline_group(
+    state: &AppState,
+    asid: &str,
+    group_id: &str,
+) -> ApiResult<Json<Value>> {
+    if group_id.is_empty() || group_id.len() > 4096 || group_id.chars().any(char::is_control) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_group_id",
+            "Invalid timeline group identifier",
+        ));
+    }
+    let manager = session_manager_or_err(state, asid).await?;
+    let plumbing = for_session(state, asid).await;
+    let Some((first_item_id, mut items)) = manager
+        .sessions()
+        .timeline_group(&AgentSessionId(asid.to_owned()), group_id, plumbing)
+        .await
+        .map_err(agent_error)?
+    else {
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Timeline group not found",
+        ));
+    };
+    message_images::attach_to_items(state, asid, None, &mut items).await;
+    dedupe_redundant_tool_content(&mut items);
+    let mut body = content_envelope(json!({
+        "group_id": format!("grp_{first_item_id}"),
+        "items": items,
+    }));
+    body["ok"] = json!(true);
+    Ok(Json(body))
+}
+
+/// Drop `ToolCall.content` on the wire when it is an exact pure-text duplicate
+/// of `ToolCall.output`. Any content array carrying files, images, diffs, or
+/// non-text structured blocks is preserved verbatim.
+fn dedupe_redundant_tool_content(items: &mut [super::domain::TimelineItem]) {
+    for item in items {
+        match &mut item.part {
+            super::domain::AgentPart::Tool(call) => dedupe_single_tool_call(call),
+            super::domain::AgentPart::ToolGroup(group) => {
+                if let Some(ref mut single) = group.single_item {
+                    if let super::domain::AgentPart::Tool(ref mut call) = single.part {
+                        dedupe_single_tool_call(call);
+                    }
+                }
+                for surfaced in &mut group.surfaced {
+                    if let super::domain::AgentPart::Tool(ref mut call) = surfaced.part {
+                        dedupe_single_tool_call(call);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn dedupe_single_tool_call(call: &mut super::domain::ToolCall) {
+    let (Some(Value::String(output)), Some(Value::Array(blocks))) = (&call.output, &call.content)
+    else {
+        return;
+    };
+    let pure_text = !blocks.is_empty()
+        && blocks.iter().all(|block| match block {
+            Value::String(_) => true,
+            Value::Object(map) => {
+                map.get("type").and_then(Value::as_str) == Some("text")
+                    && map.get("text").and_then(Value::as_str).is_some()
+                    && map.len() <= 2
+            }
+            _ => false,
+        });
+    if !pure_text {
+        return;
+    }
+    let flattened: Vec<&str> = blocks
+        .iter()
+        .filter_map(|block| match block {
+            Value::String(s) => Some(s.as_str()),
+            Value::Object(map) => map.get("text").and_then(Value::as_str),
+            _ => None,
+        })
+        .collect();
+    if flattened.join("\n") == *output {
+        call.content = None;
+    }
 }
 
 async fn do_get_agent_session_events(
@@ -1154,29 +1819,52 @@ async fn socket_load_earlier_timeline(state: &AppState, asid: &str) -> ApiResult
     }))))
 }
 
+#[cfg(test)]
 async fn do_get_agent_session_timeline(
     state: &AppState,
     asid: &str,
     after_seq: u64,
     headers: &HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    require_device(state, headers)?;
-    socket_get_agent_session_timeline(state, asid, after_seq).await
+    do_get_agent_session_timeline_grouped(state, asid, after_seq, false, headers).await
 }
 
-async fn socket_get_agent_session_timeline(
+async fn do_get_agent_session_timeline_grouped(
     state: &AppState,
     asid: &str,
     after_seq: u64,
+    grouped: bool,
+    headers: &HeaderMap,
+) -> ApiResult<Json<Value>> {
+    require_device(state, headers)?;
+    socket_get_agent_session_timeline_grouped(state, asid, after_seq, grouped).await
+}
+
+async fn socket_get_agent_session_timeline_grouped(
+    state: &AppState,
+    asid: &str,
+    after_seq: u64,
+    grouped: bool,
 ) -> ApiResult<Json<Value>> {
     let manager = session_manager_or_err(state, asid).await?;
+    let plumbing = for_session(state, asid).await;
+    let session_id = AgentSessionId(asid.to_string());
 
-    let (mut items, status, resync, latest_seq) = manager
-        .mirror()
-        .get_timeline_delta(&AgentSessionId(asid.to_string()), after_seq)
-        .await;
-    hide_in_items(&mut items, for_session(state, asid).await);
+    let (mut items, status, resync, latest_seq) = if grouped {
+        manager
+            .mirror()
+            .get_timeline_delta_grouped(&session_id, after_seq, plumbing)
+            .await
+    } else {
+        let (mut raw, status, resync, latest_seq) = manager
+            .mirror()
+            .get_timeline_delta(&session_id, after_seq)
+            .await;
+        hide_in_items(&mut raw, plumbing);
+        (raw, status, resync, latest_seq)
+    };
     message_images::attach_to_items(state, asid, None, &mut items).await;
+    dedupe_redundant_tool_content(&mut items);
 
     let payload = json!({
         "items": items,
@@ -1199,6 +1887,7 @@ async fn do_switch_mode(
     let manager = session_manager_or_err(state, asid).await?;
     refuse_remote_elevation(
         state,
+        headers,
         crate::agents::auto_approve::is_elevating(manager.agent().kind(), mode),
     )?;
 
@@ -1212,60 +1901,24 @@ async fn do_switch_mode(
     Ok(Json(content_envelope(json!({ "ok": true }))))
 }
 
-/// `{enabled, native}`: whether the session runs in the agent's own bypass
-/// mode, and that mode's native name. A bypass is never remembered as a
+/// `{enabled, native}`: the agent's own session permission bypass setting
+/// and its native name. A bypass is never remembered as a
 /// session default (`session_defaults::ELEVATING_MODES`).
-async fn auto_approve_state(
-    manager: &super::manager::AgentManager,
-    asid: &str,
-) -> ApiResult<Json<Value>> {
-    let native = crate::agents::auto_approve::native_bypass(manager.agent().kind())
-        .map(|bypass| bypass.native);
-    let enabled = manager
-        .agent()
-        .auto_approve(asid)
-        .await
-        .map_err(agent_error)?;
-    Ok(Json(content_envelope(json!({
-        "enabled": enabled,
-        "native": native,
-    }))))
-}
-
-async fn do_get_auto_approve(
-    state: &AppState,
-    asid: &str,
-    headers: &HeaderMap,
-) -> ApiResult<Json<Value>> {
-    require_device(state, headers)?;
-    let manager = session_manager_or_err(state, asid).await?;
-    auto_approve_state(&manager, asid).await
-}
-
-async fn do_set_auto_approve(
-    state: &AppState,
-    asid: &str,
-    enabled: bool,
-    headers: &HeaderMap,
-) -> ApiResult<Json<Value>> {
-    require_device(state, headers)?;
-    refuse_remote_elevation(state, enabled)?;
-    let manager = session_manager_or_err(state, asid).await?;
-    manager
-        .agent()
-        .set_auto_approve(asid, enabled)
-        .await
-        .map_err(agent_error)?;
-    auto_approve_state(&manager, asid).await
-}
-
 /// Putting an agent into a mode where it stops asking is the owner's
-/// choice, made in config.json on this computer, never from a device.
+/// choice, made in config.json on this computer or through the local desktop app
+/// authenticated via `local-client.json`, never from a remote device.
 /// Every route that can select such a mode -- the auto-approve switch, the
 /// mode route and session creation -- passes its request through here;
 /// leaving such a mode is never refused.
-fn refuse_remote_elevation(state: &AppState, elevating: bool) -> ApiResult<()> {
-    if elevating && !state.config.allow_remote_auto_approve {
+fn refuse_remote_elevation(
+    state: &AppState,
+    headers: &HeaderMap,
+    elevating: bool,
+) -> ApiResult<()> {
+    if elevating
+        && !state.config.allow_remote_auto_approve
+        && crate::platform::local_client::caller(headers).is_none()
+    {
         return Err(api_error(
             StatusCode::FORBIDDEN,
             "auto_approve_disabled",
@@ -1284,11 +1937,14 @@ async fn do_find_agent_files(
     state: &AppState,
     scope: FileSearchScope<'_>,
     query: &str,
+    offset: usize,
     limit: usize,
     directory: Option<&str>,
     headers: &HeaderMap,
 ) -> ApiResult<Json<Value>> {
     require_device(state, headers)?;
+    let offset = offset.min(crate::composer::FILE_SEARCH_MAX_OFFSET);
+    let limit = limit.clamp(1, crate::composer::FILE_SEARCH_MAX_LIMIT);
 
     let (manager, directory) = match scope {
         FileSearchScope::Session(asid) => {
@@ -1327,28 +1983,65 @@ async fn do_find_agent_files(
     let directory = directory.as_deref();
     require_directory(directory)?;
 
-    let files = manager
+    let fetch_total = offset.saturating_add(limit);
+    let agent_files = match manager
         .agent()
-        .find_files(query, limit, directory)
+        .find_files(query, fetch_total, directory)
         .await
-        .map_err(agent_error)?;
+    {
+        Ok(files) => Some(files),
+        Err(crate::agents::ports::AgentError::Unsupported(_)) => None,
+        Err(err) => return Err(agent_error(err)),
+    };
 
-    let hits: Vec<Value> = files
-        .iter()
-        .filter_map(|f| {
-            let path = f.get("path").and_then(Value::as_str)?;
-            let name = std::path::Path::new(path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(path);
-            let kind = f.get("type").and_then(Value::as_str).unwrap_or("file");
-            Some(json!({
-                "path": path,
-                "name": name,
-                "kind": kind,
-            }))
-        })
-        .collect();
+    let hits: Vec<Value> = if let Some(files) = agent_files {
+        files
+            .iter()
+            .skip(offset)
+            .take(limit)
+            .filter_map(|f| {
+                let path = f.get("path").and_then(Value::as_str)?;
+                let name = std::path::Path::new(path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(path);
+                let kind = f.get("type").and_then(Value::as_str).unwrap_or("file");
+                Some(json!({
+                    "path": path,
+                    "name": name,
+                    "kind": kind,
+                }))
+            })
+            .collect()
+    } else if let Some(dir) = directory {
+        let root = std::path::PathBuf::from(dir);
+        let canonical = std::fs::canonicalize(&root).ok();
+        let scannable = canonical
+            .as_deref()
+            .is_some_and(crate::platform::assets::is_scannable_root);
+        if scannable {
+            let root = canonical.unwrap_or(root);
+            let needle = query.to_string();
+            tokio::task::spawn_blocking(move || {
+                crate::composer::search_files_page(&root, &needle, offset, limit)
+            })
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|hit| {
+                json!({
+                    "path": hit.path,
+                    "name": hit.name,
+                    "kind": hit.kind,
+                })
+            })
+            .collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
 
     Ok(Json(content_envelope(json!(hits))))
 }
@@ -1359,7 +2052,12 @@ async fn do_send_agent_prompt(
     body: SendAgentPromptBody,
     headers: &HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    require_device(state, headers)?;
+    // The same gate as `require_device`, keeping the caller so the sent
+    // message can say which device it came from.
+    let caller = crate::platform::http::require_device_or_peer(state, headers)?;
+    if caller.kind == crate::DeviceKind::Gateway {
+        return Err(crate::platform::http::peer_forbidden());
+    }
 
     let manager = session_manager_or_err(state, asid).await?;
 
@@ -1401,17 +2099,45 @@ async fn do_send_agent_prompt(
     } else {
         body.text.clone()
     };
+    let text = if crate::mcp::inject::enabled(&state.config) && manager.agent().adds_mcp_servers() {
+        if body.computer_ids.is_empty() {
+            let info = manager
+                .sessions()
+                .get_session(asid)
+                .await
+                .map_err(agent_error)?;
+            super::computer_context::prepare(
+                state,
+                manager.agent().as_ref(),
+                asid,
+                info.directory.as_deref(),
+            )
+            .await
+            .map_err(super::computer_context::ComputerContextError::before_dispatch)?;
+        }
+        crate::mcp::inject::brief_session(manager.agent().as_ref(), asid, &text).await
+    } else {
+        text
+    };
     let attachments = body.attachments.as_deref().unwrap_or(&[]);
-    manager
+    let session_id = AgentSessionId(asid.to_string());
+    let held_since = manager
+        .mirror()
+        .held_prompt_boundary(&session_id, body.delivery.as_deref())
+        .await;
+    // Stamped before it goes: the turn it starts may delegate at once.
+    let prompted = state.tasks.person_prompted(asid);
+    let native_message_id = manager
         .prompts()
-        .send_prompt_with_display(
-            &AgentSessionId(asid.to_string()),
+        .send_with_receipt(
+            &session_id,
             &text,
             &body.text,
             attachments,
             body.delivery.as_deref(),
         )
         .await
+        .inspect_err(|_| state.tasks.person_prompt_failed(asid, prompted))
         .map_err(|e| match e {
             super::ports::agent::AgentError::InvalidRequest(_)
             | super::ports::agent::AgentError::TerminalInteraction(_)
@@ -1419,7 +2145,285 @@ async fn do_send_agent_prompt(
             _ => api_error(StatusCode::BAD_GATEWAY, "agent_error", &e.to_string()),
         })?;
 
+    crate::orchestration::kernel::observe_lead_prompt(
+        state,
+        manager.agent().kind(),
+        asid,
+        &body.text,
+        body.client_ref.as_deref().or(native_message_id.as_deref()),
+    );
+
+    // The prompt is already with the agent: showing who sent it is best effort
+    // and never turns an accepted prompt into an error.
+    let origin = super::domain::MessageOrigin {
+        device_id: caller.device_id,
+        name: caller.name,
+    };
+    manager
+        .mirror()
+        .present_user_prompt(
+            &session_id,
+            &body.text,
+            origin,
+            native_message_id.as_deref(),
+            held_since,
+        )
+        .await;
+
     let mut accepted = json!({ "submitted": true });
+    if let Some(client_ref) = body.client_ref {
+        accepted["client_ref"] = json!(client_ref);
+    }
+    Ok(Json(content_envelope(accepted)))
+}
+
+async fn do_handoff_agent_session(
+    state: &AppState,
+    asid: &str,
+    body: super::handoff::HandoffSessionBody,
+    headers: &HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let caller = crate::platform::http::require_device_or_peer(state, headers)?;
+    if caller.kind == crate::DeviceKind::Gateway {
+        return Err(crate::platform::http::peer_forbidden());
+    }
+
+    let has_attachments = body
+        .attachments
+        .as_ref()
+        .is_some_and(|items| !items.is_empty());
+    if !has_attachments || !body.text.is_empty() {
+        validate_text(&body.text)?;
+    }
+
+    if body.client_ref.as_ref().is_some_and(|value| {
+        value.is_empty()
+            || value.len() > 128
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    }) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {
+                "code": "invalid_client_ref",
+                "message": "client_ref must be 1 to 128 of A-Z, a-z, 0-9, - and _",
+                "delivery": "not_sent"
+            }})),
+        ));
+    }
+
+    let target_asid = body
+        .target_asid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let target_agent_id = body
+        .target_agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if target_asid.is_some() == target_agent_id.is_some() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_handoff_target",
+            "Specify exactly one of target_asid or target_agent_id",
+        ));
+    }
+    if target_asid == Some(asid) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_handoff_target",
+            "Cannot hand off a session to itself",
+        ));
+    }
+
+    let source_manager = session_manager_or_err(state, asid).await?;
+    let source_sid = AgentSessionId(asid.to_owned());
+    let (source_info, source_timeline) =
+        match source_manager.sessions().get_snapshot(&source_sid).await {
+            Ok(snap) => (snap.info, snap.timeline),
+            Err(_) => (
+                source_manager
+                    .sessions()
+                    .get_session(asid)
+                    .await
+                    .map_err(agent_error)?,
+                Vec::new(),
+            ),
+        };
+    let handoff_context = super::handoff::build_handoff_context(&source_info, &source_timeline);
+
+    let (target_manager, mut target_info, created) = if let Some(dst_asid) = target_asid {
+        let mgr = session_manager_or_err(state, dst_asid).await?;
+        let info = mgr
+            .sessions()
+            .get_session(dst_asid)
+            .await
+            .map_err(agent_error)?;
+        (mgr, info, false)
+    } else {
+        let dst_agent = target_agent_id.expect("checked above");
+        let mgr = agent_manager_or_err(state, dst_agent).await?;
+        let inherited_auto_approve = match body.auto_approve {
+            Some(flag) => flag,
+            None => source_manager
+                .agent()
+                .auto_approve(asid)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(false),
+        };
+        refuse_remote_elevation(
+            state,
+            headers,
+            inherited_auto_approve
+                || body.mode.as_deref().is_some_and(|mode| {
+                    crate::agents::auto_approve::is_elevating(mgr.agent().kind(), mode)
+                }),
+        )?;
+        let dir_raw = body
+            .directory
+            .as_deref()
+            .or(source_info.directory.as_deref());
+        let validated_dir = validate_session_directory(dir_raw)?;
+        if crate::mcp::inject::enabled(&state.config) && mgr.agent().adds_mcp_servers() {
+            crate::mcp::inject::prepare_session_agent(
+                &state.config,
+                state.mcp_tokens.as_ref(),
+                mgr.agent().as_ref(),
+                validated_dir.as_deref(),
+            )
+            .await
+            .map_err(agent_error)?;
+        }
+        let info = mgr
+            .sessions()
+            .create_session_with_auto_approve(
+                validated_dir.as_deref(),
+                body.model.as_ref(),
+                body.mode.as_deref(),
+                inherited_auto_approve,
+            )
+            .await
+            .map_err(|e| api_error(StatusCode::BAD_GATEWAY, "agent_error", &e.to_string()))?;
+        state
+            .agent_runtime
+            .record_session_route(&info.asid.0, mgr.agent().kind())
+            .await;
+        super::session_defaults::after_create(
+            &state.db,
+            &mgr,
+            &info.asid.0,
+            validated_dir.as_deref(),
+            body.model.as_ref(),
+            body.mode.as_deref(),
+        )
+        .await;
+        (mgr, info, true)
+    };
+
+    let comp_context = super::computer_context::context(state, &body.computer_ids)
+        .await
+        .map_err(super::computer_context::ComputerContextError::before_dispatch)?;
+    let discover_tools =
+        crate::mcp::inject::enabled(&state.config) && target_manager.agent().adds_mcp_servers();
+    if comp_context.is_some() || discover_tools {
+        super::computer_context::prepare(
+            state,
+            target_manager.agent().as_ref(),
+            &target_info.asid.0,
+            target_info.directory.as_deref(),
+        )
+        .await
+        .map_err(super::computer_context::ComputerContextError::before_dispatch)?;
+    }
+
+    let wire_text = super::handoff::format_handoff_wire_prompt(
+        &body.text,
+        handoff_context.as_deref(),
+        comp_context.as_deref(),
+    );
+    let wire_text = if discover_tools {
+        crate::mcp::inject::brief_session(
+            target_manager.agent().as_ref(),
+            &target_info.asid.0,
+            &wire_text,
+        )
+        .await
+    } else {
+        wire_text
+    };
+    let display_text = if body.text.trim().is_empty() {
+        format!("Continue from {}", source_info.title.trim())
+    } else {
+        body.text.clone()
+    };
+    let attachments = body.attachments.as_deref().unwrap_or(&[]);
+    let target_sid = target_info.asid.clone();
+    let held_since = target_manager
+        .mirror()
+        .held_prompt_boundary(&target_sid, body.delivery.as_deref())
+        .await;
+    let prompted = state.tasks.person_prompted(&target_sid.0);
+    let native_message_id = target_manager
+        .prompts()
+        .send_with_receipt(
+            &target_sid,
+            &wire_text,
+            &display_text,
+            attachments,
+            body.delivery.as_deref(),
+        )
+        .await
+        .inspect_err(|_| state.tasks.person_prompt_failed(&target_sid.0, prompted))
+        .map_err(|e| match e {
+            super::ports::agent::AgentError::InvalidRequest(_)
+            | super::ports::agent::AgentError::TerminalInteraction(_)
+            | super::ports::agent::AgentError::OpenRequired(_) => agent_error(e),
+            _ => api_error(StatusCode::BAD_GATEWAY, "agent_error", &e.to_string()),
+        })?;
+
+    let origin = super::domain::MessageOrigin {
+        device_id: caller.device_id,
+        name: caller.name,
+    };
+    target_manager
+        .mirror()
+        .present_user_prompt(
+            &target_sid,
+            &display_text,
+            origin,
+            native_message_id.as_deref(),
+            held_since,
+        )
+        .await;
+
+    if let Ok(refreshed) = target_manager.sessions().get_session(&target_sid.0).await {
+        target_info = refreshed;
+    }
+
+    let notice =
+        super::handoff::format_outgoing_handoff_notice(&target_info, created, &display_text);
+    source_manager
+        .mirror()
+        .present_system_notice(
+            &source_sid,
+            super::handoff::HANDOFF_NOTICE_DESCRIPTION,
+            &notice,
+        )
+        .await;
+
+    let mut accepted = json!({
+        "submitted": true,
+        "created": created,
+        "source_asid": asid,
+        "target_asid": target_info.asid.0,
+        "target_agent_id": target_info.agent_id,
+        "target_session": target_info,
+    });
     if let Some(client_ref) = body.client_ref {
         accepted["client_ref"] = json!(client_ref);
     }
@@ -1709,6 +2713,436 @@ async fn discard_agent_vcs_file(
         "discarded an agent session change"
     );
     Ok(answer)
+}
+
+async fn get_agent_vcs_overview(
+    State(state): State<AppState>,
+    Path(asid): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    require_device(&state, &headers)?;
+    let toplevel = agent_session_checkout(&state, &asid).await?;
+    vcs_routes::overview(toplevel.as_deref()).await
+}
+
+async fn stage_agent_vcs_files(
+    State(state): State<AppState>,
+    Path(asid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<VcsStageBody>,
+) -> ApiResult<Json<Value>> {
+    require_device(&state, &headers)?;
+    let toplevel = agent_session_checkout(&state, &asid).await?;
+    vcs_routes::stage(toplevel.as_deref(), &body).await
+}
+
+async fn unstage_agent_vcs_files(
+    State(state): State<AppState>,
+    Path(asid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<VcsStageBody>,
+) -> ApiResult<Json<Value>> {
+    require_device(&state, &headers)?;
+    let toplevel = agent_session_checkout(&state, &asid).await?;
+    vcs_routes::unstage(toplevel.as_deref(), &body).await
+}
+
+async fn checkout_agent_vcs(
+    State(state): State<AppState>,
+    Path(asid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<VcsCheckoutBody>,
+) -> ApiResult<Json<Value>> {
+    require_device(&state, &headers)?;
+    let toplevel = agent_session_checkout(&state, &asid).await?;
+    vcs_routes::checkout(toplevel.as_deref(), &body).await
+}
+
+async fn commit_agent_vcs(
+    State(state): State<AppState>,
+    Path(asid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<VcsCommitBody>,
+) -> ApiResult<Json<Value>> {
+    require_device(&state, &headers)?;
+    let toplevel = agent_session_checkout(&state, &asid).await?;
+    vcs_routes::commit(toplevel.as_deref(), &body).await
+}
+
+async fn ai_commit_agent_vcs(
+    State(state): State<AppState>,
+    Path(asid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<VcsAiCommitBody>,
+) -> ApiResult<Json<Value>> {
+    require_device(&state, &headers)?;
+    let outcome = execute_agent_vcs_ai_commit(&state, &asid, &body).await?;
+    Ok(Json(content_envelope(json!(outcome))))
+}
+
+fn downshift_commit_model(
+    base: Option<&ModelRef>,
+    catalog: Option<&super::domain::AgentCatalog>,
+) -> Option<ModelRef> {
+    let base = base?;
+    if let Some(cat) = catalog {
+        if let Some(model_info) = cat.models.iter().find(|m| m.id == base.model_id) {
+            let variants = model_info.variants.as_deref().unwrap_or(&[]);
+            if variants.is_empty() {
+                return Some(ModelRef {
+                    provider_id: base.provider_id.clone(),
+                    model_id: base.model_id.clone(),
+                    variant: None,
+                });
+            }
+            for preferred in ["none", "minimal", "low"] {
+                if let Some(found) = variants.iter().find(|v| {
+                    v.reasoning_effort
+                        .as_deref()
+                        .is_some_and(|e| e.eq_ignore_ascii_case(preferred))
+                        || v.id.eq_ignore_ascii_case(preferred)
+                }) {
+                    return Some(ModelRef {
+                        provider_id: base.provider_id.clone(),
+                        model_id: base.model_id.clone(),
+                        variant: Some(found.id.clone()),
+                    });
+                }
+            }
+            return Some(base.clone());
+        }
+    }
+    Some(ModelRef {
+        provider_id: base.provider_id.clone(),
+        model_id: base.model_id.clone(),
+        variant: Some("low".into()),
+    })
+}
+
+fn extract_ephemeral_commit_reply(timeline: &[super::domain::TimelineItem]) -> Option<String> {
+    use super::domain::{AgentPart, TimelineRole};
+
+    let mut ordered: Vec<&super::domain::TimelineItem> = timeline
+        .iter()
+        .filter(|item| item.role == TimelineRole::Assistant)
+        .collect();
+    ordered.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+
+    let mut groups: Vec<(String, String)> = Vec::new();
+    for item in ordered {
+        if let AgentPart::Text { text } = &item.part {
+            if let Some((last_id, buf)) = groups.last_mut() {
+                if *last_id == item.message_id {
+                    buf.push_str(text);
+                    continue;
+                }
+            }
+            groups.push((item.message_id.clone(), text.clone()));
+        }
+    }
+    groups
+        .into_iter()
+        .rev()
+        .map(|(_, buf)| buf)
+        .find(|buf| !buf.trim().is_empty())
+}
+
+async fn cleanup_ephemeral_commit_session(
+    state: &AppState,
+    manager: &std::sync::Arc<super::manager::AgentManager>,
+    temp_asid: &str,
+) {
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        manager.agent().interrupt(temp_asid),
+    )
+    .await;
+    if let Err(err) = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        manager.agent().delete_session(temp_asid),
+    )
+    .await
+    {
+        tracing::warn!(asid = %temp_asid, %err, "timed out deleting ephemeral AI commit session");
+    }
+    manager
+        .mirror()
+        .remove_session(&AgentSessionId(temp_asid.to_owned()))
+        .await;
+    state.preview_cache.delete(&state.db, temp_asid).await;
+    super::child_usage::forget(&state.db, manager.agent().kind(), temp_asid).await;
+    state
+        .agent_runtime
+        .forget_session_route_for_agent(temp_asid, manager.agent().kind())
+        .await;
+    state.agent_runtime.unmark_ephemeral_session(temp_asid);
+}
+
+/// Generate a repository-convention commit message in an invisible ephemeral
+/// session (guaranteed to be deleted on completion, error, or caller drop),
+/// execute `git commit`, and optionally `git push`.
+pub async fn execute_agent_vcs_ai_commit(
+    state: &AppState,
+    asid: &str,
+    body: &VcsAiCommitBody,
+) -> ApiResult<VcsAiCommitOutcome> {
+    let toplevel = agent_session_checkout(state, asid)
+        .await?
+        .ok_or_else(vcs_routes::not_a_repository)?;
+    let source_manager = session_manager_or_err(state, asid).await?;
+    let source_info = source_manager
+        .sessions()
+        .get_session(asid)
+        .await
+        .map_err(agent_error)?;
+
+    let Some(prompt) =
+        vcs_routes::prepare_ai_commit_prompt(&toplevel, body.stage_all, body.locale.as_deref())
+            .await?
+    else {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "no_changes",
+            "No changes to commit",
+        ));
+    };
+
+    let (commit_manager, same_agent) = state
+        .agent_runtime
+        .ephemeral_commit_manager(source_manager.agent().kind())
+        .await
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "agent_unavailable",
+                "No agent is available to generate a commit message",
+            )
+        })?;
+
+    let cwd_str = toplevel.to_string_lossy().into_owned();
+    let base_model = same_agent.then(|| source_info.model.clone()).flatten();
+
+    // Run creation, generation, and mandatory deletion in a spawned task so
+    // even if the HTTP caller disconnects mid-turn, `cleanup_ephemeral_commit_session`
+    // always runs to completion and leaves zero leftover session on disk.
+    let task_state = state.clone();
+    let commit_message = tokio::spawn(async move {
+        let catalog_opt = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            commit_manager
+                .agent()
+                .get_catalog_for_session(None, Some(&cwd_str)),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok);
+        let fast_model = downshift_commit_model(base_model.as_ref(), catalog_opt.as_ref());
+        let create_model = fast_model.clone().or_else(|| {
+            base_model.map(|mut m| {
+                m.variant = None;
+                m
+            })
+        });
+
+        let created = commit_manager
+            .sessions()
+            .create_session_with_auto_approve(Some(&cwd_str), create_model.as_ref(), None, false)
+            .await
+            .map_err(|e| format!("Failed to start commit message session: {e}"))?;
+        let temp_asid = created.asid.0.clone();
+        task_state.agent_runtime.mark_ephemeral_session(&temp_asid);
+        task_state
+            .agent_runtime
+            .record_session_route(&temp_asid, commit_manager.agent().kind())
+            .await;
+
+        let generated: Result<String, String> = async {
+            if let Some(ref model) = fast_model {
+                let _ = commit_manager.agent().switch_model(&temp_asid, model).await;
+            }
+            let temp_id = AgentSessionId(temp_asid.clone());
+            let mut events_rx = task_state.agent_runtime.subscribe_events();
+            commit_manager
+                .prompts()
+                .send_prompt(&temp_id, &prompt, &[], None)
+                .await
+                .map_err(|e| format!("Failed to request commit message: {e}"))?;
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(75);
+            let poll_interval = std::time::Duration::from_millis(350);
+            let mut saw_active = false;
+            let mut idle_empty_polls = 0u8;
+
+            loop {
+                if let Ok(snap) = commit_manager.sessions().get_snapshot(&temp_id).await {
+                    for perm in &snap.permissions {
+                        let _ = commit_manager
+                            .interactions()
+                            .reply_permission(&temp_id, &perm.id, PermissionDecision::Deny, None)
+                            .await;
+                    }
+                    let assistant_text = extract_ephemeral_commit_reply(&snap.timeline);
+                    let info = snap.info;
+                    match info.status {
+                        super::domain::AgentSessionStatus::Busy
+                        | super::domain::AgentSessionStatus::Retry => {
+                            saw_active = true;
+                            idle_empty_polls = 0;
+                        }
+                        super::domain::AgentSessionStatus::Idle => {
+                            if let Some(raw) = assistant_text {
+                                return vcs_routes::sanitize_ai_commit_message(&raw);
+                            }
+                            if info.deleted {
+                                return Err("Commit message session ended unexpectedly".into());
+                            }
+                            if saw_active {
+                                idle_empty_polls = idle_empty_polls.saturating_add(1);
+                                if idle_empty_polls >= 4 {
+                                    return Err(
+                                        "Agent finished without returning a commit message".into(),
+                                    );
+                                }
+                            }
+                        }
+                        super::domain::AgentSessionStatus::Failed => {
+                            if let Some(raw) = assistant_text {
+                                if let Ok(msg) = vcs_routes::sanitize_ai_commit_message(&raw) {
+                                    return Ok(msg);
+                                }
+                            }
+                            let detail = info
+                                .error
+                                .as_ref()
+                                .map(|e| e.message.as_str())
+                                .filter(|m| !m.is_empty())
+                                .unwrap_or("agent failed");
+                            return Err(format!("Commit message generation failed: {detail}"));
+                        }
+                        super::domain::AgentSessionStatus::Interrupted => {
+                            return Err("Commit message generation was interrupted".into());
+                        }
+                        super::domain::AgentSessionStatus::Unknown => {
+                            if info.deleted {
+                                if let Some(raw) = assistant_text {
+                                    return vcs_routes::sanitize_ai_commit_message(&raw);
+                                }
+                                return Err("Commit message session ended unexpectedly".into());
+                            }
+                        }
+                    }
+                }
+
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return Err("Timed out waiting for commit message generation".into());
+                }
+                let sleep_dur = poll_interval.min(deadline.saturating_duration_since(now));
+                let timer = tokio::time::sleep(sleep_dur);
+                tokio::pin!(timer);
+                loop {
+                    tokio::select! {
+                        _ = &mut timer => break,
+                        ev = events_rx.recv() => {
+                            match ev {
+                                Ok(ref e) if e.asid().0 == temp_asid => break,
+                                Ok(_) => continue,
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .await;
+
+        cleanup_ephemeral_commit_session(&task_state, &commit_manager, &temp_asid).await;
+        generated
+    })
+    .await
+    .map_err(|e| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "commit_generation_panicked",
+            &format!("Commit message worker failed: {e}"),
+        )
+    })?
+    .map_err(|msg| api_error(StatusCode::BAD_GATEWAY, "commit_generation_failed", &msg))?;
+
+    let summary = Box::pin(git::commit(&toplevel, &commit_message, body.stage_all))
+        .await
+        .map_err(git_error)?;
+
+    if !body.push {
+        return Ok(VcsAiCommitOutcome {
+            ok: true,
+            committed: true,
+            pushed: false,
+            message: commit_message,
+            summary,
+            push_error: None,
+        });
+    }
+
+    match Box::pin(git::sync(&toplevel, "push")).await {
+        Ok(_) => Ok(VcsAiCommitOutcome {
+            ok: true,
+            committed: true,
+            pushed: true,
+            message: commit_message,
+            summary,
+            push_error: None,
+        }),
+        Err(err) => {
+            let (_, Json(err_val)) = git_error(err);
+            let push_msg = err_val
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("push failed")
+                .to_owned();
+            Ok(VcsAiCommitOutcome {
+                ok: true,
+                committed: true,
+                pushed: false,
+                message: commit_message,
+                summary,
+                push_error: Some(push_msg),
+            })
+        }
+    }
+}
+
+async fn sync_agent_vcs(
+    State(state): State<AppState>,
+    Path(asid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<VcsSyncBody>,
+) -> ApiResult<Json<Value>> {
+    require_device(&state, &headers)?;
+    let toplevel = agent_session_checkout(&state, &asid).await?;
+    vcs_routes::sync(toplevel.as_deref(), &body).await
+}
+
+async fn get_agent_vcs_commits(
+    State(state): State<AppState>,
+    Path(asid): Path<String>,
+    Query(query): Query<VcsCommitsQuery>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    require_device(&state, &headers)?;
+    let toplevel = agent_session_checkout(&state, &asid).await?;
+    vcs_routes::commits(toplevel.as_deref(), &query).await
+}
+
+async fn get_agent_vcs_prs(
+    State(state): State<AppState>,
+    Path(asid): Path<String>,
+    Query(query): Query<VcsPrsQuery>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    require_device(&state, &headers)?;
+    let toplevel = agent_session_checkout(&state, &asid).await?;
+    vcs_routes::prs(toplevel.as_deref(), &query).await
 }
 
 /// Whether a catalog is one a client should be allowed to keep.
@@ -2155,11 +3589,17 @@ async fn list_agent_sessions_page(
     })?;
     let session_query = query.to_page_query()?;
     let manager = agent_manager_or_err(&state, query.agent_id.as_deref().unwrap()).await?;
-    let page = manager
+    let mut page = manager
         .sessions()
         .list_sessions_page(&session_query)
         .await
         .map_err(agent_error)?;
+    page.data
+        .retain(|s| !state.agent_runtime.is_ephemeral_session(&s.asid.0));
+    drop_missing_directory_sessions(&mut page.data, query.directory.as_deref());
+    apply_session_parent_links(&state, &mut page.data).await;
+    page.data
+        .retain(|session| session_query.keeps_parent(session.parent_id.as_deref()));
     for session in &page.data {
         state
             .agent_runtime
@@ -2201,7 +3641,14 @@ async fn get_agent_session_timeline_global(
     Query(query): Query<AgentEventsQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    do_get_agent_session_timeline(&state, &asid, query.after.unwrap_or(0), &headers).await
+    do_get_agent_session_timeline_grouped(
+        &state,
+        &asid,
+        query.after.unwrap_or(0),
+        query.grouped,
+        &headers,
+    )
+    .await
 }
 
 async fn switch_mode_global(
@@ -2213,23 +3660,6 @@ async fn switch_mode_global(
     do_switch_mode(&state, &asid, &body.into_mode(), &headers).await
 }
 
-async fn get_auto_approve_global(
-    State(state): State<AppState>,
-    Path(asid): Path<String>,
-    headers: HeaderMap,
-) -> ApiResult<Json<Value>> {
-    do_get_auto_approve(&state, &asid, &headers).await
-}
-
-async fn set_auto_approve_global(
-    State(state): State<AppState>,
-    Path(asid): Path<String>,
-    headers: HeaderMap,
-    Json(body): Json<AutoApproveBody>,
-) -> ApiResult<Json<Value>> {
-    do_set_auto_approve(&state, &asid, body.enabled, &headers).await
-}
-
 async fn find_agent_files_root_global(
     State(state): State<AppState>,
     Query(query): Query<AgentFilesQuery>,
@@ -2239,6 +3669,7 @@ async fn find_agent_files_root_global(
         &state,
         FileSearchScope::Agent(query.agent_id.as_deref()),
         query.query.as_deref().unwrap_or(""),
+        query.offset.unwrap_or(0),
         query.limit.unwrap_or(20),
         query.directory.as_deref(),
         &headers,
@@ -2256,6 +3687,7 @@ async fn find_agent_files_global(
         &state,
         FileSearchScope::Session(&asid),
         query.query.as_deref().unwrap_or(""),
+        query.offset.unwrap_or(0),
         query.limit.unwrap_or(20),
         query.directory.as_deref(),
         &headers,
@@ -2270,6 +3702,15 @@ async fn send_agent_prompt_global(
     Json(body): Json<SendAgentPromptBody>,
 ) -> ApiResult<Json<Value>> {
     do_send_agent_prompt(&state, &asid, body, &headers).await
+}
+
+async fn handoff_agent_session_global(
+    State(state): State<AppState>,
+    Path(asid): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<super::handoff::HandoffSessionBody>,
+) -> ApiResult<Json<Value>> {
+    do_handoff_agent_session(&state, &asid, body, &headers).await
 }
 
 async fn interrupt_agent_session_global(
@@ -2377,7 +3818,14 @@ async fn get_agent_session_timeline_legacy(
     Query(query): Query<AgentEventsQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    do_get_agent_session_timeline(&state, &asid, query.after.unwrap_or(0), &headers).await
+    do_get_agent_session_timeline_grouped(
+        &state,
+        &asid,
+        query.after.unwrap_or(0),
+        query.grouped,
+        &headers,
+    )
+    .await
 }
 
 async fn switch_mode_legacy(
@@ -2399,6 +3847,7 @@ async fn find_agent_files_root_legacy(
         &state,
         FileSearchScope::Agent(query.agent_id.as_deref()),
         query.query.as_deref().unwrap_or(""),
+        query.offset.unwrap_or(0),
         query.limit.unwrap_or(20),
         query.directory.as_deref(),
         &headers,
@@ -2416,6 +3865,7 @@ async fn find_agent_files_legacy(
         &state,
         FileSearchScope::Session(&asid),
         query.query.as_deref().unwrap_or(""),
+        query.offset.unwrap_or(0),
         query.limit.unwrap_or(20),
         query.directory.as_deref(),
         &headers,
@@ -2430,6 +3880,15 @@ async fn send_agent_prompt_legacy(
     Json(body): Json<SendAgentPromptBody>,
 ) -> ApiResult<Json<Value>> {
     do_send_agent_prompt(&state, &asid, body, &headers).await
+}
+
+async fn handoff_agent_session_legacy(
+    State(state): State<AppState>,
+    Path((_session_id, asid)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<super::handoff::HandoffSessionBody>,
+) -> ApiResult<Json<Value>> {
+    do_handoff_agent_session(&state, &asid, body, &headers).await
 }
 
 async fn interrupt_agent_session_legacy(
@@ -2659,7 +4118,8 @@ fn agent_error(err: super::ports::agent::AgentError) -> (StatusCode, Json<Value>
             "feature_unsupported",
             &format!("This agent does not support: {feature}"),
         ),
-        super::ports::agent::AgentError::InvalidRequest(message) => {
+        super::ports::agent::AgentError::InvalidRequest(message)
+        | super::ports::agent::AgentError::NothingToInterrupt(message) => {
             api_error(StatusCode::BAD_REQUEST, "invalid_request", message)
         }
         super::ports::agent::AgentError::InboxItemNotFound(message) => {
@@ -2784,12 +4244,21 @@ async fn do_list_agent_session_descendants(
         let mut next = Vec::new();
         for parent in &frontier {
             session_query.parent_id = Some(parent.clone());
-            for manager in &all_managers {
-                let list = match manager.sessions().list_sessions(&session_query).await {
+            let q = session_query.clone();
+            let results = futures::future::join_all(all_managers.iter().map(|manager| {
+                let q = q.clone();
+                async move {
+                    let res = manager.sessions().list_sessions(&q).await;
+                    (manager.agent().kind(), res)
+                }
+            }))
+            .await;
+            for (kind, res) in results {
+                let mut list = match res {
                     Ok(list) => list,
                     Err(e) => {
                         tracing::warn!(
-                            agent_id = manager.agent().kind(),
+                            agent_id = kind,
                             error = %e,
                             "agent children list failed; skipping this agent"
                         );
@@ -2797,6 +4266,9 @@ async fn do_list_agent_session_descendants(
                         continue;
                     }
                 };
+                append_linked_children(state, &q, Some(kind), &mut list).await;
+                apply_session_parent_links(state, &mut list).await;
+                list.retain(|info| q.keeps_parent(info.parent_id.as_deref()));
                 any_success = true;
                 for session in list {
                     if !seen.insert(session.asid.0.clone()) {
@@ -2808,7 +4280,7 @@ async fn do_list_agent_session_descendants(
                     }
                     state
                         .agent_runtime
-                        .record_session_route(&session.asid.0, manager.agent().kind())
+                        .record_session_route(&session.asid.0, kind)
                         .await;
                     next.push(session.asid.0.clone());
                     sessions.push(session);
@@ -2962,6 +4434,21 @@ async fn do_delete_agent_session(
         .mirror()
         .remove_session(&AgentSessionId(asid.to_owned()))
         .await;
+    state.agent_runtime.unmark_ephemeral_session(asid);
+    state.preview_cache.delete(&state.db, asid).await;
+    super::child_usage::forget(&state.db, manager.agent().kind(), asid).await;
+    if let Err(error) = crate::orchestration::settings::forget_session_switch(
+        &state.db,
+        manager.agent().kind(),
+        asid,
+    )
+    .await
+    {
+        tracing::warn!(%error, "could not forget a deleted session's orchestration switch");
+    }
+    // A session started for another computer's task takes its credential
+    // with it.
+    crate::mcp::session_tokens::session_deleted(state, manager.agent().kind(), asid).await;
     // A deleted session can no longer be resumed, so it stops withholding the
     // agent's runtime credential (see `store_sqlite::RuntimeBlock`).
     let (kind, gone) = (manager.agent().kind().to_owned(), asid.to_owned());
@@ -3140,14 +4627,12 @@ async fn list_saved_agent_permissions(
     let manager = session_manager_or_err!(&state, &headers, &asid);
     let agent = manager.agent();
     let project_id = session_project_id(agent.as_ref(), &asid).await?;
+    // OpenCode's driver already renames into snake_case; remapping here would
+    // look for `projectID` again and blank `project_id`.
     let items = agent
         .list_saved_permissions(Some(&project_id))
         .await
         .map_err(agent_error)?;
-    let items: Vec<Value> = items
-        .iter()
-        .filter_map(super::adapters::opencode::mapper::map_saved_permission)
-        .collect();
     Ok(Json(content_envelope(json!({ "items": items }))))
 }
 
@@ -4237,6 +5722,10 @@ mod tests {
                 "device_repair_required",
             ),
         ] {
+            let attention_refusal = read_agent_attention(State(state.clone()), headers.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(attention_refusal.0, status);
             let edit_refusal = edit_agent_inbox_item(
                 State(state.clone()),
                 Path(("fixture".into(), "queued".into())),
@@ -4252,10 +5741,14 @@ mod tests {
                 crate::test_support::error_body(&edit_refusal)["error"]["code"],
                 code
             );
-            let limits_refusal =
-                get_account_limits(State(state.clone()), Path("codex".into()), headers.clone())
-                    .await
-                    .unwrap_err();
+            let limits_refusal = get_account_limits(
+                State(state.clone()),
+                Path("codex".into()),
+                Query(AccountLimitsQuery::default()),
+                headers.clone(),
+            )
+            .await
+            .unwrap_err();
             assert_eq!(limits_refusal.0, status);
             for selected in [None, Some("fx")] {
                 let refusal = do_prepare_agent_session(&state, "fixture", selected, &headers)
@@ -4313,6 +5806,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attention_reads_retained_request_ids_without_preparing_or_exposing_request_content() {
+        use crate::agents::ports::SessionMirrorPort;
+        let mut agent = FakeAgent::new("opencode").with_sessions(&[("conversation", 1)]);
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        agent.preparation_log = Some(log.clone());
+        let state = state_with(vec![agent]).await;
+        let manager = state.agent_runtime.all_managers().await.remove(0);
+        let asid = AgentSessionId("conversation".into());
+        manager
+            .mirror()
+            .add_form(crate::agents::FormRequest {
+                id: "form-one".into(),
+                asid: asid.clone(),
+                title: "private prompt".into(),
+                fields: vec![],
+                nonblocking: false,
+            })
+            .await;
+        let Json(response) = read_agent_attention(State(state.clone()), device_headers())
+            .await
+            .unwrap();
+        assert_eq!(response["data"][0]["form_ids"], json!(["form-one"]));
+        assert!(response["data"][0].get("timeline").is_none());
+        assert!(response["data"][0].get("forms").is_none());
+        assert!(log.lock().unwrap().is_empty());
+        manager.mirror().resolve_form(&asid, "form-one").await;
+        let Json(resolved) = read_agent_attention(State(state), device_headers())
+            .await
+            .unwrap();
+        assert_eq!(resolved["data"][0]["form_ids"], json!([]));
+        assert!(
+            resolved["data"][0]["seq"].as_u64().unwrap()
+                > response["data"][0]["seq"].as_u64().unwrap()
+        );
+    }
+
+    #[tokio::test]
     async fn computer_reference_preflight_never_submits_and_keeps_provider_details_private() {
         use crate::test_support::FakeMcp;
         for (mcp, code) in [
@@ -4342,6 +5872,35 @@ mod tests {
             assert!(prompts.lock().unwrap().is_empty());
             assert!(!refusal.to_string().contains("Bearer"));
         }
+    }
+
+    #[tokio::test]
+    async fn ordinary_prompt_requires_available_mcp_without_computer_references() {
+        use crate::test_support::FakeMcp;
+        let mut agent = FakeAgent::new("opencode").with_sessions(&[("conversation", 1)]);
+        let mcp = std::sync::Arc::new(std::sync::Mutex::new(FakeMcp {
+            refuse: true,
+            ..Default::default()
+        }));
+        agent.mcp = Some(mcp.clone());
+        let prompts = agent.prompts.clone();
+        let state = state_with(vec![agent]).await;
+        let body = || serde_json::from_value(json!({"text":"hello"})).unwrap();
+        let (status, Json(error)) =
+            do_send_agent_prompt(&state, "conversation", body(), &device_headers())
+                .await
+                .unwrap_err();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error["error"]["delivery"], "not_sent");
+        assert!(prompts.lock().unwrap().is_empty());
+        mcp.lock().unwrap().refuse = false;
+        let _ = do_send_agent_prompt(&state, "conversation", body(), &device_headers())
+            .await
+            .unwrap();
+        assert!(mcp.lock().unwrap().connected);
+        let sent = prompts.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(crate::agents::ports::prompt_display_body(&sent[0]), "hello");
     }
 
     #[tokio::test]
@@ -4454,6 +6013,8 @@ mod tests {
             model: None,
             mode: mode.map(str::to_owned),
             agent_id: Some("claude".into()),
+            auto_approve: None,
+            ephemeral: false,
         };
         let asid = do_create_agent_session(&state, session(None), &device_headers())
             .await
@@ -4472,12 +6033,6 @@ mod tests {
             let forbidden = |result: ApiResult<Json<Value>>| {
                 result.err().map(|refusal| refusal.0) == Some(StatusCode::FORBIDDEN)
             };
-            let switched = do_set_auto_approve(&state, &asid, enabled, &device_headers()).await;
-            assert_eq!(
-                forbidden(switched),
-                refused,
-                "switch allowed={allowed} enabled={enabled}"
-            );
             let mode = if enabled { "bypassPermissions" } else { "plan" };
             let moded = do_switch_mode(&state, &asid, mode, &device_headers()).await;
             assert_eq!(forbidden(moded), refused, "mode allowed={allowed} {mode}");
@@ -4489,6 +6044,46 @@ mod tests {
                 "create allowed={allowed} {mode}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn copilot_autopilot_requires_owner_consent_for_creation_and_mode_switches() {
+        let mut state = state_with(vec![FakeAgent::new("copilot")]).await;
+        state.config.allow_remote_auto_approve = false;
+        let body = |mode: Option<&str>| CreateAgentSessionBody {
+            directory: None,
+            model: None,
+            mode: mode.map(str::to_owned),
+            agent_id: Some("copilot".into()),
+            auto_approve: None,
+            ephemeral: false,
+        };
+        let asid = do_create_agent_session(&state, body(None), &device_headers())
+            .await
+            .unwrap()
+            .0["data"]["asid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let autopilot = "https://agentclientprotocol.com/protocol/session-modes#autopilot";
+        let refusal = do_switch_mode(&state, &asid, autopilot, &device_headers())
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            do_create_agent_session(&state, body(Some(autopilot)), &device_headers())
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        state.config.allow_remote_auto_approve = true;
+        let _ = do_switch_mode(&state, &asid, autopilot, &device_headers())
+            .await
+            .unwrap();
+        let _ = do_create_agent_session(&state, body(Some(autopilot)), &device_headers())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -4507,6 +6102,52 @@ mod tests {
             .await;
             assert_eq!(response.status(), status);
         }
+        assert!(AccountLimitsQuery {
+            refresh: Some("1".into())
+        }
+        .force_refresh());
+        assert!(AccountLimitsQuery {
+            refresh: Some("true".into())
+        }
+        .force_refresh());
+        assert!(!AccountLimitsQuery::default().force_refresh());
+    }
+
+    #[test]
+    fn dedupe_redundant_tool_content_drops_exact_text_copies_and_keeps_rich_blocks() {
+        let mut items: Vec<crate::agents::domain::TimelineItem> = vec![
+            serde_json::from_value(json!({
+                "id": "t1", "message_id": "m1", "role": "assistant", "seq": 1, "updated_ms": 1,
+                "part": {
+                    "type": "tool", "id": "c1", "name": "read", "input": {}, "state": "completed", "status": "completed",
+                    "output": "line 1\nline 2",
+                    "content": [{"type": "text", "text": "line 1"}, {"type": "text", "text": "line 2"}]
+                }
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "id": "t2", "message_id": "m1", "role": "assistant", "seq": 2, "updated_ms": 2,
+                "part": {
+                    "type": "tool", "id": "c2", "name": "read", "input": {}, "state": "completed", "status": "completed",
+                    "output": "img.png",
+                    "content": [{"type": "file", "uri": "file:///tmp/img.png", "mime": "image/png"}]
+                }
+            }))
+            .unwrap(),
+        ];
+        dedupe_redundant_tool_content(&mut items);
+        let crate::agents::domain::AgentPart::Tool(pure) = &items[0].part else {
+            panic!("tool");
+        };
+        assert!(pure.content.is_none(), "exact pure-text duplicate dropped");
+        assert_eq!(
+            pure.output.as_ref().and_then(Value::as_str),
+            Some("line 1\nline 2")
+        );
+        let crate::agents::domain::AgentPart::Tool(rich) = &items[1].part else {
+            panic!("tool");
+        };
+        assert!(rich.content.is_some(), "file/image block preserved");
     }
 
     /// A session whose recorded owner is not attached is retryable, never
@@ -4784,6 +6425,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retained_window_with_no_route_does_not_probe_a_blocked_provider() {
+        let mut agent = FakeAgent::new("opencode").with_sessions(&[("unknown", 1)]);
+        agent.session_gate = Some(Default::default());
+        let state = state_with(vec![agent]).await;
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            retained_history_window(&state, "unknown", None, 40, None),
+        )
+        .await
+        .expect("cache lookup did not call get_session")
+        .unwrap_err();
+        assert_eq!(
+            crate::test_support::error_body(&error)["error"]["code"],
+            "not_retained"
+        );
+    }
+
+    #[tokio::test]
+    async fn retained_window_answers_only_from_the_mirror_and_labels_sent_prompts() {
+        let state = state_with(vec![FakeAgent::new("claude")]).await;
+        let asid = do_create_agent_session(
+            &state,
+            CreateAgentSessionBody {
+                directory: None,
+                model: None,
+                mode: None,
+                agent_id: Some("claude".into()),
+                auto_approve: None,
+                ephemeral: false,
+            },
+            &device_headers(),
+        )
+        .await
+        .expect("a session is created")
+        .0["data"]["asid"]
+            .as_str()
+            .expect("the created session has an id")
+            .to_owned();
+        let _ = do_send_agent_prompt(
+            &state,
+            &asid,
+            SendAgentPromptBody {
+                text: "from the phone".into(),
+                client_ref: None,
+                computer_ids: Vec::new(),
+                attachments: None,
+                delivery: None,
+                model: None,
+                reasoning_effort: None,
+            },
+            &device_headers(),
+        )
+        .await
+        .expect("the prompt is accepted");
+        let Ok(manager) = state.agent_runtime.request_manager_for_session(&asid).await else {
+            panic!("the session has an owner");
+        };
+        let Json(window) = retained_history_window(&state, &asid, None, 100, None)
+            .await
+            .expect("the mirror holds the new session");
+        let rows = window["data"]["timeline"].as_array().unwrap();
+        let sent: Vec<_> = rows
+            .iter()
+            .filter(|row| row["part"]["text"] == "from the phone")
+            .collect();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["origin"]["device_id"], "phone-1");
+        assert_eq!(sent[0]["origin"]["name"], "device phone-1");
+
+        manager
+            .mirror()
+            .remove_session(&AgentSessionId(asid.clone()))
+            .await;
+        let refusal = retained_history_window(&state, &asid, None, 100, None)
+            .await
+            .expect_err("the mirror no longer holds the session");
+        assert_eq!(refusal.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            crate::test_support::error_body(&refusal)["error"]["code"],
+            "not_retained"
+        );
+    }
+
+    #[tokio::test]
     async fn timeline_earlier_route_uses_codex_owner_and_retains_bounded_rows_in_snapshot() {
         use crate::agents::adapters::codex::{
             tests::{golden, Fixture},
@@ -4860,7 +6585,55 @@ mod tests {
             .mirror()
             .mark_history_initialized(&AgentSessionId(id.clone()))
             .await;
-        let Json(window) = socket_history_window(&state, &id, None, false)
+        let request: super::super::ws_routes::HistoryRequest = serde_json::from_value(json!({
+            "request_id": "first", "asid": id, "operation": "window",
+            "retained": true, "limit": 40
+        }))
+        .unwrap();
+        let Json(socket) = socket_history(&state, &request).await.unwrap();
+        let Json(http) = history_window_global(
+            State(state.clone()),
+            Path(id.clone()),
+            Query(HistoryWindowQuery {
+                retained: true,
+                limit: Some(40),
+                ..Default::default()
+            }),
+            device_headers(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(socket["data"], http["data"]);
+        let entry = &http["data"];
+        let entry_rows = entry["timeline"].as_array().unwrap();
+        assert_eq!(entry_rows.len(), 40);
+        assert_eq!(entry_rows[0]["id"], snapshot.timeline[141].id);
+        let anchor = entry["history_cursor"].as_str().unwrap();
+        let Json(older) = socket_history_page(&state, &id, Some(anchor))
+            .await
+            .unwrap();
+        assert_eq!(older["data"]["items"][79]["id"], snapshot.timeline[140].id);
+        let seq = entry["seq"].as_u64().unwrap();
+        let Json(hit) = socket_history_window(&state, &id, Some(anchor), false, 40, Some(seq))
+            .await
+            .unwrap();
+        assert_eq!(hit["data"]["unchanged"], true);
+        assert!(hit["data"].get("timeline").is_none());
+        for field in [
+            "info",
+            "permissions",
+            "forms",
+            "inbox",
+            "seq",
+            "history_cursor",
+        ] {
+            assert_eq!(hit["data"][field], entry[field]);
+        }
+        let Json(miss) = socket_history_window(&state, &id, Some(anchor), false, 40, Some(seq - 1))
+            .await
+            .unwrap();
+        assert_eq!(miss["data"]["timeline"], entry["timeline"]);
+        let Json(window) = socket_history_window(&state, &id, None, false, 100, None)
             .await
             .unwrap();
         assert_eq!(window["data"]["timeline"].as_array().unwrap().len(), 100);
@@ -4884,7 +6657,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(end["data"]["exhausted"], true);
-        let Json(reopen) = socket_history_window(&state, &id, None, false)
+        let Json(reopen) = socket_history_window(&state, &id, None, false, 100, None)
             .await
             .unwrap();
         assert_eq!(reopen["data"]["timeline"].as_array().unwrap().len(), 100);
@@ -5082,6 +6855,90 @@ mod tests {
             .oneshot(request.body(axum::body::Body::empty()).unwrap())
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn root_lists_and_snapshots_apply_gateway_owned_bot_parent_links() {
+        let state = state_with(vec![
+            FakeAgent::new("opencode").with_sessions(&[("lead", 1), ("bot", 2)])
+        ])
+        .await;
+        crate::orchestration::record_session_parent(
+            &state.db,
+            "bot".into(),
+            "lead".into(),
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+        let response = get_response(
+            state.clone(),
+            "/api/agent-sessions?roots=true",
+            device_headers(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["data"].as_array().unwrap().len(), 1, "{body}");
+        assert_eq!(body["data"][0]["asid"], "lead");
+        for uri in [
+            "/api/agent-sessions/lead/children",
+            "/api/agent-sessions/lead/descendants",
+        ] {
+            let response = get_response(state.clone(), uri, device_headers()).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = body_json(response).await;
+            let children = if uri.ends_with("descendants") {
+                &body["data"]["data"]
+            } else {
+                &body["data"]
+            };
+            assert_eq!(children.as_array().unwrap().len(), 1, "{uri}: {body}");
+            assert_eq!(children[0]["asid"], "bot");
+            assert_eq!(children[0]["parent_id"], "lead");
+        }
+        let response = get_response(state, "/api/agent-sessions/bot", device_headers()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(response).await["data"]["info"]["parent_id"],
+            "lead"
+        );
+    }
+
+    #[tokio::test]
+    async fn root_pages_apply_gateway_owned_bot_parent_links() {
+        use crate::agents::use_cases::session_service::tests::PageAgent;
+        let state = state_with(vec![]).await;
+        state
+            .agent_runtime
+            .attach_for_test(std::sync::Arc::new(
+                super::super::manager::AgentManager::for_test(std::sync::Arc::new(PageAgent::new(
+                    "opencode",
+                ))),
+            ))
+            .await;
+        crate::orchestration::record_session_parent(
+            &state.db,
+            "newer".into(),
+            "older".into(),
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+        let response = get_response(
+            state,
+            "/api/agent-sessions/page?agent_id=opencode&roots=true",
+            device_headers(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(
+            ids(&body["data"]["data"]),
+            [("older".into(), "opencode".into())]
+        );
     }
 
     #[tokio::test]
@@ -5325,6 +7182,49 @@ mod tests {
             .oneshot(request.body(axum::body::Body::empty()).unwrap())
             .await
             .unwrap()
+    }
+
+    /// A session's orchestration switch belongs to its agent: the same
+    /// session id under another agent has its own, untouched by a write or
+    /// by deleting the first one's session.
+    #[tokio::test]
+    async fn a_session_switch_belongs_to_its_agent_and_goes_with_its_session() {
+        use crate::orchestration::settings::{session_switch, set_session_switch};
+        let opencode = FakeAgent::new("opencode")
+            .with_sessions(&[("shared", 1)])
+            .with_session_deletion();
+        let codex = FakeAgent::new("codex")
+            .with_sessions(&[("shared", 1)])
+            .with_session_deletion();
+        let state = state_with(vec![opencode, codex]).await;
+        set_session_switch(&state.db, "opencode", "shared", false, "owner")
+            .await
+            .unwrap();
+        assert_eq!(
+            session_switch(&state.db, "codex", "shared").await.unwrap(),
+            None
+        );
+        set_session_switch(&state.db, "codex", "shared", true, "owner")
+            .await
+            .unwrap();
+
+        let response = delete_response(
+            state.clone(),
+            "/api/agents/opencode/sessions/shared",
+            Some("device-token"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            session_switch(&state.db, "opencode", "shared")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            session_switch(&state.db, "codex", "shared").await.unwrap(),
+            Some(true)
+        );
     }
 
     #[tokio::test]
@@ -5637,6 +7537,8 @@ mod tests {
                 model: None,
                 mode: None,
                 agent_id: agent_id.map(str::to_string),
+                auto_approve: None,
+                ephemeral: false,
             };
             let Json(created) = do_create_agent_session(&state, body, &headers)
                 .await
@@ -5684,6 +7586,8 @@ mod tests {
             model: None,
             mode: None,
             agent_id: None,
+            auto_approve: None,
+            ephemeral: false,
         };
 
         // A real subdirectory of home, whatever this machine has.
@@ -5737,6 +7641,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn warm_agent_rejects_invalid_or_missing_explicit_directory() {
+        let state = state_with(vec![FakeAgent::new("codex")]).await;
+        let headers = device_headers();
+
+        for (typed, code) in [
+            ("~nobody", "invalid_directory"),
+            ("relative/dir", "invalid_directory"),
+            ("~/muqun-no-such-dir-for-tests", "directory_not_found"),
+        ] {
+            let refusal = warm_agent(
+                State(state.clone()),
+                Path("codex".into()),
+                headers.clone(),
+                Some(Json(WarmAgentBody {
+                    directory: Some(typed.into()),
+                    auto_approve: None,
+                })),
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{typed} should be refused"));
+            assert_eq!(refusal.0, StatusCode::BAD_REQUEST, "{typed}");
+            assert_eq!(
+                crate::test_support::error_body(&refusal)["error"]["code"],
+                code,
+                "{typed}"
+            );
+        }
+
+        let home = std::fs::canonicalize(dirs::home_dir().unwrap()).unwrap();
+        let ok = warm_agent(
+            State(state),
+            Path("codex".into()),
+            headers,
+            Some(Json(WarmAgentBody {
+                directory: Some(home.to_string_lossy().into_owned()),
+                auto_approve: None,
+            })),
+        )
+        .await
+        .expect("valid directory succeeds");
+        assert_eq!(ok.0["ok"], true);
+    }
+
+    #[tokio::test]
     async fn file_mentions_use_the_session_owner_and_directory_not_the_primary_provider() {
         let primary = FakeAgent::new("opencode");
         let primary_calls = primary.calls.clone();
@@ -5749,6 +7698,7 @@ mod tests {
             &state,
             FileSearchScope::Session("selected"),
             "name",
+            0,
             10,
             Some("/wrong-project"),
             &device_headers(),
@@ -5768,6 +7718,7 @@ mod tests {
             &state,
             FileSearchScope::Agent(Some("codex")),
             "name",
+            0,
             10,
             Some(directory.as_path().to_str().unwrap()),
             &device_headers(),
@@ -5795,6 +7746,7 @@ mod tests {
             &state,
             FileSearchScope::Agent(None),
             "x",
+            0,
             10,
             Some("~/muqun-no-such-dir-for-tests"),
             &device_headers(),
@@ -5817,12 +7769,69 @@ mod tests {
             &state,
             FileSearchScope::Agent(None),
             "x",
+            0,
             10,
             Some("~"),
             &device_headers(),
         )
         .await
         .expect("home is a workspace the agent can search");
+    }
+
+    #[tokio::test]
+    async fn find_files_falls_back_to_workspace_scan_when_agent_unsupported() {
+        let directory = crate::test_support::asset_test_dir("agent-file-fallback");
+        std::fs::write(directory.join("hello_remote.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(directory.join("alpha_remote.rs"), "fn alpha() {}\n").unwrap();
+        let mut agent = FakeAgent::new("claude");
+        agent.unsupported_find_files = true;
+        let state = state_with(vec![agent]).await;
+        let Json(body) = do_find_agent_files(
+            &state,
+            FileSearchScope::Agent(Some("claude")),
+            "",
+            0,
+            20,
+            Some(directory.as_path().to_str().unwrap()),
+            &device_headers(),
+        )
+        .await
+        .expect("workspace fallback should return project files");
+        let files = body["data"].as_array().expect("data array of file hits");
+        assert!(
+            files
+                .iter()
+                .any(|f| f.get("path").and_then(Value::as_str) == Some("hello_remote.rs")),
+            "expected workspace fallback to return hello_remote.rs, got {files:?}"
+        );
+        let Json(page2) = do_find_agent_files(
+            &state,
+            FileSearchScope::Agent(Some("claude")),
+            "",
+            1,
+            1,
+            Some(directory.as_path().to_str().unwrap()),
+            &device_headers(),
+        )
+        .await
+        .expect("paginated workspace fallback should return second hit");
+        let page2_files = page2["data"].as_array().unwrap();
+        assert_eq!(page2_files.len(), 1);
+        assert_ne!(page2_files[0]["path"], files[0]["path"]);
+        // Non-scannable roots like `/` must never fall back to walking the host filesystem.
+        let Json(root_body) = do_find_agent_files(
+            &state,
+            FileSearchScope::Agent(Some("claude")),
+            "",
+            0,
+            20,
+            Some("/"),
+            &device_headers(),
+        )
+        .await
+        .expect("non-scannable root should return empty list");
+        assert_eq!(root_body["data"].as_array().unwrap().len(), 0);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[tokio::test]
@@ -6356,6 +8365,7 @@ mod tests {
             attachments: None,
             image_assets: None,
             generation: None,
+            origin: None,
         };
         manager
             .mirror()
@@ -6391,6 +8401,7 @@ mod tests {
         let mut event = crate::agents::domain::AgentDomainEvent::TimelineUpsert {
             asid: asid.clone(),
             items: vec![item],
+            groups: Vec::new(),
             seq: 9,
         };
         message_images::attach_to_event(&state, &mut event).await;
@@ -6425,5 +8436,811 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn vcs_workbench_routes_handle_repo_non_repo_and_capabilities() {
+        assert!(crate::API_CAPABILITIES.contains(&"vcs_git_ops_v1"));
+        assert!(crate::API_CAPABILITIES.contains(&"vcs_prs_v1"));
+
+        let (state, root, repo) = Box::pin(vcs_state("agent-vcs-workbench")).await;
+
+        // Non-repo overview returns 200 with is_repo: false (NOT 404).
+        let Json(plain_ov) = Box::pin(get_agent_vcs_overview(
+            State(state.clone()),
+            Path("ses_plain".into()),
+            device_headers(),
+        ))
+        .await
+        .expect("non-repo overview succeeds");
+        assert_eq!(plain_ov["data"]["is_repo"], false);
+        assert!(plain_ov["data"]["repo"].is_null());
+        assert_eq!(plain_ov["data"]["local_branches"], json!([]));
+        assert!(plain_ov["data"]["remote_url"].is_null());
+        assert!(plain_ov["data"]["remote_host"].is_null());
+        assert_eq!(plain_ov["data"]["worktrees"], json!([]));
+
+        // Repo overview returns branch, local_branches, worktrees.
+        let Json(repo_ov) = Box::pin(get_agent_vcs_overview(
+            State(state.clone()),
+            Path("ses_git".into()),
+            device_headers(),
+        ))
+        .await
+        .expect("repo overview succeeds");
+        assert_eq!(repo_ov["data"]["is_repo"], true);
+        assert_eq!(repo_ov["data"]["repo"]["branch"], "main");
+        assert!(repo_ov["data"]["local_branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b == "main"));
+
+        // Stage, unstage, commit, and commits pagination via route handlers.
+        let Json(staged) = Box::pin(stage_agent_vcs_files(
+            State(state.clone()),
+            Path("ses_git".into()),
+            device_headers(),
+            Json(VcsStageBody {
+                paths: vec!["notes.md".into()],
+                all: false,
+            }),
+        ))
+        .await
+        .expect("stage succeeds");
+        assert_eq!(staged["data"]["ok"], true);
+
+        let Json(unstaged) = Box::pin(unstage_agent_vcs_files(
+            State(state.clone()),
+            Path("ses_git".into()),
+            device_headers(),
+            Json(VcsStageBody {
+                paths: vec!["notes.md".into()],
+                all: false,
+            }),
+        ))
+        .await
+        .expect("unstage succeeds");
+        assert_eq!(unstaged["data"]["ok"], true);
+
+        let Json(committed) = Box::pin(commit_agent_vcs(
+            State(state.clone()),
+            Path("ses_git".into()),
+            device_headers(),
+            Json(VcsCommitBody {
+                message: "workbench commit".into(),
+                stage_all: true,
+            }),
+        ))
+        .await
+        .expect("commit succeeds");
+        assert_eq!(committed["data"]["ok"], true);
+
+        let Json(commits) = Box::pin(get_agent_vcs_commits(
+            State(state.clone()),
+            Path("ses_git".into()),
+            Query(VcsCommitsQuery {
+                offset: Some(0),
+                limit: Some(1),
+            }),
+            device_headers(),
+        ))
+        .await
+        .expect("commits succeeds");
+        assert_eq!(commits["data"]["items"][0]["subject"], "workbench commit");
+        assert_eq!(commits["data"]["has_more"], true);
+        assert_eq!(commits["data"]["next_offset"], 1);
+
+        // PRs on a repo without origin returns supported: false cleanly.
+        let Json(prs) = Box::pin(get_agent_vcs_prs(
+            State(state.clone()),
+            Path("ses_git".into()),
+            Query(VcsPrsQuery {
+                refresh: true,
+                ..VcsPrsQuery::default()
+            }),
+            device_headers(),
+        ))
+        .await
+        .expect("prs succeeds");
+        assert_eq!(prs["data"]["supported"], false);
+        assert_eq!(prs["data"]["items"], json!([]));
+
+        // Checkout with neither branch nor pr_number returns 400.
+        let bad_checkout = Box::pin(checkout_agent_vcs(
+            State(state.clone()),
+            Path("ses_git".into()),
+            device_headers(),
+            Json(VcsCheckoutBody::default()),
+        ))
+        .await
+        .expect_err("must reject empty checkout");
+        assert_eq!(bad_checkout.0, StatusCode::BAD_REQUEST);
+
+        // Mutating route outside a repo returns 404 not_a_repository.
+        let non_repo_stage = Box::pin(stage_agent_vcs_files(
+            State(state.clone()),
+            Path("ses_plain".into()),
+            device_headers(),
+            Json(VcsStageBody {
+                paths: vec![],
+                all: true,
+            }),
+        ))
+        .await
+        .expect_err("non-repo stage fails");
+        assert_eq!(non_repo_stage.0, StatusCode::NOT_FOUND);
+
+        let _ = repo;
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    struct PagedHeavyHistoryAgent {
+        inner: FakeAgent,
+        full_timeline: Vec<crate::agents::domain::TimelineItem>,
+        cursor: std::sync::Mutex<usize>,
+    }
+
+    impl PagedHeavyHistoryAgent {
+        fn new(asid: &str, full_timeline: Vec<crate::agents::domain::TimelineItem>) -> Self {
+            let total = full_timeline.len();
+            let initial_start = total.saturating_sub(80);
+            Self {
+                inner: FakeAgent::new("opencode").with_sessions(&[(asid, 1)]),
+                full_timeline,
+                cursor: std::sync::Mutex::new(initial_start),
+            }
+        }
+    }
+
+    impl crate::agents::ports::agent::AgentPort for PagedHeavyHistoryAgent {
+        fn kind(&self) -> &'static str {
+            self.inner.kind()
+        }
+        fn supports_earlier_timeline(&self) -> bool {
+            true
+        }
+        fn probe(&self) -> crate::agents::ports::agent::AgentFuture<'_, bool> {
+            self.inner.probe()
+        }
+        fn list_sessions<'a>(
+            &'a self,
+            query: &'a SessionQuery,
+        ) -> crate::agents::ports::agent::AgentFuture<
+            'a,
+            Vec<crate::agents::domain::AgentSessionInfo>,
+        > {
+            self.inner.list_sessions(query)
+        }
+        fn list_projects(
+            &self,
+        ) -> crate::agents::ports::agent::AgentFuture<'_, Vec<crate::agents::domain::AgentProject>>
+        {
+            self.inner.list_projects()
+        }
+        fn create_session<'a>(
+            &'a self,
+            directory: Option<&'a str>,
+            model: Option<&'a ModelRef>,
+            mode: Option<&'a str>,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, crate::agents::domain::AgentSessionInfo>
+        {
+            self.inner.create_session(directory, model, mode)
+        }
+        fn get_session<'a>(
+            &'a self,
+            session_id: &'a str,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, crate::agents::domain::AgentSessionInfo>
+        {
+            self.inner.get_session(session_id)
+        }
+        fn send_prompt<'a>(
+            &'a self,
+            session_id: &'a str,
+            text: &'a str,
+            attachments: &'a [String],
+            delivery: Option<&'a str>,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, ()> {
+            self.inner
+                .send_prompt(session_id, text, attachments, delivery)
+        }
+        fn revert_session<'a>(
+            &'a self,
+            session_id: &'a str,
+            message_id: &'a str,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, ()> {
+            self.inner.revert_session(session_id, message_id)
+        }
+        fn interrupt<'a>(
+            &'a self,
+            session_id: &'a str,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, ()> {
+            self.inner.interrupt(session_id)
+        }
+        fn switch_model<'a>(
+            &'a self,
+            session_id: &'a str,
+            model: &'a ModelRef,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, ()> {
+            self.inner.switch_model(session_id, model)
+        }
+        fn switch_mode<'a>(
+            &'a self,
+            session_id: &'a str,
+            mode: &'a str,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, ()> {
+            self.inner.switch_mode(session_id, mode)
+        }
+        fn find_files<'a>(
+            &'a self,
+            query: &'a str,
+            limit: usize,
+            directory: Option<&'a str>,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, Vec<Value>> {
+            self.inner.find_files(query, limit, directory)
+        }
+        fn reply_permission<'a>(
+            &'a self,
+            session_id: &'a str,
+            request_id: &'a str,
+            decision: PermissionDecision,
+            message: Option<&'a str>,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, ()> {
+            self.inner
+                .reply_permission(session_id, request_id, decision, message)
+        }
+        fn reply_form<'a>(
+            &'a self,
+            session_id: &'a str,
+            form_id: &'a str,
+            answers: Value,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, ()> {
+            self.inner.reply_form(session_id, form_id, answers)
+        }
+        fn get_catalog<'a>(
+            &'a self,
+            directory: Option<&'a str>,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, crate::agents::domain::AgentCatalog>
+        {
+            self.inner.get_catalog(directory)
+        }
+        fn get_vcs_diff<'a>(
+            &'a self,
+            session_id: &'a str,
+            mode: &'a str,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, Vec<crate::agents::ports::FileDiffItem>>
+        {
+            self.inner.get_vcs_diff(session_id, mode)
+        }
+        fn get_pending_permissions<'a>(
+            &'a self,
+            session_id: &'a str,
+        ) -> crate::agents::ports::agent::AgentFuture<
+            'a,
+            Vec<crate::agents::domain::PermissionRequest>,
+        > {
+            self.inner.get_pending_permissions(session_id)
+        }
+        fn get_pending_forms<'a>(
+            &'a self,
+            session_id: &'a str,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, Vec<crate::agents::domain::FormRequest>>
+        {
+            self.inner.get_pending_forms(session_id)
+        }
+        fn get_timeline<'a>(
+            &'a self,
+            _session_id: &'a str,
+            limit: usize,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, Vec<crate::agents::domain::TimelineItem>>
+        {
+            let total = self.full_timeline.len();
+            let start = total.saturating_sub(limit.min(80));
+            *self.cursor.lock().unwrap() = start;
+            let slice = self.full_timeline[start..].to_vec();
+            Box::pin(async move { Ok(slice) })
+        }
+        fn load_earlier_timeline<'a>(
+            &'a self,
+            _session_id: &'a str,
+            limit: usize,
+        ) -> crate::agents::ports::agent::AgentFuture<'a, Vec<crate::agents::domain::TimelineItem>>
+        {
+            let mut cur = self.cursor.lock().unwrap();
+            let end = *cur;
+            let start = end.saturating_sub(limit);
+            *cur = start;
+            let slice = self.full_timeline[start..end].to_vec();
+            Box::pin(async move { Ok(slice) })
+        }
+    }
+
+    #[tokio::test]
+    async fn grouped_window_folds_150_heavy_tool_calls_with_preceding_turns_and_serves_group_detail(
+    ) {
+        use crate::agents::domain::{
+            AgentPart, TimelineItem, TimelineRole, ToolCall, ToolCallStatus, ToolTime,
+        };
+        use std::sync::Arc;
+
+        assert!(
+            crate::platform::metadata::API_CAPABILITIES.contains(&"agent_timeline_groups_v1"),
+            "Gateway must declare agent_timeline_groups_v1 capability"
+        );
+
+        let mut full = Vec::new();
+        let mut idx = 0usize;
+        // 10 user/assistant turns (20 standalone messages).
+        for turn in 0..10 {
+            full.push(TimelineItem {
+                id: format!("msg-{idx:05}"),
+                message_id: format!("msg-{idx:05}"),
+                role: TimelineRole::User,
+                part: AgentPart::Text {
+                    text: format!("User prompt {turn}"),
+                },
+                seq: idx as u64 + 1,
+                updated_ms: 100 + idx as u64,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            });
+            idx += 1;
+            full.push(TimelineItem {
+                id: format!("msg-{idx:05}"),
+                message_id: format!("msg-{idx:05}"),
+                role: TimelineRole::Assistant,
+                part: AgentPart::Text {
+                    text: format!("Assistant answer {turn}"),
+                },
+                seq: idx as u64 + 1,
+                updated_ms: 100 + idx as u64,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            });
+            idx += 1;
+        }
+        // Final turn: 1 user message + 150 heavy tool calls (50 KiB each => >7.5 MiB raw!).
+        full.push(TimelineItem {
+            id: format!("msg-{idx:05}"),
+            message_id: format!("msg-{idx:05}"),
+            role: TimelineRole::User,
+            part: AgentPart::Text {
+                text: "Run full audit".into(),
+            },
+            seq: idx as u64 + 1,
+            updated_ms: 100 + idx as u64,
+            ordinal: 0,
+            attachments: None,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        });
+        idx += 1;
+
+        let heavy_output = "X".repeat(50 * 1024);
+        let first_tool_id = "msg-turn10:tool:call-000".to_string();
+        for call_idx in 0..150 {
+            full.push(TimelineItem {
+                id: format!("msg-turn10:tool:call-{call_idx:03}"),
+                message_id: format!("msg-{idx:05}"),
+                role: TimelineRole::Assistant,
+                part: AgentPart::Tool(ToolCall {
+                    id: format!("call-{call_idx:03}"),
+                    name: if call_idx == 42 { "bash" } else { "read_file" }.into(),
+                    title: Some(format!("Step {call_idx}")),
+                    input: json!({
+                        "path": format!("/workspace/src/mod_{call_idx}.rs"),
+                        "command": format!("cargo test step_{call_idx}"),
+                    }),
+                    output: Some(json!(heavy_output)),
+                    content: None,
+                    metadata: if call_idx == 42 {
+                        Some(json!({"exit": 1}))
+                    } else {
+                        None
+                    },
+                    state: ToolCallStatus::Completed,
+                    status: ToolCallStatus::Completed,
+                    error: None,
+                    child_session_id: None,
+                    background: false,
+                    input_partial: None,
+                    truncated: false,
+                    time: ToolTime {
+                        created: Some(1_000 + call_idx as u64 * 10),
+                        ran: Some(1_000 + call_idx as u64 * 10),
+                        completed: Some(1_005 + call_idx as u64 * 10),
+                    },
+                }),
+                seq: (idx + call_idx) as u64 + 1,
+                updated_ms: 500 + call_idx as u64,
+                ordinal: call_idx as u64,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            });
+        }
+
+        let state = state_with(vec![]).await;
+        let agent = Arc::new(PagedHeavyHistoryAgent::new("heavy-ses", full));
+        let manager = Arc::new(crate::agents::manager::AgentManager::for_test(agent));
+        state.agent_runtime.attach_for_test(manager.clone()).await;
+        state
+            .agent_runtime
+            .record_session_route("heavy-ses", "opencode")
+            .await;
+
+        // 1. GET .../timeline/window?grouped=1 returns ALL 10 turns (20 msgs) +
+        // final user msg + 1 ToolGroup of 150 calls = 22 items in < 50 KiB!
+        let resp = get_response(
+            state.clone(),
+            "/api/agent-sessions/heavy-ses/timeline/window?grouped=1",
+            device_headers(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let raw_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(
+            raw_bytes.len() < 50 * 1024,
+            "grouped window wire size must be <50 KiB (got {} bytes)",
+            raw_bytes.len()
+        );
+        let window_json: Value = serde_json::from_slice(&raw_bytes).unwrap();
+        let rows = window_json["data"]["timeline"].as_array().unwrap();
+        assert_eq!(rows.len(), 22);
+        assert_eq!(rows[0]["part"]["text"], "User prompt 0");
+        assert_eq!(rows[20]["part"]["text"], "Run full audit");
+
+        let last = &rows[21];
+        let expected_gid = format!("grp_{first_tool_id}");
+        assert_eq!(last["id"], expected_gid);
+        assert_eq!(last["part"]["type"], "tool_group");
+        assert_eq!(last["part"]["group_id"], expected_gid);
+        assert_eq!(last["part"]["calls"], 150);
+        assert_eq!(last["part"]["thoughts"], 0);
+        assert_eq!(last["part"]["item_count"], 150);
+        assert_eq!(last["part"]["failed"], 1);
+        assert_eq!(last["part"]["first_failed_id"], "msg-turn10:tool:call-042");
+        assert!(last["part"].get("single_item").is_none());
+
+        // 2. Legacy ungrouped request on the exact same session remains 100% raw!
+        let legacy_resp = get_response(
+            state.clone(),
+            "/api/agent-sessions/heavy-ses/timeline/window",
+            device_headers(),
+        )
+        .await;
+        assert_eq!(legacy_resp.status(), StatusCode::OK);
+        let legacy_bytes = axum::body::to_bytes(legacy_resp.into_body(), 16 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(legacy_bytes.len() > 2 * 1024 * 1024);
+        let legacy_json: Value = serde_json::from_slice(&legacy_bytes).unwrap();
+        let legacy_rows = legacy_json["data"]["timeline"].as_array().unwrap();
+        assert!(
+            legacy_rows
+                .iter()
+                .all(|r| r["part"]["type"] != "tool_group"),
+            "omitting grouped=1 must preserve legacy raw TimelineItems"
+        );
+
+        // 3. GET .../timeline/groups/{group_id} and WS operation="group" return all 150 raw items!
+        let grp_resp = get_response(
+            state.clone(),
+            &format!("/api/agent-sessions/heavy-ses/timeline/groups/{expected_gid}"),
+            device_headers(),
+        )
+        .await;
+        assert_eq!(grp_resp.status(), StatusCode::OK);
+        let grp_bytes = axum::body::to_bytes(grp_resp.into_body(), 16 * 1024 * 1024)
+            .await
+            .unwrap();
+        let grp_json: Value = serde_json::from_slice(&grp_bytes).unwrap();
+        assert_eq!(grp_json["ok"], true);
+        assert_eq!(grp_json["data"]["group_id"], expected_gid);
+        let grp_items = grp_json["data"]["items"].as_array().unwrap();
+        assert_eq!(grp_items.len(), 150);
+        assert_eq!(grp_items[0]["id"], first_tool_id);
+        assert_eq!(grp_items[149]["id"], "msg-turn10:tool:call-149");
+
+        // WS operation="group" without "grp_" prefix also resolves identically:
+        let ws_req: super::super::ws_routes::HistoryRequest = serde_json::from_value(json!({
+            "request_id": "g1",
+            "asid": "heavy-ses",
+            "operation": "group",
+            "group_id": first_tool_id,
+        }))
+        .unwrap();
+        let Json(ws_grp) = socket_history(&state, &ws_req).await.unwrap();
+        assert_eq!(ws_grp["ok"], true);
+        assert_eq!(ws_grp["data"]["group_id"], expected_gid);
+        assert_eq!(ws_grp["data"]["items"].as_array().unwrap().len(), 150);
+
+        // Unknown group_id returns 404 not_found:
+        let missing_resp = get_response(
+            state.clone(),
+            "/api/agent-sessions/heavy-ses/timeline/groups/grp_does_not_exist",
+            device_headers(),
+        )
+        .await;
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn grouped_pagination_and_live_upsert_never_split_groups_across_pages() {
+        use crate::agents::adapters::memory_mirror::ToolPatch;
+        use crate::agents::domain::{
+            AgentDomainEvent, AgentPart, TimelineItem, TimelineRole, ToolCall, ToolCallStatus,
+            ToolTime,
+        };
+        use std::collections::HashSet;
+        use std::sync::Arc;
+
+        // Build 90 turns * (1 User + 5 Tools + 1 Assistant) = 270 grouped blocks (630 raw items).
+        let mut full = Vec::new();
+        let mut seq = 1u64;
+        for turn in 0..90 {
+            full.push(TimelineItem {
+                id: format!("t{turn:03}-user"),
+                message_id: format!("m-{turn:03}-0"),
+                role: TimelineRole::User,
+                part: AgentPart::Text {
+                    text: format!("Question {turn}"),
+                },
+                seq,
+                updated_ms: seq,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            });
+            seq += 1;
+            for k in 0..5 {
+                full.push(TimelineItem {
+                    id: format!("t{turn:03}-tool-{k}"),
+                    message_id: format!("m-{turn:03}-1"),
+                    role: TimelineRole::Assistant,
+                    part: AgentPart::Tool(ToolCall {
+                        id: format!("call-{turn}-{k}"),
+                        name: "read_file".into(),
+                        title: None,
+                        input: json!({"path": format!("f_{turn}_{k}.rs")}),
+                        output: Some(json!("ok")),
+                        content: None,
+                        metadata: None,
+                        state: ToolCallStatus::Completed,
+                        status: ToolCallStatus::Completed,
+                        error: None,
+                        child_session_id: None,
+                        background: false,
+                        input_partial: None,
+                        truncated: false,
+                        time: ToolTime::default(),
+                    }),
+                    seq,
+                    updated_ms: seq,
+                    ordinal: k as u64,
+                    attachments: None,
+                    image_assets: None,
+                    generation: None,
+                    origin: None,
+                });
+                seq += 1;
+            }
+            full.push(TimelineItem {
+                id: format!("t{turn:03}-assistant"),
+                message_id: format!("m-{turn:03}-2"),
+                role: TimelineRole::Assistant,
+                part: AgentPart::Text {
+                    text: format!("Answer {turn}"),
+                },
+                seq,
+                updated_ms: seq,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            });
+            seq += 1;
+        }
+
+        let state = state_with(vec![]).await;
+        let agent = Arc::new(PagedHeavyHistoryAgent::new("paged-ses", full));
+        let manager = Arc::new(crate::agents::manager::AgentManager::for_test(agent));
+        state.agent_runtime.attach_for_test(manager.clone()).await;
+        state
+            .agent_runtime
+            .record_session_route("paged-ses", "opencode")
+            .await;
+
+        let Json(win) = history_window_global(
+            State(state.clone()),
+            Path("paged-ses".into()),
+            Query(HistoryWindowQuery {
+                limit: Some(50),
+                grouped: true,
+                ..Default::default()
+            }),
+            device_headers(),
+        )
+        .await
+        .unwrap();
+
+        let mut all_blocks = Vec::new();
+        let win_rows = win["data"]["timeline"].as_array().unwrap().clone();
+        assert_eq!(win_rows.len(), 50);
+        all_blocks.extend(win_rows);
+
+        let mut cursor = win["data"]["history_cursor"].as_str().unwrap().to_owned();
+        let mut page_counts = Vec::new();
+        loop {
+            let Json(page) = history_page_global(
+                State(state.clone()),
+                Path("paged-ses".into()),
+                device_headers(),
+                Json(HistoryWindowQuery {
+                    cursor: Some(cursor.clone()),
+                    grouped: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            let items = page["data"]["items"].as_array().unwrap().clone();
+            if items.is_empty() {
+                assert_eq!(page["data"]["exhausted"], true);
+                break;
+            }
+            page_counts.push(items.len());
+            // Every ToolGroup in every page must have all 5 calls intact, never split!
+            for block in &items {
+                if block["part"]["type"] == "tool_group" {
+                    assert_eq!(
+                        block["part"]["calls"], 5,
+                        "ToolGroup {} was split across pages!",
+                        block["id"]
+                    );
+                }
+            }
+            let mut combined = items;
+            combined.append(&mut all_blocks);
+            all_blocks = combined;
+            cursor = page["data"]["history_cursor"].as_str().unwrap().to_owned();
+        }
+
+        // 50 (window) + 80 + 80 + 60 = 270 complete blocks, zero duplicates!
+        assert_eq!(page_counts, vec![80, 80, 60]);
+        assert_eq!(all_blocks.len(), 270);
+        let unique_ids: HashSet<_> = all_blocks
+            .iter()
+            .map(|b| b["id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(unique_ids.len(), 270);
+
+        // Live incremental streaming populates `TimelineUpsert.groups` and serves grouped delta:
+        let baseline_seq = win["data"]["seq"].as_u64().unwrap();
+        let asid = AgentSessionId("paged-ses".into());
+        let ev1 = manager
+            .mirror()
+            .record_text_delta(&asid, "m-live:r0", "m-live", 0, "Planning edit", true)
+            .await
+            .unwrap();
+        let AgentDomainEvent::TimelineUpsert { groups: ref g1, .. } = ev1 else {
+            panic!("expected TimelineUpsert");
+        };
+        assert_eq!(g1.len(), 1);
+        assert_eq!(g1[0].id, "grp_m-live:r0");
+
+        let (ev2, _) = manager
+            .mirror()
+            .record_tool_call(
+                &asid,
+                "m-live",
+                "live-c1",
+                ToolPatch {
+                    name: Some("edit_file".into()),
+                    input: Some(json!({
+                        "file_path": "src/main.rs",
+                        "oldString": "old\n",
+                        "newString": "new1\nnew2\n",
+                    })),
+                    state: Some(ToolCallStatus::Completed),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let AgentDomainEvent::TimelineUpsert { groups: ref g2, .. } = ev2 else {
+            panic!("expected TimelineUpsert");
+        };
+        assert_eq!(g2.len(), 1);
+        let AgentPart::ToolGroup(ref tg2) = g2[0].part else {
+            panic!("expected ToolGroup");
+        };
+        assert_eq!(tg2.group_id, "grp_m-live:r0");
+        assert_eq!(tg2.sort_rank, 0);
+        assert_eq!(tg2.thoughts, 1);
+        assert_eq!(tg2.calls, 1);
+        assert_eq!(tg2.item_count, 2);
+        assert_eq!(tg2.added, 2);
+        assert_eq!(tg2.removed, 1);
+
+        let delta_resp = get_response(
+            state.clone(),
+            &format!("/api/agent-sessions/paged-ses/timeline?after={baseline_seq}&grouped=1"),
+            device_headers(),
+        )
+        .await;
+        assert_eq!(delta_resp.status(), StatusCode::OK);
+        let delta_json = body_json(delta_resp).await;
+        let delta_items = delta_json["data"]["items"].as_array().unwrap();
+        assert_eq!(delta_items.len(), 1);
+        assert_eq!(delta_items[0]["id"], "grp_m-live:r0");
+        assert_eq!(delta_items[0]["part"]["item_count"], 2);
+    }
+
+    #[tokio::test]
+    async fn ephemeral_sessions_stay_hidden_from_listings_and_commit_manager_prefers_deletable_agent(
+    ) {
+        assert!(crate::API_CAPABILITIES.contains(&"vcs_ai_commit_v1"));
+        assert!(super::super::runtime::AgentRuntime::agent_supports_delete_session("antigravity"));
+        assert!(!super::super::runtime::AgentRuntime::agent_supports_delete_session("deepseek"));
+
+        let state = state_with(vec![
+            FakeAgent::new("deepseek").with_sessions(&[("ses_ds", 10)]),
+            FakeAgent::new("antigravity").with_sessions(&[("ses_agy", 20)]),
+        ])
+        .await;
+
+        let (chosen, same) = state
+            .agent_runtime
+            .ephemeral_commit_manager("deepseek")
+            .await
+            .expect("borrows deletable agent");
+        assert_eq!(chosen.agent().kind(), "antigravity");
+        assert!(!same);
+
+        let headers = device_headers();
+        let Json(created) = do_create_agent_session(
+            &state,
+            CreateAgentSessionBody {
+                directory: None,
+                model: None,
+                mode: None,
+                agent_id: Some("antigravity".into()),
+                auto_approve: None,
+                ephemeral: true,
+            },
+            &headers,
+        )
+        .await
+        .expect("creates ephemeral session");
+        let ephem_id = created["data"]["asid"].as_str().unwrap().to_owned();
+        assert!(state.agent_runtime.is_ephemeral_session(&ephem_id));
+
+        let listed_resp = get_response(state.clone(), "/api/agent-sessions", headers.clone()).await;
+        assert_eq!(listed_resp.status(), StatusCode::OK);
+        let listed_json = body_json(listed_resp).await;
+        let listed_ids: Vec<_> = listed_json["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["asid"].as_str())
+            .collect();
+        assert!(
+            !listed_ids.contains(&ephem_id.as_str()),
+            "ephemeral session must never appear in GET /api/agent-sessions: {listed_ids:?}"
+        );
     }
 }

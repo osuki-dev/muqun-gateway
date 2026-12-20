@@ -1,0 +1,487 @@
+//! Signal-Cascade System 1 Router & Sticky-Parent Advisor helpers
+//! (`agent_orchestration_router_v1`).
+//!
+//! Design principles:
+//! 1. **Sticky Parent Cache Preservation**: When an existing session has a warm
+//!    prompt cache (active within 5 min) and healthy quota, prefer `stay` to avoid
+//!    the cold-prefill cache-miss penalty.
+//! 2. **Zero-Token Hard Signals First (Layer 1)**: Live `account-limits` quota
+//!    filtering, connectivity checks, warm-cache affinity, and trivial-query
+//!    fast-path (`skip_review = true`) run locally in <1ms with 0 LLM tokens.
+//! 3. **Pluggable Optional System 1 (Layer 2, strictly Fail-Open)**: Optionally
+//!    calls TypeSafe Jev (`/zen/v1/systemone`) or an OpenAI-compatible fast local
+//!    router (e.g. Ollama `Arch-Router-1.5B` / `Qwen3-0.6B`) on fresh turns with a
+//!    strict timeout (default 1500ms); any failure silently falls back to Layer 1.
+
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use super::candidates::is_candidate_exhausted;
+pub use super::candidates::CandidateStatus;
+pub(super) use super::candidates::{probe_pool, probe_worker_pool};
+pub use super::intake::is_lightweight_query;
+use super::{candidate_display, candidate_key, concise_excerpt, ReviewerSpec, Start};
+use crate::AppState;
+
+/// Sessions active within this window are treated as having a warm prompt cache.
+pub const CACHE_WARM_WINDOW_MS: u64 = 5 * 60 * 1000;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteDecision {
+    /// `"signal_cascade"`, `"jev"`, or `"openai_compatible"`
+    pub engine: String,
+    /// `"stay"`, `"switch"`, or `"direct_fast"`
+    pub action: String,
+    pub cache_warm: bool,
+    pub skip_review: bool,
+    pub chosen_agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen_model: Option<String>,
+    pub reason: String,
+    pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<CandidateStatus>,
+}
+
+/// Optional external System 1 router configuration (defaults to zero-config `"builtin"`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExternalRouterConfig {
+    /// `"builtin"` (default), `"jev"`, or `"openai_compatible"` (e.g. Ollama Arch-Router-1.5B)
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Natural-language preference policy (Arch-Router / Jev style).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
+    #[serde(default = "ExternalRouterConfig::default_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+impl ExternalRouterConfig {
+    const fn default_timeout_ms() -> u64 {
+        1_500
+    }
+
+    pub fn from_env() -> Self {
+        let provider = std::env::var("MUQUN_MAO_ROUTER_PROVIDER")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "builtin".into());
+        Self {
+            provider,
+            endpoint: std::env::var("MUQUN_MAO_ROUTER_ENDPOINT")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            api_key: std::env::var("MUQUN_MAO_ROUTER_API_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            model: std::env::var("MUQUN_MAO_ROUTER_MODEL")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            policy: std::env::var("MUQUN_MAO_ROUTER_POLICY")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            timeout_ms: std::env::var("MUQUN_MAO_ROUTER_TIMEOUT_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|&ms| (200..=10_000).contains(&ms))
+                .unwrap_or_else(Self::default_timeout_ms),
+        }
+    }
+}
+
+impl Default for ExternalRouterConfig {
+    fn default() -> Self {
+        Self {
+            provider: "builtin".into(),
+            endpoint: None,
+            api_key: None,
+            model: None,
+            policy: None,
+            timeout_ms: Self::default_timeout_ms(),
+        }
+    }
+}
+
+/// Run the 2-layer Signal Cascade (Hard Signals -> Optional Fail-Open System 1).
+pub(super) async fn decide_route(
+    state: &AppState,
+    request: &Start,
+    primary: &ReviewerSpec,
+    session_updated_ms: Option<u64>,
+    now_ms: u64,
+    exhausted: &[String],
+    require_mcp: bool,
+) -> (ReviewerSpec, RouteDecision) {
+    let started = Instant::now();
+    let candidates = probe_pool(state, request, require_mcp).await;
+    let healthy: Vec<&CandidateStatus> = candidates
+        .iter()
+        .filter(|c| c.is_usable() && !is_candidate_exhausted(exhausted, &c.spec))
+        .collect();
+
+    let cache_warm = request.asid.is_some()
+        && session_updated_ms
+            .is_some_and(|ts| ts > 0 && now_ms.saturating_sub(ts) <= CACHE_WARM_WINDOW_MS);
+    let lightweight = is_lightweight_query(&request.goal);
+
+    let primary_status = candidates
+        .iter()
+        .find(|c| candidate_key(&c.spec) == candidate_key(primary))
+        .or_else(|| {
+            candidates
+                .iter()
+                .find(|c| c.spec.agent.eq_ignore_ascii_case(&primary.agent))
+        });
+    let primary_healthy = primary_status.is_some_and(|c| c.is_usable())
+        && !is_candidate_exhausted(exhausted, primary);
+
+    // 1. If primary is healthy and prompt cache is warm -> LOCK sticky parent!
+    if primary_healthy && cache_warm {
+        let reason = if lightweight {
+            format!(
+                "Warm session cache on {} · lightweight query (skip review)",
+                primary.agent
+            )
+        } else {
+            format!(
+                "Sticky parent cache warm on {} · avoiding cold-cache switch",
+                primary.agent
+            )
+        };
+        return (
+            primary.clone(),
+            RouteDecision {
+                engine: "signal_cascade".into(),
+                action: if lightweight { "direct_fast" } else { "stay" }.into(),
+                cache_warm: true,
+                skip_review: lightweight,
+                chosen_agent: primary.agent.clone(),
+                chosen_model: primary.model.clone(),
+                reason,
+                latency_ms: started.elapsed().as_millis() as u64,
+                candidates,
+            },
+        );
+    }
+
+    // 2. If primary is healthy and fresh session, optionally consult pluggable System 1 router
+    // (Jev or local OpenAI-compatible Arch-Router) when configured and >=2 healthy candidates exist.
+    let ext_cfg = ExternalRouterConfig::from_env();
+    if ext_cfg.provider != "builtin" && healthy.len() >= 2 && !cache_warm {
+        if let Some((picked, reason, skip_rev)) =
+            consult_external_router(&ext_cfg, &request.goal, &healthy).await
+        {
+            let switched =
+                !picked.agent.eq_ignore_ascii_case(&primary.agent) || picked.model != primary.model;
+            return (
+                picked.clone(),
+                RouteDecision {
+                    engine: ext_cfg.provider,
+                    action: if skip_rev {
+                        "direct_fast"
+                    } else if switched {
+                        "switch"
+                    } else {
+                        "stay"
+                    }
+                    .into(),
+                    cache_warm: false,
+                    skip_review: skip_rev || lightweight,
+                    chosen_agent: picked.agent,
+                    chosen_model: picked.model,
+                    reason,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    candidates,
+                },
+            );
+        }
+    }
+
+    // 3. Primary healthy -> stay on primary with fast-path flag for lightweight queries.
+    if primary_healthy {
+        let reason = if lightweight {
+            format!(
+                "Lightweight query on {} · fast path (skip review)",
+                primary.agent
+            )
+        } else {
+            format!("Primary {} healthy with available quota", primary.agent)
+        };
+        return (
+            primary.clone(),
+            RouteDecision {
+                engine: "signal_cascade".into(),
+                action: if lightweight { "direct_fast" } else { "stay" }.into(),
+                cache_warm,
+                skip_review: lightweight,
+                chosen_agent: primary.agent.clone(),
+                chosen_model: primary.model.clone(),
+                reason,
+                latency_ms: started.elapsed().as_millis() as u64,
+                candidates,
+            },
+        );
+    }
+
+    // 4. Primary exhausted/unavailable -> route to first healthy candidate in pool.
+    let auto_fo = request
+        .auto_failover
+        .unwrap_or(!request.agent_pool.is_empty());
+    if auto_fo {
+        if let Some(next) = healthy.first() {
+            let err_reason = primary_status
+                .and_then(|s| s.reason.as_deref())
+                .unwrap_or("quota exhausted");
+            let reason = format!(
+                "{} unavailable ({err_reason}) → routed to {}",
+                candidate_display(primary),
+                candidate_display(&next.spec)
+            );
+            return (
+                next.spec.clone(),
+                RouteDecision {
+                    engine: "signal_cascade".into(),
+                    action: "switch".into(),
+                    cache_warm: false,
+                    skip_review: lightweight,
+                    chosen_agent: next.spec.agent.clone(),
+                    chosen_model: next.spec.model.clone(),
+                    reason,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    candidates,
+                },
+            );
+        }
+    }
+
+    (
+        primary.clone(),
+        RouteDecision {
+            engine: "signal_cascade".into(),
+            action: "stay".into(),
+            cache_warm,
+            skip_review: lightweight,
+            chosen_agent: primary.agent.clone(),
+            chosen_model: primary.model.clone(),
+            reason: "Proceeding with requested agent".into(),
+            latency_ms: started.elapsed().as_millis() as u64,
+            candidates,
+        },
+    )
+}
+
+/// Fail-open external System 1 router supporting TypeSafe Jev or any OpenAI-compatible
+/// local fast router (e.g. Ollama `Arch-Router-1.5B` / `Qwen3-0.6B`).
+async fn consult_external_router(
+    cfg: &ExternalRouterConfig,
+    goal: &str,
+    healthy: &[&CandidateStatus],
+) -> Option<(ReviewerSpec, String, bool)> {
+    let endpoint = cfg.endpoint.as_deref()?.trim();
+    if endpoint.is_empty() {
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(cfg.timeout_ms))
+        .build()
+        .ok()?;
+
+    let choices: Vec<String> = healthy.iter().map(|c| candidate_display(&c.spec)).collect();
+    let prompt_snippet = concise_excerpt(goal, 600);
+    let policy = cfg
+        .policy
+        .as_deref()
+        .unwrap_or("Prefer fast/cheap agents for simple tweaks and top reasoning agents for complex architecture or debugging.");
+
+    if cfg.provider == "jev" {
+        // TypeSafe Jev System One structured choice request (zero prose).
+        let mut req = client.post(endpoint).json(&json!({
+            "context": format!("Policy: {policy}\nUser task: {prompt_snippet}"),
+            "questions": [
+                {
+                    "id": "candidate",
+                    "type": "choice",
+                    "prompt": "Best agent/model for this task",
+                    "choices": choices,
+                },
+                {
+                    "id": "skip_review",
+                    "type": "bool",
+                    "prompt": "Is this a simple Q&A or trivial tweak that does not need independent code review?"
+                }
+            ]
+        }));
+        if let Some(ref key) = cfg.api_key {
+            req = req.bearer_auth(key);
+        }
+        let resp = req.send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body: serde_json::Value = resp.json().await.ok()?;
+        let picked_str = body
+            .pointer("/answers/candidate/value")
+            .or_else(|| body.pointer("/results/candidate"))
+            .and_then(|v| v.as_str())?;
+        let skip_rev = body
+            .pointer("/answers/skip_review/value")
+            .or_else(|| body.pointer("/results/skip_review"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let chosen = healthy
+            .iter()
+            .find(|c| {
+                candidate_display(&c.spec).eq_ignore_ascii_case(picked_str)
+                    || c.spec.agent.eq_ignore_ascii_case(picked_str)
+            })?
+            .spec
+            .clone();
+        return Some((
+            chosen,
+            format!("Jev System-1 routed to {picked_str}"),
+            skip_rev,
+        ));
+    }
+
+    if cfg.provider == "openai_compatible" {
+        let model = cfg.model.as_deref().unwrap_or("arch-router-1.5b");
+        let sys = format!(
+            "You are a fast System-1 task router. Policy: {policy}\n\
+             Available healthy candidates: {}\n\
+             Reply ONLY with compact JSON: {{\"agent\":\"<exact agent>\",\"skip_review\":false,\"reason\":\"<short>\"}}",
+            choices.join(" | ")
+        );
+        let mut req = client.post(endpoint).json(&json!({
+            "model": model,
+            "temperature": 0.0,
+            "max_tokens": 80,
+            "messages": [
+                { "role": "system", "content": sys },
+                { "role": "user", "content": prompt_snippet }
+            ]
+        }));
+        if let Some(ref key) = cfg.api_key {
+            req = req.bearer_auth(key);
+        }
+        let resp = req.send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body: serde_json::Value = resp.json().await.ok()?;
+        let content = body
+            .pointer("/choices/0/message/content")
+            .and_then(|v| v.as_str())?;
+        let start = content.find('{')?;
+        let end = content.rfind('}')?;
+        let parsed: serde_json::Value = serde_json::from_str(&content[start..=end]).ok()?;
+        let agent_str = parsed.get("agent").and_then(|v| v.as_str())?;
+        let skip_rev = parsed
+            .get("skip_review")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let reason = parsed
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(|r| concise_excerpt(r, 140))
+            .unwrap_or_else(|| format!("Routed by {model}"));
+        let chosen = healthy
+            .iter()
+            .find(|c| {
+                c.spec.agent.eq_ignore_ascii_case(agent_str)
+                    || candidate_display(&c.spec).eq_ignore_ascii_case(agent_str)
+            })?
+            .spec
+            .clone();
+        return Some((chosen, reason, skip_rev));
+    }
+
+    None
+}
+
+/// How the Shepherd Lead briefing starts; the served transcript cuts the
+/// block from the person's first message by it (`tasks::transcript`).
+pub const SHEPHERD_LEAD_PREFIX: &str = "Shepherd Lead mode — ";
+
+/// Build the Turn-1 Shepherd Lead briefing with live Bot pool quota percentages
+/// and how to talk to Bots with `tasks.send`.
+pub fn format_shepherd_lead_instruction(
+    workers: &[CandidateStatus],
+    peer_labels: &[String],
+) -> String {
+    let healthy: Vec<String> = workers
+        .iter()
+        .filter(|c| c.is_usable())
+        .take(8)
+        .map(|c| {
+            let base = candidate_display(&c.spec);
+            match c.remaining_pct {
+                Some(pct) if pct < 10 => format!("{base} [{pct}% LOW]"),
+                Some(pct) => format!("{base} [{pct}%]"),
+                None => base,
+            }
+        })
+        .collect();
+    if healthy.is_empty() && peer_labels.is_empty() {
+        return String::new();
+    }
+    let exhausted: Vec<String> = workers
+        .iter()
+        .filter(|c| c.health == "exhausted")
+        .take(4)
+        .map(|c| candidate_display(&c.spec))
+        .collect();
+    let skip_note = if exhausted.is_empty() {
+        String::new()
+    } else {
+        format!(" Skip exhausted: [{}].", exhausted.join(", "))
+    };
+    let peers_note = if peer_labels.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Linked computers: [{}] (tasks.delegate(machine=...) or exec.run(machine=...)).",
+            peer_labels
+                .iter()
+                .take(6)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    format!(
+        "{SHEPHERD_LEAD_PREFIX}You are the Lead: plan the work, hand bounded pieces to Bots, and check each piece. \
+         Bots (live quota): [{}].{skip_note}{peers_note} \
+         Handle trivial Q&A or small edits (<~30 lines) directly to save tokens. \
+         Delegate larger/noisy/remote coding to healthy Bots via tasks.delegate (passing the Bot's configured agent_id, model, and variant; omit mode unless verified) and retain each task_id. \
+         If a Bot stops on quota or fails, the gateway itself hands the same piece (same task_id) to another Bot from the pool and tells it what was already done: do not re-delegate a piece because of quota; wait for its result, and act only when the gateway reports that no Bot is left or that the person is needed. \
+         Each Bot finishes its piece with tasks.complete and a result (files, verification, open_issues). The gateway proactively delivers each available result; do not poll Bots or wait for all siblings before acting. Read each result, run its relevant checks and inspect the git diff before accepting that piece. \
+         You own review and acceptance. If you delegate a read-only review, always set tasks.delegate(purpose=\"review\") and omit agent_id/model/variant so the configured Shepherd pool supplies the strong reviewer. Never send review work to the coding Bot pool. Reviewers inspect changes and report findings; send fixes to the original coding Bot. \
+         Relay the person's new requirements to the Bot working on them with tasks.send(task_id, message, delivery=\"steer\"), and send rework to that same task_id via tasks.send. \
+         When the pieces are done, the gateway verifies the final changes and has a model that did not write them review them.",
+        healthy.join(", ")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lightweight_query_classifier_distinguishes_qa_from_code_edits() {
+        assert!(is_lightweight_query("为什么这里重启后会重置？"));
+        assert!(is_lightweight_query("How does session routing work?"));
+        assert!(!is_lightweight_query("修复这个重启后重置的 bug"));
+        assert!(!is_lightweight_query(
+            "Please refactor routes.rs and add tests"
+        ));
+    }
+}

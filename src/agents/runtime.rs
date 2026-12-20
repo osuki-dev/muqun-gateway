@@ -27,6 +27,8 @@ pub(crate) mod claude;
 pub use claude::ClaudeConfig;
 pub(crate) mod codex;
 pub use codex::CodexConfig;
+pub(crate) mod copilot;
+pub use copilot::CopilotConfig;
 pub(crate) mod deepseek;
 pub(crate) mod fx;
 pub use fx::FxConfig;
@@ -35,8 +37,8 @@ pub(crate) mod qoder;
 pub use qoder::QoderConfig;
 pub(crate) mod antigravity;
 pub use antigravity::AntigravityConfig;
-pub(crate) mod cursor;
-pub use cursor::CursorConfig;
+pub(crate) mod grok;
+pub use grok::GrokConfig;
 mod t3;
 pub use pi::PiConfig;
 use pi::PiState;
@@ -73,7 +75,7 @@ const VERSION_OUTPUT_LIMIT: u64 = 4096;
 
 /// Preference among attached providers. Explicit provider/session selections
 /// retain their route; discovery additionally puts usable providers first.
-pub const AGENT_PREFERENCE: [&str; 10] = [
+pub const AGENT_PREFERENCE: [&str; 11] = [
     "codex",
     "opencode",
     "deepseek",
@@ -83,12 +85,23 @@ pub const AGENT_PREFERENCE: [&str; 10] = [
     "pi",
     "claude",
     "antigravity",
-    "cursor",
+    "grok",
+    "copilot",
 ];
+
+/// Normalize legacy `"cursor"` / `"grok-build"` identifiers to canonical `"grok"`.
+pub fn canonical_agent_id(kind: &str) -> &str {
+    if kind.eq_ignore_ascii_case("cursor") || kind.eq_ignore_ascii_case("grok-build") {
+        "grok"
+    } else {
+        kind
+    }
+}
+
 /// An agent kind as a person names it -- in pushes, task summaries and the
 /// agent list alike. A brand, so the same in every language.
 pub fn agent_display_name(kind: &str) -> Option<&'static str> {
-    Some(match kind {
+    Some(match canonical_agent_id(kind) {
         "codex" => "Codex",
         "opencode" => "OpenCode",
         "deepseek" => "DeepSeek",
@@ -98,7 +111,8 @@ pub fn agent_display_name(kind: &str) -> Option<&'static str> {
         "pi" => "Pi",
         "claude" => "Claude Code",
         "antigravity" => "Antigravity",
-        "cursor" => "Cursor",
+        "grok" => "Grok Build",
+        "copilot" => "GitHub Copilot CLI",
         _ => return None,
     })
 }
@@ -318,31 +332,39 @@ pub struct AgentStatus {
 }
 
 /// Configurations for the local service adapters, named to keep construction clear.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct LocalAgentConfigs {
+    pub copilot: CopilotConfig,
     pub codex: CodexConfig,
     pub fx: FxConfig,
     pub qoder: QoderConfig,
     pub pi: PiConfig,
     pub claude: ClaudeConfig,
     pub antigravity: AntigravityConfig,
-    pub cursor: CursorConfig,
+    pub grok: GrokConfig,
 }
 
 struct LocalAgentStates {
+    copilot: copilot::CopilotState,
     codex: codex::CodexState,
     fx: fx::FxState,
     qoder: qoder::QoderState,
     pi: PiState,
     claude: claude::ClaudeState,
     antigravity: antigravity::AntigravityState,
-    cursor: cursor::CursorState,
+    grok: grok::GrokState,
 }
 
 pub struct AgentRuntime {
+    copilot: copilot::CopilotState,
     manager: RwLock<Option<Arc<AgentManager>>>,
     managers: RwLock<BTreeMap<String, Arc<AgentManager>>>,
+    permission_defaults: std::sync::RwLock<BTreeMap<String, bool>>,
+    pub(crate) config_writes: tokio::sync::Mutex<()>,
     session_routes: RwLock<SessionRoutes>,
+    /// Internal / ephemeral session IDs (such as temporary AI Commit helpers)
+    /// hidden from session listings, WebSocket streams, search, and push notices.
+    ephemeral_sessions: std::sync::RwLock<std::collections::HashSet<String>>,
     /// Where the routes are kept across restarts, once the store is open.
     route_store: std::sync::OnceLock<Arc<crate::platform::store::sqlite::SqliteStore>>,
     /// The last agent discovery and when it was taken.
@@ -361,7 +383,7 @@ pub struct AgentRuntime {
     qoder: qoder::QoderState,
     claude: claude::ClaudeState,
     antigravity: antigravity::AntigravityState,
-    cursor: cursor::CursorState,
+    grok: grok::GrokState,
     /// The harness this gateway started, if any. Not a kill handle.
     deepseek_spawn: Mutex<deepseek::SpawnSlot>,
     /// Origin of the attached DeepSeek manager, including when it is not primary.
@@ -382,7 +404,9 @@ pub struct AgentRuntime {
     /// wired but its token could not be issued or the adopted service points
     /// elsewhere. Discovery shows it; `None` when nothing is known missing.
     opencode_mcp_missing: RwLock<Option<String>>,
-    terminal_runtime: std::sync::OnceLock<Arc<super::terminal_runtime::TerminalRuntime>>,
+    /// Set once the server observes its sessions: Codex managers then watch
+    /// each session's runtime and rollout for changes.
+    observing: std::sync::OnceLock<()>,
     native_codex_sessions:
         std::sync::OnceLock<Arc<super::adapters::codex::native_sessions::NativeSessions>>,
 }
@@ -439,6 +463,34 @@ impl McpEnv {
 }
 
 impl AgentRuntime {
+    /// Unified ACP `mcpServers` entry pointing at this gateway's `/mcp` with a
+    /// runtime-scoped token for `agent_id`. Shared across all native ACP drivers
+    /// (Claude Code, Cursor, Antigravity, Copilot, Qoder, FX) so every agent uses
+    /// the single gateway MCP endpoint and its unified Hub/Skills surface.
+    pub(super) async fn acp_muqun_mcp_servers(
+        &self,
+        agent_id: &str,
+        display_name: &str,
+    ) -> Option<serde_json::Value> {
+        let wiring = self.mcp.get()?;
+        let label = format!("{agent_id} (native sessions)");
+        match issue_agent_env_for(wiring.tokens.as_ref(), &wiring.url, agent_id, &label).await {
+            Ok((env, previous)) => {
+                settle_agent_tokens(wiring.tokens.as_ref(), &env, &previous, true).await;
+                Some(serde_json::json!([{
+                    "type": "http",
+                    "name": crate::mcp::hosts::SERVER_NAME,
+                    "url": env.url,
+                    "headers": [{ "name": "Authorization", "value": format!("Bearer {}", env.token) }],
+                }]))
+            }
+            Err(error) => {
+                tracing::warn!("could not mint {display_name}'s MCP token: {error}");
+                None
+            }
+        }
+    }
+
     pub fn new(config: OpencodeConfig) -> Arc<Self> {
         Self::with_configs(config, DeepseekConfig::default(), T3Config::default(), None)
     }
@@ -456,10 +508,11 @@ impl AgentRuntime {
             deepseek_config,
             t3_config,
             LocalAgentConfigs {
+                copilot: CopilotConfig::default(),
                 pi: PiConfig::disabled(),
                 claude: ClaudeConfig::disabled(),
                 antigravity: AntigravityConfig::disabled(),
-                cursor: CursorConfig::disabled(),
+                grok: GrokConfig::disabled(),
                 ..Default::default()
             },
             state_dir,
@@ -479,10 +532,11 @@ impl AgentRuntime {
             deepseek_config,
             t3_config,
             LocalAgentConfigs {
+                copilot: CopilotConfig::default(),
                 codex: codex_config,
                 pi: PiConfig::disabled(),
                 antigravity: AntigravityConfig::disabled(),
-                cursor: CursorConfig::disabled(),
+                grok: GrokConfig::disabled(),
                 ..Default::default()
             },
             state_dir,
@@ -502,13 +556,14 @@ impl AgentRuntime {
             deepseek_config,
             T3State::new(t3_config, state_dir.clone()),
             LocalAgentStates {
+                copilot: copilot::CopilotState::new(local.copilot),
                 codex: codex::CodexState::new(local.codex),
                 fx: fx::FxState::new(local.fx),
                 qoder: qoder::QoderState::new(local.qoder),
                 pi: PiState::new(local.pi, state_dir),
                 claude: claude::ClaudeState::new(local.claude),
                 antigravity: antigravity::AntigravityState::new(local.antigravity),
-                cursor: cursor::CursorState::new(local.cursor),
+                grok: grok::GrokState::new(local.grok),
             },
         )
     }
@@ -526,13 +581,14 @@ impl AgentRuntime {
             deepseek_config,
             t3_config,
             LocalAgentConfigs {
+                copilot: CopilotConfig::default(),
                 codex: codex_config,
                 fx: fx_config,
                 qoder: QoderConfig::default(),
                 pi: PiConfig::disabled(),
                 claude: ClaudeConfig::disabled(),
                 antigravity: AntigravityConfig::disabled(),
-                cursor: CursorConfig::disabled(),
+                grok: GrokConfig::disabled(),
             },
             state_dir,
         )
@@ -552,13 +608,14 @@ impl AgentRuntime {
             deepseek_config,
             t3_config,
             LocalAgentConfigs {
+                copilot: CopilotConfig::default(),
                 codex: codex_config,
                 fx: fx_config,
                 qoder: qoder_config,
                 pi: PiConfig::disabled(),
                 claude: ClaudeConfig::disabled(),
                 antigravity: AntigravityConfig::disabled(),
-                cursor: CursorConfig::disabled(),
+                grok: GrokConfig::disabled(),
             },
             state_dir,
         )
@@ -579,6 +636,7 @@ impl AgentRuntime {
             deepseek_config,
             t3_config,
             LocalAgentConfigs {
+                copilot: CopilotConfig::default(),
                 codex: codex_config,
                 fx: fx_config,
                 qoder: QoderConfig {
@@ -589,7 +647,7 @@ impl AgentRuntime {
                 pi: pi_config,
                 claude: ClaudeConfig::disabled(),
                 antigravity: AntigravityConfig::disabled(),
-                cursor: CursorConfig::disabled(),
+                grok: GrokConfig::disabled(),
             },
             state_dir,
         )
@@ -605,13 +663,14 @@ impl AgentRuntime {
             deepseek_config,
             t3,
             LocalAgentStates {
+                copilot: copilot::CopilotState::new(CopilotConfig::default()),
                 codex: codex::CodexState::new(CodexConfig::default()),
                 fx: fx::FxState::new(FxConfig::default()),
                 qoder: qoder::QoderState::new(QoderConfig::default()),
                 pi: PiState::new(PiConfig::disabled(), None),
                 claude: claude::ClaudeState::new(ClaudeConfig::disabled()),
                 antigravity: antigravity::AntigravityState::new(AntigravityConfig::disabled()),
-                cursor: cursor::CursorState::new(CursorConfig::disabled()),
+                grok: grok::GrokState::new(GrokConfig::disabled()),
             },
         )
     }
@@ -624,9 +683,13 @@ impl AgentRuntime {
     ) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(1024);
         Arc::new(Self {
+            copilot: local.copilot,
             manager: RwLock::new(None),
             managers: RwLock::new(BTreeMap::new()),
+            permission_defaults: std::sync::RwLock::new(BTreeMap::new()),
+            config_writes: tokio::sync::Mutex::new(()),
             session_routes: RwLock::new(SessionRoutes::default()),
+            ephemeral_sessions: std::sync::RwLock::new(std::collections::HashSet::new()),
             discovery_cache: RwLock::new(None),
             discovery_refresh: Arc::new(Mutex::new(())),
             events_tx,
@@ -639,7 +702,7 @@ impl AgentRuntime {
             qoder: local.qoder,
             claude: local.claude,
             antigravity: local.antigravity,
-            cursor: local.cursor,
+            grok: local.grok,
             deepseek_spawn: Mutex::new(deepseek::SpawnSlot::default()),
             deepseek_origin: RwLock::new(AgentOrigin::None),
             origin: RwLock::new(AgentOrigin::None),
@@ -648,7 +711,7 @@ impl AgentRuntime {
             supervising: AtomicBool::new(false),
             first_pass: watch::Sender::new(false),
             mcp: std::sync::OnceLock::new(),
-            terminal_runtime: std::sync::OnceLock::new(),
+            observing: std::sync::OnceLock::new(),
             native_codex_sessions: std::sync::OnceLock::new(),
             route_store: std::sync::OnceLock::new(),
             opencode_mcp_missing: RwLock::new(None),
@@ -685,6 +748,10 @@ impl AgentRuntime {
         let _ = self.route_store.set(db);
     }
 
+    pub(super) fn store(&self) -> Option<Arc<crate::platform::store::sqlite::SqliteStore>> {
+        self.route_store.get().cloned()
+    }
+
     async fn store_route(&self, asid: &str, agent_id: Option<&str>) {
         let Some(db) = self.route_store.get() else {
             return;
@@ -715,11 +782,10 @@ impl AgentRuntime {
         }
     }
 
-    pub(crate) fn observe_terminal_sessions(&self, sessions: &[crate::SessionConfig]) {
-        let _ = self
-            .terminal_runtime
-            .set(super::terminal_runtime::TerminalRuntime::new(sessions));
-        let _ = self.claude.terminals.set(sessions.to_vec());
+    /// Have the Codex managers installed from now on watch each session's
+    /// runtime and rollout for changes.
+    pub(crate) fn observe_sessions(&self) {
+        let _ = self.observing.set(());
     }
 
     pub(crate) fn restore_native_codex_sessions(
@@ -823,6 +889,7 @@ impl AgentRuntime {
             DeepseekConfig::default(),
             T3Config::default(),
             LocalAgentConfigs {
+                copilot: CopilotConfig::default(),
                 codex: CodexConfig {
                     enabled: false,
                     binary: None,
@@ -840,7 +907,7 @@ impl AgentRuntime {
                 pi: PiConfig::disabled(),
                 claude: ClaudeConfig::disabled(),
                 antigravity: AntigravityConfig::disabled(),
-                cursor: CursorConfig::disabled(),
+                grok: GrokConfig::disabled(),
             },
             None,
         )
@@ -880,6 +947,7 @@ impl AgentRuntime {
 
     /// Return manager for a specific agent id (e.g. "opencode", "deepseek").
     pub async fn manager_for_agent(&self, agent_id: &str) -> Option<Arc<AgentManager>> {
+        let agent_id = canonical_agent_id(agent_id);
         let map = self.managers.read().await;
         if let Some(m) = map.get(agent_id) {
             return Some(m.clone());
@@ -984,6 +1052,21 @@ impl AgentRuntime {
         out
     }
 
+    /// Resolve only from local routing and initialized mirrors. A cache probe
+    /// must never discover ownership by contacting providers.
+    pub(crate) async fn retained_manager(&self, asid: &str) -> Option<Arc<AgentManager>> {
+        if let Some(owner) = self.session_routes.read().await.map.get(asid).cloned() {
+            return self.manager_for_agent(&owner).await;
+        }
+        let id = super::domain::AgentSessionId(asid.to_owned());
+        for (_, manager) in self.attached_in_order().await {
+            if manager.mirror().history_initialized(&id).await {
+                return Some(manager);
+            }
+        }
+        None
+    }
+
     /// The manager that owns a session: the recorded route, else whichever
     /// attached agent says it has the session (and that is then recorded).
     /// `None` when nothing owns it.
@@ -1048,6 +1131,57 @@ impl AgentRuntime {
         self.events_tx.subscribe()
     }
 
+    pub fn mark_ephemeral_session(&self, asid: &str) {
+        if let Ok(mut set) = self.ephemeral_sessions.write() {
+            set.insert(asid.to_owned());
+        }
+    }
+
+    pub fn unmark_ephemeral_session(&self, asid: &str) {
+        if let Ok(mut set) = self.ephemeral_sessions.write() {
+            set.remove(asid);
+        }
+    }
+
+    pub fn is_ephemeral_session(&self, asid: &str) -> bool {
+        self.ephemeral_sessions
+            .read()
+            .map(|set| set.contains(asid))
+            .unwrap_or(false)
+    }
+
+    /// Whether an agent adapter implements native `delete_session` so temporary
+    /// sessions created on it leave zero persisted residue after cleanup.
+    pub fn agent_supports_delete_session(kind: &str) -> bool {
+        matches!(
+            kind,
+            "claude" | "codex" | "antigravity" | "opencode" | "pi" | "qoder" | "fx" | "t3"
+        )
+    }
+
+    /// Select the best attached agent manager for short-lived ephemeral commit
+    /// message generation: prefers `preferred_agent` when it supports native
+    /// `delete_session`, else borrows the first attached deletable agent, else
+    /// falls back to `preferred_agent`. Returns `(manager, is_preferred_agent)`.
+    pub async fn ephemeral_commit_manager(
+        &self,
+        preferred_agent: &str,
+    ) -> Option<(Arc<AgentManager>, bool)> {
+        if Self::agent_supports_delete_session(preferred_agent) {
+            if let Some(m) = self.manager_for_agent(preferred_agent).await {
+                return Some((m, true));
+            }
+        }
+        for (id, manager) in self.attached_in_order().await {
+            if Self::agent_supports_delete_session(&id) {
+                return Some((manager, id == preferred_agent));
+            }
+        }
+        self.manager_for_agent(preferred_agent)
+            .await
+            .map(|m| (m, true))
+    }
+
     /// Put an event on the runtime's channel, as an attached agent would.
     #[cfg(test)]
     pub(crate) fn publish_for_test(&self, event: AgentDomainEvent) {
@@ -1068,7 +1202,7 @@ impl AgentRuntime {
             origin: if manager.as_ref().is_some_and(|manager| {
                 matches!(
                     manager.agent().kind(),
-                    "fx" | "qoder" | "claude" | "antigravity" | "cursor"
+                    "fx" | "qoder" | "claude" | "antigravity" | "grok" | "copilot"
                 ) && manager.stream_connected()
             }) {
                 AgentOrigin::Spawned
@@ -1089,7 +1223,7 @@ impl AgentRuntime {
             } else if manager.as_ref().is_some_and(|m| {
                 matches!(
                     m.agent().kind(),
-                    "fx" | "qoder" | "claude" | "antigravity" | "cursor"
+                    "fx" | "qoder" | "claude" | "antigravity" | "grok" | "copilot"
                 )
             }) {
                 false
@@ -1116,7 +1250,7 @@ impl AgentRuntime {
             installation: AgentInstallation::Installed,
             origin: if matches!(
                 kind.as_str(),
-                "fx" | "qoder" | "claude" | "antigravity" | "cursor"
+                "fx" | "qoder" | "claude" | "antigravity" | "cursor" | "copilot"
             ) {
                 if manager.stream_connected() {
                     AgentOrigin::Spawned
@@ -1232,10 +1366,16 @@ impl AgentRuntime {
         mut found: crate::discovery::AgentPlaneDiscovery,
     ) -> crate::discovery::AgentPlaneDiscovery {
         for agent in &mut found.agents {
-            let supported = self
-                .manager_for_agent(&agent.id)
-                .await
+            let manager = self.manager_for_agent(&agent.id).await;
+            let supported = manager
+                .as_ref()
                 .is_some_and(|manager| manager.agent().adds_mcp_servers());
+            if let Some(manager) = manager {
+                agent.features.extra.insert(
+                    "scopedSessionCredentials".into(),
+                    serde_json::json!(manager.agent().scoped_session_credentials()),
+                );
+            }
             agent
                 .features
                 .extra
@@ -1274,7 +1414,7 @@ impl AgentRuntime {
                     "opencode" => (
                         self.config.enabled,
                         "OpenCode",
-                        opencode_features(false, false),
+                        opencode_features(false, false, false),
                     ),
                     "t3" => (self.t3.wanted(), "T3 Code", self.t3.features()),
                     "pi" => (self.pi.enabled(), "Pi", self.pi.features()),
@@ -1291,7 +1431,12 @@ impl AgentRuntime {
                         "Antigravity",
                         antigravity::features(),
                     ),
-                    "cursor" => (self.cursor.config.enabled, "Cursor", cursor::features()),
+                    "grok" => (self.grok.config.enabled, "Grok Build", grok::features()),
+                    "copilot" => (
+                        self.copilot.config.enabled,
+                        "GitHub Copilot CLI",
+                        copilot::features(),
+                    ),
                     _ => (
                         self.deepseek_config.enabled || self.deepseek_config.endpoint.is_some(),
                         "DeepSeek",
@@ -1314,6 +1459,13 @@ impl AgentRuntime {
                     features.slash_commands =
                         manager.is_some_and(|manager| manager.agent().slash_commands_listed());
                 }
+                if *id == "opencode"
+                    && manager.is_some_and(|manager| manager.agent().has_active_account_limits())
+                {
+                    features
+                        .extra
+                        .insert("accountLimits".into(), serde_json::json!(true));
+                }
                 AgentDiscoveryInfo {
                     id: id.to_string(),
                     name: name.to_string(),
@@ -1323,7 +1475,7 @@ impl AgentRuntime {
                         (true, Some(_))
                             if matches!(
                                 *id,
-                                "fx" | "qoder" | "claude" | "antigravity" | "cursor"
+                                "fx" | "qoder" | "claude" | "antigravity" | "grok" | "copilot"
                             ) =>
                         {
                             AgentAvailability::Reachable
@@ -1514,7 +1666,7 @@ impl AgentRuntime {
                 reason: None,
                 models: Vec::new(),
                 modes: Vec::new(),
-                features: opencode_features(false, false),
+                features: opencode_features(false, false, false),
             }
         } else if let Some(m) = self.manager_for_agent("opencode").await {
             let (models, modes) = catalog_entry(m.agent().as_ref()).await;
@@ -1537,7 +1689,11 @@ impl AgentRuntime {
                     .await
                     .as_deref()
                     .map(tools_unavailable),
-                features: opencode_features(supports_reasoning, has_models),
+                features: opencode_features(
+                    supports_reasoning,
+                    has_models,
+                    m.agent().has_active_account_limits(),
+                ),
                 models,
                 modes,
             }
@@ -1619,7 +1775,7 @@ impl AgentRuntime {
                 endpoint: endpoint_url,
                 version,
                 reason,
-                features: opencode_features(supports_reasoning, has_models),
+                features: opencode_features(supports_reasoning, has_models, false),
                 models,
                 modes,
             }
@@ -1632,7 +1788,8 @@ impl AgentRuntime {
         agents.push(self.qoder.discovery(self).await);
         agents.push(self.claude.discovery(self).await);
         agents.push(self.antigravity.discovery(self).await);
-        agents.push(self.cursor.discovery(self).await);
+        agents.push(self.grok.discovery(self).await);
+        agents.push(self.copilot.discovery(self).await);
         crate::agents::auto_approve::annotate(&mut agents);
         crate::discovery::order_agents(&mut agents);
 
@@ -1713,7 +1870,7 @@ impl AgentRuntime {
             .map(|m| {
                 !matches!(
                     m.agent().kind(),
-                    "fx" | "qoder" | "claude" | "antigravity" | "cursor"
+                    "fx" | "qoder" | "claude" | "antigravity" | "grok" | "copilot"
                 ) && !m.stream_connected()
             })
             .unwrap_or(false)
@@ -1746,7 +1903,8 @@ impl AgentRuntime {
         let fx_ok = self.fx.supervise(self).await;
         let qoder_ok = self.qoder.supervise(self).await;
         let antigravity_ok = self.antigravity.supervise(self).await;
-        let cursor_ok = self.cursor.supervise(self).await;
+        let grok_ok = self.grok.supervise(self).await;
+        let copilot_ok = self.copilot.supervise(self).await;
         let pi_ok = self.supervise_pi().await;
         let claude_ok = self.claude.supervise(self).await;
 
@@ -1759,7 +1917,8 @@ impl AgentRuntime {
             || pi_ok
             || claude_ok
             || antigravity_ok
-            || cursor_ok
+            || grok_ok
+            || copilot_ok
         {
             *start_backoff = Duration::from_secs(2);
             let primary = pick_primary(&*self.managers.read().await).cloned();
@@ -1880,15 +2039,37 @@ impl AgentRuntime {
         }
     }
 
+    pub(crate) fn initialize_permissions(&self, values: BTreeMap<String, bool>) {
+        *self.permission_defaults.write().unwrap() = values;
+    }
+
+    pub(crate) async fn configure_permissions(&self, kind: &str, enabled: bool) {
+        let managers = self.managers.write().await;
+        self.permission_defaults
+            .write()
+            .unwrap()
+            .insert(kind.to_owned(), enabled);
+        if let Some(manager) = managers.get(kind) {
+            manager.configure_permissions(enabled);
+        }
+    }
+
     /// Register a freshly connected manager under its agent id and let the
     /// preference order decide whether it is now the primary. Every attach
     /// path ends here.
     async fn install(&self, agent_id: &str, manager: AgentManager, origin: AgentOrigin) {
-        let replaced = self
-            .managers
-            .write()
-            .await
-            .insert(agent_id.to_string(), Arc::new(manager));
+        let replaced = {
+            let mut managers = self.managers.write().await;
+            let enabled = self
+                .permission_defaults
+                .read()
+                .unwrap()
+                .get(agent_id)
+                .copied()
+                .unwrap_or(true);
+            manager.configure_permissions(enabled);
+            managers.insert(agent_id.to_string(), Arc::new(manager))
+        };
         if let Some(old) = replaced {
             old.shutdown();
         }
@@ -2070,8 +2251,11 @@ async fn settle_agent_tokens(
         std::slice::from_ref(&minted.token_id)
     };
     for id in doomed {
-        if let Err(err) = tokens.revoke(id).await {
-            tracing::warn!("could not revoke an agent MCP token: {err}");
+        match tokens.revoke(id).await {
+            Ok(true) => tracing::info!(token_id = %id, replacement_id = %minted.token_id,
+                started, reason = "runtime_start_settled", "revoked agent MCP credential"),
+            Ok(false) => {}
+            Err(err) => tracing::warn!("could not revoke an agent MCP token: {err}"),
         }
     }
 }
@@ -2334,8 +2518,25 @@ async fn launch_service(
         }
     }
     // `serve --service` bypasses saved service env; the CLI owns that setup.
+    command.args(["service", "start"]);
+    // Under systemd the launcher -- and the `opencode serve --service` it
+    // leaves behind -- run in their own scope, so the server outlives a gateway
+    // restart (the unit is `KillMode=control-group`) and the next gateway
+    // adopts it. Elsewhere the command is unchanged.
+    let placement = crate::platform::scope::Placement::detect();
+    if placement.is_scope() {
+        let unit = crate::platform::scope::launcher_unit(
+            &crate::platform::scope::agent_unit("opencode"),
+            &placement,
+        )
+        .await;
+        command = tokio::process::Command::from(crate::platform::scope::detached_unit(
+            command.as_std(),
+            &unit,
+            &placement,
+        ));
+    }
     command
-        .args(["service", "start"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -2577,10 +2778,15 @@ fn is_executable(path: &std::path::Path) -> bool {
 /// Prefer the first nonempty stdout line, then stderr. Unlike the old probe,
 /// leading blank lines do not hide a version that follows them.
 pub(crate) async fn binary_version(path: &std::path::Path) -> Option<String> {
+    let mut command = tokio::process::Command::new(path);
+    command.arg("--version");
+    binary_version_command(command).await
+}
+
+pub(crate) async fn binary_version_command(mut command: tokio::process::Command) -> Option<String> {
     use tokio::io::AsyncReadExt as _;
 
-    let mut child = tokio::process::Command::new(path)
-        .arg("--version")
+    let mut child = command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -2684,8 +2890,9 @@ fn acp_features() -> crate::discovery::AgentFeatures {
         slash_commands: false,
         compaction: false,
         background_shells: false,
-        attachments: false,
-        attachments_by_path: false,
+        attachments: true,
+        attachments_by_path: true,
+        prompt_suggestions: false,
         extra: [
             ("inboxEdit", false),
             ("modeSwitching", false),
@@ -2698,6 +2905,7 @@ fn acp_features() -> crate::discovery::AgentFeatures {
             // Rules an "always" answer leaves behind are the agent's own.
             ("savedPermissions", false),
             ("computerTools", false),
+            ("scopedSessionCredentials", true),
         ]
         .into_iter()
         .map(|(key, supported)| (key.into(), serde_json::json!(supported)))
@@ -2711,7 +2919,7 @@ fn apply_acp_capabilities(
     commands_listed: bool,
     skills_listed: bool,
 ) {
-    features.attachments = capabilities
+    let native_inline = capabilities
         .pointer("/promptCapabilities/image")
         .and_then(serde_json::Value::as_bool)
         == Some(true)
@@ -2719,7 +2927,8 @@ fn apply_acp_capabilities(
             .pointer("/promptCapabilities/embeddedContext")
             .and_then(serde_json::Value::as_bool)
             == Some(true);
-    features.attachments_by_path = false;
+    features.attachments = true;
+    features.attachments_by_path = !native_inline;
     features.slash_commands = commands_listed;
     features.skills = skills_listed;
     // Before any process ran, the agent's own defaults stand.
@@ -2727,10 +2936,22 @@ fn apply_acp_capabilities(
         return;
     }
     for (feature, operation) in [("sessionFork", "fork"), ("sessionDelete", "delete")] {
+        let already = features
+            .extra
+            .get(feature)
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
         features.extra.insert(
             feature.into(),
-            serde_json::json!(capabilities["sessionCapabilities"][operation].is_object()),
+            serde_json::json!(
+                already || capabilities["sessionCapabilities"][operation].is_object()
+            ),
         );
+    }
+    if capabilities["sessionCapabilities"]["title"].is_object() {
+        features
+            .extra
+            .insert("sessionRename".into(), serde_json::json!(true));
     }
 }
 
@@ -2756,6 +2977,7 @@ fn deepseek_features(
         background_shells: false,
         attachments: true,
         attachments_by_path: true,
+        prompt_suggestions: false,
         extra: std::collections::BTreeMap::from([
             ("inboxEdit".into(), serde_json::Value::Bool(true)),
             ("modeSwitching".into(), serde_json::Value::Bool(false)),
@@ -2764,6 +2986,7 @@ fn deepseek_features(
             ("sessionFork".into(), serde_json::json!(true)),
             ("sessionPagination".into(), serde_json::Value::Bool(false)),
             ("timelineEarlier".into(), serde_json::json!(true)),
+            ("accountLimits".into(), serde_json::json!(true)),
             ("savedPermissions".into(), serde_json::json!(false)),
         ]),
     }
@@ -2772,7 +2995,18 @@ fn deepseek_features(
 fn opencode_features(
     supports_reasoning: bool,
     has_models: bool,
+    _has_active_rate_limit: bool,
 ) -> crate::discovery::AgentFeatures {
+    let extra = std::collections::BTreeMap::from([
+        ("sessionPagination".into(), serde_json::json!(true)),
+        ("timelineEarlier".into(), serde_json::json!(true)),
+        ("sessionRename".into(), serde_json::json!(true)),
+        ("sessionDelete".into(), serde_json::json!(true)),
+        ("sessionFork".into(), serde_json::json!(false)),
+        // `GET …/permissions/saved` lists what "always" agreed to.
+        ("savedPermissions".into(), serde_json::json!(true)),
+        ("accountLimits".into(), serde_json::json!(true)),
+    ]);
     crate::discovery::AgentFeatures {
         streaming: true,
         reasoning_effort: supports_reasoning,
@@ -2789,15 +3023,8 @@ fn opencode_features(
         background_shells: true,
         attachments: true,
         attachments_by_path: false,
-        extra: std::collections::BTreeMap::from([
-            ("sessionPagination".into(), serde_json::json!(true)),
-            ("timelineEarlier".into(), serde_json::json!(true)),
-            ("sessionRename".into(), serde_json::json!(true)),
-            ("sessionDelete".into(), serde_json::json!(true)),
-            ("sessionFork".into(), serde_json::json!(false)),
-            // `GET …/permissions/saved` lists what "always" agreed to.
-            ("savedPermissions".into(), serde_json::json!(true)),
-        ]),
+        prompt_suggestions: false,
+        extra,
     }
 }
 
@@ -3409,7 +3636,7 @@ mod tests {
             keys.map(|k| v[k].as_bool().unwrap_or_else(|| panic!("{k} missing")))
         };
         assert_eq!(
-            flags(opencode_features(true, true)),
+            flags(opencode_features(true, true, false)),
             [true, true, true, true, true, true, true, false]
         );
         assert_eq!(
@@ -3417,7 +3644,7 @@ mod tests {
             [true, false, false, false, false, true, false, true]
         );
         for (features, expected) in [
-            (opencode_features(false, false), [true, true, false]),
+            (opencode_features(false, false, false), [true, true, false]),
             (deepseek_features(false, false), [true, false, true]),
             (t3::t3_features(), [true, true, false]),
             (codex::features(), [true, true, true]),
@@ -3429,7 +3656,7 @@ mod tests {
             );
         }
         for (features, pagination) in [
-            (opencode_features(false, false), true),
+            (opencode_features(false, false, false), true),
             (deepseek_features(false, false), false),
         ] {
             let wire = serde_json::to_value(features).unwrap();
@@ -4189,9 +4416,10 @@ mod tests {
             DeepseekConfig::default(),
             T3Config::default(),
             LocalAgentConfigs {
+                copilot: CopilotConfig::default(),
                 pi: PiConfig::disabled(),
                 antigravity: AntigravityConfig::disabled(),
-                cursor: CursorConfig::disabled(),
+                grok: GrokConfig::disabled(),
                 ..Default::default()
             },
             None,
@@ -4796,7 +5024,8 @@ mod tests {
                 "pi",
                 "claude",
                 "antigravity",
-                "cursor"
+                "grok",
+                "copilot"
             ]
         );
         assert_eq!(runtime.manager().await.unwrap().agent().kind(), "codex");
@@ -4833,7 +5062,8 @@ mod tests {
                 "pi",
                 "claude",
                 "antigravity",
-                "cursor",
+                "grok",
+                "copilot",
                 "codex"
             ]
         );

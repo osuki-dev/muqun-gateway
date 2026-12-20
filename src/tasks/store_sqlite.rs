@@ -6,8 +6,8 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use super::domain::{
-    now_ms, ChildCounts, NoticeTarget, Task, TaskBinding, TaskChange, TaskEvent, TaskFilter,
-    TaskId, TaskPrincipal, TaskState, REPORTED_STATES,
+    now_ms, ChildCounts, NoticeTarget, PendingNotice, Task, TaskBinding, TaskChange, TaskEvent,
+    TaskFilter, TaskId, TaskOrigin, TaskPrincipal, TaskState, REPORTED_STATES,
 };
 use super::ports::{TaskFuture, TaskStore, TaskStoreError};
 use crate::platform::store::sqlite::{Migration, SqliteStore};
@@ -63,6 +63,16 @@ ALTER TABLE task_restricted_sessions ADD COLUMN title TEXT;
 ALTER TABLE task_restricted_sessions ADD COLUMN cwd TEXT;
 ALTER TABLE task_restricted_sessions ADD COLUMN since_ms INTEGER;
 ALTER TABLE task_restricted_sessions ADD COLUMN reason TEXT;
+", "
+ALTER TABLE task_notices ADD COLUMN barrier_group TEXT;
+CREATE INDEX task_notices_by_barrier ON task_notices(barrier_group) WHERE barrier_group IS NOT NULL;
+", "
+ALTER TABLE tasks ADD COLUMN run_id TEXT;
+ALTER TABLE tasks ADD COLUMN spec_json TEXT;
+ALTER TABLE tasks ADD COLUMN result_json TEXT;
+CREATE INDEX tasks_by_run ON tasks(run_id) WHERE run_id IS NOT NULL;
+", "
+CREATE INDEX tasks_by_client_ref ON tasks(client_ref) WHERE client_ref IS NOT NULL;
 "],
 };
 
@@ -80,15 +90,35 @@ impl SqliteTaskStore {
 }
 
 impl TaskStore for SqliteTaskStore {
+    fn sqlite(&self) -> Option<Arc<SqliteStore>> {
+        Some(self.db.clone())
+    }
+
     fn insert<'a>(&'a self, task: &'a Task) -> TaskFuture<'a, Task> {
+        self.insert_with_spec(task, None)
+    }
+
+    fn insert_with_spec<'a>(
+        &'a self,
+        task: &'a Task,
+        spec: Option<&'a str>,
+    ) -> TaskFuture<'a, Task> {
         let task = task.clone();
+        let spec = spec.map(str::to_owned);
         Box::pin(self.db.call(move |c| {
             let tx = c.transaction()?;
             let seq = next_seq(&tx)?;
             let mut task = task;
             task.seq = seq;
+            // A task started from another inherits its parent's run (`run_id`):
+            // the only place run ids are inherited. One the kernel opens for
+            // a run's action is that run's from this same write.
+            let kernels = (task.origin == TaskOrigin::Device)
+                .then_some(task.client_ref.as_deref())
+                .flatten()
+                .and_then(crate::orchestration::kernel::store::run_of_ref);
             tx.execute(
-                &format!("INSERT INTO tasks({TASK_COLUMNS}) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)"),
+                &format!("INSERT INTO tasks({TASK_COLUMNS}, run_id, spec_json) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, COALESCE((SELECT parent.run_id FROM tasks parent WHERE parent.id = ?13), ?23), ?24)"),
                 params![
                     task.id.0,
                     enum_text(&task.kind)?,
@@ -112,6 +142,8 @@ impl TaskStore for SqliteTaskStore {
                     task.requester_server_id,
                     task.reopened_ms.map(|at| at as i64),
                     task.reopen_count as i64,
+                    kernels,
+                    spec,
                 ],
             )?;
             append_event(&tx, &task.id, seq, None, task.state, "created", None)?;
@@ -151,6 +183,9 @@ impl TaskStore for SqliteTaskStore {
         Box::pin(self.db.call(move |c| {
             let mut sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE 1=1");
             let mut args: Vec<String> = Vec::new();
+            if filter.home {
+                sql.push_str(" AND state IN ('queued', 'dispatching', 'working')");
+            }
             if let Some(owner) = &filter.created_by {
                 args.push(json_text(owner)?);
                 sql.push_str(&format!(" AND created_by = ?{}", args.len()));
@@ -207,6 +242,16 @@ impl TaskStore for SqliteTaskStore {
                 sql.push_str(&format!(
                     " AND json_extract(binding, '$.kind') = 'peer' \
                      AND json_extract(binding, '$.peer_id') = ?{}",
+                    args.len()
+                ));
+            }
+            if filter.any_peer {
+                sql.push_str(" AND json_extract(binding, '$.kind') = 'peer'");
+            }
+            if let Some(since) = filter.updated_since {
+                args.push(since.to_string());
+                sql.push_str(&format!(
+                    " AND updated_ms >= CAST(?{} AS INTEGER)",
                     args.len()
                 ));
             }
@@ -394,15 +439,28 @@ impl TaskStore for SqliteTaskStore {
     }
 
     fn set_notice<'a>(&'a self, id: &'a TaskId, target: &'a NoticeTarget) -> TaskFuture<'a, ()> {
-        let (id, target) = (id.0.clone(), json_text(target));
+        self.set_notice_with_barrier(id, target, None)
+    }
+
+    fn set_notice_with_barrier<'a>(
+        &'a self,
+        id: &'a TaskId,
+        target: &'a NoticeTarget,
+        barrier_group: Option<&'a str>,
+    ) -> TaskFuture<'a, ()> {
+        let (id, target, barrier_group) = (
+            id.0.clone(),
+            json_text(target),
+            barrier_group.map(str::to_owned),
+        );
         Box::pin(async move {
             let target = target?;
             self.db
                 .call(move |c| {
                     c.execute(
-                        "INSERT INTO task_notices(task_id, target) VALUES(?1, ?2) \
-                         ON CONFLICT(task_id) DO UPDATE SET target=excluded.target",
-                        params![id, target],
+                        "INSERT INTO task_notices(task_id, target, barrier_group) VALUES(?1, ?2, ?3) \
+                         ON CONFLICT(task_id) DO UPDATE SET target=excluded.target, barrier_group=excluded.barrier_group",
+                        params![id, target, barrier_group],
                     )?;
                     Ok(())
                 })
@@ -429,6 +487,21 @@ impl TaskStore for SqliteTaskStore {
         since_ms: u64,
         limit: usize,
     ) -> TaskFuture<'a, Vec<(Task, NoticeTarget)>> {
+        Box::pin(async move {
+            Ok(self
+                .pending_notices_with_barrier(since_ms, limit)
+                .await?
+                .into_iter()
+                .map(|item| (item.task, item.target))
+                .collect())
+        })
+    }
+
+    fn pending_notices_with_barrier<'a>(
+        &'a self,
+        since_ms: u64,
+        limit: usize,
+    ) -> TaskFuture<'a, Vec<PendingNotice>> {
         Box::pin(self.db.call(move |c| {
             let reported = REPORTED_STATES
                 .iter()
@@ -436,31 +509,81 @@ impl TaskStore for SqliteTaskStore {
                 .collect::<anyhow::Result<Vec<_>>>()?
                 .join(", ");
             let mut stmt = c.prepare(&format!(
-                "SELECT {TASK_COLUMNS}, target FROM tasks JOIN task_notices ON task_id = id \
+                "SELECT {TASK_COLUMNS}, target, barrier_group FROM tasks JOIN task_notices ON task_id = id \
                  WHERE state IN ({reported}) AND updated_ms >= ?1 \
                  AND (told_seq IS NULL OR told_seq != seq) \
                  ORDER BY updated_ms DESC LIMIT ?2"
             ))?;
             let rows = stmt.query_map(params![since_ms as i64, limit as i64], |r| {
-                Ok((read_row(r)?, r.get::<_, String>(22)?))
+                Ok((
+                    read_row(r)?,
+                    r.get::<_, String>(22)?,
+                    r.get::<_, Option<String>>(23)?,
+                ))
             })?;
             let mut pending = Vec::new();
             for row in rows {
-                let (task, target) = row?;
-                pending.push((task?, serde_json::from_str(&target)?));
+                let (task, target, barrier_group) = row?;
+                pending.push(PendingNotice {
+                    task: task?,
+                    target: serde_json::from_str(&target)?,
+                    barrier_group,
+                });
             }
             Ok(pending)
         }))
+    }
+
+    fn barrier_group_tasks<'a>(
+        &'a self,
+        target: &'a NoticeTarget,
+        barrier_group: &'a str,
+        since_ms: u64,
+    ) -> TaskFuture<'a, Vec<Task>> {
+        let target = json_text(target);
+        let group = barrier_group.to_owned();
+        Box::pin(async move {
+            let target = target?;
+            self.db
+                .call(move |c| {
+                    let mut stmt = c.prepare(&format!(
+                        "SELECT {TASK_COLUMNS} FROM tasks JOIN task_notices ON task_id = id \
+                         WHERE target = ?1 AND barrier_group = ?2 AND updated_ms >= ?3 \
+                         ORDER BY created_ms ASC, seq ASC"
+                    ))?;
+                    let rows = stmt.query_map(params![target, group, since_ms as i64], read_row)?;
+                    let mut tasks = Vec::new();
+                    for row in rows {
+                        tasks.push(row??);
+                    }
+                    Ok(tasks)
+                })
+                .await
+        })
     }
 
     fn mark_told<'a>(&'a self, task: &'a Task, at_ms: u64) -> TaskFuture<'a, ()> {
         let (id, state, seq) = (task.id.0.clone(), task.state, task.seq);
         Box::pin(self.db.call(move |c| {
             c.execute(
-                "UPDATE task_notices SET told_state = ?2, told_seq = ?3, delivered_to_parent_ms = ?4 WHERE task_id = ?1",
+                "UPDATE task_notices SET told_state = ?2, told_seq = ?3, delivered_to_parent_ms = ?4 WHERE task_id = ?1 AND (told_seq IS NULL OR told_seq < ?3)",
                 params![id, enum_text(&state)?, seq as i64, at_ms as i64],
             )?;
             Ok(())
+        }))
+    }
+
+    fn is_told<'a>(&'a self, task: &'a Task) -> TaskFuture<'a, bool> {
+        let (id, seq) = (task.id.0.clone(), task.seq);
+        Box::pin(self.db.call(move |c| {
+            let told: Option<Option<i64>> = c
+                .query_row(
+                    "SELECT told_seq FROM task_notices WHERE task_id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(told.flatten() == Some(seq as i64))
         }))
     }
 
@@ -730,7 +853,15 @@ pub(crate) fn runtime_block(
             found.insert(session.asid.clone(), session);
         }
     }
-    let details: Vec<RestrictedSession> = found.into_values().collect();
+    // A session started with its task's own credential is never given the
+    // shared one (the ACP driver asks `session_isolated` on every start), so
+    // it does not withhold that credential from the agent's other sessions.
+    let mut details = Vec::new();
+    for session in found.into_values() {
+        if !crate::mcp::session_tokens::scoped_session(c, agent_id, &session.asid)? {
+            details.push(session);
+        }
+    }
     Ok((unrecorded || !details.is_empty()).then(|| RuntimeBlock {
         agent_id: agent_id.to_owned(),
         sessions: details.iter().map(|d| d.asid.clone()).collect(),
@@ -779,6 +910,18 @@ fn restricted_ledger_sessions(
     Ok(out)
 }
 
+/// The Lead task of run `run_id`, if the run is stored and has one.
+pub(crate) fn lead_task_of_run(c: &Connection, run_id: &str) -> anyhow::Result<Option<TaskId>> {
+    let lead: Option<Option<String>> = c
+        .query_row(
+            "SELECT task_id FROM orchestration_runs WHERE id = ?1",
+            [run_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(lead.flatten().map(TaskId))
+}
+
 /// `None` when the task resolves to a local owner root.
 fn restriction(c: &Connection, mut task: Task) -> anyhow::Result<Option<Restriction>> {
     let mut visited = std::collections::HashSet::new();
@@ -797,6 +940,16 @@ fn restriction(c: &Connection, mut task: Task) -> anyhow::Result<Option<Restrict
                     return Ok(Some(Restriction::Unattributed));
                 };
                 task = parent;
+            }
+            super::domain::ForwardingAncestry::LeadOf(run) => {
+                let lead = match lead_task_of_run(c, run)? {
+                    Some(lead) => load(c, &lead)?,
+                    None => None,
+                };
+                let Some(lead) = lead else {
+                    return Ok(Some(Restriction::Unattributed));
+                };
+                task = lead;
             }
         }
     }
@@ -998,7 +1151,12 @@ mod tests {
         SqliteStore::open(
             &crate::test_state_dir().join(format!("{name}-{}.sqlite3", uuid::Uuid::new_v4())),
             None,
-            &[MIGRATION],
+            &[
+                MIGRATION,
+                crate::mcp::session_tokens::MIGRATION,
+                crate::mcp::run_tokens::MIGRATION,
+                crate::orchestration::MIGRATION,
+            ],
         )
         .unwrap()
     }
@@ -1169,6 +1327,57 @@ mod tests {
             .call(|c| runtime_registration_allowed(c, "codex"))
             .await
             .unwrap());
+    }
+
+    /// A session started for another computer's task with its own
+    /// credential never gets the shared one (the driver isolates it), so it
+    /// does not withhold that credential from the agent's other sessions --
+    /// before or after its task is purged. An isolated-but-unrecorded one
+    /// (a shared credential could reach it) still does.
+    #[tokio::test]
+    async fn a_task_session_with_its_own_credential_does_not_withhold_the_shared_one() {
+        let db = temp_store("scoped-sessions");
+        let store = SqliteTaskStore::new(db.clone());
+        for asid in ["scoped", "unscoped"] {
+            let mut remote = task("peer");
+            remote.origin = TaskOrigin::Peer;
+            remote.created_by.kind = PrincipalKind::Gateway;
+            remote.state = TaskState::Done;
+            remote.binding = TaskBinding::AgentSession {
+                agent_id: "claude".into(),
+                asid: asid.into(),
+            };
+            store.insert(&remote).await.unwrap();
+        }
+        let blocked = || async {
+            db.call(|c| runtime_block(c, "claude"))
+                .await
+                .unwrap()
+                .map(|block| block.sessions)
+        };
+        assert_eq!(blocked().await.unwrap(), ["scoped", "unscoped"]);
+        db.call(|c| {
+            c.execute(
+                "INSERT INTO task_scoped_sessions(agent_id, asid, task_id, created_ms) \
+                 VALUES('claude', 'scoped', 't', 0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(blocked().await.unwrap(), ["unscoped"]);
+        store.purge_ended(now_ms() + 1).await.unwrap();
+        assert_eq!(blocked().await.unwrap(), ["unscoped"]);
+        for (asid, isolated) in [("scoped", true), ("unscoped", true), ("chat", false)] {
+            assert_eq!(
+                db.call(move |c| crate::mcp::session_tokens::session_isolated(c, "claude", asid))
+                    .await
+                    .unwrap(),
+                isolated,
+                "{asid}"
+            );
+        }
     }
 
     /// The mini's state: an OpenCode session delegated from a peer, and the
@@ -1363,6 +1572,38 @@ mod tests {
         assert!(err.to_string().contains("not found"), "{err}");
     }
 
+    #[tokio::test]
+    async fn a_late_notice_ack_cannot_restore_an_already_delivered_result() {
+        let store = SqliteTaskStore::new(temp_store("late-notice-ack"));
+        let task = store.insert(&task("pane:a/b")).await.unwrap();
+        let target = NoticeTarget::Session {
+            agent_id: "codex".into(),
+            asid: "parent".into(),
+        };
+        store.set_notice(&task.id, &target).await.unwrap();
+        for step in [TaskState::Dispatching, TaskState::Working] {
+            store.transition(&task.id, change(step)).await.unwrap();
+        }
+        let blocked = store
+            .transition(&task.id, change(TaskState::Waiting))
+            .await
+            .unwrap();
+        store.mark_told(&blocked, now_ms()).await.unwrap();
+        store
+            .transition(&task.id, change(TaskState::Working))
+            .await
+            .unwrap();
+        let done = store
+            .transition(&task.id, change(TaskState::Done))
+            .await
+            .unwrap();
+        assert_eq!(store.pending_notices(0, 10).await.unwrap().len(), 1);
+        store.mark_told(&done, now_ms()).await.unwrap();
+        store.mark_told(&blocked, now_ms()).await.unwrap();
+        assert!(store.is_told(&done).await.unwrap());
+        assert!(store.pending_notices(0, 10).await.unwrap().is_empty());
+    }
+
     /// A notice told before steps were recorded is not told again on upgrade.
     #[tokio::test]
     async fn an_upgrade_re_tells_nothing() {
@@ -1442,6 +1683,78 @@ mod tests {
         assert_eq!(read.label.as_deref(), Some("tests"));
         let counts = store.child_counts(vec![old.id.clone()]).await.unwrap();
         assert_eq!(counts[&old.id].total, 1);
+    }
+
+    #[tokio::test]
+    async fn home_filters_before_limit_and_keeps_running_children_of_hidden_parents() {
+        let store = SqliteTaskStore::new(temp_store("home"));
+        let mut open = task("device:phone");
+        open.state = TaskState::Working;
+        open.updated_ms = 1;
+        let open = store.insert(&open).await.unwrap();
+        let mut completed = task("device:phone");
+        completed.state = TaskState::Done;
+        completed.updated_ms = 2;
+        for i in 0..105 {
+            completed.state = [
+                TaskState::Done,
+                TaskState::Failed,
+                TaskState::Cancelled,
+                TaskState::Waiting,
+                TaskState::IdleUnconfirmed,
+            ][i % 5];
+            completed.id = TaskId::new();
+            store.insert(&completed).await.unwrap();
+        }
+        let home = || TaskFilter {
+            home: true,
+            limit: 100,
+            ..Default::default()
+        };
+        let rows = store.list(home()).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, open.id);
+        assert_eq!(
+            store
+                .list(TaskFilter {
+                    limit: 200,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .len(),
+            106
+        );
+
+        // Running descendants remain available even when their ancestors are hidden.
+        let mut parent = completed.clone();
+        parent.state = TaskState::Done;
+        parent.id = TaskId::new();
+        parent.parent = Some(completed.id.clone());
+        store.insert(&parent).await.unwrap();
+        let mut child = open.clone();
+        child.id = TaskId::new();
+        child.parent = Some(parent.id.clone());
+        store.insert(&child).await.unwrap();
+        let ids: std::collections::HashSet<_> = store
+            .list(home())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(ids, [open.id.clone(), child.id.clone()].into());
+        store
+            .transition(&child.id, change(TaskState::Done))
+            .await
+            .unwrap();
+        let rows = store.list(home()).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, open.id);
+        assert_eq!(
+            store.get(&child.id).await.unwrap().unwrap().state,
+            TaskState::Done
+        );
     }
 
     /// root -> a -> a1, root -> b; another tree elsewhere.

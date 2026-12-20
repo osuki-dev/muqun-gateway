@@ -96,7 +96,7 @@ pub struct PiCommandLine {
 }
 
 /// What one child is started for.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PiLaunch {
     /// Resume this session file; `None` lets Pi create a new session in `cwd`.
     pub session_file: Option<PathBuf>,
@@ -109,6 +109,19 @@ pub struct PiLaunch {
     /// extension, so user extensions cannot slow or break it; without a
     /// session file it also passes `--no-session` so no session is written.
     pub no_extensions: bool,
+}
+
+/// `env` holds credentials (`MUQUN_MCP_TOKEN`): only its names are shown.
+impl std::fmt::Debug for PiLaunch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PiLaunch")
+            .field("session_file", &self.session_file)
+            .field("session_id", &self.session_id)
+            .field("cwd", &self.cwd)
+            .field("env", &self.env.iter().map(|(k, _)| k).collect::<Vec<_>>())
+            .field("no_extensions", &self.no_extensions)
+            .finish()
+    }
 }
 
 impl PiLaunch {
@@ -197,6 +210,7 @@ impl Drop for PendingGuard<'_> {
 /// One `pi --mode rpc` process.
 pub struct PiChild {
     pid: Option<u32>,
+    mcp_configured: bool,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     shared: Arc<Shared>,
     next_id: AtomicU64,
@@ -411,8 +425,10 @@ impl PiChild {
             let shared = shared.clone();
             let alive = alive.clone();
             let kill = kill.clone();
+            let recorded = crate::platform::helpers::Recorded::new(child.id());
             tokio::spawn(async move {
                 let status = wait_owned_child(&mut child, &kill).await;
+                drop(recorded);
                 alive.store(false, Ordering::SeqCst);
                 tracing::debug!(?pid, ?status, "pi exited");
                 let _ = tokio::time::timeout(DRAIN_GRACE, reader).await;
@@ -423,6 +439,7 @@ impl PiChild {
 
         Ok(Self {
             pid,
+            mcp_configured: super::driver::carries_mcp(&launch.env),
             stdin: tokio::sync::Mutex::new(Some(stdin)),
             shared,
             next_id: AtomicU64::new(1),
@@ -432,6 +449,10 @@ impl PiChild {
             kill,
             exited,
         })
+    }
+
+    pub(super) fn mcp_configured(&self) -> bool {
+        self.mcp_configured
     }
 
     /// Send a command, await its `response` (matched by `id`), 60 s timeout.
@@ -1074,6 +1095,23 @@ impl PiHost {
         self.children.lock().ok()?.remove(asid)
     }
 
+    /// Explicit credential refresh may replace only this idle child. The same
+    /// activity guard as retirement protects turns, leased calls and jobs.
+    pub(super) fn take_idle(&self, asid: &str) -> Result<Option<Arc<PiChild>>, AgentError> {
+        let mut children = self
+            .children
+            .lock()
+            .map_err(|_| AgentError::NotAvailable("pi child registry unavailable".into()))?;
+        if let Some(child) = children.get(asid) {
+            if child.is_alive() && !child.retire_if_idle(Duration::ZERO, None) {
+                return Err(AgentError::NotAvailable(
+                    "Pi session is active; credentials were not reloaded".into(),
+                ));
+            }
+        }
+        Ok(children.remove(asid))
+    }
+
     pub(super) fn activity_stamps(&self) -> HashMap<String, Instant> {
         self.children
             .lock()
@@ -1235,7 +1273,7 @@ for raw in sys.stdin.buffer:
             eprintln!("python3 missing; skipping");
             return None;
         }
-        let dir = std::env::temp_dir().join(format!("muqun-pi-rpc-{}", uuid::Uuid::new_v4()));
+        let dir = crate::test_state_dir().join(format!("muqun-pi-rpc-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let dir = std::fs::canonicalize(&dir).unwrap();
         let binary = dir.join("pi");

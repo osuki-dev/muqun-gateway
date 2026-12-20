@@ -40,6 +40,7 @@ use tokio::sync::{broadcast, oneshot};
 use super::domain::AgentDomainEvent;
 use super::routes::agent_event_record;
 use crate::connectivity::authority::DeviceKind;
+use crate::orchestration::events::{OrchestrationEvent, OrchestrationUpdated};
 use crate::platform::http::require_device_or_peer;
 use crate::tasks::domain::{PrincipalKind, TaskId, TaskPrincipal, TaskState};
 use crate::tasks::events::TaskDomainEvent;
@@ -139,6 +140,7 @@ pub(crate) enum ClientFrame {
     Unsubscribe(String),
     SubscribeAll,
     SubscribeTasks,
+    SubscribeOrchestrations,
     SubscribeHome(crate::fleet::home::Subscription),
     UnsubscribeHome,
     History(HistoryRequest),
@@ -152,12 +154,20 @@ pub(crate) struct HistoryRequest {
     pub request_id: String,
     pub asid: String,
     pub operation: String,
-    #[serde(default)]
+    pub limit: Option<usize>,
+    pub if_seq: Option<u64>,
+    #[serde(default, deserialize_with = "super::routes::deserialize_bool_param")]
+    pub retained: bool,
+    #[serde(default, deserialize_with = "super::routes::deserialize_bool_param")]
     pub refresh: bool,
+    #[serde(default, deserialize_with = "super::routes::deserialize_bool_param")]
+    pub grouped: bool,
     #[serde(default)]
     pub after: u64,
     #[serde(default)]
     pub cursor: Option<String>,
+    #[serde(default)]
+    pub group_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -186,6 +196,7 @@ impl ClientFrame {
             "unsubscribe" => Ok(Self::Unsubscribe(asid()?)),
             "subscribe_all" => Ok(Self::SubscribeAll),
             "subscribe_tasks" => Ok(Self::SubscribeTasks),
+            "subscribe_orchestrations" => Ok(Self::SubscribeOrchestrations),
             "subscribe_home" => {
                 let home: crate::fleet::home::Subscription = serde_json::from_value(
                     value
@@ -210,12 +221,16 @@ impl ClientFrame {
                 validate_asid(&request.asid)?;
                 validate_asid(&request.request_id)?;
                 if request.request_id.len() > 128
-                    || !["snapshot", "earlier", "delta", "window", "page"]
+                    || !["snapshot", "earlier", "delta", "window", "page", "group"]
                         .contains(&request.operation.as_str())
                     || request
                         .cursor
                         .as_ref()
                         .is_some_and(|c| c.is_empty() || c.len() > 4096)
+                    || request.group_id.as_ref().is_some_and(|g| {
+                        g.is_empty() || g.len() > 4096 || g.chars().any(char::is_control)
+                    })
+                    || (request.operation == "group" && request.group_id.is_none())
                     || request.after > 9_007_199_254_740_991
                 {
                     return Err(FrameError::InvalidFrame);
@@ -311,6 +326,60 @@ pub(crate) fn resync_frame(asid: &str) -> String {
 /// so a client can tell this one apart and refetch only `GET /api/tasks`.
 pub(crate) fn task_resync_frame() -> String {
     String::from(r#"{"t":"resync","asid":"","tasks":true}"#)
+}
+
+/// One committed change of an orchestration run. `seq` is the run's revision;
+/// `data` is the run id, the revision and the run as
+/// `GET /api/orchestrations/{id}` shows it.
+pub(crate) fn orchestration_frame(update: &OrchestrationUpdated) -> String {
+    format!(
+        r#"{{"t":"orchestration","seq":{},"event":"orchestration.updated","data":{}}}"#,
+        update.rev,
+        serde_json::to_string(update).unwrap_or_else(|_| String::from("null"))
+    )
+}
+
+/// The settings were stored as revision `seq`; `data` is the settings object
+/// as `GET /api/orchestrations/settings` shows it.
+pub(crate) fn orchestration_settings_frame(
+    settings: &crate::orchestration::settings::Settings,
+) -> String {
+    format!(
+        r#"{{"t":"orchestration","seq":{},"event":"orchestration.settings","data":{}}}"#,
+        settings.rev,
+        serde_json::to_string(settings).unwrap_or_else(|_| String::from("null"))
+    )
+}
+
+/// A session's switch changed: `data` is `{"asid","enabled"}` as
+/// `GET /api/orchestrations/sessions/{asid}` shows it. `seq` is 0 and `data`
+/// has no `rev`, so a client that reads every settings frame as the
+/// gateway-wide settings drops this one instead of taking `enabled` for the
+/// gateway's switch.
+pub(crate) fn orchestration_session_switch_frame(asid: &str, enabled: bool) -> String {
+    format!(
+        r#"{{"t":"orchestration","seq":0,"event":"orchestration.settings","data":{}}}"#,
+        serde_json::json!({"asid": asid, "enabled": enabled})
+    )
+}
+
+pub(crate) fn orchestration_event_frame(event: &OrchestrationEvent) -> String {
+    match event {
+        OrchestrationEvent::Updated(update) => orchestration_frame(update),
+        OrchestrationEvent::Settings(settings) => orchestration_settings_frame(settings),
+        OrchestrationEvent::Bots(c) => crate::orchestration::bots::orchestration_bots_frame(c),
+        OrchestrationEvent::SessionSwitch { asid, enabled } => {
+            orchestration_session_switch_frame(asid, *enabled)
+        }
+    }
+}
+
+/// Read the runs, the settings and the Bots again (`GET /api/orchestrations`,
+/// `GET /api/orchestrations/settings`, `GET /api/orchestrations/bots`): sent
+/// when orchestration frames were dropped, and as the acknowledgement of `subscribe_orchestrations`, since
+/// changes before it were never sent.
+pub(crate) fn orchestration_resync_frame() -> String {
+    String::from(r#"{"t":"resync","asid":"","orchestrations":true}"#)
 }
 
 pub(crate) fn subscribed_frame(asid: Option<&str>, tasks_ended: bool) -> String {
@@ -472,6 +541,8 @@ impl FrameCodec {
 pub(crate) struct Subscriptions {
     all: bool,
     tasks_only: bool,
+    /// Orchestration frames, independent of every other subscription.
+    orchestrations: bool,
     sessions: BTreeSet<String>,
 }
 
@@ -506,6 +577,10 @@ impl Subscriptions {
                 self.tasks_only = true;
                 Ok(Some(subscribed_tasks_frame()))
             }
+            ClientFrame::SubscribeOrchestrations => {
+                self.orchestrations = true;
+                Ok(Some(orchestration_resync_frame()))
+            }
             ClientFrame::SubscribeHome(_)
             | ClientFrame::UnsubscribeHome
             | ClientFrame::History(_)
@@ -530,6 +605,11 @@ impl Subscriptions {
     /// Whether task changes go out on this connection.
     pub(crate) fn wants_tasks(&self) -> bool {
         self.all || self.tasks_only
+    }
+
+    /// Whether orchestration changes go out on this connection.
+    pub(crate) fn wants_orchestrations(&self) -> bool {
+        self.orchestrations
     }
 
     pub(crate) fn tasks_only(&self) -> bool {
@@ -661,6 +741,9 @@ async fn open_event_socket(
     headers: HeaderMap,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
+    if let Err(refusal) = crate::platform::http::validate_ws_origin(&headers) {
+        return refusal.into_response();
+    }
     let caller = match require_device_or_peer(&state, &headers) {
         Ok(caller) => caller,
         Err(error) => return error.into_response(),
@@ -709,6 +792,7 @@ async fn open_event_socket(
     // the 101 and the first poll of the connection is missed.
     let events = state.agent_runtime.subscribe_events();
     let tasks = state.task_events.subscribe();
+    let orchestrations = state.orchestration_events.subscribe();
     upgrade
         .max_message_size(MAX_INBOUND_FRAME_BYTES)
         .max_frame_size(MAX_INBOUND_FRAME_BYTES)
@@ -719,10 +803,23 @@ async fn open_event_socket(
                 timings: state.ws_connections.timings,
             };
             connection
-                .run(state, device, connection_id, events, tasks, slot)
+                .run(
+                    state,
+                    device,
+                    connection_id,
+                    (events, tasks, orchestrations),
+                    slot,
+                )
                 .await;
         })
 }
+
+/// The broadcasts one connection follows, subscribed before its upgrade.
+type Receivers = (
+    broadcast::Receiver<AgentDomainEvent>,
+    broadcast::Receiver<TaskDomainEvent>,
+    broadcast::Receiver<OrchestrationEvent>,
+);
 
 struct Connection {
     socket: WebSocket,
@@ -798,8 +895,7 @@ impl Connection {
         state: AppState,
         device: TaskPrincipal,
         connection_id: String,
-        mut events: broadcast::Receiver<AgentDomainEvent>,
-        mut tasks: broadcast::Receiver<TaskDomainEvent>,
+        (mut events, mut tasks, mut orchestrations): Receivers,
         mut slot: WsSlot,
     ) {
         if self
@@ -924,6 +1020,11 @@ impl Connection {
                         .decode(text.as_str())
                         .and_then(|plaintext| ClientFrame::parse(&plaintext));
                     let tasks_now = matches!(frame, Ok(ClientFrame::SubscribeTasks));
+                    // Another computer never follows runs; asking is not an
+                    // error, it just never takes effect.
+                    if peer && matches!(frame, Ok(ClientFrame::SubscribeOrchestrations)) {
+                        continue;
+                    }
                     // Another computer follows tasks only, never an agent session.
                     let frame = frame.and_then(|frame| match frame {
                         ClientFrame::Subscribe(_)
@@ -946,13 +1047,26 @@ impl Connection {
                         let request = request.clone();
                         let state = state.clone();
                         history_workers.spawn(async move {
-                            let result = tokio::time::timeout(Duration::from_secs(30), super::routes::socket_history(&state, &request.asid, &request.operation, request.refresh, request.after, request.cursor.as_deref())).await;
+                            let result = tokio::time::timeout(Duration::from_secs(30), super::routes::socket_history(&state, &request)).await;
                             let (mut status, mut body) = match result {
                                 Ok(Ok(axum::Json(body))) => (200, body),
                                 Ok(Err((status, axum::Json(body)))) => (status.as_u16(), body),
                                 Err(_) => (504, serde_json::json!({"error":{"code":"history_timeout","message":"History request timed out; refresh before retrying"}})),
                             };
-                            if body.to_string().len() > 16 * 1024 * 1024 {
+                            // Uncompressed WS frames expand ~1.33x after AES-GCM + Base64.
+                            // Route large idempotent `snapshot`/`window` replies to gzipped
+                            // sealed HTTP (4x-6x smaller on mobile/cellular) via the existing
+                            // 413 fallback, while keeping the full 16 MiB budget for paged
+                            // `earlier`/`page`/`delta` replies that do not repeat over HTTP.
+                            let budget = if matches!(
+                                request.operation.as_str(),
+                                "snapshot" | "window"
+                            ) {
+                                128 * 1024
+                            } else {
+                                16 * 1024 * 1024
+                            };
+                            if body.to_string().len() > budget {
                                 status = 413;
                                 body = serde_json::json!({"error":{"code":"history_response_too_large","message":"History response exceeds the socket budget"}});
                             }
@@ -1026,7 +1140,9 @@ impl Connection {
                 }
                 event = events.recv() => match event {
                     Ok(mut event) => {
-                        if subscriptions.wants(&event.asid().0) {
+                        if !state.agent_runtime.is_ephemeral_session(&event.asid().0)
+                            && subscriptions.wants(&event.asid().0)
+                        {
                             let asid = event.asid().0.clone();
                             let plumbing =
                                 crate::tasks::transcript::for_session(&state, &asid).await;
@@ -1112,6 +1228,24 @@ impl Connection {
                         return;
                     }
                 },
+                // Read on every connection, so an unsubscribed one never
+                // holds a stale backlog; only a subscribed App is sent any.
+                update = orchestrations.recv() => {
+                    let wanted = subscriptions.wants_orchestrations() && !peer;
+                    let frame = match update {
+                        Ok(event) => orchestration_event_frame(&event),
+                        // Dropped changes may be a run's last; have the
+                        // client read the runs again.
+                        Err(broadcast::error::RecvError::Lagged(_)) => orchestration_resync_frame(),
+                        Err(broadcast::error::RecvError::Closed) => {
+                            self.close().await;
+                            return;
+                        }
+                    };
+                    if wanted && self.send(&frame).await.is_err() {
+                        return;
+                    }
+                }
             }
         }
     }
