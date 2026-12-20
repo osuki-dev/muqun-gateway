@@ -641,7 +641,17 @@ impl<'a> LineageIndex<'a> {
                 .entry((root_comp.to_string(), root.to_string()))
                 .or_default()
                 .entry(info.asid.0.clone())
-                .or_insert_with(|| (comp.to_string(), info.clone()));
+                .or_insert_with(|| {
+                    let mut child = info.clone();
+                    // Descendant snapshots retain lineage, but status events update
+                    // the live inventory. Never let an old expansion hide activity,
+                    // or borrow activity from the same ID on another computer.
+                    if let Some(live) = self.session_on_computer(comp, &info.asid.0) {
+                        child.status = live.status;
+                        child.runtime = live.runtime.clone();
+                    }
+                    (comp.to_string(), child)
+                });
         };
 
         if scope == "all" || scope == self.curr {
@@ -1580,6 +1590,50 @@ mod tests {
             .sidebar_expanded_groups
             .insert(sessions::need_key("local:lead", "all"));
         assert_eq!(sessions::drawn_of(&state, "local", "lead").1, 0);
+    }
+
+    #[test]
+    fn cached_children_follow_live_status_on_their_own_computer() {
+        use muqun_gateway::agents::{AgentDomainEvent, AgentSessionId, AgentSessionStatus};
+
+        let mut state = state();
+        let mut child = info("bot");
+        child.parent_id = Some("root".into());
+        state.sessions.push(child.clone());
+        state.apply_updates(vec![Update::Descendants {
+            asid: "root".into(),
+            sessions: vec![child.clone()],
+        }]);
+        // Another Gateway may have the same session ID. Its busy state must
+        // never supply the local child's indicator.
+        child.status = AgentSessionStatus::Busy;
+        state
+            .computer_data
+            .entry("mini".into())
+            .or_default()
+            .sessions = vec![child];
+
+        for status in [AgentSessionStatus::Busy, AgentSessionStatus::Idle] {
+            state.apply_event(AgentDomainEvent::StatusChanged {
+                asid: AgentSessionId("bot".into()),
+                status,
+                error: None,
+                seq: 1,
+            });
+            let groups = LineageIndex::new(&state).children_by_root();
+            let children = &groups[&("local".into(), "root".into())];
+            assert_eq!(children.len(), 1);
+            let (computer, grouped) = &children[0];
+            assert_eq!(computer, "local");
+            assert_eq!(grouped.status, status);
+            assert_eq!(
+                state.activity_on(computer, grouped),
+                state.activity_on(
+                    "local",
+                    state.sessions.iter().find(|s| s.asid.0 == "bot").unwrap()
+                )
+            );
+        }
     }
 
     #[test]

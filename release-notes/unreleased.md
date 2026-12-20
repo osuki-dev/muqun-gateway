@@ -1,5 +1,7 @@
 # Gateway preview
 
+- Desktop grouped Bot rows use their computer's live session status instead of the cached descendant status. Working indicators now follow start/stop events without reopening the group; parent/child grouping is preserved. No Gateway protocol or App update is required for this display fix.
+
 - Desktop queued-message chips fit short content and truncate only at the available width. Full text remains available on hover and in the editor, and edit/cancel actions stay beside the message. Delivery labels distinguish queued, sending-next and sent states without changing message delivery.
 
 - Remove the cumulative 1 GiB / 4,096-file limits on durable image originals and acquired versions. New images remain admissible as storage grows, and repeated reads reuse verified content without deleting history. Individual inline decoding, preview generation and concurrent work remain bounded. Desktop Settings → Storage can inspect Gateway original/upload/cache usage and clear generated previews through the optional `gateway_storage_v1` capability. Original images, uploaded attachments and conversations are retained. Existing App endpoints remain compatible; restart Gateway and Desktop after installation.
