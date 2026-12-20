@@ -2091,6 +2091,54 @@ fn upstream_view(
     }
 }
 
+/// The flat shape `hub.call_tool` gives a model: upstream text blocks are
+/// joined under `text`, structured content is kept under `structuredContent`,
+/// and only non-text blocks (images, resources, audio) stay in `content`.
+pub(crate) fn present_call_result(out: &Value) -> Value {
+    let raw = out.get("result").cloned().unwrap_or(Value::Null);
+    let mut text_parts: Vec<String> = Vec::new();
+    let mut other: Vec<Value> = Vec::new();
+    for block in raw
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let text = block
+            .as_object()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .and_then(|b| b.get("text"))
+            .and_then(Value::as_str);
+        match text {
+            Some(text) => text_parts.push(text.to_owned()),
+            None => other.push(block.clone()),
+        }
+    }
+    let is_error = raw
+        .get("isError")
+        .and_then(Value::as_bool)
+        .or_else(|| out.get("isError").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let mut flat = json!({
+        "server": out.get("server").cloned().unwrap_or(Value::Null),
+        "tool": out.get("tool").cloned().unwrap_or(Value::Null),
+        "isError": is_error,
+    });
+    if !text_parts.is_empty() {
+        flat["text"] = json!(text_parts.join("\n"));
+    }
+    if let Some(structured) = raw.get("structuredContent") {
+        flat["structuredContent"] = structured.clone();
+    }
+    if !other.is_empty() {
+        flat["content"] = Value::Array(other);
+    }
+    if out.get("redacted") == Some(&Value::Bool(true)) {
+        flat["redacted"] = json!(true);
+    }
+    flat
+}
+
 fn redact_value_in_place(value: &mut Value) -> bool {
     match value {
         Value::String(text) => {
@@ -2512,6 +2560,39 @@ mod tests {
     use axum::response::IntoResponse as _;
     use axum::routing::post as axum_post;
     use tower::ServiceExt as _;
+
+    #[test]
+    fn call_results_are_flattened_without_losing_rich_content() {
+        let out = json!({
+            "server": "github",
+            "tool": "read_issue",
+            "isError": false,
+            "redacted": true,
+            "result": {
+                "content": [
+                    { "type": "text", "text": "issue title" },
+                    { "type": "text", "text": "issue body" },
+                    { "type": "image", "data": "aGk=", "mimeType": "image/png" }
+                ],
+                "structuredContent": { "number": 7 },
+                "isError": false
+            }
+        });
+        let flat = present_call_result(&out);
+        assert_eq!(flat["text"], "issue title\nissue body");
+        assert_eq!(flat["structuredContent"], json!({ "number": 7 }));
+        assert_eq!(flat["content"].as_array().unwrap().len(), 1);
+        assert_eq!(flat["content"][0]["type"], "image");
+        assert_eq!(flat["redacted"], true);
+        assert!(flat.get("result").is_none());
+
+        let error = present_call_result(&json!({
+            "server": "s", "tool": "t", "isError": true,
+            "result": { "content": [], "isError": true }
+        }));
+        assert_eq!(error["isError"], true);
+        assert!(error.get("text").is_none());
+    }
 
     #[test]
     fn injected_hub_directory_respects_scope_and_never_contains_transport_secrets() {

@@ -6,8 +6,9 @@
 //! - OpenCode: the service's runtime API (`PUT /api/experimental/mcp/muqun`
 //!   for the task's directory) with an agent-bound token, until the service
 //!   restarts; the gateway registers it again before a delegation when it
-//!   is not connected. Code Mode is off for it, so `tasks.complete` is a
-//!   tool the model sees, not a catalog entry.
+//!   is not connected. Code Mode is off by default so `tasks.complete` is a
+//!   tool the model sees, not a catalog entry; opt in with
+//!   `mcp.opencode_codemode: true` after measuring task completion.
 //!
 //! Off with `mcp.inject_into_agents: false`, or with
 //! `mcp.enabled: false`.
@@ -185,7 +186,7 @@ pub(crate) async fn prepare_session_agent(
         "url": super::local_url(&config.listen),
         "headers": { "Authorization": format!("Bearer {}", issued.token) },
         "oauth": false,
-        "codemode": false,
+        "codemode": config.mcp.opencode_codemode,
     });
     match agent.add_mcp_server(SERVER_NAME, &server, directory).await {
         Ok(()) => {
@@ -362,6 +363,10 @@ mod tests {
         let _ = prepare_session_agent(&state.config, tokens, &agent, Some("/a")).await;
         assert_eq!(live(runtime_label(Some("/a"))).await, 1);
         assert_eq!(mcp.lock().unwrap().added, 1);
+        assert_eq!(
+            mcp.lock().unwrap().last_config.as_ref().unwrap()["codemode"],
+            false
+        );
         // Connected: nothing minted, nothing added.
         let _ = prepare_session_agent(&state.config, tokens, &agent, Some("/a")).await;
         assert_eq!(mcp.lock().unwrap().added, 1);
@@ -388,5 +393,13 @@ mod tests {
         mcp.lock().unwrap().refuse = false;
         let _ = prepare_session_agent(&off, tokens, &agent, Some("/d")).await;
         assert_eq!(live(runtime_label(Some("/d"))).await, 0);
+        // Opt-in Code Mode registers the server with it enabled.
+        let mut codemode = state.config.clone();
+        codemode.mcp.opencode_codemode = true;
+        let _ = prepare_session_agent(&codemode, tokens, &agent, Some("/e")).await;
+        assert_eq!(
+            mcp.lock().unwrap().last_config.as_ref().unwrap()["codemode"],
+            true
+        );
     }
 }

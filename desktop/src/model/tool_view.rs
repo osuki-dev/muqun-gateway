@@ -1003,11 +1003,13 @@ pub fn execute_calls(call: &ToolCall) -> Vec<ExecuteCall> {
             .unwrap_or("")
             .to_ascii_lowercase();
         let ok = match status.as_str() {
-            "error" | "failed" | "rejected" => Some(false),
-            "running" | "pending" | "started" => None,
-            _ => Some(true),
+            "error" | "failed" | "rejected" | "cancelled" | "canceled" | "aborted"
+            | "interrupted" | "timeout" | "timed_out" => Some(false),
+            "running" | "pending" | "started" | "queued" | "in_progress" => None,
+            "completed" | "complete" | "done" | "success" | "succeeded" | "ok" => Some(true),
+            _ => None,
         };
-        let input = match rec.get("input") {
+        let input = match rec.get("input").or_else(|| rec.get("arguments")) {
             Some(Value::String(s)) => first_line(s).chars().take(120).collect(),
             Some(Value::Object(o)) => argument_line(o).chars().take(120).collect(),
             _ => String::new(),
@@ -1790,6 +1792,33 @@ mod tests {
         assert_eq!((shell.stdout.as_str(), shell.exit), ("ok", Some(2)));
         let nested = parse_output(&json!({"output": "{\"stdout\": \"hi\", \"exitCode\": 0}"}));
         assert_eq!((nested.stdout.as_str(), nested.exit), ("hi", Some(0)));
+    }
+
+    #[test]
+    fn execute_inner_calls_keep_their_statuses() {
+        let mut c = call("execute", json!({"code": "await tools.x()"}), Value::Null);
+        c.metadata = Some(json!({
+            "toolCalls": [
+                { "tool": "muqun_tasks_read", "status": "completed", "input": { "what": "summary" } },
+                { "tool": "muqun_tasks_wait", "status": "running", "input": { "task_id": "t1" } },
+                { "tool": "muqun_exec_run", "status": "cancelled", "input": { "command": "sleep 50" } },
+                { "tool": "muqun_tasks_wait", "status": "interrupted", "input": { "task_id": "t2" } },
+                "listed_tool"
+            ]
+        }));
+        let calls = execute_calls(&c);
+        assert_eq!(calls.len(), 5);
+        assert_eq!(calls[0].name, "muqun_tasks_read");
+        assert_eq!(calls[0].ok, Some(true));
+        assert_eq!(calls[0].input, "what summary");
+        assert_eq!(calls[1].name, "muqun_tasks_wait");
+        assert_eq!(calls[1].ok, None);
+        assert_eq!(calls[2].name, "muqun_exec_run");
+        assert_eq!(calls[2].ok, Some(false));
+        assert_eq!(calls[3].name, "muqun_tasks_wait");
+        assert_eq!(calls[3].ok, Some(false));
+        assert_eq!(calls[4].name, "listed_tool");
+        assert_eq!(calls[4].ok, Some(true));
     }
 
     #[test]

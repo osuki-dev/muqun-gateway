@@ -1,5 +1,9 @@
 # Gateway preview
 
+- MCP tool results now carry `structuredContent` alongside their JSON text block, and built-in tools declare MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) so hosts and approval UIs can render and gate them accurately. `hub.call_tool` returns flattened `{server, tool, isError, text?, structuredContent?, content?, redacted?}` instead of the raw upstream MCP envelope (non-text blocks remain in `content`); the paired-device upstream test endpoint keeps its existing response shape.
+- OpenCode Code Mode for the injected `muqun` server is opt-in with `mcp.opencode_codemode: true` (off by default, keeping `tasks.complete` a direct tool). Measure task completion before changing the default.
+- Desktop tool cards label inner Code Mode calls as running or failed and recognize cancelled/aborted/interrupted/timeout statuses from `execute` metadata.
+
 - Desktop renders the terminal branch-drawing characters used by LazyGit detailed commit graphs. Commit circles, merge nodes and branch connections no longer appear as missing-font boxes, including on remote viewers; the existing theme and bundled Nerd Font icons are preserved. Restart Desktop to apply this rendering fix. Gateway, herdr-core and App protocols are unchanged.
 
 - Desktop bundles the Nerd Fonts symbols-only face for terminal icons, including LazyGit's commit, branch and worktree glyphs. Icons load on demand without requiring fonts on each viewing computer. Theme colors and normal text fonts are unchanged. Restart Desktop to load the bundled font; no Gateway restart or App update is needed.
