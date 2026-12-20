@@ -1,5 +1,7 @@
 # Gateway preview
 
+- Desktop renders the terminal branch-drawing characters used by LazyGit detailed commit graphs. Commit circles, merge nodes and branch connections no longer appear as missing-font boxes, including on remote viewers; the existing theme and bundled Nerd Font icons are preserved. Restart Desktop to apply this rendering fix. Gateway, herdr-core and App protocols are unchanged.
+
 - Desktop bundles the Nerd Fonts symbols-only face for terminal icons, including LazyGit's commit, branch and worktree glyphs. Icons load on demand without requiring fonts on each viewing computer. Theme colors and normal text fonts are unchanged. Restart Desktop to load the bundled font; no Gateway restart or App update is needed.
 
 - Desktop grouped Bot rows use their computer's live session status instead of the cached descendant status. Working indicators now follow start/stop events without reopening the group; parent/child grouping is preserved. No Gateway protocol or App update is required for this display fix.

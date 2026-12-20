@@ -44,6 +44,7 @@ mod shell;
 mod shortcuts;
 mod splash;
 pub(crate) mod tasks;
+mod terminal_branch;
 pub(crate) mod terminal_panel;
 #[cfg(test)]
 mod test_state;

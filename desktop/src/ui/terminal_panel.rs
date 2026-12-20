@@ -4389,7 +4389,7 @@ pub(crate) fn cursor_char_at(frame: &Frame, col: u16, row: u16) -> (String, bool
 /// The character under a block cursor, drawn in the background colour.
 pub(crate) fn cursor_glyph(frame: &Frame, col: u16, row: u16, bg: Color) -> El {
     let (ch, _wide, _head) = cursor_char_at(frame, col, row);
-    text(ch).font(style()).color(bg)
+    super::terminal_branch::glyph(&ch, bg).unwrap_or_else(|| text(ch).font(style()).color(bg))
 }
 
 fn draw_row(key: &str, row: &Row, y: usize, m: Metrics, default_bg: Color) -> El {
@@ -4426,7 +4426,10 @@ fn draw_row(key: &str, row: &Row, y: usize, m: Metrics, default_bg: Color) -> El
         if run.attrs.italic {
             font = font.italic();
         }
-        out = out.child(text(run.text.clone()).font(font).color(fg).absolute(x, 0.0));
+        let glyph = super::terminal_branch::glyph(&run.text, fg)
+            .map(|graphic| graphic.size(f32::from(run.cells) * m.cw, m.ch))
+            .unwrap_or_else(|| text(run.text.clone()).font(font).color(fg));
+        out = out.child(glyph.absolute(x, 0.0));
         let w = f32::from(run.cells) * m.cw;
         if run.attrs.underline {
             out = out.child(el().absolute(x, m.ch - 2.0).size(w, 1.0).fill(fg));
