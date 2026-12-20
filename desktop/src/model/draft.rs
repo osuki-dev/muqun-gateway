@@ -3,6 +3,12 @@
 use muqun_gateway::agents::drafts::{DraftAttachment, DraftWrite, SessionDraft};
 use serde::{Deserialize, Serialize};
 
+fn same_attachments(left: &[DraftAttachment], right: &[DraftAttachment]) -> bool {
+    left.iter()
+        .map(|file| &file.path)
+        .eq(right.iter().map(|file| &file.path))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DraftMemory {
@@ -30,16 +36,17 @@ impl DraftMemory {
         self.edit_content(text, self.attachments().to_vec());
     }
     pub fn edit_content(&mut self, text: String, attachments: Vec<DraftAttachment>) {
-        let changed_without_base =
-            self.base.is_none() && (self.text() != text || self.attachments() != attachments);
+        let changed_without_base = self.base.is_none()
+            && (self.text() != text || !same_attachments(self.attachments(), &attachments));
         let changed = changed_without_base
             || text != self.base.as_ref().map_or("", |d| d.text.as_str())
-            || self
-                .base
-                .as_ref()
-                .map_or(&[][..], |d| d.attachments.as_slice())
-                != attachments;
-        if self.text() != text || self.attachments() != attachments {
+            || !same_attachments(
+                self.base
+                    .as_ref()
+                    .map_or(&[][..], |d| d.attachments.as_slice()),
+                &attachments,
+            );
+        if self.text() != text || !same_attachments(self.attachments(), &attachments) {
             self.edited_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -57,17 +64,17 @@ impl DraftMemory {
             return;
         }
         if (self.pending.is_none() && self.pending_attachments.is_none())
-            || (self.text() == remote.text && self.attachments() == remote.attachments)
+            || (self.text() == remote.text
+                && same_attachments(self.attachments(), &remote.attachments))
         {
             self.pending = None;
             self.pending_attachments = None;
             self.conflict = None;
             self.base = Some(remote);
         } else if remote.rev == self.base.as_ref().map_or(0, |b| b.rev)
-            || self
-                .base
-                .as_ref()
-                .is_some_and(|b| b.text == remote.text && b.attachments == remote.attachments)
+            || self.base.as_ref().is_some_and(|b| {
+                b.text == remote.text && same_attachments(&b.attachments, &remote.attachments)
+            })
         {
             self.base = Some(remote);
             self.conflict = None;
@@ -144,6 +151,33 @@ impl DraftMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn delayed_metadata_update_does_not_restore_a_sent_attachment() {
+        let mut saved = remote(1, "");
+        saved.attachments.push(DraftAttachment {
+            path: "/upload/photo.png".into(),
+            name: "photo.png".into(),
+            mime: "image/*".into(),
+            size: 0,
+        });
+        let mut memory = DraftMemory::default();
+        memory.receive(saved.clone());
+        memory.edit_content(String::new(), vec![]);
+        memory.edited_ms = 100;
+        saved.rev = 2;
+        saved.updated_ms = 200;
+        saved.attachments[0].name = "Image 1".into();
+        saved.attachments[0].mime = "image/png".into();
+        saved.attachments[0].size = 128;
+        memory.receive(saved);
+        assert!(memory.attachments().is_empty());
+        let clear = memory
+            .write()
+            .expect("the intentional clear still needs saving");
+        assert_eq!(clear.base_rev, 2);
+        assert_eq!(clear.attachments, Some(vec![]));
+    }
+
     #[test]
     fn attachment_edits_survive_late_ack_and_conflict() {
         let file = DraftAttachment {
