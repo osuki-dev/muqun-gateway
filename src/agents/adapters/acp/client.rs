@@ -714,8 +714,14 @@ impl AcpClient {
         ))
     }
 
-    pub async fn shutdown(&self) {
+    /// Stop admitting work immediately, including from a cancelled caller's
+    /// drop guard. The process owner still reaps the child asynchronously.
+    pub(super) fn request_shutdown(&self) {
         self.state.stop(LOCAL_SHUTDOWN);
+    }
+
+    pub async fn shutdown(&self) {
+        self.request_shutdown();
         let _ = tokio::time::timeout(WRITE_TIMEOUT, self.state.exited.cancelled()).await;
     }
 }

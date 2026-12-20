@@ -388,11 +388,12 @@ fn forget_report(
 
 async fn revoke(all: bool, id: Option<String>) -> anyhow::Result<()> {
     let store = crate::mcp::tokens_sqlite::SqliteTokenStore::new(open_store()?);
-    let count = match (all, id) {
+    let count = match (all, id.as_deref()) {
         (true, _) => store.revoke_all().await?,
-        (false, Some(id)) => usize::from(store.revoke(&id).await?),
+        (false, Some(id)) => usize::from(store.revoke(id).await?),
         (false, None) => anyhow::bail!("pass --all or --id <token_id>"),
     };
+    tracing::info!(all, token_id = ?id, count, source = "cli", "MCP credential revocation requested");
     println!("Revoked {count} assistant token(s). A running gateway sees this on the next call.");
     Ok(())
 }

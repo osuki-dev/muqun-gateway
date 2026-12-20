@@ -268,6 +268,8 @@ for line in sys.stdin:
                 usage={'inputTokens':21608,'outputTokens':73,'totalTokens':21681,'thoughtTokens':53,'cachedReadTokens':0,'cachedWriteTokens':21598}
             reply(message['id'],{'stopReason':'end_turn','usage':usage})
     elif method=='session/resume':
+        if os.path.exists('reject-resume'):
+            send({'jsonrpc':'2.0','id':message['id'],'error':{'code':-32002,'message':'Resume refused'}});continue
         if os.path.exists('slow-resume'):
             with open('resume-started','w') as f:f.write('ready')
             time.sleep(0.3)

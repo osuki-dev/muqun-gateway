@@ -130,6 +130,15 @@ pub enum AttachmentMode {
     ByPath,
 }
 
+/// How an adapter installs the Gateway MCP entry. Capability and registration
+/// policy are separate: startup wiring is not a runtime registration API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpRegistration {
+    RuntimeToken,
+    HostHelper,
+    Startup,
+}
+
 /// A new service-owned session that an official terminal client can attach to.
 /// No prompt has been submitted; the caller performs its existing one-shot delivery.
 pub struct PreparedTerminalLaunch {
@@ -522,10 +531,14 @@ pub trait AgentPort: Send + Sync {
         })
     }
 
-    /// Whether the agent's service takes an MCP server at runtime
-    /// ([`AgentPort::add_mcp_server`]).
+    /// Whether the adapter can supply the Gateway MCP entry. The registration
+    /// strategy declares whether this uses launch wiring or a runtime API.
     fn adds_mcp_servers(&self) -> bool {
         false
+    }
+
+    fn mcp_registration(&self) -> McpRegistration {
+        McpRegistration::RuntimeToken
     }
 
     /// Whether a session can be started with MCP servers of its own, which

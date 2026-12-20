@@ -707,6 +707,8 @@ impl ObservedLimitsStore {
 
 struct Session {
     client: Arc<AcpClient>,
+    /// The last MCP configuration accepted by this process; never logged.
+    mcp_servers: StdMutex<Value>,
     state: Mutex<SessionState>,
     busy: AtomicBool,
     in_flight_prompts: std::sync::atomic::AtomicUsize,
@@ -791,6 +793,24 @@ impl Drop for Admission<'_> {
     fn drop(&mut self) {
         if !self.handed_off {
             self.busy.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// A rebuild may rotate the session's credential before the agent accepts
+/// its replacement. A rejected or abandoned rebuild must not leave that
+/// process usable with the old, now revoked key. The saved conversation and
+/// inbox remain available for a later explicit activation; no prompt is replayed.
+struct SessionRebuild<'a> {
+    session: &'a Session,
+    armed: bool,
+}
+
+impl Drop for SessionRebuild<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.session.connected.store(false, Ordering::Release);
+            self.session.client.request_shutdown();
         }
     }
 }
@@ -3301,7 +3321,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             Some(servers) => servers,
             None => self.start_servers(app_id.as_deref()).await,
         };
-        Self::add_mcp_servers(&mut params, servers);
+        Self::add_mcp_servers(&mut params, servers.clone());
         if let Some(id) = &acp_id {
             params["sessionId"] = json!(id);
         }
@@ -3513,6 +3533,7 @@ impl<P: AcpProvider> AcpDriver<P> {
         let account = P::signed_in_account(&self.stop).await.ok().flatten();
         let session = Arc::new(Session {
             client,
+            mcp_servers: StdMutex::new(servers),
             state: Mutex::new(state),
             busy: AtomicBool::new(false),
             in_flight_prompts: std::sync::atomic::AtomicUsize::new(0),
@@ -5077,15 +5098,39 @@ impl<P: AcpProvider> AcpDriver<P> {
             )
         };
         let mut params = json!({ "sessionId": acp_id, "cwd": directory });
-        Self::add_mcp_servers(&mut params, self.start_servers(Some(id)).await);
+        let mut rebuild = SessionRebuild {
+            session: &session,
+            armed: true,
+        };
+        let servers = self.start_servers(Some(id)).await;
+        let credentials_changed = servers != *session.mcp_servers.lock().unwrap();
+        // Unsupported instruction updates still use the first-prompt fallback
+        // when the process keeps its existing credential. Only a changed or
+        // not-yet-known configuration needs failure retirement.
+        rebuild.armed = credentials_changed;
+        Self::add_mcp_servers(&mut params, servers.clone());
         if let Some(prompt) = self.system_prompt(Some(id)) {
             params["systemPrompt"] = prompt;
         }
-        let value = session
+        let value = match session
             .client
             .request_with_timeout("session/resume", params, RPC_TIMEOUT)
             .await
-            .map_err(AgentError::RequestFailed)?;
+        {
+            Ok(value) => {
+                *session.mcp_servers.lock().unwrap() = servers;
+                rebuild.armed = false;
+                value
+            }
+            Err(error) => {
+                drop(rebuild);
+                if credentials_changed {
+                    let _ = tokio::time::timeout(RETIREMENT_TIMEOUT, session.finished.cancelled())
+                        .await;
+                }
+                return Err(AgentError::RequestFailed(error));
+            }
+        };
         if value["configOptions"].is_array() {
             let update = json!({"sessionUpdate":"config_option_update","configOptions":value["configOptions"]});
             Self::reduce(&mut *session.state.lock().await, &update)?;
@@ -6144,6 +6189,36 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
     }
     fn adds_mcp_servers(&self) -> bool {
         self.has_muqun_mcp()
+    }
+    fn mcp_registration(&self) -> crate::agents::ports::agent::McpRegistration {
+        crate::agents::ports::agent::McpRegistration::Startup
+    }
+    fn session_mcp_connected<'a>(
+        &'a self,
+        id: &'a str,
+        _directory: Option<&'a str>,
+    ) -> AgentFuture<'a, bool> {
+        Box::pin(async move {
+            Ok(self.retained(id).is_some_and(|session| {
+                session.connected.load(Ordering::Acquire)
+                    && session
+                        .mcp_servers
+                        .lock()
+                        .unwrap()
+                        .as_array()
+                        .is_some_and(|servers| {
+                            servers
+                                .iter()
+                                .any(|server| server["name"] == crate::mcp::hosts::SERVER_NAME)
+                        })
+            }))
+        })
+    }
+    fn refresh_session_mcp<'a>(&'a self, id: &'a str) -> AgentFuture<'a, bool> {
+        Box::pin(async move {
+            self.prepare_selected_session(id).await?;
+            self.session_mcp_connected(id, None).await
+        })
     }
     fn mcp_server_connected<'a>(
         &'a self,
@@ -8444,101 +8519,52 @@ mod isolation_tests {
         assert_eq!(driver.start_servers(None).await, owner);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_readiness_observes_the_current_session_not_the_global_overlay() {
+        use crate::agents::adapters::fx::tests::integration::Fixture;
+        let fixture = Fixture::new().await;
+        let driver = &fixture.driver;
+        let servers = json!([{"name":"muqun", "url":"http://127.0.0.1:1/mcp"}]);
+        driver.set_mcp_servers(servers);
+        let ordinary = driver.create_session(None, None, None).await.unwrap();
+        let isolated = driver
+            .create_scoped_session(None, None, None, false, &json!([]))
+            .await
+            .unwrap();
+        assert!(driver.mcp_server_connected("muqun", None).await.unwrap());
+        assert!(driver
+            .session_mcp_connected(&ordinary.asid.0, None)
+            .await
+            .unwrap());
+        assert!(!driver
+            .session_mcp_connected(&isolated.asid.0, None)
+            .await
+            .unwrap());
+        assert!(!driver.session_mcp_connected("missing", None).await.unwrap());
+        driver
+            .retained(&ordinary.asid.0)
+            .unwrap()
+            .connected
+            .store(false, Ordering::Release);
+        assert!(!driver
+            .session_mcp_connected(&ordinary.asid.0, None)
+            .await
+            .unwrap());
+        assert!(!fixture.methods().contains(&"session/prompt".into()));
+    }
+
     /// A run session is given a rotated run credential at every load, never
     /// what this process cached for it; once its run is over it gets the
     /// ordinary entry, within the same process.
     #[tokio::test]
     async fn a_run_session_gets_its_own_rotated_credential_and_then_the_ordinary_one() {
-        use crate::mcp::tokens::{Resolved, TokenBinding};
+        use crate::mcp::tokens::Resolved;
         let owner = json!([{ "name": "muqun", "owner": true }]);
         let state = crate::test_state("admin", Vec::new());
         let driver = driver();
         driver.attach_store(state.db.clone()).await;
-        // At startup the gateway tells the run credentials its address.
-        crate::mcp::run_tokens::after_restart(&state).await;
-        state
-            .db
-            .call(|c| {
-                c.execute(
-                    "INSERT INTO orchestration_runs(id, owner, client_ref, request, created_ms, \
-                     state_json) VALUES('o_r', 'phone', 'o_r', '{}', 0, \
-                     '{\"mao_phase\":\"coding\"}')",
-                    [],
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-        let task = crate::tasks::domain::Task {
-            id: crate::tasks::domain::TaskId::new(),
-            kind: crate::tasks::domain::TaskKind::Delegation,
-            goal: "work for the run".into(),
-            cwd: None,
-            binding: crate::tasks::domain::TaskBinding::AgentSession {
-                agent_id: "qoder".into(),
-                asid: "run-session".into(),
-            },
-            state: crate::tasks::domain::TaskState::Working,
-            summary: None,
-            exit_code: None,
-            created_by: crate::tasks::domain::TaskPrincipal {
-                kind: crate::tasks::domain::PrincipalKind::Device,
-                id: "phone".into(),
-            },
-            created_ms: 0,
-            updated_ms: 0,
-            seq: 1,
-            parent: None,
-            origin: crate::tasks::domain::TaskOrigin::Mcp,
-            label: None,
-            requester_name: None,
-            session_title: None,
-            mentions: Vec::new(),
-            client_ref: None,
-            requester_server_id: None,
-            reopened_ms: None,
-            reopen_count: 0,
-        };
-        let task = state.tasks.insert_for_test(&task).await;
-        state.tasks.assign_run(&task, "o_r").await.unwrap();
-        // Attempt 1 stands in the attempts ledger.
-        let key = task.0.clone();
-        state
-            .db
-            .call(move |c| {
-                c.execute(
-                    "INSERT INTO task_attempts(task_id, n, agent, started_ms) \
-                     VALUES(?1, 1, 'qoder', 1)",
-                    [key],
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-        let binding = TokenBinding::Run {
-            run_id: "o_r".into(),
-            task_id: task.0.clone(),
-            attempt: 1,
-            role: "bot".into(),
-            agent_id: "qoder".into(),
-        };
-        let issued = state
-            .mcp_tokens
-            .issue(
-                binding.clone(),
-                "qoder (run session)".into(),
-                crate::mcp::tokens::NO_EXPIRY,
-            )
-            .await
-            .unwrap();
-        crate::mcp::run_tokens::record(
-            &state,
-            "run-session",
-            &binding,
-            Some(&issued.session.token_id),
-        )
-        .await
-        .unwrap();
+        let issued = crate::test_support::seat_run_session(&state, "qoder", "run-session").await;
         // What the session was created with, cached as `create_scoped_session` does.
         let cached = json!([{ "name": "muqun", "cached": true }]);
         driver
@@ -8600,6 +8626,94 @@ mod isolation_tests {
             .lock()
             .unwrap()
             .contains_key("run-session"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rejected_credential_refresh_cannot_leave_a_live_session_with_its_revoked_key() {
+        use crate::agents::adapters::fx::{driver::FxProvider, tests::integration::Fixture};
+        use crate::mcp::tokens::Resolved;
+
+        let fixture = Fixture::new().await;
+        let state = crate::test_state("admin", Vec::new());
+        let driver = AcpDriver::<FxProvider>::new(
+            fixture
+                .directory
+                .join("mock-fx")
+                .to_string_lossy()
+                .into_owned(),
+            fixture.directory.to_string_lossy().into_owned(),
+            Arc::new(MemoryMirror::for_agent("fx")),
+            broadcast::channel(256).0,
+        );
+        driver.set_session_store(|| None);
+        driver.attach_store(state.db.clone()).await;
+        let id = driver
+            .create_session(None, None, None)
+            .await
+            .unwrap()
+            .asid
+            .0;
+        let issued = crate::test_support::seat_run_session(&state, "fx", &id).await;
+        let old = driver.retained(&id).unwrap();
+        let other_id = driver
+            .create_session(None, None, None)
+            .await
+            .unwrap()
+            .asid
+            .0;
+        let other = driver.retained(&other_id).unwrap();
+        std::fs::write(fixture.directory.join("reject-resume"), "").unwrap();
+
+        // A refused instruction update with unchanged MCP configuration must
+        // preserve the existing process for first-prompt briefing fallback.
+        assert!(driver.refresh_session_credentials(&other_id).await.is_err());
+        assert!(other.connected.load(Ordering::Acquire));
+
+        let error = driver.refresh_session_credentials(&id).await.unwrap_err();
+        assert!(matches!(error, AgentError::RequestFailed(_)), "{error}");
+        assert!(matches!(
+            state.mcp_tokens.resolve(&issued.token).await.unwrap(),
+            Resolved::Invalid
+        ));
+        assert!(
+            !old.connected.load(Ordering::Acquire),
+            "a failed resume left the old process live after rotating its credential"
+        );
+        assert!(
+            other.connected.load(Ordering::Acquire),
+            "another session was interrupted"
+        );
+        assert!(
+            !fixture.methods().contains(&"session/prompt".into()),
+            "refresh must not submit or replay a prompt"
+        );
+
+        std::fs::remove_file(fixture.directory.join("reject-resume")).unwrap();
+        driver.prepare_selected_session(&id).await.unwrap();
+        let fresh = driver.retained(&id).unwrap();
+        assert!(!Arc::ptr_eq(&old, &fresh));
+        assert!(fresh.connected.load(Ordering::Acquire));
+        driver
+            .send_prompt(&id, "explicit follow-up", &[], None)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while driver.get_session(&id).await.unwrap().status != AgentSessionStatus::Idle {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            fixture
+                .methods()
+                .iter()
+                .filter(|method| *method == "session/prompt")
+                .count(),
+            1
+        );
+        driver.shutdown().await;
     }
 
     #[test]

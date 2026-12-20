@@ -245,7 +245,22 @@ pub(super) fn dispatch_cwd_for_machine(
     None
 }
 
-fn peer_supports_isolated_session(agent: &str) -> bool {
+fn peer_supports_isolated_session(agent: &str, manifest: Option<&serde_json::Value>) -> bool {
+    if let Some(supported) = manifest
+        .and_then(|m| m["agents"].as_array())
+        .and_then(|agents| {
+            agents.iter().find(|a| {
+                a["id"]
+                    .as_str()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(agent))
+            })
+        })
+        .and_then(|a| a["scopedSessionCredentials"].as_bool())
+    {
+        return supported;
+    }
+    // Older peers did not declare this capability. Preserve only their known
+    // isolated-session adapters; newer adapters must advertise support.
     matches!(
         agent.trim().to_ascii_lowercase().as_str(),
         "claude" | "grok" | "cursor" | "antigravity" | "copilot" | "qoder" | "fx"
@@ -261,15 +276,6 @@ pub(super) async fn check_candidate_quota(
 ) -> Result<(), (String, bool)> {
     if let Some(ref machine) = spec.machine {
         if !is_self_machine(state, Some(machine.as_str())) {
-            if !peer_supports_isolated_session(&spec.agent) {
-                return Err((
-                    format!(
-                        "agent `{}` cannot run isolated sessions on remote computer `{machine}`",
-                        spec.agent
-                    ),
-                    true,
-                ));
-            }
             let Some(peer) = state.peers.resolve(machine).await else {
                 return Err((format!("computer `{machine}` is not linked"), true));
             };
@@ -282,7 +288,17 @@ pub(super) async fn check_candidate_quota(
                 }
                 Some(true) => {}
             }
-            if let Some(manifest) = state.peers.manifest_of(&peer).await {
+            let manifest = state.peers.manifest_of(&peer).await;
+            if !peer_supports_isolated_session(&spec.agent, manifest.as_ref()) {
+                return Err((
+                    format!(
+                        "agent `{}` cannot run isolated sessions on remote computer `{machine}`",
+                        spec.agent
+                    ),
+                    true,
+                ));
+            }
+            if let Some(manifest) = manifest {
                 if let Some(agents) = manifest.get("agents").and_then(|v| v.as_array()) {
                     if !agents.is_empty()
                         && !agents.iter().any(|a| {
@@ -597,6 +613,58 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    #[tokio::test]
+    async fn remote_candidates_follow_declared_isolation_and_preserve_legacy_peers() {
+        use crate::fleet::peers::Peer;
+        use serde_json::json;
+        for (agent, capability, status, allowed) in [
+            ("pi", Some(true), "connected", true),
+            ("new-provider", Some(true), "reachable", true),
+            ("fx", Some(false), "connected", false),
+            ("pi", Some(true), "offline", false),
+            ("fx", None, "reachable", true),
+            ("pi", None, "connected", false),
+        ] {
+            let state = crate::test_state("synthetic-admin", Vec::new());
+            let now = now_ms();
+            let mut entry = json!({"id": agent, "status": status, "features": {}});
+            if let Some(capability) = capability {
+                entry["features"]["scopedSessionCredentials"] = capability.into();
+            }
+            // Exercise the same capability projection cached from /fleet/self.
+            let manifest = crate::fleet::manifest::compact_json(json!({"agents": [entry]}));
+            state
+                .peers
+                .store_for_test(Peer {
+                    peer_id: "p_isolation".into(),
+                    server_id: "remote-isolation".into(),
+                    name: "remote-isolation".into(),
+                    url: "http://127.0.0.1:1".into(),
+                    token: "synthetic-peer".into(),
+                    device_id: "synthetic-device".into(),
+                    transport_key: None,
+                    transport_min_version: 1,
+                    added_ms: now,
+                    last_seen_ms: Some(now),
+                    capabilities: vec![],
+                    manifest: Some(manifest),
+                    unauthorized: false,
+                })
+                .await;
+            let spec = ReviewerSpec {
+                agent: agent.into(),
+                model: None,
+                variant: None,
+                machine: Some("remote-isolation".into()),
+            };
+            assert_eq!(
+                check_candidate_quota(&state, &spec, true).await.is_ok(),
+                allowed,
+                "{agent} {capability:?} {status}"
+            );
+        }
+    }
     use crate::agents::domain::{
         AgentCatalog, AgentProject, AgentSessionInfo, FormRequest, ModelRef, PermissionDecision,
         PermissionRequest, SessionQuery, TimelineItem,

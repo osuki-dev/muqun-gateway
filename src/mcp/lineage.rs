@@ -52,6 +52,7 @@ const SETTLE_STEP: std::time::Duration = std::time::Duration::from_millis(100);
 /// the same tool, as the caller sent them.
 pub(crate) struct Call<'a> {
     pub tool: &'a str,
+    /// String arguments, except `task_ids`, which is the original JSON array.
     pub args: Vec<(&'a str, &'a str)>,
 }
 
@@ -347,10 +348,16 @@ fn runs(item: &TimelineItem, call: &Call<'_>) -> bool {
     };
     part.state == ToolCallStatus::Running
         && names_tool(&name, call.tool)
-        && call
-            .args
-            .iter()
-            .all(|(key, value)| args.get(*key).and_then(|v| v.as_str()) == Some(*value))
+        && call.args.iter().all(|(key, value)| {
+            if *key == "task_ids" {
+                serde_json::from_str::<serde_json::Value>(value)
+                    .ok()
+                    .filter(|expected| expected.is_array())
+                    .is_some_and(|expected| args.get(*key) == Some(&expected))
+            } else {
+                args.get(*key).and_then(|v| v.as_str()) == Some(*value)
+            }
+        })
 }
 
 async fn parent_of(state: &AppState, binding: &TokenBinding, call: &Call<'_>) -> Option<TaskId> {
@@ -634,6 +641,32 @@ mod tests {
             generation: None,
             origin: None,
         }]
+    }
+
+    #[test]
+    fn batch_wait_attribution_matches_the_original_array() {
+        let items = calling(
+            "muqun_tasks_wait",
+            "running",
+            json!({"task_ids": ["t1", "t2"]}),
+        );
+        for (ids, expected) in [
+            (r#"["t1", "t2"]"#, true),
+            (r#"["t1", "t3"]"#, false),
+            (r#"["t1"]"#, false),
+            (r#""t1""#, false),
+        ] {
+            assert_eq!(
+                runs(
+                    &items[0],
+                    &Call {
+                        tool: "tasks.wait",
+                        args: vec![("task_ids", ids)],
+                    }
+                ),
+                expected
+            );
+        }
     }
 
     fn agent_token() -> AssistantSession {

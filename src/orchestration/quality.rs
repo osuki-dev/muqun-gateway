@@ -200,52 +200,39 @@ fn fenced(text: &str, max: usize) -> String {
 
 /// The final verification: the commands to run (at most 8) and those the cap
 /// left out (at most 32 named), which the run must show to the person.
-/// `declared` come from the work specs (`spec.verify`); `reported` were only
-/// claimed in a result, so they can fail the gate but never pass it alone.
+/// Commands come only from the work specs (`spec.verify`). Result claims
+/// are evidence for the kernel, never executable verification instructions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FinalCommands {
     pub declared: Vec<String>,
-    pub reported: Vec<String>,
     pub dropped: Vec<String>,
 }
 
 impl FinalCommands {
-    /// Every command to run: `declared`, then `reported`.
+    /// Every explicitly declared command to run.
     pub(crate) fn commands(&self) -> impl Iterator<Item = &str> {
         self.declared
             .iter()
-            .chain(&self.reported)
             .map(|c| c.trim())
             .filter(|c| !c.is_empty())
     }
 }
 
-/// Every item's `spec.verify`, then every command a result reported in
-/// `result.verification`, trimmed, de-duplicated in first-seen order, at most
+/// Every item's `spec.verify`, trimmed, de-duplicated in first-seen order, at most
 /// 8 to run. Commands are never shortened: that would change what runs.
-pub(crate) fn final_plan(items: &[Item], results: &[WorkResult]) -> FinalCommands {
-    let declared = items
-        .iter()
-        .flat_map(|item| item.spec.verify.iter().map(|c| (c, true)));
-    let reported = results.iter().flat_map(|result| {
-        result
-            .verification
-            .iter()
-            .map(|claim| (&claim.command, false))
-    });
+pub(crate) fn final_plan(items: &[Item]) -> FinalCommands {
+    let declared = items.iter().flat_map(|item| item.spec.verify.iter());
     let mut plan = FinalCommands::default();
     let mut seen: HashSet<&str> = HashSet::new();
-    for (command, is_declared) in declared.chain(reported) {
+    for command in declared {
         let command = command.trim();
         if command.is_empty() || !seen.insert(command) {
             continue;
         }
-        let list = if plan.declared.len() + plan.reported.len() == MAX_FINAL_COMMANDS {
+        let list = if plan.declared.len() == MAX_FINAL_COMMANDS {
             &mut plan.dropped
-        } else if is_declared {
-            &mut plan.declared
         } else {
-            &mut plan.reported
+            &mut plan.declared
         };
         if list.len() < MAX_DROPPED {
             list.push(command.to_string());
@@ -312,7 +299,7 @@ pub(crate) fn final_gate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::orchestration::kernel::types::{ItemStatus, Role, VerifyClaim, WorkSpec};
+    use crate::orchestration::kernel::types::{ItemStatus, Role, WorkSpec};
 
     fn spec(agent: &str, model: &str) -> ReviewerSpec {
         ReviewerSpec {
@@ -367,22 +354,9 @@ mod tests {
         }
     }
 
-    fn reported(commands: &[&str]) -> WorkResult {
-        WorkResult {
-            verification: commands
-                .iter()
-                .map(|c| VerifyClaim {
-                    command: c.to_string(),
-                    passed: Some(true),
-                })
-                .collect(),
-            ..WorkResult::default()
-        }
-    }
-
     /// A plan whose commands were all declared in a work spec.
     fn declared(commands: &[&str]) -> FinalCommands {
-        final_plan(&[item("t1", commands)], &[])
+        final_plan(&[item("t1", commands)])
     }
 
     fn structured(outcome: ReviewOutcome, summary: &str) -> WorkResult {
@@ -494,34 +468,6 @@ mod tests {
     }
 
     #[test]
-    fn a_bot_cannot_pass_its_own_check() {
-        // Only commands a result reported, all passing: unverified.
-        let plan = final_plan(&[item("t1", &[])], &[reported(&["true"])]);
-        let runs = vec![run("true", Some(0), "f1")];
-        assert_eq!(final_gate(&runs, Some("f1"), &plan), GateStatus::Unverified);
-        // A blank declared entry is no declared command.
-        let blank = FinalCommands {
-            declared: vec![" ".into()],
-            reported: vec!["true".into()],
-            dropped: Vec::new(),
-        };
-        assert_eq!(
-            final_gate(&runs, Some("f1"), &blank),
-            GateStatus::Unverified
-        );
-
-        // With a declared command: every command must pass, and a reported
-        // one that fails fails the gate.
-        let plan = final_plan(&[item("t1", &["cargo test"])], &[reported(&["true"])]);
-        let mut runs = vec![run("cargo test", Some(0), "f1")];
-        assert_eq!(final_gate(&runs, Some("f1"), &plan), GateStatus::Pending);
-        runs.push(run("true", Some(0), "f1"));
-        assert_eq!(final_gate(&runs, Some("f1"), &plan), GateStatus::Passed);
-        runs.push(run("true", Some(1), "f1"));
-        assert_eq!(final_gate(&runs, Some("f1"), &plan), GateStatus::Failed);
-    }
-
-    #[test]
     fn a_command_left_out_by_the_cap_keeps_the_gate_from_passing() {
         let all: Vec<String> = (1..=9).map(|i| format!("check-{i}")).collect();
         let names: Vec<&str> = all.iter().map(String::as_str).collect();
@@ -570,17 +516,28 @@ mod tests {
 
     #[test]
     fn final_plan_deduplicates_caps_and_bounds_what_it_drops() {
-        let items = vec![
+        let mut items = vec![
             item("t1", &["cargo test", " ", "cargo clippy"]),
             item("t2", &["cargo test ", "c3", "c4"]),
         ];
         let mut flood: Vec<String> = vec!["cargo clippy".into(), "c5".into(), "c6".into()];
         flood.extend((0..1000).map(|i| format!("extra-{i}")));
         let flood: Vec<&str> = flood.iter().map(String::as_str).collect();
-        let results = vec![reported(&flood), reported(&["c5", "extra-1"])];
-        let plan = final_plan(&items, &results);
-        assert_eq!(plan.declared, ["cargo test", "cargo clippy", "c3", "c4"]);
-        assert_eq!(plan.reported, ["c5", "c6", "extra-0", "extra-1"]);
+        items.push(item("t3", &flood));
+        let plan = final_plan(&items);
+        assert_eq!(
+            plan.declared,
+            [
+                "cargo test",
+                "cargo clippy",
+                "c3",
+                "c4",
+                "c5",
+                "c6",
+                "extra-0",
+                "extra-1"
+            ]
+        );
         assert_eq!(plan.dropped.len(), MAX_DROPPED);
         assert_eq!(plan.dropped[0], "extra-2");
     }

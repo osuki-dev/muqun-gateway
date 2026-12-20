@@ -290,7 +290,7 @@ fn final_plan(items: &[Item], skipped: &[String], failing: &[String]) -> quality
             .filter(|item| !matches!(item.status, ItemStatus::Skipped | ItemStatus::Failed { .. }))
             .cloned(),
     );
-    let mut plan = quality::final_plan(&kept, &[]);
+    let mut plan = quality::final_plan(&kept);
     // What decide could not carry is cut too: the gate cannot pass.
     for command in skipped {
         if !plan.dropped.contains(command) {

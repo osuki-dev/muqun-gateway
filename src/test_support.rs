@@ -1245,8 +1245,10 @@ type PreparationLog = Arc<Mutex<Vec<(bool, String)>>>;
 pub(crate) struct FakeAgent {
     pub auto_approve_state: Arc<Mutex<Option<bool>>>,
     pub kind: &'static str,
+    pub mcp_registration: agents::ports::agent::McpRegistration,
     pub sessions: Vec<agents::domain::AgentSessionInfo>,
     pub failing: bool,
+    pub credential_refresh_error: Option<agents::ports::agent::AgentError>,
     pub catalog: agents::domain::AgentCatalog,
     /// Hold catalog reads to exercise callers that must not wait on providers.
     pub catalog_gate: Option<Arc<tokio::sync::Notify>>,
@@ -1399,8 +1401,15 @@ impl FakeAgent {
         Self {
             kind,
             auto_approve_state: Arc::default(),
+            mcp_registration: match kind {
+                "codex" => agents::ports::agent::McpRegistration::HostHelper,
+                "deepseek" | "claude" | "antigravity" | "grok" | "cursor" | "copilot" | "fx"
+                | "qoder" | "pi" => agents::ports::agent::McpRegistration::Startup,
+                _ => agents::ports::agent::McpRegistration::RuntimeToken,
+            },
             sessions: Vec::new(),
             failing: false,
+            credential_refresh_error: None,
             catalog: Default::default(),
             catalog_gate: None,
             session_gate: None,
@@ -1534,6 +1543,10 @@ impl agents::ports::agent::AgentPort for FakeAgent {
         self.mcp.is_some()
     }
 
+    fn mcp_registration(&self) -> agents::ports::agent::McpRegistration {
+        self.mcp_registration
+    }
+
     fn takes_session_instructions(&self) -> bool {
         self.adds_mcp_servers() && !self.no_session_instructions
     }
@@ -1612,7 +1625,7 @@ impl agents::ports::agent::AgentPort for FakeAgent {
         session_id: &'a str,
     ) -> agents::ports::agent::AgentFuture<'a, ()> {
         self.record(&format!("refresh_credentials {session_id}"));
-        Box::pin(async { Ok(()) })
+        Box::pin(async { self.credential_refresh_error.clone().map_or(Ok(()), Err) })
     }
 
     fn add_mcp_server<'a>(
@@ -1995,4 +2008,95 @@ impl agents::ports::agent::AgentPort for FakeAgent {
             }
         })
     }
+}
+
+/// A live run and attempt with a session-scoped MCP credential.
+pub(crate) async fn seat_run_session(
+    state: &crate::AppState,
+    agent: &str,
+    asid: &str,
+) -> crate::mcp::tokens::IssuedToken {
+    use crate::mcp::tokens::TokenBinding;
+    // At startup the gateway tells the run credentials its address.
+    crate::mcp::run_tokens::after_restart(state).await;
+    state
+        .db
+        .call(|c| {
+            c.execute(
+                "INSERT INTO orchestration_runs(id, owner, client_ref, request, created_ms, \
+                 state_json) VALUES('o_r', 'phone', 'o_r', '{}', 0, \
+                 '{\"mao_phase\":\"coding\"}')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let task = crate::tasks::domain::Task {
+        id: crate::tasks::domain::TaskId::new(),
+        kind: crate::tasks::domain::TaskKind::Delegation,
+        goal: "work for the run".into(),
+        cwd: None,
+        binding: crate::tasks::domain::TaskBinding::AgentSession {
+            agent_id: agent.into(),
+            asid: asid.into(),
+        },
+        state: crate::tasks::domain::TaskState::Working,
+        summary: None,
+        exit_code: None,
+        created_by: crate::tasks::domain::TaskPrincipal {
+            kind: crate::tasks::domain::PrincipalKind::Device,
+            id: "phone".into(),
+        },
+        created_ms: 0,
+        updated_ms: 0,
+        seq: 1,
+        parent: None,
+        origin: crate::tasks::domain::TaskOrigin::Mcp,
+        label: None,
+        requester_name: None,
+        session_title: None,
+        mentions: Vec::new(),
+        client_ref: None,
+        requester_server_id: None,
+        reopened_ms: None,
+        reopen_count: 0,
+    };
+    let task = state.tasks.insert_for_test(&task).await;
+    state.tasks.assign_run(&task, "o_r").await.unwrap();
+    // Attempt 1 stands in the attempts ledger.
+    let key = task.0.clone();
+    let attempt_agent = agent.to_owned();
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "INSERT INTO task_attempts(task_id, n, agent, started_ms) \
+                 VALUES(?1, 1, ?2, 1)",
+                rusqlite::params![key, attempt_agent],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let binding = TokenBinding::Run {
+        run_id: "o_r".into(),
+        task_id: task.0.clone(),
+        attempt: 1,
+        role: "bot".into(),
+        agent_id: agent.into(),
+    };
+    let issued = state
+        .mcp_tokens
+        .issue(
+            binding.clone(),
+            format!("{agent} (run session)"),
+            crate::mcp::tokens::NO_EXPIRY,
+        )
+        .await
+        .unwrap();
+    crate::mcp::run_tokens::record(state, asid, &binding, Some(&issued.session.token_id))
+        .await
+        .unwrap();
+    issued
 }

@@ -3162,6 +3162,9 @@ impl AgentPort for CodexDriver {
     fn adds_mcp_servers(&self) -> bool {
         true
     }
+    fn mcp_registration(&self) -> crate::agents::ports::agent::McpRegistration {
+        crate::agents::ports::agent::McpRegistration::HostHelper
+    }
 
     /// It takes MCP servers at runtime but keeps no per-session
     /// instruction, so a task's sentence never waits for one.

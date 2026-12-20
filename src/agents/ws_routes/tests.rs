@@ -604,6 +604,7 @@ fn task_update(seq: u64) -> TaskDomainEvent {
     TaskDomainEvent::Updated {
         task: Box::new(crate::tasks::service::TaskView {
             task_id: "task-1".into(),
+            seq: 1,
             state: crate::tasks::domain::TaskState::Working,
             kind: crate::tasks::domain::TaskKind::Command,
             goal: "make test".into(),
@@ -621,6 +622,7 @@ fn task_update(seq: u64) -> TaskDomainEvent {
             requested_by: None,
             children: Default::default(),
             progress: None,
+            progress_updated_ms: None,
             peer_reachable: None,
             peer_last_seen_ms: None,
             mentions: Vec::new(),

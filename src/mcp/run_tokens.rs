@@ -552,6 +552,8 @@ pub(crate) async fn record(
                     )?;
                 }
                 tx.commit()?;
+                tracing::info!(?token_id, %run_id, %task_id, attempt,
+                    reason = "record_refused", "rejected run credential binding");
                 anyhow::bail!("the run, the attempt or the token cannot be recorded");
             }
             // The session led a run that is over and was never loaded since
@@ -573,7 +575,7 @@ pub(crate) async fn record(
                     release_lead_tasks(&tx, &agent_id, &asid, &before)?;
                 }
             }
-            tx.execute(
+            let revoked = tx.execute(
                 "UPDATE assistant_tokens SET revoked_ms = ?1 WHERE revoked_ms IS NULL \
                  AND id IS NOT ?6 AND id IN (SELECT token_id FROM run_session_credentials \
                    WHERE (agent_id = ?2 AND asid = ?3) OR (task_id = ?4 AND attempt = ?5))",
@@ -588,6 +590,8 @@ pub(crate) async fn record(
                 params![agent_id, asid, run_id, task_id, attempt, role, token_id, now],
             )?;
             tx.commit()?;
+            tracing::info!(%agent_id, %asid, %run_id, %task_id, attempt, ?token_id, revoked,
+                reason = "record_session", "recorded run credential binding");
             Ok(())
         })
         .await
@@ -667,7 +671,7 @@ pub(crate) async fn revoke_attempt(
         .call(move |c| {
             let tx = c.transaction()?;
             let now = now_ms() as i64;
-            tx.execute(
+            let revoked = tx.execute(
                 &format!(
                     "UPDATE assistant_tokens SET revoked_ms = ?1 WHERE {LIVE_RUN_TOKEN} \
                      AND json_extract(binding, '$.task_id') = ?2 \
@@ -695,6 +699,8 @@ pub(crate) async fn revoke_attempt(
                 ],
             )?;
             tx.commit()?;
+            tracing::info!(%task_id, attempt, revoked, reason = "attempt_ended",
+                "revoked run credentials");
             Ok(())
         })
         .await
@@ -726,6 +732,7 @@ pub(crate) async fn revoke_run(state: &AppState, run_id: &str) -> anyhow::Result
                 params![run_id, RELEASED, ENDED],
             )?;
             tx.commit()?;
+            tracing::info!(%run_id, revoked, reason = "run_ended", "revoked run credentials");
             Ok(revoked)
         })
         .await
@@ -739,7 +746,7 @@ pub(crate) async fn session_deleted(state: &AppState, agent_id: &str, asid: &str
         .db
         .call(move |c| {
             let tx = c.transaction()?;
-            tx.execute(
+            let revoked = tx.execute(
                 "UPDATE assistant_tokens SET revoked_ms = ?3 WHERE revoked_ms IS NULL AND id = \
                  (SELECT token_id FROM run_session_credentials WHERE agent_id = ?1 AND asid = ?2)",
                 params![agent, asid, now_ms() as i64],
@@ -749,6 +756,8 @@ pub(crate) async fn session_deleted(state: &AppState, agent_id: &str, asid: &str
                 params![agent, asid],
             )?;
             tx.commit()?;
+            tracing::info!(%agent, %asid, revoked, reason = "session_deleted",
+                "revoked run credentials");
             Ok(())
         })
         .await;
@@ -877,7 +886,7 @@ fn rotate(c: &mut Connection, agent: &str, asid: &str, can_mint: bool) -> anyhow
         rebind_session_tasks(&tx, agent, asid, &shared_owner(agent), &assistant(&binding))?;
     }
     let (token, token_id) = insert_token(&tx, &binding, agent, now)?;
-    if let Some(previous) = previous {
+    if let Some(previous) = &previous {
         tx.execute(
             "UPDATE assistant_tokens SET revoked_ms = ?1 WHERE id = ?2 AND revoked_ms IS NULL",
             params![now, previous],
@@ -888,6 +897,8 @@ fn rotate(c: &mut Connection, agent: &str, asid: &str, can_mint: bool) -> anyhow
         params![agent, asid, token_id],
     )?;
     tx.commit()?;
+    tracing::info!(%agent, %asid, ?binding, %token_id, ?previous,
+        reason = "session_loaded", "rotated run credential");
     Ok(Rotated::Token(token))
 }
 
