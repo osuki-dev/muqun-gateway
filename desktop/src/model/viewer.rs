@@ -132,6 +132,7 @@ pub enum FileKind {
     Video,
     Audio,
     Pdf,
+    Office,
     /// Anything else: metadata and the system app.
     Other,
 }
@@ -139,6 +140,11 @@ pub enum FileKind {
 impl FileKind {
     pub fn reads_text(self) -> bool {
         matches!(self, Self::Text(_) | Self::Markdown)
+    }
+
+    /// Formats whose normal editing/playback experience belongs to the OS handler.
+    pub fn opens_in_system(self) -> bool {
+        matches!(self, Self::Video | Self::Audio | Self::Pdf | Self::Office)
     }
 }
 
@@ -159,6 +165,20 @@ pub fn kind_of(path: &Path, mime: Option<&str>) -> FileKind {
         Some(m) if m.starts_with("video/") => FileKind::Video,
         Some(m) if m.starts_with("audio/") => FileKind::Audio,
         Some("application/pdf") => FileKind::Pdf,
+        Some(m)
+            if matches!(m, "application/msword" | "application/rtf" | "text/rtf")
+                || m.starts_with("application/vnd.openxmlformats-officedocument.")
+                || m.starts_with("application/vnd.oasis.opendocument.")
+                || matches!(
+                    m,
+                    "application/vnd.ms-excel" | "application/vnd.ms-powerpoint"
+                )
+                || m.starts_with("application/vnd.ms-word.")
+                || m.starts_with("application/vnd.ms-excel.")
+                || m.starts_with("application/vnd.ms-powerpoint.") =>
+        {
+            FileKind::Office
+        }
         Some("text/markdown") => FileKind::Markdown,
         Some(m) if m.starts_with("text/") || m == "application/json" => FileKind::Text(None),
         _ => FileKind::Other,
@@ -169,10 +189,13 @@ fn kind_by_extension(name: &str, ext: &str) -> Option<FileKind> {
     let code = |lang| Some(FileKind::Text(Some(lang)));
     match ext {
         "md" | "markdown" | "mdx" => Some(FileKind::Markdown),
-        "png" | "jpg" | "jpeg" | "webp" | "svg" | "svgz" => Some(FileKind::Image),
+        "png" | "jpg" | "jpeg" | "webp" | "svg" | "svgz" | "gif" | "bmp" | "ico" | "tif"
+        | "tiff" | "heic" | "heif" | "avif" => Some(FileKind::Image),
         "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi" => Some(FileKind::Video),
         "mp3" | "wav" | "ogg" | "oga" | "opus" | "flac" | "m4a" | "aac" => Some(FileKind::Audio),
         "pdf" => Some(FileKind::Pdf),
+        "doc" | "docx" | "docm" | "xls" | "xlsx" | "xlsm" | "xlsb" | "ppt" | "pptx" | "pptm"
+        | "odt" | "ods" | "odp" | "rtf" => Some(FileKind::Office),
         "rs" => code("rust"),
         "js" | "mjs" | "cjs" => code("javascript"),
         "jsx" => code("jsx"),

@@ -5,8 +5,8 @@
 //! timeline image or file link, with the session folder it is relative to).
 //! Text and code are shown highlighted with line numbers, Markdown rendered
 //! (with its source a click away), images fit to the window or zoomed. Video,
-//! audio, PDF and anything else get their metadata and "Open with system
-//! app". Every file offers Save as… and Reveal in folder. Escape, the close
+//! audio, PDF and Office documents open with the system default app. Unknown
+//! binary files retain a metadata view. Files offer Save as… and Reveal in folder. Escape, the close
 //! button or a click outside closes it.
 //!
 //! The file is read off the UI thread (`model/viewer.rs`); a file that is not
@@ -104,6 +104,15 @@ impl UiState {
     /// Show `target` from this computer, whichever computer the session
     /// runs on.
     pub(crate) fn open_file_here_at(&mut self, target: FileRef, line: Option<usize>) {
+        self.open_file_here_at_using(target, line, crate::platform::shell::open_path);
+    }
+
+    fn open_file_here_at_using(
+        &mut self,
+        target: FileRef,
+        line: Option<usize>,
+        open_system: impl FnOnce(&Path),
+    ) {
         let path = target.resolve();
         if let Some(folder) = path.as_deref().filter(|path| path.is_dir()) {
             crate::platform::shell::open_folder(folder);
@@ -115,6 +124,12 @@ impl UiState {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| target.display_name());
         let kind = files::kind_of(path.as_deref().unwrap_or(Path::new(&name)), target.mime());
+        if kind.opens_in_system() {
+            if let Some(path) = path.as_deref() {
+                open_system(path);
+                return;
+            }
+        }
         if self.cfg.general.files_in_editor && kind.reads_text() {
             if let Some(path) = path.as_deref() {
                 self.open_editor_file_at(path, line);
@@ -440,11 +455,24 @@ impl UiState {
         path: &str,
         result: Result<crate::hub::RemoteFile, String>,
     ) {
+        self.remote_file_loaded_using(computer, path, result, crate::platform::shell::open_path);
+    }
+
+    fn remote_file_loaded_using(
+        &mut self,
+        computer: &str,
+        path: &str,
+        result: Result<crate::hub::RemoteFile, String>,
+        open_system: impl FnOnce(&Path),
+    ) {
         let Some(v) = self.viewer.as_mut().filter(|v| {
             v.remote_path.as_deref() == Some(path) && v.remote_computer.as_deref() == Some(computer)
         }) else {
             return;
         };
+        if v.kind.opens_in_system() && v.read.is_none() {
+            return;
+        }
         match result {
             Ok(rf) => {
                 v.name = rf.name.clone();
@@ -453,6 +481,19 @@ impl UiState {
                 // Cache remote bytes locally for Save as… and image rendering.
                 let cached = cache_remote_file(&rf.name, &rf.bytes);
                 v.path = cached;
+                if v.kind.opens_in_system() {
+                    let Some(local_path) = v.path.as_deref() else {
+                        v.body = Body::Failed("could not cache remote file".into());
+                        return;
+                    };
+                    v.body = Body::External;
+                    // Consume the explicit open request. Repeated delivery of the same
+                    // response must not launch a second player or document window.
+                    if v.read.take().is_some() {
+                        open_system(local_path);
+                    }
+                    return;
+                }
                 if v.kind == FileKind::Image {
                     v.body = if v.path.is_some() {
                         Body::Image(None)
@@ -617,6 +658,7 @@ fn kind_label(kind: FileKind, language: Language) -> String {
         FileKind::Video => tr(language, "Video"),
         FileKind::Audio => tr(language, "Audio"),
         FileKind::Pdf => "PDF".into(),
+        FileKind::Office => tr(language, "File"),
         FileKind::Other => tr(language, "File"),
     }
 }
@@ -646,7 +688,7 @@ fn lang_label(lang: &str) -> &str {
 fn kind_glyph(kind: FileKind) -> &'static rune::Icon {
     match kind {
         FileKind::Text(Some(_)) => &SOURCE_FILE,
-        FileKind::Text(None) | FileKind::Markdown | FileKind::Pdf => &DOCUMENT,
+        FileKind::Text(None) | FileKind::Markdown | FileKind::Pdf | FileKind::Office => &DOCUMENT,
         FileKind::Image => &PHOTO_FILE,
         FileKind::Video => &VIDEO,
         FileKind::Audio => &AUDIO,
@@ -1446,6 +1488,75 @@ fn notice(k: &Kit, title: String, detail: String) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_and_documents_open_directly_but_images_stay_in_the_viewer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        for name in [
+            "clip.mp4",
+            "voice.mp3",
+            "report.pdf",
+            "report.docx",
+            "sheet.xlsx",
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"file contents").unwrap();
+            let mut opened = None;
+            s.open_file_here_at_using(FileRef::Path(path.clone()), None, |p| {
+                opened = Some(p.to_owned());
+            });
+            assert_eq!(opened, Some(path.canonicalize().unwrap()));
+            assert!(s.viewer.is_none());
+            assert!(s.tile_of_plugin("files").is_none());
+        }
+        let image = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/icons/app-icon.png");
+        s.open_file_here_at_using(FileRef::Path(image), None, |_| {
+            panic!("images must stay in the built-in viewer");
+        });
+        assert!(matches!(
+            s.viewer.as_ref().map(|v| &v.body),
+            Some(Body::Image(_))
+        ));
+    }
+
+    #[test]
+    fn remote_document_opens_a_local_copy_once_after_its_download() {
+        let (tx, _) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        let path = "/remote/work/report.docx";
+        s.open_computer_file("mini", path);
+        let file = || crate::hub::RemoteFile {
+            name: "report.docx".into(),
+            mime: None,
+            size: Some(7),
+            bytes: b"content".to_vec(),
+        };
+        s.remote_file_loaded_using("another-computer", path, Ok(file()), |_| {
+            panic!("a different computer must not satisfy the pending open");
+        });
+        assert!(matches!(
+            s.viewer.as_ref().map(|v| &v.body),
+            Some(Body::Loading)
+        ));
+        s.remote_file_loaded_using("mini", path, Err("temporarily offline".into()), |_| {
+            panic!("failed downloads must not open anything");
+        });
+        assert!(s.viewer.as_ref().unwrap().read.is_some());
+        let mut opened = None;
+        s.remote_file_loaded_using("mini", path, Ok(file()), |local| {
+            assert_ne!(local, Path::new(path));
+            assert_eq!(std::fs::read(local).unwrap(), b"content");
+            opened = Some(local.to_owned());
+        });
+        let opened = opened.expect("downloaded document opened locally");
+        s.remote_file_loaded_using("mini", path, Ok(file()), |_| {
+            panic!("a duplicate response must not open the file again");
+        });
+        assert_eq!(s.viewer.as_ref().unwrap().path.as_ref(), Some(&opened));
+        std::fs::remove_file(opened).unwrap();
+    }
 
     #[test]
     fn configured_neovim_opens_directly_without_a_preview_window() {
