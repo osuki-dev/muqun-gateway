@@ -1390,6 +1390,8 @@ pub(crate) struct FakeMcp {
     pub refuse: bool,
     /// How many registrations it took.
     pub added: usize,
+    /// The config of the latest registration.
+    pub last_config: Option<serde_json::Value>,
 }
 
 impl FakeAgent {
@@ -1618,6 +1620,7 @@ impl agents::ports::agent::AgentPort for FakeAgent {
                 } else {
                     mcp.connected = true;
                     mcp.added += 1;
+                    mcp.last_config = Some(_config.clone());
                     Ok(())
                 }
             }

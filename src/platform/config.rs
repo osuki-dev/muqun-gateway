@@ -250,6 +250,12 @@ pub(crate) struct McpConfig {
     /// from a written Gateway config while on.
     #[serde(default = "mcp_enabled_default", skip_serializing_if = "is_true")]
     pub(crate) inject_into_agents: bool,
+    /// Register the `muqun` server for started OpenCode sessions with
+    /// OpenCode Code Mode enabled. Off by default: with Code Mode on,
+    /// `tasks.complete` is only a catalog entry inside `execute`, and task
+    /// completion reliability must be measured before changing the default.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) opencode_codemode: bool,
     /// Upstream MCP servers proxied through Muqun's unified MCP Hub.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) upstreams: Vec<UpstreamMcpConfig>,
@@ -264,6 +270,7 @@ impl Default for McpConfig {
         Self {
             enabled: true,
             inject_into_agents: true,
+            opencode_codemode: false,
             upstreams: Vec::new(),
         }
     }

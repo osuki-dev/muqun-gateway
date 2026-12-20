@@ -667,7 +667,7 @@ fn execute_row(cx: &Tcx, i: usize, c: &tv::ExecuteCall) -> El {
         None => k.c.warning.icon,
         Some(true) => k.c.success.icon,
     };
-    row()
+    let mut row = row()
         .key(format!("call{i}"))
         .w_full()
         .gap(8.0)
@@ -681,15 +681,32 @@ fn execute_row(cx: &Tcx, i: usize, c: &tv::ExecuteCall) -> El {
                 } else {
                     k.c.text_base
                 }),
-        )
-        .child(
-            text(c.input.clone())
-                .font(k.ty.mono)
-                .color(k.c.text_faint)
-                .single_line()
-                .truncate()
-                .shrink(),
-        )
+        );
+    match c.ok {
+        Some(false) => {
+            row = row.child(
+                text(cx.t("Failed").to_string())
+                    .font(k.ty.small)
+                    .color(k.c.danger.fg),
+            );
+        }
+        None => {
+            row = row.child(
+                text(cx.t("Running…").to_string())
+                    .font(k.ty.small)
+                    .color(k.c.warning.fg),
+            );
+        }
+        Some(true) => {}
+    }
+    row.child(
+        text(c.input.clone())
+            .font(k.ty.mono)
+            .color(k.c.text_faint)
+            .single_line()
+            .truncate()
+            .shrink(),
+    )
 }
 
 /// App `subagentPresentation` and its inline body.

@@ -9,8 +9,8 @@ use std::time::Duration;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, CancelTaskParams, ContentBlock, DetailedTask, GetSkillRequestParams,
-    GetSkillResult, GetTaskParams, GetTaskResult, Implementation, JsonObject, ListResourcesResult,
+    CallToolResult, CancelTaskParams, DetailedTask, GetSkillRequestParams, GetSkillResult,
+    GetTaskParams, GetTaskResult, Implementation, JsonObject, ListResourcesResult,
     ListSkillsResult, PaginatedRequestParams, ReadResourceDirectoryRequestParams,
     ReadResourceDirectoryResult, ReadResourceRequestParams, ReadResourceResponse,
     ServerCapabilities, ServerConfig, Task as McpTask, TaskPayload, TaskStatus,
@@ -61,14 +61,12 @@ pub(crate) fn ok(mut value: Value) -> CallToolResult {
         tracing::warn!("an MCP result of {} bytes did not fit", text.len());
         return fail("internal", "The call failed.");
     }
-    CallToolResult::success(vec![ContentBlock::text(text)])
+    CallToolResult::structured(value)
 }
 
-/// An error result: `{error: <code>, message}`.
+/// An error result: `{error: <code>, message}`, also as structured content.
 pub(crate) fn fail(code: &str, message: &str) -> CallToolResult {
-    CallToolResult::error(vec![ContentBlock::text(
-        json!({ "error": code, "message": message }).to_string(),
-    )])
+    CallToolResult::structured_error(json!({ "error": code, "message": message }))
 }
 
 /// Bring `value` within [`CLIP_BUDGET`] bytes of JSON: first drop tail items
@@ -1441,7 +1439,8 @@ impl MuqunMcp {
 
     #[tool(
         name = "fleet.list",
-        description = "List this computer and linked computers with OS, reachability, and load."
+        description = "List this computer and linked computers with OS, reachability, and load.",
+        annotations(title = "List computers", read_only_hint = true)
     )]
     async fn fleet_list(&self) -> Result<CallToolResult, ErrorData> {
         let machines = self.state.fleet.list(&self.state).await;
@@ -1450,7 +1449,12 @@ impl MuqunMcp {
 
     #[tool(
         name = "fleet.describe",
-        description = "Inspect a computer's agents, models, live quota health, toolchains, and peers (omit machine for self + peer summaries)."
+        description = "Inspect a computer's agents, models, live quota health, toolchains, and peers (omit machine for self + peer summaries).",
+        annotations(
+            title = "Describe computer",
+            read_only_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn fleet_describe(
         &self,
@@ -1488,7 +1492,8 @@ impl MuqunMcp {
 
     #[tool(
         name = "files.present",
-        description = "Present a file on this computer or a linked machine for preview/download in Muqun Desktop/App."
+        description = "Present a file on this computer or a linked machine for preview/download in Muqun Desktop/App.",
+        annotations(title = "Present file", read_only_hint = true, open_world_hint = false)
     )]
     async fn present_file(
         &self,
@@ -1537,7 +1542,14 @@ impl MuqunMcp {
 
     #[tool(
         name = "files.transfer",
-        description = "Transfer a file between this computer and a linked machine over Muqun's encrypted peer transport with chunked resumable upload/download and SHA-256 verification (no SSH required)."
+        description = "Transfer a file between this computer and a linked machine over Muqun's encrypted peer transport with chunked resumable upload/download and SHA-256 verification (no SSH required).",
+        annotations(
+            title = "Transfer file",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     async fn files_transfer(
         &self,
@@ -1595,7 +1607,14 @@ impl MuqunMcp {
 
     #[tool(
         name = "git.sync",
-        description = "Sync Git commits (via incremental git bundle) and optional uncommitted diffs between this computer and a linked machine over Muqun's encrypted peer transport (no SSH required)."
+        description = "Sync Git commits (via incremental git bundle) and optional uncommitted diffs between this computer and a linked machine over Muqun's encrypted peer transport (no SSH required).",
+        annotations(
+            title = "Sync Git",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     async fn git_sync(
         &self,
@@ -1653,7 +1672,14 @@ impl MuqunMcp {
 
     #[tool(
         name = "exec.run",
-        description = "Run a shell command in a Terminal on this computer or a linked one. Returns its exit code and output within timeout_s (<=45s), else a task_id while it keeps running. Use it, with name and ready, for anything that must keep running (dev server, watcher, daemon, long build): a Terminal survives a Muqun Gateway restart, while what you start in the background with your own shell tool is stopped then. Prefer this over SSH or tasks.delegate for commands and scripts."
+        description = "Run a shell command in a Terminal on this computer or a linked one. Returns its exit code and output within timeout_s (<=45s), else a task_id while it keeps running. Use it, with name and ready, for anything that must keep running (dev server, watcher, daemon, long build): a Terminal survives a Muqun Gateway restart, while what you start in the background with your own shell tool is stopped then. Prefer this over SSH or tasks.delegate for commands and scripts.",
+        annotations(
+            title = "Run command",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     async fn exec_run(
         &self,
@@ -1685,16 +1711,13 @@ impl MuqunMcp {
             {
                 Ok(found) => {
                     if let Some(running) = found.first().filter(|task| !task.state.is_terminal()) {
-                        return Ok(CallToolResult::error(vec![ContentBlock::text(
-                            json!({
-                                "error": "name_in_use",
-                                "message": format!(
-                                    "A command named {name} is still running. Read its output with tasks.wait(name), or stop it with tasks.cancel(name) before starting it again."
-                                ),
-                                "task_id": running.id.0,
-                            })
-                            .to_string(),
-                        )]));
+                        return Ok(CallToolResult::structured_error(json!({
+                            "error": "name_in_use",
+                            "message": format!(
+                                "A command named {name} is still running. Read its output with tasks.wait(name), or stop it with tasks.cancel(name) before starting it again."
+                            ),
+                            "task_id": running.id.0,
+                        })));
                     }
                 }
                 Err(error) => return Ok(task_error(TaskError::from(error))),
@@ -1834,7 +1857,14 @@ impl MuqunMcp {
 
     #[tool(
         name = "tasks.delegate",
-        description = "Delegate a goal to a coding agent session on this computer or a linked machine (supports reuse_task_id for warm local sessions and barrier_group for coalesced parallel results). Returns task_id; end your turn for long jobs. A session on a linked computer can only read and complete its own task there: it cannot run commands or hand work on through Muqun."
+        description = "Delegate a goal to a coding agent session on this computer or a linked machine (supports reuse_task_id for warm local sessions and barrier_group for coalesced parallel results). Returns task_id; end your turn for long jobs. A session on a linked computer can only read and complete its own task there: it cannot run commands or hand work on through Muqun.",
+        annotations(
+            title = "Delegate task",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     async fn tasks_delegate(
         &self,
@@ -2165,7 +2195,14 @@ impl MuqunMcp {
 
     #[tool(
         name = "tasks.send",
-        description = "Send a message directly to a delegated Bot session by task_id (mid-turn steering update while it is working, or review rework / follow-up instructions to resume its warm session without losing context). Works across local and linked computers."
+        description = "Send a message directly to a delegated Bot session by task_id (mid-turn steering update while it is working, or review rework / follow-up instructions to resume its warm session without losing context). Works across local and linked computers.",
+        annotations(
+            title = "Send to task",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     async fn tasks_send(
         &self,
@@ -2224,7 +2261,12 @@ impl MuqunMcp {
 
     #[tool(
         name = "tasks.wait",
-        description = "Wait <=45s for one task_id (or a named exec.run command: name) or parallel task_ids (up to 16, wait_for: \"all\"|\"any\") to settle; returns compact redacted summary, key_errors and a command's latest output (stdout_tail). For long jobs, end your turn instead of polling."
+        description = "Wait <=45s for one task_id (or a named exec.run command: name) or parallel task_ids (up to 16, wait_for: \"all\"|\"any\") to settle; returns compact redacted summary, key_errors and a command's latest output (stdout_tail). For long jobs, end your turn instead of polling.",
+        annotations(
+            title = "Wait for task",
+            read_only_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn tasks_wait(
         &self,
@@ -2395,7 +2437,8 @@ impl MuqunMcp {
 
     #[tool(
         name = "tasks.read",
-        description = "Read a task's summary or timeline. Reuse its cursor on later reads to avoid repeating unchanged content. For several tasks use one tasks.wait(task_ids: [...]) first; read details only when needed, not each task repeatedly. Omit task_id to check your own active task; what: \"commands\" lists your named exec.run commands."
+        description = "Read a task's summary or timeline. Reuse its cursor on later reads to avoid repeating unchanged content. For several tasks use one tasks.wait(task_ids: [...]) first; read details only when needed, not each task repeatedly. Omit task_id to check your own active task; what: \"commands\" lists your named exec.run commands.",
+        annotations(title = "Read task", read_only_hint = true, open_world_hint = false)
     )]
     async fn tasks_read(
         &self,
@@ -2505,7 +2548,14 @@ impl MuqunMcp {
 
     #[tool(
         name = "tasks.complete",
-        description = "Report your active Muqun task finished (outcome \"done\") or blocked on the user (\"blocked\") with a one-line summary; add result (files changed, verification run, open issues, a review verdict) when you have one, and with \"blocked\" the question you need answered. If task_not_found is returned, report a missing task binding to the Lead instead of retrying or looking for credentials."
+        description = "Report your active Muqun task finished (outcome \"done\") or blocked on the user (\"blocked\") with a one-line summary; add result (files changed, verification run, open issues, a review verdict) when you have one, and with \"blocked\" the question you need answered. If task_not_found is returned, report a missing task binding to the Lead instead of retrying or looking for credentials.",
+        annotations(
+            title = "Complete task",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     async fn tasks_complete(
         &self,
@@ -2545,7 +2595,14 @@ impl MuqunMcp {
 
     #[tool(
         name = "tasks.cancel",
-        description = "Interrupt a task you created, by task_id or (a command started with exec.run name) by name. A command gets Ctrl-C."
+        description = "Interrupt a task you created, by task_id or (a command started with exec.run name) by name. A command gets Ctrl-C.",
+        annotations(
+            title = "Cancel task",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     async fn tasks_cancel(
         &self,
@@ -2581,7 +2638,8 @@ impl MuqunMcp {
 
     #[tool(
         name = "skills.read",
-        description = "List or read Muqun orchestration playbooks on demand (fallback for clients without MCP Skills/Resources)."
+        description = "List or read Muqun orchestration playbooks on demand (fallback for clients without MCP Skills/Resources).",
+        annotations(title = "Read skill", read_only_hint = true, open_world_hint = false)
     )]
     async fn skills_read(
         &self,
@@ -2646,7 +2704,12 @@ impl MuqunMcp {
 
     #[tool(
         name = "hub.search_tools",
-        description = "Search external MCP tools registered in Muqun's unified MCP Hub. Returns compact summaries by default; pass detail=\"schema\" to inspect inputSchema before calling hub.call_tool."
+        description = "Search external MCP tools registered in Muqun's unified MCP Hub. Returns compact summaries by default; pass detail=\"schema\" to inspect inputSchema before calling hub.call_tool.",
+        annotations(
+            title = "Search hub tools",
+            read_only_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn hub_search_tools(
         &self,
@@ -2674,7 +2737,14 @@ impl MuqunMcp {
 
     #[tool(
         name = "hub.call_tool",
-        description = "Call a tool on an external MCP server registered in Muqun's unified MCP Hub (discover server/tool names via hub.search_tools first). Subject to scope isolation and secret redaction."
+        description = "Call a tool on an external MCP server registered in Muqun's unified MCP Hub (discover server/tool names via hub.search_tools first). Subject to scope isolation and secret redaction. Returns the upstream text under text, structuredContent when present, and only non-text blocks under content.",
+        annotations(
+            title = "Call hub tool",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     async fn hub_call_tool(
         &self,
@@ -2697,7 +2767,7 @@ impl MuqunMcp {
             .call_tool(caller, server, tool, args.arguments.unwrap_or_else(|| json!({})))
             .await
         {
-            Ok(result) => Ok(ok(result)),
+            Ok(result) => Ok(ok(super::hub::present_call_result(&result))),
             Err(super::hub::HubCallError::NotFound(id)) => Ok(fail(
                 "upstream_not_found",
                 &format!("No upstream MCP server '{id}' is registered. Call hub.search_tools to list available servers."),
@@ -3912,6 +3982,19 @@ mod tests {
         assert!(body["stdout_tail"].as_str().unwrap().ends_with("yend"));
         let (_, _, small) = answer(Ok(ok(json!({ "a": 1 }))));
         assert_eq!(small, json!({ "a": 1 }));
+    }
+
+    #[test]
+    fn tool_results_carry_structured_content() {
+        let success = serde_json::to_value(ok(json!({ "a": 1 }))).unwrap();
+        assert_eq!(success["structuredContent"], json!({ "a": 1 }));
+        assert_eq!(success["isError"], false);
+        let error = serde_json::to_value(fail("bad", "no")).unwrap();
+        assert_eq!(error["isError"], true);
+        assert_eq!(
+            error["structuredContent"],
+            json!({ "error": "bad", "message": "no" })
+        );
     }
 
     #[test]
