@@ -1,5 +1,7 @@
 # Gateway preview
 
+- Desktop grouped Bot rows use their computer's live session status instead of the cached descendant status. Working indicators now follow start/stop events without reopening the group; parent/child grouping is preserved. No Gateway protocol or App update is required for this display fix.
+
 - Resumable uploads no longer have a fixed 1 GiB file limit. Admission uses available filesystem storage after reserving unfinished transfers; discovery reports that capacity for every supported file type. Disk-full writes retain the last acknowledged offset and report insufficient storage. Chunk sizes and concurrent requests remain bounded. Existing Apps keep their upload endpoints; restart Gateway to apply the new policy.
 
 - Desktop queued-message chips fit short content and truncate only at the available width. Full text remains available on hover and in the editor, and edit/cancel actions stay beside the message. Delivery labels distinguish queued, sending-next and sent states without changing message delivery.
