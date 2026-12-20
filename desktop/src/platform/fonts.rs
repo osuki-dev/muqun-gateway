@@ -1,11 +1,19 @@
 //! Where each OS keeps the fonts the UI asks for by family.
 //!
 //! The only place font paths (and the `cfg(target_os)` that picks them) are
-//! allowed to live (architecture §10). Bundling a subset is a later task; a
-//! missing file only costs the fallback chain's choice of face.
+//! allowed to live (architecture §10). Terminal icon glyphs are bundled so
+//! remote viewers do not depend on their OS having a patched Nerd Font.
 
 // `candidates` stays for a bundled subset later; the slots resolve by name.
 #![allow(dead_code)]
+
+/// Symbols-only fallback, applied by Rune only to private-use glyphs. Keeping
+/// it out of `AppSpec::fonts` preserves the built-in UI fonts and punctuation.
+pub fn terminal_icons() -> &'static [&'static [u8]] {
+    &[include_bytes!(
+        "../../assets/fonts/nerd-symbols/SymbolsNerdFontMono-Regular.ttf"
+    )]
+}
 
 /// The families the app draws with (`ui/text.rs` names them).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +83,64 @@ pub fn families() -> (&'static str, &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_icons_render_without_installed_fonts_and_preserve_text() {
+        use rune::text::{FontConfig, PositionedItem, TextSystem};
+
+        let config = || {
+            FontConfig::new()
+                .families(family(FontRole::Ui), family(FontRole::Mono))
+                .system_fonts(false)
+        };
+        let mut text = TextSystem::with_config(config().lazy_pua_fonts(terminal_icons()));
+        let mut baseline = TextSystem::with_config(config());
+        let mono = rune::TextStyle::new(13.0, 400.0).mono();
+        let plain = "ry 0123456789 (main) -> file.rs";
+        let before = text.layout_rich(plain, &[], mono, 1.0, None).width();
+        // LazyGit v0.67's Nerd Font v3 commit, branch, merge, worktree, stash
+        // and GitHub icons cover both BMP and supplementary private-use planes.
+        for ch in [
+            '\u{f0718}',
+            '\u{f062c}',
+            '\u{f062d}',
+            '\u{f0339}',
+            '\u{f01c}',
+            '\u{e709}',
+        ] {
+            let sample = ch.to_string();
+            for weight in [400.0, 700.0] {
+                let style = rune::TextStyle::new(13.0, weight).mono();
+                let layout = text.layout_rich(&sample, &[], style, 1.0, None);
+                let mut glyphs = 0;
+                for line in layout.lines() {
+                    for item in line.items() {
+                        if let PositionedItem::GlyphRun(run) = item {
+                            for glyph in run.glyphs() {
+                                assert_ne!(glyph.id, 0, "missing icon U+{:X}", ch as u32);
+                                glyphs += 1;
+                            }
+                        }
+                    }
+                }
+                assert_eq!(glyphs, 1, "icon must shape as one glyph");
+                let mut quads = Vec::new();
+                text.glyphs(&sample, style, 1.0, [0.0, 0.0], &mut quads);
+                assert!(!quads.is_empty(), "icon must rasterize");
+            }
+        }
+        let after = text.layout_rich(plain, &[], mono, 1.0, None).width();
+        assert_eq!(
+            before, after,
+            "loading icons must not change terminal text width"
+        );
+        let sans = rune::TextStyle::new(13.0, 400.0);
+        assert_eq!(
+            text.layout_rich(plain, &[], sans, 1.0, None).width(),
+            baseline.layout_rich(plain, &[], sans, 1.0, None).width(),
+            "UI punctuation must keep the original face"
+        );
+    }
 
     #[test]
     fn mono_family_resolves_monospace_advance() {

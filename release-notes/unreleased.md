@@ -1,5 +1,7 @@
 # Gateway preview
 
+- Desktop bundles the Nerd Fonts symbols-only face for terminal icons, including LazyGit's commit, branch and worktree glyphs. Icons load on demand without requiring fonts on each viewing computer. Theme colors and normal text fonts are unchanged. Restart Desktop to load the bundled font; no Gateway restart or App update is needed.
+
 - Desktop grouped Bot rows use their computer's live session status instead of the cached descendant status. Working indicators now follow start/stop events without reopening the group; parent/child grouping is preserved. No Gateway protocol or App update is required for this display fix.
 
 - Resumable uploads no longer have a fixed 1 GiB file limit. Admission uses available filesystem storage after reserving unfinished transfers; discovery reports that capacity for every supported file type. Disk-full writes retain the last acknowledged offset and report insufficient storage. Chunk sizes and concurrent requests remain bounded. Existing Apps keep their upload endpoints; restart Gateway to apply the new policy.

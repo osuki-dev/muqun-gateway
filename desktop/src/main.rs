@@ -146,6 +146,7 @@ fn main() -> anyhow::Result<()> {
             ui::view,
         )
     })
+    .lazy_pua_fonts(platform::fonts::terminal_icons())
     .window_options(rune::WindowOptions::default().transparent(platform::see_through_window()))
     .max_native_materials(16)
     .compositor(ui::fx::Fx::default())
