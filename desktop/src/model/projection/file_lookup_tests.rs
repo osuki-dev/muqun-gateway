@@ -350,9 +350,12 @@ async fn a_bare_path_missing_here_opens_on_the_one_computer_that_has_it() {
 
 #[tokio::test]
 async fn a_path_on_two_computers_is_offered_to_choose_from_with_the_sessions_own_first() {
-    let path = "/Users/okk/report.pdf";
-    let mini = fake_computer("mini-id", true, &[(path, b"%PDF mini".to_vec())]).await;
-    let studio = fake_computer("studio-id", true, &[(path, b"%PDF studio".to_vec())]).await;
+    // Exercise computer selection with an internal preview. External-document
+    // routing is covered with an injected opener in viewer tests; a real OS
+    // launch here would disturb the desktop running the test suite.
+    let path = "/Users/okk/report.png";
+    let mini = fake_computer("mini-id", true, &[(path, png())]).await;
+    let studio = fake_computer("studio-id", true, &[(path, png())]).await;
     // The session ran a command on studio last, so studio is asked first
     // though mini sorts first by name.
     let (mut ui, core, mut rx) = desktop(

@@ -1503,6 +1503,8 @@ mod tests {
         ] {
             let path = dir.path().join(name);
             std::fs::write(&path, b"file contents").unwrap();
+            s.cfg.general.files_in_editor = true;
+            s.cfg.general.editor = crate::platform::editors::Editor::Neovim;
             let mut opened = None;
             s.open_file_here_at_using(FileRef::Path(path.clone()), None, |p| {
                 opened = Some(p.to_owned());
@@ -1510,6 +1512,7 @@ mod tests {
             assert_eq!(opened, Some(path.canonicalize().unwrap()));
             assert!(s.viewer.is_none());
             assert!(s.tile_of_plugin("files").is_none());
+            assert!(!s.term.open, "documents must not start the code editor");
         }
         let image = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/icons/app-icon.png");
         s.open_file_here_at_using(FileRef::Path(image), None, |_| {
@@ -1525,10 +1528,12 @@ mod tests {
     fn remote_document_opens_a_local_copy_once_after_its_download() {
         let (tx, _) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
-        let path = "/remote/work/report.docx";
+        s.cfg.general.files_in_editor = true;
+        s.cfg.general.editor = crate::platform::editors::Editor::Neovim;
+        let path = "/remote/work/report.pdf";
         s.open_computer_file("mini", path);
         let file = || crate::hub::RemoteFile {
-            name: "report.docx".into(),
+            name: "report.pdf".into(),
             mime: None,
             size: Some(7),
             bytes: b"content".to_vec(),
@@ -1555,6 +1560,7 @@ mod tests {
             panic!("a duplicate response must not open the file again");
         });
         assert_eq!(s.viewer.as_ref().unwrap().path.as_ref(), Some(&opened));
+        assert!(!s.term.open, "remote PDFs must not start the code editor");
         std::fs::remove_file(opened).unwrap();
     }
 
