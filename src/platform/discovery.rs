@@ -569,7 +569,8 @@ pub(crate) async fn build_discovery(state: &AppState, _sealed: bool, authenticat
             // /api/uploads/chunked`. The fields above are unchanged.
             "chunked": {
                 "chunkBytes": crate::platform::chunked_uploads::CHUNK_BYTES,
-                "maxBytes": crate::platform::uploads::MAX_UPLOAD_BYTES,
+                "resumable": true,
+                "maxBytes": crate::platform::chunked_uploads::MAX_CHUNKED_FILE_BYTES,
                 "maxVideoBytes": crate::platform::chunked_uploads::MAX_CHUNKED_VIDEO_BYTES,
                 "maxConcurrentPerDevice": crate::platform::chunked_uploads::MAX_CHUNKED_PER_DEVICE,
             },

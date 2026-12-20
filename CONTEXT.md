@@ -304,6 +304,12 @@ identifier remains only for migration compatibility.
     automatic update polling, downgrades or history database.
   - `metadata.rs`: capabilities, health metadata, and session liveness ordering.
   - `uploads.rs`, `assets.rs`: phone uploads and the workspace asset index.
+    Upload admission owns file-type and size policy. Chunked files share a 1 GiB
+    ceiling; `uploads.chunked.resumable` enables device-owned checkpoint reads.
+    Private checkpoints survive Gateway restarts for 30 minutes of inactivity.
+    Agent delivery validates uploaded paths and regular files uniformly; protocol
+    inline budgets may select a file reference but must not reject an accepted
+    large upload solely because of a provider-specific file-size limit.
     `video.rs` shares bounded content-based container recognition across upload
     acceptance, authenticated readback, and workspace/session metadata. Container
     recognition does not promise device codec support; filenames and client MIME

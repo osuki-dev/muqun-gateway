@@ -79,29 +79,11 @@ pub(crate) fn upload_parts(
     let mut content = vec![json!({"type":"text","text":transcript})];
     let mut files = Vec::with_capacity(paths.len());
     for path in &paths {
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
-        let mut file = options
-            .open(path)
-            .map_err(|_| invalid("upload is unreadable"))?;
-        let metadata = file
-            .metadata()
-            .map_err(|_| invalid("upload is unreadable"))?;
-        if !metadata.is_file()
-            || metadata.len() == 0
-            || metadata.len() > crate::platform::uploads::MAX_VIDEO_UPLOAD_BYTES as u64
-        {
-            return Err(invalid(
-                "ACP uploads must be bounded nonempty regular files",
-            ));
-        }
-        let length = metadata.len() as usize;
-        // Read a bounded head first so large videos / binary files never allocate 64 MiB.
+        let (mut file, length) =
+            crate::agents::use_cases::prompt_service::open_attachment(Path::new(path))?;
+        let length =
+            usize::try_from(length).map_err(|_| invalid("upload length exceeds address space"))?;
+        // Read only a bounded head; large files stay references, not RPC bodies.
         let head_cap = length.min(HEAD_SNIFF_BYTES);
         let mut head = Vec::with_capacity(head_cap);
         (&mut file)
@@ -535,7 +517,7 @@ mod tests {
         assert_eq!(note_prompt.files.len(), 1);
         assert!(prompt_budget(&note_prompt.content).is_ok());
 
-        // Files above MAX_VIDEO_UPLOAD_BYTES (64 MiB) and non-upload outside paths stay strictly rejected.
+        // A file accepted by chunked upload must not hit a second 64 MiB delivery cap.
         let huge = root.0.join("too-big.mp4");
         std::fs::write(&huge, b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00").unwrap();
         std::fs::OpenOptions::new()
@@ -544,7 +526,10 @@ mod tests {
             .unwrap()
             .set_len(crate::platform::uploads::MAX_VIDEO_UPLOAD_BYTES as u64 + 1)
             .unwrap();
-        assert!(upload_parts("", &[huge.to_string_lossy().into_owned()], &root.0, caps()).is_err());
+        let prepared =
+            upload_parts("", &[huge.to_string_lossy().into_owned()], &root.0, caps()).unwrap();
+        assert_eq!(prepared.content.len(), 1);
+        assert!(prepared.transcript.contains(huge.to_str().unwrap()));
     }
     #[test]
     fn discovered_commands_are_exact_and_repeated_names_listed_once() {

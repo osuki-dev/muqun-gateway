@@ -4,6 +4,27 @@ use std::sync::Arc;
 use crate::agents::domain::AgentSessionId;
 use crate::agents::ports::agent::{append_attachment_paths, AgentError, AgentPort, AttachmentMode};
 
+/// Delivery checks ownership and file readiness, not a second provider-specific
+/// upload limit. Upload admission owns type/size policy; adapters bound only
+/// bytes they inline into their native protocol.
+pub(crate) fn open_attachment(path: &Path) -> Result<(std::fs::File, u64), AgentError> {
+    let invalid =
+        || AgentError::InvalidRequest("upload must be a readable nonempty regular file".into());
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|_| invalid())?;
+    let metadata = file.metadata().map_err(|_| invalid())?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err(invalid());
+    }
+    Ok((file, metadata.len()))
+}
+
 pub struct PromptService {
     agent: Arc<dyn AgentPort>,
     pub(crate) permissions: Arc<crate::agents::permission_policy::PermissionPolicy>,
@@ -104,6 +125,11 @@ pub(crate) fn checked_attachments(
     attachments: &[String],
     uploads: &Path,
 ) -> Result<Vec<String>, AgentError> {
+    if attachments.len() > 16 {
+        return Err(AgentError::InvalidRequest(
+            "at most 16 uploads are allowed".into(),
+        ));
+    }
     let refuse = |path: &str| {
         AgentError::InvalidRequest(format!(
             "attachment is not a file uploaded to this gateway: {path}"
@@ -133,9 +159,10 @@ pub(crate) fn checked_attachments(
                 root = Some(uploads.canonicalize().map_err(|_| refuse(raw))?);
             }
             let resolved = path.canonicalize().map_err(|_| refuse(raw))?;
-            if root.as_ref().is_none_or(|root| !resolved.starts_with(root)) || !resolved.is_file() {
+            if root.as_ref().is_none_or(|root| !resolved.starts_with(root)) {
                 return Err(refuse(raw));
             }
+            open_attachment(&resolved)?;
             Ok(resolved.to_string_lossy().into_owned())
         })
         .collect()

@@ -279,15 +279,23 @@ mod tests {
             .unwrap()
             .set_len(crate::platform::uploads::MAX_VIDEO_UPLOAD_BYTES as u64 + 1)
             .unwrap();
-        assert!(upload_parts(
+        let prepared = upload_parts(
             "prompt",
             &[
                 image.to_string_lossy().into_owned(),
-                oversize.to_string_lossy().into_owned()
+                oversize.to_string_lossy().into_owned(),
             ],
             &uploads,
-            caps
+            caps,
         )
-        .is_err());
+        .unwrap();
+        let cmd = PiPrompt::from_parts(prepared)
+            .command("prompt", None)
+            .unwrap();
+        assert_eq!(cmd["images"].as_array().unwrap().len(), 1);
+        assert!(cmd["message"]
+            .as_str()
+            .unwrap()
+            .contains(oversize.to_str().unwrap()));
     }
 }
