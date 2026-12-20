@@ -1576,24 +1576,25 @@ fn queued_chip(
     let open = parked.is_none() && s.menu == Some(OpenMenu::Queued(id.clone()));
     let language = s.cfg.general.language;
     let label = format!(
-        "{} {}",
+        "{} · {}",
         if item.steer {
-            tr_ref(language, "Steer:")
+            tr_ref(language, "Sending next")
         } else {
-            tr_ref(language, "Queued:")
+            tr_ref(language, "Queued")
         },
-        super::timeline::clip(&item.text, 32)
+        item.text.split_whitespace().collect::<Vec<_>>().join(" ")
     );
     let mut menu = Menu::new(format!("queued-{id}"))
         .placement(rune_kit::Placement::TopStart)
         .trigger(
             Button::new(label.clone())
                 .label_with(move |font, ink| {
-                    row().grow(1.0).w_full().min_w(0.0).center_y().child(
+                    row().shrink().min_w(0.0).center_y().child(
                         text(label.clone())
                             .font(font)
                             .color(ink)
                             .truncate()
+                            .shrink()
                             .min_w(0.0),
                     )
                 })
@@ -1613,7 +1614,9 @@ fn queued_chip(
                 .key(format!("queued-pill-{id}"))
                 .h(QUEUED_CHIP_H - 2.0)
                 .min_w(0.0)
-                .w_full(),
+                .max_w_full()
+                .shrink()
+                .help(item.text.clone()),
         )
         .open(open)
         .min_width(160.0)
@@ -1636,7 +1639,8 @@ fn queued_chip(
     let chip_row = row()
         .key(format!("queued-row-{id}"))
         .matched(format!("queued-row-{id}"))
-        .w_full()
+        .max_w_full()
+        .self_start()
         .min_w(0.0)
         .gap(8.0)
         .center_y();
@@ -1656,7 +1660,7 @@ fn queued_chip(
     };
     let mut content = row()
         .key(format!("queued-content-{id}"))
-        .grow(1.0)
+        .shrink()
         .min_w(0.0)
         .h(QUEUED_CHIP_H)
         .center_y()
@@ -1669,7 +1673,7 @@ fn queued_chip(
     if let Some(thumbs) = thumbs {
         content = content.child(thumbs);
     }
-    let mut chip_row = chip_row.child(content.child(pill.grow(1.0).min_w(0.0)));
+    let mut chip_row = chip_row.child(content.child(pill.shrink().min_w(0.0)));
     if !item.steer {
         let send_id = id.clone();
         chip_row = chip_row.child(
@@ -1795,6 +1799,9 @@ pub(super) fn session_chips(
         let key = format!("pending-queue-{}", echo.token);
         let mut receipt = row()
             .key(key.clone())
+            .max_w_full()
+            .self_start()
+            .min_w(0.0)
             .gap(8.0)
             .px(8.0)
             .py(4.0)
@@ -1809,7 +1816,7 @@ pub(super) fn session_chips(
         }
         let label = match (echo.state, echo.delivery) {
             (super::echo::EchoState::Sent, Some(super::echo::BusyDelivery::Queue)) => "Queued:",
-            (super::echo::EchoState::Sent, _) => "Steer:",
+            (super::echo::EchoState::Sent, _) => "Sent",
             _ => "Sending…",
         };
         line = line.child(
@@ -1817,10 +1824,14 @@ pub(super) fn session_chips(
                 text(format!(
                     "{} {}",
                     tr_ref(s.cfg.general.language, label),
-                    super::timeline::clip(&echo.text, 32)
+                    echo.text.split_whitespace().collect::<Vec<_>>().join(" ")
                 ))
                 .font(k.ty.small)
-                .color(k.c.text_muted),
+                .color(k.c.text_muted)
+                .truncate()
+                .shrink()
+                .min_w(0.0)
+                .help(echo.text.clone()),
             ),
         );
     }
@@ -1846,9 +1857,6 @@ pub(super) fn session_chips(
             .and_then(|id| queue.iter().position(|q| &q.id == id))
             .unwrap_or(queue.len() - 1);
         let mut deck = col().key("queue-deck").w_full().gap(6.0);
-        if !s.has_multiple_visible_tiles() {
-            deck = deck.max_w(600.0);
-        }
         if queue.len() > 1 {
             let next = queue[(page + 1) % queue.len()].id.clone();
             deck = deck.child(
@@ -1913,7 +1921,7 @@ pub(super) fn session_chips(
         } else {
             let depth = (queue.len() - 1).min(2);
             let trailing_w = if queue[page].steer { 88.0 } else { 132.0 };
-            let mut stack = el().w_full().pt(depth as f32 * 5.0);
+            let mut stack = el().max_w_full().self_start().pt(depth as f32 * 5.0);
             for n in (1..=depth).rev() {
                 stack = stack.child(
                     el().key(format!("queue-page-{n}"))

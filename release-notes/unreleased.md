@@ -1,5 +1,7 @@
 # Gateway preview
 
+- Desktop queued-message chips fit short content and truncate only at the available width. Full text remains available on hover and in the editor, and edit/cancel actions stay beside the message. Delivery labels distinguish queued, sending-next and sent states without changing message delivery.
+
 - Remove the cumulative 1 GiB / 4,096-file limits on durable image originals and acquired versions. New images remain admissible as storage grows, and repeated reads reuse verified content without deleting history. Individual inline decoding, preview generation and concurrent work remain bounded. Desktop Settings → Storage can inspect Gateway original/upload/cache usage and clear generated previews through the optional `gateway_storage_v1` capability. Original images, uploaded attachments and conversations are retained. Existing App endpoints remain compatible; restart Gateway and Desktop after installation.
 
 - Dependencies: Rune now uses official upstream commit `c40a8870bebdf2c13d7ab08a0a1b2b86fae3ec33`; the private fork and downstream renderer patches are removed. Compatible Rust dependencies and the WebView helper lockfile are refreshed. Desktop SDK development tools use TypeScript 7.1.2 and Bun types 1.5.0.

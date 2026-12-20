@@ -1669,5 +1669,6 @@
   "Generated thumbnails and previews. Safe to rebuild.": "Generated thumbnails and previews. Safe to rebuild.",
   "Update this Gateway to manage its storage.": "Update this Gateway to manage its storage.",
   "Originals, attachments and conversations are kept.": "Originals, attachments and conversations are kept.",
-  "Clear Gateway preview cache": "Clear Gateway preview cache"
+  "Clear Gateway preview cache": "Clear Gateway preview cache",
+  "Sent": "Sent"
 }
