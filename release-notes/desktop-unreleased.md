@@ -1,3 +1,11 @@
+# Latest fixes
+
+- LazyGit detailed commit graphs now draw their commit circles, merge nodes and connecting lines in terminal cells instead of showing missing-glyph boxes. Desktop also bundles Nerd Fonts symbols for ordinary terminal icons, so each viewing computer no longer needs those fonts installed. Terminal colors continue to follow the Desktop theme.
+- Grouped Bot rows follow their computer's live session status, including start and stop events, without reopening the group. Bots remain under their main conversation; the separate Delegated fallback group is removed.
+- Queued-message chips fit short content and use the available width before truncating. Full content remains available in the editor and on hover.
+- Gateway updates show download bytes and percentage, followed by verification, installation and reconnect progress when the Gateway advertises `gateway_update_progress_v1`. Missing LazyGit offers its official installation guide for the target computer.
+- Restart Desktop after installing this preview. The corresponding Gateway preview includes resumable-upload storage-capacity admission and requires its own restart. Existing mobile App endpoints remain compatible, and no mobile App update is required for the Desktop rendering fixes.
+
 # Conversation continuity
 
 - Settings → Storage separates Desktop caches from the selected Gateway's original images, uploads and preview cache. The Gateway cache action only removes rebuildable previews; originals and conversations remain intact. Requires `gateway_storage_v1`; older Gateways show an upgrade explanation.
@@ -160,7 +168,7 @@ Notes below about the terminal daemon describe earlier previews; that daemon no 
 
 ## Compatibility and installation
 
-Gateway's bundled terminal remains herdr-core 0.1.22 (protocol generation 1). These Desktop changes add no terminal migration. Restart Desktop after installation; task-source links require an updated Gateway, while older Gateways retain report text and ordinary sessions.
+Gateway's bundled terminal is herdr-core 0.1.23 (protocol generation 1). These Desktop changes add no terminal migration. Restart Desktop after installation; task-source links require an updated Gateway, while older Gateways retain report text and ordinary sessions.
 
 Linux x86_64 packages target the Ubuntu 24.04 glibc 2.39 baseline. macOS packages target Apple Silicon. The Linux embedded browser needs WebKitGTK 4.1. The macOS archive contains a Developer ID signed, notarized and stapled application. Existing users can install the verified preview with:
 
@@ -168,4 +176,4 @@ Linux x86_64 packages target the Ubuntu 24.04 glibc 2.39 baseline. macOS package
 curl -fsSL https://muqun.dev/desktop.sh | sh -s -- --channel preview
 ```
 
-When updating from Settings, Desktop stays open until you choose to restart. Existing settings, pairing and conversations are retained. Installing the Desktop preview does not require a mobile App update. When you approve Gateway setup on a fresh computer, Desktop starts its built-in terminal in the background and connects Gateway to it. Remote features depend on the paired Gateway and agent capabilities. A separately updated Gateway requires its own restart; active agent work should finish first.
+When updating from Settings, Desktop stays open until you choose to restart. Existing settings, pairing and conversations are retained. Installing the Desktop preview does not require a mobile App update. On a fresh computer, Desktop guides Gateway setup; Gateway owns and supervises the built-in terminal service. Remote features depend on the paired Gateway and agent capabilities. A separately updated Gateway requires its own restart; active agent work should finish first.
