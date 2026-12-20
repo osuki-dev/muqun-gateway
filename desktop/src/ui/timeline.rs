@@ -1960,6 +1960,54 @@ mod tests {
     }
 
     #[test]
+    fn user_handoff_bubble_expands_and_collapses_context() {
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.timelines
+            .insert("target".into(), SessionTimeline::default());
+        let mut rt = rune::Runtime::new(
+            s,
+            |s: &UiState, _: &mut rune::Cx<UiState>| {
+                let k = rune_kit::Kit::neutral(true);
+                let cx = Tcx::new(s, &k, "target");
+                let mut item = text_item("handoff");
+                item.role = TimelineRole::User;
+                item.part = AgentPart::Text {
+                    text: "Review this change.\n\n<handoff_context>\nSource session: Source [source] (agent: codex)\nWorking directory: /workspace\nRecent conversation:\n- Assistant: Context detail\n</handoff_context>".into(),
+                };
+                item_row(&cx, &item)
+            },
+            (800.0, 600.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        for expected_open in [true, false] {
+            let head = rt
+                .elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some("handoff-ctx-head-handoff"))
+                .expect("handoff context must be interactive in the actual user bubble")
+                .rect;
+            rt.pointer_down(head[0] + head[2] / 2.0, head[1] + head[3] / 2.0);
+            rt.pointer_up(head[0] + head[2] / 2.0, head[1] + head[3] / 2.0);
+            // Let Rune finish removing the collapsed detail subtree.
+            for _ in 0..60 {
+                rt.frame(1.0 / 60.0);
+            }
+            assert_eq!(
+                rt.state.timelines["target"].is_open("handoff-ctx-handoff", false),
+                expected_open
+            );
+            assert_eq!(
+                rt.elements()
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some("handoff-ctx-body-handoff")),
+                expected_open
+            );
+        }
+    }
+
+    #[test]
     fn pages_and_live_rows_keep_one_ordered_list() {
         let mut tl = SessionTimeline::default();
         tl.replace(vec![text_item("c"), text_item("d")]);

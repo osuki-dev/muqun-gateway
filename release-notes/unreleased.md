@@ -1,5 +1,7 @@
 # Gateway preview
 
+- Desktop handoff messages use the same collapsible context card in timeline bubbles and message parts. The target conversation no longer exposes raw handoff tags and full context by default. Restart Desktop; Gateway and App protocols are unchanged.
+
 - MCP tool results now carry `structuredContent` alongside their JSON text block, and built-in tools declare MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) so hosts and approval UIs can render and gate them accurately. `hub.call_tool` returns flattened `{server, tool, isError, text?, structuredContent?, content?, redacted?}` instead of the raw upstream MCP envelope (non-text blocks remain in `content`); the paired-device upstream test endpoint keeps its existing response shape.
 - OpenCode Code Mode for the injected `muqun` server is opt-in with `mcp.opencode_codemode: true` (off by default, keeping `tasks.complete` a direct tool). Measure task completion before changing the default.
 - Desktop tool cards label inner Code Mode calls as running or failed and recognize cancelled/aborted/interrupted/timeout statuses from `execute` metadata.

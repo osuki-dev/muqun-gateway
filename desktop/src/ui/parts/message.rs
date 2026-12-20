@@ -620,6 +620,23 @@ pub fn rich_text_with_images(
     paths: &[PathBuf],
     pending: usize,
 ) -> El {
+    if let Some(split) = muqun_gateway::agents::handoff::split_handoff_context(body) {
+        let mut out = col().gap(8.0).w_full();
+        if !split.user_text.is_empty() {
+            out = out.child(user_prose_with_images(
+                cx,
+                id,
+                &split.user_text,
+                paths,
+                pending,
+            ));
+        }
+        return out.child(handoff_context_card(cx, id, &split.context));
+    }
+    user_prose_with_images(cx, id, body, paths, pending)
+}
+
+fn user_prose_with_images(cx: &Tcx, id: &str, body: &str, paths: &[PathBuf], pending: usize) -> El {
     let total = paths.len() + pending;
     if total == 0 || cx.s.images.is_none() || !body.contains("[Image #") {
         return person(cx, id, body);
@@ -851,22 +868,7 @@ pub fn part(cx: &Tcx, item: &TimelineItem) -> El {
                     return task_notice(cx, id, notice);
                 }
                 if !body.is_empty() {
-                    if let Some(split) =
-                        muqun_gateway::agents::handoff::split_handoff_context(&body)
-                    {
-                        if !split.user_text.is_empty() {
-                            block = block.child(rich_text_with_images(
-                                cx,
-                                id,
-                                &split.user_text,
-                                &paths,
-                                pending,
-                            ));
-                        }
-                        block = block.child(handoff_context_card(cx, id, &split.context));
-                    } else {
-                        block = block.child(rich_text_with_images(cx, id, &body, &paths, pending));
-                    }
+                    block = block.child(rich_text_with_images(cx, id, &body, &paths, pending));
                 }
                 if let Some(g) = gallery {
                     block = block.child(g);
