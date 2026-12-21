@@ -176,6 +176,9 @@ fn main() -> anyhow::Result<()> {
         }
     });
 
+    if !tooling {
+        platform::win_chrome::ensure_desktop_shortcut();
+    }
     platform::win_chrome::round_window();
     let app = platform::configure_window(app);
 
