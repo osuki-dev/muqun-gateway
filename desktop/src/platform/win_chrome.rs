@@ -75,6 +75,7 @@ mod imp {
     }
 
     pub fn round_window() {
+        tracing::info!("win chrome watcher starting");
         // The window exists only once Rune's event loop opens it; watch for
         // it briefly from a thread of its own and style it once.
         let _ = std::thread::Builder::new()
@@ -84,14 +85,15 @@ mod imp {
                     let mut done = false;
                     // SAFETY: `style_our_window` is a valid callback and
                     // `done` stays alive for the call.
-                    unsafe {
-                        EnumWindows(style_our_window, (&mut done as *mut bool) as isize);
-                    }
+                    let enumerated =
+                        unsafe { EnumWindows(style_our_window, (&mut done as *mut bool) as isize) };
                     if done {
                         return;
                     }
+                    let _ = enumerated;
                     std::thread::sleep(Duration::from_millis(50));
                 }
+                tracing::warn!("win chrome watcher gave up: no visible window found");
             });
     }
 
