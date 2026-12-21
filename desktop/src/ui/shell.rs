@@ -738,10 +738,14 @@ fn window_controls(s: &UiState, k: &Kit, maximized: bool) -> Option<El> {
             .hover_fill(k.c.layer_01)
             .role("button")
             .label(tr_ref(language, label))
-            .child(rune::icon(glyph, 14.0).color(k.c.icon_muted))
+            .child(rune::icon(glyph, 16.0).color(k.c.icon_muted))
     };
-    let close = button("window-close", &super::icons::catalog::CLOSE, "Close")
-        .on_press(|_: &mut UiState, tx: &mut rune::Tx| tx.close_window());
+    let close = button(
+        "window-close",
+        &super::icons::catalog::WINDOW_CLOSE,
+        "Close",
+    )
+    .on_press(|_: &mut UiState, tx: &mut rune::Tx| tx.close_window());
     let minimize = button(
         "window-minimize",
         &super::icons::catalog::WINDOW_MINIMIZE,

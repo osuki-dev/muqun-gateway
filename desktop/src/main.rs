@@ -1,5 +1,8 @@
 //! Muqun Desktop composition root — Rune UI + tokio agents plane.
 #![recursion_limit = "256"]
+// A GUI app: double-clicking the exe or its shortcut must not open a console
+// window. Redirected stdout/stderr (tooling, `--snap`, tests) still works.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod branding;
 mod config;
