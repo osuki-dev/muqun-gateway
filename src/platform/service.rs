@@ -1231,6 +1231,16 @@ mod windows {
     }
 
     fn current_user() -> Result<String> {
+        // `whoami` names the account the task manager resolves; `USERDOMAIN`
+        // is `WORKGROUP` on a workgroup machine, which Task Scheduler refuses.
+        let output = ProcessCommand::new("whoami")
+            .stdin(Stdio::null())
+            .output()
+            .context("failed to run whoami")?;
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if output.status.success() && !text.is_empty() {
+            return Ok(text);
+        }
         let domain = std::env::var("USERDOMAIN").context("USERDOMAIN is not set")?;
         let name = std::env::var("USERNAME").context("USERNAME is not set")?;
         Ok(format!("{domain}\\{name}"))
