@@ -1309,7 +1309,7 @@ impl MuqunMcp {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn new(state: AppState, session: AssistantSession) -> Self {
         Self::serving(state, session, super::run_tokens::ToolScope::All)
     }

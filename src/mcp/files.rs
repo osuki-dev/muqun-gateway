@@ -453,6 +453,7 @@ mod output_tests {
         std::fs::write(&hidden, b"top-secret").unwrap();
         let target = dir.join("real.txt");
         std::fs::write(&target, b"hello").unwrap();
+        #[cfg(unix)]
         let link = dir.join("alias.txt");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&target, &link).unwrap();

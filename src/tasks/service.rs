@@ -2372,7 +2372,7 @@ impl TaskService {
     /// `Summary`: the task as it stands. `Timeline`: the agent session's
     /// items after `cursor`, the last [`TIMELINE_PAGE`] of them, and the
     /// cursor to read on from.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) async fn read(
         &self,
         state: &AppState,
@@ -3031,7 +3031,7 @@ impl TaskService {
         self.store().insert(task).await.unwrap().id
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) async fn events_for_test(&self, id: &TaskId) -> Vec<TaskEvent> {
         self.store.events(id).await.unwrap()
     }

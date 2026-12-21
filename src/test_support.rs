@@ -1,4 +1,9 @@
 //! Shared test fixtures and fakes, compiled only for test builds.
+//!
+//! Some of these helpers are only called by test modules that are Unix-only
+//! (the ones that still need symlinks, `#!` scripts or a Unix host), so off
+//! Unix they are unused rather than missing.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
 // The test prelude: names every test module sees through `use crate::*`.
 pub(crate) use crate::backend::{BackendKind, TerminalBackend};

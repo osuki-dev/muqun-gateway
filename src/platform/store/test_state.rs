@@ -18,6 +18,7 @@ use std::sync::OnceLock;
 
 const PREFIX: &str = "muqun-gateway-test-state-";
 const FILES_PREFIX: &str = "muqun-gateway-test-files-";
+#[cfg(unix)]
 const OWNER_MARK: &str = ".owner.lock";
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
