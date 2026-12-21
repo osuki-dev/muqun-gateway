@@ -43,7 +43,8 @@ fn embed_windows_icon(out_dir: &Path) -> std::io::Result<()> {
     };
     let rc_path = out_dir.join("app-icon.rc");
     let res_path = out_dir.join("app-icon.res");
-    fs::write(&rc_path, format!("1 ICON \"{}\"\n", ico.display()))?;
+    let ico_escaped = ico.to_string_lossy().replace('\\', "\\\\");
+    fs::write(&rc_path, format!("1 ICON \"{ico_escaped}\"\n"))?;
     let status = std::process::Command::new(&rc)
         .arg("/nologo")
         .arg("/fo")
