@@ -49,7 +49,7 @@ if [ "${1:-}" = "--tag" ]; then
   info "Tagging $(git rev-parse --short HEAD) as $tag"
   git tag -a "$tag" -m "$tag"
   git push origin "$tag"
-  printf '\033[1;32mReleased %s.\033[0m CI is now building the binaries: https://github.com/osuki-dev/muqun-gateway/actions\n' "$tag"
+  printf '\033[1;32mReleased %s.\033[0m CI is now building the binaries: https://github.com/osuki-dev/muqun-desktop/actions\n' "$tag"
   exit 0
 fi
 
@@ -119,7 +119,7 @@ info "Merging it"
 if ! gh pr merge "$branch" --squash --delete-branch >/dev/null 2>&1; then
   git checkout -q main
   die "the pull request could not be merged automatically -- a review or a check is probably waiting.
-  Merge https://github.com/osuki-dev/muqun-gateway/pulls yourself, then run:  ./release.sh --tag"
+  Merge https://github.com/osuki-dev/muqun-desktop/pulls yourself, then run:  ./release.sh --tag"
 fi
 
 # The tag belongs to the squashed commit on main, not to the one pushed above.
@@ -132,4 +132,4 @@ info "Tagging $(git rev-parse --short HEAD) as $tag"
 git tag -a "$tag" -m "$tag"
 git push origin "$tag"
 
-printf '\033[1;32mReleased %s.\033[0m CI is now building the binaries: https://github.com/osuki-dev/muqun-gateway/actions\n' "$tag"
+printf '\033[1;32mReleased %s.\033[0m CI is now building the binaries: https://github.com/osuki-dev/muqun-desktop/actions\n' "$tag"

@@ -540,7 +540,7 @@ mod tests {
                     can_restart: true,
                     blocker_reason: None,
                     release_url: Some(format!(
-                        "https://github.com/osuki-dev/muqun-gateway/releases/tag/v{version}"
+                        "https://github.com/osuki-dev/muqun-desktop/releases/tag/v{version}"
                     )),
                     check_error: None,
                 },
