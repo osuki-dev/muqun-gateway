@@ -593,6 +593,8 @@ fn install_once(
         Ok(lock) => lock,
         Err(status) => return status,
     };
+    #[cfg(not(unix))]
+    let _ = owner;
     let attempt = context.state.join(ATTEMPT);
     // Persist before execution. Even an interrupted app or ambiguous install
     // result requires an explicit retry on the next launch.

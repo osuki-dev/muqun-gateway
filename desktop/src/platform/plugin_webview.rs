@@ -4,14 +4,18 @@
 #[cfg(target_os = "linux")]
 use std::sync::Weak;
 use std::{
-    io::{self, Write},
+    io,
     path::PathBuf,
-    process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    process::{Child, Command},
+    sync::Arc,
     time::{Duration, Instant},
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::{io::Write, process::Stdio, sync::Mutex};
 
-use serde_json::{json, Value};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use serde_json::json;
+use serde_json::Value;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_EDGE: u32 = 8192;

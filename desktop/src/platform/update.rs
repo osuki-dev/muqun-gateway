@@ -3,12 +3,16 @@
 use super::installer::{self, Phase};
 use anyhow::{ensure, Context as _};
 use muqun_gateway::ReleaseVersion;
+#[cfg(unix)]
+use std::io::Read as _;
+#[cfg(unix)]
+use std::os::{fd::OwnedFd, unix::net::UnixStream};
+#[cfg(unix)]
+use std::process::Stdio;
 use std::{
     collections::HashMap,
-    io::Read as _,
-    os::{fd::OwnedFd, unix::net::UnixStream},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::{atomic::AtomicBool, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -521,6 +525,7 @@ fn last_error_line(output: &[u8]) -> Option<String> {
     Some(truncate_error_line(last))
 }
 
+#[cfg(unix)]
 fn install_gateway_with_script(
     script: &Path,
     version: String,
@@ -572,7 +577,6 @@ fn install_gateway_with_script(
     if let Some(path) = gateway_installer_path_env() {
         command.env("PATH", path);
     }
-    #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         // SAFETY: setsid is the only post-fork operation; no allocation or locking.
@@ -628,7 +632,7 @@ fn install_gateway_with_script(
             }
             Ok(None) => {
                 if started.elapsed() >= timeout {
-                    #[cfg(unix)]
+                    // SAFETY: the child was made its own process group leader above.
                     unsafe {
                         libc::kill(-(child.id() as i32), libc::SIGKILL);
                     }
@@ -650,6 +654,21 @@ fn install_gateway_with_script(
                 };
             }
         }
+    }
+}
+
+/// Windows has no `/bin/sh` to run the packaged installer script with.
+#[cfg(not(unix))]
+fn install_gateway_with_script(
+    _script: &Path,
+    version: String,
+    channel: String,
+    _timeout: Duration,
+) -> GatewayStatus {
+    GatewayStatus::InstallFailed {
+        version,
+        channel,
+        error: "Gateway updates are not available on Windows yet".into(),
     }
 }
 
@@ -685,11 +704,17 @@ impl Package {
     }
 
     fn at(executable: PathBuf, version: &str) -> anyhow::Result<Self> {
-        use std::os::unix::fs::PermissionsExt;
         let path = &executable;
         let metadata = path.metadata()?;
+        #[cfg(unix)]
+        let executable_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.permissions().mode() & 0o111 != 0
+        };
+        #[cfg(not(unix))]
+        let executable_mode = true;
         ensure!(
-            path.is_absolute() && metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
+            path.is_absolute() && metadata.is_file() && executable_mode,
             "Desktop executable unavailable"
         );
         #[cfg(target_os = "macos")]
@@ -805,8 +830,18 @@ pub fn request_restart(path: PathBuf, version: &str) -> anyhow::Result<()> {
 /// config flush. The replacement never forwards its launch to the old process.
 pub fn relaunch_if_requested() -> anyhow::Result<()> {
     if let Some(executable) = RESTART.get() {
-        use std::os::unix::process::CommandExt;
-        return Err(Command::new(executable).exec().into());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            return Err(Command::new(executable).exec().into());
+        }
+        #[cfg(not(unix))]
+        {
+            // Windows has no exec-in-place: start the replacement and exit, as
+            // the Unix path replaces this process without returning.
+            Command::new(executable).spawn()?;
+            std::process::exit(0);
+        }
     }
     Ok(())
 }
