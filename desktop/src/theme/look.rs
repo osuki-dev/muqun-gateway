@@ -182,6 +182,13 @@ impl Look {
         }
     }
 
+    /// See-through panels on a platform with no compositor blur behind the
+    /// window (Windows) need the denser tint so text stays readable over a
+    /// sharp desktop.
+    pub fn dense_see_through(&self) -> bool {
+        self.see_through && !crate::platform::compositor_blur()
+    }
+
     /// Unified surface alpha across panels, cards, tiles, and drawers.
     /// Returns `1.0` under reduce transparency, the user's custom opacity when
     /// set, or `default_alpha` otherwise.

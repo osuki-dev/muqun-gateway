@@ -529,7 +529,7 @@ fn sidebar_panel(s: &UiState, k: &Kit, wash: f32, window: Option<[f32; 2]>) -> E
         .key("sidebar-panel")
         .fill(k.c.layer_01.alpha(if !look.glass {
             1.0
-        } else if look.see_through {
+        } else if look.see_through && !look.dense_see_through() {
             look.sidebar_alpha(SIDEBAR_TINT[usize::from(look.dark)])
         } else {
             let tint = look.sidebar_alpha(SIDEBAR_TINT[usize::from(look.dark)]);

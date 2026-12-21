@@ -176,6 +176,7 @@ fn main() -> anyhow::Result<()> {
         }
     });
 
+    platform::win_chrome::round_window();
     let app = platform::configure_window(app);
 
     let handle = app.handle();

@@ -1,0 +1,93 @@
+//! Windows window chrome DWM needs to match the app's look.
+//!
+//! Rune's custom titlebar draws no native frame, but the window itself stays
+//! square and Windows 11 draws its 1 px frame line around a transparent
+//! DirectComposition surface. The app paints rounded panels on that surface,
+//! so ask DWM to round the window corners and drop the frame line.
+
+pub fn round_window() {
+    imp::round_window();
+}
+
+#[cfg(windows)]
+mod imp {
+    use std::ffi::c_void;
+    use std::time::Duration;
+
+    type EnumWindowsProc = unsafe extern "system" fn(isize, isize) -> i32;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(callback: EnumWindowsProc, lparam: isize) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            attribute: u32,
+            value: *const c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWCP_ROUND: i32 = 2;
+    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
+    unsafe extern "system" fn style_our_window(hwnd: isize, lparam: isize) -> i32 {
+        let mut pid = 0u32;
+        // SAFETY: both calls take a window handle this process enumerated.
+        let (owner, visible) = unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            (pid, IsWindowVisible(hwnd))
+        };
+        let _ = owner;
+        if pid == std::process::id() && visible != 0 {
+            let round = DWMWCP_ROUND;
+            let none = DWMWA_COLOR_NONE;
+            // SAFETY: valid attributes with correctly sized value pointers;
+            // failures only leave the default DWM chrome in place.
+            unsafe {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    (&round as *const i32).cast(),
+                    4,
+                );
+                DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, (&none as *const u32).cast(), 4);
+                *(lparam as *mut bool) = true;
+            }
+        }
+        1
+    }
+
+    pub fn round_window() {
+        // The window exists only once Rune's event loop opens it; watch for
+        // it briefly from a thread of its own and style it once.
+        let _ = std::thread::Builder::new()
+            .name("muqun-win-chrome".into())
+            .spawn(|| {
+                for _ in 0..200 {
+                    let mut done = false;
+                    // SAFETY: `style_our_window` is a valid callback and
+                    // `done` stays alive for the call.
+                    unsafe {
+                        EnumWindows(style_our_window, (&mut done as *mut bool) as isize);
+                    }
+                    if done {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
+    }
+}
+
+#[cfg(not(windows))]
+mod imp {
+    pub fn round_window() {}
+}

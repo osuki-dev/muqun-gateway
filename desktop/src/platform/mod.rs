@@ -25,6 +25,7 @@ pub mod shell;
 pub mod shutdown;
 pub mod tray;
 pub mod update;
+pub mod win_chrome;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -155,6 +156,14 @@ pub fn directories() -> anyhow::Result<(PathBuf, PathBuf)> {
 /// window. Linux compositors draw that, Hyprland and KWin blurred, which
 /// costs the app nothing; macOS uses native materials inside this transparent
 /// surface. Under reduce transparency the app paints the frame solid anyway.
+/// Whether a transparent window's panels sit over a compositor-blurred
+/// desktop: Linux compositors blur behind each panel, macOS uses native
+/// materials inside the transparent surface. Windows has no blur behind a
+/// DirectComposition window, so its see-through panels use denser fills.
+pub fn compositor_blur() -> bool {
+    cfg!(any(target_os = "linux", target_os = "macos"))
+}
+
 pub fn see_through_window() -> bool {
     if std::env::var_os("MUQUN_OPAQUE").is_some() {
         return false;
