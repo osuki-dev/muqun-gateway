@@ -147,7 +147,7 @@ fn main() -> anyhow::Result<()> {
         )
     })
     .lazy_pua_fonts(platform::fonts::terminal_icons())
-    .window_options(rune::WindowOptions::default().transparent(platform::see_through_window()))
+    .window_options(rune::WindowOptions::default().transparent(platform::transparent_window()))
     .max_native_materials(16)
     .compositor(ui::fx::Fx::default())
     .on_focus(|s, focused, tx| {

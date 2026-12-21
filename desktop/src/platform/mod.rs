@@ -159,6 +159,11 @@ pub fn see_through_window() -> bool {
     cfg!(any(target_os = "linux", target_os = "macos"))
 }
 
+/// Whether the window itself is translucent (test bisect).
+pub fn transparent_window() -> bool {
+    see_through_window() || cfg!(target_os = "windows")
+}
+
 /// Whether each top-level panel registers its own native backdrop-blur material
 /// region so transparent `split_gap` strips stay unblurred. Enabled on Linux
 /// Wayland (`ext_background_effect_v1` / `org_kde_kwin_blur`); off on macOS so
