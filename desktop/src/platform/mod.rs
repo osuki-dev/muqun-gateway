@@ -118,11 +118,7 @@ pub fn configure_window<S: 'static>(app: rune::App<S>) -> rune::App<S> {
     }
     #[cfg(target_os = "windows")]
     {
-        // A custom titlebar without Rune's trailing caption buttons: the app
-        // draws close/minimize/maximize at the leading edge, where macOS puts
-        // its traffic lights. The custom frame keeps the OS resize edges,
-        // Aero Snap and the window menu.
-        app.titlebar(rune::Titlebar::new(rune_kit::shell::TOOLBAR_HEIGHT).controls(false))
+        app
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
