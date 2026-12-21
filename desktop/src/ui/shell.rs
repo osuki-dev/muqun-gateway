@@ -74,7 +74,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
             } else {
                 crate::theme::color_scheme::ColorScheme::Light
             };
-            let alpha = if look.see_through {
+            let alpha = if look.see_through && !look.solid_panels() {
                 look.surface_alpha(SEE_THROUGH_CARD[usize::from(look.dark)])
             } else {
                 look.surface_alpha(1.0)
@@ -253,7 +253,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
         };
         // The terminal's own background is its panel's floor, corner to
         // corner, a breath of the desktop through it as the card has.
-        let alpha = if look.see_through {
+        let alpha = if look.see_through && !look.solid_panels() {
             look.surface_alpha(SEE_THROUGH_CARD[usize::from(look.dark)])
         } else {
             look.surface_alpha(1.0)
@@ -486,10 +486,15 @@ fn card_floor(
         pane_gap,
         k.radius.lg,
     );
+    let fill = if s.look().solid_panels() {
+        k.c.bg_deep.mix(k.c.bg_base, fill_alpha)
+    } else {
+        k.c.bg_base.alpha(fill_alpha)
+    };
     let mut floor = el()
         .key("card-floor")
         .pin(Some(left), Some(0.0), Some(right), Some(0.0))
-        .fill(k.c.bg_base.alpha(fill_alpha))
+        .fill(fill)
         .motion(super::panes::SPRING)
         .a11y_hidden();
     if pane_gap > 1.0 {
@@ -525,16 +530,18 @@ fn sidebar_panel(s: &UiState, k: &Kit, wash: f32, window: Option<[f32; 2]>) -> E
     let (radii, sides) = docked_panel_corners([false, true, false, false], pane_gap, k.radius.lg);
     // Composite the theme surface in the same layer as the workspace so the
     // sidebar also picks up palette changes when the OS appearance stays put.
-    let mut panel = col()
-        .key("sidebar-panel")
-        .fill(k.c.layer_01.alpha(if !look.glass {
-            1.0
-        } else if look.see_through && !look.dense_see_through() {
-            look.sidebar_alpha(SIDEBAR_TINT[usize::from(look.dark)])
-        } else {
-            let tint = look.sidebar_alpha(SIDEBAR_TINT[usize::from(look.dark)]);
-            (wash + (1.0 - wash) * tint).min(1.0)
-        }));
+    let sidebar_alpha = look.sidebar_alpha(SIDEBAR_TINT[usize::from(look.dark)]);
+    let sidebar_fill = if !look.glass {
+        k.c.layer_01
+    } else if look.solid_panels() {
+        k.c.bg_deep.mix(k.c.layer_01, sidebar_alpha)
+    } else if look.see_through {
+        k.c.layer_01.alpha(sidebar_alpha)
+    } else {
+        k.c.layer_01
+            .alpha((wash + (1.0 - wash) * sidebar_alpha).min(1.0))
+    };
+    let mut panel = col().key("sidebar-panel").fill(sidebar_fill);
     if pane_gap > 1.0 {
         panel = panel
             .corners(radii)
@@ -580,9 +587,10 @@ fn panel_surface(k: &Kit, look: &Look, key: &str, wash: f32, side_gap: f32) -> E
     let tint = look.sidebar_alpha(SIDEBAR_TINT[usize::from(look.dark)]);
     let gap = if side_gap > 0.0 { side_gap } else { 1.0 };
     let (radii, sides) = docked_panel_corners([false, false, false, true], gap, k.radius.lg);
+    let base_alpha = if look.solid_panels() { 1.0 } else { wash };
     let surface = col()
         .key(key.to_string())
-        .fill(k.c.bg_deep.alpha(wash))
+        .fill(k.c.bg_deep.alpha(base_alpha))
         .child(
             el().key(format!("{key}-tint"))
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))

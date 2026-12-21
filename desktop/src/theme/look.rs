@@ -182,10 +182,11 @@ impl Look {
         }
     }
 
-    /// See-through panels on a platform with no compositor blur behind the
-    /// window (Windows) need the denser tint so text stays readable over a
-    /// sharp desktop.
-    pub fn dense_see_through(&self) -> bool {
+    /// On a platform with no compositor blur behind the window (Windows) a
+    /// translucent see-through panel shows a sharp desktop through the theme
+    /// artwork. Paint the panels solid over the theme colour instead; the
+    /// window stays transparent only in the gaps between panels.
+    pub fn solid_panels(&self) -> bool {
         self.see_through && !crate::platform::compositor_blur()
     }
 
@@ -266,7 +267,11 @@ impl Look {
                 (true, false) => 0.96,
                 (false, _) => 0.99,
             };
-            k.c.surface_raised_base.alpha(alpha)
+            if self.solid_panels() {
+                k.c.bg_deep.mix(k.c.surface_raised_base, alpha)
+            } else {
+                k.c.surface_raised_base.alpha(alpha)
+            }
         } else {
             k.c.surface_raised_base
         };
@@ -306,8 +311,11 @@ impl Look {
             (false, true) => 0.86,
             (false, false) => 0.90,
         };
-        k.c.surface_raised_base
-            .alpha(self.surface_alpha(default_tint))
+        let alpha = self.surface_alpha(default_tint);
+        if self.solid_panels() {
+            return k.c.bg_deep.mix(k.c.surface_raised_base, alpha);
+        }
+        k.c.surface_raised_base.alpha(alpha)
     }
 
     /// A quieter card for list items: the layer colour, hairline border.
@@ -319,7 +327,11 @@ impl Look {
                 Some(custom) => (custom * 0.84).clamp(0.25, 1.0),
                 None => default_alpha,
             };
-            k.c.layer_01.alpha(alpha)
+            if self.solid_panels() {
+                k.c.bg_deep.mix(k.c.layer_01, alpha)
+            } else {
+                k.c.layer_01.alpha(alpha)
+            }
         } else {
             k.c.layer_01
         };
