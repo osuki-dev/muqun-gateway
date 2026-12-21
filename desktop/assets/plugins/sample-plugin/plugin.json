@@ -17,7 +17,7 @@
       "id": "sample.docs",
       "title": "Visit Muqun Repository",
       "shortcut": "Ctrl+Shift+H",
-      "action": "https://github.com/osuki-dev/muqun-gateway"
+      "action": "https://github.com/osuki-dev/muqun-desktop"
     }
   ],
   "tile": {

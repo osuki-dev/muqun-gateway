@@ -431,7 +431,7 @@ async fn preflight_local_update_with(
         Ok(plan) => {
             let latest = plan.tag.trim_start_matches('v').to_owned();
             let release_url = format!(
-                "https://github.com/osuki-dev/muqun-gateway/releases/tag/{}",
+                "https://github.com/osuki-dev/muqun-desktop/releases/tag/{}",
                 plan.tag
             );
             (Some(latest), plan.available(), Some(release_url), None)
@@ -1925,7 +1925,7 @@ mod tests {
         assert_eq!(got.blocker_reason, None);
         assert_eq!(
             got.release_url.as_deref(),
-            Some("https://github.com/osuki-dev/muqun-gateway/releases/tag/v0.14.1")
+            Some("https://github.com/osuki-dev/muqun-desktop/releases/tag/v0.14.1")
         );
         assert_eq!(got.check_error, None);
 

@@ -51,7 +51,7 @@ jobs:
 
   archive-candidate:
     needs: sign-macos
-    if: github.repository == 'osuki-dev/muqun-gateway' && github.ref == 'refs/heads/main'
+    if: github.repository == 'osuki-dev/muqun-desktop' && github.ref == 'refs/heads/main'
     uses: ./.github/workflows/archive-desktop-ci.yml
     with:
       signed: true

@@ -56,7 +56,7 @@ pub enum Remedy {
 
 /// Where the Gateway's own install instructions are (the crate's
 /// `repository`; its README starts with `curl -fsSL https://muqun.dev/gateway.sh | sh`).
-pub const INSTRUCTIONS_URL: &str = "https://github.com/osuki-dev/muqun-gateway";
+pub const INSTRUCTIONS_URL: &str = "https://github.com/osuki-dev/muqun-desktop";
 
 impl Status {
     pub fn message(&self) -> &'static str {
