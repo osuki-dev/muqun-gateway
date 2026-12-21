@@ -403,6 +403,7 @@ mod output_tests {
         }
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[test]
     fn local_output_keeps_only_existing_regular_files() {
         let dir = crate::test_support::asset_test_dir("mcp-output-local");

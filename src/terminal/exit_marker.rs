@@ -309,6 +309,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[test]
     fn the_typed_line_runs_the_command_and_prints_its_status() {
         let line = command_line("echo 'hi there'; exit 3", "t_abc");

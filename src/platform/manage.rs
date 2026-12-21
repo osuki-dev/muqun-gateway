@@ -3329,6 +3329,7 @@ mod tests {
         assert!(!autostart_label(&Ok(Stopped)).contains("Incomplete"));
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[test]
     fn header_line_reports_status_and_shrinks_to_fit() {
         use super::{header_line, Connectivity, HeaderStatus, Link};

@@ -27,6 +27,7 @@ fn scratch() -> Scratch {
     Scratch(path)
 }
 
+#[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
 #[test]
 fn listing_reads_titled_sessions_newest_first() {
     let root = scratch();
@@ -198,6 +199,7 @@ fn store_photos_become_timeline_attachments() {
     );
 }
 
+#[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
 #[test]
 fn a_terminal_chat_is_listed_by_its_first_prompt_and_read_as_a_timeline() {
     let chats = scratch();

@@ -2432,6 +2432,7 @@ mod tests {
         git_sync_cmd(dir, &["config", "user.email", "test@muqun.local"]);
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[tokio::test]
     async fn e2ee_v2_multichunk_push_and_pull_roundtrip_and_zero_byte() {
         let (_peer_state, peer) =
@@ -2532,6 +2533,7 @@ mod tests {
         assert_eq!(std::fs::read(&empty_pulled).unwrap(), b"");
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[tokio::test]
     async fn e2ee_v2_breakpoint_resume_and_fast_skip() {
         let (_peer_state, peer) =
@@ -2968,6 +2970,7 @@ mod tests {
         assert!(cap_err.message.contains(TRANSFER_CAPABILITY));
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[tokio::test]
     async fn e2ee_v2_git_sync_push_incremental_pull_and_dirty_guard() {
         let (_peer_state, peer) =

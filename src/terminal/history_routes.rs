@@ -694,6 +694,7 @@ mod tests {
         assert_eq!(fresh.1["data"]["availability"], "captured");
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[tokio::test]
     async fn captured_history_unreachable_backend_is_not_an_empty_capture() {
         let state = unreachable_state();

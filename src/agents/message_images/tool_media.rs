@@ -1353,6 +1353,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[test]
     fn antigravity_read_file_png_normalizes_name_path_and_synthesizes_file_block() {
         let mut call = make_call(

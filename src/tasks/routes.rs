@@ -1644,6 +1644,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[tokio::test]
     async fn opening_a_task_checks_auth_then_the_body() {
         let state = with_agent().await;

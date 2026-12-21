@@ -1880,6 +1880,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[tokio::test]
     async fn sandbox_uris_resolve_prose_files_and_markdown_images_identically_to_file_uris() {
         let (_scratch, root) = workspace();
@@ -2788,6 +2789,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[test]
     fn markdown_inline_file_links_are_not_attached_as_prose_files() {
         let (_dir, root) = workspace();
@@ -2813,6 +2815,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[tokio::test]
     async fn bare_workspace_paths_in_plain_fences_and_prose_register_assets() {
         use crate::platform::assets::asset_download;

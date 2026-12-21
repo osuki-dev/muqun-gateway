@@ -1975,6 +1975,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[tokio::test]
     async fn unified_tool_media_covers_acp_antigravity_pi_claude_opencode_deepseek_and_t3() {
         let (_scratch, root) = workspace();

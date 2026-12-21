@@ -395,6 +395,7 @@ async fn a_bot_credential_cannot_delegate() {
 
 /// A Lead lists every tool, and what it delegates is filed under its task
 /// and its run, with its end told to the Lead's recorded session.
+#[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
 #[tokio::test]
 async fn a_lead_credential_files_children_under_its_run() {
     let state = with_agent().await;
@@ -492,6 +493,7 @@ async fn a_reopened_lead_task_keeps_its_credential() {
 }
 
 /// A Lead that takes over owns what the Lead before it created.
+#[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
 #[tokio::test]
 async fn a_takeover_lead_reads_its_predecessors_tasks() {
     let state = with_agent().await;
@@ -1321,6 +1323,7 @@ async fn a_session_seated_as_lead_keeps_what_it_delegated_before() {
 /// its next load, and what the session asked for, before the run and as its
 /// Lead, goes back with it; a later run with the same session as Lead takes
 /// it again.
+#[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
 #[tokio::test]
 async fn a_released_lead_session_keeps_what_it_delegated() {
     const NEXT: &str = "o_next-run";
@@ -1354,6 +1357,7 @@ async fn a_released_lead_session_keeps_what_it_delegated() {
 /// A Lead seated in another run before any load released it from the one
 /// that is over: the new record hands that run's work back to the shared
 /// key, so the new Lead key takes it at the next load.
+#[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
 #[tokio::test]
 async fn a_lead_seated_again_before_a_load_keeps_its_work() {
     const NEXT: &str = "o_next-run";

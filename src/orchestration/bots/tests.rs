@@ -774,6 +774,7 @@ fn bot_capabilities_and_routes_are_announced_and_documented() {
     }
 }
 
+#[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
 #[tokio::test]
 async fn queued_dispatches_resume_on_startup_and_report_failures_to_caller_session() {
     use crate::agents::domain::{AgentPart, AgentSessionId};

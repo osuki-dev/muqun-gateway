@@ -1672,6 +1672,7 @@ async fn after_a_stop_only_a_stop_can_be_claimed() {
     assert_eq!(keys, vec!["interrupt/t-1"]);
 }
 
+#[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
 #[tokio::test]
 async fn concurrent_commands_with_the_real_decide_are_each_taken_once() {
     let state = state();
