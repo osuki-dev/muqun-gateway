@@ -179,11 +179,12 @@ updates itself, and the same `manage` screen as on macOS and Linux.
 | Those helpers gated to Unix | 0 | 0; **tests run: 1576 passed, 61 failed, 36 ignored** |
 | The 61 marked `#[cfg_attr(windows, ignore = …)]`, on main after #86–#89 | 0 | 0; 1586 passed, 1 failed (a new Claude session-listing test), 97 ignored |
 | That one marked too (62 in all) | 0 | 0; see the latest `windows` check |
+| Rebased onto main (desktop v2, tmux removed) and built in the VM | **0** (`clippy --workspace --all-targets -D warnings` clean; `muqun-gateway.exe` and `muqun-desktop.exe` build) | 0; **tests run: 2389 passed, 0 failed, 109 ignored** |
 
 These counts come from `cargo clippy --all-targets -D warnings` on
 `windows-latest`. The release `.exe` has built since the second run.
 
-### The 62 tests that fail on Windows (Phase 1 work)
+### The tests ignored on Windows (Phase 1 work)
 
 They stay compiled and run on Unix. On Windows they are ignored with the
 reason "not yet ported to Windows". Run them with `cargo test -- --ignored`.
@@ -209,15 +210,30 @@ test artifacts:
   `terminal::shell_word`, `platform::git`.
 - **PATH lookup (3).** Splitting `PATH` on `:` and relying on the exec bit
   (`login_env::lookup`, `find_on_path`). This is the PATHEXT item above.
-- **Unix-only subsystems (8).** systemd identity, tmux probes and
-  backend-ordering in `setup`, and the state-lock refusal message: Windows
-  locks are mandatory, so the holder's pid cannot be read. These stay
-  Unix-only or get a Windows-specific expectation.
+- **Unix-only subsystems (8).** systemd identity, the herdr-core terminal
+  tests (`test_core` is only built with an embedded herdr-core, which Windows
+  has none of), and the state-lock refusal message: Windows locks are
+  mandatory, so the holder's pid cannot be read. These stay Unix-only or get a
+  Windows-specific expectation.
 - **`manage` TUI cell width (4).** The width locale is `cfg(unix)`; combining
   marks and CJK widths differ without it.
 - **Other (6).** Git worktree inventory and the patch path filter, the
   Codex MCP registration path, `mcp::hosts` absolute-path handling, the Codex
   history wait. Each needs a look on a real machine.
+- **Newer tests from current `main` (39 more after the rebase).** They fail
+  for the same reasons: `file://` URIs and `\\?\` verbatim paths in
+  `agents::message_images`, `mcp::files`, `agents::ports`, `claude::native_sessions`;
+  `cwd must be an existing absolute directory` on `/…` fixtures in
+  `mcp::run_tokens`; the git bundle lock path `//?/C:/…` in `mcp::transfer`;
+  `sh`/`python` spawned by `orchestration::tests::{wire,kernel}`,
+  `terminal::exit_marker`, `terminal::routes`, `terminal::history_routes`;
+  `platform::runtimes` (no official Bun archive for `windows/x86_64` and the
+  `--version` probe); `grok` session listing; `tasks::routes` directory
+  validation; and the manager TUI header width. All carry the same ignore
+  attribute and are listed by cause in the test output.
+
+After the rebase the gateway suite on Windows is **2389 passed, 0 failed,
+109 ignored** (`cargo test --locked`).
 
 ## Local Windows VM (for maintainers)
 
@@ -237,25 +253,39 @@ machine, so never recreate or reset the volume.
   `ProxyCommand docker exec -i omarchy-windows nc 172.30.0.2 22`, with your
   own key. The default shell is Windows PowerShell 5, so send multi-line
   scripts with `-EncodedCommand`.
-- What works there today (2026-10-31), with no Rust toolchain in the VM:
+- Toolchain installed in the VM (2026-12-21): Visual Studio 2022
+  Community with the MSVC x64 C++ tools and Windows 11 SDK 10.0.26100,
+  Rust 1.99.1 (`rustfmt`, `clippy`), Zig 0.15.2, Strawberry Perl 5.40.5.1,
+  NASM and CMake (Strawberry's and `C:\Tools`), and Git for Windows 2.56.1.
+  Perl + NMAKE build the vendored OpenSSL under SQLCipher, Zig builds
+  libghostty-vt for `muqun-desktop`, and Git clones the pinned Ghostty source
+  for it. `winget` hung updating its sources, so everything was installed from
+  official direct downloads.
+- Source sync: the branch is pushed to a bare repository on the shared folder
+  (`\\host.lan\Data\muqun-gateway.git`, host path `/home/ryu/Windows/`) and
+  pulled on Windows into `C:\Work\muqun-gateway` (local NTFS, never built on
+  SMB). No GitHub account or remote is needed inside Windows.
+- Build and test in the VM: `cargo build --workspace --locked` builds both
+  `muqun-gateway.exe` and `muqun-desktop.exe`. With the VM at 8 GB RAM the
+  MSVC link of `muqun-desktop.exe` with full debug info exhausted memory and
+  froze the guest; 20 GB RAM and `CARGO_PROFILE_DEV_DEBUG=0` keep it well
+  under the limit. `cargo clippy --workspace --all-targets --locked -- -D
+  warnings` is clean on Windows. `cargo test --locked` on the gateway: 2389
+  passed, 0 failed, 109 ignored (the tests that still need porting); see the
+  CI evidence above.
+- What works there today (2026-12-21):
   - OpenCode 2.2.5 via `npm i -g @opencode/cli`. `opencode service start`
     answers `GET /api/info` on `127.0.0.1:28894`, with basic auth (401
     without it), and writes `service.json` where the gateway looks. A service
     started from an SSH session stops when that session ends.
-  - The gateway `.exe` from the Windows CI artifact runs on Windows 11
-    (build 26200). `--help` works.
-  - `setup` with no backend fails, because it defaults to tmux.
-    `setup --backend herdr` writes the config and pairing identity.
-  - `run` listens on `127.0.0.1:23847` and adopts the running OpenCode
-    service (its event stream connects). The Herdr session is reported
-    unavailable. The API answers, and requires a token (401 without one).
-  - `agent list` shows OpenCode reachable, and Codex, Qoder and Pi not
-    installed (none were installed in the VM).
-  - Herdr 0.9.5 (`herdr-windows-x86_64.zip`, unzipped into a scratch
-    directory) runs and prints its CLI. Not taken further: terminals on Windows are out
-    of scope.
+  - `run` with no config or pairing file now fails with the prompt to run
+    `muqun-gateway setup` instead of a bare `os error 2`. `setup` writes
+    `config.json` (with the built-in herdr-core session) and `pairing.json`;
+    `run` listens on the configured port and enforces auth (401 without a
+    token, 403 for the admin token on device routes). On Windows the
+    herdr-core session is reported unavailable, as terminals are out of
+    scope.
+  - The gateway adopts the running OpenCode service (its event stream
+    connects); `agent list` shows OpenCode reachable, and Codex, Qoder and Pi
+    not installed (none were installed in the VM).
   - Not tried yet: a paired App and a real agent turn.
-- Building the gateway inside the VM needs the MSVC C++ build tools and Perl
-  (for the vendored OpenSSL under SQLCipher). From the VM, `winget` hung
-  updating its sources and the Build Tools bootstrapper downloaded at about
-  13 KB/s, so neither got installed. The CI artifact is the quicker route.
