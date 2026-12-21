@@ -140,7 +140,6 @@ pub(crate) fn dock_tabs(s: &crate::ui::UiState, k: &rune_kit::Kit) -> Option<El>
         el().key("dock-tabs")
             .scroll_x()
             .h(34.0)
-            .grow(1.0)
             .shrink()
             .min_w(0.0)
             .child(tabs),
@@ -254,12 +253,18 @@ pub fn chrome(id: &str, ctx: &PluginViewContext<'_>, body: El, layer: &mut Vec<E
         .pl(10.0)
         .pr(6.0)
         .gap(6.0)
-        .center_y();
+        .center_y()
+        .window_drag();
     if let Some(tabs) = (ctx.surface == PluginSlot::Drawer)
         .then(|| dock_tabs(ctx.s, ctx.k))
         .flatten()
     {
-        header = header.child(tabs);
+        header = header.child(tabs).child(
+            el().key("dock-tabs-spacer")
+                .grow(1.0)
+                .h_full()
+                .a11y_hidden(),
+        );
     } else if let Some(plugin) = ctx.s.plugins.get(id) {
         let raw_title = plugin
             .window_title(ctx.s)

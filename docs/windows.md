@@ -39,7 +39,7 @@ Checked on 2026-10-31 against each project's release assets and docs.
 | Pi 1.4.0 | **Yes**: `pi-windows-{x64,arm64}.zip` | `--mode rpc` over stdio. **Its bash tool needs Git Bash.** | [Windows docs](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/windows.md) |
 | Claude Code through `claude-agent-acp` 0.99.1 | **Yes**: Claude Code is native (Windows 10 1809+, x64/arm64); the adapter is a Node script (Node ≥ 22) | ACP over stdio, spawned through `node` or npm's `.cmd` shim | [npm](https://www.npmjs.com/package/@agentclientprotocol/claude-agent-acp), [setup](https://code.claude.com/docs/en/setup) |
 | Antigravity `agy` 1.4.12 | Binary **yes** (`cli_windows_x64.exe`, arm64). Whether `agy acp` works there is **unverified**. | ACP over stdio | [install.ps1](https://antigravity.google/cli/install.ps1) |
-| Herdr 0.9.5 (out of scope) | Yes, x64 only (`herdr-windows-x86_64.zip`) | Named-pipe IPC. Not used: terminals on Windows are out of scope. | [docs](https://herdr.dev/docs/windows-beta/) |
+| Herdr 0.9.5 (out of scope) | Yes, x86_64 only (`herdr-windows-x86_64.zip`) | Named-pipe IPC. Not used: `muqun-gateway` embeds Win32 ConPTY directly for `/api/pty/ws`. | [docs](https://herdr.dev/docs/windows-beta/) |
 | Tailscale | **Yes** | `tailscale serve` of a port needs no elevation; serving a path or socket needs an elevated caller | [CLI docs](https://tailscale.com/kb/1080/cli) |
 
 ## Current state of this repository
@@ -95,10 +95,10 @@ Phase numbers refer to the plan below.
 | Process identity | `/proc/<pid>/stat`, `proc_pidinfo`, `lsof`/`ss` port-to-pid and boot-id checks prove a pid is the process it claims to be. Windows needs `OpenProcess` + `GetProcessTimes` (start time as the incarnation) or `GetExtendedTcpTable`. | `src/terminal/backend/process_identity.rs`, `src/platform/lifecycle.rs`, `src/platform/launchd.rs` `process_alive`, `src/terminal/supervision.rs` | M | 1–2 |
 | Codex shared daemon | Adoption is `cfg(unix)` (`/tmp/codex-daemon-<uid>`, peer uid checks). On Windows the gateway falls back to a private stdio app-server. Upstream supports AF_UNIX on Windows, so adoption is portable later; the socket path and DACL checks differ. | `src/agents/adapters/codex/daemon.rs`, `src/agents/runtime/codex.rs` | M | later |
 | OpenCode service | Works natively (verified below). **`opencode service start` launched from an SSH session dies when the session ends** (OpenSSH's job object), so the gateway has to start it from a process that outlives the login, or the user starts it from the desktop. | `src/agents/adapters/opencode/discovery.rs` | S | 1 |
-| Terminal backends | **Out of scope.** `main` removed the tmux and Herdr socket backends; the built-in herdr-core terminal is Unix-only (`server` is stubbed off Unix and `session_socket` refuses). Terminals on Windows come from a separate desktop app; the gateway only has to report the absence honestly (see agent-only mode). | `src/terminal/` | n/a | n/a |
-| Agent-only mode | `setup` now defaults to the built-in herdr-core session (the tmux default is gone with the tmux backend). On Windows that session is reported unavailable and the gateway starts and serves agents; `/health` and `/api/meta` with no runnable terminal session should say "agent-only" rather than `backend_unavailable`, and terminal-only capabilities must be trimmed. Needs a matching App change. | `src/platform/server.rs`, `src/platform/setup.rs` | M | 1 |
+| Terminal backends | **Built-in ConPTY (`remote_pty_v1`) done; kept (`herdr-core`) Unix-only.** `muqun-gateway` compiles native Win32 ConPTY (`CreatePseudoConsole`) directly into `GET /api/pty/ws` and advertises `remote_pty_v1` on Windows (`pwsh.exe`, `powershell.exe`, or `%COMSPEC%`, spawned suspended into a kill-on-close Job Object). Persistent kept terminals (`herdr-core`) remain Unix-only (`kept_terminals.supported = false`), and `persistent: true` opens are refused cleanly. | `src/terminal/pty_ws.rs`, `src/platform/metadata.rs` | S (done) | 0 |
+| Kept-terminal absence | `setup` writes the default `herdr-core` session entry; on Windows `/api/meta` reports `kept_terminals.supported = false` while advertising `remote_pty_v1` for ephemeral ConPTY terminals, and Desktop opens ephemeral ConPTY tabs with a clear Windows non-kept notice. Paired mobile Apps opening legacy session routes still need graceful handling when no kept session runs. | `src/platform/server.rs`, `src/platform/setup.rs`, `desktop/src/term/gateway_pty.rs` | S–M | 1 |
 | State / config dirs | Already portable: `dirs::config_dir()` and `dirs::data_dir()` resolve to `%APPDATA%` (Roaming). Consider `%LOCALAPPDATA%` for state (the SQLCipher store, uploads, image caches), which should not roam. The DB key file relies on 0600 permissions, so Windows needs a user-only DACL or DPAPI. | `src/platform/store.rs`, `src/platform/store/db_key.rs` | S–M | 1 |
-| Service install / supervision | `service install` writes a LaunchAgent or a systemd user unit and drives `launchctl`/`systemctl`. Windows: **Task Scheduler "at logon, run as the user, limited"** (`schtasks /SC ONLOGON /RL LIMITED`, or the COM API) is the closest match: no admin, and it runs in the user's session, so agents see the user's profile and credentials. A Windows Service would run as another account and needs admin. A tray app is nicer but is a separate product. | `src/platform/service.rs`, `src/platform/lifecycle.rs`, `src/cli/mod.rs` | M | 2 |
+| Service install / supervision | **Implemented via Windows Task Scheduler (`\dev.osuki.muqun-gateway`).** `muqun-gateway service install` registers a user-session logon task (`LogonTrigger`, `InteractiveToken`, `LeastPrivilege`, `RestartOnFailure`, `<Hidden>true</Hidden>`) running `conhost.exe --headless "<exe>" run --config "<config>"` so no administrator password is required, agents access the user's profile and credentials, and zero console window appears on the desktop. `Desktop → Settings → Computers → Start at login` also controls it directly. | `src/platform/service.rs`, `src/platform/gateway_control.rs`, `src/platform/setup.rs` | M (done) | 0–2 |
 | Detach / `start` / `stop` | `start` detaches with `setsid`; `stop` signals the pid. Windows: `DETACHED_PROCESS \| CREATE_NEW_PROCESS_GROUP \| CREATE_NO_WINDOW`, and stop through a local control request or `TerminateProcess`. | `src/platform/lifecycle.rs` | S–M | 2 |
 | Installer | `install.sh` exits on anything but Darwin and Linux. Needs an `install.ps1` twin (`irm …/gateway.ps1 \| iex`) that downloads the zip, checks SHA256, installs to `%LOCALAPPDATA%\Programs\muqun-gateway`, adds it to the user `PATH`, and runs `setup`/`pair`. | `install.sh`, website | M | 2 |
 | Updater | `update` and `bootstrap-preview` replace the running binary in place and restart through launchd/systemd. **Windows cannot overwrite a running `.exe`**, but it can rename it. Rename `muqun-gateway.exe` to `.old`, move the new one in, restart through the scheduled task, and delete `.old` on the next start. Stubbed to "not supported" on this branch. | `src/platform/update.rs` (`apply_install`, `validate_destination`, `update_lock`), `target()` has no Windows entry | M | 2 |
@@ -121,33 +121,31 @@ The Windows job compiles, lints and tests on every PR, and uploads an unsigned
 **What a user gets:** nothing yet. Contributors get a gateway that stays
 buildable on Windows.
 
-### Phase 1: agent-only gateway, manual start, M (about 1–1.5 weeks)
+### Phase 1: usable Windows gateway + ConPTY terminals, manual start, M (about 1–1.5 weeks)
 
 - PATHEXT-aware binary lookup (`.exe`, `.cmd`), and spawning npm `.cmd` shims
   safely, or resolving them to `node <script>` (S).
 - Job Objects for agent process trees, so a stop kills the whole turn (M).
 - Windows process identity: `OpenProcess` plus process start time (S–M).
-- Agent-only `setup`, the default on Windows, plus `/health` and
-  `/api/meta` semantics with no terminal session: zero sessions, an
-  `agent_only` capability, and terminal capabilities trimmed (S–M).
-  **Depends on an App change:** the App has to read the capability and show
-  "terminals are not available on this computer" instead of trying to open a
-  terminal session.
+- Clean kept-terminal absence in `/health` and `/api/meta` when `herdr-core`
+  is absent on Windows, while keeping `remote_pty_v1` enabled for built-in
+  Win32 ConPTY terminals (S–M).
 - State in `%LOCALAPPDATA%`, with the DB key and pairing files protected by
   a user-only DACL (S–M).
 - Starting the OpenCode service so it outlives the shell or SSH session
   that started it (S).
 - Smaller items: skip the login-shell probe; a drive-letter pass over
   workspace paths and fences.
-- Smoke test on a real machine: pair the App, then run one low-effort turn
-  each on OpenCode, Codex, Qoder and Claude Code (through
-  `claude-agent-acp`).
+- Smoke test on a real machine: pair the App and Desktop, open a ConPTY
+  terminal tab, and run one low-effort turn each on OpenCode, Codex, Qoder
+  and Claude Code (through `claude-agent-acp`).
 
 **What a user gets:** they download the `.exe` from a CI run, then run
 `muqun-gateway setup` and `muqun-gateway run` in a terminal. After pairing
-the App, they can drive OpenCode, Codex, T3, Qoder, Pi (with Git Bash),
-Claude Code and DeepSeek from the phone. Not yet: terminals (out of scope),
-auto-start and self-update.
+Desktop or the App, they can open ephemeral ConPTY terminals and drive
+OpenCode, Codex, T3, Qoder, Pi (with Git Bash), Claude Code and DeepSeek.
+Not yet: persistent kept terminals (`herdr-core` is Unix-only), auto-start
+and self-update.
 
 ### Phase 2: installer, updater, service, M (about 1 week)
 
@@ -283,9 +281,9 @@ machine, so never recreate or reset the volume.
     `muqun-gateway setup` instead of a bare `os error 2`. `setup` writes
     `config.json` (with the built-in herdr-core session) and `pairing.json`;
     `run` listens on the configured port and enforces auth (401 without a
-    token, 403 for the admin token on device routes). On Windows the
-    herdr-core session is reported unavailable, as terminals are out of
-    scope.
+    token, 403 for the admin token on device routes). On Windows `herdr-core`
+    kept terminals report `supported: false`, while built-in Win32 ConPTY
+    (`remote_pty_v1`) serves interactive terminals over `GET /api/pty/ws`.
   - The gateway adopts the running OpenCode service (its event stream
     connects); `agent list` shows OpenCode reachable, and Codex, Qoder and Pi
     not installed (none were installed in the VM).

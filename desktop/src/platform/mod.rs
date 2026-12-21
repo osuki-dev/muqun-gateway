@@ -111,13 +111,31 @@ pub fn open_in_editor(path: &Path) -> anyhow::Result<()> {
 }
 
 /// Apply native window chrome without platform branches in the UI.
+///
+/// On Windows, transparent windows omit `App::titlebar` and pair with
+/// `WindowOptions::borderless(true)` so Rune's Win32 backdrop path engages
+/// `WS_EX_NOREDIRECTIONBITMAP` and `DWMWA_NCRENDERING_POLICY = DWMNCRP_DISABLED`
+/// (eliminating the GDI background bitmap and Windows 11's 1px DWM top border,
+/// while Rune's `DragRegionsHook` still answers `WM_NCHITTEST` with `HTCAPTION`
+/// on `.window_drag()` bands and the shell supplies 8-way `.window_resize()`
+/// edges). When `MUQUN_OPAQUE` forces an opaque swap chain, `CustomFrame` is
+/// attached via `Titlebar::controls(false)` so DWM retains native rounded
+/// corners, drop shadow, and resize borders.
 pub fn configure_window<S: 'static>(app: rune::App<S>) -> rune::App<S> {
     #[cfg(target_os = "macos")]
     {
         app.titlebar(rune::Titlebar::new(rune_kit::shell::TOOLBAR_HEIGHT))
             .macos_window(rune::MacWindowOptions::default().shadow(false))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        if see_through_window() {
+            app
+        } else {
+            app.titlebar(rune::Titlebar::new(rune_kit::shell::TOOLBAR_HEIGHT).controls(false))
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         app
     }
@@ -170,8 +188,9 @@ pub fn see_through_window() -> bool {
 /// Whether the window omits all native OS window chrome/frame so DirectComposition
 /// composites only the app's own rounded panels (`WS_EX_NOREDIRECTIONBITMAP` +
 /// `DWMNCRP_DISABLED`) with zero DWM top border or GDI background bitmap.
+/// Disabled under `MUQUN_OPAQUE`, which falls back to Rune's `CustomFrame`.
 pub fn borderless_window() -> bool {
-    cfg!(target_os = "windows")
+    cfg!(target_os = "windows") && see_through_window()
 }
 
 /// Whether the app clips its outer window corners in GPU shaders rather than

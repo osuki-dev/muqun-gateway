@@ -321,13 +321,18 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
 /// `gateway start`, then `answers` until it does: `Existing`, else
 /// `StartFailed`.
 fn start_with(gateway: &Path, timeout: Duration, answers: impl Fn() -> bool) -> Status {
-    let Ok(mut child) = Command::new(gateway)
-        .arg("start")
+    let mut cmd = Command::new(gateway);
+    cmd.arg("start")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let Ok(mut child) = cmd.spawn() else {
         return Status::StartFailed;
     };
     let started = Instant::now();
@@ -358,11 +363,20 @@ fn start_with(gateway: &Path, timeout: Duration, answers: impl Fn() -> bool) -> 
 }
 
 pub(super) fn search_path() -> Vec<PathBuf> {
-    let mut paths: Vec<_> = std::env::var_os("PATH")
-        .map(|value| std::env::split_paths(&value).collect())
-        .unwrap_or_default();
+    let mut paths = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            paths.push(dir.to_path_buf());
+        }
+    }
+    if let Some(env_paths) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&env_paths));
+    }
     if let Some(home) = dirs::home_dir() {
         paths.push(home.join(".local/bin"));
+    }
+    if let Some(local_data) = dirs::data_local_dir() {
+        paths.push(local_data.join("Programs").join("muqun-gateway"));
     }
     paths.extend([
         PathBuf::from("/opt/homebrew/bin"),

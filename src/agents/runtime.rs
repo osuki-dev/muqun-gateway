@@ -4086,7 +4086,7 @@ mod tests {
         assert_eq!(
             resolve_binary_in(Some(configured.to_str().unwrap()), Some(&path_var))
                 .expect("configured"),
-            std::fs::canonicalize(&configured).unwrap()
+            absolute(configured.clone())
         );
 
         // A configured path that is not there names itself rather than
@@ -4099,12 +4099,12 @@ mod tests {
         // Absent, it is `opencode` on PATH -- and the answer is the file.
         assert_eq!(
             resolve_binary_in(None, Some(&path_var)).expect("found on PATH"),
-            std::fs::canonicalize(&on_path).unwrap()
+            absolute(on_path.clone())
         );
         // A bare name is looked up the same way.
         assert_eq!(
             resolve_binary_in(Some("opencode"), Some(&path_var)).expect("bare name"),
-            std::fs::canonicalize(&on_path).unwrap()
+            absolute(on_path.clone())
         );
 
         // Nothing named `opencode` anywhere on PATH: an error that says how to

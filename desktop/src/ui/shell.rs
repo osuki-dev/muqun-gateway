@@ -874,8 +874,9 @@ fn window_resize_edges(maximized: bool) -> Option<El> {
 
 /// Close, minimize and maximize at the window's leading edge, where macOS
 /// puts its traffic lights. Windows draws these itself with the app's own
-/// glyphs (its custom titlebar hides Rune's trailing caption buttons); macOS
-/// has the system traffic lights and Linux keeps the desktop's frame.
+/// glyphs inside its borderless DirectComposition window (and hides Rune's
+/// trailing caption buttons in the `MUQUN_OPAQUE` custom-titlebar fallback);
+/// macOS has the system traffic lights and Linux keeps the desktop's frame.
 fn window_controls(s: &UiState, k: &Kit, maximized: bool) -> Option<El> {
     if !crate::platform::draws_window_controls() {
         return None;
@@ -1356,4 +1357,139 @@ fn revert_banner(s: &UiState, k: &Kit) -> El {
         .key("revert-banner")
         .mx(16.0)
         .mt(8.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn triggers_window_drag(rt: &mut rune::Runtime<UiState>, x: f32, y: f32) -> bool {
+        let _ = rt.take_titlebar_action();
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        let first = rt.take_titlebar_action();
+        let second = if first.is_none() {
+            rt.pointer_move(x + 8.0, y);
+            rt.take_titlebar_action()
+        } else {
+            None
+        };
+        rt.pointer_up(x + 8.0, y);
+        let _ = rt.take_titlebar_action();
+        matches!(first.or(second), Some(rune::TitlebarAction::Drag))
+    }
+
+    #[test]
+    fn docked_panel_corners_round_outer_edges_when_outer_radius_is_set() {
+        let (radii, sides) =
+            docked_panel_corners_with_outer([false, true, false, false], 8.0, 12.0, 14.0);
+        assert_eq!(radii, [14.0, 12.0, 12.0, 14.0]);
+        assert_eq!(
+            trim_outer_borders(sides, [false, true, false, false], true),
+            [0.0, 1.0, 0.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn top_titlebar_exposes_window_drag_across_all_modes_and_collapsed_sidebar() {
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        crate::ui::test_state::home(&mut s);
+
+        let mut rt = rune::Runtime::new(
+            s,
+            |s: &UiState, cx: &mut Cx<UiState>| {
+                let k = Kit::neutral(s.dark);
+                let mut layer = Vec::new();
+                let root = view(s, cx, &k, &mut layer);
+                rune_kit::root(root, layer)
+            },
+            (1200.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+
+        let settle = |rt: &mut rune::Runtime<UiState>| {
+            rt.frame(0.0);
+            for _ in 0..8 {
+                rt.frame(0.1);
+            }
+        };
+
+        // 1. Sidebar open: sidebar titlebar drags, and main top strip drags across Home,
+        //    Settings, Tasks, Inbox, Mao, plugin Page, and single Session.
+        for mode in [
+            Mode::Home,
+            Mode::Settings,
+            Mode::Tasks,
+            Mode::Inbox,
+            Mode::Mao,
+            Mode::Session,
+        ] {
+            rt.state.active_plugin_page = None;
+            rt.state.go(mode);
+            settle(&mut rt);
+            let sidebar_w = rt.state.sidebar.shown_width();
+            assert!(
+                triggers_window_drag(&mut rt, sidebar_w - 56.0, 20.0),
+                "open sidebar titlebar should drag window in {mode:?}"
+            );
+            assert!(
+                triggers_window_drag(&mut rt, 760.0, 12.0),
+                "main top band should drag window in {mode:?}"
+            );
+        }
+
+        // Plugin page (Terminal in Page slot) with sidebar open and collapsed.
+        rt.state.active_plugin_page = Some("terminal".into());
+        settle(&mut rt);
+        assert!(
+            triggers_window_drag(&mut rt, 760.0, 18.0),
+            "plugin page header should drag window"
+        );
+
+        // 2. Sidebar collapsed: main top band still drags in Home, Settings, Tasks, Inbox,
+        //    Mao, plugin Page, and Split view (via the leading clearance drag band).
+        rt.state.sidebar.set_open(false);
+        for mode in [
+            Mode::Home,
+            Mode::Settings,
+            Mode::Tasks,
+            Mode::Inbox,
+            Mode::Mao,
+        ] {
+            rt.state.active_plugin_page = None;
+            rt.state.go(mode);
+            settle(&mut rt);
+            assert!(
+                triggers_window_drag(&mut rt, 760.0, 12.0),
+                "collapsed-sidebar main top band should drag window in {mode:?}"
+            );
+        }
+
+        rt.state.active_plugin_page = None;
+        rt.state.go(Mode::Session);
+        rt.state.tiles = vec![
+            crate::ui::Tile::session("s-a"),
+            crate::ui::Tile::session("s-b"),
+        ];
+        rt.state.tile_tree = crate::config::TileNode::Split {
+            across: true,
+            ratio: 0.5,
+            a: Box::new(crate::config::TileNode::Leaf(0)),
+            b: Box::new(crate::config::TileNode::Leaf(1)),
+        };
+        settle(&mut rt);
+        assert!(rt.state.in_split());
+        let clear_drag = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("tile-window-drag-clear-0"))
+            .expect("collapsed-sidebar split view must expose tile-window-drag-clear-0");
+        let drag_x = clear_drag.rect[0] + clear_drag.rect[2] - 8.0;
+        let drag_y = clear_drag.rect[1] + clear_drag.rect[3] * 0.5;
+        assert!(
+            triggers_window_drag(&mut rt, drag_x, drag_y),
+            "collapsed-sidebar split view clearance strip should drag window at ({drag_x}, {drag_y})"
+        );
+    }
 }

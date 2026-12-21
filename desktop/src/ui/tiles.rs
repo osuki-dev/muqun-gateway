@@ -361,10 +361,15 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
     let language = s.cfg.general.language;
     let focused = i == s.focus;
     let content = &s.tiles[i].content;
+    let split_clear_drag = s.in_split() && place.clear > 0.0;
     let mut head = row()
         .key("tile-head")
         .h(HEAD_H)
-        .pl(12.0 + place.clear)
+        .pl(if split_clear_drag {
+            4.0
+        } else {
+            12.0 + place.clear
+        })
         .motion(super::panes::SPRING)
         .pr(6.0)
         .gap(8.0)
@@ -552,6 +557,13 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
         .gap(4.0)
         .center_y()
         .hover_group()
+        .children(split_clear_drag.then(|| {
+            el().key(format!("tile-window-drag-clear-{i}"))
+                .w(4.0 + place.clear)
+                .h_full()
+                .window_drag()
+                .a11y_hidden()
+        }))
         .child(drag_area);
     // Move and close: visible under the pointer, always reachable by menu.
     let menu_open = s.menu == Some(OpenMenu::Tile(i));
@@ -2152,7 +2164,8 @@ pub fn toggle_clearance(s: &UiState, inset: f32) -> f32 {
         return 0.0;
     }
     let lights = if inset > 0.0 { inset + 8.0 } else { 12.0 };
-    lights + 28.0 + 8.0 - super::panes::FRAME - 12.0
+    let split_drag_room = if s.in_split() { 32.0 } else { 0.0 };
+    lights + 28.0 + 8.0 + split_drag_room - super::panes::FRAME - 12.0
 }
 
 fn ghost_leaf(i: usize) -> El {

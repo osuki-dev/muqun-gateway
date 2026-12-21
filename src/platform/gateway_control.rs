@@ -100,23 +100,32 @@ fn config_changed_since_start_at(config_path: &Path, state_dir: &Path, running: 
 
 /// Resolve the installed `muqun-gateway` executable for lifecycle/service commands.
 pub fn resolve_gateway_binary() -> Option<PathBuf> {
+    let bin_name = format!("muqun-gateway{}", std::env::consts::EXE_SUFFIX);
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("muqun-gateway"));
+            candidates.push(dir.join(&bin_name));
         }
     }
     if let Some(home) = dirs::home_dir() {
-        candidates.push(home.join(".local/bin/muqun-gateway"));
+        candidates.push(home.join(".local/bin").join(&bin_name));
     }
-    candidates.push(PathBuf::from("/opt/homebrew/bin/muqun-gateway"));
-    candidates.push(PathBuf::from("/usr/local/bin/muqun-gateway"));
+    if let Some(local_data) = dirs::data_local_dir() {
+        candidates.push(
+            local_data
+                .join("Programs")
+                .join("muqun-gateway")
+                .join(&bin_name),
+        );
+    }
+    candidates.push(PathBuf::from("/opt/homebrew/bin").join(&bin_name));
+    candidates.push(PathBuf::from("/usr/local/bin").join(&bin_name));
     if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
         return Some(found);
     }
     std::env::var_os("PATH").and_then(|paths| {
         std::env::split_paths(&paths)
-            .map(|dir| dir.join("muqun-gateway"))
+            .map(|dir| dir.join(&bin_name))
             .find(|p| p.is_file())
     })
 }
@@ -278,8 +287,15 @@ fn apply_config_edit_at(
 fn run_gateway_cli(args: &[&str]) -> anyhow::Result<String> {
     let bin = resolve_gateway_binary()
         .ok_or_else(|| anyhow::anyhow!("muqun-gateway binary was not found on this computer"))?;
-    let output = ProcessCommand::new(&bin)
-        .args(args)
+    let mut cmd = ProcessCommand::new(&bin);
+    cmd.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = cmd
         .output()
         .with_context(|| format!("failed to run {}", bin.display()))?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();

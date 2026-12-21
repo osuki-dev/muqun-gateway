@@ -3155,15 +3155,21 @@ pub fn view(
         .gap(4.0)
         .center_y()
         .preserve_focus_on_press(true)
+        .window_drag()
         .child(crate::plugin::window::dock_tabs(s, k).unwrap_or_else(|| {
             el().key("shell-tabs-viewport")
                 .scroll_x()
                 .h(34.0)
-                .grow(1.0)
                 .shrink()
                 .min_w(0.0)
                 .child(shell_tabs(s, k, false))
-        }));
+        }))
+        .child(
+            el().key("terminal-head-spacer")
+                .grow(1.0)
+                .h_full()
+                .a11y_hidden(),
+        );
     if s.term.is_prefix_armed() {
         header = header.child(prefix_badge(k, ""));
     }

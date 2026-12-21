@@ -1131,9 +1131,6 @@ async fn send_exit_frame(
 ) -> Result<(), ()> {
     let payload = match exit {
         PtyExit::Code(code) => json!({"t": "exit", "code": code}),
-        #[cfg(unix)]
-        PtyExit::Signal(signal) => json!({"t": "exit", "signal": signal}),
-        #[cfg(not(unix))]
         PtyExit::Signal(signal) => json!({"t": "exit", "signal": signal}),
     };
     send_frame(socket, codec, &payload.to_string()).await
@@ -1514,6 +1511,7 @@ mod windows {
     };
 
     const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
     const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
     const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
     const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
@@ -1575,10 +1573,24 @@ mod windows {
             info_len: u32,
         ) -> i32;
         fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> i32;
+        fn ResumeThread(thread: RawHandle) -> u32;
         fn TerminateJobObject(job: RawHandle, exit_code: u32) -> i32;
         fn TerminateProcess(process: RawHandle, exit_code: u32) -> i32;
         fn WaitForSingleObject(handle: RawHandle, milliseconds: u32) -> u32;
         fn GetExitCodeProcess(process: RawHandle, exit_code: *mut u32) -> i32;
+    }
+
+    fn hresult_to_io_error(hr: i32, op: &str) -> io::Error {
+        let u = hr as u32;
+        // `HRESULT_FROM_WIN32(err)` uses `FACILITY_WIN32` (`0x8007_xxxx`), encoding
+        // the Win32 error code in the low 16 bits.
+        if (u & 0xFFFF_0000) == 0x8007_0000 {
+            let code = (u & 0xFFFF) as i32;
+            if code != 0 {
+                return io::Error::from_raw_os_error(code);
+            }
+        }
+        io::Error::other(format!("{op} failed ({u:#010x})"))
     }
 
     fn coord(size: WinSize) -> Coord {
@@ -1859,7 +1871,7 @@ mod windows {
                 )
             };
             if hr < 0 || raw_hpc.is_null() {
-                return Err(io::Error::from_raw_os_error(hr));
+                return Err(hresult_to_io_error(hr, "CreatePseudoConsole"));
             }
         }
         // ConPTY duplicated the device ends into `conhost`; drop our copies now so
@@ -1929,8 +1941,11 @@ mod windows {
         si_ex.startup_info.dw_flags = STARTF_USESTDHANDLES;
         si_ex.lp_attribute_list = attr_ptr;
 
+        let job = create_kill_on_close_job();
+
         let mut pi: ProcessInformation = unsafe { mem::zeroed() };
-        // SAFETY: spawns the shell attached to `raw_hpc` with Unicode environment and `cwd`.
+        // SAFETY: spawns the shell suspended and attached to `raw_hpc` so we can assign
+        // it to `job` before its primary thread executes or spawns any descendants.
         let spawned = unsafe {
             CreateProcessW(
                 ptr::null(),
@@ -1938,7 +1953,7 @@ mod windows {
                 ptr::null(),
                 ptr::null(),
                 0,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
                 env_block.as_ptr().cast::<c_void>(),
                 cwd_wide.as_ptr(),
                 &raw mut si_ex.startup_info,
@@ -1948,21 +1963,37 @@ mod windows {
         if spawned == 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: thread handle is unused; process handle is owned below.
-        let proc_owned = unsafe {
-            let _ = CloseHandle(pi.h_thread);
-            OwnedHandle::from_raw_handle(pi.h_process)
+        // SAFETY: wraps both freshly created process and thread handles immediately.
+        let (proc_owned, thread_owned) = unsafe {
+            (
+                OwnedHandle::from_raw_handle(pi.h_process),
+                OwnedHandle::from_raw_handle(pi.h_thread),
+            )
         };
 
-        let job = create_kill_on_close_job();
         if let Some(job_ref) = job.as_ref() {
             use std::os::windows::io::AsRawHandle as _;
-            // SAFETY: best-effort assignment of child process to kill-on-close job object.
+            // SAFETY: assigns the still-suspended child to the kill-on-close job object
+            // before `ResumeThread`, preventing early child/grandchild escape.
             unsafe {
                 let _ =
                     AssignProcessToJobObject(job_ref.as_raw_handle(), proc_owned.as_raw_handle());
             }
         }
+        {
+            use std::os::windows::io::AsRawHandle as _;
+            // SAFETY: resumes the suspended primary thread of the newly spawned shell.
+            let prev_suspend = unsafe { ResumeThread(thread_owned.as_raw_handle()) };
+            if prev_suspend == u32::MAX {
+                let err = io::Error::last_os_error();
+                // SAFETY: terminates the unresumed child on `ResumeThread` failure.
+                unsafe {
+                    let _ = TerminateProcess(proc_owned.as_raw_handle(), 1);
+                }
+                return Err(err);
+            }
+        }
+        drop(thread_owned);
 
         let wait_raw = {
             use std::os::windows::io::AsRawHandle as _;

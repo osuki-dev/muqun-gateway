@@ -292,6 +292,10 @@ pub fn unkept_notice(meta: &Value) -> &'static str {
                 ends when its tab closes or the connection drops";
     }
     if kept["supported"] == false {
+        if meta["platform"].as_str() == Some("windows") {
+            return "Windows ConPTY terminal: shells are not kept on Windows, so this shell \
+                    ends when its tab closes or the connection drops";
+        }
         return "This build of Muqun Gateway has no terminal server, so terminals are not kept. \
                 This shell ends when its tab closes or the connection drops";
     }
@@ -570,7 +574,7 @@ impl<'a> Driver<'a> {
             match meta(&gateway).await {
                 Ok(body) => {
                     let kept = offers_kept(&capability_list(&body));
-                    if !kept && body["platform"].as_str() != Some("windows") {
+                    if !kept {
                         self.to.notice(unkept_notice(&body));
                     }
                     self.is_macos = Some(is_macos_meta(&body));
@@ -1003,5 +1007,25 @@ impl Link {
     async fn close(&mut self, kill: bool) {
         let _ = self.send(&json!({"t": "close", "kill": kill})).await;
         let _ = self.socket.close(None).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unkept_notice_distinguishes_windows_conpty_from_missing_unix_server() {
+        let win = json!({
+            "platform": "windows",
+            "kept_terminals": { "supported": false }
+        });
+        assert!(unkept_notice(&win).contains("Windows ConPTY terminal"));
+
+        let unix = json!({
+            "platform": "linux",
+            "kept_terminals": { "supported": false }
+        });
+        assert!(unkept_notice(&unix).contains("no terminal server"));
     }
 }

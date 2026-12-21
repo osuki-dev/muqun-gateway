@@ -1230,13 +1230,39 @@ mod windows {
             .replace('\'', "&apos;")
     }
 
+    fn system_conhost() -> String {
+        let root = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        let candidate = root.join(r"System32\conhost.exe");
+        if candidate.is_file() {
+            candidate.to_string_lossy().into_owned()
+        } else {
+            String::from(r"C:\Windows\System32\conhost.exe")
+        }
+    }
+
+    fn strip_verbatim(raw: &str) -> &str {
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            if rest.as_bytes().get(1) == Some(&b':') {
+                return rest;
+            }
+        }
+        raw
+    }
+
+    fn no_window(cmd: &mut ProcessCommand) -> &mut ProcessCommand {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW)
+    }
+
     fn current_user() -> Result<String> {
         // `whoami` names the account the task manager resolves; `USERDOMAIN`
         // is `WORKGROUP` on a workgroup machine, which Task Scheduler refuses.
-        let output = ProcessCommand::new("whoami")
-            .stdin(Stdio::null())
-            .output()
-            .context("failed to run whoami")?;
+        let mut cmd = ProcessCommand::new("whoami");
+        no_window(&mut cmd).stdin(Stdio::null());
+        let output = cmd.output().context("failed to run whoami")?;
         let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         if output.status.success() && !text.is_empty() {
             return Ok(text);
@@ -1248,8 +1274,19 @@ mod windows {
 
     fn task_xml(paths: &ServicePaths) -> Result<String> {
         let user = xml_escape(&current_user()?);
-        let exe = xml_escape(&paths.exe.to_string_lossy());
-        let args = xml_escape(&format!("run --config \"{}\"", paths.config.display()));
+        // Launch `muqun-gateway.exe` under `conhost.exe --headless` (a native
+        // `WINDOWS_GUI` subsystem binary): Task Scheduler creates zero visible
+        // console window at logon or on `schtasks /Run`, while `muqun-gateway`
+        // and every CLI child it spawns (`git`, agents) share the headless
+        // pseudo-console without ever flashing console windows on the desktop.
+        let conhost = xml_escape(&system_conhost());
+        let exe_raw = paths.exe.to_string_lossy();
+        let exe_clean = strip_verbatim(&exe_raw);
+        let cfg_raw = paths.config.to_string_lossy();
+        let cfg_clean = strip_verbatim(&cfg_raw);
+        let args = xml_escape(&format!(
+            "--headless \"{exe_clean}\" run --config \"{cfg_clean}\""
+        ));
         Ok(format!(
             r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -1283,7 +1320,7 @@ mod windows {
     </IdleSettings>
     <AllowStartOnDemand>true</AllowStartOnDemand>
     <Enabled>true</Enabled>
-    <Hidden>false</Hidden>
+    <Hidden>true</Hidden>
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <WakeToRun>false</WakeToRun>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
@@ -1295,7 +1332,7 @@ mod windows {
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>{exe}</Command>
+      <Command>{conhost}</Command>
       <Arguments>{args}</Arguments>
     </Exec>
   </Actions>
@@ -1317,11 +1354,9 @@ mod windows {
     }
 
     fn schtasks(args: &[&str]) -> Result<std::process::Output> {
-        ProcessCommand::new("schtasks")
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .context("failed to run schtasks")
+        let mut cmd = ProcessCommand::new("schtasks");
+        no_window(&mut cmd).args(args).stdin(Stdio::null());
+        cmd.output().context("failed to run schtasks")
     }
 
     fn query_xml() -> Option<String> {
@@ -1370,6 +1405,7 @@ mod windows {
             return Ok(());
         }
         let _ = schtasks(&["/End", "/TN", SERVICE_LABEL]);
+        stop_running_owner_if_alive();
         let output = schtasks(&["/Delete", "/TN", SERVICE_LABEL, "/F"])?;
         anyhow::ensure!(
             output.status.success(),
@@ -1396,12 +1432,27 @@ mod windows {
 
     pub(super) fn ensure_current_install(paths: &ServicePaths) -> Result<()> {
         let xml = query_xml().context("cannot read the installed service task")?;
-        let exe = paths.exe.to_string_lossy().to_ascii_lowercase();
+        let exe_raw = paths.exe.to_string_lossy();
+        let exe = strip_verbatim(&exe_raw).to_ascii_lowercase();
+        let xml_norm = xml.replace(r"\\?\", "").to_ascii_lowercase();
         anyhow::ensure!(
-            xml.to_ascii_lowercase().contains(&exe),
+            xml_norm.contains(&exe),
             "the installed service runs another installation; reinstall it with `muqun-gateway service install`"
         );
         Ok(())
+    }
+
+    fn stop_running_owner_if_alive() {
+        let short_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < short_deadline && gateway_running() {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if let Ok(state) = crate::state_dir() {
+            if let Ok(Some(pid)) = crate::platform::state_lock::running_owner(&state) {
+                let _ = crate::stop_pid(pid);
+            }
+        }
+        wait_stopped();
     }
 
     fn wait_stopped() {
@@ -1424,11 +1475,11 @@ mod windows {
             }
             ServiceAction::Stop => {
                 let _ = schtasks(&["/End", "/TN", SERVICE_LABEL]);
-                wait_stopped();
+                stop_running_owner_if_alive();
             }
             ServiceAction::Restart => {
                 let _ = schtasks(&["/End", "/TN", SERVICE_LABEL]);
-                wait_stopped();
+                stop_running_owner_if_alive();
                 let output = schtasks(&["/Run", "/TN", SERVICE_LABEL])?;
                 anyhow::ensure!(
                     output.status.success(),
@@ -1918,14 +1969,23 @@ mod tests {
     #[test]
     fn the_unit_lives_under_the_users_own_home() {
         // The claim the installer makes to the reader -- nothing system-wide,
-        // no administrator password -- is only true if this stays inside $HOME.
+        // no administrator password -- is only true if this stays inside $HOME
+        // on Unix or in the user's own Task Scheduler entry on Windows.
         let unit = unit_path().expect("home directory");
-        let home = dirs::home_dir().expect("home directory");
-        assert!(
-            unit.starts_with(&home),
-            "{} escaped {}",
-            unit.display(),
-            home.display()
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            unit,
+            PathBuf::from(format!(r"Task Scheduler:\{SERVICE_LABEL}"))
         );
+        #[cfg(not(target_os = "windows"))]
+        {
+            let home = dirs::home_dir().expect("home directory");
+            assert!(
+                unit.starts_with(&home),
+                "{} escaped {}",
+                unit.display(),
+                home.display()
+            );
+        }
     }
 }
