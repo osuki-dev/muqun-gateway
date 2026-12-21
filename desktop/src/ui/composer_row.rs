@@ -33,8 +33,70 @@ const GLYPH: f32 = 14.0;
 const ROW_GAP: f32 = 8.0;
 /// Between the composer's action buttons.
 pub const ACTION_GAP: f32 = 6.0;
+/// Compact-tile gap between inline action buttons.
+pub const COMPACT_ACTION_GAP: f32 = 4.0;
 /// The card's own side padding (12 pt each side).
 pub const CARD_PAD: f32 = 24.0;
+
+#[derive(Clone, Copy, Debug)]
+struct RowMetrics {
+    compact: bool,
+    pill_h: f32,
+    icon_pill: f32,
+    px: f32,
+    pill_pad: f32,
+    menu_pill_pad: f32,
+    glyph: f32,
+    agent_icon: f32,
+    row_gap: f32,
+    min_fold: usize,
+}
+
+impl RowMetrics {
+    const FULL: Self = Self {
+        compact: false,
+        pill_h: PILL_H,
+        icon_pill: ICON_PILL,
+        px: 12.0,
+        pill_pad: PILL_PAD,
+        menu_pill_pad: MENU_PILL_PAD,
+        glyph: GLYPH,
+        agent_icon: super::composer::AGENT_ICON,
+        row_gap: ROW_GAP,
+        min_fold: 0,
+    };
+
+    const COMPACT: Self = Self {
+        compact: true,
+        pill_h: 26.0,
+        icon_pill: 26.0,
+        px: 8.0,
+        pill_pad: 18.0,
+        menu_pill_pad: 18.0,
+        glyph: 12.5,
+        agent_icon: 13.5,
+        row_gap: 5.0,
+        min_fold: 1,
+    };
+
+    fn for_mode(compact: bool) -> Self {
+        if compact {
+            Self::COMPACT
+        } else {
+            Self::FULL
+        }
+    }
+
+    fn radius(self, k: &Kit) -> f32 {
+        if self.compact {
+            k.radius.md
+        } else {
+            k.radius.lg
+        }
+    }
+}
+
+const PILL_H: f32 = 32.0;
 
 fn text_w(s: &str, style: rune::TextStyle) -> f32 {
     rune::text::measure(s, &[], style, None).0
@@ -222,79 +284,85 @@ impl Controls {
     }
 
     /// The row's width at fold `f`, as it will lay out.
+    #[cfg(test)]
     fn width(&self, k: &Kit, f: Fold) -> f32 {
+        self.width_with(k, f, RowMetrics::FULL)
+    }
+
+    fn width_with(&self, k: &Kit, f: Fold, m: RowMetrics) -> f32 {
         let btn_font = k.ty.small_medium;
         let mut items: Vec<f32> = Vec::new();
         if !f.more_agent {
-            items.push(ICON_PILL);
+            items.push(m.icon_pill);
         }
-        if let Some(m) = &self.model {
-            let reload_only = m.models.is_empty() && m.variants.is_empty();
+        if let Some(mc) = &self.model {
+            let reload_only = mc.models.is_empty() && mc.variants.is_empty();
             match f.model {
                 ModelLook::Split => {
-                    if m.models.is_empty() {
-                        items.push(text_w(&format!("{} ↻", m.name), btn_font) + PILL_PAD);
+                    if mc.models.is_empty() {
+                        items.push(text_w(&format!("{} ↻", mc.name), btn_font) + m.pill_pad);
                     } else {
-                        items.push(text_w(&m.name, btn_font) + MENU_PILL_PAD);
+                        items.push(text_w(&mc.name, btn_font) + m.menu_pill_pad);
                     }
-                    if let Some(e) = &m.effort {
-                        items.push(text_w(e, btn_font) + MENU_PILL_PAD);
+                    if let Some(e) = &mc.effort {
+                        items.push(text_w(e, btn_font) + m.menu_pill_pad);
                     }
                 }
                 ModelLook::Joined => {
                     if reload_only {
-                        items.push(text_w(&reload_label(m, f.model), btn_font) + PILL_PAD);
+                        items.push(text_w(&reload_label(mc, f.model), btn_font) + m.pill_pad);
                     } else {
-                        items.push(text_w(&joined(m), btn_font) + PILL_PAD);
+                        items.push(text_w(&joined(mc), btn_font) + m.pill_pad);
                     }
                 }
                 ModelLook::Name => {
                     if reload_only {
-                        items.push(text_w(&reload_label(m, f.model), btn_font) + PILL_PAD);
+                        items.push(text_w(&reload_label(mc, f.model), btn_font) + m.pill_pad);
                     } else {
-                        items.push(text_w(&m.name, btn_font) + PILL_PAD);
+                        items.push(text_w(&mc.name, btn_font) + m.pill_pad);
                     }
                 }
                 ModelLook::Short => {
                     if reload_only {
-                        items.push(text_w(&reload_label(m, f.model), btn_font) + PILL_PAD);
+                        items.push(text_w(&reload_label(mc, f.model), btn_font) + m.pill_pad);
                     } else {
-                        items.push(text_w(short_name(&m.name), btn_font) + PILL_PAD);
+                        items.push(text_w(short_name(&mc.name), btn_font) + m.pill_pad);
                     }
                 }
                 ModelLook::Icon => {
                     if reload_only {
                         items.push(
-                            (text_w(&reload_label(m, f.model), btn_font) + PILL_PAD).max(ICON_PILL),
+                            (text_w(&reload_label(mc, f.model), btn_font) + m.pill_pad)
+                                .max(m.icon_pill),
                         );
                     } else {
-                        items.push(ICON_PILL);
+                        items.push(m.icon_pill);
                     }
                 }
             }
         }
         if !f.more_branch {
             if let Some(label) = self.branch_text(f.branch_icon) {
-                items.push(GLYPH + 5.0 + text_w(label, btn_font) + PILL_PAD);
+                items.push(m.glyph + 5.0 + text_w(label, btn_font) + m.pill_pad);
             }
             if let Some(pr) = self.git.as_ref().and_then(|g| g.pull_request.as_ref()) {
                 let pr_label = format!("#{}", pr.number);
-                items.push(text_w(&pr_label, btn_font) + PILL_PAD);
+                items.push(text_w(&pr_label, btn_font) + m.pill_pad);
             }
         }
         if self.has_more(f) {
-            items.push(ICON_PILL);
+            items.push(m.icon_pill);
         }
-        let gaps = items.len().saturating_sub(1) as f32 * ROW_GAP;
+        let gaps = items.len().saturating_sub(1) as f32 * m.row_gap;
         items.iter().sum::<f32>() + gaps
     }
 
     /// The richest fold that fits `room` points, or `None` when even the
     /// narrowest does not.
-    fn fit(&self, k: &Kit, room: f32) -> Option<Fold> {
-        (0..=FOLDS.len())
+    fn fit_with(&self, k: &Kit, room: f32, m: RowMetrics) -> Option<Fold> {
+        (m.min_fold..=FOLDS.len())
             .map(fold_at)
-            .find(|f| self.width(k, *f) <= room)
+            .find(|f| self.width_with(k, *f, m) <= room)
     }
 }
 
@@ -346,8 +414,10 @@ fn pill_button(
     help: Option<String>,
     open: bool,
     menu: OpenMenu,
+    m: RowMetrics,
 ) -> El {
     let square = matches!(face, Face::Glyph(..));
+    let glyph_sz = m.glyph;
     let mut b = Button::new(label)
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
@@ -358,14 +428,16 @@ fn pill_button(
     }
     b = match face {
         Face::Text(t) => b.label_with(move |font, ink| text(t).font(font).color(ink)),
-        Face::Glyph(glyph) => b.label_with(move |_, ink| icon(glyph, GLYPH).color(ink)),
+        Face::Glyph(glyph) => b.label_with(move |_, ink| icon(glyph, glyph_sz).color(ink)),
     };
     let mut e = b.build(k).key(key.to_string());
     if square {
-        e = e.w(ICON_PILL).min_w(ICON_PILL).px(0.0);
+        e = e.w(m.icon_pill).min_w(m.icon_pill).px(0.0);
+    } else if m.compact {
+        e = e.px(m.px).py(0.0);
     }
     let [c0, c1, _] = crate::theme::look::highlight_colors_for(k, k.dark);
-    let mut e = e.h(32.0).radius(k.radius.lg).border(0.0, c0.alpha(0.0));
+    let mut e = e.h(m.pill_h).radius(m.radius(k)).border(0.0, c0.alpha(0.0));
     if open {
         e = e.linear_gradient(
             std::f32::consts::FRAC_PI_2,
@@ -377,7 +449,7 @@ fn pill_button(
     e
 }
 
-fn agent_chip(s: &UiState, c: &Controls, k: &Kit) -> El {
+fn agent_chip(s: &UiState, c: &Controls, k: &Kit, m: RowMetrics) -> El {
     if c.busy {
         let brand = super::agents::color(&c.agent_id, c.dark);
         let label = format!("{} · {}", c.agent_name, c.tr("Working"));
@@ -386,35 +458,31 @@ fn agent_chip(s: &UiState, c: &Controls, k: &Kit) -> El {
             .role("status")
             .label(label.clone())
             .help(label)
-            .w(ICON_PILL)
-            .min_w(ICON_PILL)
-            .h(32.0)
-            .radius(k.radius.lg)
+            .w(m.icon_pill)
+            .min_w(m.icon_pill)
+            .h(m.pill_h)
+            .radius(m.radius(k))
             .fill(brand.alpha(0.14))
             .border(1.0, brand.alpha(0.32))
             .center()
-            .child(super::agents::working_mark(
-                &c.agent_id,
-                super::composer::AGENT_ICON,
-                k,
-            ));
+            .child(super::agents::working_mark(&c.agent_id, m.agent_icon, k));
     }
-    let mark = super::agents::mark(&c.agent_id, super::composer::AGENT_ICON, c.dark).a11y_hidden();
+    let mark = super::agents::mark(&c.agent_id, m.agent_icon, c.dark).a11y_hidden();
     row()
         .key("agent")
         .role("image")
         .label(c.agent_name.clone())
         .help(c.agent_name.clone())
-        .w(ICON_PILL)
-        .min_w(ICON_PILL)
-        .h(32.0)
-        .radius(k.radius.lg)
+        .w(m.icon_pill)
+        .min_w(m.icon_pill)
+        .h(m.pill_h)
+        .radius(m.radius(k))
         .fill(k.c.layer_01.alpha(s.look().surface_alpha(0.55)))
         .center()
         .child(mark)
 }
 
-fn reload_model(s: &UiState, k: &Kit, c: &Controls, label: String) -> El {
+fn reload_model(s: &UiState, k: &Kit, c: &Controls, label: String, m: RowMetrics) -> El {
     Button::new(label)
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
@@ -426,14 +494,15 @@ fn reload_model(s: &UiState, k: &Kit, c: &Controls, label: String) -> El {
         })
         .build(k)
         .key("model-reload")
-        .h(32.0)
-        .px(12.0)
+        .h(m.pill_h)
+        .px(m.px)
         .py(0.0)
-        .radius(k.radius.lg)
+        .radius(m.radius(k))
         .fill(k.c.layer_01.alpha(s.look().surface_alpha(0.55)))
         .border(0.0, k.c.bg_accent.alpha(0.0))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn model_chips(
     s: &UiState,
     c: &Controls,
@@ -441,14 +510,15 @@ fn model_chips(
     k: &Kit,
     layer: &mut Vec<El>,
     f: Fold,
+    m: RowMetrics,
     line: El,
 ) -> El {
-    let Some(m) = &c.model else { return line };
+    let Some(mc) = &c.model else { return line };
     let open = s.menu == Some(OpenMenu::Model);
     if f.model == ModelLook::Split {
         let mut line = line;
-        line = line.child(if m.models.is_empty() {
-            reload_model(s, k, c, reload_label(m, f.model))
+        line = line.child(if mc.models.is_empty() {
+            reload_model(s, k, c, reload_label(mc, f.model), m)
         } else {
             model_menu(
                 s,
@@ -459,14 +529,14 @@ fn model_chips(
                 super::Slot::Session,
                 &c.agent_id,
                 open,
-                m.name.clone(),
+                mc.name.clone(),
                 catalog,
-                &m.models,
-                m.current.as_ref(),
+                &mc.models,
+                mc.current.as_ref(),
                 switch_model,
             )
         });
-        if !m.variants.is_empty() {
+        if !mc.variants.is_empty() {
             line = line.child(effort_menu(
                 s,
                 k,
@@ -474,22 +544,22 @@ fn model_chips(
                 &c.asid.0,
                 super::Slot::Session,
                 s.menu == Some(OpenMenu::Effort),
-                m.variant.as_deref(),
-                &m.variants,
+                mc.variant.as_deref(),
+                &mc.variants,
             ));
         }
         return line;
     }
-    let whole = joined(m);
+    let whole = joined(mc);
     let help = format!("{} {whole}", c.tr("Model:"));
     let face = match f.model {
         ModelLook::Joined => Face::Text(whole.clone()),
-        ModelLook::Name => Face::Text(m.name.clone()),
-        ModelLook::Short => Face::Text(short_name(&m.name).to_string()),
+        ModelLook::Name => Face::Text(mc.name.clone()),
+        ModelLook::Short => Face::Text(short_name(&mc.name).to_string()),
         _ => Face::Glyph(&MODEL),
     };
-    if m.models.is_empty() && m.variants.is_empty() {
-        return line.child(reload_model(s, k, c, reload_label(m, f.model)));
+    if mc.models.is_empty() && mc.variants.is_empty() {
+        return line.child(reload_model(s, k, c, reload_label(mc, f.model), m));
     }
     let trigger = pill_button(
         s,
@@ -500,6 +570,7 @@ fn model_chips(
         Some(help),
         open,
         OpenMenu::Model,
+        m,
     );
     line.child(super::model_picker::popup(
         s,
@@ -511,15 +582,23 @@ fn model_chips(
         super::Slot::Session,
         &c.agent_id,
         catalog,
-        &m.models,
-        m.current.as_ref(),
+        &mc.models,
+        mc.current.as_ref(),
         switch_model,
     ))
 }
 
-fn branch_control(s: &UiState, c: &Controls, k: &Kit, _layer: &mut Vec<El>, f: Fold) -> Option<El> {
+fn branch_control(
+    s: &UiState,
+    c: &Controls,
+    k: &Kit,
+    _layer: &mut Vec<El>,
+    f: Fold,
+    m: RowMetrics,
+) -> Option<El> {
     let label = c.branch_text(f.branch_icon)?.to_string();
     let display = label.clone();
+    let glyph_sz = m.glyph;
     let help = c.git.as_ref().map(|g| {
         let mut parts = Vec::new();
         if let Some(ref repo) = g.repo_name {
@@ -544,11 +623,11 @@ fn branch_control(s: &UiState, c: &Controls, k: &Kit, _layer: &mut Vec<El>, f: F
             .label(label)
             .gap(5.0)
             .center_y()
-            .h(32.0)
-            .px(12.0)
-            .radius(k.radius.lg)
+            .h(m.pill_h)
+            .px(m.px)
+            .radius(m.radius(k))
             .fill(k.c.layer_01.alpha(s.look().surface_alpha(0.55)))
-            .child(icon(&super::icons::BRANCH, GLYPH).color(k.c.icon_muted))
+            .child(icon(&super::icons::BRANCH, glyph_sz).color(k.c.icon_muted))
             .child(text(display).font(k.ty.small).color(k.c.text_muted))
     } else {
         let target_asid = c.asid.0.clone();
@@ -559,7 +638,7 @@ fn branch_control(s: &UiState, c: &Controls, k: &Kit, _layer: &mut Vec<El>, f: F
                 row()
                     .gap(5.0)
                     .center_y()
-                    .child(icon(&super::icons::BRANCH, GLYPH).color(ink))
+                    .child(icon(&super::icons::BRANCH, glyph_sz).color(ink))
                     .child(text(display).font(font).color(ink))
             })
             .on_press(move |s: &mut UiState, tx: &mut rune::Tx| {
@@ -570,10 +649,10 @@ fn branch_control(s: &UiState, c: &Controls, k: &Kit, _layer: &mut Vec<El>, f: F
         }
         btn.build(k)
             .key("branch")
-            .h(32.0)
-            .px(12.0)
+            .h(m.pill_h)
+            .px(m.px)
             .py(0.0)
-            .radius(k.radius.lg)
+            .radius(m.radius(k))
             .fill(k.c.layer_01.alpha(s.look().surface_alpha(0.55)))
             .border(0.0, k.c.bg_accent.alpha(0.0))
     };
@@ -595,16 +674,16 @@ fn branch_control(s: &UiState, c: &Controls, k: &Kit, _layer: &mut Vec<El>, f: F
             })
             .build(k)
             .key("composer-pr")
-            .h(32.0)
-            .px(10.0)
+            .h(m.pill_h)
+            .px(if m.compact { 8.0 } else { 10.0 })
             .py(0.0)
-            .radius(k.radius.lg)
+            .radius(m.radius(k))
             .fill(k.c.bg_accent.alpha(if s.dark { 0.14 } else { 0.10 }))
             .border(0.0, k.c.bg_accent.alpha(0.0));
         return Some(
             row()
                 .key("branch-group")
-                .gap(ROW_GAP)
+                .gap(m.row_gap)
                 .center_y()
                 .child(chip)
                 .child(pr_btn),
@@ -614,7 +693,14 @@ fn branch_control(s: &UiState, c: &Controls, k: &Kit, _layer: &mut Vec<El>, f: F
 }
 
 /// The "…" menu: whatever the fold moved out of the row.
-fn more_menu(s: &UiState, c: &Controls, k: &Kit, layer: &mut Vec<El>, f: Fold) -> El {
+fn more_menu(
+    s: &UiState,
+    c: &Controls,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    f: Fold,
+    m: RowMetrics,
+) -> El {
     let open = s.menu == Some(OpenMenu::ComposerMore);
     let label = c.tr("More controls");
     let trigger = pill_button(
@@ -626,6 +712,7 @@ fn more_menu(s: &UiState, c: &Controls, k: &Kit, layer: &mut Vec<El>, f: Fold) -
         Some(label.to_string()),
         open,
         OpenMenu::ComposerMore,
+        m,
     );
     let mut menu = Menu::new(format!("composer-more-{}", c.asid.0))
         .placement(rune_kit::Placement::TopStart)
@@ -705,30 +792,32 @@ fn build(
     k: &Kit,
     layer: &mut Vec<El>,
     f: Fold,
+    m: RowMetrics,
 ) -> El {
     let mut line = row()
         .key("pills")
-        .gap(ROW_GAP)
+        .gap(m.row_gap)
         .center_y()
         .min_w(0.0)
         .shrink()
         .clip_soft(0.0);
     if !f.more_agent {
-        line = line.child(agent_chip(s, c, k));
+        line = line.child(agent_chip(s, c, k, m));
     }
-    line = model_chips(s, c, catalog, k, layer, f, line);
+    line = model_chips(s, c, catalog, k, layer, f, m, line);
     if !f.more_branch {
-        if let Some(b) = branch_control(s, c, k, layer, f) {
+        if let Some(b) = branch_control(s, c, k, layer, f, m) {
             line = line.child(b);
         }
     }
     if c.has_more(f) {
-        line = line.child(more_menu(s, c, k, layer, f));
+        line = line.child(more_menu(s, c, k, layer, f, m));
     }
     line
 }
 
 /// The row on a line of its own, `room` points wide.
+#[allow(dead_code)]
 pub fn own_line(
     s: &UiState,
     c: &Controls,
@@ -737,8 +826,24 @@ pub fn own_line(
     layer: &mut Vec<El>,
     room: f32,
 ) -> El {
-    let f = c.fit(k, room).unwrap_or_else(|| fold_at(FOLDS.len()));
-    build(s, c, catalog, k, layer, f)
+    own_line_sized(s, c, catalog, k, layer, room, false)
+}
+
+/// The row on a line of its own, using compact `26pt` joined pills in multi-tile mode.
+pub fn own_line_sized(
+    s: &UiState,
+    c: &Controls,
+    catalog: Option<&crate::hub::CatalogView>,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    room: f32,
+    compact: bool,
+) -> El {
+    let m = RowMetrics::for_mode(compact);
+    let f = c
+        .fit_with(k, room, m)
+        .unwrap_or_else(|| fold_at(FOLDS.len()));
+    build(s, c, catalog, k, layer, f, m)
 }
 
 #[cfg(test)]
@@ -788,6 +893,27 @@ mod tests {
         let c = claude();
         let widths: Vec<f32> = (0..=FOLDS.len()).map(|l| c.width(&k, fold_at(l))).collect();
         assert!(widths.windows(2).all(|w| w[1] <= w[0]), "{widths:?}");
+
+        let compact_widths: Vec<f32> = (RowMetrics::COMPACT.min_fold..=FOLDS.len())
+            .map(|l| c.width_with(&k, fold_at(l), RowMetrics::COMPACT))
+            .collect();
+        assert!(
+            compact_widths.windows(2).all(|w| w[1] <= w[0]),
+            "compact fold widths must be monotonically non-increasing: {compact_widths:?}"
+        );
+        for (l, &cw) in (RowMetrics::COMPACT.min_fold..=FOLDS.len()).zip(&compact_widths) {
+            let fw = c.width(&k, fold_at(l));
+            assert!(
+                cw < fw,
+                "compact fold {l} ({cw}) must be narrower than full ({fw})"
+            );
+        }
+        assert_eq!(
+            c.fit_with(&k, f32::INFINITY, RowMetrics::COMPACT)
+                .map(|f| f.model),
+            Some(ModelLook::Joined),
+            "compact tile row must start with Model + Effort joined into one pill"
+        );
     }
 
     #[test]

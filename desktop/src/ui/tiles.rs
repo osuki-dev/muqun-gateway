@@ -936,52 +936,89 @@ fn status_mark(
 fn parked_composer(s: &UiState, k: &Kit, look: &Look, i: usize, layer: &mut Vec<El>) -> El {
     let language = s.cfg.general.language;
     let asid = s.tiles[i].asid.as_deref().unwrap_or_default();
+    let compact_tile = composer::is_compact_tile(s);
+    let action_sz = if compact_tile {
+        composer::COMPACT_ACTION_SIZE
+    } else {
+        36.0
+    };
+    let send_icon_sz = if compact_tile {
+        composer::COMPACT_SEND_ICON
+    } else {
+        composer::SEND_ICON
+    };
+    let send_radius = if compact_tile {
+        k.radius.md
+    } else {
+        k.radius.lg
+    };
+    let action_gap = if compact_tile {
+        super::composer_row::COMPACT_ACTION_GAP
+    } else {
+        super::composer_row::ACTION_GAP
+    };
+    let icon_ctrl_size = if compact_tile {
+        ControlSize::Large
+    } else {
+        ControlSize::ExtraLarge
+    };
     let mut parked_draft = s.tiles[i].slot.draft.clone();
     parked_draft.focused = false;
     let parked_suggestion = composer::parked_prompt_suggestion(s, i).map(str::to_owned);
     let placeholder = parked_suggestion
         .as_deref()
         .unwrap_or_else(|| tr_ref(language, "Message…"));
+    let inline_visuals = composer::parked_inline_images(s, i, compact_tile);
     let editor = rune_kit::TextArea::new(&parked_draft)
         .placeholder(placeholder)
         .label(tr_ref(language, "Draft"))
         .width(None)
-        .auto_grow(1, 12)
+        .auto_grow(
+            1,
+            if compact_tile {
+                composer::COMPACT_MAX_ROWS
+            } else {
+                12
+            },
+        )
         .pill_style(composer::draft_pill_style(k))
-        .build(&composer::bare_field(k))
+        .pill_inline_image(move |id| {
+            let v = inline_visuals.get(id)?;
+            Some(
+                rune::InlineImage::new(v.pixels.clone(), v.width, v.ascent, v.descent)
+                    .label(v.label.clone()),
+            )
+        })
+        .build(&composer::bare_field_sized(k, compact_tile))
         .motion(look.focus_fade())
         .key("draft")
         // This is a preview until its tile is active. Let the card receive the
         // first click instead of focusing an editor that is replaced on activation.
         .inert()
         .w_full();
-    let mut actions = row()
-        .gap(super::composer_row::ACTION_GAP)
-        .w_full()
-        .min_h(36.0)
-        .center_y()
-        .child(
-            IconButton::new(&super::parts::glyphs::ATTACH)
-                .label(tr_ref(language, "Attach"))
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::ExtraLarge)
-                .on_press(move |s: &mut UiState| {
-                    s.focus_tile(i);
-                    crate::platform::dialogs::attach_files(
-                        s.current()
-                            .and_then(|x| x.directory.as_ref())
-                            .map(std::path::PathBuf::from),
-                    );
-                })
-                .build(k),
-        )
-        .child(el().grow(1.0));
+    let tools = row().gap(action_gap).center_y().shrink().min_w(0.0).child(
+        IconButton::new(&super::parts::glyphs::ATTACH)
+            .label(tr_ref(language, "Attach"))
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(icon_ctrl_size)
+            .on_press(move |s: &mut UiState| {
+                s.focus_tile(i);
+                crate::platform::dialogs::attach_files(
+                    s.current()
+                        .and_then(|x| x.directory.as_ref())
+                        .map(std::path::PathBuf::from),
+                );
+            })
+            .build(k)
+            .key("attach"),
+    );
+    let mut actions = row().key("composer-actions").gap(action_gap).center_y();
     if s.cfg.voice.usable() {
         actions = actions.child(
             IconButton::new(&super::voice::MIC)
                 .label(tr_ref(language, "Dictate"))
                 .variant(IconButtonVariant::Ghost)
-                .control_size(ControlSize::ExtraLarge)
+                .control_size(icon_ctrl_size)
                 .on_press(move |s: &mut UiState| {
                     s.focus_tile(i);
                     s.toggle_voice();
@@ -992,8 +1029,8 @@ fn parked_composer(s: &UiState, k: &Kit, look: &Look, i: usize, layer: &mut Vec<
     }
     let submit = if parked_suggestion.is_some() {
         Button::new(tr_ref(language, "Accept suggestion"))
-            .label_with(|_, ink| {
-                rune::icon(&composer::ACCEPT_SUGGESTION, composer::SEND_ICON).color(ink)
+            .label_with(move |_, ink| {
+                rune::icon(&composer::ACCEPT_SUGGESTION, send_icon_sz).color(ink)
             })
             .control_size(ControlSize::Regular)
             .variant(ButtonVariant::Outline)
@@ -1004,12 +1041,12 @@ fn parked_composer(s: &UiState, k: &Kit, look: &Look, i: usize, layer: &mut Vec<
                 composer::accept_prompt_suggestion(s);
             })
             .build(k)
-            .size(36.0, 36.0)
+            .size(action_sz, action_sz)
             .key("accept-suggestion")
-            .radius(k.radius.lg)
+            .radius(send_radius)
     } else {
         Button::new(tr_ref(language, "Send"))
-            .label_with(|_, ink| rune::icon(&composer::SEND, composer::SEND_ICON).color(ink))
+            .label_with(move |_, ink| rune::icon(&composer::SEND, send_icon_sz).color(ink))
             .control_size(ControlSize::Regular)
             .variant(ButtonVariant::Submit)
             .disabled(
@@ -1022,12 +1059,12 @@ fn parked_composer(s: &UiState, k: &Kit, look: &Look, i: usize, layer: &mut Vec<
                 composer::submit_session(s);
             })
             .build(k)
-            .size(36.0, 36.0)
+            .size(action_sz, action_sz)
             .key("send")
-            .radius(k.radius.lg)
+            .radius(send_radius)
     };
     actions = actions.child(submit);
-    let card = col()
+    let mut card = col()
         .key(composer::card_layout_key(Some(asid), s.in_split()))
         .on_drop_files(move |s: &mut UiState, files, _| {
             s.focus_tile(i);
@@ -1041,14 +1078,33 @@ fn parked_composer(s: &UiState, k: &Kit, look: &Look, i: usize, layer: &mut Vec<
         })
         .on_background_press(move |s: &mut UiState| s.focus_tile(i))
         .w_full()
-        .gap(4.0)
-        .px(16.0)
-        .pt(8.0)
-        .pb(8.0)
-        .child(editor)
-        .child(actions);
+        .gap(4.0);
+    card = if compact_tile {
+        card.px(8.0).py(6.0).child(
+            row()
+                .key("composer-inline-row")
+                .w_full()
+                .gap(6.0)
+                .child(tools.h(action_sz).self_end())
+                .child(editor.w(0.0).grow(1.0).shrink().min_w(0.0))
+                .child(actions.h(action_sz).self_end()),
+        )
+    } else {
+        card.px(16.0).pt(8.0).pb(8.0).child(editor).child(
+            row()
+                .w_full()
+                .min_h(action_sz)
+                .center_y()
+                .child(tools)
+                .child(el().grow(1.0))
+                .child(actions),
+        )
+    };
     let full_width = s.has_multiple_visible_tiles();
-    let mut deck = col().key("composer-deck").w_full().gap(6.0);
+    let mut deck = col()
+        .key("composer-deck")
+        .w_full()
+        .gap(if compact_tile { 4.0 } else { 6.0 });
     if !full_width {
         deck = deck.max_w(super::timeline::FEED_MAX_W);
     }
@@ -1081,7 +1137,10 @@ fn parked_composer(s: &UiState, k: &Kit, look: &Look, i: usize, layer: &mut Vec<
         Some(i),
     );
     deck = deck
-        .child(composer::composer_card(k, look, card, false, false, false).w_full())
+        .child(
+            composer::composer_card_sized(k, look, card, false, false, false, compact_tile)
+                .w_full(),
+        )
         .child(footer);
     col()
         .key("composer")
@@ -1092,8 +1151,8 @@ fn parked_composer(s: &UiState, k: &Kit, look: &Look, i: usize, layer: &mut Vec<
         } else {
             16.0
         })
-        .pt(6.0)
-        .pb(8.0)
+        .pt(if compact_tile { 4.0 } else { 6.0 })
+        .pb(if compact_tile { 6.0 } else { 8.0 })
         .child(deck)
 }
 
@@ -4462,5 +4521,185 @@ mod tests {
             rt.frame(1.0 / 60.0);
         }
         assert_panel_materials(&rt, "window_opacity=1.0", false);
+    }
+
+    #[test]
+    fn compact_tile_composer_uses_inline_single_row_grows_multiline_and_restores_on_zoom() {
+        use rune::{Env, Runtime};
+
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.cfg.appearance.reduced_motion = true;
+        crate::ui::test_state::split(&mut s);
+        s.splash = None;
+        s.focus_tile(0);
+
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let sorted_by_x = |rt: &Runtime<UiState>, key: &str| {
+            let mut v: Vec<_> = rt
+                .elements()
+                .into_iter()
+                .filter(|n| n.key.as_deref() == Some(key))
+                .map(|n| n.rect)
+                .collect();
+            v.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            v
+        };
+
+        // 1. Multi-tile split renders the compact 1-row inline composer in both focused and parked tiles.
+        let composers = sorted_by_x(&rt, "composer");
+        let inline_rows = sorted_by_x(&rt, "composer-inline-row");
+        let sends = sorted_by_x(&rt, "send");
+        let attaches = sorted_by_x(&rt, "attach");
+        let drafts = sorted_by_x(&rt, "draft");
+        let footers = sorted_by_x(&rt, "composer-footer");
+        assert_eq!(composers.len(), 2);
+        assert_eq!(
+            inline_rows.len(),
+            2,
+            "both focused and parked split tiles must render inline single-row card"
+        );
+        assert_eq!(sends.len(), 2);
+        assert_eq!(attaches.len(), 2);
+        assert_eq!(drafts.len(), 2);
+        assert_eq!(footers.len(), 2);
+
+        // Focused and parked tiles match height exactly, with ~80pt total height, 28x28 Send, and 26pt footer.
+        assert!(
+            (composers[0][3] - composers[1][3]).abs() < 0.5,
+            "focused and parked compact composer heights must match: {:?}",
+            composers
+        );
+        assert!(
+            composers[0][3] <= 86.0,
+            "empty compact tile composer should stay <= 86pt tall (down from ~140pt), got {:?}",
+            composers[0]
+        );
+        for idx in 0..2 {
+            assert!(
+                (sends[idx][2] - composer::COMPACT_ACTION_SIZE).abs() < 0.5
+                    && (sends[idx][3] - composer::COMPACT_ACTION_SIZE).abs() < 0.5,
+                "tile {idx} send button must be 28x28 in compact tile mode: {:?}",
+                sends[idx]
+            );
+            assert!(
+                (footers[idx][3] - composer::COMPACT_FOOTER_H).abs() < 1.0,
+                "tile {idx} footer must be 26pt tall in compact tile mode: {:?}",
+                footers[idx]
+            );
+            // Inline layout: attach, draft, and send sit side-by-side on one horizontal row.
+            assert!(
+                attaches[idx][0] + attaches[idx][2] <= drafts[idx][0] + 1.0
+                    && drafts[idx][0] + drafts[idx][2] <= sends[idx][0] + 1.0,
+                "tile {idx} attach ({:?}), draft ({:?}), send ({:?}) must lay out horizontally inline",
+                attaches[idx],
+                drafts[idx],
+                sends[idx]
+            );
+            assert!(
+                (attaches[idx][1] - sends[idx][1]).abs() < 1.0,
+                "tile {idx} attach and send must align vertically on 1-line draft"
+            );
+        }
+        assert!(
+            rt.elements()
+                .iter()
+                .all(|n| n.key.as_deref() != Some("effort-pill")),
+            "compact tile footer must join Model + Effort into a single pill"
+        );
+
+        // 2. Typing/pasting multiline text grows the inline card upward while keeping attach & send pinned bottom,
+        //    stays identical on blur/park, and caps growth at COMPACT_MAX_ROWS (6 lines).
+        let one_line_h = composers[0][3];
+        rt.state.draft = composer::fresh("line 1\nline 2\nline 3\nline 4");
+        rt.invalidate();
+        rt.settle_all();
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        let four_line_focused = sorted_by_x(&rt, "composer")[0];
+        let four_line_send = sorted_by_x(&rt, "send")[0];
+        let four_line_attach = sorted_by_x(&rt, "attach")[0];
+        let four_line_inline = sorted_by_x(&rt, "composer-inline-row")[0];
+        assert!(
+            four_line_focused[3] > one_line_h + 40.0,
+            "4-line draft must expand compact composer upward: 1-line={one_line_h}, 4-line={:?}",
+            four_line_focused
+        );
+        assert!(
+            ((four_line_inline[1] + four_line_inline[3]) - (four_line_send[1] + four_line_send[3]))
+                .abs()
+                < 1.0
+                && ((four_line_inline[1] + four_line_inline[3])
+                    - (four_line_attach[1] + four_line_attach[3]))
+                    .abs()
+                    < 1.0,
+            "attach and send must remain anchored to bottom edge of multiline inline row"
+        );
+
+        // Blur left tile by focusing right tile: 4-line left composer keeps exact height when parked.
+        rt.state.focus_tile(1);
+        rt.invalidate();
+        rt.settle_all();
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        let four_line_parked = sorted_by_x(&rt, "composer")[0];
+        assert!(
+            (four_line_focused[3] - four_line_parked[3]).abs() < 0.5,
+            "multiline compact composer must keep exact height when unfocused: focused={:?}, parked={:?}",
+            four_line_focused,
+            four_line_parked
+        );
+
+        // Refocus left tile and enter 10 lines -> capped at COMPACT_MAX_ROWS (6 lines).
+        rt.state.focus_tile(0);
+        rt.state.draft = composer::fresh("1\n2\n3\n4\n5\n6");
+        rt.invalidate();
+        rt.settle_all();
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        let six_line_h = sorted_by_x(&rt, "composer")[0][3];
+        rt.state.draft = composer::fresh("1\n2\n3\n4\n5\n6\n7\n8\n9\n10");
+        rt.invalidate();
+        rt.settle_all();
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        let ten_line_h = sorted_by_x(&rt, "composer")[0][3];
+        assert!(
+            (ten_line_h - six_line_h).abs() < 1.0,
+            "compact tile composer must cap auto-grow at 6 rows: 6-line={six_line_h}, 10-line={ten_line_h}"
+        );
+
+        // 3. Maximizing (zooming) a single tile restores the spacious 2-row single-session composer (36x36 Send, 32pt footer).
+        rt.state.draft = composer::fresh("");
+        rt.state.toggle_tile_zoom();
+        rt.invalidate();
+        rt.settle_all();
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            sorted_by_x(&rt, "composer-inline-row").is_empty(),
+            "zoomed single tile must restore spacious 2-row composer"
+        );
+        let zoomed_send = sorted_by_x(&rt, "send")[0];
+        let zoomed_footer = sorted_by_x(&rt, "composer-footer")[0];
+        assert!(
+            (zoomed_send[2] - 36.0).abs() < 0.5 && (zoomed_send[3] - 36.0).abs() < 0.5,
+            "zoomed single tile must restore 36x36 Send button, got {:?}",
+            zoomed_send
+        );
+        assert!(
+            (zoomed_footer[3] - 32.0).abs() < 1.0,
+            "zoomed single tile must restore 32pt footer, got {:?}",
+            zoomed_footer
+        );
     }
 }
