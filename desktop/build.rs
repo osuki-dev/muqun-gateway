@@ -14,6 +14,12 @@ fn main() {
         if ci { "1" } else { "0" }
     );
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    // Windows gives a thread 1 MB of stack by default. Rune's window/GPU
+    // startup runs deeper in unoptimised debug builds than fits there; reserve
+    // 8 MB for the main thread, matching Linux and macOS.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+    }
     let locales_dir = Path::new("locales");
     rune_i18n::codegen::generate(locales_dir, &out_dir).expect("generate rune-i18n catalogs");
     generate_glyph_catalog(Path::new("assets/glyphs"), &out_dir)
