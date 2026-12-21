@@ -57,6 +57,11 @@
 //! belong, and an interactive one additionally reads `.zshrc`/`.bashrc`, which
 //! is where prompts, completions and version managers live. Those are slow,
 //! occasionally interactive, and not this process's business.
+//!
+//! Windows has no POSIX login shell to probe and no tmux to repair a locale
+//! for, so [`adopt`] and [`login_path`] do nothing there and the Unix helpers
+//! are allowed to be unused.
+#![cfg_attr(not(unix), allow(dead_code))]
 
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -149,10 +154,15 @@ pub fn login_path() -> Option<String> {
     if std::env::var("MUQUN_NO_LOGIN_ENV").is_ok() {
         return None;
     }
-    static LOGIN_PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    LOGIN_PATH
-        .get_or_init(|| probe_login_shell().and_then(|env| env.path))
-        .clone()
+    #[cfg(not(unix))]
+    return None;
+    #[cfg(unix)]
+    {
+        static LOGIN_PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        LOGIN_PATH
+            .get_or_init(|| probe_login_shell().and_then(|env| env.path))
+            .clone()
+    }
 }
 
 /// Which shell to ask.
@@ -256,35 +266,42 @@ pub fn adopt() -> Vec<String> {
     if std::env::var("MUQUN_NO_LOGIN_ENV").is_ok() {
         return Vec::new();
     }
-    let mut notes = Vec::new();
-    let login = probe_login_shell().unwrap_or_default();
+    // Windows has no POSIX login shell to probe and no tmux whose locale
+    // would need repairing; PATH is already the user's own.
+    #[cfg(not(unix))]
+    return Vec::new();
+    #[cfg(unix)]
+    {
+        let mut notes = Vec::new();
+        let login = probe_login_shell().unwrap_or_default();
 
-    let current = std::env::var("PATH").unwrap_or_default();
-    if let Some(from_shell) = login.path {
-        let widened = merged(&current, &from_shell);
-        if widened != current {
-            notes.push(format!("PATH: added {}", added_entries(&current, &widened)));
-            std::env::set_var("PATH", &widened);
+        let current = std::env::var("PATH").unwrap_or_default();
+        if let Some(from_shell) = login.path {
+            let widened = merged(&current, &from_shell);
+            if widened != current {
+                notes.push(format!("PATH: added {}", added_entries(&current, &widened)));
+                std::env::set_var("PATH", &widened);
+            }
         }
-    }
 
-    if effective_ctype().is_none() {
-        // The login shell's own, when it has a usable one, so a machine that
-        // works in Chinese keeps working in Chinese. Otherwise any UTF-8
-        // locale: this is set to stop tmux mangling bytes, not to choose a
-        // language.
-        let ctype = login
-            .ctype
-            .filter(|value| is_utf8(value))
-            .unwrap_or_else(|| FALLBACK_CTYPE.to_owned());
-        notes.push(format!(
-            "LC_CTYPE={ctype}: nothing in this environment named a UTF-8 locale, \
-             and tmux replaces every byte it will not print"
-        ));
-        std::env::set_var("LC_CTYPE", &ctype);
-    }
+        if effective_ctype().is_none() {
+            // The login shell's own, when it has a usable one, so a machine that
+            // works in Chinese keeps working in Chinese. Otherwise any UTF-8
+            // locale: this is set to stop tmux mangling bytes, not to choose a
+            // language.
+            let ctype = login
+                .ctype
+                .filter(|value| is_utf8(value))
+                .unwrap_or_else(|| FALLBACK_CTYPE.to_owned());
+            notes.push(format!(
+                "LC_CTYPE={ctype}: nothing in this environment named a UTF-8 locale, \
+                 and tmux replaces every byte it will not print"
+            ));
+            std::env::set_var("LC_CTYPE", &ctype);
+        }
 
-    notes
+        notes
+    }
 }
 
 /// What widening `PATH` gained, for the one log line it writes.
