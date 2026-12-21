@@ -50,6 +50,9 @@ mod imp {
             (pid, IsWindowVisible(hwnd))
         };
         let _ = owner;
+        if pid == std::process::id() {
+            tracing::info!(hwnd, visible, "win chrome: our window");
+        }
         if pid == std::process::id() && visible != 0 {
             let round = DWMWCP_ROUND;
             let none = DWMWA_COLOR_NONE;
