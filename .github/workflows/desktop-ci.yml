@@ -302,10 +302,18 @@ jobs:
           test -f "$PREFIX/share/muqun-desktop/bundled-plugins/review-center/plugin.json"
           mkdir -p "$XDG_CONFIG_HOME/muqun-desktop"
           touch "$XDG_CONFIG_HOME/muqun-desktop/keep-on-uninstall"
+          Xvfb :99 -screen 0 1280x800x24 -ac -nolisten tcp > xvfb.log 2>&1 &
+          xpid=$!
+          trap 'kill "$xpid" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do [ -S /tmp/.X11-unix/X99 ] && break; sleep 0.5; done
+          if [ ! -S /tmp/.X11-unix/X99 ]; then
+            cat xvfb.log
+            echo "::error::Xvfb did not create its X11 socket"
+            exit 1
+          fi
           set +e
-          RUST_LOG=info,muqun_desktop=debug WINIT_UNIX_BACKEND=x11 \
-            xvfb-run -a -s "-screen 0 1280x800x24" \
-            timeout -s TERM 25 "$PREFIX/bin/muqun-desktop" > smoke.log 2>&1
+          RUST_LOG=info,muqun_desktop=debug DISPLAY=:99 WINIT_UNIX_BACKEND=x11 \
+            env -u WAYLAND_DISPLAY -u XAUTHORITY timeout -s TERM 25 "$PREFIX/bin/muqun-desktop" > smoke.log 2>&1
           code=$?
           set -e
           cat smoke.log

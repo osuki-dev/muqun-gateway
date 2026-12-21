@@ -204,7 +204,10 @@ pub fn rounds_window_corners() -> bool {
 /// true so the caller leaves. The event loop can only be created once per
 /// process, so the retry is a fresh process with `MUQUN_OPAQUE=1`.
 pub fn retry_with_opaque_window() -> bool {
-    if !see_through_window() || std::env::var_os("MUQUN_OPAQUE").is_some() {
+    if !cfg!(target_os = "windows")
+        || !see_through_window()
+        || std::env::var_os("MUQUN_OPAQUE").is_some()
+    {
         return false;
     }
     let Ok(exe) = std::env::current_exe() else {
