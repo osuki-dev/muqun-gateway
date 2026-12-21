@@ -36,6 +36,7 @@ unsafe extern "C" {
     fn CFRelease(cf: *const std::ffi::c_void);
 }
 
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub(crate) enum HelperEvent {
     Metadata(Vec<u8>),
     Frame {
@@ -192,7 +193,7 @@ fn preferred_render_node() -> Option<String> {
     })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn preferred_render_node() -> Option<String> {
     None
 }

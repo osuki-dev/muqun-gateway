@@ -89,10 +89,39 @@ pub fn probe(lock: &Path) -> GatewayPresence {
     }
 }
 
-/// The gateway service runs on macOS and Linux only.
+/// Windows has no `flock`, but the gateway's state lock there is a
+/// `LockFileEx` lock taken through std's file lock, which the shared std probe
+/// sees the same way: an exclusive holder makes it return `WouldBlock`.
 #[cfg(not(unix))]
-pub fn probe(_lock: &Path) -> GatewayPresence {
-    GatewayPresence::NotRunning
+pub fn probe(lock: &Path) -> GatewayPresence {
+    let file = match std::fs::File::open(lock) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return GatewayPresence::NotRunning
+        }
+        Err(err) => {
+            return GatewayPresence::Unknown {
+                lock: lock.to_owned(),
+                error: err.to_string(),
+            }
+        }
+    };
+    match file.try_lock_shared() {
+        Ok(()) => GatewayPresence::NotRunning,
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let pid = std::fs::read_to_string(lock)
+                .ok()
+                .and_then(|text| text.trim().parse().ok());
+            GatewayPresence::Running {
+                lock: lock.to_owned(),
+                pid,
+            }
+        }
+        Err(std::fs::TryLockError::Error(err)) => GatewayPresence::Unknown {
+            lock: lock.to_owned(),
+            error: err.to_string(),
+        },
+    }
 }
 
 #[cfg(all(test, unix))]

@@ -22,6 +22,7 @@ const RELEASE_API: &str = "https://muqun.dev/api/releases/desktop";
 pub const GATEWAY_INSTALL_URL: &str = "https://muqun.dev/#install";
 const GATEWAY_RELEASE_API: &str = "https://muqun.dev/api/releases/gateway";
 const GATEWAY_INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
+#[cfg(unix)]
 const GATEWAY_OUTPUT_LIMIT: usize = 32 * 1024;
 pub const RELEASE_CACHE_TTL: Duration = Duration::from_secs(600);
 const INSTALLED: &str = env!("CARGO_PKG_VERSION");
@@ -461,6 +462,7 @@ fn gateway_installer_script() -> Option<PathBuf> {
     None
 }
 
+#[cfg(unix)]
 fn gateway_installer_path_env() -> Option<std::ffi::OsString> {
     let mut entries = Vec::new();
     let mut push_unique = |path: PathBuf| {
@@ -496,10 +498,12 @@ pub(crate) fn validate_gateway_install_args(version: &str, channel: &str) -> Res
     Ok(())
 }
 
+#[cfg(any(unix, test))]
 fn truncate_error_line(line: &str) -> String {
     line.chars().take(240).collect()
 }
 
+#[cfg(any(unix, test))]
 fn last_error_line(output: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(output);
     let lines: Vec<&str> = text

@@ -37,6 +37,7 @@ pub enum Claim {
     /// This process is the instance; [`Primary::serve`] answers later launches.
     Primary(Primary),
     /// Another instance took the request; this process should exit.
+    #[cfg_attr(not(unix), allow(dead_code))]
     Forwarded,
 }
 
