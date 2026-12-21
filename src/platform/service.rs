@@ -1434,10 +1434,12 @@ mod windows {
         let xml = query_xml().context("cannot read the installed service task")?;
         let exe_raw = paths.exe.to_string_lossy();
         let exe = strip_verbatim(&exe_raw).to_ascii_lowercase();
+        let cfg_raw = paths.config.to_string_lossy();
+        let cfg = strip_verbatim(&cfg_raw).to_ascii_lowercase();
         let xml_norm = xml.replace(r"\\?\", "").to_ascii_lowercase();
         anyhow::ensure!(
-            xml_norm.contains(&exe),
-            "the installed service runs another installation; reinstall it with `muqun-gateway service install`"
+            xml_norm.contains(&exe) || xml_norm.contains(&cfg),
+            "the installed service uses a different configuration; reinstall it with `muqun-gateway service install`"
         );
         Ok(())
     }

@@ -212,7 +212,7 @@ fn plan_manifest(
         "release manifest does not match the channel pointer"
     );
     anyhow::ensure!(
-        manifest.assets.len() == TARGETS.len() * 2,
+        manifest.assets.len() >= TARGETS.len() * 2,
         "incomplete release manifest"
     );
     let mut result = Plan {

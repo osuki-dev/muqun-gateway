@@ -55,9 +55,13 @@ jobs:
           path: linux
       - uses: actions/download-artifact@v4
         with:
+          name: muqun-desktop-Windows
+          path: windows
+      - uses: actions/download-artifact@v4
+        with:
           name: desktop-preview-signed-macos
           path: packages
-      - name: Verify both packages and publish the tagged release
+      - name: Verify all packages and publish the tagged release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
@@ -65,11 +69,16 @@ jobs:
           set -euo pipefail
           version="${TAG#desktop-v}"
           archive=muqun-desktop-linux-x86_64.tar.gz
+          win_zip=muqun-desktop-windows-x86_64.zip
           zip="muqun-desktop-$version-macos-arm64.zip"
           cp "linux/$archive" "linux/$archive.sha256" packages/
+          cp "windows/$win_zip" "windows/$win_zip.sha256" packages/
           cd packages
           bash ../desktop/scripts/verify-stable-packages.sh "$version"
-          gh release create "$TAG" "$archive" "$archive.sha256" "$zip" "$zip.sha256" \
+          gh release create "$TAG" \
+            "$archive" "$archive.sha256" \
+            "$win_zip" "$win_zip.sha256" \
+            "$zip" "$zip.sha256" \
             --verify-tag --latest=false --title "Muqun Desktop $version" --notes-file "../release-notes/$TAG.md"
 
   mirror:

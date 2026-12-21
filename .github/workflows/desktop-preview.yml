@@ -74,6 +74,10 @@ jobs:
           path: linux
       - uses: actions/download-artifact@v4
         with:
+          name: muqun-desktop-Windows
+          path: windows
+      - uses: actions/download-artifact@v4
+        with:
           name: desktop-preview-signed-macos
           path: artifacts
       - name: Publish separate Desktop prerelease
@@ -85,10 +89,12 @@ jobs:
         run: |
           set -euo pipefail
           cp linux/*.tar.gz linux/*.tar.gz.sha256 artifacts/
+          cp windows/*.zip windows/*.zip.sha256 artifacts/
           cd artifacts
           test -s "muqun-desktop-$VERSION-macos-arm64.zip"
           test -s muqun-desktop-linux-x86_64.tar.gz
-          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 4
+          test -s muqun-desktop-windows-x86_64.zip
+          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 6
           sha256sum -c ./*.sha256
           cd ..
           tag="desktop-v$VERSION"

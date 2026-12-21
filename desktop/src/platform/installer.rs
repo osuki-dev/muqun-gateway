@@ -8,17 +8,104 @@ pub enum Phase {
     Starting,
 }
 
-/// The packaged installers are POSIX shell scripts that report progress over a
-/// Unix socket pair; Windows has no packaged installer to run yet.
-#[cfg(not(unix))]
-pub fn run(
-    _command: std::process::Command,
-    _cancel: &std::sync::atomic::AtomicBool,
-    _deadline: Option<std::time::Duration>,
-    _progress: impl Fn(Phase),
-) -> anyhow::Result<()> {
-    anyhow::bail!("packaged installers are not available on Windows yet")
+fn parse_progress(line: &[u8]) -> Option<Phase> {
+    let mut words = std::str::from_utf8(line).ok()?.split_ascii_whitespace();
+    if words.next()? != "MUQUN_PROGRESS" {
+        return None;
+    }
+    let status = match words.next()? {
+        "download" => Phase::Downloading {
+            received: words.next()?.parse().ok()?,
+            total: words.next()?.parse().ok()?,
+        },
+        "verify" => Phase::Verifying,
+        "install" => Phase::Installing,
+        "start" => Phase::Starting,
+        _ => return None,
+    };
+    words.next().is_none().then_some(status)
 }
+
+#[cfg(not(unix))]
+mod win {
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Command, Stdio},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        time::{Duration, Instant},
+    };
+
+    use super::{parse_progress, Phase};
+
+    pub fn run(
+        mut command: Command,
+        cancel: &AtomicBool,
+        deadline: Option<Duration>,
+        progress: impl Fn(Phase),
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(!cancel.load(Ordering::Acquire), "installation cancelled");
+        command
+            .env("MUQUN_INSTALL_PROGRESS", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        }
+        let mut child = command.spawn()?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("installer stderr pipe missing"))?;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut line = Vec::new();
+            while reader.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+                while matches!(line.last(), Some(b'\n' | b'\r')) {
+                    line.pop();
+                }
+                if line.len() <= 128 {
+                    if let Some(status) = parse_progress(&line) {
+                        let _ = tx.send(status);
+                    }
+                }
+                line.clear();
+            }
+        });
+
+        let started = Instant::now();
+        loop {
+            let exit = child.try_wait();
+            while let Ok(phase) = rx.try_recv() {
+                progress(phase);
+            }
+            if let Some(exit) = exit? {
+                while let Ok(phase) = rx.try_recv() {
+                    progress(phase);
+                }
+                anyhow::ensure!(exit.success(), "installer exited with {exit}");
+                return Ok(());
+            }
+            if cancel.load(Ordering::Acquire) || deadline.is_some_and(|d| started.elapsed() >= d) {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("installer cancelled or timed out");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub use win::run;
 
 #[cfg(unix)]
 mod unix {
@@ -30,25 +117,7 @@ mod unix {
         time::{Duration, Instant},
     };
 
-    use super::Phase;
-
-    fn parse_progress(line: &[u8]) -> Option<Phase> {
-        let mut words = std::str::from_utf8(line).ok()?.split_ascii_whitespace();
-        if words.next()? != "MUQUN_PROGRESS" {
-            return None;
-        }
-        let status = match words.next()? {
-            "download" => Phase::Downloading {
-                received: words.next()?.parse().ok()?,
-                total: words.next()?.parse().ok()?,
-            },
-            "verify" => Phase::Verifying,
-            "install" => Phase::Installing,
-            "start" => Phase::Starting,
-            _ => return None,
-        };
-        words.next().is_none().then_some(status)
-    }
+    use super::{parse_progress, Phase};
 
     pub fn run(
         mut command: Command,

@@ -55,15 +55,23 @@ jobs:
           - os: macos-15
             target: aarch64-apple-darwin
             builder: cargo
+            ext: ''
           - os: macos-15
             target: x86_64-apple-darwin
             builder: cargo
+            ext: ''
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             builder: cross
+            ext: ''
           - os: ubuntu-latest
             target: aarch64-unknown-linux-musl
             builder: cross
+            ext: ''
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            builder: cargo
+            ext: '.exe'
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -79,6 +87,7 @@ jobs:
       # The embedded herdr-core (build.rs) for the target being built, fetched
       # and verified on the host: the cross container needs no network.
       - name: Fetch herdr-core
+        if: runner.os != 'Windows'
         run: scripts/fetch-herdr-core.sh ${{ matrix.target }}
 
       # macOS: embed the terminal service signed as "Muqun Terminal" with
@@ -128,26 +137,25 @@ jobs:
         if: matrix.builder == 'cross'
         run: cross build --release --locked --target ${{ matrix.target }}
 
-      - name: Stage binary
-        run: cp "target/${{ matrix.target }}/release/muqun-gateway" "muqun-gateway-${{ matrix.target }}"
-
-      - name: Stage SHA256 integrity checksum (not publisher signing)
+      - name: Stage binary and SHA256 integrity checksum (not publisher signing)
         shell: bash
         run: |
           set -euo pipefail
-          binary="muqun-gateway-${{ matrix.target }}"
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "$binary" > "$binary.sha256"
-          else
-            shasum -a 256 "$binary" > "$binary.sha256"
-          fi
+          ext="${{ matrix.ext }}"
+          binary="muqun-gateway-${{ matrix.target }}${ext}"
+          cp "target/${{ matrix.target }}/release/muqun-gateway${ext}" "$binary"
+          py="$(python -c 'import sys; print(sys.executable)' 2>/dev/null || command -v python3)"
+          "$py" -c 'import hashlib, pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          digest = hashlib.sha256(p.read_bytes()).hexdigest()
+          pathlib.Path(sys.argv[1] + ".sha256").write_bytes((digest + "  " + p.name + "\n").encode("ascii"))' "$binary"
 
       - name: Attach to release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            muqun-gateway-${{ matrix.target }}
-            muqun-gateway-${{ matrix.target }}.sha256
+            muqun-gateway-${{ matrix.target }}${{ matrix.ext }}
+            muqun-gateway-${{ matrix.target }}${{ matrix.ext }}.sha256
 
   mirror:
     needs: build

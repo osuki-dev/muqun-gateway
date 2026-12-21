@@ -1,14 +1,20 @@
 # Native Windows support
 
-Status, checked 2026-10-31: **not a release target.** `install.sh` refuses
-Windows, `release.yml` and `preview.yml` build no Windows asset, and the README
-says Windows is not supported. This branch makes the gateway compile on
-Windows and keeps it compiling in CI. This document lists what still blocks a
-usable Windows gateway and the order to fix it in.
+Status, checked 2026-12-21: **supported in CI, preview and release workflows
+(Windows 10 1809 / Build 17763+ and Windows 11, 64-bit, matching Bun and Win32
+ConPTY).** `install.ps1` (`powershell -c "irm https://muqun.dev/gateway.ps1 | iex"`)
+and `install-desktop.ps1` (`powershell -c "irm https://muqun.dev/desktop.ps1 | iex"`)
+install, update, and register Muqun Gateway and Muqun Desktop in user scope
+without administrator privileges; `release.yml`, `preview.yml`, `desktop-ci.yml`,
+`desktop-release.yml`, and `desktop-preview.yml` build and attach the Windows
+x86_64 binaries (`muqun-gateway-x86_64-pc-windows-msvc.exe` and
+`muqun-desktop-windows-x86_64.zip` with `.sha256` sidecars) and mirror them to R2.
 
-Target: Windows 10 22H2 and Windows 11, x64. The floor comes from Rust
-(`*-pc-windows-msvc` is Tier 1 on Windows 10 or newer) and Tailscale. arm64
-can come later, on a best-effort basis.
+Target: Windows 10 1809 (Build 17763) / Windows Server 2019 and Windows 11,
+64-bit (`x64`, plus `ARM64` under Windows x64 emulation). Build 17763 is the
+exact floor shared by Bun on Windows, Win32 ConPTY (`CreatePseudoConsole`), and
+headless `conhost.exe --headless`. Native `aarch64-pc-windows-msvc` builds can
+come later.
 
 ## Scope: agents and built-in ConPTY terminals
 
@@ -100,9 +106,9 @@ Phase numbers refer to the plan below.
 | State / config dirs | Already portable: `dirs::config_dir()` and `dirs::data_dir()` resolve to `%APPDATA%` (Roaming). Consider `%LOCALAPPDATA%` for state (the SQLCipher store, uploads, image caches), which should not roam. The DB key file relies on 0600 permissions, so Windows needs a user-only DACL or DPAPI. | `src/platform/store.rs`, `src/platform/store/db_key.rs` | S–M | 1 |
 | Service install / supervision | **Implemented via Windows Task Scheduler (`\dev.osuki.muqun-gateway`).** `muqun-gateway service install` registers a user-session logon task (`LogonTrigger`, `InteractiveToken`, `LeastPrivilege`, `RestartOnFailure`, `<Hidden>true</Hidden>`) running `conhost.exe --headless "<exe>" run --config "<config>"` so no administrator password is required, agents access the user's profile and credentials, and zero console window appears on the desktop. `Desktop → Settings → Computers → Start at login` also controls it directly. | `src/platform/service.rs`, `src/platform/gateway_control.rs`, `src/platform/setup.rs` | M (done) | 0–2 |
 | Detach / `start` / `stop` | `start` detaches with `setsid`; `stop` signals the pid. Windows: `DETACHED_PROCESS \| CREATE_NEW_PROCESS_GROUP \| CREATE_NO_WINDOW`, and stop through a local control request or `TerminateProcess`. | `src/platform/lifecycle.rs` | S–M | 2 |
-| Installer | `install.sh` exits on anything but Darwin and Linux. Needs an `install.ps1` twin (`irm …/gateway.ps1 \| iex`) that downloads the zip, checks SHA256, installs to `%LOCALAPPDATA%\Programs\muqun-gateway`, adds it to the user `PATH`, and runs `setup`/`pair`. | `install.sh`, website | M | 2 |
-| Updater | `update` and `bootstrap-preview` replace the running binary in place and restart through launchd/systemd. **Windows cannot overwrite a running `.exe`**, but it can rename it. Rename `muqun-gateway.exe` to `.old`, move the new one in, restart through the scheduled task, and delete `.old` on the next start. Stubbed to "not supported" on this branch. | `src/platform/update.rs` (`apply_install`, `validate_destination`, `update_lock`), `target()` has no Windows entry | M | 2 |
-| Release / preview assets | `release.yml` and `preview.yml` build four targets. Add `x86_64-pc-windows-msvc` as a `.zip` with a `.sha256`, and the `TARGETS` entry in `update.rs`. **Not done here on purpose.** | `.github/workflows/release.yml`, `.github/workflows/preview.yml` | S | 3 |
+| Installer | **Implemented in `install.ps1` and `install-desktop.ps1` (modeled after `bun.com/install.ps1` and `install.sh` / `install-desktop.sh`).** Targets Windows 10 1809+ (`Build >= 17763`) 64-bit, verifies SHA-256 and PE64 `0x8664` headers, installs under `%LOCALAPPDATA%\Programs\muqun-gateway\bin` and `%LOCALAPPDATA%\Programs\muqun-desktop`, updates `HKCU:\Environment\Path` safely without expanding `REG_EXPAND_SZ`, registers `HKCU\...\Uninstall` entries and shortcuts, runs `setup` + headless `service install`, and lets packaged Desktop auto-provision/update Gateway via `install-desktop.ps1 --gateway-only` and `install.ps1 --channel <stable\|preview>`. | `install.ps1`, `install-desktop.ps1`, `desktop/scripts/package-windows.ps1`, `desktop/src/platform/{gateway_bootstrap,installer,update}.rs` | M (done) | 0–2 |
+| Updater | In-app Desktop updates (`install.ps1` / `install-desktop.ps1`) rename any running `.exe` to `.old`, place the SHA-256-verified `.exe`, and restart cleanly. Native `muqun-gateway update` CLI self-replacement remains Unix-only until ported to rename-and-restart. | `src/platform/update.rs`, `install.ps1`, `install-desktop.ps1` | S–M | 2 |
+| Release / preview assets | **Implemented.** `release.yml` and `preview.yml` build and attach `muqun-gateway-x86_64-pc-windows-msvc.exe` (`.sha256`), `desktop-ci.yml` / `desktop-release.yml` / `desktop-preview.yml` build and attach `muqun-desktop-windows-x86_64.zip` (`.sha256`), and `scripts/mirror_release.py` mirrors both to R2 while preserving Unix `manifest.json` backward compatibility. | `.github/workflows/{release,preview,desktop-ci,desktop-release,desktop-preview}.yml`, `scripts/mirror_release.py` | S (done) | 0–3 |
 | `manage` TUI | crossterm works on Windows Terminal and conhost. The TUI's width locale (`WidthLocale`, `libc::locale_t`) is `cfg(unix)`. The update and service actions inherit the blockers above. The TUI needs no pty. | `src/platform/manage.rs` | S | 2 |
 | Login-shell environment | Fixed on this branch: `login_env::adopt` and `login_path` do nothing on Windows (no POSIX login shell to probe, no tmux locale to repair). | `src/terminal/login_env.rs` | S (done) | 1 |
 | Paths in the API | Relative paths are validated and spelled with `/` (this branch). Still to do: absolute workspace roots and cwd slugs that contain `C:\…` (asset roots, `cwd` display, task repo roots) need a pass, plus a test on a drive-letter path. Case-insensitive path comparison for the "inside the workspace" fences. | `src/platform/assets.rs`, `src/platform/git.rs` `stays_inside`, `src/terminal/composer.rs` | M | 1 |

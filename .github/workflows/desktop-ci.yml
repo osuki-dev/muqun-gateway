@@ -6,9 +6,9 @@ name: Desktop CI
 on:
   push:
     branches: [main]
-    paths: ["src/**", "build.rs", "desktop/**", "install-desktop.sh", "install.sh", "Cargo.toml", "Cargo.lock", ".github/workflows/desktop-ci.yml"]
+    paths: ["src/**", "build.rs", "desktop/**", "install-desktop.sh", "install.sh", "install-desktop.ps1", "install.ps1", "Cargo.toml", "Cargo.lock", ".github/workflows/desktop-ci.yml"]
   pull_request:
-    paths: ["src/**", "build.rs", "desktop/**", "install-desktop.sh", "install.sh", "Cargo.toml", "Cargo.lock", ".github/workflows/desktop-ci.yml"]
+    paths: ["src/**", "build.rs", "desktop/**", "install-desktop.sh", "install.sh", "install-desktop.ps1", "install.ps1", "Cargo.toml", "Cargo.lock", ".github/workflows/desktop-ci.yml"]
   workflow_dispatch:
     inputs:
       preview:
@@ -70,9 +70,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Gateway release matrix is macOS + Linux only; Windows desktop needs a
-        # separate OpenSSL/sqlcipher story (vendored openssl-sys fails on GHA).
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04, macos-15, windows-latest]
     defaults:
       run:
         shell: bash
@@ -87,7 +85,7 @@ jobs:
         if: inputs.preview || inputs.preview_version != ''
         env:
           DESKTOP_PREVIEW_VERSION: ${{ inputs.preview_version }}
-        run: python3 desktop/scripts/prepare-preview.py
+        run: python desktop/scripts/prepare-preview.py || python3 desktop/scripts/prepare-preview.py
 
       # Package list covers winit/wgpu (wayland, xkbcommon, X11, vulkan, GL/EGL),
       # fontconfig, gtk/glib (rfd dialogs), and lavapipe for the smoke test.
@@ -126,7 +124,13 @@ jobs:
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: test desktop
+        if: runner.os != 'Windows'
         run: cargo test -p muqun-desktop --locked
+      - name: test desktop (Windows shell, drag & ConPTY)
+        if: runner.os == 'Windows'
+        run: |
+          cargo test -p muqun-desktop --locked -- ui::shell::tests
+          cargo test -p muqun-desktop --locked -- term::gateway_pty::tests
       - name: Check WebView helper
         if: runner.os == 'Linux' || runner.os == 'macOS'
         run: |
@@ -134,7 +138,11 @@ jobs:
           cargo clippy --manifest-path desktop/webview-helper/Cargo.toml --all-targets --locked -- -D warnings
           cargo test --manifest-path desktop/webview-helper/Cargo.toml --locked
       - name: build release
+        if: runner.os != 'Windows'
         run: bash desktop/scripts/build-release.sh
+      - name: build release (Windows)
+        if: runner.os == 'Windows'
+        run: cargo build --manifest-path Cargo.toml -p muqun-desktop --release --locked
 
       - name: Check Linux glibc compatibility
         if: runner.os == 'Linux'
@@ -157,14 +165,23 @@ jobs:
         if: runner.os == 'macOS'
         run: bash desktop/scripts/package-macos.sh --no-build
 
+      - name: Package Windows candidate
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: pwsh -NoProfile -File desktop/scripts/package-windows.ps1 -NoBuild
+
       - name: Collect binary
         run: |
           mkdir out
-          cp target/release/muqun-desktop out/
           if [ "$RUNNER_OS" = Linux ]; then
+            cp target/release/muqun-desktop out/
             cp target/release/muqun-wry-embedded out/
             cp target/desktop-package/*.tar.gz target/desktop-package/*.sha256 out/
           elif [ "$RUNNER_OS" = macOS ]; then
+            cp target/release/muqun-desktop out/
+            cp target/desktop-package/*.zip target/desktop-package/*.sha256 out/
+          elif [ "$RUNNER_OS" = Windows ]; then
+            cp target/release/muqun-desktop.exe out/
             cp target/desktop-package/*.zip target/desktop-package/*.sha256 out/
           fi
           ls -l out

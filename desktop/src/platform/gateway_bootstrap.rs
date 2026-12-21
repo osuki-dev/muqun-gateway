@@ -84,10 +84,19 @@ impl Status {
                  continue; Desktop connects as soon as it answers."
             }
             Self::Missing(Remedy::Instructions) => {
-                "Desktop runs your agents and terminals in Muqun Gateway, which is not running on \
-                 this computer. Install it with `curl -fsSL https://muqun.dev/gateway.sh | sh`, or \
-                 start an installed one with `muqun-gateway start`. Desktop connects as soon as it \
-                 answers."
+                #[cfg(target_os = "windows")]
+                {
+                    "Desktop runs your agents and terminals in Muqun Gateway, which is not running \
+                     on this computer. Install it with `powershell -c \"irm https://muqun.dev/gateway.ps1 | iex\"`, \
+                     or start an installed one with `muqun-gateway start`. Desktop connects as soon as it answers."
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    "Desktop runs your agents and terminals in Muqun Gateway, which is not running on \
+                     this computer. Install it with `curl -fsSL https://muqun.dev/gateway.sh | sh`, or \
+                     start an installed one with `muqun-gateway start`. Desktop connects as soon as it \
+                     answers."
+                }
             }
             Self::StartFailed => {
                 "Muqun Gateway did not start. Retry, or run `muqun-gateway start` in a terminal to \
@@ -118,18 +127,25 @@ pub fn status() -> Status {
 
 fn packaged_installer(executable: &Path) -> Option<PathBuf> {
     let prefix = executable.parent()?.parent()?;
-    [
-        prefix.join("Resources/installers/install-desktop.sh"),
-        prefix.join("share/muqun-desktop/installers/install-desktop.sh"),
-    ]
-    .into_iter()
-    .find(|path| path.is_file() && path.with_file_name("install.sh").is_file())
+    #[cfg(target_os = "windows")]
+    {
+        let ps1 = prefix.join("share/muqun-desktop/installers/install-desktop.ps1");
+        return (ps1.is_file() && ps1.with_file_name("install.ps1").is_file()).then_some(ps1);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        [
+            prefix.join("Resources/installers/install-desktop.sh"),
+            prefix.join("share/muqun-desktop/installers/install-desktop.sh"),
+        ]
+        .into_iter()
+        .find(|path| path.is_file() && path.with_file_name("install.sh").is_file())
+    }
 }
 
 /// A development build installs with the repository's own installers, from
 /// the preview channel (`update::preferred_gateway_channel`). Only on the
 /// owner's explicit Install: first launch never installs on its own.
-/// The installers are POSIX shell scripts; Windows has none to run.
 #[cfg(all(debug_assertions, unix))]
 fn source_installer() -> Option<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent()?;
@@ -137,7 +153,14 @@ fn source_installer() -> Option<PathBuf> {
     (script.is_file() && root.join("install.sh").is_file()).then_some(script)
 }
 
-#[cfg(not(all(debug_assertions, unix)))]
+#[cfg(all(debug_assertions, windows))]
+fn source_installer() -> Option<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent()?;
+    let script = root.join("install-desktop.ps1");
+    (script.is_file() && root.join("install.ps1").is_file()).then_some(script)
+}
+
+#[cfg(not(debug_assertions))]
 fn source_installer() -> Option<PathBuf> {
     None
 }
@@ -659,9 +682,26 @@ fn run_installer(
     progress: impl Fn(Status),
 ) -> Status {
     use super::installer::{self, Phase};
-    let mut command = Command::new("/bin/sh");
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut cmd = Command::new("powershell");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(installer);
+        cmd
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut command = {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg(installer);
+        cmd
+    };
     command
-        .arg(installer)
         .arg("--gateway-only")
         // The one decision: development builds install the preview Gateway.
         .env(

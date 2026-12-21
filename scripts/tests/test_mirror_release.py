@@ -41,10 +41,13 @@ class MirrorTests(unittest.TestCase):
         self.directory = Path(temp.name)
         self.store = Store()
 
-    def release(self, version, *, bad_checksum=False):
+    def release(self, version, *, bad_checksum=False, include_windows=True):
         tag = "desktop-v" + version
         assets = []
-        for package in ["muqun-desktop-linux-x86_64.tar.gz", f"muqun-desktop-{version}-macos-arm64.zip"]:
+        pkgs = ["muqun-desktop-linux-x86_64.tar.gz", f"muqun-desktop-{version}-macos-arm64.zip"]
+        if include_windows:
+            pkgs.append("muqun-desktop-windows-x86_64.zip")
+        for package in pkgs:
             content = (version + " QA " + package).encode()
             digest = hashlib.sha256(content).hexdigest()
             checksum = (("0" * 64 if bad_checksum else digest) + "  " + package + "\n").encode()
@@ -66,10 +69,34 @@ class MirrorTests(unittest.TestCase):
         preview = json.loads(self.store.objects["desktop/channels/preview.json"])
         self.assertEqual("1.2.10-preview.12", preview["version"])
         manifest = json.loads(self.store.objects["desktop/releases/desktop-v1.2.10/manifest.json"])
+        self.assertEqual(len(manifest["assets"]), 6)
         for asset in manifest["assets"]:
             remote = self.store.objects["desktop/releases/desktop-v1.2.10/" + asset["name"]]
             self.assertEqual(asset["sha256"], hashlib.sha256(remote).hexdigest())
             self.assertEqual(asset["size"], len(remote))
+
+    def test_gateway_with_windows_exe_keeps_unix_manifest_compatible(self):
+        release = dict(tagName="v1.1.0", isDraft=False, isPrerelease=False, assets=[])
+        names = [
+            "muqun-gateway-aarch64-apple-darwin",
+            "muqun-gateway-x86_64-apple-darwin",
+            "muqun-gateway-aarch64-unknown-linux-musl",
+            "muqun-gateway-x86_64-unknown-linux-musl",
+            "muqun-gateway-x86_64-pc-windows-msvc.exe",
+        ]
+        for name in names:
+            data = ("bin:" + name).encode()
+            digest = hashlib.sha256(data).hexdigest()
+            cs = (digest + "  " + name + "\n").encode()
+            for fn, raw in [(name, data), (name + ".sha256", cs)]:
+                (self.directory / fn).write_bytes(raw)
+                release["assets"].append(dict(name=fn, size=len(raw),
+                                              digest="sha256:" + hashlib.sha256(raw).hexdigest()))
+        self.send(release)
+        manifest = json.loads(self.store.objects["gateway/releases/v1.1.0/manifest.json"])
+        self.assertEqual(len(manifest["assets"]), 8)
+        self.assertEqual(len(manifest["windows_assets"]), 2)
+        self.assertIn("gateway/releases/v1.1.0/muqun-gateway-x86_64-pc-windows-msvc.exe", self.store.objects)
 
     def test_gateway_backfill_isolated_and_verified_against_github(self):
         self.send(self.release("2.0.0"))

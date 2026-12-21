@@ -20,6 +20,8 @@ def version_key(version):
 
 
 def release_assets(release, tag):
+    assets = {asset["name"]: asset for asset in release["assets"]}
+    extra_packages = {}
     if tag.startswith("desktop-v"):
         product = "desktop"
         version = tag[len("desktop-v"):]
@@ -27,12 +29,21 @@ def release_assets(release, tag):
             "muqun-desktop-linux-x86_64.tar.gz": "linux-x86_64",
             f"muqun-desktop-{version}-macos-arm64.zip": "macos-arm64",
         }
+        if "muqun-desktop-windows-x86_64.zip" in assets:
+            packages["muqun-desktop-windows-x86_64.zip"] = "windows-x86_64"
     elif tag.startswith("v"):
         product = "gateway"
         version = tag[1:]
         targets = ("x86_64-apple-darwin", "aarch64-apple-darwin",
                    "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl")
         packages = {f"muqun-gateway-{target}": target for target in targets}
+        win_gateway = "muqun-gateway-x86_64-pc-windows-msvc.exe"
+        if win_gateway in assets:
+            # Keep `manifest["assets"]` at the 8 Unix entries so pre-Windows
+            # `muqun-gateway update` clients (which check `assets.len() == 8`)
+            # upgrade cleanly, while mirroring and recording Windows under
+            # `windows_assets` in the same R2 release prefix.
+            extra_packages[win_gateway] = "x86_64-pc-windows-msvc"
     else:
         raise ValueError(f"Unrecognized release tag: {tag}")
     preview = len(version_key(version)) == 4
@@ -40,15 +51,15 @@ def release_assets(release, tag):
             or release["isPrerelease"] != preview):
         raise ValueError("Expected a published release with matching tag and channel")
 
-    names = set(packages) | {name + ".sha256" for name in packages}
-    assets = {asset["name"]: asset for asset in release["assets"]}
+    all_packages = {**packages, **extra_packages}
+    names = set(all_packages) | {name + ".sha256" for name in all_packages}
     # Older Gateway releases predate companion files. Only accept their complete
     # binary matrix when GitHub has recorded a SHA-256 for every binary.
-    legacy = product == "gateway" and set(assets) == set(packages) and all(
+    legacy = product == "gateway" and not extra_packages and set(assets) == set(packages) and all(
         re.fullmatch(r"sha256:[0-9a-f]{64}", asset.get("digest") or "") for asset in assets.values())
     if len(assets) != len(release["assets"]) or (set(assets) != names and not legacy):
         raise ValueError(f"Incomplete or unexpected {product} release assets for {tag}")
-    return product, version, "preview" if preview else "stable", packages, assets
+    return product, version, "preview" if preview else "stable", packages, extra_packages, assets
 
 
 def sha256(stream):
@@ -122,32 +133,41 @@ def asset_info(path, platform, upstream):
 
 
 def publish(store, release, tag, directory):
-    product, version, channel, packages, github_assets = release_assets(release, tag)
+    product, version, channel, packages, extra_packages, github_assets = release_assets(release, tag)
     prefix = f"{product}/releases/{tag}/"
-    assets = []
-    for package, platform in packages.items():
-        binary = asset_info(directory / package, platform, github_assets[package])
-        checksum_path = directory / (package + ".sha256")
-        upstream = github_assets.get(checksum_path.name)
-        if upstream is None:
-            # A legacy binary's digest was required and checked against GitHub.
-            checksum_path.write_text(f"{binary['sha256']}  {package}\n", encoding="ascii")
-        if checksum_path.stat().st_size > 1024:
-            raise ValueError(f"Oversized companion checksum for {package}")
-        checksum = checksum_path.read_bytes().decode("ascii")
-        separator = "  " if product == "gateway" else r" [ *]"
-        if not re.fullmatch(binary["sha256"] + separator + re.escape(package) + r"\n?", checksum):
-            raise ValueError(f"Invalid companion checksum for {package}")
-        assets.extend((binary, asset_info(checksum_path, platform, upstream)))
 
-    types = {".sha256": "text/plain", ".zip": "application/zip", ".gz": "application/gzip"}
-    for asset in assets:
+    def collect_verified(pkg_map):
+        out = []
+        for package, platform in pkg_map.items():
+            binary = asset_info(directory / package, platform, github_assets[package])
+            checksum_path = directory / (package + ".sha256")
+            upstream = github_assets.get(checksum_path.name)
+            if upstream is None:
+                # A legacy binary's digest was required and checked against GitHub.
+                checksum_path.write_text(f"{binary['sha256']}  {package}\n", encoding="ascii")
+            if checksum_path.stat().st_size > 1024:
+                raise ValueError(f"Oversized companion checksum for {package}")
+            checksum = checksum_path.read_bytes().decode("ascii")
+            separator = "  " if product == "gateway" else r" [ *]"
+            if not re.fullmatch(binary["sha256"] + separator + re.escape(package) + r"\n?", checksum):
+                raise ValueError(f"Invalid companion checksum for {package}")
+            out.extend((binary, asset_info(checksum_path, platform, upstream)))
+        return out
+
+    assets = collect_verified(packages)
+    windows_assets = collect_verified(extra_packages)
+
+    types = {".sha256": "text/plain", ".zip": "application/zip", ".gz": "application/gzip", ".exe": "application/octet-stream"}
+    for asset in [*assets, *windows_assets]:
         name = asset["name"]
         content_type = types.get(Path(name).suffix, "application/octet-stream")
         with (directory / name).open("rb") as stream:
             immutable(store, prefix + name, stream, asset["sha256"], content_type)
 
-    manifest = json_bytes(dict(channel=channel, version=version, tag=tag, assets=assets))
+    manifest_doc = dict(channel=channel, version=version, tag=tag, assets=assets)
+    if windows_assets:
+        manifest_doc["windows_assets"] = windows_assets
+    manifest = json_bytes(manifest_doc)
     immutable(store, prefix + "manifest.json", io.BytesIO(manifest),
               hashlib.sha256(manifest).hexdigest(), "application/json")
     key = f"{product}/channels/{channel}.json"
