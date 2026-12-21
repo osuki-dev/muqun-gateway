@@ -546,10 +546,25 @@ pub fn composer_card(
     busy: bool,
     drop_hover: bool,
 ) -> El {
+    composer_card_sized(k, look, card, focused, busy, drop_hover, false)
+}
+
+/// [`composer_card`] scaled for either the spacious single-session surface or
+/// a compact multi-tile inline surface.
+pub fn composer_card_sized(
+    k: &Kit,
+    look: &crate::theme::look::Look,
+    card: El,
+    focused: bool,
+    busy: bool,
+    drop_hover: bool,
+    compact: bool,
+) -> El {
     let active = focused || drop_hover;
+    let radius = if compact { k.radius.lg } else { k.radius.xl };
     let [c0, _, _] = look.highlight_colors(k);
     let card = look
-        .panel(k, card, k.radius.xl)
+        .panel(k, card, radius)
         .border(0.0, c0.alpha(0.0))
         .box_shadow(rune::Shadow {
             x: 0.0,
@@ -566,7 +581,7 @@ pub fn composer_card(
         card.child(
             el().key("composer-energy")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .radius(k.radius.xl)
+                .radius(radius)
                 .effect(super::fx::COMPOSER_RIM)
                 .effect_data(super::fx::data(c0, 1.0))
                 .a11y_hidden(),
@@ -575,7 +590,7 @@ pub fn composer_card(
         card.child(
             el().key("composer-focus-aura")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .radius(k.radius.xl)
+                .radius(radius)
                 .effect(super::fx::FOCUS_AURA)
                 .effect_data(super::fx::data(c0, 1.0))
                 .a11y_hidden(),
@@ -596,7 +611,14 @@ pub fn focus_tone(k: &Kit, look: &crate::theme::look::Look, card: El, focused: b
 /// its own (fill, shadow, focus ring), so the composer card around it is the
 /// one surface and the one focus mark. Selection contrast is boosted so
 /// double-click and drag selections stand out clearly against the card fill.
+#[cfg(test)]
 pub fn bare_field(k: &Kit) -> Kit {
+    bare_field_sized(k, false)
+}
+
+/// [`bare_field`] with tighter vertical padding when embedded in a `28pt`
+/// single-row inline compact tile bar.
+pub fn bare_field_sized(k: &Kit, compact: bool) -> Kit {
     let mut bare = k.clone();
     bare.blend_over = None;
     bare.c.bg_base = k.c.bg_base.alpha(0.0);
@@ -608,6 +630,16 @@ pub fn bare_field(k: &Kit) -> Kit {
         k.c.bg_accent.mix(k.c.text_accent, 0.5)
     };
     bare.elevation.button_neutral = Vec::new();
+    if compact {
+        let base_metrics = bare
+            .metrics
+            .text_area
+            .unwrap_or_else(|| rune_kit::TextAreaMetrics::kit(&bare));
+        bare.metrics.text_area = Some(rune_kit::TextAreaMetrics {
+            padding: 5.0,
+            ..base_metrics
+        });
+    }
     bare
 }
 
@@ -4109,6 +4141,17 @@ pub(super) fn effort_menu(
 
 pub const AGENT_ICON: f32 = 16.0;
 pub const SEND_ICON: f32 = 18.0;
+pub const COMPACT_ACTION_SIZE: f32 = 28.0;
+pub const COMPACT_SEND_ICON: f32 = 15.0;
+pub const COMPACT_FOOTER_H: f32 = 26.0;
+pub const COMPACT_MAX_ROWS: usize = 6;
+
+/// Whether session composers use the compact inline-growing multi-tile chrome.
+/// Depends strictly on visible tile topology (never on focus/hover) so moving
+/// across split panes produces zero height shift.
+pub fn is_compact_tile(s: &UiState) -> bool {
+    s.has_multiple_visible_tiles()
+}
 
 pub fn body() -> El {
     col().w_full().gap(12.0).px(24.0).pt(16.0).pb(14.0)
@@ -4121,6 +4164,17 @@ pub fn attachment_button(
     enabled: bool,
     key: &str,
 ) -> El {
+    attachment_button_sized(k, language, start, enabled, key, false)
+}
+
+pub fn attachment_button_sized(
+    k: &Kit,
+    language: crate::config::Language,
+    start: Option<PathBuf>,
+    enabled: bool,
+    key: &str,
+    compact: bool,
+) -> El {
     let attach_help = format!(
         "{} · {}",
         tr_ref(language, "Add files or an image"),
@@ -4130,7 +4184,11 @@ pub fn attachment_button(
         crate::platform::dialogs::attach_files(start.clone());
     };
     rune_kit::IconButton::new(&super::parts::glyphs::ATTACH)
-        .control_size(ControlSize::ExtraLarge)
+        .control_size(if compact {
+            ControlSize::Large
+        } else {
+            ControlSize::ExtraLarge
+        })
         .variant(rune_kit::IconButtonVariant::GhostMuted)
         .label(tr_ref(language, "Attach"))
         .help(attach_help)
@@ -4177,28 +4235,29 @@ pub(super) fn draft_pill_style(k: &Kit) -> impl Fn(&str) -> PillStyle {
     }
 }
 
-struct DraftInlineVisual {
-    pixels: rune::Pixels,
-    width: f32,
-    ascent: f32,
-    descent: f32,
-    label: String,
+pub(super) struct DraftInlineVisual {
+    pub(super) pixels: rune::Pixels,
+    pub(super) width: f32,
+    pub(super) ascent: f32,
+    pub(super) descent: f32,
+    pub(super) label: String,
 }
 
-fn draft_inline_images(
+fn draft_inline_images_for(
     s: &UiState,
-    slot: Slot,
+    draft: &TextEdit,
+    staged: &[crate::model::compose::StagedFile],
+    comp: &str,
+    compact: bool,
 ) -> (
     std::collections::HashMap<String, DraftInlineVisual>,
     std::collections::HashMap<String, PathBuf>,
 ) {
     let mut visuals = std::collections::HashMap::new();
     let mut paths = std::collections::HashMap::new();
-    let draft = draft_of(s, slot);
-    let comp = match slot {
-        Slot::Start => s.current_computer().to_owned(),
-        Slot::Session => s.active_session_computer(),
-    };
+    let target_h = if compact { 32.0_f32 } else { 48.0_f32 };
+    let min_h = if compact { 18.0_f32 } else { 24.0_f32 };
+    let max_w = if compact { 96.0_f32 } else { 132.0_f32 };
     for (range, id) in draft.pills() {
         let Some(token) = id
             .strip_prefix("image:")
@@ -4206,11 +4265,10 @@ fn draft_inline_images(
         else {
             continue;
         };
-        let resolved = s
-            .staged
+        let resolved = staged
             .iter()
             .find(|f| f.draft_token == Some(token))
-            .and_then(|f| resolve_staged_preview(&comp, &f.path))
+            .and_then(|f| resolve_staged_preview(comp, &f.path))
             .or_else(|| s.pending_image_previews.get(&token).cloned());
         let Some(path) = resolved.filter(|p| p.is_file()) else {
             continue;
@@ -4230,11 +4288,10 @@ fn draft_inline_images(
         if w == 0 || h == 0 {
             continue;
         }
-        let target_h = 48.0_f32;
         let aspect = w as f32 / h as f32;
-        let draw_w = (target_h * aspect).clamp(32.0, 132.0).round();
-        let draw_h = (draw_w / aspect).clamp(24.0, target_h).round();
-        let ascent = (draw_h - 6.0).max(16.0);
+        let draw_w = (target_h * aspect).clamp(24.0, max_w).round();
+        let draw_h = (draw_w / aspect).clamp(min_h, target_h).round();
+        let ascent = (draw_h - 6.0).max(14.0);
         let descent = (draw_h - ascent).max(4.0);
         let label = draft.text.get(range).unwrap_or("Image").to_owned();
         visuals.insert(
@@ -4251,6 +4308,45 @@ fn draft_inline_images(
     (visuals, paths)
 }
 
+#[cfg(test)]
+fn draft_inline_images(
+    s: &UiState,
+    slot: Slot,
+) -> (
+    std::collections::HashMap<String, DraftInlineVisual>,
+    std::collections::HashMap<String, PathBuf>,
+) {
+    draft_inline_images_sized(s, slot, false)
+}
+
+fn draft_inline_images_sized(
+    s: &UiState,
+    slot: Slot,
+    compact: bool,
+) -> (
+    std::collections::HashMap<String, DraftInlineVisual>,
+    std::collections::HashMap<String, PathBuf>,
+) {
+    let draft = draft_of(s, slot);
+    let comp = match slot {
+        Slot::Start => s.current_computer().to_owned(),
+        Slot::Session => s.active_session_computer(),
+    };
+    draft_inline_images_for(s, draft, &s.staged, &comp, compact)
+}
+
+pub(super) fn parked_inline_images(
+    s: &UiState,
+    tile_idx: usize,
+    compact: bool,
+) -> std::collections::HashMap<String, DraftInlineVisual> {
+    let Some(tile) = s.tiles.get(tile_idx) else {
+        return std::collections::HashMap::new();
+    };
+    let comp = s.tile_computer(tile_idx);
+    draft_inline_images_for(s, &tile.slot.draft, &tile.slot.staged, &comp, compact).0
+}
+
 pub fn editor(
     s: &UiState,
     k: &Kit,
@@ -4259,8 +4355,20 @@ pub fn editor(
     min_rows: usize,
     max_rows: usize,
 ) -> El {
+    editor_sized(s, k, slot, placeholder, min_rows, max_rows, false)
+}
+
+pub fn editor_sized(
+    s: &UiState,
+    k: &Kit,
+    slot: Slot,
+    placeholder: &str,
+    min_rows: usize,
+    max_rows: usize,
+    compact: bool,
+) -> El {
     let language = s.cfg.general.language;
-    let (inline_visuals, pill_paths) = draft_inline_images(s, slot);
+    let (inline_visuals, pill_paths) = draft_inline_images_sized(s, slot, compact);
     TextArea::new(draft_of(s, slot))
         .placeholder(placeholder)
         .label(tr_ref(
@@ -4380,7 +4488,7 @@ pub fn editor(
             super::keymap::field_key(s, ev, tx, at_end)
         })
         .on_input_paste(|s: &mut UiState, content, _: &mut Tx| take_paste(s, content))
-        .build(&bare_field(k))
+        .build(&bare_field_sized(k, compact))
         .motion(s.look().focus_fade())
         .key(if slot == Slot::Start {
             "start-draft"
@@ -4411,6 +4519,14 @@ pub(super) fn session_footer(
     parked: Option<usize>,
 ) -> El {
     use super::composer_row as controls_row;
+    let compact_tile = is_compact_tile(s);
+    let footer_h = if compact_tile { COMPACT_FOOTER_H } else { 32.0 };
+    let footer_gap = if compact_tile { 6.0 } else { 8.0 };
+    let pill_radius = if compact_tile {
+        k.radius.md
+    } else {
+        k.radius.lg
+    };
     let language = s.cfg.general.language;
     let busy = asid.is_some_and(|id| s.session_busy(id));
     let show_stop = asid.is_some() && busy && (parked.is_some() || s.voice.is_none());
@@ -4418,11 +4534,16 @@ pub(super) fn session_footer(
     if asid.is_some() {
         let ctx_w = rune::text::measure(tr_ref(language, "Context"), &[], k.ty.small_medium, None)
             .0
-            .max(84.0);
-        right_w += ctx_w + 26.0 + 8.0;
+            .max(if compact_tile { 70.0 } else { 84.0 });
+        right_w += ctx_w + if compact_tile { 18.0 } else { 26.0 } + footer_gap;
     }
     if show_stop {
-        right_w += 108.0;
+        let stop_w = rune::text::measure(tr_ref(language, "Stop"), &[], k.ty.small_medium, None).0;
+        right_w += if compact_tile {
+            (stop_w + 34.0).max(84.0)
+        } else {
+            (stop_w + 48.0).max(108.0)
+        };
     }
     let card_key = card_layout_key(asid, s.in_split());
     let card_w = rune::memo::layout_with(&card_key, |r| r[2].round()).or_else(|| {
@@ -4433,13 +4554,16 @@ pub(super) fn session_footer(
     let room = card_w.map_or(f32::INFINITY, |w| (w - right_w).max(0.0));
     let own_line = asid
         .and_then(|id| controls_row::Controls::for_session(s, id, catalog))
-        .map(|c| controls_row::own_line(s, &c, catalog, k, layer, room).key("composer-controls"));
+        .map(|c| {
+            controls_row::own_line_sized(s, &c, catalog, k, layer, room, compact_tile)
+                .key("composer-controls")
+        });
     let mut footer = row()
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .min_h(32.0)
-        .gap(8.0)
+        .min_h(footer_h)
+        .gap(footer_gap)
         .center_y();
     if let Some(controls) = own_line {
         footer = footer.child(controls.w(0.0).grow(1.0).shrink().min_w(0.0).clip_soft(0.0));
@@ -4447,20 +4571,21 @@ pub(super) fn session_footer(
         footer = footer.child(el().grow(1.0));
     }
     if let Some(asid) = asid {
-        let trigger = super::timeline::context_meter(s, k, asid).unwrap_or_else(|| {
-            let target = asid.to_string();
-            Button::new(tr_ref(language, "Context"))
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut UiState| super::parts::context::open(s, &target))
-                .build(k)
-                .h(32.0)
-                .px(12.0)
-                .py(0.0)
-                .radius(k.radius.lg)
-                .fill(k.c.layer_01.alpha(s.look().surface_alpha(0.55)))
-                .border(0.0, k.c.bg_accent.alpha(0.0))
-        });
+        let trigger = super::timeline::context_meter_sized(s, k, asid, compact_tile)
+            .unwrap_or_else(|| {
+                let target = asid.to_string();
+                Button::new(tr_ref(language, "Context"))
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut UiState| super::parts::context::open(s, &target))
+                    .build(k)
+                    .h(footer_h)
+                    .px(if compact_tile { 9.0 } else { 12.0 })
+                    .py(0.0)
+                    .radius(pill_radius)
+                    .fill(k.c.layer_01.alpha(s.look().surface_alpha(0.55)))
+                    .border(0.0, k.c.bg_accent.alpha(0.0))
+            });
         footer = footer.child(super::parts::context::popover(s, k, layer, asid, trigger));
     }
     if let Some(i) = parked {
@@ -4476,14 +4601,18 @@ pub(super) fn session_footer(
         .w_full()
         .min_w(0.0)
         .center_y()
-        .gap(8.0)
+        .gap(footer_gap)
         .child(footer);
     if let Some(asid) = asid.filter(|_| show_stop) {
         let target = AgentSessionId(asid.to_owned());
         bar = bar.child(
             Button::new(tr_ref(language, "Stop"))
                 .variant(ButtonVariant::Danger)
-                .control_size(ControlSize::Regular)
+                .control_size(if compact_tile {
+                    ControlSize::Small
+                } else {
+                    ControlSize::Regular
+                })
                 .shortcut(super::keymap::label_with(
                     super::keymap::Action::Stop,
                     Some(&s.cfg.keymap),
@@ -4496,8 +4625,8 @@ pub(super) fn session_footer(
                 })
                 .build(k)
                 .key("stop")
-                .h(32.0)
-                .radius(k.radius.lg),
+                .h(footer_h)
+                .radius(pill_radius),
         );
     }
     bar
@@ -4513,35 +4642,56 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         .current()
         .and_then(|i| i.directory.clone().map(PathBuf::from));
     let has_text = ready_to_send(s, Slot::Session);
+    let in_split = s.in_split();
+    let compact_tile = is_compact_tile(s);
+    let action_sz = if compact_tile {
+        COMPACT_ACTION_SIZE
+    } else {
+        36.0
+    };
+    let send_icon_sz = if compact_tile {
+        COMPACT_SEND_ICON
+    } else {
+        SEND_ICON
+    };
+    let send_radius = if compact_tile {
+        k.radius.md
+    } else {
+        k.radius.lg
+    };
 
-    // The row under the field: the session's controls on the left (see
-    // `composer_row`), the actions on the right.
-    let attach = attachment_button(k, language, start, has_session, "attach");
+    // The row under (or inline beside) the field: the session's tools on the
+    // left, dictation / send actions on the right.
+    let attach = attachment_button_sized(k, language, start, has_session, "attach", compact_tile);
     // Measure the actual card so controls also fold inside split panes.
-    use super::composer_row::{ACTION_GAP, CARD_PAD};
-    let compact = s.in_split();
-    let card_key = card_layout_key(s.selected.as_deref(), compact);
+    use super::composer_row::{ACTION_GAP, CARD_PAD, COMPACT_ACTION_GAP};
+    let action_gap = if compact_tile {
+        COMPACT_ACTION_GAP
+    } else {
+        ACTION_GAP
+    };
+    let card_key = card_layout_key(s.selected.as_deref(), in_split);
     let inner = rune::memo::layout_with(&card_key, |r| r[2].round())
         .map_or(f32::INFINITY, |w| w - CARD_PAD - 24.0);
     let tools = row()
-        .gap(ACTION_GAP)
+        .gap(action_gap)
         .center_y()
         .flex_wrap()
         .shrink()
         .min_w(0.0)
         .child(attach)
         .children(s.plugins.render_composer_tools(s, k, layer, Slot::Session));
-    let mut actions = row().key("composer-actions").gap(ACTION_GAP).center_y();
+    let mut actions = row().key("composer-actions").gap(action_gap).center_y();
     if s.cfg.voice.usable() || s.voice.is_some() {
         actions = actions.child(
-            super::voice::controls(s, k, inner - 110.0)
-                .unwrap_or_else(|| super::voice::mic_button(s, k)),
+            super::voice::controls_sized(s, k, inner - 110.0, compact_tile)
+                .unwrap_or_else(|| super::voice::mic_button_sized(s, k, compact_tile)),
         );
     }
     let suggestion = active_prompt_suggestion(s).map(str::to_owned);
     let primary_action = if suggestion.is_some() {
         Button::new(tr_ref(language, "Accept suggestion"))
-            .label_with(|_, ink| rune::icon(&ACCEPT_SUGGESTION, SEND_ICON).color(ink))
+            .label_with(move |_, ink| rune::icon(&ACCEPT_SUGGESTION, send_icon_sz).color(ink))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Regular)
             .shortcut("Tab")
@@ -4551,11 +4701,11 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             })
             .build(k)
             .key("accept-suggestion")
-            .size(36.0, 36.0)
-            .radius(k.radius.lg)
+            .size(action_sz, action_sz)
+            .radius(send_radius)
     } else {
         let send = Button::new(tr_ref(language, "Send"))
-            .label_with(|_, ink| rune::icon(&SEND, SEND_ICON).color(ink))
+            .label_with(move |_, ink| rune::icon(&SEND, send_icon_sz).color(ink))
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Regular)
             .disabled(!has_session || !has_text || s.pending_submit.is_some())
@@ -4567,8 +4717,8 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             .on_press(submit_session)
             .build(k)
             .key("send")
-            .size(36.0, 36.0)
-            .radius(k.radius.lg);
+            .size(action_sz, action_sz)
+            .radius(send_radius);
         look.glow(
             send,
             k.c.bg_accent,
@@ -4579,17 +4729,11 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         actions = actions.child(primary_action);
     }
 
-    let actions = row()
-        .w_full()
-        .min_h(36.0)
-        .center_y()
-        .child(tools)
-        .child(el().grow(1.0))
-        .child(actions);
-
     popup(s, k, layer, Slot::Session);
     history_popup(s, k, layer, Slot::Session);
-    let mut card = if compact {
+    let mut card = if compact_tile {
+        col().w_full().gap(4.0).px(8.0).py(6.0)
+    } else if in_split {
         col().w_full().gap(4.0).px(16.0).pt(8.0).pb(8.0)
     } else {
         body()
@@ -4606,13 +4750,14 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     } else {
         tr_ref(language, "Pick a session first")
     };
-    let draft_editor = editor(
+    let draft_editor = editor_sized(
         s,
         k,
         Slot::Session,
         placeholder,
-        if compact { 1 } else { 2 },
-        12,
+        if in_split { 1 } else { 2 },
+        if compact_tile { COMPACT_MAX_ROWS } else { 12 },
+        compact_tile,
     );
     let draft_editor =
         if let Some(voice) = s.voice.as_ref().filter(|v| !v.partial.trim().is_empty()) {
@@ -4636,11 +4781,29 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         } else {
             draft_editor
         };
-    card = card.child(draft_editor);
-    card = card.child(actions.w_full());
+
+    if compact_tile && s.voice.is_none() {
+        let inline_row = row()
+            .key("composer-inline-row")
+            .w_full()
+            .gap(6.0)
+            .child(tools.h(action_sz).self_end())
+            .child(draft_editor.w(0.0).grow(1.0).shrink().min_w(0.0))
+            .child(actions.h(action_sz).self_end());
+        card = card.child(inline_row);
+    } else {
+        let action_bar = row()
+            .w_full()
+            .min_h(action_sz)
+            .center_y()
+            .child(tools)
+            .child(el().grow(1.0))
+            .child(actions);
+        card = card.child(draft_editor).child(action_bar.w_full());
+    }
 
     // Keep focus visible without competing with the message content.
-    let card = composer_card(k, &look, card, focused, busy, s.drop_hover)
+    let card = composer_card_sized(k, &look, card, focused, busy, s.drop_hover, compact_tile)
         .on_hover_change(|s: &mut UiState, inside, tx| {
             if inside
                 && s.menu.is_none()
@@ -4669,7 +4832,10 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     // Single tile: centered reading column (`FEED_MAX_W`). Multiple tiles:
     // 100% tile width with comfortable horizontal padding matching the feed.
     let full_width = s.has_multiple_visible_tiles();
-    let mut deck = col().key("composer-deck").w_full().gap(6.0);
+    let mut deck = col()
+        .key("composer-deck")
+        .w_full()
+        .gap(if compact_tile { 4.0 } else { 6.0 });
     if !full_width {
         deck = deck.max_w(super::timeline::FEED_MAX_W);
     }
@@ -4700,8 +4866,8 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         } else {
             16.0
         })
-        .pt(6.0)
-        .pb(8.0)
+        .pt(if compact_tile { 4.0 } else { 6.0 })
+        .pb(if compact_tile { 6.0 } else { 8.0 })
         .child(deck)
 }
 
