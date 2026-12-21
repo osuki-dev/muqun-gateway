@@ -598,7 +598,7 @@ fn tail(text: &str) -> String {
     text[start..].to_owned()
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::tasks::domain::{PrincipalKind, TaskPrincipal};

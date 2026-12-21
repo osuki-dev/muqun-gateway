@@ -266,7 +266,7 @@ impl Rollouts {
 }
 
 // The probe attaches the Unix-socket Codex daemon.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     #[tokio::test]

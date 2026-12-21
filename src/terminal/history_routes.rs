@@ -199,7 +199,7 @@ fn history_error(error: HistoryError) -> (StatusCode, Json<Value>) {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::*;

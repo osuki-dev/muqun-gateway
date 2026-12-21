@@ -493,7 +493,7 @@ fn decision_named(name: &str) -> ApiResult<approvals::Decision> {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

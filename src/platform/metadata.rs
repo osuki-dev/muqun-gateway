@@ -741,7 +741,7 @@ impl SessionLivenessCache {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use crate::backend::{BackendError, Pane};
     use crate::*;

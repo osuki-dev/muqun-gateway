@@ -18,10 +18,11 @@ service, the T3 server, the DeepSeek harness, and ACP agents over stdio. The
 Windows gateway is therefore **agent-only**: the agent features of the App,
 and no terminal panes.
 
-**Out of scope on Windows: terminal backends.** tmux does not exist there.
-Herdr does ship a Windows build, but terminals on Windows will come from a
-separately planned desktop app, not from a Herdr transport in this gateway.
-Agents with no Windows build (fx) are left out of the plan.
+**Out of scope on Windows: terminal backends.** `main` removed the tmux and
+Herdr socket backends; the built-in herdr-core terminal is Unix-only, so on
+Windows the gateway carries its `server` stub only. Terminals on Windows will
+come from the separately planned desktop app, not from a terminal transport
+in this gateway. Agents with no Windows build (fx) are left out of the plan.
 
 ## Upstream availability on Windows
 
@@ -42,28 +43,26 @@ Checked on 2026-10-31 against each project's release assets and docs.
 
 ## Current state of this repository
 
-- **Compiles on Windows: yes, as of this branch** (release build on
-  `windows-latest`; the binary runs on Windows 11). On `main`, the first
-  `windows-latest` run failed: clippy found **47 errors in the gateway binary
-  and 113 in the test target** (117 distinct messages). By category:
-  `std::os::unix`, `std::os::fd` or Unix sockets used without a `cfg` (43);
-  callers of items already gated to Unix, such as the Codex daemon test
-  helper, `update::apply`, `acquire_strict` and Herdr's RPC slots (20); `libc`
-  signals, `kill`, `openat` and `O_*` flags (21); Unix-only extension methods
-  such as `from_mode`, `as_bytes` and `custom_flags` (17); unused-variable and
-  unused-mut lints that only fire off Unix (16). The **CI evidence** section
-  below has the results after this
-  branch.
-- 59 source files carry `cfg(unix)` or `cfg(target_os)`; none carried
-  `cfg(windows)` before this branch.
+- **Compiles on Windows: yes, as of this branch**, for both `muqun-gateway`
+  and `muqun-desktop` (debug build, `cargo clippy --workspace --all-targets
+  -- -D warnings` clean on Windows 11 x64; the gateway binary runs). This
+  branch was rebased onto current `main` (desktop v2, tmux backends removed,
+  herdr-core only), so the removed components (tmux/Herdr socket backends,
+  `pane_agent`, the old git-worktree helpers) stay removed — their Windows
+  hunks from the original phase-0 branch were dropped rather than carried
+  over. On `main` before this branch, the first `windows-latest` run failed:
+  clippy found **47 errors in the gateway binary and 113 in the test target**
+  (117 distinct messages). The **CI evidence** section below has the results
+  after this branch.
 - What this branch changes, with Unix behavior unchanged:
   - `.github/workflows/windows.yml` runs fmt, then builds and uploads a
     release `.exe` as a run artifact (not a release), then runs clippy and
     tests.
   - `.gitattributes` keeps LF endings, because fixtures are compared byte for
     byte.
-  - `state_lock` takes a real `LockFileEx` lock on Windows (`File::try_lock`),
-    with the same retry budget as `flock`. `acquire_strict` is ported too.
+  - `state_lock` and the `config.json` lock take a real `LockFileEx` lock on
+    Windows (`File::try_lock`), with the same retry budget as `flock`.
+    `acquire_strict` is ported too.
   - `validate_relative_path` refuses `\` and `:` on Windows (`..\x`, `C:x`).
     Paths sent to the App and to git are always joined with `/`
     (`git::slash_path`).
@@ -72,8 +71,14 @@ Checked on 2026-10-31 against each project's release assets and docs.
     than the Unix `openat`/`unlinkat` walk, and the code says so.
   - Windows stubs: self-update, the Herdr socket transport, POSIX signals and
     launchd liveness return "not supported" or `false` instead of failing to
-    compile.
-  - Tests that need symlinks, Unix sockets or `#!` scripts are `cfg(unix)`.
+    compile. The same for Desktop's packaged installers (POSIX shell scripts)
+    and its exec-in-place relaunch (spawns the replacement and exits).
+  - `login_env::adopt` and `login_path` do nothing on Windows: there is no
+    POSIX login shell to probe and no tmux whose locale would need repairing.
+  - A missing `config.json` or pairing file says how to initialize the
+    gateway (`run \`muqun-gateway setup\``) instead of a bare `os error 2`.
+  - Tests that need symlinks, Unix sockets or `#!` scripts are `cfg(unix)`;
+    portable test helpers are not gated.
 
 ## Blockers by area
 
@@ -83,14 +88,14 @@ Phase numbers refer to the plan below.
 | Area | What blocks Windows today | Where | Effort | Phase |
 |---|---|---|---|---|
 | Compile + CI | Fixed on this branch: Unix-only APIs used without a `cfg` | see above | S (done) | 0 |
-| Binary lookup | `find_on_path` and `resolve_binary` join the bare name and never try `PATHEXT` (`.exe`, `.cmd`), so `opencode`, `codex`, `qodercli` and `claude-agent-acp` are not found on `PATH` (the VM run logs the adopted OpenCode service with `binary=unknown`). `login_env::lookup` splits `PATH` on `:`, which breaks on `C:\`. | `src/agents/tasks.rs` `find_on_path`; `src/agents/runtime.rs` `resolve_binary_in`; `src/terminal/login_env.rs` `lookup` | S | 1 |
+| Binary lookup | `find_on_path` and `resolve_binary` join the bare name and never try `PATHEXT` (`.exe`, `.cmd`), so `opencode`, `codex`, `qodercli` and `claude-agent-acp` are not found on `PATH` (the VM run logs the adopted OpenCode service with `binary=unknown`). | `src/agents/tasks.rs` `find_on_path`; `src/agents/runtime.rs` `resolve_binary_in` | S | 1 |
 | Spawning npm shims | npm agents install as `.cmd` shims, which `std::process::Command` runs through `cmd.exe` with its own quoting rules. Prefer resolving to `node <script>` or the native `.exe` inside the package. | ACP launcher `src/agents/adapters/acp/client.rs`; Pi `src/agents/adapters/pi/rpc.rs` | S–M | 1 |
-| Child process control | ACP, Pi, OpenCode shell-kill and the Codex private app-server use process groups (`process_group(0)`, `killpg`), `SIGSTOP` and `SIGKILL`, `/proc` and `proc_pidinfo`. On Windows they degrade to killing only the direct child, so a turn's grandchildren can outlive a stop. Needs Job Objects (`windows-sys`): one job per agent, closed on stop. | `src/agents/adapters/acp/client.rs`, `src/agents/adapters/codex/process_tree.rs`, `src/agents/adapters/opencode/shell_kill.rs`, `src/agents/runtime/deepseek.rs`, `src/tasks/pane_agent.rs` | M | 1 |
+| Child process control | ACP, Pi, OpenCode shell-kill and the Codex private app-server use process groups (`process_group(0)`, `killpg`), `SIGSTOP` and `SIGKILL`, `/proc` and `proc_pidinfo`. On Windows they degrade to killing only the direct child, so a turn's grandchildren can outlive a stop. Needs Job Objects (`windows-sys`): one job per agent, closed on stop. | `src/agents/adapters/acp/client.rs`, `src/agents/adapters/codex/process_tree.rs`, `src/agents/adapters/opencode/shell_kill.rs`, `src/agents/runtime/deepseek.rs` | M | 1 |
 | Process identity | `/proc/<pid>/stat`, `proc_pidinfo`, `lsof`/`ss` port-to-pid and boot-id checks prove a pid is the process it claims to be. Windows needs `OpenProcess` + `GetProcessTimes` (start time as the incarnation) or `GetExtendedTcpTable`. | `src/terminal/backend/process_identity.rs`, `src/platform/lifecycle.rs`, `src/platform/launchd.rs` `process_alive`, `src/terminal/supervision.rs` | M | 1–2 |
 | Codex shared daemon | Adoption is `cfg(unix)` (`/tmp/codex-daemon-<uid>`, peer uid checks). On Windows the gateway falls back to a private stdio app-server. Upstream supports AF_UNIX on Windows, so adoption is portable later; the socket path and DACL checks differ. | `src/agents/adapters/codex/daemon.rs`, `src/agents/runtime/codex.rs` | M | later |
 | OpenCode service | Works natively (verified below). **`opencode service start` launched from an SSH session dies when the session ends** (OpenSSH's job object), so the gateway has to start it from a process that outlives the login, or the user starts it from the desktop. | `src/agents/adapters/opencode/discovery.rs` | S | 1 |
-| Terminal backends (tmux, Herdr) | **Out of scope.** tmux does not exist on Windows; terminals there come from a separate desktop app. The gateway only has to report the absence honestly (see agent-only mode). | `src/terminal/` | n/a | n/a |
-| Agent-only mode | **Seen in the VM:** a fresh `setup` defaults to tmux and exits with "tmux backend selected, but no `tmux` was found", so there is no way to set up without a terminal backend. `setup --backend herdr` works around it: the gateway starts and serves agents, with the Herdr session marked unavailable. `setup` needs an agent-only choice (the default on Windows). `/health` and `/api/meta` with no terminal session must report zero sessions and say "agent-only" rather than `backend_unavailable`, and terminal-only capabilities must be trimmed. Needs a matching App change. | `src/platform/server.rs`, `src/platform/setup.rs` | M | 1 |
+| Terminal backends | **Out of scope.** `main` removed the tmux and Herdr socket backends; the built-in herdr-core terminal is Unix-only (`server` is stubbed off Unix and `session_socket` refuses). Terminals on Windows come from a separate desktop app; the gateway only has to report the absence honestly (see agent-only mode). | `src/terminal/` | n/a | n/a |
+| Agent-only mode | `setup` now defaults to the built-in herdr-core session (the tmux default is gone with the tmux backend). On Windows that session is reported unavailable and the gateway starts and serves agents; `/health` and `/api/meta` with no runnable terminal session should say "agent-only" rather than `backend_unavailable`, and terminal-only capabilities must be trimmed. Needs a matching App change. | `src/platform/server.rs`, `src/platform/setup.rs` | M | 1 |
 | State / config dirs | Already portable: `dirs::config_dir()` and `dirs::data_dir()` resolve to `%APPDATA%` (Roaming). Consider `%LOCALAPPDATA%` for state (the SQLCipher store, uploads, image caches), which should not roam. The DB key file relies on 0600 permissions, so Windows needs a user-only DACL or DPAPI. | `src/platform/store.rs`, `src/platform/store/db_key.rs` | S–M | 1 |
 | Service install / supervision | `service install` writes a LaunchAgent or a systemd user unit and drives `launchctl`/`systemctl`. Windows: **Task Scheduler "at logon, run as the user, limited"** (`schtasks /SC ONLOGON /RL LIMITED`, or the COM API) is the closest match: no admin, and it runs in the user's session, so agents see the user's profile and credentials. A Windows Service would run as another account and needs admin. A tray app is nicer but is a separate product. | `src/platform/service.rs`, `src/platform/lifecycle.rs`, `src/cli/mod.rs` | M | 2 |
 | Detach / `start` / `stop` | `start` detaches with `setsid`; `stop` signals the pid. Windows: `DETACHED_PROCESS \| CREATE_NEW_PROCESS_GROUP \| CREATE_NO_WINDOW`, and stop through a local control request or `TerminateProcess`. | `src/platform/lifecycle.rs` | S–M | 2 |
@@ -98,7 +103,7 @@ Phase numbers refer to the plan below.
 | Updater | `update` and `bootstrap-preview` replace the running binary in place and restart through launchd/systemd. **Windows cannot overwrite a running `.exe`**, but it can rename it. Rename `muqun-gateway.exe` to `.old`, move the new one in, restart through the scheduled task, and delete `.old` on the next start. Stubbed to "not supported" on this branch. | `src/platform/update.rs` (`apply_install`, `validate_destination`, `update_lock`), `target()` has no Windows entry | M | 2 |
 | Release / preview assets | `release.yml` and `preview.yml` build four targets. Add `x86_64-pc-windows-msvc` as a `.zip` with a `.sha256`, and the `TARGETS` entry in `update.rs`. **Not done here on purpose.** | `.github/workflows/release.yml`, `.github/workflows/preview.yml` | S | 3 |
 | `manage` TUI | crossterm works on Windows Terminal and conhost. The TUI's width locale (`WidthLocale`, `libc::locale_t`) is `cfg(unix)`. The update and service actions inherit the blockers above. The TUI needs no pty. | `src/platform/manage.rs` | S | 2 |
-| Login-shell environment | `login_env::adopt` probes a POSIX login shell for `PATH` and locale. On Windows it prints "environment repaired from the login shell -- LC_CTYPE=C.UTF-8 … tmux" on every command (seen in the VM). Skip it on Windows: the scheduled task inherits the user environment. | `src/terminal/login_env.rs` | S | 1 |
+| Login-shell environment | Fixed on this branch: `login_env::adopt` and `login_path` do nothing on Windows (no POSIX login shell to probe, no tmux locale to repair). | `src/terminal/login_env.rs` | S (done) | 1 |
 | Paths in the API | Relative paths are validated and spelled with `/` (this branch). Still to do: absolute workspace roots and cwd slugs that contain `C:\…` (asset roots, `cwd` display, task repo roots) need a pass, plus a test on a drive-letter path. Case-insensitive path comparison for the "inside the workspace" fences. | `src/platform/assets.rs`, `src/platform/git.rs` `stays_inside`, `src/terminal/composer.rs` | M | 1 |
 | Symlink fences | Several fences rely on `O_NOFOLLOW`, `openat` or a dev/ino identity. On Windows, open with `FILE_FLAG_OPEN_REPARSE_POINT` and compare the file index (`GetFileInformationByHandle`). Partly done here; `message_images` and uploads still use path checks only. | `src/agents/message_images/originals.rs`, `src/platform/uploads.rs` | M | 1 |
 | Console / encoding | Logs are UTF-8; Windows PowerShell 5 decodes child output in the OEM code page (seen in the VM: localized errors arrive as `?`). The gateway never parses console text, so this is cosmetic. Set the console to UTF-8 in the installer, or log to a file. | — | S | 2 |

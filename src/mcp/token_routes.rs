@@ -83,7 +83,7 @@ async fn revoke(
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::mcp::issue::sweep_closed_panes;

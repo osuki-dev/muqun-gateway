@@ -23,7 +23,7 @@ async fn fleet_self(
     Ok(Json(state.fleet.manifest(&state).await))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::bearer_headers;

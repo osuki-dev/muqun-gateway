@@ -1092,7 +1092,7 @@ fn refused(status: u16, body: &Value) -> PeerError {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::tasks::domain::{
