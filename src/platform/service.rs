@@ -88,7 +88,7 @@ pub struct ServicePaths {
 pub fn install(paths: &ServicePaths) -> Result<()> {
     #[cfg(target_os = "windows")]
     {
-        return windows::install(paths);
+        windows::install(paths)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -110,7 +110,7 @@ pub fn install(paths: &ServicePaths) -> Result<()> {
 pub fn uninstall() -> Result<()> {
     #[cfg(target_os = "windows")]
     {
-        return windows::uninstall();
+        windows::uninstall()
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -136,7 +136,7 @@ pub fn uninstall() -> Result<()> {
 pub fn state() -> Result<ServiceState> {
     #[cfg(target_os = "windows")]
     {
-        return windows::state();
+        windows::state()
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -165,7 +165,7 @@ fn registers_at_login(plist: &str) -> bool {
 pub fn ensure_current_install(paths: &ServicePaths) -> Result<()> {
     #[cfg(target_os = "windows")]
     {
-        return windows::ensure_current_install(paths);
+        windows::ensure_current_install(paths)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -920,7 +920,7 @@ pub fn checked_command(program: &str, args: &[&str]) -> Result<()> {
 pub fn unit_path() -> Result<PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        return Ok(PathBuf::from(format!(r"Task Scheduler:\{SERVICE_LABEL}")));
+        Ok(PathBuf::from(format!(r"Task Scheduler:\{SERVICE_LABEL}")))
     }
     #[cfg(not(target_os = "windows"))]
     {

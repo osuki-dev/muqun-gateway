@@ -570,7 +570,7 @@ impl<'a> Driver<'a> {
             match meta(&gateway).await {
                 Ok(body) => {
                     let kept = offers_kept(&capability_list(&body));
-                    if !kept {
+                    if !kept && body["platform"].as_str() != Some("windows") {
                         self.to.notice(unkept_notice(&body));
                     }
                     self.is_macos = Some(is_macos_meta(&body));

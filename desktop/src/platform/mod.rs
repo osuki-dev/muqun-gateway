@@ -117,15 +117,7 @@ pub fn configure_window<S: 'static>(app: rune::App<S>) -> rune::App<S> {
         app.titlebar(rune::Titlebar::new(rune_kit::shell::TOOLBAR_HEIGHT))
             .macos_window(rune::MacWindowOptions::default().shadow(false))
     }
-    #[cfg(target_os = "windows")]
-    {
-        // A custom titlebar without Rune's trailing caption buttons: the app
-        // draws close/minimize/maximize at the leading edge, where macOS puts
-        // its traffic lights. The custom frame keeps the OS resize edges,
-        // Aero Snap and the window menu.
-        app.titlebar(rune::Titlebar::new(rune_kit::shell::TOOLBAR_HEIGHT).controls(false))
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(target_os = "macos"))]
     {
         app
     }
@@ -173,6 +165,19 @@ pub fn see_through_window() -> bool {
         target_os = "macos",
         target_os = "windows"
     ))
+}
+
+/// Whether the window omits all native OS window chrome/frame so DirectComposition
+/// composites only the app's own rounded panels (`WS_EX_NOREDIRECTIONBITMAP` +
+/// `DWMNCRP_DISABLED`) with zero DWM top border or GDI background bitmap.
+pub fn borderless_window() -> bool {
+    cfg!(target_os = "windows")
+}
+
+/// Whether the app clips its outer window corners in GPU shaders rather than
+/// relying on a desktop compositor mask (Windows borderless DirectComposition).
+pub fn rounds_window_corners() -> bool {
+    cfg!(target_os = "windows") && see_through_window()
 }
 
 /// When a transparent window could not be created (a system without a

@@ -240,8 +240,8 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     // Owner-configured additional roots for peer command working directories.
     "peer_command_roots_v1",
     // `GET /api/pty/ws`: interactive remote PTY WebSocket for paired
-    // Desktop/App devices (Unix hosts only).
-    #[cfg(unix)]
+    // Desktop/App devices (Unix `openpty` and Windows ConPTY).
+    #[cfg(any(unix, windows))]
     "remote_pty_v1",
     // `GET/POST /api/system/update`, `POST /api/system/restart`, and
     // `GET /api/fleet/settings`: remote Gateway update, restart, and fleet

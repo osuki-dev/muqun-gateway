@@ -10,19 +10,20 @@ Target: Windows 10 22H2 and Windows 11, x64. The floor comes from Rust
 (`*-pc-windows-msvc` is Tier 1 on Windows 10 or newer) and Tailscale. arm64
 can come later, on a best-effort basis.
 
-## Scope: an agent-only gateway
+## Scope: agents and built-in ConPTY terminals
 
-Most agents the gateway drives no longer need a terminal backend. They run as
-native processes or local services: the Codex app-server, the OpenCode HTTP
-service, the T3 server, the DeepSeek harness, and ACP agents over stdio. The
-Windows gateway is therefore **agent-only**: the agent features of the App,
-and no terminal panes.
+Most agents the gateway drives run as native processes or local services: the
+Codex app-server, the OpenCode HTTP service, the T3 server, the DeepSeek
+harness, and ACP agents over stdio. Interactive terminals for Muqun Desktop and
+paired Apps run directly inside the gateway over `GET /api/pty/ws`
+(`remote_pty_v1`) via built-in Win32 ConPTY (`CreatePseudoConsole`), requiring
+no external terminal daemon.
 
-**Out of scope on Windows: terminal backends.** `main` removed the tmux and
-Herdr socket backends; the built-in herdr-core terminal is Unix-only, so on
-Windows the gateway carries its `server` stub only. Terminals on Windows will
-come from the separately planned desktop app, not from a terminal transport
-in this gateway. Agents with no Windows build (fx) are left out of the plan.
+**Kept (`herdr-core`) terminals remain Unix-only.** `main` removed the tmux and
+Herdr socket backends; the built-in `herdr-core` persistent terminal server is
+Unix-only, so on Windows the gateway opens ephemeral ConPTY shells (`pwsh.exe`,
+`powershell.exe`, or `%COMSPEC%`) over `/api/pty/ws`. Agents with no Windows
+build (fx) are left out of the plan.
 
 ## Upstream availability on Windows
 
