@@ -55,14 +55,19 @@ mod imp {
             let none = DWMWA_COLOR_NONE;
             // SAFETY: valid attributes with correctly sized value pointers;
             // failures only leave the default DWM chrome in place.
-            unsafe {
+            let corner_hr = unsafe {
                 DwmSetWindowAttribute(
                     hwnd,
                     DWMWA_WINDOW_CORNER_PREFERENCE,
                     (&round as *const i32).cast(),
                     4,
-                );
-                DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, (&none as *const u32).cast(), 4);
+                )
+            };
+            let border_hr = unsafe {
+                DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, (&none as *const u32).cast(), 4)
+            };
+            tracing::info!(hwnd, corner_hr, border_hr, "styled window corners");
+            unsafe {
                 *(lparam as *mut bool) = true;
             }
         }
