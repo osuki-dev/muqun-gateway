@@ -42,8 +42,10 @@ mod imp {
         ) -> i32;
     }
 
+    const DWMWA_NCRENDERING_POLICY: u32 = 2;
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
     const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMNCRP_DISABLED: u32 = 2;
     const DWMWCP_ROUND: i32 = 2;
     const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
 
@@ -58,6 +60,7 @@ mod imp {
         if pid == std::process::id() && style & WS_CAPTION == WS_CAPTION {
             let round = DWMWCP_ROUND;
             let none = DWMWA_COLOR_NONE;
+            let nc_off = DWMNCRP_DISABLED;
             // SAFETY: valid attributes with correctly sized value pointers;
             // failures only leave the default DWM chrome in place.
             let corner_hr = unsafe {
@@ -71,7 +74,17 @@ mod imp {
             let border_hr = unsafe {
                 DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, (&none as *const u32).cast(), 4)
             };
-            tracing::debug!(hwnd, corner_hr, border_hr, "styled window corners");
+            // DWM otherwise paints a 1 px frame line along the top edge of a
+            // borderless `WS_CAPTION` window; the app draws its own panels.
+            let nc_hr = unsafe {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_NCRENDERING_POLICY,
+                    (&nc_off as *const u32).cast(),
+                    4,
+                )
+            };
+            tracing::debug!(hwnd, corner_hr, border_hr, nc_hr, "styled window corners");
             unsafe {
                 *(lparam as *mut bool) = true;
             }
@@ -80,24 +93,19 @@ mod imp {
     }
 
     pub fn round_window() {
-        // The window exists only once Rune's event loop opens it; watch for
-        // it briefly from a thread of its own and style it once.
+        // The window exists only once Rune's event loop opens it, and Rune may
+        // create more top-level windows later (dialogs, floating panels), so
+        // keep styling every matching window for the life of the process.
         let _ = std::thread::Builder::new()
             .name("muqun-win-chrome".into())
-            .spawn(|| {
-                for _ in 0..200 {
-                    let mut done = false;
-                    // SAFETY: `style_our_window` is a valid callback and
-                    // `done` stays alive for the call.
-                    let enumerated =
-                        unsafe { EnumWindows(style_our_window, (&mut done as *mut bool) as isize) };
-                    if done {
-                        return;
-                    }
-                    let _ = enumerated;
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                tracing::warn!("win chrome watcher gave up: no visible window found");
+            .spawn(|| loop {
+                let mut done = false;
+                // SAFETY: `style_our_window` is a valid callback and `done`
+                // stays alive for the call.
+                let enumerated =
+                    unsafe { EnumWindows(style_our_window, (&mut done as *mut bool) as isize) };
+                let _ = (enumerated, done);
+                std::thread::sleep(Duration::from_millis(500));
             });
     }
 
