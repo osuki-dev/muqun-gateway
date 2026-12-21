@@ -31,7 +31,12 @@ pub(super) fn hidden_sidebar_filter(
     s: &UiState,
 ) -> impl Fn(&muqun_gateway::agents::AgentSessionInfo) -> bool + '_ {
     let runs = super::session_lineage::RunLineage::new(&s.orchestration.runs).internal;
-    move |info| s.is_subagent_session(info) || runs.contains(info.asid.0.as_str())
+    let curr = crate::config::normalize_active_computer(s.current_computer());
+    move |info| {
+        s.is_subagent_session(info)
+            || runs.contains(info.asid.0.as_str())
+            || super::orchestration::bots::is_bot_backing_session(s, &curr, &info.asid.0)
+    }
 }
 
 type Session = muqun_gateway::agents::AgentSessionInfo;
@@ -697,11 +702,15 @@ fn mount_session_menu(
     let (rename_id, pin_id, fork_id, delete_id) = (id.clone(), id.clone(), id.clone(), id.clone());
     let (rename_comp, split_comp, fork_comp, delete_comp) =
         (comp.clone(), comp.clone(), comp.clone(), comp.clone());
+    let (move_id, move_comp) = (id.clone(), comp.clone());
     let split_id = id.clone();
+    let can_move = s
+        .session_on_computer(computer, asid)
+        .is_some_and(|info| matches!(info.agent_id.as_str(), "opencode" | "pi"));
     let language = s.cfg.general.language;
     let t = |en: &'static str| super::copy::tr_ref(language, en);
     let (x, y) = context_menu_point(row_key, at);
-    Menu::new(format!("smenu-{computer}-{id}"))
+    let mut menu = Menu::new(format!("smenu-{computer}-{id}"))
         .label(t("Session actions"))
         .open(true)
         .at(x, y)
@@ -712,48 +721,90 @@ fn mount_session_menu(
         .item(
             MenuItem::new(t("Rename…"))
                 .on_select(move |s: &mut UiState| start_rename(s, &rename_comp, &rename_id)),
-        )
-        .item(
-            MenuItem::new(if pinned { t("Unpin") } else { t("Pin") }).on_select(
-                move |s: &mut UiState| {
-                    s.menu = None;
-                    s.edit(ConfigEdit::TogglePin(pin_id.clone()));
-                },
-            ),
-        )
-        .item(
-            MenuItem::new(t("Add to split view")).on_select(move |s: &mut UiState| {
+        );
+    if can_move {
+        menu = menu.item(MenuItem::new(t("Change working directory…")).on_select(
+            move |s: &mut UiState| {
                 s.menu = None;
-                s.open_in_tile_on(&split_comp, &split_id);
-            }),
-        )
-        .item(MenuItem::new(t("Fork")).on_select(move |s: &mut UiState| {
+                if UiState::is_remote_computer_id(&move_comp) {
+                    s.toast_error(
+                        super::copy::tr_ref(language, "Change working directory"),
+                        Some(
+                            super::copy::tr_ref(
+                                language,
+                                "Pick a folder on the computer that owns this session.",
+                            )
+                            .to_string(),
+                        ),
+                    );
+                    return;
+                }
+                if !s.in_split() && s.current_computer() != move_comp {
+                    s.switch_computer(move_comp.clone());
+                } else {
+                    s.sync_session_computer(&move_comp, &move_id);
+                }
+                let start = s
+                    .session_on_computer(&move_comp, &move_id)
+                    .and_then(|i| i.directory.clone())
+                    .map(std::path::PathBuf::from);
+                let asid = move_id.clone();
+                crate::platform::dialogs::pick_folder(
+                    super::copy::tr_ref(language, "Change working directory"),
+                    start,
+                    move |folder| {
+                        crate::platform::dialogs::post(
+                            crate::model::inbox::UiAction::SessionMovePicked {
+                                asid: asid.clone(),
+                                directory: folder,
+                            },
+                        );
+                    },
+                );
+            },
+        ));
+    }
+    menu.item(
+        MenuItem::new(if pinned { t("Unpin") } else { t("Pin") }).on_select(
+            move |s: &mut UiState| {
+                s.menu = None;
+                s.edit(ConfigEdit::TogglePin(pin_id.clone()));
+            },
+        ),
+    )
+    .item(
+        MenuItem::new(t("Add to split view")).on_select(move |s: &mut UiState| {
             s.menu = None;
-            if !s.in_split() && s.current_computer() != fork_comp {
-                s.switch_computer(fork_comp.clone());
-            } else {
-                s.sync_session_computer(&fork_comp, &fork_id);
-            }
-            s.send(Command::ForkSession {
-                asid: AgentSessionId(fork_id.clone()),
-                message_id: None,
-            });
-        }))
-        .separator()
-        .item(
-            MenuItem::new(t("Delete"))
-                .danger(true)
-                .on_select(move |s: &mut UiState| {
-                    s.menu = None;
-                    if !s.in_split() && s.current_computer() != delete_comp {
-                        s.switch_computer(delete_comp.clone());
-                    } else {
-                        s.sync_session_computer(&delete_comp, &delete_id);
-                    }
-                    s.send(Command::DeleteSession(AgentSessionId(delete_id.clone())));
-                }),
-        )
-        .build_overlay(k, layer);
+            s.open_in_tile_on(&split_comp, &split_id);
+        }),
+    )
+    .item(MenuItem::new(t("Fork")).on_select(move |s: &mut UiState| {
+        s.menu = None;
+        if !s.in_split() && s.current_computer() != fork_comp {
+            s.switch_computer(fork_comp.clone());
+        } else {
+            s.sync_session_computer(&fork_comp, &fork_id);
+        }
+        s.send(Command::ForkSession {
+            asid: AgentSessionId(fork_id.clone()),
+            message_id: None,
+        });
+    }))
+    .separator()
+    .item(
+        MenuItem::new(t("Delete"))
+            .danger(true)
+            .on_select(move |s: &mut UiState| {
+                s.menu = None;
+                if !s.in_split() && s.current_computer() != delete_comp {
+                    s.switch_computer(delete_comp.clone());
+                } else {
+                    s.sync_session_computer(&delete_comp, &delete_id);
+                }
+                s.send(Command::DeleteSession(AgentSessionId(delete_id.clone())));
+            }),
+    )
+    .build_overlay(k, layer);
 }
 
 /// The agent's mark with a small lit dot at its corner: breathing in the
@@ -1690,6 +1741,9 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     if let Some(group) = super::search::group(s, k) {
         sidebar = sidebar.child(group);
     }
+    if let Some(bots_panel) = bots_sidebar_view(s, k) {
+        sidebar = sidebar.footer(bots_panel);
+    }
     if let Some(running) = super::running::view(s, k) {
         sidebar = sidebar.footer(running);
     }
@@ -1751,6 +1805,224 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     } else {
         "sidebar-recent-view"
     })
+}
+
+/// Collapsible `Bots` section in the sidebar footer (above `Running`), listing
+/// every named Bot of the active computer (or across all computers when `"all"`
+/// is selected) with live working/approval status. Clicking a row opens that
+/// Bot's single resident session (`Ctrl/Cmd/Alt/Shift` opens in split tile).
+fn bots_sidebar_view(s: &UiState, k: &Kit) -> Option<El> {
+    const BOTS_LIST_MAX_H: f32 = 212.0;
+    const BOT_ENTRY_H: f32 = 40.0;
+
+    let list = super::orchestration::bots::sidebar_bots(s);
+    if list.is_empty() {
+        return None;
+    }
+    let language = s.cfg.general.language;
+    let look = s.look();
+    let open = !s.orchestration.bots.sidebar_closed;
+    let show_computer = s.sidebar_computer() == "all";
+    let now = now_ms();
+
+    let mut working_count = 0usize;
+    let mut waiting_count = 0usize;
+    for (comp, bot) in &list {
+        if let Some(asid) = bot.active_asid.as_deref() {
+            if let Some(info) = s.session_on_computer(comp, asid) {
+                match s.activity_on(comp, info) {
+                    Activity::NeedsYou => waiting_count += 1,
+                    Activity::Working => working_count += 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let lead = if working_count > 0 && look.motion {
+        crate::ui::art::ActivityMark::Compact.build(k)
+    } else {
+        rune::icon(&super::icons::AGENT, 14.0).color(if waiting_count > 0 {
+            k.c.warning.icon
+        } else if working_count > 0 {
+            k.c.text_accent
+        } else {
+            k.c.icon_muted
+        })
+    };
+    let chevron = super::art::directional_arrow(
+        s,
+        k,
+        12.0,
+        if open {
+            std::f32::consts::FRAC_PI_2
+        } else {
+            0.0
+        },
+        k.c.icon_muted,
+    );
+    let mut trailing = rune::row().gap(8.0).center_y().a11y_hidden();
+    if waiting_count > 0 {
+        let warn = k.c.warning.icon;
+        trailing = trailing.child(look.pulse(el().size(6.0, 6.0).radius(3.0).fill(warn)));
+    }
+    let trailing = trailing.child(chevron);
+    let words = super::copy::tr_ref(language, "Bots");
+    let head = SidebarRow::new(words)
+        .avatar(lead)
+        .badge(list.len().to_string())
+        .trailing(trailing)
+        .on_select(|s: &mut UiState, _: &mut Tx| {
+            s.orchestration.bots.sidebar_closed = !s.orchestration.bots.sidebar_closed;
+        })
+        .build(k)
+        .key("nav-bots")
+        .expanded(open);
+
+    let mut block = rune::col().key("sidebar-bots").w_full().child(head);
+    if open {
+        let rows: Vec<El> = list
+            .into_iter()
+            .map(|(comp, bot)| {
+                let info = bot
+                    .active_asid
+                    .as_deref()
+                    .and_then(|asid| s.session_on_computer(&comp, asid));
+                let activity = info
+                    .map(|i| s.activity_on(&comp, i))
+                    .unwrap_or(Activity::Idle);
+                let waiting = activity == Activity::NeedsYou;
+                let working = activity == Activity::Working;
+                let live_task = bot.active_asid.as_deref().and_then(|asid| {
+                    s.tasks.iter().find(|t| {
+                        matches!(
+                            t.state.as_str(),
+                            "queued" | "dispatching" | "working" | "waiting"
+                        ) && t.asid.as_deref() == Some(asid)
+                    })
+                });
+                let subtitle = if waiting {
+                    super::copy::tr(language, "Needs you")
+                } else if working {
+                    let since = live_task
+                        .map(|t| t.started_ms)
+                        .filter(|&ms| ms > 0)
+                        .or_else(|| {
+                            bot.active_asid
+                                .as_deref()
+                                .and_then(|id| s.busy_since.get(id).copied())
+                        })
+                        .or_else(|| info.map(|i| i.updated_ms))
+                        .unwrap_or(now);
+                    let step = live_task
+                        .and_then(|t| t.progress.as_deref())
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| super::copy::tr(language, "Working…"));
+                    format!(
+                        "{step} · {}",
+                        super::running::elapsed(now.saturating_sub(since), language)
+                    )
+                } else {
+                    let role_first = bot
+                        .role
+                        .lines()
+                        .map(str::trim)
+                        .find(|line| !line.is_empty());
+                    match role_first {
+                        Some(r) => r.chars().take(44).collect(),
+                        None => match bot.spec.model.as_deref().filter(|m| !m.is_empty()) {
+                            Some(m) => format!(
+                                "{} · {}",
+                                s.agent_name(&bot.spec.agent),
+                                m.rsplit('/').next().unwrap_or(m)
+                            ),
+                            None => s.agent_name(&bot.spec.agent),
+                        },
+                    }
+                };
+                let title = if show_computer {
+                    format!("{} · {}", bot.name, s.computer_name(&comp))
+                } else {
+                    bot.name.clone()
+                };
+                let mark = super::agents::mark(&bot.spec.agent, 14.0, s.dark);
+                let avatar = if waiting || working {
+                    let lit = if waiting {
+                        k.c.warning.icon
+                    } else {
+                        super::agents::color(&bot.spec.agent, s.dark)
+                    };
+                    let dot = el()
+                        .size(7.0, 7.0)
+                        .radius(3.5)
+                        .fill(lit)
+                        .border(1.5, k.c.bg_deep)
+                        .absolute(10.0, 10.0);
+                    el().size(16.0, 16.0)
+                        .center()
+                        .child(mark)
+                        .child(look.pulse(dot).a11y_hidden())
+                } else if bot.active_asid.is_some() {
+                    let dot = el()
+                        .size(6.0, 6.0)
+                        .radius(3.0)
+                        .fill(k.c.success.icon.alpha(0.75))
+                        .border(1.2, k.c.bg_deep)
+                        .absolute(10.0, 10.0);
+                    el().size(16.0, 16.0)
+                        .center()
+                        .child(mark)
+                        .child(dot.a11y_hidden())
+                } else {
+                    el().size(16.0, 16.0).center().child(mark)
+                };
+                let selected = s.mode == Mode::Session
+                    && bot.active_asid.as_deref().is_some_and(|asid| {
+                        s.selected.as_deref() == Some(asid) && s.active_session_computer() == comp
+                    });
+                let bot_id = bot.id.clone();
+                let target_comp = comp.clone();
+                let help = title.clone();
+                let mut r = SidebarRow::new(title)
+                    .depth(0)
+                    .height(BOT_ENTRY_H)
+                    .avatar(avatar)
+                    .subtitle(subtitle)
+                    .selected(selected);
+                if waiting {
+                    r = r.subtitle_color(k.c.warning.fg);
+                }
+                r.on_select(move |s: &mut UiState, tx: &mut Tx| {
+                    let mods = tx.mods();
+                    let in_tile = mods.ctrl || mods.cmd || mods.alt || mods.shift;
+                    super::orchestration::bots::open_bot(s, &target_comp, &bot_id, None, in_tile);
+                })
+                .build(k)
+                .key(format!("sidebar-bot-{comp}-{}", bot.id))
+                .help(help)
+            })
+            .collect();
+        block = block.child(
+            rune::col()
+                .key("sidebar-bots-scroll")
+                .w_full()
+                .max_h(BOTS_LIST_MAX_H)
+                .scroll(rune::ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_edge_fade(10.0)
+                .child(
+                    rune::col()
+                        .key("sidebar-bots-list")
+                        .role("list")
+                        .label(words)
+                        .w_full()
+                        .children(rows),
+                ),
+        );
+    }
+    Some(block)
 }
 
 /// Keep the computer switcher, session filter, and search on one merged row;

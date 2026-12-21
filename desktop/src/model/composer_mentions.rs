@@ -12,6 +12,7 @@ pub const MAX_TASK_MENTIONS: usize = 8;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MentionKind {
     Agent,
+    Bot,
     Computer,
     File,
 }

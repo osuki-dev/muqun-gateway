@@ -1680,5 +1680,12 @@
   "Update this Gateway to manage its storage.": "更新此 Gateway 后可管理其存储。",
   "Originals, attachments and conversations are kept.": "保留原图、附件和会话。",
   "Clear Gateway preview cache": "清理 Gateway 预览缓存",
-  "Sent": "已发送"
+  "Sent": "已发送",
+  "Assigning to {bots}…": "正在派发给 {bots}…",
+  "Queued for @{bot} (#{pos})": "已排入 @{bot} 队列（#{pos}）",
+  "Assigned to @{bot}": "已派发给 @{bot}",
+  "Update this computer's Gateway to use @Bot resident sessions.": "升级该设备的 Gateway 后方可使用 @Bot 常驻会话。",
+  "Review feedback": "审查反馈",
+  "Orchestration update": "编排提示",
+  "Verification check": "验证检查"
 }

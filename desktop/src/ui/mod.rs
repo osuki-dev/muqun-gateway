@@ -6547,6 +6547,9 @@ impl UiState {
                 Update::OrchestrationSettings { computer, settings } => {
                     orchestration::on_gateway_settings(self, &computer, settings)
                 }
+                Update::OrchestrationBots { computer, change } => {
+                    orchestration::bots::on_frame(self, &computer, &change)
+                }
                 Update::RemoteGatewayProgress {
                     computer_id,
                     progress,
@@ -6821,7 +6824,7 @@ impl UiState {
         }
     }
 
-    fn merge_sessions_on(&mut self, computer: &str, incoming: Vec<AgentSessionInfo>) {
+    pub(super) fn merge_sessions_on(&mut self, computer: &str, incoming: Vec<AgentSessionInfo>) {
         let computer = crate::config::normalize_active_computer(computer);
         let is_current = computer == self.current_computer();
         for mut info in incoming {
@@ -6855,6 +6858,7 @@ impl UiState {
                 self.session_computers
                     .insert(info.asid.0.clone(), computer.clone());
             }
+            let mut moved_from_directory = None;
             let target = if is_current {
                 &mut self.sessions
             } else {
@@ -6866,9 +6870,15 @@ impl UiState {
             };
             match target.iter_mut().find(|s| s.asid.0 == info.asid.0) {
                 Some(slot) => {
-                    *slot = info;
+                    if slot.directory != info.directory {
+                        moved_from_directory = slot.directory.clone();
+                    }
+                    *slot = info.clone();
                 }
-                None => target.push(info),
+                None => target.push(info.clone()),
+            }
+            if moved_from_directory.is_some() {
+                self.on_session_directory_changed(&computer, &info);
             }
         }
         let target = if is_current {
@@ -6878,6 +6888,21 @@ impl UiState {
         };
         target.sort_by_key(|s| std::cmp::Reverse(s.updated_ms));
         target.truncate(SESSIONS_KEPT);
+    }
+
+    fn on_session_directory_changed(&mut self, computer: &str, info: &AgentSessionInfo) {
+        let asid = info.asid.0.as_str();
+        let open =
+            self.session_open_on_computer(computer, asid) || self.selected.as_deref() == Some(asid);
+        if !open {
+            return;
+        }
+        self.git_panels.remove(asid);
+        self.refresh_git_panel_for(asid, false);
+        self.refresh_activity_panel_for(asid);
+        self.request_session_catalog(info);
+        self.file_hits.clear();
+        self.mention_file_tokens.clear();
     }
 
     pub(super) fn adopt_created_session(&mut self, asid: &str) {
@@ -7593,6 +7618,9 @@ impl UiState {
             Update::OrchestrationFeed { live, .. } => {
                 orchestration::note_gateway_feed(self, &computer, live)
             }
+            Update::OrchestrationBots { change, .. } => {
+                orchestration::bots::on_frame(self, &computer, &change)
+            }
             Update::MediaReady => {
                 if self.has_any_open_session_on(&computer) {
                     for tl in self.timelines.values_mut() {
@@ -7674,6 +7702,12 @@ impl UiState {
                 if self.current_computer() == "local" {
                     home::pick_folder_path(self, path.display().to_string());
                 }
+            }
+            UiAction::SessionMovePicked { asid, directory } => {
+                self.send(Command::MoveSession {
+                    asid: AgentSessionId(asid.clone()),
+                    directory: directory.display().to_string(),
+                });
             }
             UiAction::FoldersDropped(paths) => {
                 let mut text = self.draft.text.clone();

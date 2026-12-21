@@ -41,6 +41,10 @@ pub fn submit_start(s: &mut UiState) {
     if !composer::ready_to_send(s, Slot::Start) {
         return;
     }
+    if let Some((bots, text)) = composer::extract_bot_messages(s, Slot::Start) {
+        composer::send_bot_messages(s, Slot::Start, &bots, text);
+        return;
+    }
     if s.start_agent.is_empty() {
         s.status = "No agent available".into();
         return;

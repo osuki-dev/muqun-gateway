@@ -982,6 +982,7 @@ impl AgentManager {
     ) -> Self {
         client.enable_event_barriers();
         let endpoint = client.endpoint();
+        let version = client.server_version();
         let mut driver = CodexDriver::new(client.clone());
         if observed {
             driver.observe_runtime();
@@ -1070,7 +1071,7 @@ impl AgentManager {
             mirror,
             tx,
             endpoint.into(),
-            Some("0.163.0".into()),
+            version,
             Arc::new(move || ready.is_ready()),
             Arc::new(move || {
                 *stopped.lock().unwrap_or_else(|p| p.into_inner()) = true;
@@ -1088,6 +1089,41 @@ mod tests {
     use serde_json::json;
     use std::time::Duration;
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn manager_reports_the_version_the_app_server_negotiated() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let (read, write) = tokio::io::split(client_io);
+        let (client, events) = CodexClient::from_io(read, write);
+        let (read, write) = tokio::io::split(server_io);
+        let replies = Arc::new(tokio::sync::Mutex::new(write));
+        let writer = replies.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let result = match request["method"].as_str() {
+                    Some("initialize") => json!({
+                        "userAgent": "codex_cli_rs/0.179.0 (synthetic fixture)",
+                        "codexHome": "/synthetic/codex-home"
+                    }),
+                    Some("account/read") => golden()["account"].clone(),
+                    _ => continue,
+                };
+                let mut bytes =
+                    serde_json::to_vec(&json!({"id": request["id"], "result": result})).unwrap();
+                bytes.push(b'\n');
+                if writer.lock().await.write_all(&bytes).await.is_err() {
+                    break;
+                }
+            }
+        });
+        client.initialize().await.unwrap();
+        let (tx, _rx) = broadcast::channel(16);
+        let manager = AgentManager::connect_codex(client, events, tx);
+        assert_eq!(manager.version().as_deref(), Some("0.179.0"));
+    }
 
     #[tokio::test]
     async fn automatic_title_projection_reaches_attached_and_metadata_mirrors_but_preserves_explicit_names(

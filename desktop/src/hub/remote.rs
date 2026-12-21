@@ -1063,6 +1063,14 @@ impl SessionHub for RemoteHub {
                             "Update Gateway to configure this orchestration's model pools".into(),
                         )));
                     }
+                    if path.starts_with("bots/")
+                        && (path.ends_with("/open") || path.ends_with("/dispatch"))
+                        && !self.has_capability(super::BOT_SESSIONS_CAPABILITY).await?
+                    {
+                        return Err(HubError::Agent(AgentError::Unsupported(
+                            "Update Gateway to use @Bot resident sessions".into(),
+                        )));
+                    }
                     let method = match method {
                         super::CallMethod::Get => Method::GET,
                         super::CallMethod::Post => Method::POST,
@@ -1836,10 +1844,14 @@ impl SessionHub for RemoteHub {
                 super::HandoffTarget::Agent {
                     agent_id,
                     directory,
+                    model,
                 } => {
                     body["target_agent_id"] = json!(agent_id);
                     if let Some(dir) = directory {
                         body["directory"] = json!(dir);
+                    }
+                    if let Some(model) = model {
+                        body["model"] = serde_json::to_value(model).unwrap_or(Value::Null);
                     }
                 }
             }
@@ -2089,6 +2101,25 @@ impl SessionHub for RemoteHub {
                 )
                 .await,
             )
+        })
+    }
+
+    fn move_session<'a>(
+        &'a self,
+        asid: &'a AgentSessionId,
+        directory: &'a str,
+    ) -> HubFuture<'a, AgentSessionInfo> {
+        Box::pin(async move {
+            let json = self
+                .session_call(
+                    Method::POST,
+                    asid,
+                    &["move"],
+                    &[],
+                    Some(json!({"directory": directory})),
+                )
+                .await?;
+            decode(json.get("data").cloned().unwrap_or(Value::Null))
         })
     }
 
@@ -4651,6 +4682,7 @@ fn parse_frame(text: &str) -> Option<Frame> {
                     OrchestrationHubEvent::Updated(Box::new(data.get("view")?.clone()))
                 }
                 "orchestration.settings" => OrchestrationHubEvent::Settings(Box::new(data.clone())),
+                "orchestration.bots" => OrchestrationHubEvent::Bots(Box::new(data.clone())),
                 _ => return None,
             };
             Some(Frame::Orchestration(event))
@@ -5607,6 +5639,35 @@ mod tests {
             .await;
         assert!(matches!(
             read,
+            Err(HubError::Agent(AgentError::Unsupported(_)))
+        ));
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn bot_session_routes_require_bot_sessions_capability() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctx = settings_client(&listener);
+        let server = tokio::spawn(answer_http(
+            listener,
+            vec![(
+                200,
+                json!({"capabilities": ["agent_orchestration_preview_v1", "agent_orchestration_bots_v1"]}),
+            )],
+        ));
+        let dispatch = ctx
+            .clone()
+            .scope(
+                ctx.hub
+                    .orchestration(crate::hub::OrchestrationRequest::Call {
+                        method: crate::hub::CallMethod::Post,
+                        path: "bots/b_1/dispatch".into(),
+                        body: Some(json!({"goal": "hello"})),
+                    }),
+            )
+            .await;
+        assert!(matches!(
+            dispatch,
             Err(HubError::Agent(AgentError::Unsupported(_)))
         ));
         assert_eq!(server.await.unwrap().len(), 1);

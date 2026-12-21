@@ -1,5 +1,8 @@
 # Gateway preview
 
+- Named Bots maintain a single persistent resident session per Bot (`agent_orchestration_bots_v1`, `agent_orchestration_bot_sessions_v1`) via `POST /api/orchestrations/bots/{id}/{open,dispatch}`, migrating `<handoff_context>` across agent switches, resuming SQLite-backed FIFO dispatch queues on Gateway startup, and reporting definitive queued launch failures back to the calling session.
+- Discovery reports negotiated Codex `initialize` versions, parses `agy models` catalogs with effort variants for Antigravity, supports moving idle Pi session directories, and canonicalizes custom image-original store paths before fenced hard-link checks on macOS and Linux. Restart Gateway after installation; existing App endpoints and bundled herdr-core 0.1.23 remain compatible.
+
 - Desktop handoff messages use the same collapsible context card in timeline bubbles and message parts. The target conversation no longer exposes raw handoff tags and full context by default. Restart Desktop; Gateway and App protocols are unchanged.
 
 - MCP tool results now carry `structuredContent` alongside their JSON text block, and built-in tools declare MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) so hosts and approval UIs can render and gate them accurately. `hub.call_tool` returns flattened `{server, tool, isError, text?, structuredContent?, content?, redacted?}` instead of the raw upstream MCP envelope (non-text blocks remain in `content`); the paired-device upstream test endpoint keeps its existing response shape.

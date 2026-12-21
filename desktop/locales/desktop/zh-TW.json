@@ -1670,5 +1670,22 @@
   "Update this Gateway to manage its storage.": "更新此 Gateway 後可管理其儲存空間。",
   "Originals, attachments and conversations are kept.": "保留原圖、附件與對話。",
   "Clear Gateway preview cache": "清理 Gateway 預覽快取",
-  "Sent": "已傳送"
+  "Sent": "已傳送",
+  "Model configuration": "模型配置",
+  "Follow global settings": "跟隨全域性配置",
+  "Configure this orchestration": "本編排單獨配置",
+  "Global model defaults": "全域性預設模型",
+  "Lead pool · Plan & Review": "Lead 池 · 規劃與審查",
+  "Bot pool · Execution": "Bot 池 · 執行",
+  "No models configured": "尚未配置模型",
+  "On quota exhaustion, switch in priority order within the effective pool only. If none is available, pause.": "額度耗盡時僅按當前生效池的順序切換；全部不可用時暫停。",
+  "Uses the latest global Lead and Bot pools. Saving this choice removes the local override.": "使用全域性最新的 Lead 和 Bot 池。儲存此選項將清除本編排的獨立配置。",
+  "Orchestration model pools saved": "編排模型池已儲存",
+  "Assigning to {bots}…": "正在派發給 {bots}…",
+  "Queued for @{bot} (#{pos})": "已排入 @{bot} 佇列（#{pos}）",
+  "Assigned to @{bot}": "已派發給 @{bot}",
+  "Update this computer's Gateway to use @Bot resident sessions.": "升級該裝置的 Gateway 後方可使用 @Bot 常駐會話。",
+  "Review feedback": "審查反饋",
+  "Orchestration update": "編排提示",
+  "Verification check": "驗證檢查"
 }

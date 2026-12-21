@@ -8,6 +8,7 @@
 //! Role text is the person's data: it is stored and sent to agents, never
 //! logged.
 
+pub(crate) mod runtime;
 pub(crate) mod store;
 #[cfg(test)]
 mod tests;
@@ -19,7 +20,8 @@ use super::handoff::Pools;
 use super::kernel::types::Tier;
 use super::{candidate_display, candidate_key, ReviewerSpec};
 
-pub(crate) const BOTS_CAPABILITY: &str = "agent_orchestration_bots_v1";
+pub const BOTS_CAPABILITY: &str = "agent_orchestration_bots_v1";
+pub const BOT_SESSIONS_CAPABILITY: &str = "agent_orchestration_bot_sessions_v1";
 pub(crate) const MAX_BOTS: usize = 32;
 pub(crate) const MAX_NAME_CHARS: usize = 40;
 pub(crate) const MAX_ROLE_CHARS: usize = 2000;
@@ -57,6 +59,12 @@ pub(crate) struct Bot {
     pub fallback: Vec<ReviewerSpec>,
     pub rev: u64,
     pub updated_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_asid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backing_asids: Vec<String>,
 }
 
 /// What a piece of work records about the Bot doing it.
@@ -406,7 +414,7 @@ pub(crate) fn allowed_agents(bots: &[Bot]) -> Vec<String> {
 /// it: `{"change":"upsert","bot":{…}}` or `{"change":"deleted","id","rev"}`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BotsChange {
-    Upsert(Bot),
+    Upsert(Box<Bot>),
     Deleted { id: String, rev: u64 },
 }
 
@@ -462,5 +470,8 @@ pub(crate) fn bot_for_test(name: &str, agent: &str) -> Bot {
         fallback: Vec::new(),
         rev: 1,
         updated_ms: 0,
+        active_asid: None,
+        active_agent: None,
+        backing_asids: Vec::new(),
     }
 }

@@ -65,12 +65,20 @@ fn task_live(t: &TaskRow) -> bool {
 }
 
 /// Everything executing: waiting ones first, then the newest started.
+/// Active named-Bot sessions remain visible in `Running` even though they are
+/// excluded from the ordinary chat session tree.
 pub fn entries(s: &UiState) -> Vec<Entry<'_>> {
     let hidden = super::sessions::hidden_sidebar_filter(s);
+    let curr = crate::config::normalize_active_computer(s.current_computer());
     let mut out: Vec<Entry<'_>> = s
         .sessions
         .iter()
-        .filter(|i| !hidden(i) && matches!(s.activity(i), Activity::Working | Activity::NeedsYou))
+        .filter(|i| {
+            let is_active_bot =
+                super::orchestration::bots::bot_for_asid(s, &curr, &i.asid.0).is_some();
+            (!hidden(i) || is_active_bot)
+                && matches!(s.activity(i), Activity::Working | Activity::NeedsYou)
+        })
         .map(|info| Entry::Session {
             info,
             task: s
@@ -139,15 +147,18 @@ fn entry_row(s: &UiState, k: &Kit, e: &Entry<'_>, now: u64) -> El {
     let language = s.cfg.general.language;
     let look = s.look();
     let waiting = e.waiting(s);
+    let curr = crate::config::normalize_active_computer(s.current_computer());
     let (key, title, agent, asid, machine, mut step) = match e {
         Entry::Session { info, task } => {
+            let bot_name = super::orchestration::bots::bot_for_asid(s, &curr, &info.asid.0)
+                .map(|b| b.name.clone());
             let step = task.and_then(|t| t.progress.clone()).or_else(|| {
                 UiState::folder_name(info)
                     .map(|f| format!("{} · {f}", s.agent_name(&info.agent_id)))
             });
             (
                 info.asid.0.clone(),
-                title_of(info),
+                bot_name.unwrap_or_else(|| title_of(info)),
                 Some(info.agent_id.clone()),
                 Some(info.asid.0.clone()),
                 task.and_then(|t| t.machine.clone()),
@@ -155,6 +166,11 @@ fn entry_row(s: &UiState, k: &Kit, e: &Entry<'_>, now: u64) -> El {
             )
         }
         Entry::Task(t) => {
+            let bot_name = t
+                .asid
+                .as_deref()
+                .and_then(|id| super::orchestration::bots::bot_for_asid(s, &curr, id))
+                .map(|b| b.name.clone());
             let mut parts = Vec::new();
             if let Some(m) = &t.machine {
                 parts.push(localize(language, format!("{} {m}", tr(language, "on"))));
@@ -177,7 +193,7 @@ fn entry_row(s: &UiState, k: &Kit, e: &Entry<'_>, now: u64) -> El {
             }
             (
                 format!("task-{}", t.id),
-                t.title.clone(),
+                bot_name.unwrap_or_else(|| t.title.clone()),
                 t.agent_id.clone(),
                 t.asid.clone(),
                 t.machine.clone(),

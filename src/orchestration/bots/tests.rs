@@ -529,3 +529,443 @@ fn takeover_pools_put_the_bots_own_models_first_and_keep_the_tier() {
     assert_eq!(keys(&strong.strong), ["a|||", "b|||", "c|||", "s1|||"]);
     assert_eq!(strong.fast, run.fast);
 }
+
+#[tokio::test]
+async fn multiple_bots_keep_distinct_persistent_homes_migrate_across_agents_and_report_back() {
+    use crate::agents::domain::AgentSessionId;
+    use crate::tasks::domain::TaskId;
+    use crate::tasks::service::Outcome;
+    use crate::test_support::FakeAgent;
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    let s = state();
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+
+    let claude = FakeAgent::new("claude").with_sessions(&[("caller-a", 1), ("caller-b", 2)]);
+    let claude_prompts = claude.prompts.clone();
+    let claude_mgr = claude.manager();
+    s.agent_runtime.attach_for_test(claude_mgr.clone()).await;
+
+    let codex = FakeAgent::new("codex").with_sessions(&[("codex_new", 1)]);
+    let codex_prompts = codex.prompts.clone();
+    s.agent_runtime.attach_for_test(codex.manager()).await;
+
+    let pi = FakeAgent::new("pi").with_sessions(&[("pi_new", 1)]);
+    let pi_prompts = pi.prompts.clone();
+    s.agent_runtime.attach_for_test(pi.manager()).await;
+
+    s.agent_runtime
+        .record_session_route("caller-a", "claude")
+        .await;
+    s.agent_runtime
+        .record_session_route("caller-b", "claude")
+        .await;
+
+    // Create TWO named Bots (`Ada` on pi, `Rex` on codex) to verify multi-Bot isolation.
+    let (st, ada) = call(
+        &s,
+        "token",
+        "POST",
+        BOTS,
+        json!({"name":"Ada","role":"Checks tests.","spec":{"agent":"pi"}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let ada_id = ada["id"].as_str().unwrap().to_owned();
+
+    let (st, rex) = call(
+        &s,
+        "token",
+        "POST",
+        BOTS,
+        json!({"name":"Rex","role":"Checks docs.","spec":{"agent":"codex"}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let rex_id = rex["id"].as_str().unwrap().to_owned();
+
+    // Dispatch from `caller-a` to both `Ada` and `Rex` concurrently.
+    let (st, ada_d1) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{ada_id}/dispatch"),
+        json!({"goal":"run unit tests","source_asid":"caller-a","cwd":cwd}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ada_d1}");
+    assert_eq!(ada_d1["status"], "started");
+    let ada_asid_1 = ada_d1["asid"].as_str().unwrap().to_owned();
+    let ada_task_1 = TaskId(ada_d1["task_id"].as_str().unwrap().to_owned());
+
+    let (st, rex_d1) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{rex_id}/dispatch"),
+        json!({"goal":"audit README","source_asid":"caller-a","cwd":cwd}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rex_d1}");
+    assert_eq!(rex_d1["status"], "started");
+    let rex_asid_1 = rex_d1["asid"].as_str().unwrap().to_owned();
+    let rex_task_1 = TaskId(rex_d1["task_id"].as_str().unwrap().to_owned());
+    assert_ne!(ada_asid_1, rex_asid_1);
+
+    // While `Ada` is busy on `caller-a`'s task, `caller-b` dispatches to `Ada` -> queued (#1)!
+    let (st, ada_queued) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{ada_id}/dispatch"),
+        json!({"goal":"check lints for B","source_asid":"caller-b","cwd":cwd}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ada_queued}");
+    assert_eq!(ada_queued["status"], "queued");
+    assert_eq!(ada_queued["queued_position"], 1);
+    assert_eq!(ada_queued["asid"], ada_asid_1);
+
+    // Meanwhile `caller-a` sends a follow-up to `Ada` -> steered into the running task!
+    let (st, ada_steered) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{ada_id}/dispatch"),
+        json!({"goal":"focus on adapter tests","source_asid":"caller-a","cwd":cwd}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ada_steered}");
+    assert_eq!(ada_steered["status"], "steered");
+    assert_eq!(ada_steered["task_id"], ada_task_1.0);
+
+    // Complete `Ada` task 1 and `Rex` task 1 -> `notices::deliver` reports BOTH back to `caller-a`!
+    s.tasks
+        .complete(&ada_task_1, "all 70 adapter tests passed", Outcome::Done)
+        .await
+        .unwrap();
+    s.tasks
+        .complete(&rex_task_1, "README looks clean", Outcome::Done)
+        .await
+        .unwrap();
+    let told = crate::tasks::notices::deliver(&s).await;
+    assert_eq!(told, 2);
+    let caller_a_msgs = claude_prompts.lock().unwrap().clone();
+    assert!(
+        caller_a_msgs
+            .iter()
+            .any(|m| m.contains("@Ada") && m.contains("all 70 adapter tests passed")),
+        "expected Ada completion notice in caller-a, got {caller_a_msgs:?}"
+    );
+    assert!(
+        caller_a_msgs
+            .iter()
+            .any(|m| m.contains("@Rex") && m.contains("README looks clean")),
+        "expected Rex completion notice in caller-a, got {caller_a_msgs:?}"
+    );
+
+    // `caller-a` timeline also recorded the outgoing Bot assignment notices.
+    let snap_a = claude_mgr
+        .sessions()
+        .get_snapshot(&AgentSessionId("caller-a".into()))
+        .await
+        .unwrap();
+    assert!(snap_a.timeline.iter().any(|item| {
+        matches!(&item.part, crate::agents::domain::AgentPart::System { text, .. }
+            if text.contains("@Ada") && text.contains(&ada_asid_1))
+    }));
+
+    // Wait briefly for `Ada`'s queue drainer to start `caller-b`'s queued task in `ada_asid_1`,
+    // or verify a subsequent dispatch after settle reuses the exact same `ada_asid_1`.
+    for _ in 0..30 {
+        if pi_prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.contains("check lints for B"))
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        pi_prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.contains("check lints for B")),
+        "queued task from caller-b should automatically run in Ada's resident session"
+    );
+    // Complete `caller-b`'s task on `Ada`.
+    let open_ada = s
+        .tasks
+        .open_tasks(crate::tasks::domain::TaskFilter {
+            states: Some(crate::tasks::service::OPEN_STATES.to_vec()),
+            asid: Some(ada_asid_1.clone()),
+            limit: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(open_ada.len(), 1);
+    s.tasks
+        .complete(&open_ada[0].id, "lints clean for B", Outcome::Done)
+        .await
+        .unwrap();
+
+    // Now switch `Ada`'s underlying agent from `pi` -> `codex`!
+    // `Ada` must migrate to a single new `codex` resident session while retaining
+    // both `ada_asid_1` and the new `codex` asid in `backing_asids`.
+    let (st, updated_ada) = call(
+        &s,
+        "token",
+        "PUT",
+        &format!("{BOTS}/{ada_id}"),
+        json!({"spec":{"agent":"codex","model":"gpt-5"}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{updated_ada}");
+
+    let (st, ada_d3) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{ada_id}/dispatch"),
+        json!({"goal":"continue after agent switch","source_asid":"caller-a","cwd":cwd}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ada_d3}");
+    let ada_asid_2 = ada_d3["asid"].as_str().unwrap().to_owned();
+    assert_ne!(ada_asid_2, ada_asid_1);
+    assert_eq!(ada_d3["agent_id"], "codex");
+    let backing: Vec<String> = ada_d3["bot"]["backing_asids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    assert!(backing.contains(&ada_asid_1));
+    assert!(backing.contains(&ada_asid_2));
+    assert!(codex_prompts
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|p| p.contains("continue after agent switch")));
+}
+
+#[test]
+fn bot_capabilities_and_routes_are_announced_and_documented() {
+    assert!(crate::API_CAPABILITIES.contains(&super::BOTS_CAPABILITY));
+    assert!(crate::API_CAPABILITIES.contains(&super::BOT_SESSIONS_CAPABILITY));
+    let spec = crate::platform::openapi::openapi_spec();
+    for path in [
+        "/api/orchestrations/bots",
+        "/api/orchestrations/bots/{id}",
+        "/api/orchestrations/bots/{id}/delete",
+        "/api/orchestrations/bots/{id}/open",
+        "/api/orchestrations/bots/{id}/dispatch",
+    ] {
+        assert!(
+            spec["paths"][path].is_object(),
+            "missing OpenAPI path {path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn queued_dispatches_resume_on_startup_and_report_failures_to_caller_session() {
+    use crate::agents::domain::{AgentPart, AgentSessionId};
+    use crate::tasks::service::Outcome;
+    use crate::test_support::FakeAgent;
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    let mut s = state();
+    s.generation = format!("gen-boot-{}", uuid::Uuid::new_v4()).into();
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+
+    let claude =
+        FakeAgent::new("claude").with_sessions(&[("caller-resume", 1), ("caller-fail", 2)]);
+    let claude_mgr = claude.manager();
+    s.agent_runtime.attach_for_test(claude_mgr.clone()).await;
+    s.agent_runtime
+        .record_session_route("caller-resume", "claude")
+        .await;
+    s.agent_runtime
+        .record_session_route("caller-fail", "claude")
+        .await;
+
+    let pi = FakeAgent::new("pi").with_sessions(&[("pi_new", 1)]);
+    let pi_prompts = pi.prompts.clone();
+    s.agent_runtime.attach_for_test(pi.manager()).await;
+
+    let (st, ada) = call(
+        &s,
+        "token",
+        "POST",
+        BOTS,
+        json!({"name":"Ada","role":"Resumes queued tasks.","spec":{"agent":"pi"}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let ada_id = ada["id"].as_str().unwrap().to_owned();
+
+    // Persist a queued assignment directly in SQLite as if queued before a Gateway restart.
+    let valid_payload = json!({
+        "clean_goal": "resumed after gateway restart",
+        "wire_goal": "resumed after gateway restart",
+        "cwd": cwd,
+        "attachments": [],
+        "computer_ids": [],
+        "mentions": [],
+        "client_ref": null,
+        "auto_approve": false,
+        "caller_device_id": "phone",
+        "caller_name": "Phone",
+        "notice_target": {
+            "kind": "session",
+            "agent_id": "claude",
+            "asid": "caller-resume"
+        }
+    })
+    .to_string();
+    store::enqueue_dispatch(&s.db, &ada_id, &valid_payload)
+        .await
+        .unwrap();
+
+    // Also enqueue an assignment with an invalid non-existent directory so launch fails definitively,
+    // plus an assignment for a deleted Bot id, verifying both report failure notices to `caller-fail`.
+    let bad_dir_payload = json!({
+        "clean_goal": "run in missing folder",
+        "wire_goal": "run in missing folder",
+        "cwd": "/nonexistent/bot/queue/folder/xyz",
+        "attachments": [],
+        "computer_ids": [],
+        "mentions": [],
+        "client_ref": null,
+        "auto_approve": false,
+        "caller_device_id": "phone",
+        "caller_name": "Phone",
+        "notice_target": {
+            "kind": "session",
+            "agent_id": "claude",
+            "asid": "caller-fail"
+        }
+    })
+    .to_string();
+    let deleted_bot_payload = json!({
+        "clean_goal": "assignment for deleted bot",
+        "wire_goal": "assignment for deleted bot",
+        "cwd": null,
+        "attachments": [],
+        "computer_ids": [],
+        "mentions": [],
+        "client_ref": null,
+        "auto_approve": false,
+        "caller_device_id": "phone",
+        "caller_name": "Phone",
+        "notice_target": {
+            "kind": "session",
+            "agent_id": "claude",
+            "asid": "caller-fail"
+        }
+    })
+    .to_string();
+    store::enqueue_dispatch(&s.db, "b_deleted_before_boot", &deleted_bot_payload)
+        .await
+        .unwrap();
+
+    // Trigger startup resumption!
+    super::runtime::resume_queued_dispatches(s.clone());
+    for _ in 0..40 {
+        if pi_prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.contains("resumed after gateway restart"))
+            && store::peek_dispatch(&s.db, "b_deleted_before_boot")
+                .await
+                .unwrap()
+                .is_none()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        pi_prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.contains("resumed after gateway restart")),
+        "startup drainer should launch persisted queued assignment"
+    );
+    assert!(
+        store::peek_dispatch(&s.db, &ada_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "launched queued item should be popped after launch"
+    );
+
+    // Complete Ada's resumed task so Ada becomes idle, then enqueue & drain `bad_dir_payload`.
+    let ada_bot = store::get(&s.db, &ada_id).await.unwrap().unwrap();
+    let open = s
+        .tasks
+        .open_tasks(crate::tasks::domain::TaskFilter {
+            states: Some(crate::tasks::service::OPEN_STATES.to_vec()),
+            asid: ada_bot.active_asid.clone(),
+            limit: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(open.len(), 1);
+    s.tasks
+        .complete(&open[0].id, "resumed task done", Outcome::Done)
+        .await
+        .unwrap();
+
+    store::enqueue_dispatch(&s.db, &ada_id, &bad_dir_payload)
+        .await
+        .unwrap();
+    let empty_after = super::runtime::drain_one(&s, &ada_id).await;
+    assert!(!empty_after);
+    assert!(
+        store::peek_dispatch(&s.db, &ada_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "definitively failed queued item should be popped after notifying caller"
+    );
+
+    // Verify `caller-fail` received system failure notices for BOTH the deleted Bot and bad cwd!
+    let snap_fail = claude_mgr
+        .sessions()
+        .get_snapshot(&AgentSessionId("caller-fail".into()))
+        .await
+        .unwrap();
+    let sys_notices: Vec<String> = snap_fail
+        .timeline
+        .iter()
+        .filter_map(|item| match &item.part {
+            AgentPart::System { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        sys_notices
+            .iter()
+            .any(|t| t.contains("deleted") && t.contains("assignment for deleted bot")),
+        "expected deleted-Bot failure notice in caller-fail, got {sys_notices:?}"
+    );
+    assert!(
+        sys_notices
+            .iter()
+            .any(|t| t.contains("failed") && t.contains("run in missing folder")),
+        "expected bad-directory failure notice in caller-fail, got {sys_notices:?}"
+    );
+}

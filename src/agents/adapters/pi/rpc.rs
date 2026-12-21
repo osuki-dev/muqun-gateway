@@ -618,6 +618,25 @@ impl PiChild {
         })
     }
 
+    /// Mark an idle child retiring for an explicit user directory move,
+    /// allowing sessions that previously ran tools (`execution_observed`)
+    /// once active turns, compaction, queued prompts and in-flight RPC calls
+    /// have settled.
+    fn retire_for_move(&self) -> Result<bool, &'static str> {
+        let Ok(mut activity) = self.activity.lock() else {
+            return Err("pi activity poisoned");
+        };
+        if activity.retiring {
+            return Ok(true);
+        }
+        if activity.running || activity.compacting || activity.queued || activity.operations > 0 {
+            return Ok(false);
+        }
+        activity.last_refusal = None;
+        activity.retiring = true;
+        Ok(true)
+    }
+
     /// Close stdin so Pi shuts down in order, wait up to 5 s, then kill.
     pub async fn close(&self) {
         let mut exited = self.exited.clone();
@@ -1110,6 +1129,39 @@ impl PiHost {
             }
         }
         Ok(children.remove(asid))
+    }
+
+    /// Take an idle child so an explicit `move_session` can close it and move
+    /// its session file to a new directory, waiting briefly for any trailing
+    /// status/read RPC call to finish.
+    pub(super) async fn take_for_move(
+        &self,
+        asid: &str,
+    ) -> Result<Option<Arc<PiChild>>, AgentError> {
+        for attempt in 0..20 {
+            {
+                let mut children = self.children.lock().map_err(|_| {
+                    AgentError::NotAvailable("pi child registry unavailable".into())
+                })?;
+                let Some(child) = children.get(asid) else {
+                    return Ok(None);
+                };
+                if !child.is_alive() {
+                    return Ok(children.remove(asid));
+                }
+                match child.retire_for_move() {
+                    Ok(true) => return Ok(children.remove(asid)),
+                    Ok(false) => {}
+                    Err(why) => return Err(AgentError::NotAvailable(why.into())),
+                }
+            }
+            if attempt < 19 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+        Err(AgentError::InvalidRequest(
+            "cannot move a running Pi session".into(),
+        ))
     }
 
     pub(super) fn activity_stamps(&self) -> HashMap<String, Instant> {

@@ -205,6 +205,7 @@ pub struct CodexClient {
     configured_provider: std::sync::OnceLock<String>,
     expected_home: Option<std::path::PathBuf>,
     codex_home: std::sync::OnceLock<std::path::PathBuf>,
+    server_version: std::sync::OnceLock<String>,
     shared_socket: Option<std::path::PathBuf>,
     #[cfg(unix)]
     pub(crate) shared_identity: Option<super::daemon::SharedIdentity>,
@@ -474,6 +475,7 @@ impl CodexClient {
                 configured_provider: std::sync::OnceLock::new(),
                 expected_home: None,
                 codex_home: std::sync::OnceLock::new(),
+                server_version: std::sync::OnceLock::new(),
                 shared_socket: None,
                 #[cfg(unix)]
                 shared_identity: None,
@@ -488,6 +490,11 @@ impl CodexClient {
 
     pub(crate) fn codex_home(&self) -> Option<&std::path::Path> {
         self.codex_home.get().map(std::path::PathBuf::as_path)
+    }
+
+    /// The version the app-server reported in its `initialize` userAgent.
+    pub(crate) fn server_version(&self) -> Option<String> {
+        self.server_version.get().cloned()
     }
 
     pub(crate) fn terminal_endpoint(&self) -> Option<String> {
@@ -656,12 +663,13 @@ impl CodexClient {
         let agent = response["userAgent"]
             .as_str()
             .ok_or_else(|| AgentError::Protocol("invalid Codex initialize response".into()))?;
-        if !super::accepts_server_version(agent) {
+        let Some(version) = super::server_version(agent) else {
             self.stop();
             return Err(AgentError::Unsupported(
                 "Codex app-server version; expected 0.163.0 or newer".into(),
             ));
-        }
+        };
+        let _ = self.server_version.set(version);
         let actual = response["codexHome"]
             .as_str()
             .filter(|p| std::path::Path::new(p).is_absolute())

@@ -11,7 +11,99 @@ use crate::agents::adapters::acp::session::{
     AcpDriver, AcpProvider, Authenticate, LaunchBypass, ObservedLimitsStore,
 };
 use crate::agents::domain::account_limits::{AccountLimit, AccountLimitWindow, AccountLimits};
-use crate::agents::ports::agent::AgentFuture;
+use crate::agents::domain::{AgentCatalog, CatalogDefaults, ModelInfo, ModelVariantInfo};
+use crate::agents::ports::agent::{AgentError, AgentFuture};
+
+/// `agy models` prints one `<id>  <display name>` row per effort-suffixed
+/// model. Group effort suffixes into variants so ACP's model + thought_level
+/// options select them.
+fn catalog_from_models_text(text: &str) -> AgentCatalog {
+    const EFFORTS: &[&str] = &["xhigh", "high", "medium", "low", "none"];
+    let mut models: Vec<ModelInfo> = Vec::new();
+    for line in text.split(['\n', '\r']) {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("Fetching ") {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(id) = parts.next() else { continue };
+        if !id.contains('-')
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+        {
+            continue;
+        }
+        let mut name = parts.collect::<Vec<_>>().join(" ");
+        let mut effort: Option<&str> = None;
+        for candidate in EFFORTS {
+            if let Some(prefix) = id.strip_suffix(&format!("-{candidate}")) {
+                if !prefix.is_empty() {
+                    effort = Some(candidate);
+                    let suffix = format!(" ({candidate})");
+                    if name.len() >= suffix.len()
+                        && name
+                            .get(name.len() - suffix.len()..)
+                            .is_some_and(|tail| tail.eq_ignore_ascii_case(&suffix))
+                    {
+                        name.truncate(name.len() - suffix.len());
+                    }
+                    break;
+                }
+            }
+        }
+        let base_id = match effort {
+            Some(candidate) => id.strip_suffix(&format!("-{candidate}")).unwrap_or(id),
+            None => id,
+        };
+        if let Some(existing) = models.iter_mut().find(|model| model.id == base_id) {
+            if let Some(effort) = effort {
+                let variants = existing.variants.get_or_insert_with(Vec::new);
+                if !variants.iter().any(|variant| variant.id == effort) {
+                    variants.push(ModelVariantInfo {
+                        id: effort.into(),
+                        reasoning_effort: Some(effort.into()),
+                    });
+                }
+            }
+            if existing.name.is_empty() && !name.is_empty() {
+                existing.name = name;
+            }
+        } else {
+            let variants = effort.map(|effort| {
+                vec![ModelVariantInfo {
+                    id: effort.into(),
+                    reasoning_effort: Some(effort.into()),
+                }]
+            });
+            models.push(ModelInfo {
+                id: base_id.into(),
+                name: if name.is_empty() {
+                    base_id.into()
+                } else {
+                    name
+                },
+                provider_id: "antigravity".into(),
+                family: None,
+                limit: None,
+                variants,
+                cost: None,
+                enabled: true,
+                status: None,
+            });
+        }
+    }
+    for model in &mut models {
+        if let Some(variants) = model.variants.as_mut() {
+            crate::agents::domain::order_efforts(variants, |v| v.reasoning_effort.as_deref());
+        }
+    }
+    AgentCatalog {
+        models,
+        defaults: CatalogDefaults::default(),
+        ..Default::default()
+    }
+}
 
 pub(crate) const NOT_SIGNED_IN: &str =
     "Antigravity is not signed in on this computer; run `agy` in a terminal and sign in";
@@ -78,6 +170,31 @@ impl AcpProvider for AntigravityProvider {
                 retry_after_ms: Some(delta_ms),
             },
         )
+    }
+    fn global_catalog<'a>(
+        binary: &'a str,
+        directory: &'a str,
+        stop: &'a CancellationToken,
+    ) -> AgentFuture<'a, AgentCatalog> {
+        Box::pin(async move {
+            let bytes = crate::agents::adapters::acp::session::read_metadata_output(
+                binary,
+                &["models"],
+                directory,
+                stop,
+            )
+            .await?;
+            let text = String::from_utf8(bytes).map_err(|_| {
+                AgentError::Protocol("Antigravity models output was not UTF-8".into())
+            })?;
+            let catalog = catalog_from_models_text(&text);
+            if catalog.models.is_empty() {
+                return Err(AgentError::NotAvailable(
+                    "Antigravity listed no models; check `agy models` in a terminal".into(),
+                ));
+            }
+            Ok(catalog)
+        })
     }
     fn observe_turn_end(store: &ObservedLimitsStore) {
         let now = crate::tasks::domain::now_ms();
@@ -706,5 +823,48 @@ mod tests {
             &unrelated
         ));
         assert!(AntigravityProvider::rewrite_notice(&unrelated).is_none());
+    }
+
+    #[test]
+    fn parses_agy_models_output_and_groups_effort_variants() {
+        let output = "\
+\r⠋ Fetching available models...\rgemini-4-neon-xhigh           Gemini Neon (XHigh)
+gemini-4-neon-high            Gemini Neon (High)
+gemini-4-neon-low             Gemini Neon (Low)
+gemini-pro-orchestrator       Orchestrator (Carbon)
+claude-opus-5-5-medium        Claude Opus 5.5 (Medium)
+claude-opus-5-5-high          Claude Opus 5.5 (High)
+";
+        let catalog = catalog_from_models_text(output);
+        assert_eq!(catalog.models.len(), 3);
+
+        let neon = &catalog.models[0];
+        assert_eq!(neon.id, "gemini-4-neon");
+        assert_eq!(neon.name, "Gemini Neon");
+        let neon_efforts: Vec<&str> = neon
+            .variants
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|v| v.id.as_str())
+            .collect();
+        assert_eq!(neon_efforts, vec!["low", "high", "xhigh"]);
+
+        let orch = &catalog.models[1];
+        assert_eq!(orch.id, "gemini-pro-orchestrator");
+        assert_eq!(orch.name, "Orchestrator (Carbon)");
+        assert!(orch.variants.is_none());
+
+        let opus = &catalog.models[2];
+        assert_eq!(opus.id, "claude-opus-5-5");
+        assert_eq!(opus.name, "Claude Opus 5.5");
+        let opus_efforts: Vec<&str> = opus
+            .variants
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|v| v.id.as_str())
+            .collect();
+        assert_eq!(opus_efforts, vec!["medium", "high"]);
     }
 }

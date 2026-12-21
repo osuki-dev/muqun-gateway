@@ -640,6 +640,10 @@ fn send_session(s: &mut UiState, queue: bool) {
     {
         return;
     }
+    if let Some((bots, text)) = extract_bot_messages(s, Slot::Session) {
+        send_bot_messages(s, Slot::Session, &bots, text);
+        return;
+    }
     let busy = s.busy() || !s.queue.is_empty();
     let is_mao_session = super::orchestration::is_session_mao_enabled(s, &asid);
     let attachments: Vec<String> = s.staged.iter().map(|f| f.path.clone()).collect();
@@ -779,6 +783,7 @@ fn mention_search_target(s: &UiState, slot: Slot) -> Option<(String, String)> {
 pub enum MentionTab {
     #[default]
     Agents,
+    Bots,
     Sessions,
     Computers,
     Files,
@@ -829,6 +834,182 @@ fn mention_agents(
         )
     });
     usable
+}
+
+/// Named Bots listed for the computer this composer sends to.
+fn mention_bots(s: &UiState, slot: Slot) -> Vec<super::orchestration::bots::MaoBot> {
+    let computer = match slot {
+        Slot::Session => s.active_session_computer(),
+        Slot::Start => s.current_computer().to_owned(),
+    };
+    super::orchestration::bots::listed(s, &computer).to_vec()
+}
+
+/// Extract all named Bots `@`-mentioned in the draft (in mention order,
+/// de-duplicated by `bot.id`), along with the prompt text with all Bot
+/// mentions cleanly stripped. Supports mentioning multiple Bots in one turn.
+pub(super) fn extract_bot_messages(
+    s: &UiState,
+    slot: Slot,
+) -> Option<(Vec<super::orchestration::bots::MaoBot>, String)> {
+    let draft = draft_of(s, slot);
+    let bots = mention_bots(s, slot);
+    if bots.is_empty() {
+        return None;
+    }
+    let mut matched: Vec<(std::ops::Range<usize>, super::orchestration::bots::MaoBot)> = Vec::new();
+    for (range, id) in draft.pills() {
+        if let Some(bot_id) = id.strip_prefix("bot:") {
+            if let Some(bot) = bots.iter().find(|bot| bot.id == bot_id) {
+                matched.push((range, bot.clone()));
+            }
+        }
+    }
+    let tokens: Vec<_> = bots
+        .iter()
+        .map(|bot| crate::model::composer_mentions::MentionToken {
+            text: format!("@{}", bot.name),
+            kind: crate::model::composer_mentions::MentionKind::Bot,
+        })
+        .collect();
+    for range in crate::model::composer_mentions::mention_ranges(&draft.text, &tokens) {
+        let overlaps = matched
+            .iter()
+            .any(|(r, _)| range.start < r.end && r.start < range.end);
+        if overlaps {
+            continue;
+        }
+        let label = &draft.text[range.start..range.end];
+        if let Some(bot) = bots.iter().find(|bot| format!("@{}", bot.name) == label) {
+            matched.push((range.start..range.end, bot.clone()));
+        }
+    }
+    if matched.is_empty() {
+        return None;
+    }
+    matched.sort_by_key(|(r, _)| r.start);
+    let mut cleaned = draft.text.clone();
+    for (range, _) in matched.iter().rev() {
+        cleaned = strip_range_clean(&cleaned, range.clone());
+    }
+    let mut unique_bots: Vec<super::orchestration::bots::MaoBot> = Vec::new();
+    for (_, bot) in matched {
+        if !unique_bots.iter().any(|b| b.id == bot.id) {
+            unique_bots.push(bot);
+        }
+    }
+    Some((unique_bots, cleaned))
+}
+
+/// Dispatch `text` to one or more `@`-mentioned named Bots via the gateway's
+/// persistent Bot home runtime. In an active session (`Slot::Session`), UI
+/// focus stays in the current session and each Bot reports its completion back
+/// into that session via `NoticeTarget::Session`.
+pub(super) fn send_bot_messages(
+    s: &mut UiState,
+    slot: Slot,
+    bots: &[super::orchestration::bots::MaoBot],
+    text: String,
+) {
+    if bots.is_empty() {
+        return;
+    }
+    let computer = match slot {
+        Slot::Session => s.active_session_computer(),
+        Slot::Start => crate::config::normalize_active_computer(s.current_computer()),
+    };
+    if super::orchestration::gateway_lacks_bot_sessions(s, &computer) {
+        let lang = s.cfg.general.language;
+        s.toast_error(
+            tr_ref(lang, "Gateway update required"),
+            Some(super::copy::tr(
+                lang,
+                "Update this computer's Gateway to use @Bot resident sessions.",
+            )),
+        );
+        return;
+    }
+    let attachments: Vec<String> = s.staged.iter().map(|f| f.path.clone()).collect();
+    let raw_clean_text = text.clone();
+    let wire_text = if text.trim().is_empty() && attachments.is_empty() {
+        "Continue working from the previous session context.".to_owned()
+    } else {
+        text
+    };
+    let computer_ids = match resolve_prompt_computers(s, slot, &wire_text) {
+        Ok(ids) => ids,
+        Err(reason) => {
+            s.toast_error(
+                tr_ref(s.cfg.general.language, "Computer unavailable"),
+                Some(reason),
+            );
+            return;
+        }
+    };
+    let source_asid = match slot {
+        Slot::Session => s.selected.clone(),
+        Slot::Start => None,
+    };
+    let session_cwd = (slot == Slot::Session)
+        .then(|| mention_search_target(s, slot).map(|(_, dir)| dir))
+        .flatten();
+    let explicit_start_cwd = (slot == Slot::Start)
+        .then(|| s.start_cwd.text.trim())
+        .filter(|typed| !typed.is_empty())
+        .map(str::to_owned);
+
+    let original_draft = if slot == Slot::Start {
+        std::mem::replace(&mut s.start_draft, fresh(""))
+    } else {
+        std::mem::replace(&mut s.draft, fresh(""))
+    };
+    let staged = std::mem::take(&mut s.staged);
+    let pending_image_previews = std::mem::take(&mut s.pending_image_previews);
+    let mention_file_tokens = std::mem::take(&mut s.mention_file_tokens);
+    let batch_id = super::orchestration::bots::begin_dispatch_batch(
+        s,
+        super::orchestration::bots::PendingBotDispatchBatch {
+            slot,
+            computer: computer.clone(),
+            source_asid: source_asid.clone(),
+            clean_text: raw_clean_text,
+            original_draft,
+            staged,
+            pending_image_previews,
+            mention_file_tokens,
+            total: bots.len(),
+            remaining: bots.len(),
+            failed_bots: Vec::new(),
+        },
+    );
+
+    let names: Vec<String> = bots.iter().map(|b| format!("@{}", b.name)).collect();
+    s.status = super::copy::tr(s.cfg.general.language, "Assigning to {bots}…")
+        .replace("{bots}", &names.join(", "));
+    for (idx, bot) in bots.iter().enumerate() {
+        let bot_cwd = match slot {
+            Slot::Session => session_cwd.clone(),
+            Slot::Start => Some(explicit_start_cwd.clone().unwrap_or_else(|| {
+                s.start_default_directory(&bot.spec.agent)
+                    .display()
+                    .to_string()
+            })),
+        };
+        super::orchestration::bots::dispatch_to_bot(
+            s,
+            &computer,
+            bot,
+            wire_text.clone(),
+            source_asid.clone(),
+            bot_cwd,
+            attachments.clone(),
+            computer_ids.clone(),
+            slot == Slot::Start && idx == 0,
+            Some(batch_id),
+        );
+    }
+    // Keep the recoverable persisted draft until the dispatch batch succeeds;
+    // on failure `bots::on_answer` restores the draft and staged attachments.
 }
 
 fn session_mention_label(info: &muqun_gateway::agents::AgentSessionInfo) -> String {
@@ -905,6 +1086,7 @@ pub(super) fn extract_handoff_target(
                     crate::hub::HandoffTarget::Agent {
                         agent_id: agent_id.to_owned(),
                         directory: current_dir,
+                        model: None,
                     },
                     prompt,
                 ));
@@ -936,6 +1118,7 @@ pub(super) fn extract_handoff_target(
             crate::hub::HandoffTarget::Agent {
                 agent_id,
                 directory: current_dir,
+                model: None,
             },
             prompt,
         ));
@@ -972,6 +1155,15 @@ fn mention_tokens(s: &UiState, slot: Slot) -> Vec<crate::model::composer_mention
                 });
             }
         }
+        for bot in mention_bots(s, slot) {
+            let text = format!("@{}", bot.name);
+            if !peer_names.contains(&text.to_ascii_lowercase()) {
+                tokens.push(MentionToken {
+                    text,
+                    kind: MentionKind::Bot,
+                });
+            }
+        }
     }
     tokens.extend(s.mention_file_tokens.iter().map(|path| MentionToken {
         text: path.clone(),
@@ -1005,8 +1197,10 @@ fn ensure_mention_pills(s: &mut UiState, slot: Slot) {
         {
             continue;
         }
-        if matches!(range.kind, MentionKind::Computer | MentionKind::Agent)
-            && range.end == caret
+        if matches!(
+            range.kind,
+            MentionKind::Computer | MentionKind::Agent | MentionKind::Bot
+        ) && range.end == caret
             && !text
                 .get(range.end..)
                 .is_some_and(|tail| tail.starts_with(char::is_whitespace))
@@ -1016,6 +1210,14 @@ fn ensure_mention_pills(s: &mut UiState, slot: Slot) {
         let label = text[range.start..range.end].to_string();
         let id = match range.kind {
             MentionKind::Agent => format!("agent:{}", label.trim_start_matches('@')),
+            MentionKind::Bot => {
+                let name = label.trim_start_matches('@');
+                mention_bots(s, slot)
+                    .into_iter()
+                    .find(|bot| bot.name == name)
+                    .map(|bot| format!("bot:{}", bot.id))
+                    .unwrap_or_else(|| format!("bot:{name}"))
+            }
             MentionKind::Computer => format!("computer:{}", label.trim_start_matches('@')),
             MentionKind::File => format!("file:{label}"),
         };
@@ -1151,6 +1353,7 @@ fn sync_mention_file_search_page(s: &mut UiState, slot: Slot, immediate: bool) {
 enum PickKind {
     Plain,
     Agent(String),
+    Bot(String),
     Session(String),
     Computer,
     File,
@@ -1173,6 +1376,12 @@ fn apply_pick(
     match kind {
         PickKind::Agent(agent_id) => {
             draft.insert_pill(format!("agent:{agent_id}"), insert);
+            if !tail_ws {
+                draft.insert(" ");
+            }
+        }
+        PickKind::Bot(bot_id) => {
+            draft.insert_pill(format!("bot:{bot_id}"), insert);
             if !tail_ws {
                 draft.insert(" ");
             }
@@ -2120,7 +2329,7 @@ fn mention_popup_groups(
     }
     let language = s.cfg.general.language;
     let term = query.term.to_lowercase();
-    let mut tabs: Vec<MentionTabGroup> = Vec::with_capacity(4);
+    let mut tabs: Vec<MentionTabGroup> = Vec::with_capacity(5);
 
     {
         let current_asid = if slot == Slot::Session {
@@ -2162,6 +2371,53 @@ fn mention_popup_groups(
                 label: tr_ref(language, "Agents"),
                 badge,
                 rows: agent_rows,
+                page_info: None,
+            });
+        }
+
+        let bot_rows: Vec<PopupRow> = mention_bots(s, slot)
+            .into_iter()
+            .filter(|bot| {
+                term.is_empty()
+                    || bot.name.to_lowercase().contains(&term)
+                    || bot.role.to_lowercase().contains(&term)
+                    || bot.spec.agent.to_lowercase().contains(&term)
+                    || bot
+                        .spec
+                        .model
+                        .as_deref()
+                        .is_some_and(|model| model.to_lowercase().contains(&term))
+            })
+            .map(|bot| {
+                let role = bot
+                    .role
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .unwrap_or("")
+                    .to_string();
+                let mut hint = s.agent_name(&bot.spec.agent);
+                if let Some(model) = bot.spec.model.as_deref().filter(|m| !m.is_empty()) {
+                    hint.push_str(" · ");
+                    hint.push_str(model);
+                }
+                PopupRow {
+                    id: format!("b:{}", bot.id),
+                    label: bot.name.clone(),
+                    hint,
+                    description: role,
+                    insert: format!("@{}", bot.name),
+                    disabled: false,
+                }
+            })
+            .collect();
+        if !bot_rows.is_empty() {
+            let badge = bot_rows.len().to_string();
+            tabs.push(MentionTabGroup {
+                tab: MentionTab::Bots,
+                label: tr_ref(language, "Bots"),
+                badge,
+                rows: bot_rows,
                 page_info: None,
             });
         }
@@ -2468,6 +2724,15 @@ fn choose(s: &mut UiState, slot: Slot, query: &crate::model::composer_popup::Pop
             format!("@{agent_id}"),
             PickKind::Agent(agent_id.to_string()),
         ),
+        Some(("b", bot_id)) => {
+            let Some(bot) = mention_bots(s, slot)
+                .into_iter()
+                .find(|bot| bot.id == bot_id)
+            else {
+                return;
+            };
+            (format!("@{}", bot.name), PickKind::Bot(bot.id))
+        }
         Some(("ss", payload)) => {
             let (asid, insert) = payload.split_once('|').unwrap_or((payload, payload));
             (insert.to_string(), PickKind::Session(asid.to_string()))
@@ -2899,7 +3164,7 @@ fn mount_popup(
                 }
                 Some(bar)
             }
-            MentionTab::Agents | MentionTab::Computers => None,
+            MentionTab::Agents | MentionTab::Bots | MentionTab::Computers => None,
         });
 
     let pagination_footer = mention_groups.as_ref().and_then(|groups| {
@@ -3057,6 +3322,16 @@ fn mount_popup(
             el().size(16.0, 16.0)
                 .center()
                 .child(super::agents::mark(agent_id, 15.0, s.dark))
+                .a11y_hidden()
+        } else if let Some(bot_id) = id.strip_prefix("b:") {
+            let agent = mention_bots(s, slot)
+                .into_iter()
+                .find(|bot| bot.id == bot_id)
+                .map(|bot| bot.spec.agent)
+                .unwrap_or_else(|| "agent".into());
+            el().size(16.0, 16.0)
+                .center()
+                .child(super::agents::mark(&agent, 15.0, s.dark))
                 .a11y_hidden()
         } else if let Some(rest) = id.strip_prefix("ss:") {
             let (asid, _) = rest.split_once('|').unwrap_or((rest, ""));
@@ -5904,6 +6179,7 @@ mod tests {
                     crate::hub::HandoffTarget::Agent {
                         agent_id: "codex".into(),
                         directory: Some("/work/repo".into()),
+                        model: None,
                     }
                 );
                 assert_eq!(text, "implement rotation lock");
@@ -6224,6 +6500,56 @@ mod tests {
                     .any(|n| n.key.as_deref() == Some("mention-popup-panel")),
             "moving caret back after `@` must reopen mention panel"
         );
+    }
+
+    #[test]
+    fn extract_bot_messages_handles_multiple_bots_dedups_and_strips_cleanly() {
+        use crate::ui::orchestration::bots::{Listing, MaoBot, MaoBotSpec};
+
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.orchestration.bots.by_computer.insert(
+            "local".into(),
+            Listing::Listed(vec![
+                MaoBot {
+                    id: "b_ada".into(),
+                    name: "Ada".into(),
+                    spec: MaoBotSpec {
+                        agent: "pi".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                MaoBot {
+                    id: "b_rex".into(),
+                    name: "Rex".into(),
+                    spec: MaoBotSpec {
+                        agent: "codex".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                MaoBot {
+                    id: "b_doc".into(),
+                    name: "Doc".into(),
+                    spec: MaoBotSpec {
+                        agent: "claude".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ]),
+        );
+        s.selected = Some("ses-current".into());
+        s.draft = fresh("");
+        s.draft.insert_pill("bot:b_ada", "@Ada");
+        s.draft.insert(" please inspect logic with @Rex and @Ada");
+
+        let (bots, cleaned) =
+            extract_bot_messages(&s, Slot::Session).expect("should extract multiple bots");
+        let ids: Vec<&str> = bots.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, vec!["b_ada", "b_rex"]);
+        assert_eq!(cleaned, "please inspect logic with and");
     }
 }
 
