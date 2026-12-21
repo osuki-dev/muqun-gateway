@@ -179,13 +179,26 @@ pub fn retry_with_opaque_window() -> bool {
     };
     instance::release();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let spawned = std::process::Command::new(exe)
+    let mut command = std::process::Command::new(exe);
+    command
         .args(args)
         .env("MUQUN_OPAQUE", "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        // A Task Scheduler-launched process sits in a job object that kills
+        // its children when the task ends; the retry must outlive this one.
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(
+            CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+        );
+    }
+    let spawned = command.spawn();
     match spawned {
         Ok(_) => {
             tracing::warn!("retrying with an opaque window (transparent window unavailable)");
