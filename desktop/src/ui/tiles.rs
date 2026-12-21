@@ -1508,6 +1508,7 @@ fn tile(
     if !floating {
         let (radii, sides) =
             super::shell::docked_panel_corners(place.inner_edges, split_gap, k.radius.lg);
+        let sides = super::shell::trim_outer_borders(sides, place.inner_edges, look.solid_panels());
         if split_gap > 1.0 {
             body = body.corners(radii).clip_corners(radii);
             if sides.iter().any(|&w| w > 0.0) {

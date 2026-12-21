@@ -92,6 +92,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
             .child(content);
         if pane_gap > 1.0 {
             let (radii, sides) = docked_panel_corners(main_inner_edges, pane_gap, k.radius.lg);
+            let sides = trim_outer_borders(sides, main_inner_edges, look.solid_panels());
             content = content.corners(radii).clip_corners(radii);
             if sides.iter().any(|&bw| bw > 0.0) {
                 content = content.border_sides(sides, k.c.border_muted);
@@ -449,6 +450,25 @@ pub(super) fn docked_panel_corners(
     (radii, sides)
 }
 
+/// Drop borders along the window's outer edges on a window with solid panels
+/// (Windows, where the transparent window shows the desktop through the gaps):
+/// the hairline there reads as a frame line around the whole window. Interior
+/// edges keep their border so separated panels still read as cards.
+pub(super) fn trim_outer_borders(
+    mut sides: [f32; 4],
+    inner_edges: [bool; 4],
+    solid_panels: bool,
+) -> [f32; 4] {
+    if solid_panels {
+        for (side, &inner) in sides.iter_mut().zip(inner_edges.iter()) {
+            if !inner {
+                *side = 0.0;
+            }
+        }
+    }
+    sides
+}
+
 /// The main card drawn by nothing: no floor, no hairline (split view, whose
 /// panes are the cards).
 fn hide_card(chrome: &mut Kit) {
@@ -481,11 +501,9 @@ fn card_floor(
     };
     let right = right_w;
     let pane_gap = s.cfg.appearance.split_gap();
-    let (radii, sides) = docked_panel_corners(
-        [false, right > 0.5, false, s.sidebar.is_open()],
-        pane_gap,
-        k.radius.lg,
-    );
+    let inner_edges = [false, right > 0.5, false, s.sidebar.is_open()];
+    let (radii, sides) = docked_panel_corners(inner_edges, pane_gap, k.radius.lg);
+    let sides = trim_outer_borders(sides, inner_edges, s.look().solid_panels());
     let fill = if s.look().solid_panels() {
         k.c.bg_deep.mix(k.c.bg_base, fill_alpha)
     } else {
@@ -527,7 +545,9 @@ fn sidebar_panel(s: &UiState, k: &Kit, wash: f32, window: Option<[f32; 2]>) -> E
     let pane_gap = s.cfg.appearance.split_gap();
     let side_gap = if pane_gap > 1.0 { pane_gap } else { 0.0 };
     let width = (s.sidebar.width() - side_gap).max(0.0);
-    let (radii, sides) = docked_panel_corners([false, true, false, false], pane_gap, k.radius.lg);
+    let inner_edges = [false, true, false, false];
+    let (radii, sides) = docked_panel_corners(inner_edges, pane_gap, k.radius.lg);
+    let sides = trim_outer_borders(sides, inner_edges, look.solid_panels());
     // Composite the theme surface in the same layer as the workspace so the
     // sidebar also picks up palette changes when the OS appearance stays put.
     let sidebar_alpha = look.sidebar_alpha(SIDEBAR_TINT[usize::from(look.dark)]);
@@ -586,7 +606,9 @@ fn sidebar_panel(s: &UiState, k: &Kit, wash: f32, window: Option<[f32; 2]>) -> E
 fn panel_surface(k: &Kit, look: &Look, key: &str, wash: f32, side_gap: f32) -> El {
     let tint = look.sidebar_alpha(SIDEBAR_TINT[usize::from(look.dark)]);
     let gap = if side_gap > 0.0 { side_gap } else { 1.0 };
-    let (radii, sides) = docked_panel_corners([false, false, false, true], gap, k.radius.lg);
+    let inner_edges = [false, false, false, true];
+    let (radii, sides) = docked_panel_corners(inner_edges, gap, k.radius.lg);
+    let sides = trim_outer_borders(sides, inner_edges, look.solid_panels());
     let base_alpha = if look.solid_panels() { 1.0 } else { wash };
     let surface = col()
         .key(key.to_string())
@@ -624,7 +646,9 @@ fn right_panel(
     let mut panel = panel_surface(k, look, "right-panel", wash, side_gap);
     if let Some(surface) = surface {
         let gap = if side_gap > 0.0 { side_gap } else { 1.0 };
-        let (radii, sides) = docked_panel_corners([false, false, false, true], gap, k.radius.lg);
+        let inner_edges = [false, false, false, true];
+        let (radii, sides) = docked_panel_corners(inner_edges, gap, k.radius.lg);
+        let sides = trim_outer_borders(sides, inner_edges, look.solid_panels());
         panel = col().key("right-panel").fill(surface);
         panel = if side_gap > 0.0 {
             panel
