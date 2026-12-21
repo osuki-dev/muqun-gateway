@@ -129,14 +129,15 @@ fn packaged_installer(executable: &Path) -> Option<PathBuf> {
 /// A development build installs with the repository's own installers, from
 /// the preview channel (`update::preferred_gateway_channel`). Only on the
 /// owner's explicit Install: first launch never installs on its own.
-#[cfg(debug_assertions)]
+/// The installers are POSIX shell scripts; Windows has none to run.
+#[cfg(all(debug_assertions, unix))]
 fn source_installer() -> Option<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent()?;
     let script = root.join("install-desktop.sh");
     (script.is_file() && root.join("install.sh").is_file()).then_some(script)
 }
 
-#[cfg(not(debug_assertions))]
+#[cfg(not(all(debug_assertions, unix)))]
 fn source_installer() -> Option<PathBuf> {
     None
 }
@@ -270,9 +271,10 @@ fn installed_gateway() -> Option<PathBuf> {
 }
 
 fn installed_gateway_in(paths: &[PathBuf]) -> Option<PathBuf> {
+    let name = format!("muqun-gateway{}", std::env::consts::EXE_SUFFIX);
     paths
         .iter()
-        .map(|dir| dir.join("muqun-gateway"))
+        .map(|dir| dir.join(&name))
         .find(|path| path.is_file())
 }
 
@@ -376,8 +378,10 @@ fn existing_evidence(
     data: Option<&Path>,
 ) -> std::io::Result<bool> {
     let mut evidence = Vec::new();
+    let gateway_name = format!("muqun-gateway{}", std::env::consts::EXE_SUFFIX);
+    let legacy_name = format!("herdr-gateway{}", std::env::consts::EXE_SUFFIX);
     for path in paths {
-        evidence.extend([path.join("muqun-gateway"), path.join("herdr-gateway")]);
+        evidence.extend([path.join(&gateway_name), path.join(&legacy_name)]);
     }
     let mut configuration = Vec::new();
     for root in [config, data].into_iter().flatten() {
@@ -420,9 +424,9 @@ fn existing_evidence(
     Ok(false)
 }
 
+#[cfg(unix)]
 fn running_gateway_named(pattern: &str) -> Option<bool> {
     let mut command = Command::new("/usr/bin/pgrep");
-    #[cfg(unix)]
     {
         // SAFETY: geteuid only reads this process's identity.
         command.args(["-u", &unsafe { libc::geteuid() }.to_string()]);
@@ -485,6 +489,10 @@ fn provision(context: &Context, consent: bool, deadline: Duration) -> Status {
         GatewayPresence::Unknown { .. } => return Status::Failed,
         GatewayPresence::NotRunning => {}
     }
+    // On Windows there is no pgrep; `coexist::detect` above already probed the
+    // gateway's state lock through std's file lock, which is what the gateway
+    // takes there.
+    #[cfg(unix)]
     match running_gateway_named("muqun-gateway|herdr-gateway") {
         Some(false) => {}
         Some(true) => return Status::Existing,
