@@ -121,7 +121,8 @@ jobs:
       # ahead of Windows PATH, breaking vendored OpenSSL (openssl-src). Point
       # openssl-src at Strawberry Perl and run Windows cargo steps under pwsh.
       # Also prepare Ghostty source with _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
-      # so Zig 0.15.2's Clang 20 builds simdutf against VS 18 (MSVC 14.52+) headers.
+      # so Zig 0.15.2's Clang 20 builds Ghostty's C++ SIMD targets against VS 18
+      # (MSVC 14.52+) STL headers on windows-latest.
       - name: Configure Windows Strawberry Perl and Ghostty source for MSVC
         if: runner.os == 'Windows'
         shell: pwsh
@@ -158,6 +159,30 @@ jobs:
             throw "Could not patch pkg/simdutf/build.zig with _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
           }
           [System.IO.File]::WriteAllText($simdBuild, $patched)
+
+          $sharedDeps = Join-Path $ghosttyDir "src\build\SharedDeps.zig"
+          $sdSrc = Get-Content -LiteralPath $sharedDeps -Raw
+          $sdPatched = [regex]::Replace(
+            $sdSrc,
+            'try\s+flags\.append\(\s*b\.allocator,\s*"-std=c\+\+17",\s*\);',
+            'try flags.appendSlice(b.allocator, &.{ "-std=c++17", "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH", "-Wno-pragma-clang-attribute" });'
+          )
+          if ($sdPatched -eq $sdSrc) {
+            throw "Could not patch src/build/SharedDeps.zig with _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+          }
+          [System.IO.File]::WriteAllText($sharedDeps, $sdPatched)
+
+          $hwyBuild = Join-Path $ghosttyDir "pkg\highway\build.zig"
+          $hwySrc = Get-Content -LiteralPath $hwyBuild -Raw
+          $hwyPatched = $hwySrc.Replace(
+            '"-DHWY_NO_LIBCXX",',
+            '"-DHWY_NO_LIBCXX", "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",'
+          )
+          if ($hwyPatched -eq $hwySrc) {
+            throw "Could not patch pkg/highway/build.zig with _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+          }
+          [System.IO.File]::WriteAllText($hwyBuild, $hwyPatched)
+
           "GHOSTTY_SOURCE_DIR=$ghosttyDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: fmt
@@ -369,7 +394,7 @@ jobs:
   archive-candidate:
     needs: [lint-platform-cfg, smoke-x11, smoke-wayland, verify-macos-signing]
     if: >-
-      !cancelled() && !failure() && github.repository == 'osuki-dev/muqun-gateway' &&
+      !cancelled() && !failure() && github.repository == 'osuki-dev/muqun-desktop' &&
       github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       inputs.preview_version == ''
     uses: ./.github/workflows/archive-desktop-ci.yml

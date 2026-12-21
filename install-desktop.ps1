@@ -287,7 +287,7 @@ $Api = if ($env:MUQUN_DESKTOP_RELEASE_API) {
 } else {
   "https://muqun.dev/api/releases/desktop"
 }
-$Repo = "osuki-dev/muqun-gateway"
+$Repo = "osuki-dev/muqun-desktop"
 $Tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("muqun-desktop." + [guid]::NewGuid().ToString("N").Substring(0, 12))
 New-Item -ItemType Directory -Path $Tmp -Force | Out-Null
 

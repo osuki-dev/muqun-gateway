@@ -289,7 +289,7 @@ $ApiBase = if ($env:MUQUN_GATEWAY_RELEASE_API) {
 } else {
   "https://muqun.dev/api/releases/gateway"
 }
-$Repo = "osuki-dev/muqun-gateway"
+$Repo = "osuki-dev/muqun-desktop"
 $Staging = Join-Path $InstallDir (".muqun-gateway-install." + [guid]::NewGuid().ToString("N").Substring(0, 12))
 New-Item -ItemType Directory -Path $Staging -Force | Out-Null
 
