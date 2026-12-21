@@ -1025,7 +1025,7 @@ fn systemd_unit(paths: &ServicePaths) -> Result<String> {
     Ok(format!(
         "[Unit]\n\
          Description=Muqun Gateway\n\
-         Documentation=https://github.com/osuki-dev/muqun-gateway\n\
+         Documentation=https://github.com/osuki-dev/muqun-desktop\n\
          After=default.target\n\
          \n\
          [Service]\n\

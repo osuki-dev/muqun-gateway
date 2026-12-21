@@ -15,7 +15,7 @@
 # macOS and Linux only.
 set -eu
 
-REPO="osuki-dev/muqun-gateway"
+REPO="osuki-dev/muqun-desktop"
 channel=stable
 bootstrap=0
 while [ "$#" -gt 0 ]; do

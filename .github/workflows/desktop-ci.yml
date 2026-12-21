@@ -300,7 +300,7 @@ jobs:
   archive-candidate:
     needs: [lint-platform-cfg, smoke-x11, smoke-wayland, verify-macos-signing]
     if: >-
-      !cancelled() && !failure() && github.repository == 'osuki-dev/muqun-gateway' &&
+      !cancelled() && !failure() && github.repository == 'osuki-dev/muqun-desktop' &&
       github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       inputs.preview_version == ''
     uses: ./.github/workflows/archive-desktop-ci.yml
