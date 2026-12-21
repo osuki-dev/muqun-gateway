@@ -1452,8 +1452,8 @@ fn item_row(cx: &Tcx, it: &TimelineItem) -> El {
 /// The session header's context meter (how full the model's context is);
 /// a click opens the context and account-limits sheet. `None` when the
 /// session reports no usage.
-pub fn context_meter(s: &UiState, k: &Kit, asid: &str) -> Option<El> {
-    parts::context::meter(s, k, asid)
+pub fn context_meter_sized(s: &UiState, k: &Kit, asid: &str, compact: bool) -> Option<El> {
+    parts::context::meter_sized(s, k, asid, compact)
 }
 
 /// Toolbar for the changes review workspace: back to chat, stats, mode toggles, wrap, and refresh.

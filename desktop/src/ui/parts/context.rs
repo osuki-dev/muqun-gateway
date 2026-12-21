@@ -326,31 +326,37 @@ pub fn open(s: &mut UiState, asid: &str) {
     }
 }
 
-/// The footer meter: how full the context is (or the session tokens spent when
-/// the model's window is unknown). `None` when the session reports nothing.
-pub fn meter(s: &UiState, k: &Kit, asid: &str) -> Option<El> {
+/// The footer meter sized for full or compact-tile session footers.
+pub fn meter_sized(s: &UiState, k: &Kit, asid: &str, compact_pill: bool) -> Option<El> {
     let info = s.session_by_id(asid)?;
     let language = s.cfg.general.language;
     let mut line = row()
         .key("context-meter")
-        .gap(6.0)
+        .gap(if compact_pill { 5.0 } else { 6.0 })
         .center_y()
-        .px(10.0)
-        .h(32.0)
+        .px(if compact_pill { 8.0 } else { 10.0 })
+        .h(if compact_pill { 26.0 } else { 32.0 })
         .fill(k.c.layer_01.alpha(s.look().surface_alpha(0.55)))
         .border(0.0, k.c.bg_accent.alpha(0.0));
     let help = match usage(s, info) {
         Some((used, Some(limit))) => {
             let fraction = used as f32 / limit as f32;
-            line = line.child(bar(k, "meter-bar", fraction, 34.0, 4.0)).child(
-                text(format!("{:.0}%", (fraction * 100.0).min(100.0)))
-                    .font(k.ty.small_medium)
-                    .color(if fraction >= 0.70 {
-                        tone(k, fraction)
-                    } else {
-                        k.c.text_muted
-                    }),
-            );
+            let (bar_w, bar_h) = if compact_pill {
+                (26.0, 3.5)
+            } else {
+                (34.0, 4.0)
+            };
+            line = line
+                .child(bar(k, "meter-bar", fraction, bar_w, bar_h))
+                .child(
+                    text(format!("{:.0}%", (fraction * 100.0).min(100.0)))
+                        .font(k.ty.small_medium)
+                        .color(if fraction >= 0.70 {
+                            tone(k, fraction)
+                        } else {
+                            k.c.text_muted
+                        }),
+                );
             context_occupancy_caption(language, used, limit)
         }
         Some((used, None)) => {
@@ -376,8 +382,13 @@ pub fn meter(s: &UiState, k: &Kit, asid: &str) -> Option<El> {
         }
     };
     let asid = asid.to_string();
+    let radius = if compact_pill {
+        k.radius.md
+    } else {
+        k.radius.lg
+    };
     Some(
-        k.interactive(line.radius(k.radius.lg))
+        k.interactive(line.radius(radius))
             .cursor(Cursor::Pointer)
             .help(help)
             .label(tr_ref(language, "Context"))
