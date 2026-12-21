@@ -147,7 +147,7 @@ fn main() -> anyhow::Result<()> {
         )
     })
     .lazy_pua_fonts(platform::fonts::terminal_icons())
-    .window_options(rune::WindowOptions::default().transparent(platform::transparent_window()))
+    .window_options(rune::WindowOptions::default().transparent(platform::see_through_window()))
     .max_native_materials(16)
     .compositor(ui::fx::Fx::default())
     .on_focus(|s, focused, tx| {
@@ -242,12 +242,16 @@ fn main() -> anyhow::Result<()> {
     platform::shutdown::deadline();
     platform::gateway_bootstrap::shutdown();
     store.flush();
+    if let Ok(Err(err)) = &ran {
+        tracing::error!("{err}");
+        if platform::retry_with_opaque_window() {
+            diagnostics::flush();
+            platform::shutdown::leave(0);
+        }
+    }
     let code = match ran {
         Ok(Ok(())) => 0,
-        Ok(Err(err)) => {
-            tracing::error!("{err}");
-            1
-        }
+        Ok(Err(_)) => 1,
         Err(_) => 101,
     };
     tracing::info!(code, "muqun-desktop stopped");

@@ -118,7 +118,11 @@ pub fn configure_window<S: 'static>(app: rune::App<S>) -> rune::App<S> {
     }
     #[cfg(target_os = "windows")]
     {
-        app
+        // A custom titlebar without Rune's trailing caption buttons: the app
+        // draws close/minimize/maximize at the leading edge, where macOS puts
+        // its traffic lights. The custom frame keeps the OS resize edges,
+        // Aero Snap and the window menu.
+        app.titlebar(rune::Titlebar::new(rune_kit::shell::TOOLBAR_HEIGHT).controls(false))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -152,12 +156,46 @@ pub fn directories() -> anyhow::Result<(PathBuf, PathBuf)> {
 /// costs the app nothing; macOS uses native materials inside this transparent
 /// surface. Under reduce transparency the app paints the frame solid anyway.
 pub fn see_through_window() -> bool {
-    cfg!(any(target_os = "linux", target_os = "macos"))
+    if std::env::var_os("MUQUN_OPAQUE").is_some() {
+        return false;
+    }
+    cfg!(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows"
+    ))
 }
 
-/// Whether the window itself is translucent (test bisect).
-pub fn transparent_window() -> bool {
-    see_through_window() || cfg!(target_os = "windows")
+/// When a transparent window could not be created (a system without a
+/// composition swap chain), start an opaque copy of this process and report
+/// true so the caller leaves. The event loop can only be created once per
+/// process, so the retry is a fresh process with `MUQUN_OPAQUE=1`.
+pub fn retry_with_opaque_window() -> bool {
+    if !see_through_window() || std::env::var_os("MUQUN_OPAQUE").is_some() {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    instance::release();
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let spawned = std::process::Command::new(exe)
+        .args(args)
+        .env("MUQUN_OPAQUE", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    match spawned {
+        Ok(_) => {
+            tracing::warn!("retrying with an opaque window (transparent window unavailable)");
+            true
+        }
+        Err(err) => {
+            tracing::warn!(%err, "could not retry with an opaque window");
+            false
+        }
+    }
 }
 
 /// Whether each top-level panel registers its own native backdrop-blur material
