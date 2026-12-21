@@ -396,7 +396,11 @@ fn lock_exclusive(
                      sharing its state directory",
                     path.display()
                 );
-                return Ok(StateLock { file });
+                return Ok(StateLock {
+                    file,
+                    #[cfg(windows)]
+                    path,
+                });
             }
         }
     }
