@@ -1088,6 +1088,7 @@ mod uploaded_suffix_tests {
         assert!(split_uploaded_attachment_suffix(&fenced).1.is_empty());
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[test]
     fn configured_upload_directory_recovers_the_attachment_envelope() {
         let root = crate::uploads_dir().unwrap();

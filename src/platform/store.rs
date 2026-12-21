@@ -35,8 +35,16 @@ pub(crate) fn config_file_path(config_path: Option<&str>) -> anyhow::Result<Path
 
 pub(crate) fn load_config(config_path: Option<String>) -> anyhow::Result<Config> {
     let path = config_file_path(config_path.as_deref())?;
-    let bytes = std::fs::read(&path)
-        .with_context(|| format!("failed to read config {}", path.display()))?;
+    let bytes = std::fs::read(&path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            anyhow::anyhow!(
+                "no config at {} -- run `muqun-gateway setup` to initialize one",
+                path.display()
+            )
+        } else {
+            anyhow::Error::new(err).context(format!("failed to read config {}", path.display()))
+        }
+    })?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
@@ -520,7 +528,17 @@ pub(crate) fn read_pairing_file() -> anyhow::Result<PairingFile> {
 
 pub(crate) fn ensure_pairing_transport_key() -> anyhow::Result<()> {
     let path = config_dir()?.join(PAIRING_FILE);
-    let mut pairing: PairingFile = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let bytes = std::fs::read(&path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            anyhow::anyhow!(
+                "this gateway is not set up yet (no pairing file at {}) -- run `muqun-gateway setup` first",
+                path.display()
+            )
+        } else {
+            anyhow::Error::new(err).context(format!("failed to read pairing {}", path.display()))
+        }
+    })?;
+    let mut pairing: PairingFile = serde_json::from_slice(&bytes)?;
     if transport::decode_key(&pairing.payload.transport_key).is_ok_and(|key| key.len() == 32) {
         return Ok(());
     }
@@ -543,6 +561,7 @@ pub(crate) fn remove_pid_file() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "windows"))]
 pub(crate) fn process_running(pid: u32) -> bool {
     ProcessCommand::new("kill")
         .arg("-0")
@@ -553,11 +572,34 @@ pub(crate) fn process_running(pid: u32) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) fn process_running(pid: u32) -> bool {
+    process_name_of(pid).is_some()
+}
+
+#[cfg(not(target_os = "windows"))]
 pub(crate) fn stop_pid(pid: u32) -> anyhow::Result<()> {
     let status = ProcessCommand::new("kill")
         .arg(pid.to_string())
         .status()
         .context("failed to run kill")?;
+    if !status.success() {
+        anyhow::bail!("failed to stop pid {pid}");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn stop_pid(pid: u32) -> anyhow::Result<()> {
+    // TerminateProcess: the gateway has no console signal handler here, and
+    // the state lock is released by the kernel when the process goes. `/T`
+    // takes the agent processes it started with it.
+    let status = ProcessCommand::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("failed to run taskkill")?;
     if !status.success() {
         anyhow::bail!("failed to stop pid {pid}");
     }
@@ -594,7 +636,7 @@ pub(crate) fn listener_pids_named(port: u16, process_name: &str) -> anyhow::Resu
             .collect::<Vec<_>>()
     };
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     let mut pids = {
         let output = ProcessCommand::new("ss")
             .args(["-ltnp"])
@@ -621,12 +663,40 @@ pub(crate) fn listener_pids_named(port: u16, process_name: &str) -> anyhow::Resu
         pids
     };
 
+    #[cfg(target_os = "windows")]
+    let mut pids = {
+        let output = ProcessCommand::new("netstat")
+            .args(["-ano", "-p", "TCP"])
+            .output()
+            .context("failed to inspect listening sockets")?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let port_suffix = format!(":{port}");
+        let mut pids = Vec::new();
+        for line in text.lines() {
+            // `  TCP    127.0.0.1:23847    0.0.0.0:0    LISTENING    1234`
+            let mut fields = line.split_whitespace();
+            let Some(local) = fields.nth(1) else { continue };
+            let Some(_foreign) = fields.next() else {
+                continue;
+            };
+            if local.ends_with(&port_suffix) && fields.next() == Some("LISTENING") {
+                if let Ok(pid) = fields.next().unwrap_or_default().parse::<u32>() {
+                    if process_matches_name(pid, process_name) {
+                        pids.push(pid);
+                    }
+                }
+            }
+        }
+        pids
+    };
+
     pids.sort_unstable();
     pids.dedup();
     Ok(pids)
 }
 
 /// A process's short name as `ps` reports it, for naming it in a message.
+#[cfg(not(target_os = "windows"))]
 pub(crate) fn process_name(pid: u32) -> Option<String> {
     let output = ProcessCommand::new("ps")
         .args(["-p", &pid.to_string(), "-o", "comm="])
@@ -635,6 +705,35 @@ pub(crate) fn process_name(pid: u32) -> Option<String> {
     let name = String::from_utf8_lossy(&output.stdout);
     let name = name.trim().rsplit('/').next()?.trim();
     (output.status.success() && !name.is_empty()).then(|| name.to_owned())
+}
+
+/// The image name of `pid` from `tasklist`'s CSV (`"muqun-gateway.exe","1234",…`).
+#[cfg(target_os = "windows")]
+pub(crate) fn process_name_of(pid: u32) -> Option<String> {
+    let output = ProcessCommand::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let want = pid.to_string();
+    for line in text.lines() {
+        let line = line.trim();
+        let mut fields = line.split("\",\"");
+        let image = fields.next()?.trim_start_matches('"').trim();
+        let pid_field = fields.next()?.trim().trim_end_matches('"');
+        if pid_field == want && !image.is_empty() {
+            return Some(image.to_owned());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn process_name(pid: u32) -> Option<String> {
+    process_name_of(pid)
 }
 
 /// Confirm a pid really belongs to a process named `process_name` before
@@ -655,7 +754,16 @@ pub(crate) fn process_matches_name(pid: u32, process_name: &str) -> bool {
         })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+pub(crate) fn process_matches_name(pid: u32, process_name: &str) -> bool {
+    process_name_of(pid).is_some_and(|name| {
+        let lower = name.to_ascii_lowercase();
+        let wanted = process_name.to_ascii_lowercase();
+        lower == format!("{wanted}.exe") || lower.starts_with(&wanted)
+    })
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 pub(crate) fn process_matches_name(pid: u32, process_name: &str) -> bool {
     std::fs::read_link(format!("/proc/{pid}/exe"))
         .ok()
@@ -939,7 +1047,6 @@ const CONFIG_LOCK_DELAY: std::time::Duration = std::time::Duration::from_millis(
 /// the running Gateway daemon, Desktop `gateway_control`, and CLI commands.
 pub(crate) struct ConfigWriteGuard {
     _mutex: std::sync::MutexGuard<'static, ()>,
-    #[cfg(unix)]
     _flock: Option<std::fs::File>,
 }
 
@@ -992,6 +1099,50 @@ fn open_config_lock_file(lock_path: &std::path::Path) -> anyhow::Result<Option<s
     )
 }
 
+/// Windows has no `flock`; the same exclusive lock comes from `LockFileEx`
+/// through std's file lock, which closes with the handle just as `flock` does.
+#[cfg(not(unix))]
+fn open_config_lock_file(lock_path: &std::path::Path) -> anyhow::Result<Option<std::fs::File>> {
+    let parent = lock_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    ensure_secret_dir(parent)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .with_context(|| format!("failed to open config lock {}", lock_path.display()))?;
+    for attempt in 0..CONFIG_LOCK_ATTEMPTS {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if attempt + 1 < CONFIG_LOCK_ATTEMPTS {
+                    std::thread::sleep(CONFIG_LOCK_DELAY);
+                }
+            }
+            Err(std::fs::TryLockError::Error(err)) => {
+                if err.kind() == std::io::ErrorKind::Unsupported {
+                    tracing::warn!(
+                        path = %lock_path.display(),
+                        "filesystem does not support file locks; falling back to intra-process config lock"
+                    );
+                    return Ok(None);
+                }
+                return Err(err).with_context(|| {
+                    format!("failed to acquire config lock {}", lock_path.display())
+                });
+            }
+        }
+    }
+    anyhow::bail!(
+        "timed out waiting for config lock {}; another muqun process may be writing config.json",
+        lock_path.display()
+    )
+}
+
 /// Acquire both the process-local mutex and a cross-process sibling `.config.lock`
 /// around a `config.json` read-modify-write transaction.
 pub(crate) fn acquire_config_lock(
@@ -1000,7 +1151,6 @@ pub(crate) fn acquire_config_lock(
     let mutex = CONFIG_WRITE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    #[cfg(unix)]
     let flock = {
         let dir = config_path
             .parent()
@@ -1010,7 +1160,6 @@ pub(crate) fn acquire_config_lock(
     };
     Ok(ConfigWriteGuard {
         _mutex: mutex,
-        #[cfg(unix)]
         _flock: flock,
     })
 }

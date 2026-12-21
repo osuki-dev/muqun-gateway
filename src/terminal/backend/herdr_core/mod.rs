@@ -15,6 +15,10 @@
 //! `muqun.tab`/`muqun.tab_label` into a tab, `muqun.label` names the pane, and
 //! `muqun.owner`/`muqun.origin` record which device made a kept terminal
 //! (`crate::terminal::kept`).
+//!
+//! Terminals are Unix-only: on Windows only the `server` stub (version,
+//! socket refusal) is reachable, so the rest is allowed to be unused there.
+#![cfg_attr(not(unix), allow(dead_code))]
 
 #[cfg(unix)]
 mod attach;

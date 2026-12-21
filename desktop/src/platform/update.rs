@@ -3,12 +3,16 @@
 use super::installer::{self, Phase};
 use anyhow::{ensure, Context as _};
 use muqun_gateway::ReleaseVersion;
+#[cfg(unix)]
+use std::io::Read as _;
+#[cfg(unix)]
+use std::os::{fd::OwnedFd, unix::net::UnixStream};
+#[cfg(unix)]
+use std::process::Stdio;
 use std::{
     collections::HashMap,
-    io::Read as _,
-    os::{fd::OwnedFd, unix::net::UnixStream},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::{atomic::AtomicBool, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -432,6 +436,8 @@ fn gateway_installer_script_at(executable: &Path) -> Option<PathBuf> {
         prefix.join("Resources/installers/install.sh")
     } else if executable.ends_with("bin/muqun-desktop") {
         prefix.join("share/muqun-desktop/installers/install.sh")
+    } else if executable.ends_with("bin/muqun-desktop.exe") {
+        prefix.join("share/muqun-desktop/installers/install.ps1")
     } else {
         return None;
     };
@@ -446,9 +452,14 @@ fn gateway_installer_script() -> Option<PathBuf> {
     }
     #[cfg(debug_assertions)]
     {
+        let script_name = if cfg!(target_os = "windows") {
+            "install.ps1"
+        } else {
+            "install.sh"
+        };
         if let Some(script) = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
-            .map(|p| p.join("install.sh"))
+            .map(|p| p.join(script_name))
             .filter(|p| p.is_file())
         {
             return Some(script);
@@ -457,6 +468,7 @@ fn gateway_installer_script() -> Option<PathBuf> {
     None
 }
 
+#[cfg(unix)]
 fn gateway_installer_path_env() -> Option<std::ffi::OsString> {
     let mut entries = Vec::new();
     let mut push_unique = |path: PathBuf| {
@@ -521,6 +533,7 @@ fn last_error_line(output: &[u8]) -> Option<String> {
     Some(truncate_error_line(last))
 }
 
+#[cfg(unix)]
 fn install_gateway_with_script(
     script: &Path,
     version: String,
@@ -572,7 +585,6 @@ fn install_gateway_with_script(
     if let Some(path) = gateway_installer_path_env() {
         command.env("PATH", path);
     }
-    #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         // SAFETY: setsid is the only post-fork operation; no allocation or locking.
@@ -628,10 +640,125 @@ fn install_gateway_with_script(
             }
             Ok(None) => {
                 if started.elapsed() >= timeout {
-                    #[cfg(unix)]
+                    // SAFETY: the child was made its own process group leader above.
                     unsafe {
                         libc::kill(-(child.id() as i32), libc::SIGKILL);
                     }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return GatewayStatus::InstallFailed {
+                        version,
+                        channel,
+                        error: "Gateway update timed out".into(),
+                    };
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(error) => {
+                return GatewayStatus::InstallFailed {
+                    version,
+                    channel,
+                    error: error.to_string(),
+                };
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn install_gateway_with_script(
+    script: &Path,
+    version: String,
+    channel: String,
+    timeout: Duration,
+) -> GatewayStatus {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    if let Err(error) = validate_gateway_install_args(&version, &channel) {
+        return GatewayStatus::InstallFailed {
+            version,
+            channel,
+            error,
+        };
+    }
+    let mut command = Command::new("powershell");
+    command
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(script)
+        .arg("--channel")
+        .arg(&channel)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return GatewayStatus::InstallFailed {
+                version,
+                channel,
+                error: error.to_string(),
+            };
+        }
+    };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let read_pipe = |pipe: Option<std::process::ChildStdout>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = (&mut p)
+                    .take(GATEWAY_OUTPUT_LIMIT as u64)
+                    .read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let read_err = |pipe: Option<std::process::ChildStderr>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = (&mut p)
+                    .take(GATEWAY_OUTPUT_LIMIT as u64)
+                    .read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out_handle = read_pipe(stdout);
+    let err_handle = read_err(stderr);
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut captured = out_handle.join().unwrap_or_default();
+                captured.extend_from_slice(&err_handle.join().unwrap_or_default());
+                if status.success() {
+                    return GatewayStatus::Updated { version };
+                }
+                let error = last_error_line(&captured)
+                    .unwrap_or_else(|| format!("Installer exited with {status}"));
+                tracing::warn!(%error, %channel, %version, "Gateway installer failed");
+                return GatewayStatus::InstallFailed {
+                    version,
+                    channel,
+                    error,
+                };
+            }
+            Ok(None) => {
+                if started.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
                     return GatewayStatus::InstallFailed {
@@ -685,11 +812,17 @@ impl Package {
     }
 
     fn at(executable: PathBuf, version: &str) -> anyhow::Result<Self> {
-        use std::os::unix::fs::PermissionsExt;
         let path = &executable;
         let metadata = path.metadata()?;
+        #[cfg(unix)]
+        let executable_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.permissions().mode() & 0o111 != 0
+        };
+        #[cfg(not(unix))]
+        let executable_mode = true;
         ensure!(
-            path.is_absolute() && metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
+            path.is_absolute() && metadata.is_file() && executable_mode,
             "Desktop executable unavailable"
         );
         #[cfg(target_os = "macos")]
@@ -712,8 +845,13 @@ impl Package {
         };
         #[cfg(not(target_os = "macos"))]
         let (destination, helper) = {
+            let expected_tail = if cfg!(target_os = "windows") {
+                "bin/muqun-desktop.exe"
+            } else {
+                "bin/muqun-desktop"
+            };
             ensure!(
-                path.ends_with("bin/muqun-desktop"),
+                path.ends_with(expected_tail),
                 "not an installed Desktop package"
             );
             let prefix = path
@@ -729,7 +867,11 @@ impl Package {
             std::fs::read_to_string(helper.join("VERSION"))?.trim() == version,
             "installed Desktop version changed"
         );
-        let installer = helper.join("install-desktop.sh");
+        let installer = helper.join(if cfg!(target_os = "windows") {
+            "install-desktop.ps1"
+        } else {
+            "install-desktop.sh"
+        });
         ensure!(installer.is_file(), "missing packaged installer");
         Ok(Self {
             destination,
@@ -752,6 +894,19 @@ impl Package {
                 && !version.ends_with("-preview.0"),
             "invalid update target"
         );
+        #[cfg(target_os = "windows")]
+        let mut command = {
+            let mut cmd = Command::new("powershell");
+            cmd.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ]);
+            cmd
+        };
+        #[cfg(not(target_os = "windows"))]
         let mut command = Command::new("/bin/sh");
         command
             .arg(&self.installer)
@@ -805,8 +960,18 @@ pub fn request_restart(path: PathBuf, version: &str) -> anyhow::Result<()> {
 /// config flush. The replacement never forwards its launch to the old process.
 pub fn relaunch_if_requested() -> anyhow::Result<()> {
     if let Some(executable) = RESTART.get() {
-        use std::os::unix::process::CommandExt;
-        return Err(Command::new(executable).exec().into());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            return Err(Command::new(executable).exec().into());
+        }
+        #[cfg(not(unix))]
+        {
+            // Windows has no exec-in-place: start the replacement and exit, as
+            // the Unix path replaces this process without returning.
+            Command::new(executable).spawn()?;
+            std::process::exit(0);
+        }
     }
     Ok(())
 }

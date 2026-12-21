@@ -973,7 +973,7 @@ pub fn openapi_spec() -> Value {
     }});
     spec["paths"]["/api/pty/ws"] = json!({"get": {
         "summary": "Interactive remote PTY over WebSocket",
-        "description": "Upgrade to a paired-device WebSocket backed by a real pseudo-terminal running the host owner's login shell. Frames use the same per-connection E2EE sealing as /api/ws. Client sends open(cwd, cols, rows), input(base64), resize, ping, close; server sends hello, opened, output(base64), exit, pong, error. Announced as remote_pty_v1 on Unix hosts.",
+        "description": "Upgrade to a paired-device WebSocket backed by a real pseudo-terminal running the host owner's login shell. Frames use the same per-connection E2EE sealing as /api/ws. Client sends open(cwd, cols, rows), input(base64), resize, ping, close; server sends hello, opened, output(base64), exit, pong, error. Announced as remote_pty_v1 on Unix and Windows hosts.",
         "responses": {
             "101": {"description": "Switched to the WebSocket protocol"},
             "429": {"description": "too_many_ptys: device or gateway PTY cap reached"},

@@ -51,14 +51,56 @@ pub fn is_known_agent_kind(kind: &str, overrides: &BTreeMap<String, String>) -> 
 /// Look one executable up on `PATH`, the way a shell would, minus builtins and
 /// aliases. A name carrying a separator is not a `PATH` lookup at all and is
 /// refused rather than resolved relative to the gateway's own directory.
+/// Every file name a bare `command` may resolve to on this platform. On
+/// Windows an executable carries an extension from `PATHEXT` (`.exe`,
+/// `.cmd`, `.bat`, …), and npm installs CLI tools as `tool.cmd` shims beside
+/// an extensionless POSIX script that Windows cannot run; elsewhere only the
+/// bare name counts.
+pub(crate) fn path_candidates(command: &str) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+        let exts: Vec<String> = pathext
+            .split(';')
+            .map(str::trim)
+            .filter(|ext| !ext.is_empty())
+            .map(|ext| ext.to_ascii_lowercase())
+            .collect();
+        let lower = command.to_ascii_lowercase();
+        let mut out = Vec::new();
+        if exts.iter().any(|ext| lower.ends_with(ext.as_str())) {
+            out.push(command.to_owned());
+        } else {
+            for ext in exts {
+                out.push(format!("{command}{ext}"));
+            }
+            // The literal name last: a file with another extension (or none)
+            // is still tried the way the caller spelled it.
+            out.push(command.to_owned());
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        vec![command.to_owned()]
+    }
+}
+
 pub fn find_on_path(command: &str) -> Option<PathBuf> {
     if command.is_empty() || command.contains('/') || command.contains('\\') {
         return None;
     }
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(command))
-        .find(|candidate| is_executable_file(candidate))
+    let candidates = path_candidates(command);
+    for dir in std::env::split_paths(&path) {
+        for name in &candidates {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(unix)]

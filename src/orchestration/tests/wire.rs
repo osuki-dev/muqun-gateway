@@ -2363,6 +2363,7 @@ fn fingerprint(dir: &std::path::Path) -> Option<String> {
     )
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_fifo_and_a_dangling_symlink_neither_hang_nor_spoil_the_fingerprint() {
     let repo = repo();
@@ -2394,6 +2395,7 @@ fn an_untracked_files_content_is_part_of_the_fingerprint() {
     assert_ne!(fingerprint(repo.path()).unwrap(), before);
 }
 
+#[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
 #[test]
 fn a_large_file_changed_inside_with_its_length_and_time_put_back_changes_the_fingerprint() {
     use std::io::{Seek, SeekFrom, Write};
@@ -2606,6 +2608,7 @@ async fn commands_with(state: &AppState, goal: &str) -> Vec<crate::tasks::domain
         .collect()
 }
 
+#[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
 #[tokio::test]
 async fn a_lead_on_another_computer_is_verified_there_on_the_version_there() {
     let state = state();
@@ -4131,6 +4134,7 @@ async fn a_start_review_run_again_under_its_key_is_the_same_review() {
     assert_eq!(reviews_filed, 1, "{filed:?}");
 }
 
+#[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
 #[tokio::test]
 async fn a_run_verify_run_twice_under_one_key_runs_its_command_once() {
     let state = state();
@@ -5267,6 +5271,7 @@ async fn a_bots_newer_result_the_lead_read_covers_its_older_one() {
     assert_ne!(run["state"]["attention"]["code"], "waiting_lead", "{run:#}");
 }
 
+#[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
 #[tokio::test]
 async fn a_bots_declared_check_is_the_runs_from_its_delegation_and_the_gate_passes_it() {
     let herdr = std::sync::Arc::new(crate::test_support::FakeHerdr::start(vec!["$ "]));
@@ -5991,6 +5996,7 @@ async fn stored_run_in(state: &AppState, repo: &std::path::Path) -> crate::orche
     store::read(&state.db, run_id).await.unwrap().unwrap()
 }
 
+#[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
 #[tokio::test]
 async fn a_check_that_reads_its_input_ends_at_once() {
     let (state, _herdr) = state_that_runs_commands();
@@ -6038,6 +6044,7 @@ async fn a_check_over_its_limit_is_stopped_and_reads_failed() {
 
 // --- Fix round C, group 3a: the gate / feed / quota re-review -------------
 
+#[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
 #[tokio::test]
 async fn a_start_whose_workspace_read_is_slow_holds_no_other_runs_write() {
     let state = state();
@@ -6468,6 +6475,7 @@ async fn a_bot_checked_while_its_lead_ends(
     run
 }
 
+#[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
 #[tokio::test]
 async fn a_bot_whose_check_is_out_as_its_lead_ends_is_reviewed_against_the_model_its_session_reports_now(
 ) {
@@ -6491,6 +6499,7 @@ async fn a_bot_whose_check_is_out_as_its_lead_ends_is_reviewed_against_the_model
     );
 }
 
+#[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
 #[tokio::test]
 async fn a_bot_whose_check_is_out_as_its_lead_ends_and_whose_agent_stays_silent_is_never_reviewed_as_independent(
 ) {
@@ -6555,6 +6564,7 @@ async fn a_recheck_pass_over_turn_ends_already_told_asks_a_silent_agent_once_at_
     assert!(during <= 1, "codex was asked {during} times");
 }
 
+#[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
 #[tokio::test]
 async fn a_bots_failing_claim_sends_the_lead_back_once_and_its_fix_goes_on_to_the_review() {
     let (state, _herdr) = state_that_runs_commands();

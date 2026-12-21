@@ -43,8 +43,14 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
     let tiled = s.mode == Mode::Session && s.in_split();
     let has_session_toolbar =
         s.mode == Mode::Session && !s.in_split() && s.active_plugin_page.is_none();
+    let maximized = cx.is_maximized() || cx.is_full_screen();
+    let outer_r = if crate::platform::rounds_window_corners() && !maximized {
+        k.radius.lg
+    } else {
+        0.0
+    };
     let main_inner_edges = [false, right_open_any, false, s.sidebar.is_open()];
-    let (main_radii, _) = docked_panel_corners(
+    let (main_radii, _) = docked_panel_corners_with_outer(
         main_inner_edges,
         pane_gap,
         if s.active_plugin_page.is_some() {
@@ -52,6 +58,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
         } else {
             k.radius.lg
         },
+        outer_r,
     );
 
     let page = if let Some(pid) = s.active_plugin_page.as_deref() {
@@ -74,7 +81,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
             } else {
                 crate::theme::color_scheme::ColorScheme::Light
             };
-            let alpha = if look.see_through {
+            let alpha = if look.see_through && !look.solid_panels() {
                 look.surface_alpha(SEE_THROUGH_CARD[usize::from(look.dark)])
             } else {
                 look.surface_alpha(1.0)
@@ -90,12 +97,14 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
             .fill(surface)
             .children(panel_backdrop(s, k, "plugin-page-surface"))
             .child(content);
-        if pane_gap > 1.0 {
-            let (radii, sides) = docked_panel_corners(main_inner_edges, pane_gap, k.radius.lg);
+        let (radii, sides) =
+            docked_panel_corners_with_outer(main_inner_edges, pane_gap, k.radius.lg, outer_r);
+        let sides = trim_outer_borders(sides, main_inner_edges, look.solid_panels());
+        if radii.iter().any(|&c| c > 0.0) {
             content = content.corners(radii).clip_corners(radii);
-            if sides.iter().any(|&bw| bw > 0.0) {
-                content = content.border_sides(sides, k.c.border_muted);
-            }
+        }
+        if pane_gap > 1.0 && sides.iter().any(|&bw| bw > 0.0) {
+            content = content.border_sides(sides, k.c.border_muted);
         }
         content = look.window_panel_material(content);
         super::card_stage("plugin-page", content)
@@ -115,6 +124,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
                 k,
                 tiles::toggle_clearance(s, crate::platform::titlebar_inset(cx.titlebar_inset())),
                 right_open_any,
+                outer_r,
                 scale,
                 layer,
             ),
@@ -162,7 +172,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
                     .and_then(|p| crate::plugin::window::render(p.as_ref(), &ctx, layer))
                     .unwrap_or_else(|| super::orchestration::page_view(s, k, layer));
                 let mut surface = content;
-                if pane_gap > 1.0 {
+                if main_radii.iter().any(|&c| c > 0.0) {
                     surface = surface.clip_corners(main_radii);
                 }
                 super::card_stage("mao", surface)
@@ -202,7 +212,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
     // Every other mode lifts by `-TOOLBAR_HEIGHT` to `y = 0` and clips its own
     // full-height bounds; clipping `"main"` there would slice off the top
     // `TOOLBAR_HEIGHT` band (including every split tile's header).
-    if has_session_toolbar && pane_gap > 1.0 {
+    if has_session_toolbar && (main_radii[2] > 0.0 || main_radii[3] > 0.0) {
         main = main.clip_corners([0.0, 0.0, main_radii[2], main_radii[3]]);
     }
     // Pages cross-fade and lift a little as the mode changes.
@@ -253,7 +263,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
         };
         // The terminal's own background is its panel's floor, corner to
         // corner, a breath of the desktop through it as the card has.
-        let alpha = if look.see_through {
+        let alpha = if look.see_through && !look.solid_panels() {
             look.surface_alpha(SEE_THROUGH_CARD[usize::from(look.dark)])
         } else {
             look.surface_alpha(1.0)
@@ -280,7 +290,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
         split = split.inspector(
             &s.term.pane,
             super::terminal_pane,
-            right_panel(s, k, &look, wash, Some(surface), side_gap, view),
+            right_panel(s, k, &look, wash, Some(surface), side_gap, outer_r, view),
         );
     } else if inspector_here {
         let pid = s.active_plugin_drawer.as_deref().unwrap_or("git");
@@ -303,7 +313,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
         split = split.inspector(
             &s.right,
             super::right_pane,
-            right_panel(s, k, &look, wash, None, side_gap, drawer_content),
+            right_panel(s, k, &look, wash, None, side_gap, outer_r, drawer_content),
         );
     }
     let mut split = split
@@ -340,15 +350,17 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
         if tiled {
             hide_card(&mut chrome);
         }
-        let root = el()
-            .key("window-stage")
-            .w_full()
-            .h_full()
+        let mut root = el().key("window-stage").w_full().h_full();
+        if outer_r > 0.0 {
+            root = root.corners([outer_r; 4]).clip_corners([outer_r; 4]);
+        }
+        let root = root
             .child(sidebar_panel(
                 s,
                 k,
                 look.surface_alpha(SEE_THROUGH_FLOOR[usize::from(look.dark)]),
                 window,
+                outer_r,
             ))
             .children(
                 (!tiled && s.active_plugin_page.is_none())
@@ -359,6 +371,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
                             window,
                             right_w,
                             look.surface_alpha(SEE_THROUGH_CARD[usize::from(look.dark)]),
+                            outer_r,
                         )
                     })
                     .flatten(),
@@ -369,10 +382,15 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
                 k,
                 &look,
                 crate::platform::titlebar_inset(cx.titlebar_inset()),
-            ));
+            ))
+            .children(window_resize_edges(maximized))
+            .children(window_controls(s, k, cx.is_maximized()));
         return root.on_layout(|s: &mut UiState, r| s.fits.window = r[2]);
     }
-    let stage = el().key("window-stage").w_full().h_full().fill(k.c.bg_deep);
+    let mut stage = el().key("window-stage").w_full().h_full().fill(k.c.bg_deep);
+    if outer_r > 0.0 {
+        stage = stage.corners([outer_r; 4]).clip_corners([outer_r; 4]);
+    }
     let main_alpha = if home { 0.0 } else { look.surface_alpha(1.0) };
     if tiled || s.active_plugin_page.is_none() {
         chrome.c.bg_base = chrome.c.bg_base.alpha(0.0);
@@ -383,10 +401,10 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
         hide_card(&mut chrome);
     }
     let root = stage
-        .child(sidebar_panel(s, k, 0.0, window))
+        .child(sidebar_panel(s, k, 0.0, window, outer_r))
         .children(
             (!tiled && s.active_plugin_page.is_none())
-                .then(|| card_floor(s, k, window, right_w, main_alpha))
+                .then(|| card_floor(s, k, window, right_w, main_alpha, outer_r))
                 .flatten(),
         )
         .child(split.build(&chrome))
@@ -395,7 +413,9 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
             k,
             &look,
             crate::platform::titlebar_inset(cx.titlebar_inset()),
-        ));
+        ))
+        .children(window_resize_edges(maximized))
+        .children(window_controls(s, k, cx.is_maximized()));
     // The window's width bounds the right-hand panes (`UiState::fit_panes`).
     root.on_layout(|s: &mut UiState, r| s.fits.window = r[2])
 }
@@ -406,45 +426,81 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
 ///
 /// Any corner touching at least one interior gap (`it || il`, etc.) rounds to
 /// `r` so separated panels keep crisp `k.radius.lg` curves; outer window
-/// corners stay `0.0` so the OS/compositor window mask clips them cleanly.
+/// corners stay `0.0` unless the app clips outer window corners itself
+/// (`outer_r > 0.0`, Windows borderless DirectComposition).
+#[cfg(test)]
 pub(super) fn docked_panel_corners(
     inner_edges: [bool; 4],
     split_gap: f32,
     r: f32,
 ) -> ([f32; 4], [f32; 4]) {
-    if split_gap <= 1.0 || r <= 0.0 {
+    docked_panel_corners_with_outer(inner_edges, split_gap, r, 0.0)
+}
+
+pub(super) fn docked_panel_corners_with_outer(
+    inner_edges: [bool; 4],
+    split_gap: f32,
+    r: f32,
+    outer_r: f32,
+) -> ([f32; 4], [f32; 4]) {
+    let inner_r = if split_gap > 1.0 && r > 0.0 { r } else { 0.0 };
+    let outer_r = outer_r.max(0.0);
+    if inner_r <= 0.0 && outer_r <= 0.0 {
         return ([0.0; 4], [0.0; 4]);
     }
     let [it, ir, ib, il] = inner_edges;
     let radii = [
-        if it || il { r } else { 0.0 },
-        if it || ir { r } else { 0.0 },
-        if ib || ir { r } else { 0.0 },
-        if ib || il { r } else { 0.0 },
+        if it || il { inner_r } else { outer_r },
+        if it || ir { inner_r } else { outer_r },
+        if ib || ir { inner_r } else { outer_r },
+        if ib || il { inner_r } else { outer_r },
     ];
-    let sides = [
-        if it || radii[0] > 0.0 || radii[1] > 0.0 {
-            1.0
-        } else {
-            0.0
-        },
-        if ir || radii[1] > 0.0 || radii[2] > 0.0 {
-            1.0
-        } else {
-            0.0
-        },
-        if ib || radii[2] > 0.0 || radii[3] > 0.0 {
-            1.0
-        } else {
-            0.0
-        },
-        if il || radii[0] > 0.0 || radii[3] > 0.0 {
-            1.0
-        } else {
-            0.0
-        },
-    ];
+    let sides = if inner_r > 0.0 {
+        [
+            if it || radii[0] > 0.0 || radii[1] > 0.0 {
+                1.0
+            } else {
+                0.0
+            },
+            if ir || radii[1] > 0.0 || radii[2] > 0.0 {
+                1.0
+            } else {
+                0.0
+            },
+            if ib || radii[2] > 0.0 || radii[3] > 0.0 {
+                1.0
+            } else {
+                0.0
+            },
+            if il || radii[0] > 0.0 || radii[3] > 0.0 {
+                1.0
+            } else {
+                0.0
+            },
+        ]
+    } else {
+        [0.0; 4]
+    };
     (radii, sides)
+}
+
+/// Drop borders along the window's outer edges on a window with solid panels
+/// (Windows, where the transparent window shows the desktop through the gaps):
+/// the hairline there reads as a frame line around the whole window. Interior
+/// edges keep their border so separated panels still read as cards.
+pub(super) fn trim_outer_borders(
+    mut sides: [f32; 4],
+    inner_edges: [bool; 4],
+    solid_panels: bool,
+) -> [f32; 4] {
+    if solid_panels {
+        for (side, &inner) in sides.iter_mut().zip(inner_edges.iter()) {
+            if !inner {
+                *side = 0.0;
+            }
+        }
+    }
+    sides
 }
 
 /// The main card drawn by nothing: no floor, no hairline (split view, whose
@@ -470,6 +526,7 @@ fn card_floor(
     window: Option<[f32; 2]>,
     right_w: f32,
     fill_alpha: f32,
+    outer_r: f32,
 ) -> Option<El> {
     window?;
     let left = if s.sidebar.is_open() {
@@ -479,22 +536,26 @@ fn card_floor(
     };
     let right = right_w;
     let pane_gap = s.cfg.appearance.split_gap();
-    let (radii, sides) = docked_panel_corners(
-        [false, right > 0.5, false, s.sidebar.is_open()],
-        pane_gap,
-        k.radius.lg,
-    );
+    let inner_edges = [false, right > 0.5, false, s.sidebar.is_open()];
+    let (radii, sides) =
+        docked_panel_corners_with_outer(inner_edges, pane_gap, k.radius.lg, outer_r);
+    let sides = trim_outer_borders(sides, inner_edges, s.look().solid_panels());
+    let fill = if s.look().solid_panels() {
+        k.c.bg_deep.mix(k.c.bg_base, fill_alpha)
+    } else {
+        k.c.bg_base.alpha(fill_alpha)
+    };
     let mut floor = el()
         .key("card-floor")
         .pin(Some(left), Some(0.0), Some(right), Some(0.0))
-        .fill(k.c.bg_base.alpha(fill_alpha))
+        .fill(fill)
         .motion(super::panes::SPRING)
         .a11y_hidden();
-    if pane_gap > 1.0 {
+    if radii.iter().any(|&c| c > 0.0) {
         floor = floor.corners(radii).clip_corners(radii);
-        if sides.iter().any(|&bw| bw > 0.0) {
-            floor = floor.border_sides(sides, k.c.border_muted);
-        }
+    }
+    if pane_gap > 1.0 && sides.iter().any(|&bw| bw > 0.0) {
+        floor = floor.border_sides(sides, k.c.border_muted);
     }
     floor = s.look().window_panel_material(floor);
     Some(floor.children(panel_backdrop(s, k, "card-floor")))
@@ -509,7 +570,7 @@ const SIDEBAR_TINT: [f32; 2] = [0.62, 0.5];
 /// along the window's leading edge, rounding its trailing corners when
 /// separated by a see-through `split_gap > 1.0` and collapsing to a 1pt
 /// hairline divider at `1pt`.
-fn sidebar_panel(s: &UiState, k: &Kit, wash: f32, window: Option<[f32; 2]>) -> El {
+fn sidebar_panel(s: &UiState, k: &Kit, wash: f32, window: Option<[f32; 2]>, outer_r: f32) -> El {
     let open = s.sidebar.is_open();
     let motion = if s.sidebar.is_resizing() {
         rune::Spring::NONE
@@ -520,24 +581,34 @@ fn sidebar_panel(s: &UiState, k: &Kit, wash: f32, window: Option<[f32; 2]>) -> E
     let pane_gap = s.cfg.appearance.split_gap();
     let side_gap = if pane_gap > 1.0 { pane_gap } else { 0.0 };
     let width = (s.sidebar.width() - side_gap).max(0.0);
-    let (radii, sides) = docked_panel_corners([false, true, false, false], pane_gap, k.radius.lg);
+    let inner_edges = [false, true, false, false];
+    let (radii, sides) =
+        docked_panel_corners_with_outer(inner_edges, pane_gap, k.radius.lg, outer_r);
+    let sides = trim_outer_borders(sides, inner_edges, look.solid_panels());
     // Composite the theme surface in the same layer as the workspace so the
     // sidebar also picks up palette changes when the OS appearance stays put.
-    let mut panel = col()
-        .key("sidebar-panel")
-        .fill(k.c.layer_01.alpha(if !look.glass {
-            1.0
-        } else if look.see_through {
-            look.sidebar_alpha(SIDEBAR_TINT[usize::from(look.dark)])
-        } else {
-            let tint = look.sidebar_alpha(SIDEBAR_TINT[usize::from(look.dark)]);
-            (wash + (1.0 - wash) * tint).min(1.0)
-        }));
+    let sidebar_alpha = look.sidebar_alpha(SIDEBAR_TINT[usize::from(look.dark)]);
+    let sidebar_fill = if !look.glass {
+        k.c.layer_01
+    } else if look.solid_panels() {
+        k.c.bg_deep.mix(k.c.layer_01, sidebar_alpha)
+    } else if look.see_through {
+        k.c.layer_01.alpha(sidebar_alpha)
+    } else {
+        k.c.layer_01
+            .alpha((wash + (1.0 - wash) * sidebar_alpha).min(1.0))
+    };
+    let mut panel = col().key("sidebar-panel").fill(sidebar_fill);
     if pane_gap > 1.0 {
         panel = panel
             .corners(radii)
             .clip_corners(radii)
             .border_sides(sides, k.c.border_muted);
+    } else if radii.iter().any(|&c| c > 0.0) {
+        panel = panel
+            .corners(radii)
+            .clip_corners(radii)
+            .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_muted);
     } else {
         panel = panel
             .clip_soft(0.0)
@@ -574,13 +645,16 @@ fn sidebar_panel(s: &UiState, k: &Kit, wash: f32, window: Option<[f32; 2]>) -> E
 /// A side panel's surface: the window floor at `wash`, the page colour over
 /// it at the sidebar's tint, rounding its leading corners when separated by
 /// `side_gap > 0` and collapsing to a 1pt leading hairline divider at `1pt`.
-fn panel_surface(k: &Kit, look: &Look, key: &str, wash: f32, side_gap: f32) -> El {
+fn panel_surface(k: &Kit, look: &Look, key: &str, wash: f32, side_gap: f32, outer_r: f32) -> El {
     let tint = look.sidebar_alpha(SIDEBAR_TINT[usize::from(look.dark)]);
     let gap = if side_gap > 0.0 { side_gap } else { 1.0 };
-    let (radii, sides) = docked_panel_corners([false, false, false, true], gap, k.radius.lg);
+    let inner_edges = [false, false, false, true];
+    let (radii, sides) = docked_panel_corners_with_outer(inner_edges, gap, k.radius.lg, outer_r);
+    let sides = trim_outer_borders(sides, inner_edges, look.solid_panels());
+    let base_alpha = if look.solid_panels() { 1.0 } else { wash };
     let surface = col()
         .key(key.to_string())
-        .fill(k.c.bg_deep.alpha(wash))
+        .fill(k.c.bg_deep.alpha(base_alpha))
         .child(
             el().key(format!("{key}-tint"))
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -592,6 +666,11 @@ fn panel_surface(k: &Kit, look: &Look, key: &str, wash: f32, side_gap: f32) -> E
             .corners(radii)
             .clip_corners(radii)
             .border_sides(sides, k.c.border_muted)
+    } else if radii.iter().any(|&c| c > 0.0) {
+        surface
+            .corners(radii)
+            .clip_corners(radii)
+            .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_muted)
     } else {
         surface
             .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_muted)
@@ -602,6 +681,7 @@ fn panel_surface(k: &Kit, look: &Look, key: &str, wash: f32, side_gap: f32) -> E
 /// A right-hand pane flush against the window's top, trailing, and bottom edges,
 /// separated from the main workspace by `side_gap` (`0.0` at 1pt hairline, or
 /// the customizable see-through gap when `> 1pt`).
+#[allow(clippy::too_many_arguments)]
 fn right_panel(
     s: &UiState,
     k: &Kit,
@@ -609,18 +689,27 @@ fn right_panel(
     wash: f32,
     surface: Option<Color>,
     side_gap: f32,
+    outer_r: f32,
     content: El,
 ) -> El {
-    let mut panel = panel_surface(k, look, "right-panel", wash, side_gap);
+    let mut panel = panel_surface(k, look, "right-panel", wash, side_gap, outer_r);
     if let Some(surface) = surface {
         let gap = if side_gap > 0.0 { side_gap } else { 1.0 };
-        let (radii, sides) = docked_panel_corners([false, false, false, true], gap, k.radius.lg);
+        let inner_edges = [false, false, false, true];
+        let (radii, sides) =
+            docked_panel_corners_with_outer(inner_edges, gap, k.radius.lg, outer_r);
+        let sides = trim_outer_borders(sides, inner_edges, look.solid_panels());
         panel = col().key("right-panel").fill(surface);
         panel = if side_gap > 0.0 {
             panel
                 .corners(radii)
                 .clip_corners(radii)
                 .border_sides(sides, k.c.border_muted)
+        } else if radii.iter().any(|&c| c > 0.0) {
+            panel
+                .corners(radii)
+                .clip_corners(radii)
+                .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_muted)
         } else {
             panel
                 .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_muted)
@@ -707,6 +796,133 @@ fn sidebar_brand(s: &UiState, k: &Kit, look: &Look, lights: f32) -> Option<El> {
     ]);
     Some(
         home_brand(s, k, look, lights).absolute(band[0] + lights, band[1] + (band[3] - 20.0) / 2.0),
+    )
+}
+
+/// Invisible 8-way resize hit bands along the perimeter of a borderless window
+/// (Windows, where native non-client borders are disabled so DirectComposition
+/// draws zero frame lines). Placed beneath `window_controls` so buttons at the
+/// leading corner always take pointer presses first.
+fn window_resize_edges(maximized: bool) -> Option<El> {
+    if !crate::platform::borderless_window() || maximized {
+        return None;
+    }
+    use rune::ResizeEdge::{East, North, NorthEast, NorthWest, South, SouthEast, SouthWest, West};
+    const EDGE: f32 = 5.0;
+    const CORNER: f32 = 12.0;
+    let near = Some(0.0);
+    let band = |key: &'static str,
+                edge: rune::ResizeEdge,
+                [left, top, right, bottom]: [Option<f32>; 4],
+                (w, h): (Option<f32>, Option<f32>)| {
+        let part = el()
+            .key(key)
+            .pin(left, top, right, bottom)
+            .window_resize(edge)
+            .a11y_hidden();
+        let part = if let Some(w) = w { part.w(w) } else { part };
+        if let Some(h) = h {
+            part.h(h)
+        } else {
+            part
+        }
+    };
+    let arms = |x: &'static str, y: &'static str, edge: rune::ResizeEdge, at: [Option<f32>; 4]| {
+        [
+            band(x, edge, at, (Some(CORNER), Some(EDGE))),
+            band(y, edge, at, (Some(EDGE), Some(CORNER))),
+        ]
+    };
+    let c = Some(CORNER);
+    let mut parts = vec![
+        band("win-rsz-n", North, [c, near, c, None], (None, Some(EDGE))),
+        band("win-rsz-s", South, [c, None, c, near], (None, Some(EDGE))),
+        band("win-rsz-w", West, [near, c, None, c], (Some(EDGE), None)),
+        band("win-rsz-e", East, [None, c, near, c], (Some(EDGE), None)),
+    ];
+    parts.extend(arms(
+        "win-rsz-nw-x",
+        "win-rsz-nw-y",
+        NorthWest,
+        [near, near, None, None],
+    ));
+    parts.extend(arms(
+        "win-rsz-ne-x",
+        "win-rsz-ne-y",
+        NorthEast,
+        [None, near, near, None],
+    ));
+    parts.extend(arms(
+        "win-rsz-sw-x",
+        "win-rsz-sw-y",
+        SouthWest,
+        [near, None, None, near],
+    ));
+    parts.extend(arms(
+        "win-rsz-se-x",
+        "win-rsz-se-y",
+        SouthEast,
+        [None, None, near, near],
+    ));
+    Some(
+        el().key("window-resize-edges")
+            .pin(near, near, near, near)
+            .a11y_hidden()
+            .children(parts),
+    )
+}
+
+/// Close, minimize and maximize at the window's leading edge, where macOS
+/// puts its traffic lights. Windows draws these itself with the app's own
+/// glyphs inside its borderless DirectComposition window (and hides Rune's
+/// trailing caption buttons in the `MUQUN_OPAQUE` custom-titlebar fallback);
+/// macOS has the system traffic lights and Linux keeps the desktop's frame.
+fn window_controls(s: &UiState, k: &Kit, maximized: bool) -> Option<El> {
+    if !crate::platform::draws_window_controls() {
+        return None;
+    }
+    let language = s.cfg.general.language;
+    let button = |key: &'static str, glyph: &'static rune::Icon, label: &'static str| {
+        el().key(key)
+            .w(24.0)
+            .h(24.0)
+            .radius(6.0)
+            .center()
+            .hover_fill(k.c.layer_01)
+            .role("button")
+            .label(tr_ref(language, label))
+            .child(rune::icon(glyph, 16.0).color(k.c.icon_muted))
+    };
+    let close = button(
+        "window-close",
+        &super::icons::catalog::WINDOW_CLOSE,
+        "Close",
+    )
+    .on_press(|_: &mut UiState, tx: &mut rune::Tx| tx.close_window());
+    let minimize = button(
+        "window-minimize",
+        &super::icons::catalog::WINDOW_MINIMIZE,
+        "Minimize",
+    )
+    .on_press(|_: &mut UiState, tx: &mut rune::Tx| tx.minimize());
+    let maximize = button(
+        "window-maximize",
+        if maximized {
+            &super::icons::catalog::WINDOW_RESTORE
+        } else {
+            &super::icons::catalog::WINDOW_MAXIMIZE
+        },
+        if maximized { "Restore" } else { "Maximize" },
+    )
+    .on_press(|_: &mut UiState, tx: &mut rune::Tx| tx.toggle_maximized());
+    Some(
+        row()
+            .key("window-controls")
+            .gap(2.0)
+            .absolute(10.0, (rune_kit::shell::TOOLBAR_HEIGHT - 24.0) / 2.0)
+            .child(close)
+            .child(minimize)
+            .child(maximize),
     )
 }
 
@@ -1141,4 +1357,139 @@ fn revert_banner(s: &UiState, k: &Kit) -> El {
         .key("revert-banner")
         .mx(16.0)
         .mt(8.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn triggers_window_drag(rt: &mut rune::Runtime<UiState>, x: f32, y: f32) -> bool {
+        let _ = rt.take_titlebar_action();
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        let first = rt.take_titlebar_action();
+        let second = if first.is_none() {
+            rt.pointer_move(x + 8.0, y);
+            rt.take_titlebar_action()
+        } else {
+            None
+        };
+        rt.pointer_up(x + 8.0, y);
+        let _ = rt.take_titlebar_action();
+        matches!(first.or(second), Some(rune::TitlebarAction::Drag))
+    }
+
+    #[test]
+    fn docked_panel_corners_round_outer_edges_when_outer_radius_is_set() {
+        let (radii, sides) =
+            docked_panel_corners_with_outer([false, true, false, false], 8.0, 12.0, 14.0);
+        assert_eq!(radii, [14.0, 12.0, 12.0, 14.0]);
+        assert_eq!(
+            trim_outer_borders(sides, [false, true, false, false], true),
+            [0.0, 1.0, 0.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn top_titlebar_exposes_window_drag_across_all_modes_and_collapsed_sidebar() {
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        crate::ui::test_state::home(&mut s);
+
+        let mut rt = rune::Runtime::new(
+            s,
+            |s: &UiState, cx: &mut Cx<UiState>| {
+                let k = Kit::neutral(s.dark);
+                let mut layer = Vec::new();
+                let root = view(s, cx, &k, &mut layer);
+                rune_kit::root(root, layer)
+            },
+            (1200.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+
+        let settle = |rt: &mut rune::Runtime<UiState>| {
+            rt.frame(0.0);
+            for _ in 0..8 {
+                rt.frame(0.1);
+            }
+        };
+
+        // 1. Sidebar open: sidebar titlebar drags, and main top strip drags across Home,
+        //    Settings, Tasks, Inbox, Mao, plugin Page, and single Session.
+        for mode in [
+            Mode::Home,
+            Mode::Settings,
+            Mode::Tasks,
+            Mode::Inbox,
+            Mode::Mao,
+            Mode::Session,
+        ] {
+            rt.state.active_plugin_page = None;
+            rt.state.go(mode);
+            settle(&mut rt);
+            let sidebar_w = rt.state.sidebar.shown_width();
+            assert!(
+                triggers_window_drag(&mut rt, sidebar_w - 56.0, 20.0),
+                "open sidebar titlebar should drag window in {mode:?}"
+            );
+            assert!(
+                triggers_window_drag(&mut rt, 760.0, 12.0),
+                "main top band should drag window in {mode:?}"
+            );
+        }
+
+        // Plugin page (Terminal in Page slot) with sidebar open and collapsed.
+        rt.state.active_plugin_page = Some("terminal".into());
+        settle(&mut rt);
+        assert!(
+            triggers_window_drag(&mut rt, 760.0, 18.0),
+            "plugin page header should drag window"
+        );
+
+        // 2. Sidebar collapsed: main top band still drags in Home, Settings, Tasks, Inbox,
+        //    Mao, plugin Page, and Split view (via the leading clearance drag band).
+        rt.state.sidebar.set_open(false);
+        for mode in [
+            Mode::Home,
+            Mode::Settings,
+            Mode::Tasks,
+            Mode::Inbox,
+            Mode::Mao,
+        ] {
+            rt.state.active_plugin_page = None;
+            rt.state.go(mode);
+            settle(&mut rt);
+            assert!(
+                triggers_window_drag(&mut rt, 760.0, 12.0),
+                "collapsed-sidebar main top band should drag window in {mode:?}"
+            );
+        }
+
+        rt.state.active_plugin_page = None;
+        rt.state.go(Mode::Session);
+        rt.state.tiles = vec![
+            crate::ui::Tile::session("s-a"),
+            crate::ui::Tile::session("s-b"),
+        ];
+        rt.state.tile_tree = crate::config::TileNode::Split {
+            across: true,
+            ratio: 0.5,
+            a: Box::new(crate::config::TileNode::Leaf(0)),
+            b: Box::new(crate::config::TileNode::Leaf(1)),
+        };
+        settle(&mut rt);
+        assert!(rt.state.in_split());
+        let clear_drag = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("tile-window-drag-clear-0"))
+            .expect("collapsed-sidebar split view must expose tile-window-drag-clear-0");
+        let drag_x = clear_drag.rect[0] + clear_drag.rect[2] - 8.0;
+        let drag_y = clear_drag.rect[1] + clear_drag.rect[3] * 0.5;
+        assert!(
+            triggers_window_drag(&mut rt, drag_x, drag_y),
+            "collapsed-sidebar split view clearance strip should drag window at ({drag_x}, {drag_y})"
+        );
+    }
 }

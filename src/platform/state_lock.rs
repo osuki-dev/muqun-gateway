@@ -86,6 +86,25 @@ pub struct StateLock {
     /// directory. See the type's documentation.
     #[allow(dead_code)]
     file: std::fs::File,
+    /// Windows only: the lock file's path, so the sidecar pid file is removed
+    /// when the lock is released.
+    #[cfg(windows)]
+    path: PathBuf,
+}
+
+#[cfg(windows)]
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(owner_file(&self.path));
+    }
+}
+
+/// Windows: `LockFileEx` is mandatory, so while the lock is held another
+/// process cannot read the pid stamped into the lock file. The holder also
+/// writes its pid to this sibling file, which is never locked.
+#[cfg(windows)]
+fn owner_file(lock_path: &Path) -> PathBuf {
+    lock_path.with_extension("owner")
 }
 
 impl StateLock {
@@ -94,14 +113,33 @@ impl StateLock {
     pub(crate) fn acquire_strict(state_dir: &Path) -> anyhow::Result<Self> {
         use std::os::fd::AsRawFd as _;
         std::fs::create_dir_all(state_dir)?;
-        let file = open_lock_file(&state_dir.join(LOCK_FILE))?;
+        let path = state_dir.join(LOCK_FILE);
+        let file = open_lock_file(&path)?;
         // SAFETY: file owns the descriptor until this guard is dropped.
         anyhow::ensure!(
             unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
             "another lifecycle command is in progress, or this filesystem cannot lock safely"
         );
-        record_holder(&file);
+        record_holder(&path, &file);
         Ok(Self { file })
+    }
+
+    /// Transactions must fail closed on filesystems without working locks.
+    #[cfg(not(unix))]
+    pub(crate) fn acquire_strict(state_dir: &Path) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(state_dir)?;
+        let path = state_dir.join(LOCK_FILE);
+        let file = open_lock_file(&path)?;
+        anyhow::ensure!(
+            file.try_lock().is_ok(),
+            "another lifecycle command is in progress, or this filesystem cannot lock safely"
+        );
+        record_holder(&path, &file);
+        Ok(Self {
+            file,
+            #[cfg(windows)]
+            path,
+        })
     }
 
     /// Take exclusive ownership of `state_dir`, or fail naming the holder.
@@ -130,6 +168,13 @@ impl StateLock {
 /// Only meaningful while the lock is actually held: after a holder dies its
 /// pid stays in the file, and the lock does not.
 pub fn holder_pid(path: &Path) -> Option<u32> {
+    #[cfg(windows)]
+    if let Some(pid) = std::fs::read_to_string(owner_file(path))
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+    {
+        return Some(pid);
+    }
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
@@ -174,9 +219,35 @@ pub fn running_owner(state_dir: &Path) -> anyhow::Result<Option<u32>> {
         .context("state directory is owned but its PID is unreadable")
 }
 
+/// Windows has no `flock`; the gateway's lock there is `LockFileEx` taken
+/// through std's file lock, which a shared std probe sees the same way: an
+/// exclusive holder makes `try_lock_shared` return `WouldBlock`.
 #[cfg(not(unix))]
-pub fn running_owner(_state_dir: &Path) -> anyhow::Result<Option<u32>> {
-    anyhow::bail!("gateway lifecycle is supported on macOS and Linux only")
+pub fn running_owner(state_dir: &Path) -> anyhow::Result<Option<u32>> {
+    let path = state_dir.join(LOCK_FILE);
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    match file.try_lock_shared() {
+        Ok(()) => Ok(None),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let contents = std::fs::read_to_string(owner_file(&path))
+                .context("state directory is owned but its PID is unreadable")?;
+            if contents.is_empty() {
+                return Err(UnpublishedOwner.into());
+            }
+            contents
+                .trim()
+                .parse()
+                .map(Some)
+                .context("state directory is owned but its PID is unreadable")
+        }
+        Err(std::fs::TryLockError::Error(error)) => {
+            anyhow::bail!("cannot inspect state lock: {error}")
+        }
+    }
 }
 
 fn contended_message(state_dir: &Path, lock_path: &Path) -> String {
@@ -205,6 +276,7 @@ fn contended_message(state_dir: &Path, lock_path: &Path) -> String {
     };
     let how_to_find = match holder_pid(lock_path) {
         Some(pid) => format!("`ps -p {pid} -o pid,lstart,args`"),
+        None if cfg!(windows) => String::from("`tasklist /FI \"IMAGENAME eq muqun-gateway.exe\"`"),
         None => format!("`fuser {}`", lock_path.display()),
     };
     format!(
@@ -264,7 +336,7 @@ fn lock_exclusive(
     let error = loop {
         // SAFETY: `file` owns this descriptor for the whole call and outlives it.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            record_holder(&file);
+            record_holder(&path, &file);
             return Ok(StateLock { file });
         }
         let error = std::io::Error::last_os_error();
@@ -288,21 +360,57 @@ fn lock_exclusive(
     Ok(StateLock { file })
 }
 
+/// Windows has no `flock`; std's `try_lock` is `LockFileEx` over the whole
+/// file, which gives the same one-gateway-per-directory guarantee. That lock
+/// is mandatory rather than advisory, so another process cannot read the pid
+/// stamped into the file while it is held, and a refused start says so instead
+/// of naming the holder.
 #[cfg(not(unix))]
 fn lock_exclusive(
     file: std::fs::File,
-    _path: PathBuf,
-    _state_dir: &Path,
-    _attempts: u32,
+    path: PathBuf,
+    state_dir: &Path,
+    attempts: u32,
 ) -> anyhow::Result<StateLock> {
-    Ok(StateLock { file })
+    let mut attempt = 1;
+    loop {
+        match file.try_lock() {
+            Ok(()) => {
+                record_holder(&path, &file);
+                return Ok(StateLock {
+                    file,
+                    #[cfg(windows)]
+                    path,
+                });
+            }
+            Err(std::fs::TryLockError::WouldBlock) if attempt < attempts => {
+                attempt += 1;
+                std::thread::sleep(ACQUIRE_RETRY);
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                anyhow::bail!(contended_message(state_dir, &path))
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                tracing::warn!(
+                    "could not lock {} ({error}); this gateway cannot detect a second one \
+                     sharing its state directory",
+                    path.display()
+                );
+                return Ok(StateLock {
+                    file,
+                    #[cfg(windows)]
+                    path,
+                });
+            }
+        }
+    }
 }
 
 /// Stamp the holder's pid into the lock file so a refused start can name it.
 ///
 /// Written into the file that is already open and locked -- never by replacing
 /// the file, which would move the lock to a new inode.
-fn record_holder(file: &std::fs::File) {
+fn record_holder(path: &Path, file: &std::fs::File) {
     use std::io::{Seek as _, Write as _};
     let mut file = file;
     // Best effort: an unpublished PID prevents proving lifecycle ownership.
@@ -311,6 +419,10 @@ fn record_holder(file: &std::fs::File) {
     let _ = file.rewind();
     let _ = file.write_all(format!("{}\n", std::process::id()).as_bytes());
     let _ = file.flush();
+    #[cfg(windows)]
+    let _ = std::fs::write(owner_file(path), format!("{}\n", std::process::id()));
+    #[cfg(not(windows))]
+    let _ = path;
 }
 
 /// How long a test waits for a released directory to become acquirable.
@@ -471,6 +583,7 @@ mod tests {
     /// A refusal that does not say who is holding the directory leaves the
     /// owner with an unstartable gateway and nothing to act on.
     #[test]
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     fn a_refused_start_names_the_process_holding_the_directory() {
         let dir = scratch_dir("names-holder");
         let _held = acquire_within(&dir, RELEASE_VISIBLE_WITHIN).unwrap();

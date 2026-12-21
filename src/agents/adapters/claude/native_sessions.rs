@@ -684,6 +684,7 @@ mod tests {
         assert!(!project_dir_matches(&format!("{cut}x-1x9z"), &long));
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[test]
     fn automated_runs_are_hidden_unless_the_gateway_created_them() {
         let root = Scratch(
@@ -802,6 +803,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[test]
     fn listing_reads_title_and_workspace_and_skips_blob_records() {
         let root = Scratch(

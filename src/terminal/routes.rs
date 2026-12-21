@@ -3603,6 +3603,7 @@ mod tests {
     /// serve, because it takes its root from the same place: the pane cwds
     /// Herdr reports, filtered by the same "this is not the whole machine"
     /// rule. A pane id that is not in that list has no root to search.
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[test]
     fn file_search_takes_its_root_from_the_panes_the_session_actually_has() {
         let roots = pane_list_roots(

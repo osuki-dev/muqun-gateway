@@ -4,14 +4,18 @@
 #[cfg(target_os = "linux")]
 use std::sync::Weak;
 use std::{
-    io::{self, Write},
+    io,
     path::PathBuf,
-    process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    process::{Child, Command},
+    sync::Arc,
     time::{Duration, Instant},
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::{io::Write, process::Stdio, sync::Mutex};
 
-use serde_json::{json, Value};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use serde_json::json;
+use serde_json::Value;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_EDGE: u32 = 8192;
@@ -32,6 +36,7 @@ unsafe extern "C" {
     fn CFRelease(cf: *const std::ffi::c_void);
 }
 
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub(crate) enum HelperEvent {
     Metadata(Vec<u8>),
     Frame {
@@ -188,7 +193,7 @@ fn preferred_render_node() -> Option<String> {
     })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn preferred_render_node() -> Option<String> {
     None
 }

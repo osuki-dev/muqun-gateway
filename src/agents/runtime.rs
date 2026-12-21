@@ -2661,10 +2661,13 @@ fn resolve_binary_in(
 
     let path_var = path_var
         .ok_or_else(|| anyhow::anyhow!("PATH is not set, so `{name}` cannot be resolved"))?;
+    let candidates = crate::agents::tasks::path_candidates(name);
     for dir in std::env::split_paths(path_var) {
-        let candidate = dir.join(name);
-        if is_executable(&candidate) {
-            return Ok(absolute(candidate));
+        for candidate_name in &candidates {
+            let candidate = dir.join(candidate_name);
+            if is_executable(&candidate) {
+                return Ok(absolute(candidate));
+            }
         }
     }
     anyhow::bail!(
@@ -2706,15 +2709,18 @@ fn installation_status_in(
         return AgentInstallation::Unknown;
     };
     let mut ambiguous = false;
+    let candidates = crate::agents::tasks::path_candidates(name);
     for directory in std::env::split_paths(path_var) {
-        let candidate = directory.join(name);
-        match std::fs::metadata(&candidate) {
-            Ok(metadata) if metadata_is_executable(&metadata) => {
-                return AgentInstallation::Installed;
+        for candidate_name in &candidates {
+            let candidate = directory.join(candidate_name);
+            match std::fs::metadata(&candidate) {
+                Ok(metadata) if metadata_is_executable(&metadata) => {
+                    return AgentInstallation::Installed;
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => ambiguous = true,
             }
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => ambiguous = true,
         }
     }
     if ambiguous {
@@ -2754,7 +2760,22 @@ fn external_endpoint_configured_with(
 }
 
 fn absolute(path: std::path::PathBuf) -> std::path::PathBuf {
-    std::fs::canonicalize(&path).unwrap_or(path)
+    let path = std::fs::canonicalize(&path).unwrap_or(path);
+    #[cfg(windows)]
+    {
+        // `canonicalize` returns a verbatim `\\?\C:\…` path; ordinary
+        // spelling keeps logs and child command lines clean (a path with
+        // another prefix, like `\\?\UNC\`, is left as it is).
+        if let Some(text) = path.to_str() {
+            if let Some(rest) = text.strip_prefix(r"\\?\") {
+                let bytes = rest.as_bytes();
+                if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                    return std::path::PathBuf::from(rest);
+                }
+            }
+        }
+    }
+    path
 }
 
 #[cfg(unix)]
@@ -4065,7 +4086,7 @@ mod tests {
         assert_eq!(
             resolve_binary_in(Some(configured.to_str().unwrap()), Some(&path_var))
                 .expect("configured"),
-            std::fs::canonicalize(&configured).unwrap()
+            absolute(configured.clone())
         );
 
         // A configured path that is not there names itself rather than
@@ -4078,12 +4099,12 @@ mod tests {
         // Absent, it is `opencode` on PATH -- and the answer is the file.
         assert_eq!(
             resolve_binary_in(None, Some(&path_var)).expect("found on PATH"),
-            std::fs::canonicalize(&on_path).unwrap()
+            absolute(on_path.clone())
         );
         // A bare name is looked up the same way.
         assert_eq!(
             resolve_binary_in(Some("opencode"), Some(&path_var)).expect("bare name"),
-            std::fs::canonicalize(&on_path).unwrap()
+            absolute(on_path.clone())
         );
 
         // Nothing named `opencode` anywhere on PATH: an error that says how to

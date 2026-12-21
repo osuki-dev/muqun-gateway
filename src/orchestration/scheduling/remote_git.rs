@@ -24,10 +24,13 @@
 //! to the object store, unreferenced.
 #![allow(dead_code)]
 
+#[cfg(unix)]
 use std::process::Stdio;
+#[cfg(unix)]
 use std::time::Duration;
 
 use futures::future::BoxFuture;
+#[cfg(unix)]
 use tokio::io::AsyncReadExt;
 
 use super::{ChangedPath, CHANGE_SCAN_MAX_BYTES};
@@ -46,8 +49,10 @@ pub(crate) struct ShellOut {
 pub(crate) struct LocalShell;
 
 /// The most stdout [`LocalShell`] keeps; it keeps the last bytes, like a peer's tail.
+#[cfg(unix)]
 const LOCAL_TAIL_BYTES: usize = 16 * 1024 * 1024;
 /// How long [`LocalShell`] lets a script run before it is killed.
+#[cfg(unix)]
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(120);
 
 impl ShellHost for LocalShell {
@@ -57,6 +62,7 @@ impl ShellHost for LocalShell {
 }
 
 /// `sh -c <script>` in `cwd` with `env` added to the inherited environment.
+#[cfg(unix)]
 async fn run_local(cwd: &str, script: &str, env: &[(String, String)]) -> anyhow::Result<ShellOut> {
     let mut child = tokio::process::Command::new("sh")
         .arg("-c")
@@ -108,6 +114,16 @@ async fn run_local(cwd: &str, script: &str, env: &[(String, String)]) -> anyhow:
         let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
     }
     Err(anyhow::anyhow!("shell script timed out"))
+}
+
+/// Windows has no POSIX `sh` to run the fixed scripts with.
+#[cfg(not(unix))]
+async fn run_local(
+    _cwd: &str,
+    _script: &str,
+    _env: &[(String, String)],
+) -> anyhow::Result<ShellOut> {
+    anyhow::bail!("local git change checks require a POSIX shell, which is unavailable here")
 }
 
 /// Fixed start of every script: stderr dropped (a host that merges it into stdout
@@ -498,7 +514,7 @@ pub(crate) async fn snapshot(h: &dyn ShellHost, cwd: &str) -> anyhow::Result<Str
     Ok(id.to_owned())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;

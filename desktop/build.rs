@@ -14,10 +14,93 @@ fn main() {
         if ci { "1" } else { "0" }
     );
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    // Windows gives a thread 1 MB of stack by default. Rune's window/GPU
+    // startup runs deeper in unoptimised debug builds than fits there; reserve
+    // 8 MB for the main thread, matching Linux and macOS.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+    }
+    embed_windows_icon(&out_dir).expect("embed Windows icon");
     let locales_dir = Path::new("locales");
     rune_i18n::codegen::generate(locales_dir, &out_dir).expect("generate rune-i18n catalogs");
     generate_glyph_catalog(Path::new("assets/glyphs"), &out_dir)
         .expect("generate SVG glyph catalog");
+}
+
+/// Embed `assets/icons/app-icon.ico` as the executable's icon resource, so
+/// Explorer's taskbar button, Alt-Tab and shortcuts show the app mark instead
+/// of Windows' generic application icon.
+fn embed_windows_icon(out_dir: &Path) -> std::io::Result<()> {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return Ok(());
+    }
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let ico = manifest_dir.join("assets/icons/app-icon.ico");
+    println!("cargo:rerun-if-changed={}", ico.display());
+    let Some(rc) = find_rc() else {
+        println!("cargo:warning=rc.exe not found; muqun-desktop.exe has no embedded icon");
+        return Ok(());
+    };
+    let rc_path = out_dir.join("app-icon.rc");
+    let res_path = out_dir.join("app-icon.res");
+    let ico_escaped = ico.to_string_lossy().replace('\\', "\\\\");
+    fs::write(&rc_path, format!("1 ICON \"{ico_escaped}\"\n"))?;
+    let status = std::process::Command::new(&rc)
+        .arg("/nologo")
+        .arg("/fo")
+        .arg(&res_path)
+        .arg(&rc_path)
+        .status()?;
+    if !status.success() {
+        println!("cargo:warning=rc.exe failed to compile the icon resource");
+        return Ok(());
+    }
+    println!("cargo:rustc-link-arg-bins={}", res_path.display());
+    Ok(())
+}
+
+/// `rc.exe` from `RC`, `PATH`, or the newest Windows SDK under
+/// `%ProgramFiles(x86)%\Windows Kits\10\bin`.
+fn find_rc() -> Option<PathBuf> {
+    if let Ok(rc) = std::env::var("RC") {
+        let path = PathBuf::from(rc);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join("rc.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let kits = std::env::var("ProgramFiles(x86)")
+        .ok()
+        .map(|p| PathBuf::from(p).join("Windows Kits").join("10").join("bin"))
+        .unwrap_or_else(|| {
+            PathBuf::from(r"C:\Program Files (x86)")
+                .join("Windows Kits")
+                .join("10")
+                .join("bin")
+        });
+    let mut versions: Vec<PathBuf> = fs::read_dir(kits)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    versions.sort();
+    for dir in versions.into_iter().rev() {
+        for arch in ["x64", "x86"] {
+            let candidate = dir.join(arch).join("rc.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 fn generate_glyph_catalog(glyphs_dir: &Path, out_dir: &Path) -> std::io::Result<()> {

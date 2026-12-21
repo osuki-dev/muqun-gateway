@@ -855,6 +855,7 @@ mod tests {
         assert_eq!(closed[0]["params"]["tab_id"], "w1:t9");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_real_command_without_a_final_newline_completes_with_exact_output() {
         let command = "printf no-newline";

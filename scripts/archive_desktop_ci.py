@@ -25,6 +25,10 @@ def archive(store, directory, run_id, attempt, commit, signed):
     groups = [(linux, "linux-x86_64", "muqun-desktop-linux-x86_64.tar.gz",
                ["muqun-desktop", "muqun-wry-embedded"]),
               (mac, "macos-arm64", mac_zip, ["muqun-desktop"])]
+    windows = directory / "muqun-desktop-Windows"
+    if windows.exists():
+        groups.append((windows, "windows-x86_64", "muqun-desktop-windows-x86_64.zip",
+                       ["muqun-desktop.exe"]))
     if signed:
         groups.append((directory / "desktop-preview-signed-macos", "macos-arm64", mac_zip, []))
 

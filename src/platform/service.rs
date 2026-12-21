@@ -26,6 +26,10 @@
 //! is the one step a hardened host may refuse, and refusing it costs autostart
 //! on a headless box, not the install.
 
+// The launchd/systemd implementations stay compiled on every platform for the
+// unit-file tests; on Windows the Task Scheduler module below is the live one.
+#![cfg_attr(target_os = "windows", allow(dead_code, unused_imports))]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 
@@ -82,49 +86,70 @@ pub struct ServicePaths {
 }
 
 pub fn install(paths: &ServicePaths) -> Result<()> {
-    // Validate before creating directories or replacing an existing unit.
-    let contents = unit_contents(paths)?;
-    let unit = unit_path()?;
-    if let Some(parent) = unit.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
+    #[cfg(target_os = "windows")]
+    {
+        windows::install(paths)
     }
-    std::fs::write(&unit, contents)
-        .with_context(|| format!("failed to write {}", unit.display()))?;
-    enable(&unit, paths)?;
-    println!("service installed: {}", unit.display());
-    Ok(())
+    #[cfg(not(target_os = "windows"))]
+    {
+        // Validate before creating directories or replacing an existing unit.
+        let contents = unit_contents(paths)?;
+        let unit = unit_path()?;
+        if let Some(parent) = unit.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+        std::fs::write(&unit, contents)
+            .with_context(|| format!("failed to write {}", unit.display()))?;
+        enable(&unit, paths)?;
+        println!("service installed: {}", unit.display());
+        Ok(())
+    }
 }
 
 pub fn uninstall() -> Result<()> {
-    let unit = unit_path()?;
-    disable(&unit)?;
-    if unit.exists() {
-        std::fs::remove_file(&unit)
-            .with_context(|| format!("failed to remove {}", unit.display()))?;
-        println!("service removed: {}", unit.display());
-    } else {
-        println!("no service was installed");
+    #[cfg(target_os = "windows")]
+    {
+        windows::uninstall()
     }
-    #[cfg(not(target_os = "macos"))]
-    run_quiet("systemctl", &["--user", "daemon-reload"]);
-    // The domain a stop found the LaunchAgent in belongs to that install.
-    if let Ok(state) = crate::state_dir() {
-        let _ = std::fs::remove_file(state.join("launchd-domain"));
+    #[cfg(not(target_os = "windows"))]
+    {
+        let unit = unit_path()?;
+        disable(&unit)?;
+        if unit.exists() {
+            std::fs::remove_file(&unit)
+                .with_context(|| format!("failed to remove {}", unit.display()))?;
+            println!("service removed: {}", unit.display());
+        } else {
+            println!("no service was installed");
+        }
+        #[cfg(not(target_os = "macos"))]
+        run_quiet("systemctl", &["--user", "daemon-reload"]);
+        // The domain a stop found the LaunchAgent in belongs to that install.
+        if let Ok(state) = crate::state_dir() {
+            let _ = std::fs::remove_file(state.join("launchd-domain"));
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 pub fn state() -> Result<ServiceState> {
-    let unit = unit_path()?;
-    if !unit.exists() {
-        return Ok(ServiceState::NotInstalled);
+    #[cfg(target_os = "windows")]
+    {
+        windows::state()
     }
-    let loaded = loaded();
-    let registered = cfg!(target_os = "macos")
-        && !loaded
-        && std::fs::read_to_string(&unit).is_ok_and(|plist| registers_at_login(&plist));
-    Ok(ServiceState::classify(true, loaded, registered))
+    #[cfg(not(target_os = "windows"))]
+    {
+        let unit = unit_path()?;
+        if !unit.exists() {
+            return Ok(ServiceState::NotInstalled);
+        }
+        let loaded = loaded();
+        let registered = cfg!(target_os = "macos")
+            && !loaded
+            && std::fs::read_to_string(&unit).is_ok_and(|plist| registers_at_login(&plist));
+        Ok(ServiceState::classify(true, loaded, registered))
+    }
 }
 
 /// A plist for this label that launchd loads -- and so starts -- at login.
@@ -138,19 +163,26 @@ fn registers_at_login(plist: &str) -> bool {
 /// Linux checks the reloaded effective unit, not just its base file. Older units
 /// without directory pins also require inspecting the inherited manager environment.
 pub fn ensure_current_install(paths: &ServicePaths) -> Result<()> {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_os = "windows")]
     {
-        let contents = std::fs::read_to_string(unit_path()?)?;
-        validate_install_unit(&contents, paths)?;
-        // The file is what loads at the next login; what launchd runs now is
-        // whatever it loaded, which an edited plist does not change.
-        if let Some(print) = super::launchd::Launchctl::system()?.print() {
-            validate_loaded_program(&print, &paths.exe)?;
-        }
-        Ok(())
+        windows::ensure_current_install(paths)
     }
-    #[cfg(not(target_os = "macos"))]
-    ensure_effective_unit(&format!("{SERVICE_LABEL}.service"), paths)
+    #[cfg(not(target_os = "windows"))]
+    {
+        #[cfg(target_os = "macos")]
+        {
+            let contents = std::fs::read_to_string(unit_path()?)?;
+            validate_install_unit(&contents, paths)?;
+            // The file is what loads at the next login; what launchd runs now is
+            // whatever it loaded, which an edited plist does not change.
+            if let Some(print) = super::launchd::Launchctl::system()?.print() {
+                validate_loaded_program(&print, &paths.exe)?;
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        ensure_effective_unit(&format!("{SERVICE_LABEL}.service"), paths)
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -228,7 +260,7 @@ fn validate_launch_agent_program(contents: &str, exe: &Path) -> Result<()> {
 
 /// What launchd has loaded must be this binary too. `launchctl print` names
 /// the job's executable on its own top-level `program = ` line.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn validate_loaded_program(print: &str, exe: &Path) -> Result<()> {
     let program = print
         .lines()
@@ -846,12 +878,17 @@ impl ServiceAction {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 pub fn control(action: ServiceAction) -> Result<()> {
     checked_command(
         "systemctl",
         &["--user", action.verb(), &format!("{SERVICE_LABEL}.service")],
     )
+}
+
+#[cfg(target_os = "windows")]
+pub fn control(action: ServiceAction) -> Result<()> {
+    windows::control(action)
 }
 
 /// Every macOS transition shares `launchd`'s retrying bootstrap; see there.
@@ -881,14 +918,21 @@ pub fn checked_command(program: &str, args: &[&str]) -> Result<()> {
 }
 
 pub fn unit_path() -> Result<PathBuf> {
-    let home = dirs::home_dir().context("failed to locate the home directory")?;
-    Ok(if cfg!(target_os = "macos") {
-        home.join("Library/LaunchAgents")
-            .join(format!("{SERVICE_LABEL}.plist"))
-    } else {
-        home.join(".config/systemd/user")
-            .join(format!("{SERVICE_LABEL}.service"))
-    })
+    #[cfg(target_os = "windows")]
+    {
+        Ok(PathBuf::from(format!(r"Task Scheduler:\{SERVICE_LABEL}")))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let home = dirs::home_dir().context("failed to locate the home directory")?;
+        Ok(if cfg!(target_os = "macos") {
+            home.join("Library/LaunchAgents")
+                .join(format!("{SERVICE_LABEL}.plist"))
+        } else {
+            home.join(".config/systemd/user")
+                .join(format!("{SERVICE_LABEL}.service"))
+        })
+    }
 }
 
 // ---------------------------------------------------------------- unit files
@@ -1025,7 +1069,7 @@ fn systemd_unit(paths: &ServicePaths) -> Result<String> {
     Ok(format!(
         "[Unit]\n\
          Description=Muqun Gateway\n\
-         Documentation=https://github.com/osuki-dev/muqun-gateway\n\
+         Documentation=https://github.com/osuki-dev/muqun-desktop\n\
          After=default.target\n\
          \n\
          [Service]\n\
@@ -1165,6 +1209,290 @@ fn run_quiet(program: &str, args: &[&str]) -> bool {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
+}
+
+/// The Windows user service: one Task Scheduler task for this user, run at
+/// logon with limited privileges (`InteractiveToken`, `LeastPrivilege`), so
+/// no administrator password is needed and the gateway sees the user's own
+/// profile and credentials. `schtasks` is the only interface it needs.
+#[cfg(target_os = "windows")]
+mod windows {
+    use super::{ServiceAction, ServicePaths, ServiceState, SERVICE_LABEL};
+    use anyhow::{Context as _, Result};
+    use std::process::{Command as ProcessCommand, Stdio};
+
+    fn xml_escape(value: &str) -> String {
+        value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    }
+
+    fn system_conhost() -> String {
+        let root = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        let candidate = root.join(r"System32\conhost.exe");
+        if candidate.is_file() {
+            candidate.to_string_lossy().into_owned()
+        } else {
+            String::from(r"C:\Windows\System32\conhost.exe")
+        }
+    }
+
+    fn strip_verbatim(raw: &str) -> &str {
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            if rest.as_bytes().get(1) == Some(&b':') {
+                return rest;
+            }
+        }
+        raw
+    }
+
+    fn no_window(cmd: &mut ProcessCommand) -> &mut ProcessCommand {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW)
+    }
+
+    fn current_user() -> Result<String> {
+        // `whoami` names the account the task manager resolves; `USERDOMAIN`
+        // is `WORKGROUP` on a workgroup machine, which Task Scheduler refuses.
+        let mut cmd = ProcessCommand::new("whoami");
+        no_window(&mut cmd).stdin(Stdio::null());
+        let output = cmd.output().context("failed to run whoami")?;
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if output.status.success() && !text.is_empty() {
+            return Ok(text);
+        }
+        let domain = std::env::var("USERDOMAIN").context("USERDOMAIN is not set")?;
+        let name = std::env::var("USERNAME").context("USERNAME is not set")?;
+        Ok(format!("{domain}\\{name}"))
+    }
+
+    fn task_xml(paths: &ServicePaths) -> Result<String> {
+        let user = xml_escape(&current_user()?);
+        // Launch `muqun-gateway.exe` under `conhost.exe --headless` (a native
+        // `WINDOWS_GUI` subsystem binary): Task Scheduler creates zero visible
+        // console window at logon or on `schtasks /Run`, while `muqun-gateway`
+        // and every CLI child it spawns (`git`, agents) share the headless
+        // pseudo-console without ever flashing console windows on the desktop.
+        let conhost = xml_escape(&system_conhost());
+        let exe_raw = paths.exe.to_string_lossy();
+        let exe_clean = strip_verbatim(&exe_raw);
+        let cfg_raw = paths.config.to_string_lossy();
+        let cfg_clean = strip_verbatim(&cfg_raw);
+        let args = xml_escape(&format!(
+            "--headless \"{exe_clean}\" run --config \"{cfg_clean}\""
+        ));
+        Ok(format!(
+            r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Muqun Gateway, running as this user at logon.</Description>
+    <URI>\{label}</URI>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{user}</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>true</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>3</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{conhost}</Command>
+      <Arguments>{args}</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#,
+            label = SERVICE_LABEL,
+        ))
+    }
+
+    fn write_task_file(xml: &str) -> Result<std::path::PathBuf> {
+        let path = std::env::temp_dir().join(format!("{SERVICE_LABEL}-task.xml"));
+        let mut bytes = Vec::with_capacity(xml.len() * 2 + 2);
+        bytes.extend_from_slice(&[0xFF, 0xFE]);
+        for unit in xml.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&path, bytes)?;
+        Ok(path)
+    }
+
+    fn schtasks(args: &[&str]) -> Result<std::process::Output> {
+        let mut cmd = ProcessCommand::new("schtasks");
+        no_window(&mut cmd).args(args).stdin(Stdio::null());
+        cmd.output().context("failed to run schtasks")
+    }
+
+    fn query_xml() -> Option<String> {
+        let output = schtasks(&["/Query", "/TN", SERVICE_LABEL, "/XML"]).ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    fn gateway_running() -> bool {
+        crate::state_dir().ok().is_some_and(|state| {
+            matches!(
+                crate::platform::state_lock::running_owner(&state),
+                Ok(Some(_))
+            )
+        })
+    }
+
+    pub(super) fn install(paths: &ServicePaths) -> Result<()> {
+        let xml = task_xml(paths)?;
+        let file = write_task_file(&xml)?;
+        let file_arg = file.to_string_lossy().into_owned();
+        let output = schtasks(&["/Create", "/TN", SERVICE_LABEL, "/XML", &file_arg, "/F"])?;
+        let _ = std::fs::remove_file(&file);
+        anyhow::ensure!(
+            output.status.success(),
+            "schtasks /Create failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        let output = schtasks(&["/Run", "/TN", SERVICE_LABEL])?;
+        anyhow::ensure!(
+            output.status.success(),
+            "schtasks /Run failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        println!("service installed: Task Scheduler task \\{SERVICE_LABEL}");
+        Ok(())
+    }
+
+    pub(super) fn uninstall() -> Result<()> {
+        if query_xml().is_none() {
+            println!("no service was installed");
+            return Ok(());
+        }
+        let _ = schtasks(&["/End", "/TN", SERVICE_LABEL]);
+        stop_running_owner_if_alive();
+        let output = schtasks(&["/Delete", "/TN", SERVICE_LABEL, "/F"])?;
+        anyhow::ensure!(
+            output.status.success(),
+            "schtasks /Delete failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        println!("service removed: Task Scheduler task \\{SERVICE_LABEL}");
+        Ok(())
+    }
+
+    pub(super) fn state() -> Result<ServiceState> {
+        if query_xml().is_none() {
+            return Ok(ServiceState::NotInstalled);
+        }
+        // A registered task whose gateway holds the state lock is running;
+        // the task status text itself is localized, so it is not parsed.
+        if gateway_running() {
+            Ok(ServiceState::Installed)
+        } else {
+            Ok(ServiceState::Stopped)
+        }
+    }
+
+    pub(super) fn ensure_current_install(paths: &ServicePaths) -> Result<()> {
+        let xml = query_xml().context("cannot read the installed service task")?;
+        let exe_raw = paths.exe.to_string_lossy();
+        let exe = strip_verbatim(&exe_raw).to_ascii_lowercase();
+        let cfg_raw = paths.config.to_string_lossy();
+        let cfg = strip_verbatim(&cfg_raw).to_ascii_lowercase();
+        let xml_norm = xml.replace(r"\\?\", "").to_ascii_lowercase();
+        anyhow::ensure!(
+            xml_norm.contains(&exe) || xml_norm.contains(&cfg),
+            "the installed service uses a different configuration; reinstall it with `muqun-gateway service install`"
+        );
+        Ok(())
+    }
+
+    fn stop_running_owner_if_alive() {
+        let short_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < short_deadline && gateway_running() {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if let Ok(state) = crate::state_dir() {
+            if let Ok(Some(pid)) = crate::platform::state_lock::running_owner(&state) {
+                let _ = crate::stop_pid(pid);
+            }
+        }
+        wait_stopped();
+    }
+
+    fn wait_stopped() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < deadline && gateway_running() {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
+    pub(super) fn control(action: ServiceAction) -> Result<()> {
+        match action {
+            ServiceAction::Start => {
+                let output = schtasks(&["/Run", "/TN", SERVICE_LABEL])?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "schtasks /Run failed ({}): {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            ServiceAction::Stop => {
+                let _ = schtasks(&["/End", "/TN", SERVICE_LABEL]);
+                stop_running_owner_if_alive();
+            }
+            ServiceAction::Restart => {
+                let _ = schtasks(&["/End", "/TN", SERVICE_LABEL]);
+                stop_running_owner_if_alive();
+                let output = schtasks(&["/Run", "/TN", SERVICE_LABEL])?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "schtasks /Run failed ({}): {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1365,6 +1693,7 @@ mod tests {
 
     #[cfg(not(target_os = "macos"))]
     #[test]
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     fn effective_systemd_identity_uses_exact_arguments_and_environment() {
         let fixture = paths();
         let exe = fixture.exe.to_str().unwrap();
@@ -1642,14 +1971,23 @@ mod tests {
     #[test]
     fn the_unit_lives_under_the_users_own_home() {
         // The claim the installer makes to the reader -- nothing system-wide,
-        // no administrator password -- is only true if this stays inside $HOME.
+        // no administrator password -- is only true if this stays inside $HOME
+        // on Unix or in the user's own Task Scheduler entry on Windows.
         let unit = unit_path().expect("home directory");
-        let home = dirs::home_dir().expect("home directory");
-        assert!(
-            unit.starts_with(&home),
-            "{} escaped {}",
-            unit.display(),
-            home.display()
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            unit,
+            PathBuf::from(format!(r"Task Scheduler:\{SERVICE_LABEL}"))
         );
+        #[cfg(not(target_os = "windows"))]
+        {
+            let home = dirs::home_dir().expect("home directory");
+            assert!(
+                unit.starts_with(&home),
+                "{} escaped {}",
+                unit.display(),
+                home.display()
+            );
+        }
     }
 }

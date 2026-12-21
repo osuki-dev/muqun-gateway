@@ -1,5 +1,8 @@
 //! herdr-core's framed mode: `[channel u32 LE][kind u8][len u32 LE][payload]`
 //! after `hello { framed: true }`.
+//!
+//! Used only by the Unix attach path; unused off Unix.
+#![cfg_attr(not(unix), allow(dead_code))]
 
 use std::io;
 

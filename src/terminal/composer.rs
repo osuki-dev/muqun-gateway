@@ -1103,7 +1103,7 @@ pub fn search_files_page(root: &Path, query: &str, offset: usize, limit: usize) 
             let Ok(relative) = path.strip_prefix(root) else {
                 continue;
             };
-            let relative = relative.to_string_lossy().to_string();
+            let relative = crate::platform::git::slash_path(relative);
             let Some(score) = score(&relative, &name, &needle) else {
                 continue;
             };
@@ -1496,6 +1496,7 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn discovery_never_leaves_the_workspace_root() {
         let root = workspace("fence");
@@ -1740,6 +1741,7 @@ mod tests {
         std::fs::remove_dir_all(&home).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_skill_linked_out_of_its_fence_is_skipped() {
         let home = workspace("skills-fence");
@@ -1850,6 +1852,7 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn search_never_leaves_the_workspace_root() {
         let root = workspace("search-fence");

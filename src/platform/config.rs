@@ -810,6 +810,7 @@ mod tests {
         assert_eq!(session.id, "old-tmux-7f1", "the id a client remembered");
         assert_eq!(session.backend, BackendKind::HerdrCore);
         assert_eq!(session.socket_path, "", "the gateway-managed socket");
+        #[cfg(unix)]
         assert!(crate::terminal::kept::session(&config).is_some());
 
         let written = serde_json::to_value(&config).unwrap();

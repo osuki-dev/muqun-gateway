@@ -611,26 +611,36 @@ fn run_version_probe(binary_path: &Path, timeout: Duration) -> Result<String> {
         .stderr(Stdio::piped());
 
     // Handle transient ETXTBSY on Linux when a freshly written binary is executed immediately.
-    let spawn_deadline = Instant::now() + Duration::from_millis(500);
-    let mut child = loop {
-        match command.spawn() {
-            Ok(child) => break child,
-            #[cfg(unix)]
-            Err(err)
-                if err.raw_os_error() == Some(libc::ETXTBSY) && Instant::now() < spawn_deadline =>
-            {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(err) => {
-                return Err(err).with_context(|| {
-                    format!(
-                        "failed to spawn `{}` for version probe",
-                        binary_path.display()
-                    )
-                });
+    #[cfg(unix)]
+    let mut child = {
+        let spawn_deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            match command.spawn() {
+                Ok(child) => break child,
+                Err(err)
+                    if err.raw_os_error() == Some(libc::ETXTBSY)
+                        && Instant::now() < spawn_deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "failed to spawn `{}` for version probe",
+                            binary_path.display()
+                        )
+                    });
+                }
             }
         }
     };
+    #[cfg(not(unix))]
+    let mut child = command.spawn().with_context(|| {
+        format!(
+            "failed to spawn `{}` for version probe",
+            binary_path.display()
+        )
+    })?;
 
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -740,10 +750,7 @@ pub fn is_native_binary_header(bytes: &[u8]) -> bool {
         }
     }
     // Windows PE/COFF MZ header
-    if bytes.len() >= 2 && bytes[..2] == *b"MZ" {
-        return true;
-    }
-    false
+    bytes.len() >= 2 && bytes[..2] == *b"MZ"
 }
 
 /// Verify that `path` starts with a native binary executable header (ELF, Mach-O, or PE).
@@ -1302,17 +1309,14 @@ fn is_executable(candidate: &Path) -> bool {
     let Ok(metadata) = fs::metadata(candidate) else {
         return false;
     };
-    if !metadata.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        metadata.permissions().mode() & 0o111 != 0
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        metadata.is_file()
     }
 }
 
@@ -1353,6 +1357,7 @@ mod tests {
         set_executable_permissions(path).unwrap();
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[test]
     fn discovery_priority_prefers_configured_then_system_then_managed() {
         let temp = TempDir::new("priority");
@@ -1414,6 +1419,7 @@ mod tests {
         assert_eq!(fallback.source, Some(RuntimeSource::System(system_bin)));
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[test]
     fn version_probing_extracts_clean_version_and_rejects_failures() {
         let temp = TempDir::new("version-probe");
@@ -1431,6 +1437,7 @@ mod tests {
         assert_eq!(probe_version(&empty_script), None);
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[tokio::test]
     async fn slow_first_start_is_verified_before_activation_and_quick_probes_stay_bounded() {
         let temp = TempDir::new("slow-runtime");
@@ -1488,6 +1495,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[test]
     fn atomic_staging_and_activation_switches_current_and_cleans_up() {
         let temp = TempDir::new("staging");
@@ -1571,6 +1579,7 @@ mod tests {
         assert_eq!(still_v2.version.as_deref(), Some("1.2.5"));
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[tokio::test]
     async fn install_managed_supports_local_tar_gz_archive_via_override_url() {
         let temp = TempDir::new("archive-install");
@@ -1657,6 +1666,7 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  bun-linux-x64.
         assert!(parse_shasums256(conflicting, "bun-linux-x64.zip").is_err());
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[test]
     fn default_release_uses_latest_url_and_override_respects_explicit_sha256() {
         let (url, sha, has_override) = RuntimeKind::Bun

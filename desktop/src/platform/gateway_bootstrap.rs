@@ -56,7 +56,7 @@ pub enum Remedy {
 
 /// Where the Gateway's own install instructions are (the crate's
 /// `repository`; its README starts with `curl -fsSL https://muqun.dev/gateway.sh | sh`).
-pub const INSTRUCTIONS_URL: &str = "https://github.com/osuki-dev/muqun-gateway";
+pub const INSTRUCTIONS_URL: &str = "https://github.com/osuki-dev/muqun-desktop";
 
 impl Status {
     pub fn message(&self) -> &'static str {
@@ -84,10 +84,19 @@ impl Status {
                  continue; Desktop connects as soon as it answers."
             }
             Self::Missing(Remedy::Instructions) => {
-                "Desktop runs your agents and terminals in Muqun Gateway, which is not running on \
-                 this computer. Install it with `curl -fsSL https://muqun.dev/gateway.sh | sh`, or \
-                 start an installed one with `muqun-gateway start`. Desktop connects as soon as it \
-                 answers."
+                #[cfg(target_os = "windows")]
+                {
+                    "Desktop runs your agents and terminals in Muqun Gateway, which is not running \
+                     on this computer. Install it with `powershell -c \"irm https://muqun.dev/gateway.ps1 | iex\"`, \
+                     or start an installed one with `muqun-gateway start`. Desktop connects as soon as it answers."
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    "Desktop runs your agents and terminals in Muqun Gateway, which is not running on \
+                     this computer. Install it with `curl -fsSL https://muqun.dev/gateway.sh | sh`, or \
+                     start an installed one with `muqun-gateway start`. Desktop connects as soon as it \
+                     answers."
+                }
             }
             Self::StartFailed => {
                 "Muqun Gateway did not start. Retry, or run `muqun-gateway start` in a terminal to \
@@ -118,22 +127,37 @@ pub fn status() -> Status {
 
 fn packaged_installer(executable: &Path) -> Option<PathBuf> {
     let prefix = executable.parent()?.parent()?;
-    [
-        prefix.join("Resources/installers/install-desktop.sh"),
-        prefix.join("share/muqun-desktop/installers/install-desktop.sh"),
-    ]
-    .into_iter()
-    .find(|path| path.is_file() && path.with_file_name("install.sh").is_file())
+    #[cfg(target_os = "windows")]
+    {
+        let ps1 = prefix.join("share/muqun-desktop/installers/install-desktop.ps1");
+        (ps1.is_file() && ps1.with_file_name("install.ps1").is_file()).then_some(ps1)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        [
+            prefix.join("Resources/installers/install-desktop.sh"),
+            prefix.join("share/muqun-desktop/installers/install-desktop.sh"),
+        ]
+        .into_iter()
+        .find(|path| path.is_file() && path.with_file_name("install.sh").is_file())
+    }
 }
 
 /// A development build installs with the repository's own installers, from
 /// the preview channel (`update::preferred_gateway_channel`). Only on the
 /// owner's explicit Install: first launch never installs on its own.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, unix))]
 fn source_installer() -> Option<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent()?;
     let script = root.join("install-desktop.sh");
     (script.is_file() && root.join("install.sh").is_file()).then_some(script)
+}
+
+#[cfg(all(debug_assertions, windows))]
+fn source_installer() -> Option<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent()?;
+    let script = root.join("install-desktop.ps1");
+    (script.is_file() && root.join("install.ps1").is_file()).then_some(script)
 }
 
 #[cfg(not(debug_assertions))]
@@ -270,9 +294,10 @@ fn installed_gateway() -> Option<PathBuf> {
 }
 
 fn installed_gateway_in(paths: &[PathBuf]) -> Option<PathBuf> {
+    let name = format!("muqun-gateway{}", std::env::consts::EXE_SUFFIX);
     paths
         .iter()
-        .map(|dir| dir.join("muqun-gateway"))
+        .map(|dir| dir.join(&name))
         .find(|path| path.is_file())
 }
 
@@ -319,13 +344,18 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
 /// `gateway start`, then `answers` until it does: `Existing`, else
 /// `StartFailed`.
 fn start_with(gateway: &Path, timeout: Duration, answers: impl Fn() -> bool) -> Status {
-    let Ok(mut child) = Command::new(gateway)
-        .arg("start")
+    let mut cmd = Command::new(gateway);
+    cmd.arg("start")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let Ok(mut child) = cmd.spawn() else {
         return Status::StartFailed;
     };
     let started = Instant::now();
@@ -356,11 +386,20 @@ fn start_with(gateway: &Path, timeout: Duration, answers: impl Fn() -> bool) -> 
 }
 
 pub(super) fn search_path() -> Vec<PathBuf> {
-    let mut paths: Vec<_> = std::env::var_os("PATH")
-        .map(|value| std::env::split_paths(&value).collect())
-        .unwrap_or_default();
+    let mut paths = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            paths.push(dir.to_path_buf());
+        }
+    }
+    if let Some(env_paths) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&env_paths));
+    }
     if let Some(home) = dirs::home_dir() {
         paths.push(home.join(".local/bin"));
+    }
+    if let Some(local_data) = dirs::data_local_dir() {
+        paths.push(local_data.join("Programs").join("muqun-gateway"));
     }
     paths.extend([
         PathBuf::from("/opt/homebrew/bin"),
@@ -376,8 +415,10 @@ fn existing_evidence(
     data: Option<&Path>,
 ) -> std::io::Result<bool> {
     let mut evidence = Vec::new();
+    let gateway_name = format!("muqun-gateway{}", std::env::consts::EXE_SUFFIX);
+    let legacy_name = format!("herdr-gateway{}", std::env::consts::EXE_SUFFIX);
     for path in paths {
-        evidence.extend([path.join("muqun-gateway"), path.join("herdr-gateway")]);
+        evidence.extend([path.join(&gateway_name), path.join(&legacy_name)]);
     }
     let mut configuration = Vec::new();
     for root in [config, data].into_iter().flatten() {
@@ -420,9 +461,9 @@ fn existing_evidence(
     Ok(false)
 }
 
+#[cfg(unix)]
 fn running_gateway_named(pattern: &str) -> Option<bool> {
     let mut command = Command::new("/usr/bin/pgrep");
-    #[cfg(unix)]
     {
         // SAFETY: geteuid only reads this process's identity.
         command.args(["-u", &unsafe { libc::geteuid() }.to_string()]);
@@ -485,6 +526,10 @@ fn provision(context: &Context, consent: bool, deadline: Duration) -> Status {
         GatewayPresence::Unknown { .. } => return Status::Failed,
         GatewayPresence::NotRunning => {}
     }
+    // On Windows there is no pgrep; `coexist::detect` above already probed the
+    // gateway's state lock through std's file lock, which is what the gateway
+    // takes there.
+    #[cfg(unix)]
     match running_gateway_named("muqun-gateway|herdr-gateway") {
         Some(false) => {}
         Some(true) => return Status::Existing,
@@ -593,6 +638,8 @@ fn install_once(
         Ok(lock) => lock,
         Err(status) => return status,
     };
+    #[cfg(not(unix))]
+    let _ = owner;
     let attempt = context.state.join(ATTEMPT);
     // Persist before execution. Even an interrupted app or ambiguous install
     // result requires an explicit retry on the next launch.
@@ -635,9 +682,26 @@ fn run_installer(
     progress: impl Fn(Status),
 ) -> Status {
     use super::installer::{self, Phase};
-    let mut command = Command::new("/bin/sh");
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut cmd = Command::new("powershell");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(installer);
+        cmd
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut command = {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg(installer);
+        cmd
+    };
     command
-        .arg(installer)
         .arg("--gateway-only")
         // The one decision: development builds install the preview Gateway.
         .env(

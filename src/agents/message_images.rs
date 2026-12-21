@@ -1880,6 +1880,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[tokio::test]
     async fn sandbox_uris_resolve_prose_files_and_markdown_images_identically_to_file_uris() {
         let (_scratch, root) = workspace();
@@ -1904,6 +1905,7 @@ mod tests {
         assert!(assets.iter().any(|a| a.mime.starts_with("text/markdown")));
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[tokio::test]
     async fn file_source_selection_is_authenticated_and_preserves_local_file_policy() {
         use axum::{
@@ -2017,6 +2019,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[tokio::test]
     async fn queued_prompt_files_get_the_transcript_attachment_fields() {
         let state = crate::test_state("admin", vec![crate::test_device("phone", "token")]);
@@ -2262,6 +2265,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[test]
     fn explicit_file_opens_account_artifacts_without_widening_passive_discovery() {
         let (scratch, session) = workspace();
@@ -2410,6 +2414,7 @@ mod tests {
         assert!(matches!(&rows[2].part, AgentPart::Text { text } if text == &plain));
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[tokio::test]
     async fn bare_file_image_passes_the_attachment_gate_without_changing_text() {
         let (_scratch, root) = workspace();
@@ -2490,6 +2495,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[tokio::test]
     async fn prose_uri_boundaries_preserve_parentheses_and_percent_escapes() {
         let (scratch, root) = workspace();
@@ -2529,6 +2535,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[test]
     fn relative_absolute_and_file_urls_resolve_inside_the_root() {
         let (_dir, root) = workspace();
@@ -2553,6 +2560,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[test]
     fn spaces_and_cjk_resolve_raw_or_percent_encoded() {
         let (_dir, root) = workspace();
@@ -2598,6 +2606,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[test]
     fn a_text_part_gets_a_map_of_what_it_can_serve() {
         let (_dir, root) = workspace();
@@ -2636,6 +2645,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[tokio::test]
     async fn prose_file_outputs_are_fenced_authenticated_and_rechecked_on_download() {
         use crate::platform::assets::asset_download;
@@ -2779,6 +2789,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[test]
     fn markdown_inline_file_links_are_not_attached_as_prose_files() {
         let (_dir, root) = workspace();
@@ -2804,6 +2815,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
     #[tokio::test]
     async fn bare_workspace_paths_in_plain_fences_and_prose_register_assets() {
         use crate::platform::assets::asset_download;

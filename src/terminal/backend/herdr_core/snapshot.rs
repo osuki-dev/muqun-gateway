@@ -8,6 +8,9 @@
 //! An `observe: true` attach never resizes or steals focus, and its initial
 //! paint carries scrollback, live screen rows (including trailing spaces and
 //! SGR/OSC-8 styling), and the exact 1-based cursor coordinates.
+//!
+//! Used only by the Unix terminal paths; unused off Unix.
+#![cfg_attr(not(unix), allow(dead_code))]
 
 use unicode_width::UnicodeWidthChar;
 

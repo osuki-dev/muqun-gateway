@@ -654,6 +654,19 @@ pub(crate) fn executable_path() -> anyhow::Result<std::path::PathBuf> {
     // `./muqun-gateway` -- not the file. Resolve it, so the plist written and
     // the plist checked name the installed binary however the CLI was run.
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    #[cfg(windows)]
+    let exe = {
+        let raw = exe.to_string_lossy();
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            if stripped.as_bytes().get(1) == Some(&b':') {
+                PathBuf::from(stripped)
+            } else {
+                exe
+            }
+        } else {
+            exe
+        }
+    };
     Ok(EXE.get_or_init(|| exe).clone())
 }
 
@@ -749,7 +762,16 @@ pub(crate) fn detach_background_process(command: &mut ProcessCommand) {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn detach_background_process(_command: &mut ProcessCommand) {}
+pub(crate) fn detach_background_process(command: &mut ProcessCommand) {
+    // Hidden headless console (`CREATE_NO_WINDOW`) and its own process group,
+    // so neither the gateway nor any CLI child (`git`, agent adapters) ever
+    // opens a console window on the desktop, and closing the launching terminal
+    // or installer does not take the gateway with it.
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+}
 
 pub(crate) fn stop_background() -> anyhow::Result<()> {
     stop_background_inner(true)

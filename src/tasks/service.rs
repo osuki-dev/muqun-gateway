@@ -6299,6 +6299,7 @@ mod tests {
         assert_eq!(untitled_view.title, "Check legacy fallback title");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_folder_is_named_from_home() {
         // A home of its own, reached through a symlink as some are.

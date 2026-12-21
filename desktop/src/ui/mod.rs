@@ -1318,11 +1318,7 @@ impl UiState {
     pub fn install_images(&mut self, waker: rune::Waker) {
         self.term.waker = Some(waker.clone());
         let cache = ImageCache::new(waker);
-        let scheme = if self.dark {
-            ColorScheme::Dark
-        } else {
-            ColorScheme::Light
-        };
+        let scheme = self.scheme();
         // Start decoding what the first frames draw, keeping handles warm in
         // `art::image` so the splash and workspace share the exact decoded texture.
         for art in [
@@ -1921,10 +1917,11 @@ impl UiState {
 
     #[allow(dead_code)]
     pub fn computer_color(&self, id: &str) -> rune::Color {
+        let dark = self.effective_dark();
         if let Some(accent) = self.cfg.accent_for(id) {
-            crate::theme::agents::computer_color(accent, self.dark)
+            crate::theme::agents::computer_color(accent, dark)
         } else {
-            crate::theme::agents::computer_color(id, self.dark)
+            crate::theme::agents::computer_color(id, dark)
         }
     }
 
@@ -8097,12 +8094,19 @@ pub enum Activity {
 }
 
 impl UiState {
+    /// The appearance actually in force: the system value Rune reported when
+    /// the scheme follows it (`Scheme::System`), else the configured one.
+    /// `dark` alone is the configured preference, not the system appearance.
+    pub fn effective_dark(&self) -> bool {
+        self.is_dark(self.system_dark.get().unwrap_or(self.dark))
+    }
+
     pub fn look(&self) -> Look {
-        Look::of(&self.cfg.appearance, self.is_dark(self.dark))
+        Look::of(&self.cfg.appearance, self.effective_dark())
     }
 
     pub fn scheme(&self) -> ColorScheme {
-        if self.is_dark(self.dark) {
+        if self.effective_dark() {
             ColorScheme::Dark
         } else {
             ColorScheme::Light

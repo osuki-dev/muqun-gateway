@@ -227,6 +227,7 @@ pub(crate) fn mount(router: Router<AppState>) -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     #[tokio::test]
     async fn draft_attachments_reject_external_paths_and_symlinks() {
         use axum::{

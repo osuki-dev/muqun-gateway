@@ -65,22 +65,33 @@ jobs:
           - os: macos-15
             target: aarch64-apple-darwin
             builder: cargo
+            ext: ''
           - os: macos-15
             target: x86_64-apple-darwin
             builder: cargo
+            ext: ''
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             builder: cross
+            ext: ''
           - os: ubuntu-latest
             target: aarch64-unknown-linux-musl
             builder: cross
+            ext: ''
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            builder: cargo
+            ext: '.exe'
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
       - name: Prepare same preview version
-        run: python3 scripts/prepare-preview.py
+        shell: bash
+        run: |
+          py="$(python -c 'import sys; print(sys.executable)' 2>/dev/null || command -v python3)"
+          "$py" scripts/prepare-preview.py
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.1
@@ -91,6 +102,7 @@ jobs:
       # The embedded herdr-core (build.rs) for the target being built, fetched
       # and verified on the host: the cross container needs no network.
       - name: Fetch herdr-core
+        if: runner.os != 'Windows'
         run: scripts/fetch-herdr-core.sh ${{ matrix.target }}
       # macOS: embed the terminal service signed as "Muqun Terminal" with
       # Muqun's Developer ID (scripts/macos-terminal-identity.py), so macOS
@@ -136,15 +148,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          binary="muqun-gateway-${{ matrix.target }}"
-          cp "target/${{ matrix.target }}/release/muqun-gateway" "$binary"
-          shasum -a 256 "$binary" > "$binary.sha256"
+          ext="${{ matrix.ext }}"
+          binary="muqun-gateway-${{ matrix.target }}${ext}"
+          cp "target/${{ matrix.target }}/release/muqun-gateway${ext}" "$binary"
+          py="$(python -c 'import sys; print(sys.executable)' 2>/dev/null || command -v python3)"
+          "$py" -c 'import hashlib, pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          digest = hashlib.sha256(p.read_bytes()).hexdigest()
+          pathlib.Path(sys.argv[1] + ".sha256").write_bytes((digest + "  " + p.name + "\n").encode("ascii"))' "$binary"
       - uses: actions/upload-artifact@v4
         with:
           name: preview-${{ matrix.target }}
           path: |
-            muqun-gateway-${{ matrix.target }}
-            muqun-gateway-${{ matrix.target }}.sha256
+            muqun-gateway-${{ matrix.target }}${{ matrix.ext }}
+            muqun-gateway-${{ matrix.target }}${{ matrix.ext }}.sha256
           if-no-files-found: error
 
   publish:
@@ -171,12 +188,17 @@ jobs:
           set -euo pipefail
           [[ "$PREVIEW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-preview\.[0-9]+$ ]]
           cd artifacts
-          for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
-            test -s "muqun-gateway-$target"
-            test -s "muqun-gateway-$target.sha256"
-            sha256sum --check "muqun-gateway-$target.sha256"
+          for asset in \
+            muqun-gateway-aarch64-apple-darwin \
+            muqun-gateway-x86_64-apple-darwin \
+            muqun-gateway-x86_64-unknown-linux-musl \
+            muqun-gateway-aarch64-unknown-linux-musl \
+            muqun-gateway-x86_64-pc-windows-msvc.exe; do
+            test -s "$asset"
+            test -s "$asset.sha256"
+            sha256sum --check "$asset.sha256"
           done
-          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 8
+          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 10
           cd ..
           python3 - <<'PY'
           import os

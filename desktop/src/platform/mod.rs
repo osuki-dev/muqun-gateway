@@ -25,6 +25,7 @@ pub mod shell;
 pub mod shutdown;
 pub mod tray;
 pub mod update;
+pub mod win_chrome;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -110,13 +111,31 @@ pub fn open_in_editor(path: &Path) -> anyhow::Result<()> {
 }
 
 /// Apply native window chrome without platform branches in the UI.
+///
+/// On Windows, transparent windows omit `App::titlebar` and pair with
+/// `WindowOptions::borderless(true)` so Rune's Win32 backdrop path engages
+/// `WS_EX_NOREDIRECTIONBITMAP` and `DWMWA_NCRENDERING_POLICY = DWMNCRP_DISABLED`
+/// (eliminating the GDI background bitmap and Windows 11's 1px DWM top border,
+/// while Rune's `DragRegionsHook` still answers `WM_NCHITTEST` with `HTCAPTION`
+/// on `.window_drag()` bands and the shell supplies 8-way `.window_resize()`
+/// edges). When `MUQUN_OPAQUE` forces an opaque swap chain, `CustomFrame` is
+/// attached via `Titlebar::controls(false)` so DWM retains native rounded
+/// corners, drop shadow, and resize borders.
 pub fn configure_window<S: 'static>(app: rune::App<S>) -> rune::App<S> {
     #[cfg(target_os = "macos")]
     {
         app.titlebar(rune::Titlebar::new(rune_kit::shell::TOOLBAR_HEIGHT))
             .macos_window(rune::MacWindowOptions::default().shadow(false))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        if see_through_window() {
+            app
+        } else {
+            app.titlebar(rune::Titlebar::new(rune_kit::shell::TOOLBAR_HEIGHT).controls(false))
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         app
     }
@@ -147,8 +166,85 @@ pub fn directories() -> anyhow::Result<(PathBuf, PathBuf)> {
 /// window. Linux compositors draw that, Hyprland and KWin blurred, which
 /// costs the app nothing; macOS uses native materials inside this transparent
 /// surface. Under reduce transparency the app paints the frame solid anyway.
-pub fn see_through_window() -> bool {
+/// Whether a transparent window's panels sit over a compositor-blurred
+/// desktop: Linux compositors blur behind each panel, macOS uses native
+/// materials inside the transparent surface. Windows has no blur behind a
+/// DirectComposition window, so its see-through panels use denser fills.
+pub fn compositor_blur() -> bool {
     cfg!(any(target_os = "linux", target_os = "macos"))
+}
+
+pub fn see_through_window() -> bool {
+    if std::env::var_os("MUQUN_OPAQUE").is_some() {
+        return false;
+    }
+    cfg!(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows"
+    ))
+}
+
+/// Whether the window omits all native OS window chrome/frame so DirectComposition
+/// composites only the app's own rounded panels (`WS_EX_NOREDIRECTIONBITMAP` +
+/// `DWMNCRP_DISABLED`) with zero DWM top border or GDI background bitmap.
+/// Disabled under `MUQUN_OPAQUE`, which falls back to Rune's `CustomFrame`.
+pub fn borderless_window() -> bool {
+    cfg!(target_os = "windows") && see_through_window()
+}
+
+/// Whether the app clips its outer window corners in GPU shaders rather than
+/// relying on a desktop compositor mask (Windows borderless DirectComposition).
+pub fn rounds_window_corners() -> bool {
+    cfg!(target_os = "windows") && see_through_window()
+}
+
+/// When a transparent window could not be created (a system without a
+/// composition swap chain), start an opaque copy of this process and report
+/// true so the caller leaves. The event loop can only be created once per
+/// process, so the retry is a fresh process with `MUQUN_OPAQUE=1`.
+pub fn retry_with_opaque_window() -> bool {
+    if !cfg!(target_os = "windows")
+        || !see_through_window()
+        || std::env::var_os("MUQUN_OPAQUE").is_some()
+    {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    instance::release();
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut command = std::process::Command::new(exe);
+    command
+        .args(args)
+        .env("MUQUN_OPAQUE", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        // A Task Scheduler-launched process sits in a job object that kills
+        // its children when the task ends; the retry must outlive this one.
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(
+            CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+        );
+    }
+    let spawned = command.spawn();
+    match spawned {
+        Ok(_) => {
+            tracing::warn!("retrying with an opaque window (transparent window unavailable)");
+            true
+        }
+        Err(err) => {
+            tracing::warn!(%err, "could not retry with an opaque window");
+            false
+        }
+    }
 }
 
 /// Whether each top-level panel registers its own native backdrop-blur material
@@ -189,12 +285,26 @@ pub fn bundled_plugin_dirs() -> Vec<PathBuf> {
     paths
 }
 
+/// Whether the app draws its own close/minimize/maximize buttons in the
+/// titlebar band's leading edge. Windows only: macOS has the system traffic
+/// lights and Linux keeps the desktop's frame.
+pub fn draws_window_controls() -> bool {
+    cfg!(target_os = "windows")
+}
+
+/// Leading-edge width the three custom window controls take in the titlebar
+/// band: 10pt margin + three 24pt buttons with 2pt gaps + 8pt to the brand.
+pub const WINDOW_CONTROLS_INSET: f32 = 94.0;
+
 /// What the window's own controls take at the titlebar's leading edge:
-/// macOS's traffic lights, as Rune reports them. Elsewhere nothing sits
-/// there (a headless render still reports the Mac's, so ignore it).
+/// macOS's traffic lights, as Rune reports them; the app's own controls on
+/// Windows. Elsewhere nothing sits there (a headless render still reports the
+/// Mac's, so ignore it).
 pub fn titlebar_inset(reported: f32) -> f32 {
     if is_macos() {
         reported
+    } else if draws_window_controls() {
+        WINDOW_CONTROLS_INSET
     } else {
         0.0
     }

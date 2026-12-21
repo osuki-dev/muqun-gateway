@@ -361,10 +361,15 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
     let language = s.cfg.general.language;
     let focused = i == s.focus;
     let content = &s.tiles[i].content;
+    let split_clear_drag = s.in_split() && place.clear > 0.0;
     let mut head = row()
         .key("tile-head")
         .h(HEAD_H)
-        .pl(12.0 + place.clear)
+        .pl(if split_clear_drag {
+            4.0
+        } else {
+            12.0 + place.clear
+        })
         .motion(super::panes::SPRING)
         .pr(6.0)
         .gap(8.0)
@@ -552,6 +557,13 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
         .gap(4.0)
         .center_y()
         .hover_group()
+        .children(split_clear_drag.then(|| {
+            el().key(format!("tile-window-drag-clear-{i}"))
+                .w(4.0 + place.clear)
+                .h_full()
+                .window_drag()
+                .a11y_hidden()
+        }))
         .child(drag_area);
     // Move and close: visible under the pointer, always reachable by menu.
     let menu_open = s.menu == Some(OpenMenu::Tile(i));
@@ -1470,6 +1482,9 @@ struct Place {
     /// Which edges `[top, right, bottom, left]` face an interior split gap
     /// rather than the outer window / sidebar boundary.
     inner_edges: [bool; 4],
+    /// Radius applied to outer window corners when the app clips its own
+    /// borderless window silhouette (`0.0` elsewhere).
+    outer_r: f32,
 }
 
 /// Hover activation leaves modal interactions and composition with their owner.
@@ -1565,8 +1580,13 @@ fn tile(
     body = look.panel(k, body, radius);
     let mut outline = None;
     if !floating {
-        let (radii, sides) =
-            super::shell::docked_panel_corners(place.inner_edges, split_gap, k.radius.lg);
+        let (radii, sides) = super::shell::docked_panel_corners_with_outer(
+            place.inner_edges,
+            split_gap,
+            k.radius.lg,
+            place.outer_r,
+        );
+        let sides = super::shell::trim_outer_borders(sides, place.inner_edges, look.solid_panels());
         if split_gap > 1.0 {
             body = body.corners(radii).clip_corners(radii);
             if sides.iter().any(|&w| w > 0.0) {
@@ -1579,6 +1599,8 @@ fn tile(
                         .a11y_hidden(),
                 );
             }
+        } else if radii.iter().any(|&c| c > 0.0) {
+            body = body.corners(radii).clip_corners(radii);
         } else {
             body = body.clip_soft(0.0);
         }
@@ -2201,7 +2223,8 @@ pub fn toggle_clearance(s: &UiState, inset: f32) -> f32 {
         return 0.0;
     }
     let lights = if inset > 0.0 { inset + 8.0 } else { 12.0 };
-    lights + 28.0 + 8.0 - super::panes::FRAME - 12.0
+    let split_drag_room = if s.in_split() { 32.0 } else { 0.0 };
+    lights + 28.0 + 8.0 + split_drag_room - super::panes::FRAME - 12.0
 }
 
 fn ghost_leaf(i: usize) -> El {
@@ -2220,6 +2243,7 @@ pub fn view(
     k: &Kit,
     clear: f32,
     right_open: bool,
+    outer_r: f32,
     scale: f32,
     layer: &mut Vec<El>,
 ) -> El {
@@ -2289,6 +2313,7 @@ pub fn view(
                 clear,
                 corner: true,
                 inner_edges: [false, right_open, false, s.sidebar.is_open()],
+                outer_r,
             },
             scale,
             layer,
@@ -2309,6 +2334,7 @@ pub fn view(
                                 clear: if x <= 0.0 { clear } else { 0.0 },
                                 corner: i == s.focus,
                                 inner_edges: [false; 4],
+                                outer_r,
                             },
                             scale,
                             layer,
@@ -2363,6 +2389,7 @@ pub fn view(
                             clear: if Some(i) == top_left { clear } else { 0.0 },
                             corner: Some(i) == top_right,
                             inner_edges,
+                            outer_r,
                         };
                         Some(tile(s, k, &look, i, place, scale, layer))
                     })
@@ -4003,6 +4030,26 @@ mod tests {
             super::super::shell::docked_panel_corners([false, true, false, true], 1.0, 12.0),
             ([0.0; 4], [0.0; 4]),
             "1pt hairline mode must collapse interior corners cleanly"
+        );
+        assert_eq!(
+            super::super::shell::docked_panel_corners_with_outer(
+                [false, true, false, false],
+                4.0,
+                12.0,
+                12.0,
+            ),
+            ([12.0, 12.0, 12.0, 12.0], [1.0, 1.0, 1.0, 1.0]),
+            "borderless DirectComposition windows round outer sidebar corners too"
+        );
+        assert_eq!(
+            super::super::shell::docked_panel_corners_with_outer(
+                [false, true, false, false],
+                1.0,
+                12.0,
+                12.0,
+            ),
+            ([12.0, 0.0, 0.0, 12.0], [0.0; 4]),
+            "1pt hairline mode keeps outer window corners rounded while interior divider stays flush"
         );
     }
 

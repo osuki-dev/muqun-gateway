@@ -5,11 +5,15 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-use super::driver::{parse_login_status, NOT_SIGNED_IN};
+use super::driver::parse_login_status;
+#[cfg(unix)]
+use super::driver::NOT_SIGNED_IN;
 use super::{store, GrokDriver};
 use crate::agents::adapters::memory_mirror::MemoryMirror;
 use crate::agents::domain::{AgentSessionStatus, ModelRef};
-use crate::agents::ports::agent::{AgentError, AgentPort};
+#[cfg(unix)]
+use crate::agents::ports::agent::AgentError;
+use crate::agents::ports::agent::AgentPort;
 
 struct Scratch(PathBuf);
 impl Drop for Scratch {
@@ -23,6 +27,7 @@ fn scratch() -> Scratch {
     Scratch(path)
 }
 
+#[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
 #[test]
 fn listing_reads_titled_sessions_newest_first() {
     let root = scratch();
@@ -194,6 +199,7 @@ fn store_photos_become_timeline_attachments() {
     );
 }
 
+#[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
 #[test]
 fn a_terminal_chat_is_listed_by_its_first_prompt_and_read_as_a_timeline() {
     let chats = scratch();
@@ -297,6 +303,7 @@ for line in sys.stdin:
         send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}})
 "#;
 
+#[cfg(unix)]
 #[tokio::test]
 async fn signed_out_starts_no_child_and_choices_reach_grok_with_muqun_tools() {
     use std::os::unix::fs::PermissionsExt;

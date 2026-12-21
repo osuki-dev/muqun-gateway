@@ -1,5 +1,8 @@
 //! Muqun Desktop composition root — Rune UI + tokio agents plane.
 #![recursion_limit = "256"]
+// A GUI app: double-clicking the exe or its shortcut must not open a console
+// window. Redirected stdout/stderr (tooling, `--snap`, tests) still works.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod branding;
 mod config;
@@ -147,7 +150,11 @@ fn main() -> anyhow::Result<()> {
         )
     })
     .lazy_pua_fonts(platform::fonts::terminal_icons())
-    .window_options(rune::WindowOptions::default().transparent(platform::see_through_window()))
+    .window_options(
+        rune::WindowOptions::default()
+            .transparent(platform::see_through_window())
+            .borderless(platform::borderless_window()),
+    )
     .max_native_materials(16)
     .compositor(ui::fx::Fx::default())
     .on_focus(|s, focused, tx| {
@@ -176,6 +183,9 @@ fn main() -> anyhow::Result<()> {
         }
     });
 
+    if !tooling {
+        platform::win_chrome::ensure_desktop_shortcut();
+    }
     let app = platform::configure_window(app);
 
     let handle = app.handle();
@@ -242,12 +252,16 @@ fn main() -> anyhow::Result<()> {
     platform::shutdown::deadline();
     platform::gateway_bootstrap::shutdown();
     store.flush();
+    if let Ok(Err(err)) = &ran {
+        tracing::error!("{err}");
+        if platform::retry_with_opaque_window() {
+            diagnostics::flush();
+            platform::shutdown::leave(0);
+        }
+    }
     let code = match ran {
         Ok(Ok(())) => 0,
-        Ok(Err(err)) => {
-            tracing::error!("{err}");
-            1
-        }
+        Ok(Err(_)) => 1,
         Err(_) => 101,
     };
     tracing::info!(code, "muqun-desktop stopped");

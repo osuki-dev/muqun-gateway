@@ -7,7 +7,7 @@ pub mod client;
 pub(crate) mod daemon;
 mod driver;
 pub(crate) use super::inbox;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use driver::local_runtime;
 mod input;
 mod items;
@@ -59,5 +59,5 @@ pub(crate) const MAX_REASONING_PARTS: usize = 512;
 #[cfg(test)]
 pub(crate) mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use driver::presentation_tests::title_fixture;

@@ -802,7 +802,9 @@ pub(crate) async fn read_account_limits(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::agents::adapters::acp::session::AcpProvider as _;
+    #[cfg(unix)]
     use crate::agents::adapters::antigravity::driver::AntigravityProvider;
     use serde_json::json;
 
