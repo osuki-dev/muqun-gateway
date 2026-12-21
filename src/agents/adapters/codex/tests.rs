@@ -29,6 +29,20 @@ fn codex_0_163_0_and_newer_are_accepted() {
 }
 
 #[test]
+fn server_version_reports_the_negotiated_app_server_version() {
+    assert_eq!(
+        server_version("codex_cli_rs/0.179.0 (synthetic fixture)").as_deref(),
+        Some("0.179.0")
+    );
+    assert_eq!(
+        server_version("codex-tui/0.163.0").as_deref(),
+        Some("0.163.0")
+    );
+    assert_eq!(server_version("codex_cli_rs/0.162.1"), None);
+    assert_eq!(server_version("codex_cli_rs"), None);
+}
+
+#[test]
 fn user_images_survive_native_item_mapping_without_becoming_prompt_text() {
     // Published v0.163.0 UserInput variants. The data URI is a synthetic
     // one-pixel PNG; no real user transcript or local image is retained.

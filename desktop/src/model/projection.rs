@@ -829,6 +829,9 @@ pub fn spawn(
     if initial_connected {
         core.start_subscriptions();
     }
+    if crate::platform::update::should_auto_update_gateway() {
+        tokio::spawn(core.clone().maintain_local_gateway_update());
+    }
     tokio::spawn(core.clone().complete_directories(completion_rx));
     tokio::spawn(core.clone().save_config(edits_rx));
     if let Ok(list) = std::env::var("MUQUN_QA_SWITCH") {
@@ -928,6 +931,7 @@ impl Core {
             | Command::LoadEarlier(asid)
             | Command::LoadTimelineGroup { asid, .. }
             | Command::RenameSession { asid, .. }
+            | Command::MoveSession { asid, .. }
             | Command::DeleteSession(asid)
             | Command::ForkSession { asid, .. }
             | Command::LoadDescendants { asid }
@@ -1734,7 +1738,19 @@ impl Core {
                             core.ready_rows(&mut items);
                             Ok(items)
                         }
-                        Err(err) => Err(err.to_string()),
+                        Err(err) => {
+                            let message = err.to_string();
+                            // A live Pi turn re-keys provisional rows; a click
+                            // that raced the re-key names a group that no longer
+                            // exists. Refresh the timeline instead of flashing
+                            // an error for a group the next snapshot replaces.
+                            if message.contains("Timeline group not found") {
+                                core.resync(Some(&asid)).await;
+                                Ok(Vec::new())
+                            } else {
+                                Err(message)
+                            }
+                        }
                     };
                     core.inbox.push(Update::TimelineGroupLoaded {
                         asid: asid.0,
@@ -1825,6 +1841,20 @@ impl Core {
                             self.refresh().await;
                         }
                     },
+                    Err(err) => self.fail(err),
+                }
+            }
+            Command::MoveSession { asid, directory } => {
+                match self.hub.move_session(&asid, &directory).await {
+                    Ok(info) => {
+                        self.resolve_dirs(info.directory.iter().cloned().collect(), false);
+                        self.inbox
+                            .push(Update::event(AgentDomainEvent::SessionUpdated {
+                                asid: asid.clone(),
+                                info: Box::new(info),
+                                seq: 0,
+                            }));
+                    }
                     Err(err) => self.fail(err),
                 }
             }
@@ -2387,6 +2417,12 @@ impl Core {
                     .push(Update::Ui(crate::model::inbox::UiAction::DesktopUpdate(
                         status,
                     )));
+                if crate::platform::update::should_auto_update_gateway() {
+                    let core = self.clone();
+                    tokio::spawn(async move {
+                        let _ = core.auto_check_and_update_local_gateway(false).await;
+                    });
+                }
             }
             Command::CheckDesktopUpdateFresh => {
                 let status = crate::platform::update::check_fresh().await;
@@ -2394,12 +2430,29 @@ impl Core {
                     .push(Update::Ui(crate::model::inbox::UiAction::DesktopUpdate(
                         status,
                     )));
+                if crate::platform::update::should_auto_update_gateway() {
+                    let core = self.clone();
+                    tokio::spawn(async move {
+                        let _ = core.auto_check_and_update_local_gateway(true).await;
+                    });
+                }
             }
             Command::CheckGatewayUpdate => {
                 let is_local = crate::hub::is_local_connection();
                 let status = match self.hub.gateway_version().await {
                     Ok(version) => {
-                        crate::platform::update::check_gateway_fresh(version, is_local).await
+                        if is_local {
+                            crate::platform::update::check_gateway_for_channel(
+                                version,
+                                true,
+                                crate::platform::update::preferred_gateway_channel(),
+                                true,
+                                true,
+                            )
+                            .await
+                        } else {
+                            crate::platform::update::check_gateway_fresh(version, false).await
+                        }
                     }
                     Err(err) => {
                         tracing::debug!(%err, "failed to read Gateway version from /api/meta");
@@ -4754,6 +4807,12 @@ impl Core {
                         settings: *settings,
                     })
                 }
+                Ok(OrchestrationHubEvent::Bots(change)) => {
+                    self.inbox.push(Update::OrchestrationBots {
+                        computer: computer.clone(),
+                        change: *change,
+                    })
+                }
                 Ok(OrchestrationHubEvent::Resync) | Err(broadcast::error::RecvError::Lagged(_)) => {
                     self.inbox.push(feed_update(*feed.live.borrow_and_update()))
                 }
@@ -5217,6 +5276,193 @@ impl Core {
         }
     }
 
+    async fn maintain_local_gateway_update(self: Arc<Self>) {
+        // Check immediately on startup (bypassing cache once so a newly updated
+        // and restarted Desktop immediately brings its local Gateway up to the
+        // matching release channel), then retry after 5 minutes while deferred
+        // by active sessions or every 6 hours when idle.
+        let mut first = true;
+        loop {
+            let deferred_busy = self.auto_check_and_update_local_gateway(first).await;
+            first = false;
+            let wait = if deferred_busy {
+                Duration::from_secs(5 * 60)
+            } else {
+                Duration::from_secs(6 * 60 * 60)
+            };
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    async fn resolve_local_gateway_hub(&self) -> Option<Arc<dyn SessionHub>> {
+        if let Some(hub) = self.local_hub.clone() {
+            return Some(hub);
+        }
+        let gw = crate::hub::discover_local_gateway().await?;
+        crate::hub::RemoteHub::start_local(gw)
+            .ok()
+            .map(|hub| hub as Arc<dyn SessionHub>)
+    }
+
+    async fn local_hub_has_active_work(&self, hub: &dyn SessionHub) -> bool {
+        if let Ok(sessions) = hub
+            .sessions("", muqun_gateway::agents::SessionQuery::default())
+            .await
+        {
+            if sessions.iter().any(|s| {
+                matches!(
+                    s.status,
+                    muqun_gateway::agents::AgentSessionStatus::Busy
+                        | muqun_gateway::agents::AgentSessionStatus::Retry
+                )
+            }) {
+                return true;
+            }
+        }
+        for state in ["starting", "working"] {
+            if let Ok(tasks) = hub.list_tasks(None, Some(state)).await {
+                if !tasks.is_empty() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Check the local Gateway against this Desktop's release channel and
+    /// automatically update it when a newer matching release exists and no
+    /// active agent turns are running. Returns `true` when an available update
+    /// was deferred because the local Gateway is currently busy.
+    async fn auto_check_and_update_local_gateway(self: &Arc<Self>, force_refresh: bool) -> bool {
+        use crate::platform::update::GatewayStatus;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static AUTO_UPDATING_GATEWAY: AtomicBool = AtomicBool::new(false);
+        if AUTO_UPDATING_GATEWAY
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                AUTO_UPDATING_GATEWAY.store(false, Ordering::Release);
+            }
+        }
+        let _guard = Reset;
+
+        let Some(local_hub) = self.resolve_local_gateway_hub().await else {
+            return false;
+        };
+        let Ok(version) = local_hub.gateway_version().await else {
+            return false;
+        };
+        let channel_target = crate::platform::update::preferred_gateway_channel();
+        let status = crate::platform::update::check_gateway_for_channel(
+            version,
+            true,
+            channel_target,
+            true,
+            force_refresh,
+        )
+        .await;
+        let viewing_local = crate::hub::is_local_connection();
+        let GatewayStatus::Available {
+            installed,
+            latest,
+            channel,
+            ..
+        } = status
+        else {
+            if viewing_local
+                && matches!(
+                    status,
+                    GatewayStatus::Current { .. } | GatewayStatus::NoRelease { .. }
+                )
+            {
+                self.inbox.push(Update::GatewayUpdate(status));
+            }
+            return false;
+        };
+
+        let available = GatewayStatus::Available {
+            installed,
+            latest: latest.clone(),
+            channel: channel.clone(),
+            can_install: true,
+        };
+        if viewing_local {
+            self.inbox.push(Update::GatewayUpdate(available.clone()));
+        }
+
+        const LOCAL_UPDATE_POLL_DELAYS: [Duration; 180] = [Duration::from_secs(2); 180];
+        let outcome = match self
+            .install_local_gateway_on_hub(
+                local_hub.as_ref(),
+                latest.clone(),
+                channel.clone(),
+                false,
+                &LOCAL_UPDATE_POLL_DELAYS,
+            )
+            .await
+        {
+            Some(Ok(final_status)) => final_status,
+            Some(Err(())) => {
+                // Local Gateway reported active work (`Busy`); retry once idle.
+                return true;
+            }
+            None => {
+                if !crate::platform::update::has_gateway_installer() {
+                    return false;
+                }
+                if self.local_hub_has_active_work(local_hub.as_ref()).await {
+                    return true;
+                }
+                if viewing_local {
+                    self.inbox
+                        .push(Update::GatewayUpdate(GatewayStatus::Installing {
+                            version: latest.clone(),
+                            progress: None,
+                        }));
+                }
+                let target_version = latest.clone();
+                let target_channel = channel.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::platform::update::install_gateway(target_version, target_channel)
+                })
+                .await
+                .unwrap_or_else(|err| GatewayStatus::InstallFailed {
+                    version: latest,
+                    channel,
+                    error: err.to_string(),
+                })
+            }
+        };
+
+        match outcome {
+            GatewayStatus::Updated { .. } => {
+                self.inbox.push(Update::GatewayUpdate(outcome));
+                if viewing_local {
+                    *self.state().refreshed_at.lock().unwrap() = None;
+                    self.clone().refresh().await;
+                }
+            }
+            GatewayStatus::InstallFailed { error, .. } => {
+                tracing::warn!(%error, "automatic local Gateway update failed; retaining manual option");
+                if viewing_local {
+                    self.inbox.push(Update::GatewayUpdate(available));
+                }
+            }
+            other => {
+                if viewing_local {
+                    self.inbox.push(Update::GatewayUpdate(other));
+                }
+            }
+        }
+        false
+    }
+
     async fn install_local_gateway_via_hub(
         &self,
         version: String,
@@ -5233,26 +5479,43 @@ impl Core {
         channel: String,
         delays: &[Duration],
     ) -> Option<crate::platform::update::GatewayStatus> {
+        match self
+            .install_local_gateway_on_hub(self.hub.as_ref(), version, channel, true, delays)
+            .await
+        {
+            Some(Ok(status)) => Some(status),
+            Some(Err(())) => None,
+            None => None,
+        }
+    }
+
+    async fn install_local_gateway_on_hub(
+        &self,
+        hub: &dyn SessionHub,
+        version: String,
+        channel: String,
+        confirm_busy: bool,
+        delays: &[Duration],
+    ) -> Option<Result<crate::platform::update::GatewayStatus, ()>> {
         use crate::hub::RemoteGatewayOpResult;
         use crate::platform::update::{validate_gateway_install_args, GatewayStatus};
 
         if let Err(error) = validate_gateway_install_args(&version, &channel) {
-            return Some(GatewayStatus::InstallFailed {
+            return Some(Ok(GatewayStatus::InstallFailed {
                 version,
                 channel,
                 error,
-            });
+            }));
         }
 
-        let pre_generation = self
-            .hub
+        let pre_generation = hub
             .gateway_meta_probe()
             .await
             .ok()
             .flatten()
             .and_then(|(_, generation)| generation);
 
-        let outcome = match self.hub.trigger_self_update(Some(&channel), true).await {
+        let outcome = match hub.trigger_self_update(Some(&channel), confirm_busy).await {
             Ok(Some(outcome)) => outcome,
             Ok(None) => return None,
             Err(err) => {
@@ -5276,18 +5539,23 @@ impl Core {
                     .trim()
                     .trim_start_matches('v')
                     .to_owned();
-                Some(GatewayStatus::Updated { version: resolved })
+                Some(Ok(GatewayStatus::Updated { version: resolved }))
             }
-            RemoteGatewayOpResult::Busy(conflict) => Some(GatewayStatus::InstallFailed {
-                version,
-                channel,
-                error: conflict.message,
-            }),
-            RemoteGatewayOpResult::Blocked { reason } => Some(GatewayStatus::InstallFailed {
+            RemoteGatewayOpResult::Busy(conflict) => {
+                if !confirm_busy {
+                    return Some(Err(()));
+                }
+                Some(Ok(GatewayStatus::InstallFailed {
+                    version,
+                    channel,
+                    error: conflict.message,
+                }))
+            }
+            RemoteGatewayOpResult::Blocked { reason } => Some(Ok(GatewayStatus::InstallFailed {
                 version,
                 channel,
                 error: reason,
-            }),
+            })),
             RemoteGatewayOpResult::Accepted {
                 target_version,
                 operation_id,
@@ -5305,15 +5573,15 @@ impl Core {
                 for (idx, delay) in delays.iter().enumerate() {
                     tokio::time::sleep(*delay).await;
                     if let Some(id) = operation_id {
-                        if let Ok(Some(progress)) = self.hub.gateway_update_progress(id).await {
+                        if let Ok(Some(progress)) = hub.gateway_update_progress(id).await {
                             if progress.phase
                                 == muqun_gateway::platform::update_progress::Phase::Failed
                             {
-                                return Some(GatewayStatus::InstallFailed {
+                                return Some(Ok(GatewayStatus::InstallFailed {
                                     version,
                                     channel,
                                     error: "Gateway update failed; check gateway.log".into(),
-                                });
+                                }));
                             }
                             self.inbox
                                 .push(Update::GatewayUpdate(GatewayStatus::Installing {
@@ -5322,7 +5590,7 @@ impl Core {
                                 }));
                         }
                     }
-                    match self.hub.gateway_meta_probe().await {
+                    match hub.gateway_meta_probe().await {
                         Ok(Some((cur_ver, cur_gen))) => {
                             let cleaned_cur = cur_ver
                                 .as_deref()
@@ -5346,19 +5614,19 @@ impl Core {
                                     || saw_disconnect
                                     || idx >= 2)
                             {
-                                return Some(GatewayStatus::Updated {
+                                return Some(Ok(GatewayStatus::Updated {
                                     version: cleaned_cur.unwrap_or(&expected).to_owned(),
-                                });
+                                }));
                             }
                             if gen_changed && !version_reached {
-                                return Some(GatewayStatus::InstallFailed {
+                                return Some(Ok(GatewayStatus::InstallFailed {
                                     version,
                                     channel,
                                     error: format!(
                                         "Gateway restarted on {} instead of {expected}; check gateway.log",
                                         cleaned_cur.unwrap_or("previous version")
                                     ),
-                                });
+                                }));
                             }
                         }
                         Ok(None) | Err(_) => {
@@ -5367,11 +5635,11 @@ impl Core {
                     }
                 }
 
-                Some(GatewayStatus::InstallFailed {
+                Some(Ok(GatewayStatus::InstallFailed {
                     version,
                     channel,
                     error: "Timed out waiting for local Gateway to restart after update".into(),
-                })
+                }))
             }
         }
     }

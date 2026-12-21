@@ -627,6 +627,15 @@ impl SessionHub for DynamicHub {
         Box::pin(async move { active.rename(asid, title).await })
     }
 
+    fn move_session<'a>(
+        &'a self,
+        asid: &'a AgentSessionId,
+        directory: &'a str,
+    ) -> HubFuture<'a, AgentSessionInfo> {
+        let active = self.active();
+        Box::pin(async move { active.move_session(asid, directory).await })
+    }
+
     fn delete<'a>(&'a self, asid: &'a AgentSessionId) -> HubFuture<'a, ()> {
         let active = self.active();
         Box::pin(async move { active.delete(asid).await })

@@ -67,6 +67,11 @@ pub enum UiAction {
     /// A folder came back from the system picker (which may run on its own
     /// thread): the start page's project.
     ProjectPicked(std::path::PathBuf),
+    /// A folder came back from the session menu's Change working directory.
+    SessionMovePicked {
+        asid: String,
+        directory: std::path::PathBuf,
+    },
     /// One step of the composer's QA script (`MUQUN_QA_COMPOSER`).
     QaStep(String),
     /// A PNG came off the clipboard (read on its own thread).
@@ -185,6 +190,11 @@ pub enum Update {
     OrchestrationSettings {
         computer: String,
         settings: serde_json::Value,
+    },
+    /// A named Bot changed on `computer` (`orchestration.bots` frame).
+    OrchestrationBots {
+        computer: String,
+        change: serde_json::Value,
     },
     Computer {
         computer: String,

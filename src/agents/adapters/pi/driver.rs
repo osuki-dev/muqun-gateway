@@ -1726,6 +1726,46 @@ impl AgentPort for PiDriver {
         })
     }
 
+    fn move_session<'a>(&'a self, session_id: &'a str, directory: &'a str) -> AgentFuture<'a, ()> {
+        Box::pin(async move {
+            self.ensure_open()?;
+            let dir = directory.trim().trim_end_matches('/');
+            if dir.is_empty() || !Path::new(dir).is_dir() {
+                return Err(AgentError::WorkspaceMissing(directory.to_string()));
+            }
+            if self.live.with(session_id, |s| s.running()) == Some(true) {
+                return Err(AgentError::InvalidRequest(
+                    "cannot move a running Pi session".into(),
+                ));
+            }
+            if let Some(child) = self.host.take_for_move(session_id).await? {
+                let mut closing = self.host.hold_probe(child.clone());
+                child.close().await;
+                closing.finish();
+            }
+            if self.live.with(session_id, |s| s.running()) == Some(true) {
+                return Err(AgentError::InvalidRequest(
+                    "cannot move a running Pi session".into(),
+                ));
+            }
+            let file = match self.store.find(session_id).await {
+                Ok(file) => Some(self.store.move_file(&file, dir).await?),
+                Err(AgentError::SessionNotFound(_)) => None,
+                Err(error) => return Err(error),
+            };
+            let moved = self.live.with(session_id, |s| {
+                s.cwd = dir.to_string();
+                if let Some(file) = &file {
+                    s.file = Some(file.path.clone());
+                }
+            });
+            if moved.is_none() && file.is_none() {
+                return Err(AgentError::SessionNotFound(session_id.to_string()));
+            }
+            Ok(())
+        })
+    }
+
     fn get_session<'a>(&'a self, session_id: &'a str) -> AgentFuture<'a, AgentSessionInfo> {
         Box::pin(async move {
             match self.store.find(session_id).await {

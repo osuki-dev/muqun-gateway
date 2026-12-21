@@ -39,6 +39,10 @@ pub const REMOTE_GATEWAY_UPDATE_CAPABILITY: &str = "remote_gateway_update_v1";
 /// aggregation (`?grouped=1`, `timeline/groups/{group_id}`, `TimelineUpsert.groups`).
 pub const TIMELINE_GROUPS_CAPABILITY: &str = "agent_timeline_groups_v1";
 
+/// Capability advertised by Gateways implementing persistent resident Named Bot
+/// sessions (`/api/orchestrations/bots/{id}/{open,dispatch}`).
+pub const BOT_SESSIONS_CAPABILITY: &str = "agent_orchestration_bot_sessions_v1";
+
 /// Copyable shell command shown when a Gateway must be upgraded manually once.
 pub const REMOTE_GATEWAY_MANUAL_UPGRADE_CMD: &str = "curl -fsSL https://muqun.dev/gateway.sh | sh";
 
@@ -662,6 +666,8 @@ pub enum OrchestrationHubEvent {
     /// The Shepherd settings changed: the settings object as
     /// `GET /api/orchestrations/settings` shows it.
     Settings(Box<serde_json::Value>),
+    /// Named Bots changed (`orchestration.bots` frame): upsert or deleted.
+    Bots(Box<serde_json::Value>),
     /// Run changes were missed (connect, reconnect, or the gateway dropped
     /// some): read the list again.
     Resync,
@@ -855,6 +861,7 @@ pub enum HandoffTarget {
     Agent {
         agent_id: String,
         directory: Option<String>,
+        model: Option<muqun_gateway::agents::ModelRef>,
     },
 }
 
@@ -1201,6 +1208,18 @@ pub trait SessionHub: Send + Sync {
     ) -> HubFuture<'a, bool>;
     /// Rename the session in the agent that owns it.
     fn rename<'a>(&'a self, asid: &'a AgentSessionId, title: &'a str) -> HubFuture<'a, ()>;
+    /// Move the session to a new working directory.
+    fn move_session<'a>(
+        &'a self,
+        _asid: &'a AgentSessionId,
+        _directory: &'a str,
+    ) -> HubFuture<'a, AgentSessionInfo> {
+        Box::pin(async {
+            Err(HubError::Agent(AgentError::Unsupported(
+                "move_session".into(),
+            )))
+        })
+    }
     /// Delete the session and drop it from the mirror.
     fn delete<'a>(&'a self, asid: &'a AgentSessionId) -> HubFuture<'a, ()>;
     /// Fork into a new session (adapter may refuse). `message_id` is optional.

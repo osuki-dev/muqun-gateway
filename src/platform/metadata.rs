@@ -53,6 +53,8 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     crate::orchestration::SESSION_SWITCH_CAPABILITY,
     crate::orchestration::CONTROL_V2_CAPABILITY,
     crate::orchestration::ITEMS_CAPABILITY,
+    crate::orchestration::bots::BOTS_CAPABILITY,
+    crate::orchestration::bots::BOT_SESSIONS_CAPABILITY,
     "agent_orchestration_review_tasks_v1",
     "agent_session_drafts_v1",
     "agent_session_draft_attachments_v1",

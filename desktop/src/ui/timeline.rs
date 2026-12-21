@@ -1383,10 +1383,20 @@ fn item_row(cx: &Tcx, it: &TimelineItem) -> El {
         }
         _ => None,
     };
+    let orch_notice = match &it.part {
+        AgentPart::Text { text } if user_text && task_notice.is_none() => {
+            parts::message::parse_orchestration_notice(text)
+        }
+        _ => None,
+    };
     if let Some(body) = task_notice {
         wrap = wrap
             .py(4.0)
             .child(parts::message::task_notice(cx, &it.id, body));
+    } else if let Some((label_key, preview, full)) = orch_notice {
+        wrap = wrap.py(4.0).child(parts::message::orchestration_notice(
+            cx, &it.id, label_key, &preview, &full,
+        ));
     } else if user_text {
         // The owner's words: a quiet bubble on the trailing side, inline
         // `[Image #N]` thumbnails right where placed, and any unreferenced
@@ -1397,9 +1407,10 @@ fn item_row(cx: &Tcx, it: &TimelineItem) -> El {
             wrap = wrap.child(g.justify_end().key("user-imgs"));
         }
         if !body.is_empty() {
-            let mut bubble = col()
+            let bubble = col()
                 .key("user")
                 .min_w(0.0)
+                .max_w(620.0)
                 .shrink()
                 .px(14.0)
                 .py(8.0)
@@ -1408,14 +1419,12 @@ fn item_row(cx: &Tcx, it: &TimelineItem) -> El {
                 .child(parts::message::rich_text_with_images(
                     cx, &it.id, &body, &paths, pending,
                 ));
-            if !cx.s.has_multiple_visible_tiles() {
-                bubble = bubble.max_w(620.0);
-            }
             // The actions sit beside the bubble, where they cover none of it.
             wrap = wrap.hover_group().child(
                 row()
                     .key("user-line")
                     .w_full()
+                    .pl(36.0)
                     .justify_end()
                     .items_start()
                     .gap(6.0)

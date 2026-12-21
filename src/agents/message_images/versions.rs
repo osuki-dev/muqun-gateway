@@ -123,7 +123,7 @@ fn acquire_with_store(
         registry.remove(index);
     }
     let root = match store {
-        Some(root) => root,
+        Some(root) => std::fs::canonicalize(root).map_err(|_| "original_storage_unavailable")?,
         None => original_store()?,
     };
     let uploads = crate::platform::uploads::uploads_dir()

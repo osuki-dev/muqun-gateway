@@ -955,6 +955,20 @@ impl AgentManager {
         Ok(())
     }
 
+    /// Publish a session change made outside the adapter's event stream.
+    pub async fn publish_session_updated(&self, info: crate::agents::AgentSessionInfo) -> u64 {
+        let asid = info.asid.clone();
+        let seq = self.mirror.update_session(info.clone()).await;
+        let mut event = AgentDomainEvent::SessionUpdated {
+            asid,
+            info: Box::new(info),
+            seq,
+        };
+        self.mirror.stamp_event(&mut event);
+        let _ = self.events_tx.send(event);
+        seq
+    }
+
     pub fn agent(&self) -> &Arc<dyn AgentPort> {
         &self.agent
     }

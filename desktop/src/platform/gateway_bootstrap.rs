@@ -1,5 +1,5 @@
 //! First-launch Gateway provisioning delegates to the packaged distribution
-//! installer. It never downloads binaries or repairs an existing installation.
+//! installer, and starts an installed local Gateway automatically when needed.
 use crate::model::inbox::{Inbox, UiAction, Update};
 use std::{
     fs::{self, OpenOptions},
@@ -14,6 +14,7 @@ use std::{
 };
 
 const ATTEMPT: &str = "gateway-bootstrap.attempt";
+const START_ATTEMPT: &str = "gateway-bootstrap-start.attempt";
 const DEADLINE: Duration = Duration::from_secs(480);
 static CONTEXT: OnceLock<Arc<Context>> = OnceLock::new();
 
@@ -144,7 +145,9 @@ pub fn initialize(state_dir: PathBuf, inbox: Arc<Inbox>) {
     let Ok(executable) = std::env::current_exe() else {
         return;
     };
-    let installer = packaged_installer(&executable).or_else(source_installer);
+    let packaged = packaged_installer(&executable);
+    let has_packaged = packaged.is_some();
+    let installer = packaged.or_else(source_installer);
     // An unpackaged Cargo build runs directly from its build profile directory.
     // A damaged installed package still has to pass the Gateway check.
     if installer.is_none()
@@ -154,6 +157,9 @@ pub fn initialize(state_dir: PathBuf, inbox: Arc<Inbox>) {
     {
         return;
     }
+    // A packaged Desktop without a previous failed/interrupted install attempt
+    // automatically provisions the matching channel's Gateway on first launch.
+    let auto_first_launch = has_packaged && !state_dir.join(ATTEMPT).exists();
     let context = Arc::new(Context {
         changed: Condvar::new(),
         state: state_dir,
@@ -164,7 +170,7 @@ pub fn initialize(state_dir: PathBuf, inbox: Arc<Inbox>) {
         status: Mutex::new(Status::Checking),
     });
     if CONTEXT.set(context.clone()).is_ok() {
-        begin(context, false);
+        begin(context, auto_first_launch, auto_first_launch);
     }
 }
 
@@ -201,30 +207,40 @@ pub fn shutdown() {
 
 pub fn retry() {
     if let Some(context) = CONTEXT.get() {
-        begin(context.clone(), true);
+        begin(context.clone(), true, false);
     }
 }
 
-fn begin(context: Arc<Context>, consent: bool) {
+fn begin(context: Arc<Context>, consent: bool, auto_first_launch: bool) {
     if context.running.swap(true, Ordering::AcqRel) {
         return;
     }
     context.cancel.store(false, Ordering::Release);
     std::thread::spawn(move || {
-        let result = provision(&context, consent, DEADLINE);
+        let result = provision(&context, consent, deadline_for(&context));
+        let completed_auto = auto_first_launch && result == Status::Ready;
+        let published = if completed_auto {
+            Status::Existing
+        } else {
+            result.clone()
+        };
         {
             let mut status = context.status.lock().unwrap();
-            *status = result.clone();
+            *status = published.clone();
             context.running.store(false, Ordering::Release);
             context.changed.notify_all();
         }
         context
             .inbox
-            .push(Update::Ui(UiAction::LocalGatewayStatus(result.clone())));
-        if result == Status::Ready {
+            .push(Update::Ui(UiAction::LocalGatewayStatus(published)));
+        if result == Status::Ready || completed_auto {
             context.inbox.push(Update::Ui(UiAction::LocalGatewayReady));
         }
     });
+}
+
+fn deadline_for(_context: &Context) -> Duration {
+    DEADLINE
 }
 
 /// What would bring this computer's Gateway up now (file checks only; call
@@ -250,8 +266,12 @@ fn installed_gateway() -> Option<PathBuf> {
     {
         paths.push(bin.into());
     }
+    installed_gateway_in(&paths)
+}
+
+fn installed_gateway_in(paths: &[PathBuf]) -> Option<PathBuf> {
     paths
-        .into_iter()
+        .iter()
         .map(|dir| dir.join("muqun-gateway"))
         .find(|path| path.is_file())
 }
@@ -459,16 +479,6 @@ fn provision(context: &Context, consent: bool, deadline: Duration) -> Status {
     {
         paths.push(bin.into());
     }
-    match existing_evidence(
-        &paths,
-        dirs::home_dir().as_deref(),
-        dirs::config_dir().as_deref(),
-        dirs::data_dir().as_deref(),
-    ) {
-        Ok(true) => return Status::Existing,
-        Err(_) => return Status::Failed,
-        Ok(false) => {}
-    }
     use super::coexist::{self, GatewayPresence};
     match coexist::detect(&coexist::gateway_state_dirs()) {
         GatewayPresence::Running { .. } => return Status::Existing,
@@ -480,10 +490,7 @@ fn provision(context: &Context, consent: bool, deadline: Duration) -> Status {
         Some(true) => return Status::Existing,
         None => return Status::Failed,
     }
-    let Some(installer) = &context.installer else {
-        return Status::Failed;
-    };
-    install_once(context, installer, &paths, consent, deadline, || {
+    let ready_probe = || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -493,7 +500,45 @@ fn provision(context: &Context, consent: bool, deadline: Duration) -> Status {
                     .block_on(crate::hub::discover_local_gateway())
                     .is_some()
             })
-    })
+    };
+    match existing_evidence(
+        &paths,
+        dirs::home_dir().as_deref(),
+        dirs::config_dir().as_deref(),
+        dirs::data_dir().as_deref(),
+    ) {
+        Ok(true) => {
+            // An installed but stopped local Gateway is started automatically once
+            // (and `projection::maintain_local_gateway_update` immediately checks and
+            // auto-updates it to this Desktop's release channel once it answers).
+            if let Some(gateway) = installed_gateway_in(&paths) {
+                let marker = context.state.join(START_ATTEMPT);
+                if consent || !marker.exists() {
+                    let _ = fs::create_dir_all(&context.state);
+                    let _ = private_file(&marker);
+                    {
+                        let mut current = context.status.lock().unwrap();
+                        *current = Status::Starting;
+                    }
+                    context
+                        .inbox
+                        .push(Update::Ui(UiAction::LocalGatewayStatus(Status::Starting)));
+                    let started = start_with(&gateway, START_TIMEOUT, ready_probe);
+                    if started == Status::Existing {
+                        let _ = fs::remove_file(&marker);
+                    }
+                    return started;
+                }
+            }
+            return Status::Existing;
+        }
+        Err(_) => return Status::Failed,
+        Ok(false) => {}
+    }
+    let Some(installer) = &context.installer else {
+        return Status::Failed;
+    };
+    install_once(context, installer, &paths, consent, deadline, ready_probe)
 }
 
 /// The Desktop instance owns an *attempt*. An unrelated subprocess can

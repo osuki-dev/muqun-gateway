@@ -15,7 +15,6 @@ use sha2::{Digest, Sha256};
 use super::directories::expand_directory_param;
 use super::domain::{AgentSessionId, ModelRef, PermissionDecision, SessionQuery};
 use super::message_images;
-use super::ports::mirror::SessionMirrorPort;
 use crate::platform::git;
 use crate::platform::vcs_routes::{
     self, VcsAiCommitBody, VcsAiCommitOutcome, VcsCheckoutBody, VcsCommitBody, VcsCommitsQuery,
@@ -4803,7 +4802,7 @@ async fn move_agent_session(
         .get_session(&asid)
         .await
         .map_err(agent_error)?;
-    manager.mirror().update_session(info.clone()).await;
+    manager.publish_session_updated(info.clone()).await;
     Ok(Json(content_envelope(
         serde_json::to_value(&info).unwrap_or(Value::Null),
     )))
@@ -5226,6 +5225,7 @@ async fn kill_agent_shell(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::ports::mirror::SessionMirrorPort;
 
     #[test]
     fn switch_model_body_accepts_the_wrapped_shape_the_app_sends() {

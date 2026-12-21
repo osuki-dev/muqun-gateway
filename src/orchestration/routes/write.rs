@@ -220,6 +220,7 @@ async fn record_moved(state: &AppState) {
 /// move, even when no client is connected: on every task change that can
 /// move it, and every 4 s.
 pub(crate) fn spawn_reconciler(state: AppState) {
+    crate::orchestration::bots::runtime::resume_queued_dispatches(state.clone());
     let mut events = state.task_events.subscribe();
     tokio::spawn(async move {
         use crate::tasks::events::TaskDomainEvent;

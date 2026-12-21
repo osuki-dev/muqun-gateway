@@ -151,6 +151,18 @@ pub fn installed_package() -> bool {
     Package::current().is_ok()
 }
 
+/// Whether Desktop should automatically check and keep the local Gateway
+/// aligned with [`preferred_gateway_channel`] on startup (including right after
+/// a Desktop update & restart) and during periodic background checks.
+pub fn should_auto_update_gateway() -> bool {
+    installed_package() || CI_BUILD || std::env::var_os("MUQUN_GATEWAY_CHANNEL").is_some()
+}
+
+/// Whether the packaged Gateway installer script (`install.sh`) is present.
+pub fn has_gateway_installer() -> bool {
+    gateway_installer_script().is_some()
+}
+
 pub async fn check() -> Status {
     check_with_cache(false).await
 }
@@ -273,6 +285,84 @@ pub async fn check_gateway_fresh(installed: Option<String>, is_local: bool) -> G
         true,
     )
     .await
+}
+
+/// Check a Gateway version strictly against an explicit target channel
+/// (`"stable"` or `"preview"`), such as [`preferred_gateway_channel`], so an
+/// installed Desktop keeps its local Gateway aligned with the matching release
+/// channel (including after Desktop itself updates) without ever downgrading a
+/// newer version.
+pub async fn check_gateway_for_channel(
+    installed: Option<String>,
+    is_local: bool,
+    channel: &str,
+    can_self_update: bool,
+    force_refresh: bool,
+) -> GatewayStatus {
+    check_gateway_for_channel_endpoint(
+        GATEWAY_RELEASE_API,
+        installed,
+        is_local,
+        channel,
+        gateway_installer_script().is_some() || can_self_update,
+        force_refresh,
+    )
+    .await
+}
+
+async fn check_gateway_for_channel_endpoint(
+    base: &str,
+    installed: Option<String>,
+    is_local: bool,
+    channel: &str,
+    can_install_local: bool,
+    force_refresh: bool,
+) -> GatewayStatus {
+    if !matches!(channel, "stable" | "preview") {
+        return GatewayStatus::Failed("Invalid release channel".into());
+    }
+    let Some(raw_installed) = installed else {
+        return GatewayStatus::NotInstalled;
+    };
+    let installed = raw_installed.trim().trim_start_matches('v').to_owned();
+    let Ok(current) = ReleaseVersion::parse(&installed) else {
+        return GatewayStatus::Failed("Unrecognized gateway version".into());
+    };
+    let value = match fetch_release_version(base, channel, force_refresh).await {
+        Ok(Some(value)) => value,
+        Ok(None) => return GatewayStatus::NoRelease { installed },
+        Err(error) => {
+            tracing::debug!(%error, %channel, "Gateway release check failed");
+            return GatewayStatus::Failed(error.to_string());
+        }
+    };
+    let cleaned = value.trim().trim_start_matches('v');
+    let Ok(latest) = ReleaseVersion::parse(cleaned) else {
+        return GatewayStatus::Failed("Invalid release version".into());
+    };
+    let expect_preview = channel == "preview";
+    if latest.is_preview() != expect_preview || cleaned.ends_with("-preview.0") {
+        return GatewayStatus::Failed("Invalid release for this channel".into());
+    }
+    if latest > current {
+        if is_local && can_install_local {
+            GatewayStatus::Available {
+                installed,
+                latest: cleaned.to_owned(),
+                channel: channel.to_owned(),
+                can_install: true,
+            }
+        } else {
+            GatewayStatus::Manual {
+                installed,
+                latest: cleaned.to_owned(),
+                channel: channel.to_owned(),
+                remote: !is_local,
+            }
+        }
+    } else {
+        GatewayStatus::Current { installed }
+    }
 }
 
 async fn check_gateway_endpoint(
@@ -1273,5 +1363,88 @@ Summary: stopped at stage 3.
         );
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn channel_aligned_gateway_check_upgrades_older_preview_to_stable_and_never_downgrades() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/api/releases/gateway",
+            listener.local_addr().unwrap()
+        );
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut input = tokio::io::BufReader::new(&mut stream);
+                let mut line = String::new();
+                input.read_line(&mut line).await.unwrap();
+                assert_eq!(line, "GET /api/releases/gateway/stable HTTP/1.1\r\n");
+                loop {
+                    line.clear();
+                    if input.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let json = r#"{"channel":"stable","version":"0.14.1"}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                    json.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        // 1) Older stable Gateway -> upgrades on stable channel
+        assert_eq!(
+            check_gateway_for_channel_endpoint(
+                &url,
+                Some("0.14.0".into()),
+                true,
+                "stable",
+                true,
+                true
+            )
+            .await,
+            GatewayStatus::Available {
+                installed: "0.14.0".into(),
+                latest: "0.14.1".into(),
+                channel: "stable".into(),
+                can_install: true,
+            }
+        );
+        // 2) Pre-release of 0.14.1 (`0.14.1-preview.74`) -> upgrades cleanly to stable `0.14.1`!
+        assert_eq!(
+            check_gateway_for_channel_endpoint(
+                &url,
+                Some("0.14.1-preview.74".into()),
+                true,
+                "stable",
+                true,
+                true,
+            )
+            .await,
+            GatewayStatus::Available {
+                installed: "0.14.1-preview.74".into(),
+                latest: "0.14.1".into(),
+                channel: "stable".into(),
+                can_install: true,
+            }
+        );
+        // 3) Newer preview (`0.14.2-preview.1`) -> never downgraded to `0.14.1`!
+        assert_eq!(
+            check_gateway_for_channel_endpoint(
+                &url,
+                Some("0.14.2-preview.1".into()),
+                true,
+                "stable",
+                true,
+                true,
+            )
+            .await,
+            GatewayStatus::Current {
+                installed: "0.14.2-preview.1".into(),
+            }
+        );
+        server.await.unwrap();
     }
 }

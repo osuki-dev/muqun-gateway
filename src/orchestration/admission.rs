@@ -475,6 +475,31 @@ pub(crate) async fn admit(
     Ok(Some(run.id.clone()))
 }
 
+/// Admit a delegation to a named Bot: enforces run standing (`RUN_CLOSED`,
+/// `RUN_PAUSED`, `BOTS_CANNOT_DELEGATE`), while keeping the named Bot's own
+/// configured `ReviewerSpec` even when it sits outside the anonymous pools.
+pub(crate) async fn admit_named_bot(
+    state: &AppState,
+    caller: Option<&RunCaller>,
+    caller_asid: Option<&str>,
+    parent_task_id: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(standing) = standing(state, caller, caller_asid, parent_task_id).await else {
+        return Ok(None);
+    };
+    let run = &standing.run;
+    if attention::finished(run) {
+        return Err(RUN_CLOSED.to_owned());
+    }
+    if frozen(run) {
+        return Err(RUN_PAUSED.to_owned());
+    }
+    if !standing.lead {
+        return Err(BOTS_CANNOT_DELEGATE.to_owned());
+    }
+    Ok(Some(run.id.clone()))
+}
+
 fn model_id_matches(configured: &str, requested: &str) -> bool {
     let cfg = configured.trim().to_ascii_lowercase();
     let req = requested.trim().to_ascii_lowercase();

@@ -25,6 +25,8 @@ pub(super) fn mount(router: Router<AppState>) -> Router<AppState> {
         .route("/api/orchestrations/bots", get(list).post(create))
         .route("/api/orchestrations/bots/{id}", put(update))
         .route("/api/orchestrations/bots/{id}/delete", post(delete))
+        .route("/api/orchestrations/bots/{id}/open", post(open_home))
+        .route("/api/orchestrations/bots/{id}/dispatch", post(dispatch))
 }
 
 type Answer = (StatusCode, Json<Value>);
@@ -83,7 +85,7 @@ async fn create(
         .map_err(internal)?
     {
         Wrote::Created(bot) => {
-            publish(&state, BotsChange::Upsert(bot.clone()));
+            publish(&state, BotsChange::Upsert(Box::new(bot.clone())));
             Ok((StatusCode::CREATED, Json(json!(bot))))
         }
         Wrote::NameTaken(holder) => Err(name_taken(&holder)),
@@ -115,7 +117,8 @@ async fn update(
         .map_err(internal)?
     {
         Wrote::Changed(bot) => {
-            publish(&state, BotsChange::Upsert(bot.clone()));
+            crate::orchestration::bots::runtime::sync_renamed_bot(&state, &bot).await;
+            publish(&state, BotsChange::Upsert(Box::new(bot.clone())));
             Ok((StatusCode::OK, Json(json!(bot))))
         }
         Wrote::Unchanged(bot) => Ok((StatusCode::OK, Json(json!(bot)))),
@@ -167,6 +170,45 @@ async fn delete(
             kind(&other)
         ))),
     }
+}
+
+async fn open_home(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    require_device(&state, &headers)?;
+    let is_local_desktop = crate::platform::local_client::caller(&headers).is_some();
+    let parsed: crate::orchestration::bots::runtime::OpenBotBody =
+        if body.iter().all(u8::is_ascii_whitespace) {
+            Default::default()
+        } else {
+            serde_json::from_slice(&body).map_err(|_| invalid_request())?
+        };
+    crate::orchestration::bots::runtime::open_bot(&state, is_local_desktop, &id, parsed).await
+}
+
+async fn dispatch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<crate::orchestration::bots::runtime::DispatchBotBody>, JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    let caller = crate::platform::http::require_device_or_peer(&state, &headers)?;
+    if caller.kind == crate::connectivity::authority::DeviceKind::Gateway {
+        return Err(crate::platform::http::peer_forbidden());
+    }
+    let is_local_desktop = crate::platform::local_client::caller(&headers).is_some();
+    let Ok(Json(parsed)) = body else {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Supply goal and optional source_asid, cwd, attachments, computer_ids, client_ref",
+        ));
+    };
+    crate::orchestration::bots::runtime::dispatch_bot(&state, caller, is_local_desktop, &id, parsed)
+        .await
 }
 
 /// The name of an answer, never its Bot (whose role is not logged).

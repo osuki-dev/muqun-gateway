@@ -30,12 +30,18 @@ pub const KIND: &str = "codex";
 pub const VERSION: &str = "0.163.0";
 const MINIMUM_VERSION: (u64, u64, u64) = (0, 163, 0);
 
-/// Whether `user_agent` names Codex 0.163.0 or anything newer.
-pub(crate) fn accepts_server_version(user_agent: &str) -> bool {
+/// The Codex version named by `user_agent`, when it is 0.163.0 or newer.
+pub(crate) fn server_version(user_agent: &str) -> Option<String> {
     user_agent
         .split(|c: char| !c.is_ascii_digit() && c != '.')
         .filter_map(numeric_version)
-        .any(|version| version >= MINIMUM_VERSION)
+        .find(|version| *version >= MINIMUM_VERSION)
+        .map(|(major, minor, patch)| format!("{major}.{minor}.{patch}"))
+}
+
+/// Whether `user_agent` names Codex 0.163.0 or anything newer.
+pub(crate) fn accepts_server_version(user_agent: &str) -> bool {
+    server_version(user_agent).is_some()
 }
 
 fn numeric_version(token: &str) -> Option<(u64, u64, u64)> {

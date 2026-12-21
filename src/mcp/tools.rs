@@ -593,6 +593,9 @@ pub(crate) struct DelegateArgs {
     /// "work" (default) or "review". Always use "review" for code review or acceptance review: the Gateway selects from the Shepherd pool, never the coding Bot pool. Omit agent_id/model to use the configured priority.
     #[serde(default)]
     pub purpose: crate::orchestration::kernel::types::WorkPurpose,
+    /// Optional name or id of a named Bot configured on this Gateway: fills agent_id, model, variant, machine, and reuses that Bot's single resident session when idle.
+    #[serde(default)]
+    pub bot: Option<String>,
     /// Absolute project directory on this computer (any existing one).
     #[serde(default)]
     pub cwd: Option<String>,
@@ -1895,6 +1898,12 @@ impl MuqunMcp {
             Err(refused) => return Ok(refused),
         };
         let goal = args.goal.clone();
+        let named_bot = args
+            .bot
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let machine = args.machine.clone();
         let reuse_task_id = args
             .reuse_task_id
@@ -1944,7 +1953,84 @@ impl MuqunMcp {
         };
         let run_caller = super::run_tokens::run_caller(&self.state, &self.session, &call).await;
         let parent_task_id = by.parent.as_ref().map(|t| t.0.clone());
-        let (view, run_id) = if let Some(reuse_id) = reuse_task_id {
+        let (view, run_id) = if let Some(bot_query) = named_bot {
+            let run_id = match admission::admit_named_bot(
+                &self.state,
+                run_caller.as_ref(),
+                caller_parent_asid.as_deref(),
+                parent_task_id.as_deref(),
+            )
+            .await
+            {
+                Ok(run_id) => run_id,
+                Err(refusal) => return Ok(admission_refusal(&refusal)),
+            };
+            let auto_approve = crate::orchestration::bot_auto_approve(&self.state);
+            let (bot, existing_asid, extra_role) =
+                match crate::orchestration::bots::runtime::prepare_mcp_delegation(
+                    &self.state,
+                    &bot_query,
+                    request.cwd.as_deref(),
+                    auto_approve,
+                )
+                .await
+                {
+                    Ok(prepared) => prepared,
+                    Err(msg) => return Ok(invalid(&msg)),
+                };
+            request.agent_id = Some(bot.spec.agent.clone());
+            request.model = bot.spec.model.clone();
+            request.variant = bot.spec.variant.clone();
+            request.machine = bot.spec.machine.clone();
+            request.label = Some(format!(
+                "@{}: {}",
+                bot.name,
+                crate::orchestration::concise_excerpt(&goal, 96)
+            ));
+            self.as_run_lead(
+                run_id.as_deref(),
+                caller_parent_asid.as_deref(),
+                &mut by,
+                &mut caller,
+            )
+            .await;
+            request.spec = run_id
+                .is_some()
+                .then(|| spec.clone())
+                .filter(|spec| *spec != WorkSpec::default());
+            let agent = request.agent_id.clone();
+            let seat = bot_seat(run_id.as_deref());
+            match self
+                .state
+                .tasks
+                .delegate_with(
+                    &self.state,
+                    by,
+                    request,
+                    existing_asid.as_deref(),
+                    None,
+                    auto_approve,
+                    extra_role.as_deref(),
+                    seat.as_ref(),
+                )
+                .await
+            {
+                Ok(view) => {
+                    if let (Some(ref asid), true) = (&existing_asid, extra_role.is_some()) {
+                        let _ = crate::orchestration::bots::store::mark_role_delivered(
+                            &self.state.db,
+                            &bot.id,
+                            &bot.spec.agent,
+                            asid,
+                            bot.rev,
+                        )
+                        .await;
+                    }
+                    (view, run_id)
+                }
+                Err(error) => return Ok(delegate_error(agent.as_deref(), error)),
+            }
+        } else if let Some(reuse_id) = reuse_task_id {
             if remote {
                 return Ok(invalid(
                     "reuse_task_id is only supported for sub-tasks on this computer",

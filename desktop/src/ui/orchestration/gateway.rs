@@ -756,6 +756,9 @@ pub struct Intake {
     /// Computers whose gateway keeps the per-session switch
     /// (`agent_orchestration_session_switch_v1`).
     switches: HashSet<String>,
+    /// Computers whose gateway supports persistent resident Bot sessions
+    /// (`agent_orchestration_bot_sessions_v1`).
+    bot_sessions: HashSet<String>,
     /// Computers whose gateway does not start runs at all: messages there
     /// go as typed until it reports again.
     no_orchestration: HashSet<String>,
@@ -802,6 +805,10 @@ pub fn note_gateway_capabilities(
     for (known, name) in [
         (&mut intake.routing, CAPABILITY_INTAKE),
         (&mut intake.switches, CAPABILITY_SWITCH),
+        (
+            &mut intake.bot_sessions,
+            crate::hub::BOT_SESSIONS_CAPABILITY,
+        ),
     ] {
         if has(name) {
             known.insert(key.clone());
@@ -815,6 +822,14 @@ pub fn note_gateway_capabilities(
     read_session_switches(s, &key, true);
     resend_unanswered(s, &key);
     release_held(s, &key);
+}
+
+/// Whether `computer`'s gateway has reported its capabilities and lacks
+/// persistent resident Bot sessions (`agent_orchestration_bot_sessions_v1`).
+pub(crate) fn gateway_lacks_bot_sessions(s: &UiState, computer: &str) -> bool {
+    let key = crate::config::normalize_active_computer(computer);
+    s.orchestration.intake.reported.contains(&key)
+        && !s.orchestration.intake.bot_sessions.contains(&key)
 }
 
 /// Whether `computer`'s gateway is known to route messages itself.
@@ -2534,7 +2549,10 @@ pub fn on_gateway_orchestration(
     }
 }
 
-fn parse_gateway_model(model: Option<&str>, variant: Option<&str>) -> Option<ModelRef> {
+pub(in crate::ui) fn parse_gateway_model(
+    model: Option<&str>,
+    variant: Option<&str>,
+) -> Option<ModelRef> {
     let model = model.map(str::trim).filter(|m| !m.is_empty())?;
     let (provider_id, model_id) = match model.split_once('/') {
         Some((p, m)) => (p.to_string(), m.to_string()),

@@ -532,9 +532,10 @@ pub fn view(cx: &Tcx, echo: &Echo) -> El {
         super::parts::message::strip_image_placeholders(raw_body)
     };
     if !body.is_empty() {
-        let mut bubble = col()
+        let bubble = col()
             .key("user")
             .min_w(0.0)
+            .max_w(620.0)
             .shrink()
             .px(14.0)
             .py(8.0)
@@ -547,15 +548,19 @@ pub fn view(cx: &Tcx, echo: &Echo) -> El {
                 if has_inline { &paths } else { &[] },
                 0,
             ));
-        if !cx.s.has_multiple_visible_tiles() {
-            bubble = bubble.max_w(620.0);
-        }
         let bubble = match echo.state {
             EchoState::Sending => bubble.opacity(0.7),
             EchoState::Failed => bubble.border(1.0, k.c.danger.border),
             EchoState::Sent => bubble,
         };
-        wrap = wrap.child(row().key("user-line").w_full().justify_end().child(bubble));
+        wrap = wrap.child(
+            row()
+                .key("user-line")
+                .w_full()
+                .pl(36.0)
+                .justify_end()
+                .child(bubble),
+        );
     }
     let note = |words: &str, color| text(words.to_string()).font(k.ty.caption()).color(color);
     let status = match echo.state {

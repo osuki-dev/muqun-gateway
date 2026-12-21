@@ -1670,5 +1670,22 @@
   "Update this Gateway to manage its storage.": "Update this Gateway to manage its storage.",
   "Originals, attachments and conversations are kept.": "Originals, attachments and conversations are kept.",
   "Clear Gateway preview cache": "Clear Gateway preview cache",
-  "Sent": "Sent"
+  "Sent": "Sent",
+  "Model configuration": "Model configuration",
+  "Follow global settings": "Follow global settings",
+  "Configure this orchestration": "Configure this orchestration",
+  "Global model defaults": "Global model defaults",
+  "Lead pool · Plan & Review": "Lead pool · Plan & Review",
+  "Bot pool · Execution": "Bot pool · Execution",
+  "No models configured": "No models configured",
+  "On quota exhaustion, switch in priority order within the effective pool only. If none is available, pause.": "On quota exhaustion, switch in priority order within the effective pool only. If none is available, pause.",
+  "Uses the latest global Lead and Bot pools. Saving this choice removes the local override.": "Uses the latest global Lead and Bot pools. Saving this choice removes the local override.",
+  "Orchestration model pools saved": "Orchestration model pools saved",
+  "Assigning to {bots}…": "Assigning to {bots}…",
+  "Queued for @{bot} (#{pos})": "Queued for @{bot} (#{pos})",
+  "Assigned to @{bot}": "Assigned to @{bot}",
+  "Update this computer's Gateway to use @Bot resident sessions.": "Update this computer's Gateway to use @Bot resident sessions.",
+  "Review feedback": "Review feedback",
+  "Orchestration update": "Orchestration update",
+  "Verification check": "Verification check"
 }

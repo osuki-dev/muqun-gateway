@@ -1142,7 +1142,7 @@ impl TaskService {
         }
     }
 
-    pub(super) fn mark_task_session(&self, asid: &str) {
+    pub(crate) fn mark_task_session(&self, asid: &str) {
         if let Ok(mut live) = self.live.lock() {
             live.task_sessions.insert(asid.to_owned(), true);
         }

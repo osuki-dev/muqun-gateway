@@ -222,6 +222,11 @@ pub enum Command {
         asid: AgentSessionId,
         title: String,
     },
+    /// Move a listed session to another working directory.
+    MoveSession {
+        asid: AgentSessionId,
+        directory: String,
+    },
     /// Delete a listed session (and clear it if it is open).
     DeleteSession(AgentSessionId),
     /// Fork a session into a new one and open it.

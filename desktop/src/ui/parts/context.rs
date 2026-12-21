@@ -401,17 +401,6 @@ fn context_occupancy_caption(language: Language, used: u64, limit: u64) -> Strin
     }
 }
 
-fn heading(k: &Kit, label: &str) -> El {
-    text(label.to_string())
-        .font(k.ty.small_medium)
-        .color(k.c.text_faint)
-        .pt(6.0)
-}
-
-fn divider(k: &Kit) -> El {
-    el().w_full().h(1.0).fill(k.c.border_weak.alpha(0.55))
-}
-
 fn fact(k: &Kit, label: &str, value: String) -> El {
     row()
         .w_full()
@@ -691,10 +680,10 @@ fn single_plan_badge<'a>(available: Option<&'a Value>, buckets: &[&'a Value]) ->
 fn plan_badge(k: &Kit, plan: &str) -> El {
     row()
         .key("plan-badge")
-        .px(7.0)
-        .py(2.0)
+        .px(8.0)
+        .py(3.0)
         .radius(k.radius.sm)
-        .fill(k.c.layer_02)
+        .fill(k.c.layer_02.alpha(0.7))
         .border(1.0, k.c.border_weak.alpha(0.5))
         .center_y()
         .child(
@@ -975,7 +964,7 @@ pub fn limits_section(s: &UiState, k: &Kit, agent: &str) -> Option<El> {
         .child(
             text(t("Account limits").to_string())
                 .font(k.ty.small_medium)
-                .color(k.c.text_faint)
+                .color(k.c.text_muted)
                 .grow(1.0),
         );
     if let Some(plan) = single_plan {
@@ -983,7 +972,7 @@ pub fn limits_section(s: &UiState, k: &Kit, agent: &str) -> Option<El> {
     }
     header = header.child(refresh_control);
 
-    let mut block = col().key("limits").w_full().gap(8.0).child(header);
+    let mut block = col().key("limits").w_full().gap(10.0).child(header);
 
     let Some(loaded) = loaded else {
         return Some(block.child(crate::ui::art::ActivityMark::Compact.build(k)));
@@ -1118,14 +1107,30 @@ pub fn limits_section(s: &UiState, k: &Kit, agent: &str) -> Option<El> {
                 .px(14.0)
                 .py(12.0)
                 .radius(k.radius.lg)
-                .fill(k.c.layer_01.alpha(0.45))
-                .border(1.0, k.c.border_weak.alpha(0.35))
-                .child(fact(k, &label, value));
+                .fill(k.c.layer_02.alpha(if k.dark { 0.45 } else { 0.55 }))
+                .border(1.0, k.c.border_weak.alpha(0.4))
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(10.0)
+                        .child(text(label).font(k.ty.small).color(k.c.text_muted).grow(1.0))
+                        .child(
+                            text(value)
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_base)
+                                .single_line(),
+                        ),
+                );
             if let Some(fraction) = remaining_fraction(w) {
                 row_block = row_block.child(remaining_bar(k, "remaining-bar", fraction));
             }
-            row_block =
-                row_block.child(text(footnote).font(k.ty.small).color(k.c.text_muted).wrap());
+            row_block = row_block.child(
+                text(footnote)
+                    .font(k.ty.caption())
+                    .color(k.c.text_faint)
+                    .wrap(),
+            );
             block = block.child(row_block);
         }
 
@@ -1135,12 +1140,12 @@ pub fn limits_section(s: &UiState, k: &Kit, agent: &str) -> Option<El> {
             let mut summary = col()
                 .key(format!("b{bi}-summary"))
                 .w_full()
-                .gap(6.0)
+                .gap(8.0)
                 .px(14.0)
-                .py(10.0)
+                .py(12.0)
                 .radius(k.radius.lg)
-                .fill(k.c.layer_01.alpha(0.35))
-                .border(1.0, k.c.border_weak.alpha(0.3));
+                .fill(k.c.layer_02.alpha(if k.dark { 0.35 } else { 0.45 }))
+                .border(1.0, k.c.border_weak.alpha(0.35));
             if let Some(c) = credits {
                 summary = summary.child(fact(
                     k,
@@ -1204,8 +1209,8 @@ pub fn limits_section(s: &UiState, k: &Kit, agent: &str) -> Option<El> {
                 .px(14.0)
                 .py(12.0)
                 .radius(k.radius.lg)
-                .fill(k.c.layer_01.alpha(0.45))
-                .border(1.0, k.c.border_weak.alpha(0.35))
+                .fill(k.c.layer_02.alpha(if k.dark { 0.45 } else { 0.55 }))
+                .border(1.0, k.c.border_weak.alpha(0.4))
                 .child(fact(
                     k,
                     t("Monthly credit limit"),
@@ -1301,6 +1306,72 @@ fn format_cost(language: Language, cost: f64) -> String {
     }
 }
 
+/// A raised, theme-aware card used inside the context popover.
+fn context_card(s: &UiState, k: &Kit, key: &'static str) -> El {
+    let look = s.look();
+    look.row_card(k, col().key(key), k.radius.lg)
+        .w_full()
+        .gap(8.0)
+        .px(14.0)
+        .py(12.0)
+}
+
+fn section_label(k: &Kit, label: &str) -> El {
+    text(label.to_string())
+        .font(k.ty.small_medium)
+        .color(k.c.text_muted)
+        .pt(2.0)
+}
+
+fn context_fact(k: &Kit, label: &str, value: String) -> El {
+    row()
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .center_y()
+        .child(
+            text(label.to_string())
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .shrink(),
+        )
+        .child(
+            text(value)
+                .font(k.ty.small_medium)
+                .color(k.c.text_base)
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        )
+}
+
+fn token_tile(k: &Kit, key: String, label: &str, value: String) -> El {
+    col()
+        .key(key)
+        .w(0.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(3.0)
+        .px(10.0)
+        .py(8.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_02.alpha(if k.dark { 0.45 } else { 0.55 }))
+        .border(1.0, k.c.border_weak.alpha(0.4))
+        .child(
+            text(label.to_string())
+                .font(k.ty.caption())
+                .color(k.c.text_faint)
+                .single_line(),
+        )
+        .child(
+            text(value)
+                .font(k.ty.small_medium)
+                .color(k.c.text_base)
+                .single_line(),
+        )
+}
+
 fn content(s: &UiState, k: &Kit, asid: &str) -> Option<El> {
     let info = s.session_by_id(asid)?;
     let language = s.cfg.general.language;
@@ -1308,12 +1379,12 @@ fn content(s: &UiState, k: &Kit, asid: &str) -> Option<El> {
     let close = |s: &mut UiState| s.context_open = None;
     let mut body = col()
         .key(format!("context-body-{asid}"))
-        .w(460.0)
+        .w(468.0)
         .shrink()
         .min_w(0.0)
-        .gap(10.0)
-        .px(14.0)
-        .py(12.0);
+        .gap(14.0)
+        .px(18.0)
+        .py(16.0);
 
     // Header: title + session caption + close.
     let mut title_col = col().grow(1.0).shrink().gap(2.0).child(
@@ -1340,78 +1411,106 @@ fn content(s: &UiState, k: &Kit, asid: &str) -> Option<El> {
         ),
     );
 
-    // Context occupancy block.
+    // Context occupancy hero card.
+    let message_count = context_message_count(s, asid, info);
+    let mut occupancy = context_card(s, k, "context-occupancy-card").gap(10.0);
     match usage(s, info) {
         Some((used, Some(limit))) => {
             let fraction = (used as f32 / limit as f32).clamp(0.0, 1.0);
             let pct_color = tone(k, fraction);
-            body = body
+            occupancy = occupancy
                 .child(
                     row()
                         .w_full()
                         .center_y()
+                        .gap(12.0)
                         .child(
-                            text(t("Context used").to_string())
-                                .font(k.ty.small_medium)
-                                .color(k.c.text_base)
-                                .grow(1.0),
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    text(t("Context used").to_string())
+                                        .font(k.ty.small_medium)
+                                        .color(k.c.text_base),
+                                )
+                                .child(
+                                    text(context_occupancy_caption(language, used, limit))
+                                        .font(k.ty.small)
+                                        .color(k.c.text_faint)
+                                        .wrap(),
+                                ),
                         )
                         .child(
                             text(format!(
                                 "{:.1}%",
                                 (used as f64 / limit as f64 * 100.0).min(100.0)
                             ))
-                            .font(k.ty.small_medium)
+                            .font(rune::TextStyle {
+                                size: 22.0,
+                                line_height: 26.0,
+                                ..k.ty.ui_medium
+                            })
                             .color(pct_color),
                         ),
                 )
-                .child(full_bar(k, "context-bar", fraction, 5.0))
-                .child(crate::ui::muted(
-                    k,
-                    context_occupancy_caption(language, used, limit),
-                ));
+                .child(full_bar(k, "context-bar", fraction, 6.0));
         }
         Some((used, None)) => {
-            body = body
+            occupancy = occupancy
                 .child(fact(
                     k,
                     t("Context used"),
                     t("no window reported for this model").to_string(),
                 ))
-                .child(crate::ui::muted(
-                    k,
-                    match language {
+                .child(
+                    text(match language {
                         Language::En => format!("{} tokens the model last read", grouped(used)),
                         _ => format!("{} {}", grouped(used), t("tokens read; no window reported")),
-                    },
-                ));
+                    })
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .wrap(),
+                );
         }
         None => {
-            body = body.child(fact(k, t("Context used"), t("Not available").to_string()));
+            occupancy = occupancy.child(fact(k, t("Context used"), t("Not available").to_string()));
         }
     }
-    if let Some(messages) = context_message_count(s, asid, info) {
-        body = body.child(
-            text(match language {
-                Language::En if messages == 1 => "1 message in context".to_string(),
-                Language::En => format!("{messages} messages in context"),
-                _ => format!("{messages} {}", t("messages in context")),
-            })
-            .key("context-messages")
-            .font(k.ty.small)
-            .color(k.c.text_faint),
+    if let Some(messages) = message_count {
+        occupancy = occupancy.child(
+            row().w_full().center_y().child(
+                row()
+                    .px(8.0)
+                    .py(3.0)
+                    .radius(k.radius.sm)
+                    .fill(k.c.layer_02.alpha(if k.dark { 0.5 } else { 0.6 }))
+                    .border(1.0, k.c.border_weak.alpha(0.4))
+                    .child(
+                        text(match language {
+                            Language::En if messages == 1 => "1 message in context".to_string(),
+                            Language::En => format!("{messages} messages in context"),
+                            _ => format!("{messages} {}", t("messages in context")),
+                        })
+                        .key("context-messages")
+                        .font(k.ty.caption())
+                        .color(k.c.text_muted),
+                    ),
+            ),
         );
     }
+    body = body.child(occupancy);
 
     // Account limits section (matches App order: right under context occupancy).
     if let Some(limits) = limits_section(s, k, &info.agent_id) {
-        body = body.child(divider(k)).child(limits);
+        body = body.child(limits);
     }
 
     // This session facts & cumulative token spend.
-    body = body.child(divider(k)).child(heading(k, t("This session")));
+    body = body.child(section_label(k, t("This session")));
+    let mut facts = context_card(s, k, "context-session-card").gap(10.0);
     if let Some(cost) = info.cost.filter(|c| c.is_finite() && *c >= 0.0) {
-        body = body.child(fact_accent(
+        facts = facts.child(fact_accent(
             k,
             t("Estimated cost"),
             format_cost(language, cost),
@@ -1419,39 +1518,66 @@ fn content(s: &UiState, k: &Kit, asid: &str) -> Option<El> {
         ));
     }
     if let Some(dir) = &info.directory {
-        body = body.child(fact(k, t("Project"), dir.clone()));
+        facts = facts.child(context_fact(k, t("Project"), dir.clone()));
     }
     if let Some(model_name) = display_model_name(s, asid, info) {
-        body = body.child(fact(k, t("Model"), model_name));
+        facts = facts.child(context_fact(k, t("Model"), model_name));
     }
-    if let Some(tokens) = info.tokens.as_ref() {
+    body = body.child(facts);
+
+    let token_source = info
+        .tokens
+        .as_ref()
+        .or_else(|| info.context_usage.as_ref().and_then(|c| c.tokens.as_ref()));
+    if let Some(tokens) = token_source {
         let total = tokens_total(tokens);
-        body = body
-            .child(fact(k, t("Tokens this session"), grouped(total)))
-            .child(fact(k, t("Input"), grouped(tokens.input)))
-            .child(fact(k, t("Output"), grouped(tokens.output)));
+        let mut stats = context_card(s, k, "context-token-card").gap(10.0);
+        stats = stats.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text(t("Tokens this session").to_string())
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted)
+                        .grow(1.0),
+                )
+                .child(
+                    text(grouped(total))
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
+                ),
+        );
+        let mut pairs: Vec<(&str, String)> = vec![
+            (t("Input"), grouped(tokens.input)),
+            (t("Output"), grouped(tokens.output)),
+        ];
         if let Some(n) = tokens.reasoning {
-            body = body.child(fact(k, t("Reasoning"), grouped(n)));
+            pairs.push((t("Reasoning"), grouped(n)));
         }
         if let Some(n) = tokens.cache_read {
-            body = body.child(fact(k, t("Cache read"), grouped(n)));
+            pairs.push((t("Cache read"), grouped(n)));
         }
         if let Some(n) = tokens.cache_write {
-            body = body.child(fact(k, t("Cache write"), grouped(n)));
+            pairs.push((t("Cache write"), grouped(n)));
         }
-    } else if let Some(tokens) = info.context_usage.as_ref().and_then(|c| c.tokens.as_ref()) {
-        body = body
-            .child(fact(k, t("Input"), grouped(tokens.input)))
-            .child(fact(k, t("Output"), grouped(tokens.output)));
-        if let Some(n) = tokens.reasoning {
-            body = body.child(fact(k, t("Reasoning"), grouped(n)));
+        let mut idx = 0;
+        while idx < pairs.len() {
+            let end = (idx + 2).min(pairs.len());
+            let mut row_cells = row().w_full().gap(8.0);
+            for (cell, (label, value)) in pairs[idx..end].iter().enumerate() {
+                row_cells = row_cells.child(token_tile(
+                    k,
+                    format!("token-tile-{}-{}", idx / 2, cell),
+                    label,
+                    value.clone(),
+                ));
+            }
+            stats = stats.child(row_cells);
+            idx = end;
         }
-        if let Some(n) = tokens.cache_read {
-            body = body.child(fact(k, t("Cache read"), grouped(n)));
-        }
-        if let Some(n) = tokens.cache_write {
-            body = body.child(fact(k, t("Cache write"), grouped(n)));
-        }
+        body = body.child(stats);
     }
 
     // Git snapshot (captured by producer on session metadata).
@@ -1459,14 +1585,16 @@ fn content(s: &UiState, k: &Kit, asid: &str) -> Option<El> {
         let has_branch = git.branch.as_deref().is_some_and(|b| !b.is_empty());
         let has_sha = git.sha.as_deref().is_some_and(|s| !s.is_empty());
         if has_branch || has_sha {
-            body = body.child(divider(k)).child(heading(k, t("Git snapshot")));
+            body = body.child(section_label(k, t("Git snapshot")));
+            let mut git_card = context_card(s, k, "context-git-card").gap(8.0);
             if let Some(branch) = git.branch.as_deref().filter(|b| !b.is_empty()) {
-                body = body.child(fact(k, t("Branch"), branch.to_string()));
+                git_card = git_card.child(context_fact(k, t("Branch"), branch.to_string()));
             }
             if let Some(sha) = git.sha.as_deref().filter(|s| !s.is_empty()) {
                 let short: String = sha.chars().take(12).collect();
-                body = body.child(fact(k, t("Commit"), short));
+                git_card = git_card.child(context_fact(k, t("Commit"), short));
             }
+            body = body.child(git_card);
         }
     }
 
@@ -1479,7 +1607,7 @@ fn content(s: &UiState, k: &Kit, asid: &str) -> Option<El> {
         let compacting = is_compacting(s, asid);
         let compact_asid = asid.to_string();
         body = body.child(
-            col().key("context-actions").w_full().pt(4.0).child(
+            col().key("context-actions").w_full().pt(2.0).child(
                 Button::new(if compacting {
                     t("Compacting…")
                 } else {

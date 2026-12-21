@@ -94,6 +94,7 @@ fn inline_original_in(
         return Err("inline_source_too_large");
     }
     private_dir(root).map_err(|_| "original_storage_unavailable")?;
+    let root = std::fs::canonicalize(root).map_err(|_| "original_storage_unavailable")?;
     let staging = root.join(format!("{}.pending", uuid::Uuid::new_v4()));
     let result = (|| {
         let mut options = std::fs::OpenOptions::new();
@@ -137,8 +138,8 @@ fn inline_original_in(
             crate::platform::uploads::sniff_upload_kind(&head).map_or("bin", |kind| kind.extension);
         let hash = hex::encode(hasher.finalize());
         file.flush().map_err(|_| "original_storage_unavailable")?;
-        let path = publish_original(&staging, root, &hash, extension, size)?;
-        Ok((path, root.to_path_buf()))
+        let path = publish_original(&staging, &root, &hash, extension, size)?;
+        Ok((path, root.clone()))
     })();
     let _ = std::fs::remove_file(staging);
     result

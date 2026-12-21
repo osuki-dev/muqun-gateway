@@ -572,6 +572,45 @@ fn bucket_json_exhausted_reason(
     None
 }
 
+fn antigravity_chat_bucket_group(id: &str) -> Option<&'static str> {
+    if id == "antigravity-gemini" || id.starts_with("antigravity-gemini-") {
+        Some("gemini")
+    } else if id == "antigravity-3p"
+        || id.starts_with("antigravity-3p-")
+        || id.starts_with("antigravity-claude")
+    {
+        Some("3p")
+    } else {
+        None
+    }
+}
+
+fn antigravity_model_chat_group(bare: &str) -> Option<&'static str> {
+    if bare.starts_with("gemini") || bare.starts_with("orchestrator") {
+        Some("gemini")
+    } else if bare.starts_with("claude") || bare.starts_with("gpt") {
+        Some("3p")
+    } else {
+        None
+    }
+}
+
+fn pi_bucket_provider(id: &str) -> Option<&'static str> {
+    if id == "pi-deepseek" || id.starts_with("pi-deepseek-") {
+        Some("deepseek")
+    } else if id == "pi-openrouter" {
+        Some("openrouter")
+    } else if id == "pi-github-copilot" {
+        Some("github-copilot")
+    } else if id == "pi-openai-codex" {
+        Some("openai-codex")
+    } else if id == "pi-openai-chatgpt" {
+        Some("openai-chatgpt")
+    } else {
+        None
+    }
+}
+
 pub(crate) fn agent_min_remaining_pct(
     s: &UiState,
     agent_id: &str,
@@ -585,6 +624,9 @@ pub(crate) fn agent_min_remaining_pct(
         return Some(0.0);
     }
     let buckets = raw.get("limits").and_then(|v| v.as_array())?;
+    if buckets.is_empty() {
+        return None;
+    }
     let target_bare = model
         .map(|m| {
             m.model_id
@@ -595,25 +637,78 @@ pub(crate) fn agent_min_remaining_pct(
                 .to_ascii_lowercase()
         })
         .filter(|m| !m.is_empty());
-    let mut min_pct: Option<f64> = None;
-    let mut observe = |pct: f64| {
-        let clamped = pct.clamp(0.0, 100.0);
-        min_pct = Some(match min_pct {
-            Some(cur) => cur.min(clamped),
-            None => clamped,
-        });
-    };
+    let target_provider = model
+        .map(|m| m.provider_id.trim())
+        .filter(|p| !p.is_empty());
+    let all_agy = buckets.iter().all(|b| {
+        b.get("id")
+            .and_then(|v| v.as_str())
+            .is_some_and(|id| id.starts_with("antigravity-"))
+    });
+    let all_pi = buckets.iter().all(|b| {
+        b.get("id")
+            .and_then(|v| v.as_str())
+            .is_some_and(|id| pi_bucket_provider(id).is_some())
+    });
+    let agy_group = target_bare
+        .as_deref()
+        .and_then(antigravity_model_chat_group);
+    let mut bucket_pcts: Vec<f64> = Vec::new();
     for bucket in buckets {
+        let bucket_id = bucket.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        if all_agy {
+            let Some(chat_group) = antigravity_chat_bucket_group(bucket_id) else {
+                continue;
+            };
+            if let Some(wanted) = agy_group {
+                if chat_group != wanted {
+                    continue;
+                }
+            }
+        } else if all_pi {
+            if let Some(provider) = target_provider {
+                if !pi_bucket_provider(bucket_id).is_some_and(|p| p.eq_ignore_ascii_case(provider))
+                {
+                    continue;
+                }
+            }
+        } else if let (Some(limit_model), Some(target)) = (
+            bucket
+                .get("model_id")
+                .and_then(|v| v.as_str())
+                .map(|m| {
+                    m.rsplit('/')
+                        .next()
+                        .unwrap_or(m)
+                        .trim()
+                        .to_ascii_lowercase()
+                })
+                .filter(|m| !m.is_empty()),
+            target_bare.as_deref(),
+        ) {
+            if limit_model != target
+                && !limit_model.contains(target)
+                && !target.contains(&limit_model)
+            {
+                continue;
+            }
+        }
+        let mut bucket_min: Option<f64> = None;
+        let mut observe = |pct: f64| {
+            let clamped = pct.clamp(0.0, 100.0);
+            bucket_min = Some(match bucket_min {
+                Some(cur) => cur.min(clamped),
+                None => clamped,
+            });
+        };
         if let Some(pct) = bucket
             .pointer("/individual_limit/remaining_percent")
             .and_then(|v| v.as_f64())
         {
             observe(pct);
         }
-        let is_grok = bucket
-            .get("id")
-            .and_then(|v| v.as_str())
-            .is_some_and(|id| id.eq_ignore_ascii_case("grok") || id.eq_ignore_ascii_case("cursor"));
+        let is_grok =
+            bucket_id.eq_ignore_ascii_case("grok") || bucket_id.eq_ignore_ascii_case("cursor");
         if let Some(windows) = bucket.get("windows").and_then(|v| v.as_array()) {
             for w in windows {
                 let wid = w.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -632,8 +727,23 @@ pub(crate) fn agent_min_remaining_pct(
                 }
             }
         }
+        if let Some(pct) = bucket_min {
+            bucket_pcts.push(pct);
+        }
     }
-    min_pct
+    if bucket_pcts.is_empty() {
+        return None;
+    }
+    // Independent multi-group pools (Antigravity chat groups, Pi provider
+    // buckets) report the best available group when no specific group/provider
+    // is pinned; single-account agents always report the tightest constraint.
+    let independent_unpinned =
+        (all_agy && agy_group.is_none()) || (all_pi && target_provider.is_none());
+    if independent_unpinned {
+        bucket_pcts.into_iter().reduce(f64::max)
+    } else {
+        bucket_pcts.into_iter().reduce(f64::min)
+    }
 }
 
 pub(crate) fn agent_limits_exhausted(
@@ -662,42 +772,85 @@ pub(crate) fn agent_limits_exhausted(
                 .to_ascii_lowercase()
         })
         .filter(|m| !m.is_empty());
+    let target_provider = model
+        .map(|m| m.provider_id.trim())
+        .filter(|p| !p.is_empty());
     let all_agy = buckets.iter().all(|b| {
         b.get("id")
             .and_then(|v| v.as_str())
             .is_some_and(|id| id.starts_with("antigravity-"))
     });
     if all_agy {
-        if let Some(ref bare) = target_bare {
-            let group = if bare.starts_with("gemini") || bare.starts_with("orchestrator") {
-                Some("antigravity-gemini")
-            } else if bare.starts_with("claude") || bare.starts_with("gpt") {
-                Some("antigravity-3p")
-            } else {
-                None
-            };
-            if let Some(prefix) = group {
-                let matching: Vec<_> = buckets
-                    .iter()
-                    .filter(|b| {
-                        b.get("id").and_then(|v| v.as_str()).is_some_and(|id| {
-                            id.starts_with(prefix)
-                                || (prefix == "antigravity-3p"
-                                    && id.starts_with("antigravity-claude"))
-                        })
-                    })
-                    .collect();
-                if matching.is_empty() {
-                    return None;
-                }
-                let reasons: Vec<_> = matching
-                    .iter()
-                    .filter_map(|b| bucket_json_exhausted_reason(b, target_bare.as_deref()))
-                    .collect();
-                return (reasons.len() == matching.len())
-                    .then(|| reasons.into_iter().next())
-                    .flatten();
+        let chat_buckets: Vec<_> = buckets
+            .iter()
+            .filter(|b| {
+                b.get("id")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|id| antigravity_chat_bucket_group(id).is_some())
+            })
+            .collect();
+        if chat_buckets.is_empty() {
+            return None;
+        }
+        if let Some(wanted) = target_bare
+            .as_deref()
+            .and_then(antigravity_model_chat_group)
+        {
+            let matching: Vec<_> = chat_buckets
+                .iter()
+                .copied()
+                .filter(|b| {
+                    b.get("id")
+                        .and_then(|v| v.as_str())
+                        .and_then(antigravity_chat_bucket_group)
+                        == Some(wanted)
+                })
+                .collect();
+            if matching.is_empty() {
+                return None;
             }
+            let reasons: Vec<_> = matching
+                .iter()
+                .filter_map(|b| bucket_json_exhausted_reason(b, target_bare.as_deref()))
+                .collect();
+            return (reasons.len() == matching.len())
+                .then(|| reasons.into_iter().next())
+                .flatten();
+        }
+        let reasons: Vec<_> = chat_buckets
+            .iter()
+            .filter_map(|b| bucket_json_exhausted_reason(b, target_bare.as_deref()))
+            .collect();
+        return (reasons.len() == chat_buckets.len())
+            .then(|| reasons.into_iter().next())
+            .flatten();
+    }
+    let all_pi = buckets.iter().all(|b| {
+        b.get("id")
+            .and_then(|v| v.as_str())
+            .is_some_and(|id| pi_bucket_provider(id).is_some())
+    });
+    if all_pi {
+        if let Some(provider) = target_provider {
+            let matching: Vec<_> = buckets
+                .iter()
+                .filter(|b| {
+                    b.get("id")
+                        .and_then(|v| v.as_str())
+                        .and_then(pi_bucket_provider)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(provider))
+                })
+                .collect();
+            if matching.is_empty() {
+                return None;
+            }
+            let reasons: Vec<_> = matching
+                .iter()
+                .filter_map(|b| bucket_json_exhausted_reason(b, target_bare.as_deref()))
+                .collect();
+            return (reasons.len() == matching.len())
+                .then(|| reasons.into_iter().next())
+                .flatten();
         }
         let reasons: Vec<_> = buckets
             .iter()

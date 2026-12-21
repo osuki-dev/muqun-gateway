@@ -263,6 +263,112 @@ impl SessionStore {
         Ok(info)
     }
 
+    /// Move a session file into `new_cwd`'s bucket, rewriting the header cwd.
+    /// Returns the session at its new path; the old file is removed only after
+    /// the replacement is written.
+    pub async fn move_file(
+        &self,
+        file: &SessionFile,
+        new_cwd: &str,
+    ) -> Result<SessionFile, AgentError> {
+        let new_cwd = new_cwd.trim().trim_end_matches('/');
+        if new_cwd.is_empty() || !Path::new(new_cwd).is_dir() {
+            return Err(AgentError::WorkspaceMissing(new_cwd.to_string()));
+        }
+        let input = open_regular(&file.path)
+            .await
+            .map_err(|e| not_found_or_io(e, &file.id))?;
+        let mut bytes = Vec::new();
+        input
+            .take((MAX_SESSION_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(io_err)?;
+        if bytes.len() > MAX_SESSION_BYTES {
+            return Err(AgentError::Protocol("pi session exceeds byte limit".into()));
+        }
+        let newline = bytes
+            .iter()
+            .position(|b| *b == b'\n')
+            .unwrap_or(bytes.len());
+        let mut header: Value = serde_json::from_slice(&bytes[..newline])
+            .map_err(|_| AgentError::Protocol("invalid pi session header".into()))?;
+        if header.get("type").and_then(Value::as_str) != Some("session")
+            || header.get("id").and_then(Value::as_str) != Some(file.id.as_str())
+        {
+            return Err(AgentError::Protocol("pi session header mismatch".into()));
+        }
+        header["cwd"] = Value::String(new_cwd.to_string());
+        let mut out =
+            serde_json::to_vec(&header).map_err(|error| AgentError::Protocol(error.to_string()))?;
+        if newline < bytes.len() {
+            out.push(b'\n');
+            out.extend_from_slice(&bytes[newline + 1..]);
+        }
+        let name = file
+            .path
+            .file_name()
+            .ok_or_else(|| AgentError::InvalidRequest("invalid pi session path".into()))?
+            .to_os_string();
+        let flat = file.path.parent() == Some(self.root.as_path());
+        let target_dir = if flat {
+            self.root.clone()
+        } else {
+            self.root.join(Self::dir_for_cwd(new_cwd))
+        };
+        tokio::fs::create_dir_all(&target_dir)
+            .await
+            .map_err(io_err)?;
+        let target_path = target_dir.join(name);
+        if target_path != file.path && target_path.exists() {
+            return Err(AgentError::InvalidRequest(
+                "target pi session file already exists".into(),
+            ));
+        }
+        let temp = target_dir.join(format!(".muqun-{}.tmp", uuid::Uuid::new_v4().simple()));
+        let write = async {
+            use tokio::io::AsyncWriteExt;
+            let mut out_file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)
+                .await
+                .map_err(io_err)?;
+            out_file.write_all(&out).await.map_err(io_err)?;
+            out_file.sync_all().await.map_err(io_err)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                tokio::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
+                    .await
+                    .map_err(io_err)?;
+            }
+            tokio::fs::rename(&temp, &target_path)
+                .await
+                .map_err(io_err)?;
+            if target_path != file.path {
+                tokio::fs::remove_file(&file.path).await.map_err(io_err)?;
+            }
+            Ok::<(), AgentError>(())
+        }
+        .await;
+        if let Err(error) = write {
+            let _ = tokio::fs::remove_file(&temp).await;
+            return Err(error);
+        }
+        if let Ok(mut cache) = self.summaries.lock() {
+            cache.remove(&file.path);
+            cache.remove(&target_path);
+        }
+        Ok(SessionFile {
+            id: file.id.clone(),
+            path: target_path,
+            cwd: new_cwd.to_string(),
+            created_ms: file.created_ms,
+            modified_ms: crate::tasks::domain::now_ms(),
+        })
+    }
+
     /// Remove the session file. Refuses anything not under the store root, so a
     /// forged `SessionFile` cannot turn this into an arbitrary file delete.
     pub async fn delete(&self, file: &SessionFile) -> Result<(), AgentError> {

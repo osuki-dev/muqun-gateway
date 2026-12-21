@@ -1,5 +1,9 @@
 # Latest fixes
 
+- Packaged Desktop installations automatically provision a missing local Gateway, start a stopped local Gateway, and keep the local Gateway updated on the matching release channel (`stable` or `preview`) on startup (including after a Desktop self-update) and periodic idle checks without interrupting active agent turns.
+- Composer `@Bot` mentions dispatch to one or more persistent Named Bot resident sessions without leaving the active conversation, preserve drafts and attachments until accepted, gate on `agent_orchestration_bot_sessions_v1`, resolve per-Bot default directories from Home, and surface a collapsible **Bots** section above **Running** in the sidebar.
+- Shepherd inter-turn review/verification notices render as folded cards instead of full-width user bubbles, plain-text fences wrap cleanly, and user bubbles retain their max width and trailing indent in split view. Restart Desktop after installation; Gateway `v0.14.1+` is recommended for resident Bot sessions.
+
 - Handoff messages retain their collapsible context card in conversation bubbles, including messages received from another session. Raw handoff tags and the full transferred context are no longer expanded by default.
 - Code Mode tool cards recognize interrupted, cancelled, aborted and timed-out calls as terminal states instead of leaving them marked as running. Restart Desktop to load these rendering changes; existing Gateway and App endpoints remain compatible.
 

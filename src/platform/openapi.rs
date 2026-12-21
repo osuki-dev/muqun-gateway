@@ -1302,6 +1302,53 @@ fn tasks_fleet_mcp_paths() -> Vec<(&'static str, Value)> {
             }}),
         ),
         (
+            "/api/orchestrations/bots",
+            json!({"get": {
+                "summary":"List named Bots configured on this Gateway; requires agent_orchestration_bots_v1",
+                "responses":{"200":{"description":"{bots:[…]}: named Bot profiles, including active_asid, active_agent and backing_asids when agent_orchestration_bot_sessions_v1 is present"},"401":{"description":"Authentication required"},"403":{"description":"App device required"}}
+            },"post": {
+                "summary":"Create a named Bot profile; requires agent_orchestration_bots_v1",
+                "requestBody": json_body(json!({"type":"object","additionalProperties":false,"required":["name","spec"],"properties":{"name":{"type":"string"},"role":{"type":"string"},"spec":{"type":"object"},"fallback":{"type":"array","items":{"type":"object"}}}})),
+                "responses":{"200":{"description":"Created Bot profile"},"400":{"description":"invalid_request"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"409":{"description":"name_taken"}}
+            }}),
+        ),
+        (
+            "/api/orchestrations/bots/{id}",
+            json!({"put": {
+                "summary":"Update a named Bot profile; requires agent_orchestration_bots_v1",
+                "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+                "requestBody": json_body(json!({"type":"object","additionalProperties":false,"properties":{"name":{"type":"string"},"role":{"type":"string"},"spec":{"type":"object"},"fallback":{"type":"array","items":{"type":"object"}},"base_rev":{"type":"integer","minimum":0}}})),
+                "responses":{"200":{"description":"Updated Bot profile"},"400":{"description":"invalid_request"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"bot_not_found"},"409":{"description":"name_taken or stale base_rev"}}
+            }}),
+        ),
+        (
+            "/api/orchestrations/bots/{id}/delete",
+            json!({"post": {
+                "summary":"Delete a named Bot profile; requires agent_orchestration_bots_v1",
+                "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+                "requestBody": json_body_optional(json!({"type":"object","additionalProperties":false,"properties":{"base_rev":{"type":"integer","minimum":0}}})),
+                "responses":{"200":{"description":"{deleted:id, rev}"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"bot_not_found"},"409":{"description":"stale base_rev"}}
+            }}),
+        ),
+        (
+            "/api/orchestrations/bots/{id}/open",
+            json!({"post": {
+                "summary":"Open or migrate a named Bot's persistent resident session; requires agent_orchestration_bot_sessions_v1",
+                "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+                "requestBody": json_body_optional(json!({"type":"object","additionalProperties":false,"properties":{"cwd":{"type":"string"},"auto_approve":{"type":"boolean"}}})),
+                "responses":{"200":{"description":"{bot, asid, agent_id, session}"},"400":{"description":"invalid_request"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"bot_not_found"},"409":{"description":"Bot cannot run on another computer or agent unavailable"}}
+            }}),
+        ),
+        (
+            "/api/orchestrations/bots/{id}/dispatch",
+            json!({"post": {
+                "summary":"Dispatch a task or message to a named Bot's resident session (steering same-session follow-ups or queuing cross-session requests); requires agent_orchestration_bot_sessions_v1",
+                "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+                "requestBody": json_body(json!({"type":"object","additionalProperties":false,"properties":{"goal":{"type":"string"},"source_asid":{"type":"string"},"cwd":{"type":"string"},"attachments":{"type":"array","items":{"type":"string"}},"computer_ids":{"type":"array","items":{"type":"string"}},"client_ref":{"type":"string"},"auto_approve":{"type":"boolean"}}})),
+                "responses":{"200":{"description":"{status: started|steered|queued|prompted, bot, asid, agent_id, session, task_id?, queued_position?}"},"400":{"description":"invalid_request"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"bot_not_found"},"409":{"description":"agent unavailable"}}
+            }}),
+        ),
+        (
             "/api/orchestrations/{id}/approve",
             json!({"post": {
                 "summary":"Accept and close an orchestration run after reviewing deliverables and quality gates",

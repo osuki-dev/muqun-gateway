@@ -551,6 +551,7 @@ impl<'a> LineageIndex<'a> {
         child_metadata(info)
             || self.ctx_any.contains_key(&(computer, info.asid.0.as_str()))
             || self.mao_internal.contains(info.asid.0.as_str())
+            || super::orchestration::bots::is_bot_backing_session(self.s, computer, &info.asid.0)
     }
 
     pub(super) fn sidebar_sessions(&self) -> Vec<(String, &'a AgentSessionInfo)> {

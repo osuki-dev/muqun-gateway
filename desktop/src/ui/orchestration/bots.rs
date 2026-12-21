@@ -27,6 +27,12 @@ pub struct MaoBot {
     pub fallback: Vec<MaoBotSpec>,
     pub rev: u64,
     pub updated_ms: u64,
+    #[serde(default)]
+    pub active_asid: Option<String>,
+    #[serde(default)]
+    pub active_agent: Option<String>,
+    #[serde(default)]
+    pub backing_asids: Vec<String>,
 }
 
 /// What a run or a piece of work records about the Bot doing it.
@@ -54,8 +60,40 @@ pub enum Listing {
 pub enum BotTicket {
     Read,
     Create,
-    Update { id: String },
-    Delete { id: String },
+    Update {
+        id: String,
+    },
+    Delete {
+        id: String,
+    },
+    Open {
+        id: String,
+        in_tile: bool,
+    },
+    Dispatch {
+        id: String,
+        name: String,
+        source_asid: Option<String>,
+        open_when_ready: bool,
+        batch_id: Option<u64>,
+    },
+}
+
+/// Snapshot of a composer draft & attachments held until all `@Bot` dispatches
+/// in one send turn succeed, so nothing is lost if a dispatch fails.
+#[derive(Debug)]
+pub struct PendingBotDispatchBatch {
+    pub slot: crate::ui::Slot,
+    pub computer: String,
+    pub source_asid: Option<String>,
+    pub clean_text: String,
+    pub original_draft: TextEdit,
+    pub staged: Vec<crate::ui::StagedFile>,
+    pub pending_image_previews: HashMap<u64, std::path::PathBuf>,
+    pub mention_file_tokens: Vec<String>,
+    pub total: usize,
+    pub remaining: usize,
+    pub failed_bots: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +137,12 @@ pub struct Bots {
     /// Bots deleted from here, by (computer, id): ids are never reused, so an
     /// older read never brings one back.
     pub deleted: HashSet<(String, String)>,
+    /// Whether the sidebar `Bots` section is collapsed (`false` = expanded by default).
+    pub sidebar_closed: bool,
+    /// Monotonic id for `@Bot` composer send batches.
+    pub next_batch_id: u64,
+    /// In-flight `@Bot` composer send batches awaiting gateway acceptance.
+    pub pending_batches: HashMap<u64, PendingBotDispatchBatch>,
 }
 
 pub(super) const MAX_NAME_CHARS: usize = 40;
@@ -240,6 +284,355 @@ pub(crate) fn listed<'a>(s: &'a UiState, computer: &str) -> &'a [MaoBot] {
         Some(Listing::Listed(bots)) => bots,
         _ => &[],
     }
+}
+
+/// Whether `asid` on `computer` is an active or retired backing session of a
+/// named Bot (and therefore belongs in the `Bots` list, not the ordinary tree).
+pub(crate) fn is_bot_backing_session(s: &UiState, computer: &str, asid: &str) -> bool {
+    if asid.is_empty() {
+        return false;
+    }
+    listed(s, computer).iter().any(|bot| {
+        bot.active_asid.as_deref() == Some(asid) || bot.backing_asids.iter().any(|b| b == asid)
+    })
+}
+
+/// Look up the named Bot whose active or backing session is `asid` on `computer`.
+pub(crate) fn bot_for_asid<'a>(s: &'a UiState, computer: &str, asid: &str) -> Option<&'a MaoBot> {
+    if asid.is_empty() {
+        return None;
+    }
+    listed(s, computer)
+        .iter()
+        .find(|bot| bot.active_asid.as_deref() == Some(asid))
+        .or_else(|| {
+            listed(s, computer)
+                .iter()
+                .find(|bot| bot.backing_asids.iter().any(|b| b == asid))
+        })
+}
+
+/// All named Bots visible for the current sidebar scope (`(computer, &MaoBot)`).
+pub(crate) fn sidebar_bots(s: &UiState) -> Vec<(String, &MaoBot)> {
+    let scope = s.sidebar_computer();
+    let mut out: Vec<(String, &MaoBot)> = Vec::new();
+    if scope == "all" {
+        let mut computers: Vec<&String> = s
+            .orchestration
+            .bots
+            .by_computer
+            .keys()
+            .filter(|cid| *cid != "all" && !s.forgotten_computers.contains(*cid))
+            .collect();
+        computers.sort_by(|a, b| {
+            let a_local = *a == "local";
+            let b_local = *b == "local";
+            b_local.cmp(&a_local).then_with(|| a.cmp(b))
+        });
+        for cid in computers {
+            if let Some(Listing::Listed(bots)) = s.orchestration.bots.by_computer.get(cid) {
+                for bot in bots {
+                    out.push((cid.clone(), bot));
+                }
+            }
+        }
+    } else {
+        let norm = crate::config::normalize_active_computer(scope);
+        for bot in listed(s, &norm) {
+            out.push((norm.clone(), bot));
+        }
+    }
+    out
+}
+
+/// Apply a live `orchestration.bots` WebSocket frame for `computer`.
+pub(crate) fn on_frame(s: &mut UiState, computer: &str, change: &serde_json::Value) {
+    let key = crate::config::normalize_active_computer(computer);
+    match change.get("change").and_then(|v| v.as_str()) {
+        Some("upsert") => {
+            let Some(bot) = change.get("bot").and_then(parse_bot) else {
+                return;
+            };
+            let bots = &mut s.orchestration.bots;
+            if bots.deleted.contains(&(key.clone(), bot.id.clone())) {
+                return;
+            }
+            match bots.by_computer.entry(key).or_default() {
+                Listing::Listed(list) => match list.iter_mut().find(|b| b.id == bot.id) {
+                    Some(held) if held.rev <= bot.rev => *held = bot,
+                    Some(_) => {}
+                    None => list.push(bot),
+                },
+                slot => *slot = Listing::Listed(vec![bot]),
+            }
+        }
+        Some("deleted") => {
+            let Some(id) = change.get("id").and_then(|v| v.as_str()) else {
+                return;
+            };
+            let rev = change.get("rev").and_then(|v| v.as_u64()).unwrap_or(0);
+            let bots = &mut s.orchestration.bots;
+            if let Some(Listing::Listed(list)) = bots.by_computer.get_mut(&key) {
+                let stale = list.iter().any(|b| b.id == id && b.rev >= rev && rev > 0);
+                if !stale {
+                    list.retain(|b| b.id != id);
+                }
+            }
+            if key == shown_computer(s) {
+                orphan_draft(s);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Open a named Bot's single resident session (creating or migrating it on the
+/// gateway first when needed).
+pub(crate) fn open_bot(
+    s: &mut UiState,
+    computer: &str,
+    bot_id: &str,
+    cwd: Option<&str>,
+    in_tile: bool,
+) {
+    let key = crate::config::normalize_active_computer(computer);
+    if let Some(bot) = listed(s, &key).iter().find(|b| b.id == bot_id) {
+        let same_agent = bot
+            .active_agent
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(&bot.spec.agent));
+        if same_agent {
+            if let Some(asid) = bot.active_asid.as_deref().filter(|id| !id.is_empty()) {
+                if s.session_on_computer(&key, asid).is_some() {
+                    let asid = asid.to_string();
+                    if in_tile {
+                        s.open_in_tile_on(&key, &asid);
+                    } else {
+                        s.open_session_on(&key, &asid);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    if super::gateway_lacks_bot_sessions(s, &key) {
+        let lang = s.cfg.general.language;
+        s.notify(
+            ToastLevel::Error,
+            tr(lang, "Gateway update required"),
+            Some(tr(
+                lang,
+                "Update this computer's Gateway to use @Bot resident sessions.",
+            )),
+        );
+        return;
+    }
+    let mut body = serde_json::json!({ "auto_approve": false });
+    if let Some(dir) = cwd.map(str::trim).filter(|d| !d.is_empty()) {
+        body["cwd"] = serde_json::json!(dir);
+    }
+    send_call(
+        s,
+        &key,
+        BotTicket::Open {
+            id: bot_id.to_string(),
+            in_tile,
+        },
+        CallMethod::Post,
+        format!("bots/{bot_id}/open"),
+        Some(body),
+    );
+}
+
+pub(crate) fn begin_dispatch_batch(s: &mut UiState, batch: PendingBotDispatchBatch) -> u64 {
+    let bots = &mut s.orchestration.bots;
+    bots.next_batch_id = bots.next_batch_id.wrapping_add(1).max(1);
+    let id = bots.next_batch_id;
+    bots.pending_batches.insert(id, batch);
+    id
+}
+
+fn finish_dispatch_batch_item(
+    s: &mut UiState,
+    batch_id: u64,
+    bot_id: &str,
+    bot_name: &str,
+    succeeded: bool,
+) {
+    let finished = {
+        let Some(entry) = s.orchestration.bots.pending_batches.get_mut(&batch_id) else {
+            return;
+        };
+        if !succeeded {
+            entry
+                .failed_bots
+                .push((bot_id.to_string(), bot_name.to_string()));
+        }
+        entry.remaining = entry.remaining.saturating_sub(1);
+        entry.remaining == 0
+    };
+    if !finished {
+        return;
+    }
+    let Some(batch) = s.orchestration.bots.pending_batches.remove(&batch_id) else {
+        return;
+    };
+    if batch.failed_bots.is_empty() {
+        match batch.slot {
+            crate::ui::Slot::Start => {
+                if s.start_draft.text.is_empty() && s.staged.is_empty() {
+                    s.persist_draft(crate::ui::Slot::Start);
+                }
+            }
+            crate::ui::Slot::Session => {
+                if s.selected.as_deref() == batch.source_asid.as_deref()
+                    && s.draft.text.is_empty()
+                    && s.staged.is_empty()
+                {
+                    s.persist_draft(crate::ui::Slot::Session);
+                } else if let Some(ref asid) = batch.source_asid {
+                    let key = s.session_draft_key_on(&batch.computer, asid);
+                    if s.cfg.general.drafts.get(&key) == Some(&batch.original_draft.text) {
+                        s.edit(crate::config::ConfigEdit::Draft {
+                            key,
+                            text: String::new(),
+                        });
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let restored = if batch.failed_bots.len() == batch.total {
+        batch.original_draft
+    } else {
+        let mut draft = crate::ui::composer::fresh("");
+        for (id, name) in &batch.failed_bots {
+            draft.insert_pill(format!("bot:{id}"), &format!("@{name}"));
+            draft.insert(" ");
+        }
+        let trimmed = batch.clean_text.trim();
+        if !trimmed.is_empty() {
+            draft.insert(trimmed);
+        }
+        draft
+    };
+
+    let merge_staged = |target: &mut Vec<crate::ui::StagedFile>,
+                        incoming: Vec<crate::ui::StagedFile>| {
+        for file in incoming {
+            if !target.iter().any(|existing| existing.path == file.path) {
+                target.push(file);
+            }
+        }
+    };
+
+    match batch.slot {
+        crate::ui::Slot::Start => {
+            if s.start_draft.text.trim().is_empty() {
+                s.start_draft = restored;
+            } else if !restored.text.trim().is_empty() {
+                s.start_draft.insert("\n");
+                s.start_draft.insert(&restored.text);
+            }
+            merge_staged(&mut s.staged, batch.staged);
+            for (k, v) in batch.pending_image_previews {
+                s.pending_image_previews.entry(k).or_insert(v);
+            }
+            for token in batch.mention_file_tokens {
+                if !s.mention_file_tokens.contains(&token) {
+                    s.mention_file_tokens.push(token);
+                }
+            }
+            s.persist_draft(crate::ui::Slot::Start);
+        }
+        crate::ui::Slot::Session => {
+            if s.selected.as_deref() == batch.source_asid.as_deref() {
+                if s.draft.text.trim().is_empty() {
+                    s.draft = restored;
+                } else if !restored.text.trim().is_empty() {
+                    s.draft.insert("\n");
+                    s.draft.insert(&restored.text);
+                }
+                merge_staged(&mut s.staged, batch.staged);
+                for (k, v) in batch.pending_image_previews {
+                    s.pending_image_previews.entry(k).or_insert(v);
+                }
+                for token in batch.mention_file_tokens {
+                    if !s.mention_file_tokens.contains(&token) {
+                        s.mention_file_tokens.push(token);
+                    }
+                }
+                s.persist_draft(crate::ui::Slot::Session);
+            } else if let Some(ref asid) = batch.source_asid {
+                if let Some(tile) = s
+                    .tiles
+                    .iter_mut()
+                    .find(|tile| tile.asid.as_deref() == Some(asid.as_str()))
+                {
+                    if tile.slot.draft.text.trim().is_empty() {
+                        tile.slot.draft = restored.clone();
+                    } else if !restored.text.trim().is_empty() {
+                        tile.slot.draft.insert("\n");
+                        tile.slot.draft.insert(&restored.text);
+                    }
+                    merge_staged(&mut tile.slot.staged, batch.staged);
+                }
+                let key = s.session_draft_key_on(&batch.computer, asid);
+                s.edit(crate::config::ConfigEdit::Draft {
+                    key,
+                    text: restored.text.clone(),
+                });
+            }
+        }
+    }
+}
+
+/// Dispatch a message/task to a named Bot's persistent home session on `computer`.
+/// When `source_asid` is provided, UI focus stays in `source_asid` and the
+/// gateway reports completion back into `source_asid`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_to_bot(
+    s: &mut UiState,
+    computer: &str,
+    bot: &MaoBot,
+    goal: String,
+    source_asid: Option<String>,
+    cwd: Option<String>,
+    attachments: Vec<String>,
+    computer_ids: Vec<String>,
+    open_when_ready: bool,
+    batch_id: Option<u64>,
+) {
+    let key = crate::config::normalize_active_computer(computer);
+    let client_ref = format!("bot_{}_{}", s.next_token, uuid::Uuid::new_v4().simple());
+    let mut body = serde_json::json!({
+        "goal": goal,
+        "attachments": attachments,
+        "computer_ids": computer_ids,
+        "client_ref": client_ref,
+    });
+    if let Some(ref src) = source_asid {
+        body["source_asid"] = serde_json::json!(src);
+    }
+    if let Some(ref dir) = cwd.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+        body["cwd"] = serde_json::json!(dir);
+    }
+    send_call(
+        s,
+        &key,
+        BotTicket::Dispatch {
+            id: bot.id.clone(),
+            name: bot.name.clone(),
+            source_asid,
+            open_when_ready,
+            batch_id,
+        },
+        CallMethod::Post,
+        format!("bots/{}/dispatch", bot.id),
+        Some(body),
+    );
 }
 
 /// A Bot off the wire, kept only when its id can sit in a request path.
@@ -496,6 +889,92 @@ pub(super) fn on_answer(
         BotTicket::Create => on_saved(s, &computer, ticket, None, result),
         BotTicket::Update { id } => on_saved(s, &computer, ticket, Some(&id), result),
         BotTicket::Delete { id } => on_deleted(s, &computer, &id, result),
+        BotTicket::Open { id: _, in_tile } => match result {
+            Ok(answer) => {
+                if let Some(bot) = answer.get("bot").and_then(parse_bot) {
+                    upsert(s, &computer, bot);
+                }
+                if let Some(session) = answer.get("session").and_then(|v| {
+                    serde_json::from_value::<muqun_gateway::agents::AgentSessionInfo>(v.clone())
+                        .ok()
+                }) {
+                    s.merge_sessions_on(&computer, vec![session]);
+                }
+                if let Some(asid) = answer
+                    .get("asid")
+                    .and_then(|v| v.as_str())
+                    .filter(|id| !id.is_empty())
+                {
+                    if in_tile {
+                        s.open_in_tile_on(&computer, asid);
+                    } else {
+                        s.open_session_on(&computer, asid);
+                    }
+                }
+            }
+            Err(err) => {
+                let reason = (!err.uncertain).then(|| clean_line(&err.message, MAX_REFUSAL_CHARS));
+                s.notify(
+                    ToastLevel::Error,
+                    tr(s.cfg.general.language, "Could not open Bot"),
+                    reason,
+                );
+            }
+        },
+        BotTicket::Dispatch {
+            id,
+            name,
+            source_asid,
+            open_when_ready,
+            batch_id,
+        } => match result {
+            Ok(answer) => {
+                if let Some(bot) = answer.get("bot").and_then(parse_bot) {
+                    upsert(s, &computer, bot);
+                }
+                if let Some(session) = answer.get("session").and_then(|v| {
+                    serde_json::from_value::<muqun_gateway::agents::AgentSessionInfo>(v.clone())
+                        .ok()
+                }) {
+                    s.merge_sessions_on(&computer, vec![session]);
+                }
+                let lang = s.cfg.general.language;
+                let status = answer
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("started");
+                if status == "queued" {
+                    let pos = answer
+                        .get("queued_position")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(1);
+                    s.status = tr(lang, "Queued for @{bot} (#{pos})")
+                        .replace("{bot}", &name)
+                        .replace("{pos}", &pos.to_string());
+                } else {
+                    s.status = tr(lang, "Assigned to @{bot}").replace("{bot}", &name);
+                }
+                if open_when_ready && source_asid.is_none() {
+                    if let Some(asid) = answer
+                        .get("asid")
+                        .and_then(|v| v.as_str())
+                        .filter(|id| !id.is_empty())
+                    {
+                        s.open_session_on(&computer, asid);
+                    }
+                }
+                if let Some(batch_id) = batch_id {
+                    finish_dispatch_batch_item(s, batch_id, &id, &name, true);
+                }
+            }
+            Err(err) => {
+                let reason = (!err.uncertain).then(|| clean_line(&err.message, MAX_REFUSAL_CHARS));
+                s.notify(ToastLevel::Error, format!("@{name}"), reason);
+                if let Some(batch_id) = batch_id {
+                    finish_dispatch_batch_item(s, batch_id, &id, &name, false);
+                }
+            }
+        },
     }
     true
 }
@@ -1007,5 +1486,218 @@ mod tests {
         let d = s.orchestration.bots.draft.as_ref().unwrap();
         assert!(matches!(&d.error, Some(DraftError::Refused(reason)) if !reason.contains("Two.")));
         assert!(!d.saving);
+    }
+
+    #[test]
+    fn dispatching_to_multiple_bots_in_a_session_keeps_focus_and_tracks_backing_asids() {
+        let (mut s, mut rx) = state();
+        list_local(
+            &mut s,
+            &mut rx,
+            json!([
+                {"id":"b_ada","name":"Ada","role":"Reviews Rust.","spec":{"agent":"pi"},"fallback":[],"rev":1,"updated_ms":1},
+                {"id":"b_rex","name":"Rex","role":"Checks docs.","spec":{"agent":"codex"},"fallback":[],"rev":1,"updated_ms":1}
+            ]),
+        );
+        s.selected = Some("caller-session".into());
+        let bots: Vec<MaoBot> = listed(&s, "local").to_vec();
+        assert_eq!(bots.len(), 2);
+
+        for bot in &bots {
+            dispatch_to_bot(
+                &mut s,
+                "local",
+                bot,
+                "check changes".into(),
+                Some("caller-session".into()),
+                Some("/work/repo".into()),
+                Vec::new(),
+                Vec::new(),
+                false,
+                None,
+            );
+        }
+        let calls = sent(&mut rx);
+        assert_eq!(calls.len(), 2);
+        let (_, t1, OrchestrationRequest::Call { path: p1, .. }) = &calls[0] else {
+            panic!()
+        };
+        let (_, t2, OrchestrationRequest::Call { path: p2, .. }) = &calls[1] else {
+            panic!()
+        };
+        assert_eq!(p1, "bots/b_ada/dispatch");
+        assert_eq!(p2, "bots/b_rex/dispatch");
+
+        answer(
+            &mut s,
+            *t1,
+            Ok(json!({
+                "status": "started",
+                "task_id": "t_1",
+                "asid": "ses_ada_v2",
+                "agent_id": "codex",
+                "bot": {
+                    "id": "b_ada",
+                    "name": "Ada",
+                    "role": "Reviews Rust.",
+                    "spec": {"agent": "codex"},
+                    "fallback": [],
+                    "rev": 2,
+                    "updated_ms": 2,
+                    "active_asid": "ses_ada_v2",
+                    "active_agent": "codex",
+                    "backing_asids": ["ses_ada_v2", "ses_ada_v1"]
+                }
+            })),
+        );
+        answer(
+            &mut s,
+            *t2,
+            Ok(json!({
+                "status": "started",
+                "task_id": "t_2",
+                "asid": "ses_rex_v1",
+                "agent_id": "codex",
+                "bot": {
+                    "id": "b_rex",
+                    "name": "Rex",
+                    "role": "Checks docs.",
+                    "spec": {"agent": "codex"},
+                    "fallback": [],
+                    "rev": 1,
+                    "updated_ms": 2,
+                    "active_asid": "ses_rex_v1",
+                    "active_agent": "codex",
+                    "backing_asids": ["ses_rex_v1"]
+                }
+            })),
+        );
+
+        // UI focus never jumped away from `caller-session`!
+        assert_eq!(s.selected.as_deref(), Some("caller-session"));
+        // Both active and retired backing sessions are hidden from ordinary trees.
+        assert!(is_bot_backing_session(&s, "local", "ses_ada_v1"));
+        assert!(is_bot_backing_session(&s, "local", "ses_ada_v2"));
+        assert!(is_bot_backing_session(&s, "local", "ses_rex_v1"));
+        assert!(!is_bot_backing_session(&s, "local", "caller-session"));
+        assert_eq!(bot_for_asid(&s, "local", "ses_ada_v2").unwrap().name, "Ada");
+        assert_eq!(bot_for_asid(&s, "local", "ses_rex_v1").unwrap().name, "Rex");
+        assert_eq!(sidebar_bots(&s).len(), 2);
+    }
+
+    #[test]
+    fn failed_bot_dispatch_restores_draft_and_attachments_and_gates_on_capability() {
+        let (mut s, mut rx) = state();
+        list_local(
+            &mut s,
+            &mut rx,
+            json!([
+                {"id":"b_ada","name":"Ada","role":"Reviews Rust.","spec":{"agent":"pi"},"fallback":[],"rev":1,"updated_ms":1}
+            ]),
+        );
+        s.selected = Some("caller-session".into());
+        s.draft = crate::ui::composer::fresh("");
+        s.draft.insert_pill("bot:b_ada", "@Ada");
+        s.draft.insert(" inspect this failure");
+        s.staged.push(crate::ui::StagedFile {
+            draft_token: None,
+            path: "/uploads/report.txt".into(),
+            name: "report.txt".into(),
+            size: 128,
+            image: false,
+        });
+
+        // 1) Older Gateway reported capabilities without `agent_orchestration_bot_sessions_v1`:
+        // composer refuses immediately without clearing draft or staged attachments.
+        super::super::note_gateway_capabilities(
+            &mut s,
+            "local",
+            1,
+            &["agent_orchestration_preview_v1".into()],
+        );
+        let (bots, cleaned) =
+            crate::ui::composer::extract_bot_messages(&s, crate::ui::Slot::Session).unwrap();
+        crate::ui::composer::send_bot_messages(&mut s, crate::ui::Slot::Session, &bots, cleaned);
+        assert!(sent(&mut rx).is_empty());
+        assert_eq!(s.draft.text, "@Ada inspect this failure");
+        assert_eq!(s.staged.len(), 1);
+
+        // 2) Upgraded Gateway reports `agent_orchestration_bot_sessions_v1`:
+        // send goes out, and on HTTP failure the draft & staged file are restored!
+        super::super::note_gateway_capabilities(
+            &mut s,
+            "local",
+            2,
+            &[
+                "agent_orchestration_preview_v1".into(),
+                crate::hub::BOT_SESSIONS_CAPABILITY.into(),
+            ],
+        );
+        while rx.try_recv().is_ok() {}
+        let (bots, cleaned) =
+            crate::ui::composer::extract_bot_messages(&s, crate::ui::Slot::Session).unwrap();
+        crate::ui::composer::send_bot_messages(&mut s, crate::ui::Slot::Session, &bots, cleaned);
+        let calls = sent(&mut rx);
+        assert_eq!(calls.len(), 1);
+        assert!(s.draft.text.is_empty());
+        assert!(s.staged.is_empty());
+
+        let (_, ticket, _) = &calls[0];
+        answer(
+            &mut s,
+            *ticket,
+            Err(OrchestrationError {
+                message: "agent_unavailable".into(),
+                uncertain: false,
+                unsupported: false,
+            }),
+        );
+        assert_eq!(s.draft.text, "@Ada inspect this failure");
+        assert_eq!(s.staged.len(), 1);
+        assert_eq!(s.staged[0].path, "/uploads/report.txt");
+    }
+
+    #[test]
+    fn start_slot_resolves_default_directory_per_bot_agent() {
+        let (mut s, mut rx) = state();
+        list_local(
+            &mut s,
+            &mut rx,
+            json!([
+                {"id":"b_ada","name":"Ada","role":"Reviews Rust.","spec":{"agent":"pi"},"fallback":[],"rev":1,"updated_ms":1},
+                {"id":"b_rex","name":"Rex","role":"Checks docs.","spec":{"agent":"codex"},"fallback":[],"rev":1,"updated_ms":1}
+            ]),
+        );
+        s.cfg
+            .general
+            .last_cwd
+            .insert("pi".into(), std::path::PathBuf::from("/work/pi-project"));
+        s.cfg.general.last_cwd.insert(
+            "codex".into(),
+            std::path::PathBuf::from("/work/codex-project"),
+        );
+        s.start_cwd.text.clear();
+        s.start_draft = crate::ui::composer::fresh("@Ada @Rex run checks");
+
+        let (bots, cleaned) =
+            crate::ui::composer::extract_bot_messages(&s, crate::ui::Slot::Start).unwrap();
+        crate::ui::composer::send_bot_messages(&mut s, crate::ui::Slot::Start, &bots, cleaned);
+
+        let calls = sent(&mut rx);
+        assert_eq!(calls.len(), 2);
+        let (_, _, OrchestrationRequest::Call { body: b1, .. }) = &calls[0] else {
+            panic!()
+        };
+        let (_, _, OrchestrationRequest::Call { body: b2, .. }) = &calls[1] else {
+            panic!()
+        };
+        assert_eq!(
+            b1.as_ref().unwrap()["cwd"],
+            serde_json::json!("/work/pi-project")
+        );
+        assert_eq!(
+            b2.as_ref().unwrap()["cwd"],
+            serde_json::json!("/work/codex-project")
+        );
     }
 }

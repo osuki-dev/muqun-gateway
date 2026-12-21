@@ -247,6 +247,7 @@ impl CodexClient {
                 configured_provider: std::sync::OnceLock::new(),
                 expected_home: Some(home),
                 codex_home: std::sync::OnceLock::new(),
+                server_version: std::sync::OnceLock::new(),
                 shared_socket: Some(shared_socket),
                 shared_identity: None,
                 history: Arc::default(),
