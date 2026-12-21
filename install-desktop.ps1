@@ -8,10 +8,24 @@
 # in-app Desktop self-updates.
 
 $ErrorActionPreference = "Stop"
+try {
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {}
+$script:InstallerFilePath = $PSCommandPath
+
+function Exit-DesktopInstaller([int]$Code, [string]$ErrMsg = "") {
+  $global:LASTEXITCODE = $Code
+  if (-not [string]::IsNullOrEmpty($script:InstallerFilePath)) {
+    exit $Code
+  }
+  if ($Code -ne 0) {
+    throw $(if ($ErrMsg) { $ErrMsg } else { "Muqun Desktop installer exited with code $Code." })
+  }
+}
 
 function Write-Die([string]$Message) {
   [Console]::Error.WriteLine("Muqun installer: $Message")
-  exit 1
+  Exit-DesktopInstaller 1 $Message
 }
 
 function Write-GuiProgress([string]$EventText) {
@@ -20,6 +34,7 @@ function Write-GuiProgress([string]$EventText) {
   }
 }
 
+& {
 if ($args.Count -ge 1 -and ($args[0] -eq "--help" -or $args[0] -eq "-h" -or $args[0] -eq "-Help")) {
   Write-Output @"
 Usage: pwsh install-desktop.ps1 [--channel stable|preview] [--tag desktop-vVERSION]
@@ -28,13 +43,15 @@ Usage: pwsh install-desktop.ps1 [--channel stable|preview] [--tag desktop-vVERSI
 Install a released Windows x86_64 Muqun Desktop package (Windows 10 1809+ / Windows 11).
 The default channel is stable. Gateway provisioning uses the packaged PowerShell installer.
 "@
-  exit 0
+  $global:LASTEXITCODE = 0
+  return
 }
 
 if ($args.Count -ge 1 -and $args[0] -eq "--gateway-only") {
   if ($args.Count -ne 1) {
     [Console]::Error.WriteLine("--gateway-only takes no other arguments")
-    exit 2
+    Exit-DesktopInstaller 2 "--gateway-only takes no other arguments"
+    return
   }
 
   function Test-GatewayStateDir([string]$DirPath) {
@@ -74,19 +91,24 @@ if ($args.Count -ge 1 -and $args[0] -eq "--gateway-only") {
     if (Get-Process -Name "muqun-gateway", "herdr-gateway" -ErrorAction SilentlyContinue) {
       return $true
     }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
     try {
       & schtasks.exe /Query /TN "dev.osuki.muqun-gateway" 2>$null | Out-Null
       if ($LASTEXITCODE -eq 0) { return $true }
-    } catch {}
+    } catch {} finally {
+      $ErrorActionPreference = $prevEap
+    }
     return $false
   }
 
   if (Test-ExistingGateway) {
     Write-Output "Existing Gateway installation or service detected. Keeping its manager and configuration."
-    exit 0
+    $global:LASTEXITCODE = 0
+    return
   }
 
-  $ScriptPath = $PSCommandPath
+  $ScriptPath = $script:InstallerFilePath
   if (-not $ScriptPath -or -not (Test-Path -LiteralPath $ScriptPath -PathType Leaf)) {
     Write-Die "Run --gateway-only from the installed Desktop package."
   }
@@ -104,13 +126,15 @@ if ($args.Count -ge 1 -and $args[0] -eq "--gateway-only") {
   if ($env:MUQUN_GATEWAY_CHANNEL) {
     if ($env:MUQUN_GATEWAY_CHANNEL -ne "stable" -and $env:MUQUN_GATEWAY_CHANNEL -ne "preview") {
       [Console]::Error.WriteLine("MUQUN_GATEWAY_CHANNEL must be stable or preview")
-      exit 2
+      Exit-DesktopInstaller 2 "MUQUN_GATEWAY_CHANNEL must be stable or preview"
+      return
     }
     $GatewayChannel = $env:MUQUN_GATEWAY_CHANNEL
   }
   Write-Output "Installing $GatewayChannel Gateway using its official Windows installer."
   & $Helper --channel $GatewayChannel
-  exit $LASTEXITCODE
+  Exit-DesktopInstaller $LASTEXITCODE
+  return
 }
 
 $Channel = ""
@@ -220,9 +244,17 @@ function Invoke-CheckedDownload([string[]]$Urls, [string]$OutFile, [int64]$MaxBy
     $ok = $false
     if (-not $DownloadWithoutCurl -and (Get-Command curl.exe -ErrorAction SilentlyContinue)) {
       if ($ReportPackage) { Write-GuiProgress "download 0 $MaxBytes" }
-      $curlArgs = @("-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "2", "--connect-timeout", "15", "--max-time", "300", "--max-filesize", "$MaxBytes", "-o", $OutFile, $url)
-      & curl.exe @curlArgs
-      if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $OutFile)) { $ok = $true }
+      $proto = if ($url -match '^http://(127\.0\.0\.1|localhost|\[::1\])[:/]') { "=http,https" } else { "=https" }
+      $curlArgs = @("-fsL", "--proto", $proto, "--proto-redir", $proto, "--retry", "2", "--connect-timeout", "15", "--max-time", "300", "--max-filesize", "$MaxBytes", "-o", $OutFile, $url)
+      $prevEap = $ErrorActionPreference
+      $ErrorActionPreference = 'Continue'
+      try {
+        & curl.exe @curlArgs 2>$null
+        $curlExit = $LASTEXITCODE
+      } finally {
+        $ErrorActionPreference = $prevEap
+      }
+      if ($curlExit -eq 0 -and (Test-Path -LiteralPath $OutFile)) { $ok = $true }
     }
     if (-not $ok) {
       try {
@@ -469,6 +501,8 @@ Write-Output 'Muqun Desktop uninstalled (user settings in %APPDATA%\muqun-deskto
   }
 
   Write-Output "Installed Muqun Desktop $Tag under $Dest."
+  $global:LASTEXITCODE = 0
 } finally {
   Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue
 }
+} @args

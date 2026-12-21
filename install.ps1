@@ -7,7 +7,22 @@
 # Windows 10 1809 / Windows Server 2019 (Build 17763) or Windows 11, 64-bit.
 
 $ErrorActionPreference = "Stop"
+try {
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {}
+$script:InstallerFilePath = $PSCommandPath
 
+function Exit-Installer([int]$Code) {
+  $global:LASTEXITCODE = $Code
+  if (-not [string]::IsNullOrEmpty($script:InstallerFilePath)) {
+    exit $Code
+  }
+  if ($Code -ne 0) {
+    throw "Muqun Gateway installer exited with code $Code."
+  }
+}
+
+& {
 $Channel = "stable"
 $NoPathUpdate = $false
 $NoRegisterInstallation = $false
@@ -20,7 +35,8 @@ for ($i = 0; $i -lt $args.Count; $i++) {
       if ($i + 1 -ge $args.Count) {
         [Console]::Error.WriteLine("Error: Missing channel after $arg.")
         [Console]::Error.WriteLine("Summary: stopped at stage 0.")
-        exit 1
+        Exit-Installer 1
+        return
       }
       $i++
       $Channel = [string]$args[$i]
@@ -39,12 +55,14 @@ for ($i = 0; $i -lt $args.Count; $i++) {
     }
     '^(-Help|--help|-h)$' {
       Write-Output "Usage: install.ps1 [--channel stable|preview] [-NoPathUpdate] [-NoRegisterInstallation]"
-      exit 0
+      $global:LASTEXITCODE = 0
+      return
     }
     default {
       [Console]::Error.WriteLine("Error: Usage: install.ps1 [--channel stable|preview]")
       [Console]::Error.WriteLine("Summary: stopped at stage 0.")
-      exit 1
+      Exit-Installer 1
+      return
     }
   }
 }
@@ -52,7 +70,8 @@ for ($i = 0; $i -lt $args.Count; $i++) {
 if ($Channel -ne "stable" -and $Channel -ne "preview") {
   [Console]::Error.WriteLine("Error: Channel must be stable or preview.")
   [Console]::Error.WriteLine("Summary: stopped at stage 0.")
-  exit 1
+  Exit-Installer 1
+  return
 }
 
 $script:StageNumber = 0
@@ -67,7 +86,7 @@ function Fail-Stage([string]$Message) {
   [Console]::Error.WriteLine("[$($script:StageNumber)] FAILED")
   [Console]::Error.WriteLine("Error: $Message")
   [Console]::Error.WriteLine("Summary: stopped at stage $($script:StageNumber).")
-  exit 1
+  Exit-Installer 1
 }
 function Write-GuiProgress([string]$EventText) {
   if ($env:MUQUN_INSTALL_PROGRESS -eq "1") {
@@ -155,9 +174,17 @@ function Invoke-VerifiedDownload([string[]]$Urls, [string]$OutFile, [int64]$MaxB
     $ok = $false
     if (-not $DownloadWithoutCurl -and (Get-Command curl.exe -ErrorAction SilentlyContinue)) {
       if ($ReportProgress) { Write-GuiProgress "download 0 0" }
-      $curlArgs = @("-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "2", "--connect-timeout", "15", "--max-time", "300", "--max-filesize", "$MaxBytes", "-o", $OutFile, $url)
-      & curl.exe @curlArgs
-      if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $OutFile)) {
+      $proto = if ($url -match '^http://(127\.0\.0\.1|localhost|\[::1\])[:/]') { "=http,https" } else { "=https" }
+      $curlArgs = @("-fsL", "--proto", $proto, "--proto-redir", $proto, "--retry", "2", "--connect-timeout", "15", "--max-time", "300", "--max-filesize", "$MaxBytes", "-o", $OutFile, $url)
+      $prevEap = $ErrorActionPreference
+      $ErrorActionPreference = 'Continue'
+      try {
+        & curl.exe @curlArgs 2>$null
+        $curlExit = $LASTEXITCODE
+      } finally {
+        $ErrorActionPreference = $prevEap
+      }
+      if ($curlExit -eq 0 -and (Test-Path -LiteralPath $OutFile)) {
         $ok = $true
       }
     }
@@ -285,18 +312,31 @@ try {
 
   # Protect against accidental downgrades of an existing installation.
   if (Test-Path -LiteralPath $Binary) {
+    $alreadyCurrent = $false
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
     try {
       $verOut = (& $Binary --version 2>$null | Select-Object -First 1)
-      if ($LASTEXITCODE -eq 0 -and $verOut -match 'muqun-gateway\s+(\S+)') {
-        $installedVer = $Matches[1].Trim()
-        $installedOrder = Parse-ReleaseOrder $installedVer
-        if ($null -ne $installedOrder -and ((Compare-ReleaseOrder $installedOrder $TargetOrder) -ge 0)) {
-          Complete-Stage
-          Write-Output "Muqun Gateway $installedVer is already current for $Channel (latest $TargetVersion)."
-          exit 0
-        }
+      $verExit = $LASTEXITCODE
+    } catch {
+      $verOut = $null
+      $verExit = 1
+    } finally {
+      $ErrorActionPreference = $prevEap
+    }
+    if ($verExit -eq 0 -and $verOut -match 'muqun-gateway\s+(\S+)') {
+      $installedVer = $Matches[1].Trim()
+      $installedOrder = Parse-ReleaseOrder $installedVer
+      if ($null -ne $installedOrder -and ((Compare-ReleaseOrder $installedOrder $TargetOrder) -ge 0)) {
+        $alreadyCurrent = $true
       }
-    } catch {}
+    }
+    if ($alreadyCurrent) {
+      Complete-Stage
+      Write-Output "Muqun Gateway $installedVer is already current for $Channel (latest $TargetVersion)."
+      $global:LASTEXITCODE = 0
+      return
+    }
   }
 
   $Tag = "v$TargetVersion"
@@ -342,12 +382,19 @@ try {
   if (-not (Test-Pe64X64 $StagedBinary)) {
     Fail-Stage "$Asset is not a valid 64-bit Windows PE executable; nothing installed."
   }
-  $ProbeOut = (& $StagedBinary --version 2>&1 | Out-String).Trim()
-  if (($LASTEXITCODE -eq 3221225781) -or ($LASTEXITCODE -eq -1073741515)) {
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    $ProbeOut = (& $StagedBinary --version 2>&1 | Out-String).Trim()
+    $ProbeExit = $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $prevEap
+  }
+  if (($ProbeExit -eq 3221225781) -or ($ProbeExit -eq -1073741515)) {
     Fail-Stage "Missing a required Windows runtime DLL (STATUS_DLL_NOT_FOUND). Install the Microsoft Visual C++ Redistributable: https://aka.ms/vs/17/release/vc_redist.x64.exe"
   }
-  if ($LASTEXITCODE -ne 0) {
-    Fail-Stage "Downloaded binary failed '--version' check (exit $LASTEXITCODE): $ProbeOut"
+  if ($ProbeExit -ne 0) {
+    Fail-Stage "Downloaded binary failed '--version' check (exit $ProbeExit): $ProbeOut"
   }
   Write-Output "==> $Tag  $Asset  SHA-256 verified: $ActualHash"
   Complete-Stage
@@ -357,8 +404,14 @@ try {
   Write-GuiProgress "install"
   $HadExisting = Test-Path -LiteralPath $Binary
   if ($HadExisting) {
-    try { & $Binary stop 2>$null | Out-Null } catch {}
-    try { & schtasks.exe /End /TN "dev.osuki.muqun-gateway" 2>$null | Out-Null } catch {}
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+      & $Binary stop 2>$null | Out-Null
+      & schtasks.exe /End /TN "dev.osuki.muqun-gateway" 2>$null | Out-Null
+    } catch {} finally {
+      $ErrorActionPreference = $prevEap
+    }
     Get-Process -Name "muqun-gateway" -ErrorAction SilentlyContinue | Where-Object {
       try { $_.Path -eq $Binary } catch { $false }
     } | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -379,13 +432,27 @@ try {
   # 7. Configure identity, install headless login service, and register PATH/uninstaller
   Enter-Stage "Configure and start background service"
   Write-GuiProgress "start"
-  & $Binary setup
-  if ($LASTEXITCODE -ne 0) {
-    Fail-Stage "'muqun-gateway setup' failed (exit $LASTEXITCODE)."
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    & $Binary setup
+    $SetupExit = $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $prevEap
   }
-  & $Binary service install
-  if ($LASTEXITCODE -ne 0) {
-    Fail-Stage "'muqun-gateway service install' failed (exit $LASTEXITCODE)."
+  if ($SetupExit -ne 0) {
+    Fail-Stage "'muqun-gateway setup' failed (exit $SetupExit)."
+  }
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    & $Binary service install
+    $SvcExit = $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $prevEap
+  }
+  if ($SvcExit -ne 0) {
+    Fail-Stage "'muqun-gateway service install' failed (exit $SvcExit)."
   }
   Remove-Item -LiteralPath $OldBinary -Force -ErrorAction SilentlyContinue
 
@@ -435,6 +502,8 @@ Write-Output 'Muqun Gateway uninstalled (configuration and paired devices in %AP
   Write-Output "Binary:  $Binary"
   Write-Output "Service: Task Scheduler \dev.osuki.muqun-gateway (starts automatically at login, no console window)"
   Write-Output "Manage:  muqun-gateway manage"
+  $global:LASTEXITCODE = 0
 } finally {
   Remove-Item -LiteralPath $Staging -Recurse -Force -ErrorAction SilentlyContinue
 }
+} @args
