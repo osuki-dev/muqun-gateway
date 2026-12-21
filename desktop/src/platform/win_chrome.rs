@@ -71,7 +71,7 @@ mod imp {
             let border_hr = unsafe {
                 DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, (&none as *const u32).cast(), 4)
             };
-            tracing::info!(hwnd, corner_hr, border_hr, "styled window corners");
+            tracing::debug!(hwnd, corner_hr, border_hr, "styled window corners");
             unsafe {
                 *(lparam as *mut bool) = true;
             }
@@ -80,7 +80,6 @@ mod imp {
     }
 
     pub fn round_window() {
-        tracing::info!("win chrome watcher starting");
         // The window exists only once Rune's event loop opens it; watch for
         // it briefly from a thread of its own and style it once.
         let _ = std::thread::Builder::new()
