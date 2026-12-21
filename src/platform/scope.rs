@@ -203,6 +203,7 @@ pub(crate) async fn launcher_unit(stable: &str, placement: &Placement) -> String
 /// cgroup. Such a process would be killed with the gateway under
 /// `KillMode=mixed`; herdr-core is expected to place itself in its own
 /// `hc-serve-*` unit.
+#[cfg(unix)]
 pub(crate) fn warn_if_in_own_cgroup(pid: u32, what: &str) {
     #[cfg(target_os = "linux")]
     {

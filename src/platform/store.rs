@@ -939,7 +939,6 @@ const CONFIG_LOCK_DELAY: std::time::Duration = std::time::Duration::from_millis(
 /// the running Gateway daemon, Desktop `gateway_control`, and CLI commands.
 pub(crate) struct ConfigWriteGuard {
     _mutex: std::sync::MutexGuard<'static, ()>,
-    #[cfg(unix)]
     _flock: Option<std::fs::File>,
 }
 
@@ -992,6 +991,49 @@ fn open_config_lock_file(lock_path: &std::path::Path) -> anyhow::Result<Option<s
     )
 }
 
+/// Windows has no `flock`; the same exclusive lock comes from `LockFileEx`
+/// through std's file lock, which closes with the handle just as `flock` does.
+#[cfg(not(unix))]
+fn open_config_lock_file(lock_path: &std::path::Path) -> anyhow::Result<Option<std::fs::File>> {
+    let parent = lock_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    ensure_secret_dir(parent)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .with_context(|| format!("failed to open config lock {}", lock_path.display()))?;
+    for attempt in 0..CONFIG_LOCK_ATTEMPTS {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if attempt + 1 < CONFIG_LOCK_ATTEMPTS {
+                    std::thread::sleep(CONFIG_LOCK_DELAY);
+                }
+            }
+            Err(std::fs::TryLockError::Error(err)) => {
+                if err.kind() == std::io::ErrorKind::Unsupported {
+                    tracing::warn!(
+                        path = %lock_path.display(),
+                        "filesystem does not support file locks; falling back to intra-process config lock"
+                    );
+                    return Ok(None);
+                }
+                return Err(err).with_context(|| {
+                    format!("failed to acquire config lock {}", lock_path.display())
+                });
+            }
+        }
+    }
+    anyhow::bail!(
+        "timed out waiting for config lock {}; another muqun process may be writing config.json",
+        lock_path.display()
+    )
+}
+
 /// Acquire both the process-local mutex and a cross-process sibling `.config.lock`
 /// around a `config.json` read-modify-write transaction.
 pub(crate) fn acquire_config_lock(
@@ -1000,7 +1042,6 @@ pub(crate) fn acquire_config_lock(
     let mutex = CONFIG_WRITE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    #[cfg(unix)]
     let flock = {
         let dir = config_path
             .parent()
@@ -1010,7 +1051,6 @@ pub(crate) fn acquire_config_lock(
     };
     Ok(ConfigWriteGuard {
         _mutex: mutex,
-        #[cfg(unix)]
         _flock: flock,
     })
 }

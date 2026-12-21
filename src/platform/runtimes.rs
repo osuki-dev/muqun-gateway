@@ -611,6 +611,7 @@ fn run_version_probe(binary_path: &Path, timeout: Duration) -> Result<String> {
         .stderr(Stdio::piped());
 
     // Handle transient ETXTBSY on Linux when a freshly written binary is executed immediately.
+    #[cfg(unix)]
     let spawn_deadline = Instant::now() + Duration::from_millis(500);
     let mut child = loop {
         match command.spawn() {

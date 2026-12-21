@@ -4,6 +4,10 @@
 //! and bridges raw terminal I/O and resize events over a WebSocket using the
 //! same paired-device authentication and E2EE v2 per-frame sealing (`FrameCodec`)
 //! as `GET /api/ws`.
+//!
+//! The PTY and kept-terminal paths are Unix-only; off Unix the upgrade is
+//! refused and the Unix-only pieces are allowed to be unused.
+#![cfg_attr(not(unix), allow(dead_code))]
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -23,16 +27,17 @@ use axum::{
     routing::get,
     Router,
 };
+#[cfg(unix)]
 use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::json;
+#[cfg(unix)]
 use tokio::sync::mpsc;
 
 use crate::agents::ws_routes::FrameCodec;
-use crate::{
-    api_error, require_device, still_paired, AppState, EncryptedStreamContext,
-    STREAM_DEVICE_RECHECK_INTERVAL,
-};
+use crate::{api_error, require_device, AppState, EncryptedStreamContext};
+#[cfg(unix)]
+use crate::{still_paired, STREAM_DEVICE_RECHECK_INTERVAL};
 
 pub const PTY_WS_PATH: &str = "/api/pty/ws";
 pub const PTY_WS_PROTOCOL: u64 = 1;

@@ -96,16 +96,14 @@ pub(crate) fn reap_from(path: &Path) -> usize {
         let members: Vec<&Info> = all.iter().filter(|info| info.pgid == pgid).collect();
         match members.iter().find(|info| info.pid == pgid) {
             Some(leader) if leader.start == start => {
-                // SAFETY: signalling a process group; no memory is shared.
-                if unsafe { libc::killpg(pgid, libc::SIGKILL) } == 0 {
+                if signal_group(pgid) {
                     killed += members.len();
                 }
             }
             Some(_) => {} // The id was recycled for another group.
             None => {
                 for member in members.iter().filter(|info| info.start >= start) {
-                    // SAFETY: signalling one process; no memory is shared.
-                    if unsafe { libc::kill(member.pid, libc::SIGKILL) } == 0 {
+                    if signal_pid(member.pid) {
                         killed += 1;
                     }
                 }
@@ -113,6 +111,32 @@ pub(crate) fn reap_from(path: &Path) -> usize {
         }
     }
     killed
+}
+
+/// SIGKILL every process in the group `pgid`; true when the group was signalled.
+#[cfg(unix)]
+fn signal_group(pgid: i32) -> bool {
+    // SAFETY: signalling a process group; no memory is shared.
+    unsafe { libc::killpg(pgid, libc::SIGKILL) == 0 }
+}
+
+/// Helper groups are recorded only where `processes` can see them (Linux and
+/// macOS); elsewhere nothing is ever signalled.
+#[cfg(not(unix))]
+fn signal_group(_pgid: i32) -> bool {
+    false
+}
+
+/// SIGKILL one process; true when it was signalled.
+#[cfg(unix)]
+fn signal_pid(pid: i32) -> bool {
+    // SAFETY: signalling one process; no memory is shared.
+    unsafe { libc::kill(pid, libc::SIGKILL) == 0 }
+}
+
+#[cfg(not(unix))]
+fn signal_pid(_pid: i32) -> bool {
+    false
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -158,12 +158,25 @@ impl AcpProvider for ClaudeProvider {
 }
 pub type ClaudeDriver = AcpDriver<ClaudeProvider>;
 
+/// Whether this process runs as root, which lets Claude Code's bypass mode
+/// be offered even where it is otherwise refused. Windows has no such bit.
+#[cfg(unix)]
+fn is_root() -> bool {
+    // SAFETY: `geteuid` has no preconditions and reads process credentials only.
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(not(unix))]
+fn is_root() -> bool {
+    false
+}
+
 /// The permission modes claude-agent-acp 0.99.1 offers every session
 /// (`modes.availableModes`, ids and names as it reports them). It offers
 /// `bypassPermissions` only where Claude Code accepts it ([`bypass_allowed`]);
 /// a live session's own list replaces this one.
 pub(crate) fn permission_modes() -> Vec<crate::agents::domain::ModeInfo> {
-    let root = unsafe { libc::geteuid() } == 0;
+    let root = is_root();
     let settings: Vec<Value> = settings_files()
         .iter()
         .filter_map(|path| std::fs::read(path).ok())
