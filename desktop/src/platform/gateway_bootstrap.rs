@@ -130,7 +130,7 @@ fn packaged_installer(executable: &Path) -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         let ps1 = prefix.join("share/muqun-desktop/installers/install-desktop.ps1");
-        return (ps1.is_file() && ps1.with_file_name("install.ps1").is_file()).then_some(ps1);
+        (ps1.is_file() && ps1.with_file_name("install.ps1").is_file()).then_some(ps1)
     }
     #[cfg(not(target_os = "windows"))]
     {
