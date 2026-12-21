@@ -612,26 +612,35 @@ fn run_version_probe(binary_path: &Path, timeout: Duration) -> Result<String> {
 
     // Handle transient ETXTBSY on Linux when a freshly written binary is executed immediately.
     #[cfg(unix)]
-    let spawn_deadline = Instant::now() + Duration::from_millis(500);
-    let mut child = loop {
-        match command.spawn() {
-            Ok(child) => break child,
-            #[cfg(unix)]
-            Err(err)
-                if err.raw_os_error() == Some(libc::ETXTBSY) && Instant::now() < spawn_deadline =>
-            {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(err) => {
-                return Err(err).with_context(|| {
-                    format!(
-                        "failed to spawn `{}` for version probe",
-                        binary_path.display()
-                    )
-                });
+    let mut child = {
+        let spawn_deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            match command.spawn() {
+                Ok(child) => break child,
+                Err(err)
+                    if err.raw_os_error() == Some(libc::ETXTBSY)
+                        && Instant::now() < spawn_deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "failed to spawn `{}` for version probe",
+                            binary_path.display()
+                        )
+                    });
+                }
             }
         }
     };
+    #[cfg(not(unix))]
+    let mut child = command.spawn().with_context(|| {
+        format!(
+            "failed to spawn `{}` for version probe",
+            binary_path.display()
+        )
+    })?;
 
     let deadline = Instant::now() + timeout;
     let status = loop {

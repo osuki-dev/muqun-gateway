@@ -5,11 +5,15 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-use super::driver::{parse_login_status, NOT_SIGNED_IN};
+use super::driver::parse_login_status;
+#[cfg(unix)]
+use super::driver::NOT_SIGNED_IN;
 use super::{store, GrokDriver};
 use crate::agents::adapters::memory_mirror::MemoryMirror;
 use crate::agents::domain::{AgentSessionStatus, ModelRef};
-use crate::agents::ports::agent::{AgentError, AgentPort};
+#[cfg(unix)]
+use crate::agents::ports::agent::AgentError;
+use crate::agents::ports::agent::AgentPort;
 
 struct Scratch(PathBuf);
 impl Drop for Scratch {

@@ -1002,6 +1002,7 @@ fn open_config_lock_file(lock_path: &std::path::Path) -> anyhow::Result<Option<s
     ensure_secret_dir(parent)?;
     let file = std::fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(lock_path)
