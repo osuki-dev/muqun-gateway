@@ -35,8 +35,16 @@ pub(crate) fn config_file_path(config_path: Option<&str>) -> anyhow::Result<Path
 
 pub(crate) fn load_config(config_path: Option<String>) -> anyhow::Result<Config> {
     let path = config_file_path(config_path.as_deref())?;
-    let bytes = std::fs::read(&path)
-        .with_context(|| format!("failed to read config {}", path.display()))?;
+    let bytes = std::fs::read(&path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            anyhow::anyhow!(
+                "no config at {} -- run `muqun-gateway setup` to initialize one",
+                path.display()
+            )
+        } else {
+            anyhow::Error::new(err).context(format!("failed to read config {}", path.display()))
+        }
+    })?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
@@ -520,7 +528,17 @@ pub(crate) fn read_pairing_file() -> anyhow::Result<PairingFile> {
 
 pub(crate) fn ensure_pairing_transport_key() -> anyhow::Result<()> {
     let path = config_dir()?.join(PAIRING_FILE);
-    let mut pairing: PairingFile = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let bytes = std::fs::read(&path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            anyhow::anyhow!(
+                "this gateway is not set up yet (no pairing file at {}) -- run `muqun-gateway setup` first",
+                path.display()
+            )
+        } else {
+            anyhow::Error::new(err).context(format!("failed to read pairing {}", path.display()))
+        }
+    })?;
+    let mut pairing: PairingFile = serde_json::from_slice(&bytes)?;
     if transport::decode_key(&pairing.payload.transport_key).is_ok_and(|key| key.len() == 32) {
         return Ok(());
     }
