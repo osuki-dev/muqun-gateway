@@ -63,7 +63,7 @@ fn read_endpoint(pipe: impl Read) -> Result<String, String> {
 }
 
 impl Panel {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn start_for_test(entry: PathBuf, command: ProcessCommand) -> Self {
         Self::start(entry, command)
     }

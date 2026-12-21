@@ -463,11 +463,10 @@ mod keyring {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[cfg(unix)]
     #[test]
     fn write_private_sets_owner_only_dir_and_file_permissions() {
+        use super::*;
         let root = std::env::temp_dir().join(format!("muqun-secrets-{}", uuid::Uuid::new_v4()));
         let dir = root.join("secrets");
         let path = dir.join("voice");
