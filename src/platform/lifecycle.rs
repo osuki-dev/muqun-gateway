@@ -133,7 +133,6 @@ pub(crate) fn control(action: Action, verbose: bool) -> anyhow::Result<()> {
 
 /// Verify that restarting the gateway via a detached `restart` CLI subprocess
 /// is supported and safe right now, without stopping or starting anything.
-#[cfg(unix)]
 pub(crate) fn preflight_restart() -> anyhow::Result<std::path::PathBuf> {
     let controller = Controller::acquire(Action::Restart)?;
     anyhow::ensure!(
@@ -147,11 +146,6 @@ pub(crate) fn preflight_restart() -> anyhow::Result<std::path::PathBuf> {
         exe.display()
     );
     Ok(exe)
-}
-
-#[cfg(not(unix))]
-pub(crate) fn preflight_restart() -> anyhow::Result<std::path::PathBuf> {
-    anyhow::bail!("gateway lifecycle restart is supported on macOS and Linux only")
 }
 
 enum Owner {
@@ -254,7 +248,9 @@ impl Controller {
                 ),
                 Err(_) => format!("the LaunchAgent {}", service::SERVICE_LABEL),
             },
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "windows")]
+            Owner::Installed => format!("the scheduled task \\{}", service::SERVICE_LABEL),
+            #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
             Owner::Installed => format!("the user service {}.service", service::SERVICE_LABEL),
             Owner::External(unit) => format!("the user service {unit}"),
             Owner::Detached => String::from("this command"),

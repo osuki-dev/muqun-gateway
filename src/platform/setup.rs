@@ -749,7 +749,14 @@ pub(crate) fn detach_background_process(command: &mut ProcessCommand) {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn detach_background_process(_command: &mut ProcessCommand) {}
+pub(crate) fn detach_background_process(command: &mut ProcessCommand) {
+    // No console and its own process group, so closing the launching terminal
+    // or the installer does not take the gateway with it.
+    use std::os::windows::process::CommandExt as _;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+}
 
 pub(crate) fn stop_background() -> anyhow::Result<()> {
     stop_background_inner(true)

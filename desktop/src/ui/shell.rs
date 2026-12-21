@@ -713,50 +713,48 @@ fn sidebar_brand(s: &UiState, k: &Kit, look: &Look, lights: f32) -> Option<El> {
 }
 
 /// Close, minimize and maximize at the window's leading edge, where macOS
-/// puts its traffic lights. Windows draws these itself (its custom titlebar
-/// hides Rune's trailing caption buttons); macOS has the system traffic
-/// lights and Linux keeps the desktop's frame.
+/// puts its traffic lights. Windows draws these itself with the app's own
+/// glyphs (its custom titlebar hides Rune's trailing caption buttons); macOS
+/// has the system traffic lights and Linux keeps the desktop's frame.
 fn window_controls(s: &UiState, k: &Kit, maximized: bool) -> Option<El> {
     if !crate::platform::draws_window_controls() {
         return None;
     }
     let language = s.cfg.general.language;
-    let dot = |key: &'static str, color: Color, hover: Color, label: &'static str| {
+    let button = |key: &'static str, glyph: &'static rune::Icon, label: &'static str| {
         el().key(key)
-            .w(12.0)
-            .h(12.0)
+            .w(24.0)
+            .h(24.0)
             .radius(6.0)
-            .fill(color)
-            .hover_fill(hover)
+            .center()
+            .hover_fill(k.c.layer_01)
             .role("button")
             .label(tr_ref(language, label))
+            .child(rune::icon(glyph, 14.0).color(k.c.icon_muted))
     };
-    let close = dot(
-        "window-close",
-        rune::color::hex("#FF5F57").unwrap_or(k.c.text_base),
-        rune::color::hex("#FF7B75").unwrap_or(k.c.text_base),
-        "Close",
-    )
-    .on_press(|_: &mut UiState, tx: &mut rune::Tx| tx.close_window());
-    let minimize = dot(
+    let close = button("window-close", &super::icons::catalog::CLOSE, "Close")
+        .on_press(|_: &mut UiState, tx: &mut rune::Tx| tx.close_window());
+    let minimize = button(
         "window-minimize",
-        rune::color::hex("#FEBC2E").unwrap_or(k.c.text_base),
-        rune::color::hex("#FFD05A").unwrap_or(k.c.text_base),
+        &super::icons::catalog::WINDOW_MINIMIZE,
         "Minimize",
     )
     .on_press(|_: &mut UiState, tx: &mut rune::Tx| tx.minimize());
-    let maximize = dot(
+    let maximize = button(
         "window-maximize",
-        rune::color::hex("#28C840").unwrap_or(k.c.text_base),
-        rune::color::hex("#4DDB64").unwrap_or(k.c.text_base),
+        if maximized {
+            &super::icons::catalog::WINDOW_RESTORE
+        } else {
+            &super::icons::catalog::WINDOW_MAXIMIZE
+        },
         if maximized { "Restore" } else { "Maximize" },
     )
     .on_press(|_: &mut UiState, tx: &mut rune::Tx| tx.toggle_maximized());
     Some(
         row()
             .key("window-controls")
-            .gap(8.0)
-            .absolute(16.0, (rune_kit::shell::TOOLBAR_HEIGHT - 12.0) / 2.0)
+            .gap(2.0)
+            .absolute(10.0, (rune_kit::shell::TOOLBAR_HEIGHT - 24.0) / 2.0)
             .child(close)
             .child(minimize)
             .child(maximize),

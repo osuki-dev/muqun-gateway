@@ -187,9 +187,35 @@ pub fn running_owner(state_dir: &Path) -> anyhow::Result<Option<u32>> {
         .context("state directory is owned but its PID is unreadable")
 }
 
+/// Windows has no `flock`; the gateway's lock there is `LockFileEx` taken
+/// through std's file lock, which a shared std probe sees the same way: an
+/// exclusive holder makes `try_lock_shared` return `WouldBlock`.
 #[cfg(not(unix))]
-pub fn running_owner(_state_dir: &Path) -> anyhow::Result<Option<u32>> {
-    anyhow::bail!("gateway lifecycle is supported on macOS and Linux only")
+pub fn running_owner(state_dir: &Path) -> anyhow::Result<Option<u32>> {
+    let path = state_dir.join(LOCK_FILE);
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    match file.try_lock_shared() {
+        Ok(()) => Ok(None),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let contents = std::fs::read_to_string(&path)
+                .context("state directory is owned but its PID is unreadable")?;
+            if contents.is_empty() {
+                return Err(UnpublishedOwner.into());
+            }
+            contents
+                .trim()
+                .parse()
+                .map(Some)
+                .context("state directory is owned but its PID is unreadable")
+        }
+        Err(std::fs::TryLockError::Error(error)) => {
+            anyhow::bail!("cannot inspect state lock: {error}")
+        }
+    }
 }
 
 fn contended_message(state_dir: &Path, lock_path: &Path) -> String {

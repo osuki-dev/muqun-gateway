@@ -156,7 +156,11 @@ pub fn directories() -> anyhow::Result<(PathBuf, PathBuf)> {
 /// costs the app nothing; macOS uses native materials inside this transparent
 /// surface. Under reduce transparency the app paints the frame solid anyway.
 pub fn see_through_window() -> bool {
-    cfg!(any(target_os = "linux", target_os = "macos"))
+    cfg!(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows"
+    ))
 }
 
 /// Whether each top-level panel registers its own native backdrop-blur material
@@ -205,8 +209,8 @@ pub fn draws_window_controls() -> bool {
 }
 
 /// Leading-edge width the three custom window controls take in the titlebar
-/// band: 16pt margin + three 12pt circles with 8pt gaps + 8pt to the brand.
-pub const WINDOW_CONTROLS_INSET: f32 = 76.0;
+/// band: 10pt margin + three 24pt buttons with 2pt gaps + 8pt to the brand.
+pub const WINDOW_CONTROLS_INSET: f32 = 94.0;
 
 /// What the window's own controls take at the titlebar's leading edge:
 /// macOS's traffic lights, as Rune reports them; the app's own controls on
