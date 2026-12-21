@@ -255,8 +255,8 @@ impl UiState {
 
 // ---- composer --------------------------------------------------------------------
 
-/// The composer's mic button.
-pub fn mic_button(s: &UiState, k: &Kit) -> El {
+/// The composer's mic button, scaled for full or compact-tile composers.
+pub fn mic_button_sized(s: &UiState, k: &Kit, compact: bool) -> El {
     let language = s.cfg.general.language;
     let recording = s.voice.as_ref().map(|v| v.phase);
     let label = match recording {
@@ -269,7 +269,11 @@ pub fn mic_button(s: &UiState, k: &Kit) -> El {
     } else {
         &MIC
     })
-    .control_size(rune_kit::ControlSize::ExtraLarge)
+    .control_size(if compact {
+        rune_kit::ControlSize::Large
+    } else {
+        rune_kit::ControlSize::ExtraLarge
+    })
     .variant(if recording.is_some() {
         IconButtonVariant::Contrast
     } else {
@@ -339,8 +343,8 @@ fn waveform(k: &Kit, v: &Dictation) -> El {
     wave
 }
 
-/// Recording stays in the microphone's action row; it never adds draft rows.
-pub fn controls(s: &UiState, k: &Kit, room: f32) -> Option<El> {
+/// Recording controls sized for either the full composer or a compact split tile.
+pub fn controls_sized(s: &UiState, k: &Kit, room: f32, compact: bool) -> Option<El> {
     let v = s.voice.as_ref()?;
     let language = s.cfg.general.language;
     let secs = v.meter.now() as u64;
@@ -359,17 +363,19 @@ pub fn controls(s: &UiState, k: &Kit, room: f32) -> Option<El> {
     } else {
         dot
     };
+    let row_h = if compact { 28.0 } else { 36.0 };
+    let wave_h = if compact { 26.0 } else { 34.0 };
     let mut controls = row()
         .key("voice-controls")
-        .h(36.0)
-        .gap(8.0)
+        .h(row_h)
+        .gap(if compact { 6.0 } else { 8.0 })
         .center_y()
         .child(dot)
         .child(text(status).font(k.ty.small_medium).color(k.c.text_muted))
         .child(
             el().key("voice-wave-box")
-                .w((room - 160.0).clamp(24.0, 180.0))
-                .h(34.0)
+                .w((room - if compact { 130.0 } else { 160.0 }).clamp(24.0, 180.0))
+                .h(wave_h)
                 .clip_soft(0.0)
                 .child(waveform(k, v)),
         )
@@ -385,13 +391,17 @@ pub fn controls(s: &UiState, k: &Kit, room: f32) -> Option<El> {
                     )
                 ))
                 .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Large)
+                .control_size(if compact {
+                    ControlSize::Regular
+                } else {
+                    ControlSize::Large
+                })
                 .on_press(|s: &mut UiState| s.cancel_voice())
                 .build(k)
                 .key("voice-cancel"),
         );
     if v.phase == Phase::Recording {
-        controls = controls.child(mic_button(s, k));
+        controls = controls.child(mic_button_sized(s, k, compact));
     }
     Some(controls)
 }
