@@ -621,6 +621,7 @@
   "Split side by side": "左右分屏",
   "Toggle split axis": "切换分屏方向",
   "Maximize": "最大化",
+  "Minimize": "最小化",
   "Pop out": "弹出",
   "Equalize": "均分",
   "Cycle layout": "循环布局",

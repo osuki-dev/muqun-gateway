@@ -116,7 +116,15 @@ pub fn configure_window<S: 'static>(app: rune::App<S>) -> rune::App<S> {
         app.titlebar(rune::Titlebar::new(rune_kit::shell::TOOLBAR_HEIGHT))
             .macos_window(rune::MacWindowOptions::default().shadow(false))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        // A custom titlebar without Rune's trailing caption buttons: the app
+        // draws close/minimize/maximize at the leading edge, where macOS puts
+        // its traffic lights. The custom frame keeps the OS resize edges,
+        // Aero Snap and the window menu.
+        app.titlebar(rune::Titlebar::new(rune_kit::shell::TOOLBAR_HEIGHT).controls(false))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         app
     }
@@ -189,12 +197,26 @@ pub fn bundled_plugin_dirs() -> Vec<PathBuf> {
     paths
 }
 
+/// Whether the app draws its own close/minimize/maximize buttons in the
+/// titlebar band's leading edge. Windows only: macOS has the system traffic
+/// lights and Linux keeps the desktop's frame.
+pub fn draws_window_controls() -> bool {
+    cfg!(target_os = "windows")
+}
+
+/// Leading-edge width the three custom window controls take in the titlebar
+/// band: 16pt margin + three 12pt circles with 8pt gaps + 8pt to the brand.
+pub const WINDOW_CONTROLS_INSET: f32 = 76.0;
+
 /// What the window's own controls take at the titlebar's leading edge:
-/// macOS's traffic lights, as Rune reports them. Elsewhere nothing sits
-/// there (a headless render still reports the Mac's, so ignore it).
+/// macOS's traffic lights, as Rune reports them; the app's own controls on
+/// Windows. Elsewhere nothing sits there (a headless render still reports the
+/// Mac's, so ignore it).
 pub fn titlebar_inset(reported: f32) -> f32 {
     if is_macos() {
         reported
+    } else if draws_window_controls() {
+        WINDOW_CONTROLS_INSET
     } else {
         0.0
     }
