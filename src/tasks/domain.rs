@@ -206,7 +206,7 @@ pub(crate) struct Requested {
 
 impl Requested {
     /// An authenticated local runtime owner's request with no parent.
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn mcp(by: TaskPrincipal) -> Self {
         Self {
             forwarding: ForwardingContext::Runtime,

@@ -508,7 +508,6 @@ mod tests {
         now_ms, PrincipalKind, Task, TaskBinding, TaskId, TaskKind, TaskOrigin, TaskPrincipal,
         TaskState,
     };
-    use crate::test_state_dir;
     use crate::test_support::{
         bearer_headers, required_test_state, sealed, test_device, test_peer_device, test_state,
         test_transport_key_for,
@@ -1100,7 +1099,7 @@ mod tests {
     async fn detached_spawner_creates_0600_logs_runs_setsid_and_does_not_leak_state_lock() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let root = test_state_dir().join(format!("detached-spawn-{}", uuid::Uuid::new_v4()));
+        let root = crate::test_state_dir().join(format!("detached-spawn-{}", uuid::Uuid::new_v4()));
         let lock_dir = root.join("lock");
         let log_dir = root.join("logs");
         let log_path = log_dir.join("gateway.log");

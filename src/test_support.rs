@@ -16,7 +16,9 @@ pub(crate) use serde_json::json;
 pub(crate) use std::collections::BTreeMap;
 pub(crate) use std::path::{Path as FsPath, PathBuf};
 pub(crate) use std::process::Command as ProcessCommand;
-pub(crate) use std::time::{Duration, Instant, SystemTime};
+#[cfg(unix)]
+pub(crate) use std::time::Instant;
+pub(crate) use std::time::{Duration, SystemTime};
 pub(crate) use tower_http::compression::predicate::{DefaultPredicate, SizeAbove};
 
 use crate::authority::PairingCodeError;

@@ -2363,6 +2363,7 @@ fn fingerprint(dir: &std::path::Path) -> Option<String> {
     )
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_fifo_and_a_dangling_symlink_neither_hang_nor_spoil_the_fingerprint() {
     let repo = repo();

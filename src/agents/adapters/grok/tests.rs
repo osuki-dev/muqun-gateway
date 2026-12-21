@@ -297,6 +297,7 @@ for line in sys.stdin:
         send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}})
 "#;
 
+#[cfg(unix)]
 #[tokio::test]
 async fn signed_out_starts_no_child_and_choices_reach_grok_with_muqun_tools() {
     use std::os::unix::fs::PermissionsExt;
