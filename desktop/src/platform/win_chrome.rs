@@ -24,8 +24,13 @@ mod imp {
     extern "system" {
         fn EnumWindows(callback: EnumWindowsProc, lparam: isize) -> i32;
         fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
-        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
     }
+
+    const GWL_STYLE: i32 = -16;
+    /// `WS_CAPTION` = `WS_BORDER | WS_DLGFRAME`: the app's top-level window keeps
+    /// it for its custom frame, while Rune's helper windows do not.
+    const WS_CAPTION: u32 = 0x00C0_0000;
 
     #[link(name = "dwmapi")]
     extern "system" {
@@ -45,15 +50,12 @@ mod imp {
     unsafe extern "system" fn style_our_window(hwnd: isize, lparam: isize) -> i32 {
         let mut pid = 0u32;
         // SAFETY: both calls take a window handle this process enumerated.
-        let (owner, visible) = unsafe {
+        let (owner, style) = unsafe {
             GetWindowThreadProcessId(hwnd, &mut pid);
-            (pid, IsWindowVisible(hwnd))
+            (pid, GetWindowLongPtrW(hwnd, GWL_STYLE) as u32)
         };
         let _ = owner;
-        if pid == std::process::id() {
-            tracing::info!(hwnd, visible, "win chrome: our window");
-        }
-        if pid == std::process::id() && visible != 0 {
+        if pid == std::process::id() && style & WS_CAPTION == WS_CAPTION {
             let round = DWMWCP_ROUND;
             let none = DWMWA_COLOR_NONE;
             // SAFETY: valid attributes with correctly sized value pointers;
