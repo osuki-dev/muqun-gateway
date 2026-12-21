@@ -429,9 +429,22 @@ try {
   }
   Complete-Stage
 
-  # 7. Configure identity, install headless login service, and register PATH/uninstaller
+  # 7. Configure identity, register PATH, install headless login service, and register uninstaller
   Enter-Stage "Configure and start background service"
   Write-GuiProgress "start"
+  if (-not $NoPathUpdate) {
+    $rawPath = Get-UserEnvRaw "Path"
+    $parts = if ($rawPath) { $rawPath -split ';' | Where-Object { $_ -ne '' } } else { @() }
+    $already = $false
+    foreach ($p in $parts) {
+      if ($p.TrimEnd('\') -ieq $InstallDir.TrimEnd('\')) { $already = $true; break }
+    }
+    if (-not $already) {
+      $newPath = (($parts + $InstallDir) -join ';')
+      Set-UserEnvRaw -Key "Path" -Value $newPath
+      $env:PATH = "$InstallDir;$env:PATH"
+    }
+  }
   $prevEap = $ErrorActionPreference
   $ErrorActionPreference = 'Continue'
   try {
@@ -455,20 +468,6 @@ try {
     Fail-Stage "'muqun-gateway service install' failed (exit $SvcExit)."
   }
   Remove-Item -LiteralPath $OldBinary -Force -ErrorAction SilentlyContinue
-
-  if (-not $NoPathUpdate) {
-    $rawPath = Get-UserEnvRaw "Path"
-    $parts = if ($rawPath) { $rawPath -split ';' | Where-Object { $_ -ne '' } } else { @() }
-    $already = $false
-    foreach ($p in $parts) {
-      if ($p.TrimEnd('\') -ieq $InstallDir.TrimEnd('\')) { $already = $true; break }
-    }
-    if (-not $already) {
-      $newPath = (($parts + $InstallDir) -join ';')
-      Set-UserEnvRaw -Key "Path" -Value $newPath
-      $env:PATH = "$InstallDir;$env:PATH"
-    }
-  }
 
   if (-not $NoRegisterInstallation) {
     try {

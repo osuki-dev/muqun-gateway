@@ -150,7 +150,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $simdBuild = Join-Path $ghosttyDir "pkg\simdutf\build.zig"
           $src = Get-Content -LiteralPath $simdBuild -Raw
-          $patched = $src.Replace('"-std=c++17"', '"-std=c++17", "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"')
+          $patched = $src.Replace(
+            'try flags.append(b.allocator, "-std=c++17");',
+            'try flags.appendSlice(b.allocator, &.{ "-std=c++17", "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" });'
+          )
           if ($patched -eq $src) {
             throw "Could not patch pkg/simdutf/build.zig with _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
           }

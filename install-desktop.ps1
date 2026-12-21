@@ -238,7 +238,7 @@ function Set-UserEnvRaw([string]$Key, [string]$Value) {
   Publish-Env
 }
 
-function Invoke-CheckedDownload([string[]]$Urls, [string]$OutFile, [int64]$MaxBytes, [bool]$ReportPackage = $false) {
+function Invoke-CheckedDownload([string[]]$Urls, [string]$OutFile, [int64]$MaxBytes, [bool]$ReportPackage = $false, [bool]$Quiet = $false) {
   foreach ($url in $Urls) {
     Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
     $ok = $false
@@ -276,6 +276,9 @@ function Invoke-CheckedDownload([string[]]$Urls, [string]$OutFile, [int64]$MaxBy
       Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
     }
   }
+  if ($Quiet) {
+    throw "Optional download unavailable: $($Urls[0])"
+  }
   Write-Die "Cannot download $($Urls[0])"
 }
 
@@ -312,7 +315,7 @@ try {
   $ExpectedDigest = $null
   $MetaFile = Join-Path $Tmp "metadata"
   try {
-    Invoke-CheckedDownload -Urls @("$Base/$Archive.metadata") -OutFile $MetaFile -MaxBytes 512
+    Invoke-CheckedDownload -Urls @("$Base/$Archive.metadata") -OutFile $MetaFile -MaxBytes 512 -Quiet $true
     $metaParts = ((Get-Content -LiteralPath $MetaFile -Raw).Trim() -split '\s+')
     if ($metaParts.Count -ne 4 -or
         $metaParts[0] -notmatch '^[1-9][0-9]*$' -or [int64]$metaParts[0] -gt 536870912 -or
