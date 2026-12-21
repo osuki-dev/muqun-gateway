@@ -112,7 +112,7 @@ mod tests {
     fn scratch() -> Scratch {
         let root = std::env::temp_dir().join(format!("muqun-pi-images-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
-        Scratch(root)
+        Scratch(root.canonicalize().unwrap())
     }
 
     #[test]

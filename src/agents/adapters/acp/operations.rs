@@ -320,7 +320,7 @@ mod tests {
     fn scratch() -> Scratch {
         let path = std::env::temp_dir().join(format!("muqun-acp-uploads-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&path).unwrap();
-        Scratch(path)
+        Scratch(path.canonicalize().unwrap())
     }
     fn caps() -> PromptCapabilities {
         PromptCapabilities {
