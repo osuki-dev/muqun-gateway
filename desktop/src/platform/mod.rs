@@ -156,11 +156,7 @@ pub fn directories() -> anyhow::Result<(PathBuf, PathBuf)> {
 /// costs the app nothing; macOS uses native materials inside this transparent
 /// surface. Under reduce transparency the app paints the frame solid anyway.
 pub fn see_through_window() -> bool {
-    cfg!(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "windows"
-    ))
+    cfg!(any(target_os = "linux", target_os = "macos"))
 }
 
 /// Whether each top-level panel registers its own native backdrop-blur material
