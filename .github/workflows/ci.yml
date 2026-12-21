@@ -6,6 +6,7 @@ name: ci
 # server on an isolated socket -- and are run by hand when an adapter changes.
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:

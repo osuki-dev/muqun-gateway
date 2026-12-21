@@ -750,10 +750,7 @@ pub fn is_native_binary_header(bytes: &[u8]) -> bool {
         }
     }
     // Windows PE/COFF MZ header
-    if bytes.len() >= 2 && bytes[..2] == *b"MZ" {
-        return true;
-    }
-    false
+    bytes.len() >= 2 && bytes[..2] == *b"MZ"
 }
 
 /// Verify that `path` starts with a native binary executable header (ELF, Mach-O, or PE).
@@ -1312,17 +1309,14 @@ fn is_executable(candidate: &Path) -> bool {
     let Ok(metadata) = fs::metadata(candidate) else {
         return false;
     };
-    if !metadata.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        metadata.permissions().mode() & 0o111 != 0
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        metadata.is_file()
     }
 }
 
