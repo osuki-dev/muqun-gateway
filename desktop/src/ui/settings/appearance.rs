@@ -124,7 +124,9 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
         Scheme::System => 2,
     };
     let density = usize::from(ap.density == Density::Compact);
-    let (motion, glass) = (ap.reduced_motion, ap.reduced_transparency);
+    let (theme_effects, motion, glass) =
+        (ap.theme_effects, ap.reduced_motion, ap.reduced_transparency);
+    let effects_title = tr_ref(language, "Theme visual effects");
     let motion_title = tr_ref(language, "Reduce motion");
     let glass_title = tr_ref(language, "Reduce transparency");
     vec![
@@ -333,6 +335,18 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
             vec![
                 row(
                     k,
+                    "theme-effects",
+                    effects_title,
+                    tr_ref(
+                        language,
+                        "Ambient weather, parallax, shader borders and interactive bursts.",
+                    ),
+                    flag(k, "theme-effects", theme_effects, effects_title, move |s| {
+                        s.edit(ConfigEdit::ThemeEffects(!theme_effects))
+                    }),
+                ),
+                row(
+                    k,
                     "motion",
                     motion_title,
                     tr_ref(language, "Large movements become short fades."),
@@ -352,4 +366,52 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
             ],
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_effects_toggle_appears_above_reduce_motion_and_updates_config() {
+        let (tx, _) = crate::model::commands::channel();
+        let state = UiState::new(tx);
+        assert!(state.cfg.appearance.theme_effects);
+
+        let mut rt = rune::Runtime::new(
+            state,
+            |s: &UiState, _| {
+                let k = Kit::neutral(true);
+                col().w_full().children(page(s, &k))
+            },
+            (960.0, 1200.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+
+        let elements = rt.elements();
+        let fx_row = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("set-theme-effects"))
+            .expect("set-theme-effects row");
+        let motion_row = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("set-motion"))
+            .expect("set-motion row");
+        assert!(
+            fx_row.rect[1] < motion_row.rect[1],
+            "Theme visual effects row ({}) must appear above Reduce motion ({})",
+            fx_row.rect[1],
+            motion_row.rect[1]
+        );
+
+        let sw = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("sw-theme-effects"))
+            .expect("sw-theme-effects switch");
+        rt.pointer_down(sw.rect[0] + sw.rect[2] * 0.5, sw.rect[1] + sw.rect[3] * 0.5);
+        rt.pointer_up(sw.rect[0] + sw.rect[2] * 0.5, sw.rect[1] + sw.rect[3] * 0.5);
+        rt.frame(0.02);
+        assert!(!rt.state.cfg.appearance.theme_effects);
+    }
 }
