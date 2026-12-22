@@ -221,7 +221,7 @@ async fn call(
         .header("content-type", "application/json")
         .body(axum::body::Body::from(body.to_string()))
         .unwrap();
-    let response = super::super::routes::mount(axum::Router::new())
+    let response = super::super::routes::mount(crate::agents::routes::mount(axum::Router::new()))
         .with_state(state.clone())
         .oneshot(request)
         .await
@@ -753,6 +753,46 @@ async fn multiple_bots_keep_distinct_persistent_homes_migrate_across_agents_and_
         .unwrap()
         .iter()
         .any(|p| p.contains("continue after agent switch")));
+
+    // Gateway session listings (`/api/agent-sessions` and `/api/agent-sessions/page`)
+    // must deduplicate retired/overflow Named Bot backing sessions so every client
+    // (App, Desktop, CLI) sees at most one active session (`ada_asid_2`) for Ada.
+    let (st, listed) = call(&s, "token", "GET", "/api/agent-sessions", json!(null)).await;
+    assert_eq!(st, StatusCode::OK, "{listed}");
+    let listed_asids: Vec<&str> = listed["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["asid"].as_str())
+        .collect();
+    assert!(
+        !listed_asids.contains(&ada_asid_1.as_str()),
+        "retired Bot backing session must be hidden by Gateway: {listed_asids:?}"
+    );
+    assert!(
+        listed_asids.contains(&ada_asid_2.as_str()),
+        "current active Bot session remains addressable: {listed_asids:?}"
+    );
+
+    let (st, filtered_pi) = call(
+        &s,
+        "token",
+        "GET",
+        "/api/agent-sessions?agent_id=pi&limit=20",
+        json!(null),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{filtered_pi}");
+    let filtered_pi_asids: Vec<&str> = filtered_pi["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["asid"].as_str())
+        .collect();
+    assert!(
+        !filtered_pi_asids.contains(&ada_asid_1.as_str()),
+        "agent-scoped pi session list must also omit retired Bot session: {filtered_pi_asids:?}"
+    );
 }
 
 #[test]

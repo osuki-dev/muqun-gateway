@@ -1998,6 +1998,13 @@ impl MuqunMcp {
                 .is_some()
                 .then(|| spec.clone())
                 .filter(|spec| *spec != WorkSpec::default());
+            let request_cwd = request.cwd.clone();
+            let local_bot = crate::fleet::manifest::is_self(
+                bot.spec.machine.as_deref(),
+                &self.state.config.server_id,
+                &self.state.config.label,
+                &self.state.peers.selectors(),
+            );
             let agent = request.agent_id.clone();
             let seat = bot_seat(run_id.as_deref());
             match self
@@ -2025,6 +2032,32 @@ impl MuqunMcp {
                             bot.rev,
                         )
                         .await;
+                    } else if existing_asid.is_none() && local_bot {
+                        if let crate::tasks::domain::TaskBinding::AgentSession {
+                            ref agent_id,
+                            ref asid,
+                        } = view.binding
+                        {
+                            if let Ok(Some(updated)) =
+                                crate::orchestration::bots::store::record_bot_session(
+                                    &self.state.db,
+                                    &bot.id,
+                                    agent_id,
+                                    asid,
+                                    request_cwd.as_deref().unwrap_or(""),
+                                    if extra_role.is_some() { bot.rev } else { 0 },
+                                )
+                                .await
+                            {
+                                let _ = self.state.orchestration_events.send(
+                                    crate::orchestration::events::OrchestrationEvent::Bots(
+                                        crate::orchestration::bots::BotsChange::Upsert(Box::new(
+                                            updated,
+                                        )),
+                                    ),
+                                );
+                            }
+                        }
                     }
                     (view, run_id)
                 }

@@ -1113,8 +1113,10 @@ async fn do_list_agent_sessions(
     }
 
     append_linked_children(state, query, agent_id, &mut sessions).await;
-    // Hide internal ephemeral sessions and dead sessions whose working directory no longer exists on disk.
+    // Hide internal ephemeral sessions, superseded Named Bot backing sessions,
+    // and dead sessions whose working directory no longer exists on disk.
     sessions.retain(|s| !state.agent_runtime.is_ephemeral_session(&s.asid.0));
+    filter_superseded_bot_sessions(state, &mut sessions).await;
     drop_missing_directory_sessions(&mut sessions, query.directory.as_deref());
     apply_session_parent_links(state, &mut sessions).await;
     sessions.retain(|session| query.keeps_parent(session.parent_id.as_deref()));
@@ -3558,6 +3560,21 @@ pub async fn get_global_agent_catalog(
 // Global route handlers
 // ---------------------------------------------------------------------------
 
+async fn filter_superseded_bot_sessions(
+    state: &AppState,
+    sessions: &mut Vec<super::domain::AgentSessionInfo>,
+) {
+    if let Ok(superseded) =
+        crate::orchestration::bots::store::superseded_bot_sessions(&state.db).await
+    {
+        if !superseded.is_empty() {
+            sessions.retain(|s| {
+                !superseded.contains(&(s.agent_id.to_ascii_lowercase(), s.asid.0.clone()))
+            });
+        }
+    }
+}
+
 async fn list_agent_sessions_global(
     State(state): State<AppState>,
     Query(query): Query<AgentSessionsQuery>,
@@ -3595,6 +3612,7 @@ async fn list_agent_sessions_page(
         .map_err(agent_error)?;
     page.data
         .retain(|s| !state.agent_runtime.is_ephemeral_session(&s.asid.0));
+    filter_superseded_bot_sessions(&state, &mut page.data).await;
     drop_missing_directory_sessions(&mut page.data, query.directory.as_deref());
     apply_session_parent_links(&state, &mut page.data).await;
     page.data
