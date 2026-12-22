@@ -333,6 +333,15 @@ pub fn candidate_key(spec: &ReviewerSpec) -> String {
     )
 }
 
+fn contains_http_429_token(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    (0..bytes.len().saturating_sub(2)).any(|at| {
+        &bytes[at..at + 3] == b"429"
+            && (at == 0 || (!bytes[at - 1].is_ascii_digit() && bytes[at - 1] != b':'))
+            && bytes.get(at + 3).is_none_or(|next| !next.is_ascii_digit())
+    })
+}
+
 pub fn candidate_display(spec: &ReviewerSpec) -> String {
     let mut out = spec.agent.clone();
     if let Some(model) = spec.model.as_deref().filter(|m| !m.trim().is_empty()) {
@@ -357,6 +366,9 @@ pub fn is_quota_or_capacity_error(text: &str) -> bool {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
+    if contains_http_429_token(&lower) {
+        return true;
+    }
     const PATTERNS: &[&str] = &[
         "rate limit",
         "rate_limit",

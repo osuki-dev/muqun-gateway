@@ -431,6 +431,19 @@ async fn settle_delegation(state: &AppState, task: &Task, agent_id: &str, asid: 
     state.tasks.session_named(asid, &session.title).await;
     if session.status == AgentSessionStatus::Failed {
         let error = session.error.as_ref();
+        if let Some(to) = state
+            .tasks
+            .on_session_end(
+                state,
+                task,
+                asid,
+                super::attempts::SessionEnd::Failed(error),
+            )
+            .await
+        {
+            return state.tasks.moves(task, &to).await
+                && settled(state, task, sourced(to, SOURCE)).await;
+        }
         let why = session_failure(Some(&manager), error, asid, task.created_ms).await;
         return fail(state, task, &why).await;
     }
@@ -466,6 +479,9 @@ async fn settle_delegation(state: &AppState, task: &Task, agent_id: &str, asid: 
         if let Some(ended) = unproven_reopen(state, &manager, asid, task).await {
             return moved(state, task, ended).await;
         }
+    }
+    if state.tasks.on_session_idle(state, task, asid).await {
+        return false;
     }
     // Marker first: a turn that ended while the gateway was down is done
     // only if the agent said so.
@@ -519,7 +535,15 @@ async fn ended_unreported(state: &AppState, task: &Task) -> bool {
 /// [`moved`] for a session delegation, which a blocked task may refuse.
 async fn settled(state: &AppState, task: &Task, to: TaskChange) -> bool {
     match state.tasks.settle(task, to).await {
-        Ok(now) => now.seq != task.seq,
+        Ok(now) => {
+            if matches!(now.state, TaskState::Failed | TaskState::IdleUnconfirmed) {
+                state
+                    .tasks
+                    .ensure_interrupted_handoff_report(state, &now)
+                    .await;
+            }
+            now.seq != task.seq
+        }
         Err(error) => {
             tracing::debug!(task = %task.id.0, %error, "task driver: move refused");
             false
@@ -543,7 +567,16 @@ async fn fail(state: &AppState, task: &Task, why: &str) -> bool {
         summary: Some(one_line(why, SUMMARY_CHARS)),
         ..change(TaskState::Failed)
     };
-    moved(state, task, failed).await
+    let did_move = moved(state, task, failed).await;
+    if did_move {
+        if let Ok(Some(now)) = state.tasks.task(&task.id).await {
+            state
+                .tasks
+                .ensure_interrupted_handoff_report(state, &now)
+                .await;
+        }
+    }
+    did_move
 }
 
 async fn moved(state: &AppState, task: &Task, to: TaskChange) -> bool {
@@ -1103,5 +1136,59 @@ mod tests {
         assert_eq!(state_of(&state, &id1).await.state, TaskState::Done);
         assert_eq!(state_of(&state, &id2).await.state, TaskState::Done);
         assert_eq!(state_of(&state, &id3).await.state, TaskState::Working);
+    }
+
+    #[tokio::test]
+    async fn reconcile_preserves_run_bot_waiting_on_429_quota_instead_of_marking_failed() {
+        let state = test_state("admin", Vec::new());
+        let mut failed_429 = fake_session("ses_429_bot", 1);
+        failed_429.status = crate::agents::domain::AgentSessionStatus::Failed;
+        failed_429.error = Some(crate::agents::domain::AgentErrorInfo {
+            retry_after_ms: None,
+            name: "APIError".into(),
+            message: "OpenCode's model provider refused the request (429)".into(),
+            status: None,
+        });
+        let mut agent = FakeAgent::new("opencode");
+        agent.sessions = vec![failed_429];
+        state.agent_runtime.attach_for_test(agent.manager()).await;
+
+        // Seed an active orchestration run and seat the Bot task inside it.
+        let run_id = "o_test_429_driver_quota";
+        let id = working(&state, delegation("ses_429_bot")).await;
+        state
+            .db
+            .call(move |db| {
+                let request = serde_json::json!({
+                    "client_ref": "driver-429",
+                    "goal": "verify 429 quota wait survives reconcile",
+                    "cwd": "/work",
+                    "coordinator": "opencode",
+                    "asid": "lead"
+                });
+                db.execute(
+                    "INSERT OR IGNORE INTO orchestration_runs(id,owner,client_ref,request,created_ms) \
+                     VALUES(?1,'admin','driver-429',?2,0)",
+                    rusqlite::params![run_id, request.to_string()],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        state.tasks.assign_run(&id, run_id).await.unwrap();
+
+        // Background 60s reconcile runs while session.status == Failed (429):
+        // must route through `on_session_end` -> `ended: quota` (`Working`), NEVER `Failed`!
+        let _ = reconcile(&state).await;
+        let after_first = state_of(&state, &id).await;
+        assert_eq!(
+            after_first.state,
+            TaskState::Working,
+            "run Bot hitting 429 must stay open for quota retry/failover, not turn Failed: {after_first:?}"
+        );
+
+        // Even a second 60s reconcile pass while waiting on quota backoff keeps it Working!
+        assert_eq!(reconcile(&state).await, 0);
+        assert_eq!(state_of(&state, &id).await.state, TaskState::Working);
     }
 }

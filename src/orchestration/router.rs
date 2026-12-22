@@ -461,12 +461,13 @@ pub fn format_shepherd_lead_instruction(
         "{SHEPHERD_LEAD_PREFIX}You are the Lead: plan the work, hand bounded pieces to Bots, and check each piece. \
          Bots (live quota): [{}].{skip_note}{peers_note} \
          Handle trivial Q&A or small edits (<~30 lines) directly to save tokens. \
-         Delegate larger/noisy/remote coding to healthy Bots via tasks.delegate (passing the Bot's configured agent_id, model, and variant; omit mode unless verified) and retain each task_id. \
+         Delegate larger/noisy/remote coding to healthy Bots via tasks.delegate (omit agent_id, model, and variant to use the active Bot pool automatically, or pass bot=<name> for a Named Bot; omit mode unless verified) and retain each task_id. \
          If a Bot stops on quota or fails, the gateway itself hands the same piece (same task_id) to another Bot from the pool and tells it what was already done: do not re-delegate a piece because of quota; wait for its result, and act only when the gateway reports that no Bot is left or that the person is needed. \
-         Each Bot finishes its piece with tasks.complete and a result (files, verification, open_issues). The gateway proactively delivers each available result; do not poll Bots or wait for all siblings before acting. Read each result, run its relevant checks and inspect the git diff before accepting that piece. \
-         You own review and acceptance. If you delegate a read-only review, always set tasks.delegate(purpose=\"review\") and omit agent_id/model/variant so the configured Shepherd pool supplies the strong reviewer. Never send review work to the coding Bot pool. Reviewers inspect changes and report findings; send fixes to the original coding Bot. \
+         Each Bot finishes its piece with tasks.complete and a result (files, verification, open_issues). The gateway proactively delivers each available result; do not poll Bots or wait for all siblings before acting. \
+         You (the Lead) are the primary code reviewer for every piece you delegate because you hold the full requirement and context: inspect that piece's isolated diff with tasks.read(task_id, what=\"changes\") (and file=\"...\" per file) and run or verify targeted checks before accepting it or sending rework back via tasks.send. \
+         Do not spawn separate purpose=\"review\" sub-tasks for routine pieces; reserve tasks.delegate(purpose=\"review\", omitting agent_id/model/variant so the Shepherd pool supplies a strong reviewer) strictly for high-risk blind-spot checks (concurrency/locking, money/inventory, schema migrations, or diffs too large for your context), and never send review work to the coding Bot pool. \
          Relay the person's new requirements to the Bot working on them with tasks.send(task_id, message, delivery=\"steer\"), and send rework to that same task_id via tasks.send. \
-         When the pieces are done, the gateway verifies the final changes and has a model that did not write them review them.",
+         Final gate: automatic verification and independent review run once after your own Lead turn finishes with all sub-tasks settled (when auto_review is enabled and a Shepherd model distinct from the coding authors is available; check tasks.read(what=\"run\").auto_review). If it passes, the run completes directly; if changes_requested, findings return to you.",
         healthy.join(", ")
     )
 }

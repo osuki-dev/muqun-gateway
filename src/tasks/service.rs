@@ -156,6 +156,8 @@ const MAX_STOPPED_THERE: usize = 4096;
 /// How many sessions' last prompt by the person are kept.
 const MAX_PERSON_PROMPTS: usize = 4096;
 
+type SendReceiptEntry = ((TaskPrincipal, String, String), (TaskView, &'static str));
+
 #[derive(Default)]
 struct Live {
     lines: HashMap<TaskId, LiveLine>,
@@ -188,6 +190,13 @@ struct Live {
     /// prompt route ([`TaskService::person_prompted`]); the gateway's own
     /// messages are never stamped here.
     person_prompts: HashMap<String, u64>,
+    /// Bounded recent `(principal, task_id, idempotency_key)` receipts so
+    /// retrying a timed-out `tasks.send` returns the prior delivery without
+    /// injecting the message into the Bot session a second time.
+    send_receipts: VecDeque<SendReceiptEntry>,
+    /// Number of `tasks.send(delivery: "queue")` messages accepted while a task
+    /// was actively running that have not yet started a follow-up turn.
+    queued_sends: HashMap<TaskId, u32>,
 }
 
 /// A running sweep of the attempts ledger ([`TaskService::sweep_turn`]).
@@ -839,6 +848,27 @@ impl TaskService {
         note: Option<String>,
         reopened_ms: Option<u64>,
     ) -> Result<Task, TaskError> {
+        self.reopen_with_options(task, note, reopened_ms, false)
+            .await
+    }
+
+    pub(crate) async fn reopen_clearing_round(
+        &self,
+        task: &Task,
+        note: Option<String>,
+        reopened_ms: Option<u64>,
+    ) -> Result<Task, TaskError> {
+        self.reopen_with_options(task, note, reopened_ms, true)
+            .await
+    }
+
+    async fn reopen_with_options(
+        &self,
+        task: &Task,
+        note: Option<String>,
+        reopened_ms: Option<u64>,
+        clear_round: bool,
+    ) -> Result<Task, TaskError> {
         let now = self
             .store()
             .transition(
@@ -848,6 +878,7 @@ impl TaskService {
                     source: "new_user_turn".into(),
                     note,
                     reopen: true,
+                    clear_round,
                     reopened_ms,
                     expected_seq: Some(task.seq),
                     ..Default::default()
@@ -931,7 +962,18 @@ impl TaskService {
         }
         // Reconciliation may discover a turn after its answer already arrived.
         // Filtering from observation time would discard that turn's completion.
-        self.reopen(task, started_ms).await.is_ok()
+        let had_queued = self.take_queued_sends(&task.id) > 0;
+        if had_queued {
+            self.reopen_clearing_round(
+                task,
+                Some("queued tasks.send message started follow-up turn".into()),
+                Some(started_ms),
+            )
+            .await
+            .is_ok()
+        } else {
+            self.reopen(task, started_ms).await.is_ok()
+        }
     }
 
     pub(crate) fn new(
@@ -1554,6 +1596,313 @@ impl TaskService {
         Ok(None)
     }
 
+    /// Find an existing non-cancelled delegation created by `by` under
+    /// caller-supplied `client_ref` (`idem:<key>`) for idempotent retries.
+    pub(crate) async fn find_idempotent_delegation(
+        &self,
+        by: &TaskPrincipal,
+        client_ref: &str,
+    ) -> Result<Option<TaskView>, TaskError> {
+        let Some(db) = self.store.sqlite() else {
+            return Ok(None);
+        };
+        let key = client_ref.to_owned();
+        let ids: Vec<String> = db
+            .call(move |c| {
+                let mut query = c.prepare(
+                    "SELECT id FROM tasks WHERE client_ref = ?1 \
+                     AND state != 'cancelled' ORDER BY created_ms DESC LIMIT 8",
+                )?;
+                let ids = query
+                    .query_map([key], |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()?;
+                Ok(ids)
+            })
+            .await?;
+        for id in ids {
+            if let Some(task) = self.store.get(&TaskId(id)).await? {
+                if task.kind == TaskKind::Delegation && task.created_by == *by {
+                    return Ok(Some(self.present(&task).await));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn note_queued_send(&self, task_id: &TaskId) {
+        if let Ok(mut live) = self.live.lock() {
+            *live.queued_sends.entry(task_id.clone()).or_insert(0) += 1;
+        }
+    }
+
+    pub(crate) async fn save_report(&self, id: &TaskId, content: &str) -> Result<(), TaskError> {
+        const MAX_REPORT_BYTES: usize = 256 * 1024;
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if trimmed.len() > MAX_REPORT_BYTES {
+            return Err(TaskError::InvalidRequest(
+                "report must be at most 256 KiB".into(),
+            ));
+        }
+        let Some(db) = self.store.sqlite() else {
+            return Ok(());
+        };
+        let (tid, body, at_ms) = (id.0.clone(), trimmed.to_owned(), now_ms() as i64);
+        db.call(move |c| {
+            c.execute(
+                "INSERT INTO task_reports(task_id, report, updated_ms) VALUES(?1, ?2, ?3) \
+                 ON CONFLICT(task_id) DO UPDATE SET report = excluded.report, updated_ms = excluded.updated_ms",
+                rusqlite::params![tid, body, at_ms],
+            )?;
+            Ok(())
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn report_of(&self, id: &TaskId) -> Option<(String, u64)> {
+        let db = self.store.sqlite()?;
+        let tid = id.0.clone();
+        db.call(move |c| {
+            use rusqlite::OptionalExtension as _;
+            Ok(c.query_row(
+                "SELECT report, updated_ms FROM task_reports WHERE task_id = ?1",
+                [tid],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)),
+            )
+            .optional()?)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    pub(crate) async fn has_report(&self, id: &TaskId) -> bool {
+        let Some(db) = self.store.sqlite() else {
+            return false;
+        };
+        let tid = id.0.clone();
+        db.call(move |c| {
+            Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_reports WHERE task_id = ?1)",
+                [tid],
+                |r| r.get::<_, bool>(0),
+            )?)
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    pub(crate) async fn ingest_staged_report_if_present(&self, id: &TaskId) -> bool {
+        let Some(path) = staging_report_path(id) else {
+            return false;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > 256 * 1024 {
+            return false;
+        }
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            return false;
+        };
+        if content.trim().is_empty() {
+            return false;
+        }
+        self.save_report(id, &content).await.is_ok()
+    }
+
+    /// Ensure an interrupted (`Failed` or `IdleUnconfirmed`) task has a
+    /// factual handoff report in `task_reports` even when the Bot stopped
+    /// mid-turn (e.g. HTTP 429) before writing `report_file`.
+    pub(crate) async fn ensure_interrupted_handoff_report(&self, state: &AppState, task: &Task) {
+        self.ingest_staged_report_if_present(&task.id).await;
+        if self.has_report(&task.id).await {
+            return;
+        }
+        let changes = extract_task_changes(state, task).await;
+        let last_text = match &task.binding {
+            TaskBinding::AgentSession { .. } => task_timeline_answer(state, task, None).await,
+            _ => None,
+        };
+        if changes.touched_files.is_empty()
+            && changes.tool_evidence.trim().is_empty()
+            && last_text.as_deref().unwrap_or("").trim().is_empty()
+        {
+            return;
+        }
+        let mut md = format!(
+            "# Gateway Handoff Snapshot (auto-archived on {:?})\n\n## Status\n- Task: `{}`\n- Summary: {}\n",
+            task.state,
+            task.id.0,
+            task.summary.as_deref().unwrap_or("(none)")
+        );
+        if !changes.touched_files.is_empty() {
+            md.push_str("\n## Modified Files\n");
+            for f in &changes.touched_files {
+                md.push_str(&format!(
+                    "- `{}` ({}, +{} / -{})\n",
+                    f.path, f.source, f.additions, f.deletions
+                ));
+            }
+        }
+        if !changes.tool_evidence.trim().is_empty() {
+            md.push_str("\n## Executed Tools & Diffs\n");
+            md.push_str(changes.tool_evidence.trim());
+            md.push('\n');
+        }
+        if let Some(text) = last_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            md.push_str("\n## Last Assistant Progress\n");
+            md.push_str(text);
+            md.push('\n');
+        }
+        let (clean, _) = crate::mcp::reducer::redact_secrets(&md);
+        let _ = self.save_report(&task.id, &clean).await;
+    }
+
+    pub(crate) fn pending_queued_sends(&self, task_id: &TaskId) -> u32 {
+        self.live
+            .lock()
+            .ok()
+            .and_then(|live| live.queued_sends.get(task_id).copied())
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn take_queued_sends(&self, task_id: &TaskId) -> u32 {
+        self.live
+            .lock()
+            .ok()
+            .and_then(|mut live| live.queued_sends.remove(task_id))
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn find_send_receipt(
+        &self,
+        by: &TaskPrincipal,
+        task_id: &str,
+        idempotency_key: &str,
+    ) -> Option<(TaskView, &'static str)> {
+        let live = self.live.lock().ok()?;
+        live.send_receipts
+            .iter()
+            .find(|((owner, tid, key), _)| owner == by && tid == task_id && key == idempotency_key)
+            .map(|(_, receipt)| receipt.clone())
+    }
+
+    pub(crate) fn remember_send_receipt(
+        &self,
+        by: TaskPrincipal,
+        task_id: String,
+        idempotency_key: String,
+        receipt: (TaskView, &'static str),
+    ) {
+        const MAX_SEND_RECEIPTS: usize = 256;
+        if let Ok(mut live) = self.live.lock() {
+            if live.send_receipts.len() >= MAX_SEND_RECEIPTS {
+                live.send_receipts.pop_front();
+            }
+            live.send_receipts
+                .push_back(((by, task_id, idempotency_key), receipt));
+        }
+    }
+
+    /// Warn when open sibling tasks in the same run/parent/workspace declare
+    /// overlapping `scope` paths so parallel Bots sharing a checkout do not
+    /// silently clobber the same files.
+    pub(crate) async fn overlapping_scope_warnings(
+        &self,
+        exclude: &TaskId,
+        run_id: Option<&str>,
+        parent: Option<&TaskId>,
+        cwd: Option<&str>,
+        scope: &[String],
+    ) -> Vec<Value> {
+        if scope.is_empty() {
+            return Vec::new();
+        }
+        let Ok(open) = self
+            .store
+            .list(TaskFilter {
+                states: Some(OPEN_STATES.to_vec()),
+                limit: 100,
+                ..Default::default()
+            })
+            .await
+        else {
+            return Vec::new();
+        };
+        let norm = |p: &str| {
+            p.trim()
+                .trim_start_matches("./")
+                .trim_end_matches('/')
+                .to_owned()
+        };
+        let paths_overlap = |a: &str, b: &str| {
+            let (na, nb) = (norm(a), norm(b));
+            if na.is_empty() || nb.is_empty() {
+                return false;
+            }
+            na == nb
+                || na
+                    .strip_prefix(&nb)
+                    .is_some_and(|rest| rest.starts_with('/'))
+                || nb
+                    .strip_prefix(&na)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        };
+        let mut warnings = Vec::new();
+        for sibling in open {
+            if sibling.id == *exclude || sibling.kind != TaskKind::Delegation {
+                continue;
+            }
+            let same_context = if let Some(rid) = run_id {
+                self.run_of(&sibling.id).await.ok().flatten().as_deref() == Some(rid)
+            } else {
+                (parent.is_some() && sibling.parent.as_ref() == parent)
+                    || (cwd.is_some() && sibling.cwd.as_deref() == cwd)
+            };
+            if !same_context {
+                continue;
+            }
+            let Some(sib_spec) = self.spec_of(&sibling.id).await.ok().flatten() else {
+                continue;
+            };
+            let Some(sib_scope) = sib_spec.scope else {
+                continue;
+            };
+            let mut overlaps = Vec::new();
+            for want in scope {
+                if sib_scope.iter().any(|held| paths_overlap(want, held))
+                    && !overlaps.contains(want)
+                {
+                    overlaps.push(want.clone());
+                }
+            }
+            if !overlaps.is_empty() {
+                let title = self.title_of(&sibling).unwrap_or_else(|| {
+                    marker::title(
+                        sibling.label.as_deref(),
+                        sibling.session_title.as_deref(),
+                        &sibling.goal,
+                    )
+                });
+                warnings.push(json!({
+                    "task_id": sibling.id.0,
+                    "state": sibling.state,
+                    "title": title,
+                    "overlapping_paths": overlaps,
+                }));
+            }
+        }
+        warnings
+    }
+
     /// Move task `id` as its agent would (a turn began or ended), through
     /// the publishing store.
     #[cfg(test)]
@@ -1710,11 +2059,15 @@ impl TaskService {
         let agent_id = manager.agent().kind();
         let existing_session = if let Some(asid) = existing {
             let info = manager.sessions().get_session(asid).await?;
-            if info.status != AgentSessionStatus::Idle {
-                return Err(AgentError::InvalidRequest(
-                    "Wait for this session to become idle before enabling orchestration".into(),
-                )
-                .into());
+            if is_running(info.status) {
+                let msg = if seat
+                    .is_some_and(|s| s.role == crate::orchestration::kernel::types::Role::Lead)
+                {
+                    "Wait for this session to become idle before enabling orchestration"
+                } else {
+                    "Wait for this session to finish its active turn before reusing it"
+                };
+                return Err(AgentError::InvalidRequest(msg.into()).into());
             }
             Some(info)
         } else {
@@ -2196,16 +2549,38 @@ impl TaskService {
             }
             TaskBinding::None => self.present(&task).await,
         };
+        let now_task = self
+            .store
+            .get(&task.id)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| task.clone());
+        let completion = self.completion_event(&now_task).await;
+        let completion_at_ms = completion.as_ref().map(|(at_ms, _)| *at_ms);
+        let note = completion.map(|(_, note)| note);
         let answer = match &view.binding {
-            TaskBinding::AgentSession { asid, .. }
+            TaskBinding::AgentSession { .. }
                 if matches!(view.state, TaskState::Done | TaskState::IdleUnconfirmed) =>
             {
                 let timeline_answer =
-                    full_answer(state, asid, view.reopened_ms.unwrap_or(task.created_ms)).await;
-                let note = self.completion_note(&task).await;
-                super::notices::prefer_fuller_report(timeline_answer, note)
+                    task_timeline_answer(state, &now_task, completion_at_ms).await;
+                match (timeline_answer, note) {
+                    (Some(a), Some(n)) => {
+                        if a.contains(n.trim())
+                            || a.trim().chars().count() >= n.trim().chars().count()
+                        {
+                            Some(a)
+                        } else {
+                            Some(n)
+                        }
+                    }
+                    (Some(a), None) => Some(a),
+                    (None, Some(n)) => Some(n),
+                    (None, None) => None,
+                }
             }
-            _ => self.completion_note(&task).await,
+            _ => note,
         };
         // A Lead's own wait handed it a Bot's result: its run hears of it.
         crate::orchestration::kernel::feed::waited(state, by, &view).await;
@@ -2319,7 +2694,12 @@ impl TaskService {
                 task = now;
             }
             task = match self.settle(&task, to).await {
-                Ok(task) => task,
+                Ok(task) => {
+                    if matches!(task.state, TaskState::Failed | TaskState::IdleUnconfirmed) {
+                        self.ensure_interrupted_handoff_report(state, &task).await;
+                    }
+                    task
+                }
                 // Moved meanwhile (another waiter, a cancel): that is the answer.
                 Err(error) if is_illegal_transition(&error) => {
                     let now = self.store.get(&task.id).await?.ok_or(TaskError::NotFound)?;
@@ -2369,7 +2749,11 @@ impl TaskService {
                 .await?
                 .unwrap_or_else(|| task.clone()));
         }
-        self.move_to(&task.id, to).await
+        let moved = self.move_to(&task.id, to).await?;
+        if matches!(moved.state, TaskState::IdleUnconfirmed | TaskState::Failed) {
+            self.ingest_staged_report_if_present(&moved.id).await;
+        }
+        Ok(moved)
     }
 
     /// `Summary`: the task as it stands. `Timeline`: the agent session's
@@ -2391,6 +2775,7 @@ impl TaskService {
 
     /// Keep the exact snapshot returned to an MCP reader, so acknowledging
     /// that result cannot consume a newer completion that arrived meanwhile.
+    #[cfg(test)]
     pub(crate) async fn read_observed(
         &self,
         state: &AppState,
@@ -2399,23 +2784,39 @@ impl TaskService {
         what: ReadWhat,
         cursor: Option<u64>,
     ) -> Result<(Task, Value), TaskError> {
+        self.read_observed_with_limit(state, by, id, what, cursor, None)
+            .await
+    }
+
+    pub(crate) async fn read_observed_with_limit(
+        &self,
+        state: &AppState,
+        by: &TaskPrincipal,
+        id: &TaskId,
+        what: ReadWhat,
+        cursor: Option<u64>,
+        limit: Option<usize>,
+    ) -> Result<(Task, Value), TaskError> {
         let task = self.owned(by, id).await?;
-        let value = self.read_task(state, task.clone(), what, cursor).await?;
+        let value = self
+            .read_task(state, task.clone(), what, cursor, limit)
+            .await?;
         Ok((task, value))
     }
 
     /// [`read`](Self::read) of the task the caller is working on, which it
     /// did not create (a device did): the caller showed it is its own
     /// (`mcp::lineage::own_task`).
-    pub(crate) async fn read_own(
+    pub(crate) async fn read_own_with_limit(
         &self,
         state: &AppState,
         id: &TaskId,
         what: ReadWhat,
         cursor: Option<u64>,
+        limit: Option<usize>,
     ) -> Result<Value, TaskError> {
         let task = self.store.get(id).await?.ok_or(TaskError::NotFound)?;
-        self.read_task(state, task, what, cursor).await
+        self.read_task(state, task, what, cursor, limit).await
     }
 
     async fn read_task(
@@ -2424,12 +2825,38 @@ impl TaskService {
         task: Task,
         what: ReadWhat,
         cursor: Option<u64>,
+        limit: Option<usize>,
     ) -> Result<Value, TaskError> {
         if what == ReadWhat::Summary {
             use sha2::{Digest, Sha256};
             let mut view = json!(self.present(&task).await);
+            if let Some(usage) = session_usage_json(state, &task.binding).await {
+                view["usage"] = usage;
+            }
+            let queued = self.pending_queued_sends(&task.id);
+            if queued > 0 {
+                view["pending_queued_messages"] = json!(queued);
+            }
+            if self.has_report(&task.id).await {
+                view["has_report"] = json!(true);
+            }
             if REPORTED_STATES.contains(&task.state) {
+                let is_review_task = self
+                    .spec_of(&task.id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| {
+                        s.purpose == crate::orchestration::kernel::types::WorkPurpose::Review
+                    });
                 if let Ok(Some(result)) = self.result_of(&task.id).await {
+                    if result.review.is_some() {
+                        view["review_source"] = json!(if is_review_task {
+                            "independent_review_task"
+                        } else {
+                            "author_self_report"
+                        });
+                    }
                     view["result"] = json!(result);
                 }
                 if let Some(report) = super::notices::task_report_body(state, &task).await {
@@ -2439,7 +2866,8 @@ impl TaskService {
                 }
             }
             // Include transient progress and child counts, not only task.seq.
-            // Keep the opaque cursor exact in JavaScript clients as well.
+            // Compute cursor digest BEFORE live `elapsed_ms` so repeated cursor
+            // reads of an unchanged open task still return `unchanged: true`.
             let digest = Sha256::digest(view.to_string().as_bytes());
             let revision = (u64::from_be_bytes(digest[..8].try_into().expect("eight bytes"))
                 & ((1_u64 << 53) - 1))
@@ -2450,6 +2878,13 @@ impl TaskService {
                     "cursor": revision, "unchanged": true,
                 }));
             }
+            let start_ms = task.reopened_ms.unwrap_or(task.created_ms);
+            let end_ms = if OPEN_STATES.contains(&task.state) {
+                now_ms()
+            } else {
+                task.updated_ms
+            };
+            view["elapsed_ms"] = json!(end_ms.saturating_sub(start_ms));
             view["cursor"] = json!(revision);
             return Ok(view);
         }
@@ -2460,7 +2895,8 @@ impl TaskService {
         let items = manager.agent().get_timeline(asid, TIMELINE_READ).await?;
         let after = cursor.unwrap_or(0);
         let fresh: Vec<&TimelineItem> = items.iter().filter(|item| item.seq > after).collect();
-        let page = &fresh[fresh.len().saturating_sub(TIMELINE_PAGE)..];
+        let cap = limit.map_or(TIMELINE_PAGE, |n| n.clamp(1, TIMELINE_PAGE));
+        let page = &fresh[fresh.len().saturating_sub(cap)..];
         let next = page.iter().map(|item| item.seq).max().unwrap_or(after);
         let mut items: Vec<Value> = page.iter().map(|item| compact_item(item)).collect();
         // Newest first until the byte bound; at least the newest item.
@@ -2748,6 +3184,20 @@ impl TaskService {
         message: &str,
         delivery: Option<&str>,
     ) -> Result<TaskView, TaskError> {
+        self.send_to_task_with_delivery(state, by, allow_local_assistant, id, message, delivery)
+            .await
+            .map(|(view, _)| view)
+    }
+
+    pub(crate) async fn send_to_task_with_delivery(
+        &self,
+        state: &AppState,
+        by: &TaskPrincipal,
+        allow_local_assistant: bool,
+        id: &TaskId,
+        message: &str,
+        delivery: Option<&str>,
+    ) -> Result<(TaskView, &'static str), TaskError> {
         let clean = message.trim();
         if clean.is_empty() || clean.len() > 32 * 1024 {
             return Err(TaskError::InvalidRequest(
@@ -2775,18 +3225,28 @@ impl TaskService {
                 "cannot send a message to a cancelled task".into(),
             ));
         }
+        let prior_state = task.state;
         // The attempt first: an end after this read is caught by the refusal
         // below, or after the send.
         let attempt = self.sending_attempt(&task).await;
         if self.refuses_sends(&task, attempt.as_ref()).await {
             return Err(TaskError::BetweenAttempts);
         }
+        let delivery_state = match (prior_state, delivery_mode) {
+            (TaskState::Queued | TaskState::Dispatching | TaskState::Working, "queue") => {
+                "queued_after_turn"
+            }
+            (TaskState::Queued | TaskState::Dispatching | TaskState::Working, _) => {
+                "steered_active_turn"
+            }
+            _ => "started_new_turn",
+        };
         match &task.binding {
             TaskBinding::Peer { .. } => {
                 crate::fleet::mirror::forward_send(state, &task, clean, Some(delivery_mode))
                     .await?;
                 let updated = if matches!(task.state, TaskState::Done | TaskState::Failed) {
-                    self.reopen_with_note(
+                    self.reopen_clearing_round(
                         &task,
                         Some("message sent to peer session".into()),
                         Some(now_ms()),
@@ -2794,8 +3254,12 @@ impl TaskService {
                     .await
                     .unwrap_or(task)
                 } else if matches!(task.state, TaskState::IdleUnconfirmed | TaskState::Waiting) {
+                    let mut fresh = change(TaskState::Working);
+                    fresh.clear_round = true;
+                    fresh.reopened_ms = Some(now_ms());
+                    fresh.note = Some("resumed via tasks.send".into());
                     self.store()
-                        .transition(&task.id, change(TaskState::Working))
+                        .transition(&task.id, fresh)
                         .await
                         .unwrap_or(task)
                 } else {
@@ -2803,7 +3267,12 @@ impl TaskService {
                 };
                 self.note_progress(state, &updated.id, "Sent update to remote session")
                     .await;
-                Ok(self.present(&updated).await)
+                if delivery_state == "queued_after_turn" {
+                    self.note_queued_send(&updated.id);
+                } else if delivery_state == "started_new_turn" {
+                    self.take_queued_sends(&updated.id);
+                }
+                Ok((self.present(&updated).await, delivery_state))
             }
             TaskBinding::AgentSession { agent_id, asid } => {
                 if task.origin == TaskOrigin::Peer && task.state.is_terminal() {
@@ -2863,6 +3332,7 @@ impl TaskService {
                         | TaskState::Working
                         | TaskState::Waiting
                 ) {
+                    let sent_at_ms = now_ms();
                     manager
                         .prompts()
                         .send_prompt_with_display(
@@ -2877,8 +3347,15 @@ impl TaskService {
                     self.refuse_if_ended(state, attempt.as_ref()).await?;
                     self.on_turn_sent(&task.id).await;
                     let updated = if task.state == TaskState::Waiting {
+                        let mut fresh = change(TaskState::Working);
+                        fresh.clear_round = true;
+                        fresh.reopened_ms = Some(sent_at_ms);
+                        fresh.note = Some("answered via tasks.send".into());
+                        if let Ok(mut live) = self.live.lock() {
+                            live.idled.remove(&task.id);
+                        }
                         self.store()
-                            .transition(&task.id, change(TaskState::Working))
+                            .transition(&task.id, fresh)
                             .await
                             .unwrap_or(task)
                     } else {
@@ -2890,20 +3367,31 @@ impl TaskService {
                         &format!("Message accepted for delivery ({delivery_mode})"),
                     )
                     .await;
-                    Ok(self.present(&updated).await)
+                    if delivery_state == "queued_after_turn" {
+                        self.note_queued_send(&updated.id);
+                    } else if delivery_state == "started_new_turn" {
+                        self.take_queued_sends(&updated.id);
+                    }
+                    Ok((self.present(&updated).await, delivery_state))
                 } else {
                     // The session keeps the permission it was started with.
+                    let sent_at_ms = now_ms();
                     let reopened = if task.state.is_terminal() {
-                        self.reopen_with_note(
+                        self.reopen_clearing_round(
                             &task,
                             Some("resumed via tasks.send".into()),
-                            Some(now_ms()),
+                            Some(sent_at_ms),
                         )
                         .await?
                     } else {
-                        self.store()
-                            .transition(&task.id, change(TaskState::Working))
-                            .await?
+                        let mut fresh = change(TaskState::Working);
+                        fresh.clear_round = true;
+                        fresh.reopened_ms = Some(sent_at_ms);
+                        fresh.note = Some("resumed via tasks.send".into());
+                        if let Ok(mut live) = self.live.lock() {
+                            live.idled.remove(&task.id);
+                        }
+                        self.store().transition(&task.id, fresh).await?
                     };
                     self.bind_session(asid, &reopened.id);
                     manager
@@ -2913,9 +3401,12 @@ impl TaskService {
                         .map_err(TaskError::from)?;
                     self.refuse_if_ended(state, attempt.as_ref()).await?;
                     self.on_turn_sent(&task.id).await;
-                    Ok(self
-                        .present(&self.settle_if_finished(state, reopened).await)
-                        .await)
+                    self.take_queued_sends(&reopened.id);
+                    Ok((
+                        self.present(&self.settle_if_finished(state, reopened).await)
+                            .await,
+                        delivery_state,
+                    ))
                 }
             }
             _ => Err(TaskError::InvalidRequest(
@@ -3399,12 +3890,22 @@ impl TaskService {
             }
             // A new turn after a pause: the user (or the agent) went on. A
             // blocked task's own turn may still be running ([`Self::settle`]).
-            Step::Busy if task.state == TaskState::IdleUnconfirmed => change(TaskState::Working),
+            Step::Busy if task.state == TaskState::IdleUnconfirmed => {
+                self.take_queued_sends(&task.id);
+                TaskChange {
+                    clear_round: true,
+                    ..change(TaskState::Working)
+                }
+            }
             Step::Busy
                 if task.state == TaskState::Waiting
                     && self.blocked_at(&task.id).await.is_some() =>
             {
-                change(TaskState::Working)
+                self.take_queued_sends(&task.id);
+                TaskChange {
+                    clear_round: true,
+                    ..change(TaskState::Working)
+                }
             }
             Step::Form(title) if task.state != TaskState::Waiting => {
                 match state.agent_runtime.manager_for_session(&asid.0).await {
@@ -3448,7 +3949,12 @@ impl TaskService {
             _ => return false,
         };
         match self.settle(&task, sourced(to, FOLLOWER)).await {
-            Ok(now) => now.seq != task.seq,
+            Ok(now) => {
+                if matches!(now.state, TaskState::Failed | TaskState::IdleUnconfirmed) {
+                    self.ensure_interrupted_handoff_report(state, &now).await;
+                }
+                now.seq != task.seq
+            }
             Err(error) => {
                 // Moved meanwhile by a waiter or the driver: nothing to do.
                 tracing::debug!(task = %task.id.0, %error, "task follower: move refused");
@@ -3483,6 +3989,7 @@ impl TaskService {
         if task.state.is_terminal() {
             return false;
         }
+        self.take_queued_sends(&task.id);
         let to = match task.state {
             TaskState::Queued | TaskState::Dispatching => TaskState::Cancelled,
             _ => TaskState::Done,
@@ -3490,7 +3997,13 @@ impl TaskService {
         let mut mv = change(to);
         mv.source = "superseded".into();
         mv.note = Some("superseded by a newer turn in the same session".into());
-        self.settle(task, mv).await.is_ok()
+        match self.settle(task, mv).await {
+            Ok(settled) => {
+                self.told_task(&settled).await;
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     /// Settle any older open tasks still bound to `asid` when a newer task takes over.
@@ -3522,6 +4035,19 @@ impl TaskService {
     /// Whether an open task is bound to agent session `asid`.
     pub(crate) async fn session_has_open_task(&self, asid: &str) -> bool {
         self.open_task_for(asid).await.is_some()
+    }
+
+    /// Active running (`Queued | Dispatching | Working`) task id bound to `asid`, if any.
+    pub(crate) async fn running_task_for_session(&self, asid: &str) -> Option<TaskId> {
+        self.open_task_for(asid)
+            .await
+            .filter(|t| {
+                matches!(
+                    t.state,
+                    TaskState::Queued | TaskState::Dispatching | TaskState::Working
+                )
+            })
+            .map(|t| t.id)
     }
 
     /// The newest open task bound to agent session `asid`, if any.
@@ -3698,25 +4224,28 @@ impl TaskService {
         })
     }
 
-    /// Full un-squashed `summary` or blocked reason recorded on the task's
-    /// completion/blocking event in the current round (before `tasks.summary`
-    /// collapses to a 240-character single-line preview).
-    pub(crate) async fn completion_note(&self, task: &Task) -> Option<String> {
+    /// Full un-squashed `summary` or blocked reason (with event timestamp)
+    /// recorded on the task's completion/blocking event in the current round.
+    pub(crate) async fn completion_event(&self, task: &Task) -> Option<(u64, String)> {
         let since = task.reopened_ms.unwrap_or(task.created_ms);
         let events = self.store.events(&task.id).await.ok()?;
-        events
-            .into_iter()
-            .rev()
-            .find(|event| {
-                event.at_ms >= since
-                    && matches!(
-                        event.source.as_str(),
-                        "tasks_complete" | COMPLETE_BLOCKED | marker::MARKER_BLOCKED
-                    )
-            })
-            .and_then(|event| event.note)
-            .map(|note| note.trim().to_owned())
-            .filter(|note| !note.is_empty())
+        events.into_iter().rev().find_map(|event| {
+            if event.at_ms < since
+                || !matches!(
+                    event.source.as_str(),
+                    "tasks_complete" | COMPLETE_BLOCKED | marker::MARKER_BLOCKED
+                )
+            {
+                return None;
+            }
+            let note = event
+                .note
+                .as_deref()
+                .map(str::trim)
+                .filter(|note| !note.is_empty())?
+                .to_owned();
+            Some((event.at_ms, note))
+        })
     }
 
     /// Whether the task `id` is `waiting` because its agent said it is
@@ -4226,6 +4755,304 @@ fn provider_failure(agent: &str, error: &AgentErrorInfo) -> Option<String> {
     })
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct TaskTouchedFile {
+    pub path: String,
+    /// `"observed"`, `"observed+declared"`, or `"declared"`.
+    pub source: &'static str,
+    pub additions: usize,
+    pub deletions: usize,
+    pub has_session_diff: bool,
+    #[serde(skip)]
+    pub session_diff: Option<String>,
+}
+
+pub(crate) struct TaskChangesExtract {
+    pub touched_files: Vec<TaskTouchedFile>,
+    pub unreported_files: Vec<String>,
+    pub tool_evidence: String,
+}
+
+fn push_session_diff(slot: &mut Option<String>, incoming: &str) {
+    const MAX_DIFF_PER_FILE: usize = 128 * 1024;
+    let trimmed = incoming.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    match slot {
+        Some(existing) if existing.len() < MAX_DIFF_PER_FILE && !existing.contains(trimmed) => {
+            existing.push_str("\n\n");
+            let remain = MAX_DIFF_PER_FILE.saturating_sub(existing.len());
+            existing.push_str(&trimmed.chars().take(remain).collect::<String>());
+        }
+        None => {
+            *slot = Some(trimmed.chars().take(MAX_DIFF_PER_FILE).collect::<String>());
+        }
+        _ => {}
+    }
+}
+
+fn is_file_write_tool_name(raw_name: &str) -> bool {
+    let lower = raw_name.trim().to_ascii_lowercase();
+    let tail = lower
+        .rsplit(['.', ':', '/'])
+        .next()
+        .unwrap_or(lower.as_str())
+        .trim_start_matches("mcp__");
+    matches!(
+        tail,
+        "write"
+            | "edit"
+            | "multiedit"
+            | "notebookedit"
+            | "write_file"
+            | "edit_file"
+            | "create_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "str_replace_editor"
+    ) || tail.ends_with("__write_file")
+        || tail.ends_with("__edit_file")
+}
+
+/// Extract per-task modified files and per-file session diffs from the Bot's
+/// timeline during this task round, merged with `tasks.complete(result.files)`.
+pub(crate) async fn extract_task_changes(state: &AppState, task: &Task) -> TaskChangesExtract {
+    use std::collections::BTreeMap;
+
+    let cwd = task.cwd.as_deref().unwrap_or("");
+    let mut map: BTreeMap<String, TaskTouchedFile> = BTreeMap::new();
+    let mut tool_evidence = String::new();
+
+    if let TaskBinding::AgentSession { agent_id, asid } = &task.binding {
+        if let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await {
+            let items = turn_timeline(&manager, asid, task).await;
+            let (_, evidence) =
+                crate::orchestration::extract_timeline_evidence(items.iter().map(|i| &i.part));
+            tool_evidence = evidence;
+
+            let mut record_observed =
+                |raw_path: &str, add: usize, del: usize, diff: Option<&str>| {
+                    if crate::orchestration::is_ephemeral_scratch_path(cwd, raw_path) {
+                        return;
+                    }
+                    let norm = crate::orchestration::normalize_changed_path(cwd, raw_path);
+                    if norm.is_empty() {
+                        return;
+                    }
+                    let entry = map.entry(norm.clone()).or_insert_with(|| TaskTouchedFile {
+                        path: norm,
+                        source: "observed",
+                        additions: 0,
+                        deletions: 0,
+                        has_session_diff: false,
+                        session_diff: None,
+                    });
+                    entry.additions = entry.additions.max(add);
+                    entry.deletions = entry.deletions.max(del);
+                    if let Some(d) = diff {
+                        push_session_diff(&mut entry.session_diff, d);
+                        entry.has_session_diff = entry.session_diff.is_some();
+                    }
+                };
+
+            for item in &items {
+                match &item.part {
+                    AgentPart::Diff { file, diff } => {
+                        let (mut add, mut del) = (0usize, 0usize);
+                        for line in diff.lines() {
+                            if line.starts_with("+++") || line.starts_with("---") {
+                                continue;
+                            }
+                            if line.starts_with('+') {
+                                add += 1;
+                            } else if line.starts_with('-') {
+                                del += 1;
+                            }
+                        }
+                        record_observed(file, add, del, Some(diff));
+                    }
+                    AgentPart::Tool(tc) => {
+                        if let Some(meta_files) = tc
+                            .metadata
+                            .as_ref()
+                            .and_then(|m| m.get("files"))
+                            .and_then(|v| v.as_array())
+                        {
+                            for f in meta_files {
+                                if let Some(path) = f.get("path").and_then(|v| v.as_str()) {
+                                    let add =
+                                        f.get("additions").and_then(|v| v.as_u64()).unwrap_or(0)
+                                            as usize;
+                                    let del =
+                                        f.get("deletions").and_then(|v| v.as_u64()).unwrap_or(0)
+                                            as usize;
+                                    let diff = f.get("diff").and_then(|v| v.as_str());
+                                    record_observed(path, add, del, diff);
+                                }
+                            }
+                        }
+                        if is_file_write_tool_name(&tc.name) {
+                            if let Some(raw_path) = tc
+                                .input
+                                .get("file_path")
+                                .or_else(|| tc.input.get("path"))
+                                .or_else(|| tc.input.get("target_file"))
+                                .and_then(|v| v.as_str())
+                            {
+                                let old_s = tc
+                                    .input
+                                    .get("old_string")
+                                    .or_else(|| tc.input.get("old_str"))
+                                    .or_else(|| tc.input.get("Target"))
+                                    .and_then(|v| v.as_str());
+                                let new_s = tc
+                                    .input
+                                    .get("new_string")
+                                    .or_else(|| tc.input.get("new_str"))
+                                    .or_else(|| tc.input.get("Replacement"))
+                                    .or_else(|| tc.input.get("content"))
+                                    .or_else(|| tc.input.get("Content"))
+                                    .and_then(|v| v.as_str());
+                                let (del, add, synth) = match (old_s, new_s) {
+                                    (Some(o), Some(n)) => {
+                                        let del_c = o.lines().count();
+                                        let add_c = n.lines().count();
+                                        let mut patch =
+                                            format!("--- a/{raw_path}\n+++ b/{raw_path}\n");
+                                        for l in o.lines().take(120) {
+                                            patch.push('-');
+                                            patch.push_str(l);
+                                            patch.push('\n');
+                                        }
+                                        for l in n.lines().take(120) {
+                                            patch.push('+');
+                                            patch.push_str(l);
+                                            patch.push('\n');
+                                        }
+                                        (del_c, add_c, Some(patch))
+                                    }
+                                    (None, Some(n)) => (0, n.lines().count(), None),
+                                    _ => (0, 0, None),
+                                };
+                                record_observed(raw_path, add, del, synth.as_deref());
+                            }
+                        } else if tc.name.to_ascii_lowercase().contains("apply_patch") {
+                            if let Some(patch_str) = tc
+                                .input
+                                .as_str()
+                                .or_else(|| tc.input.get("patch").and_then(|v| v.as_str()))
+                                .or_else(|| tc.input.get("input").and_then(|v| v.as_str()))
+                            {
+                                for line in patch_str.lines() {
+                                    for prefix in
+                                        ["*** Update File: ", "*** Add File: ", "*** Delete File: "]
+                                    {
+                                        if let Some(rest) = line.strip_prefix(prefix) {
+                                            record_observed(rest.trim(), 0, 0, Some(patch_str));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if let Ok(Some(result)) = state.tasks.result_of(&task.id).await {
+        for raw_path in &result.files {
+            if crate::orchestration::is_ephemeral_scratch_path(cwd, raw_path) {
+                continue;
+            }
+            let norm = crate::orchestration::normalize_changed_path(cwd, raw_path);
+            if norm.is_empty() {
+                continue;
+            }
+            match map.get_mut(&norm) {
+                Some(existing) => existing.source = "observed+declared",
+                None => {
+                    map.insert(
+                        norm.clone(),
+                        TaskTouchedFile {
+                            path: norm,
+                            source: "declared",
+                            additions: 0,
+                            deletions: 0,
+                            has_session_diff: false,
+                            session_diff: None,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    let touched_files: Vec<TaskTouchedFile> = map.into_values().collect();
+    let unreported_files: Vec<String> = touched_files
+        .iter()
+        .filter(|f| f.source == "observed")
+        .map(|f| f.path.clone())
+        .collect();
+
+    TaskChangesExtract {
+        touched_files,
+        unreported_files,
+        tool_evidence,
+    }
+}
+
+/// Read the unified diff for one workspace-relative `requested_file` touched by
+/// a task, preferring the Bot session's captured tool diff and falling back to
+/// bounded `git diff HEAD -- <file>` inside `cwd`.
+pub(crate) async fn read_task_file_diff(
+    cwd: Option<&str>,
+    entry: Option<&TaskTouchedFile>,
+    requested_file: &str,
+) -> (&'static str, String) {
+    if let Some(diff) = entry
+        .and_then(|e| e.session_diff.as_deref())
+        .filter(|d| !d.trim().is_empty())
+    {
+        return ("session_timeline", diff.to_owned());
+    }
+    let Some(dir) = cwd.map(Path::new).filter(|p| p.is_dir()) else {
+        return ("none", String::new());
+    };
+    let clean = requested_file.trim();
+    let safe_rel = !clean.is_empty()
+        && !clean.starts_with('-')
+        && !clean.starts_with('/')
+        && !Path::new(clean).components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        });
+    if !safe_rel {
+        return ("refused_path", String::new());
+    }
+    let git_out = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::process::Command::new("git")
+            .args(["diff", "HEAD", "--", clean])
+            .current_dir(dir)
+            .output(),
+    )
+    .await;
+    if let Ok(Ok(output)) = git_out {
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if !text.is_empty() {
+            return ("workspace_git_diff", text);
+        }
+    }
+    ("none", String::new())
+}
+
 /// The timeline a finished delegation's summary is read from.
 ///
 /// The agent's own read is asked first (OpenCode persists its answer before
@@ -4292,16 +5119,142 @@ fn newest_answer(items: &[TimelineItem], since_ms: u64) -> Option<u64> {
         .max()
 }
 
-/// The last assistant message of `asid`, in full; `None` when it cannot be read.
-pub(crate) async fn full_answer(state: &AppState, asid: &str, since_ms: u64) -> Option<String> {
-    let manager = state.agent_runtime.manager_for_session(asid).await?;
+fn is_tasks_complete_tool(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed == "tasks.complete"
+        || trimmed == "tasks_complete"
+        || trimmed.ends_with("__tasks_complete")
+        || trimmed.ends_with("_tasks_complete")
+        || trimmed.ends_with(".tasks.complete")
+}
+
+/// Final assistant report for `task`'s current round.
+///
+/// When `tasks.complete` was called during the round, any assistant text
+/// emitted *before* that tool call is mid-turn progress narration (e.g.
+/// "regenerating README now, then reporting") rather than the final report,
+/// so only post-`tasks.complete` assistant prose is eligible.
+pub(crate) async fn task_timeline_answer(
+    state: &AppState,
+    task: &Task,
+    completion_at_ms: Option<u64>,
+) -> Option<String> {
+    let TaskBinding::AgentSession { agent_id, asid } = &task.binding else {
+        return None;
+    };
+    let manager = match state.agent_runtime.manager_for_session(asid).await {
+        Some(mgr) => mgr,
+        None => state.agent_runtime.manager_for_agent(agent_id).await?,
+    };
+    let since_ms = task.reopened_ms.unwrap_or(task.created_ms);
     let items: Vec<_> = summary_timeline(&manager, asid, since_ms)
         .await
         .into_iter()
-        .filter(|item| item.updated_ms == 0 || item.updated_ms >= since_ms)
+        .filter(|item| {
+            if task.reopened_ms.is_some() {
+                item.updated_ms >= since_ms
+            } else {
+                item.updated_ms == 0 || item.updated_ms >= since_ms
+            }
+        })
+        .collect();
+    let slice = match items.iter().rposition(
+        |item| matches!(&item.part, AgentPart::Tool(call) if is_tasks_complete_tool(&call.name)),
+    ) {
+        Some(idx) => &items[idx + 1..],
+        None => &items[..],
+    };
+    let filtered: Vec<TimelineItem> = slice
+        .iter()
+        .filter(|item| match completion_at_ms {
+            Some(at_ms) if item.updated_ms > 0 => item.updated_ms + 500 >= at_ms,
+            _ => true,
+        })
+        .cloned()
         .collect();
     // Never the child's marker: a parent quoting it would complete itself.
-    last_assistant_text(&items).map(|text| super::transcript::without_any_marker(&text))
+    last_assistant_text(&filtered).map(|text| super::transcript::without_any_marker(&text))
+}
+
+/// Read in-memory token spend, cost, and resolved model for a bound agent
+/// session without waking dormant processes or issuing network requests.
+pub(crate) async fn session_usage_json(state: &AppState, binding: &TaskBinding) -> Option<Value> {
+    let TaskBinding::AgentSession { agent_id, asid } = binding else {
+        return None;
+    };
+    let manager = state.agent_runtime.manager_for_agent(agent_id).await?;
+    let info = manager
+        .mirror()
+        .session_info(&AgentSessionId(asid.clone()))
+        .await?;
+    let session_model = info.model.as_ref().map(|m| {
+        if m.provider_id.is_empty() {
+            m.model_id.clone()
+        } else {
+            format!("{}/{}", m.provider_id, m.model_id)
+        }
+    });
+    if info.tokens.is_none() && info.cost.is_none() && session_model.is_none() {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    if let Some(ref tokens) = info.tokens {
+        out.insert("input_tokens".into(), json!(tokens.input));
+        out.insert("output_tokens".into(), json!(tokens.output));
+        if let Some(r) = tokens.reasoning {
+            out.insert("reasoning_tokens".into(), json!(r));
+        }
+        if let Some(c) = tokens.cache_read {
+            out.insert("cache_read_tokens".into(), json!(c));
+        }
+    }
+    if let Some(cost) = info.cost {
+        out.insert("cost_usd".into(), json!(cost));
+    }
+    if let Some(model) = session_model {
+        out.insert("session_model".into(), json!(model));
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+fn safe_task_report_stem(id: &TaskId) -> Option<&str> {
+    let s = id.0.as_str();
+    (!s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+    .then_some(s)
+}
+
+pub(crate) fn task_reports_root() -> anyhow::Result<std::path::PathBuf> {
+    let dir = if cfg!(test) {
+        std::env::temp_dir().join(format!("muqun-test-task-reports-{}", std::process::id()))
+    } else {
+        crate::state_dir()?.join("task-reports")
+    };
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(dir)
+}
+
+pub(crate) fn staging_report_path(id: &TaskId) -> Option<std::path::PathBuf> {
+    let stem = safe_task_report_stem(id)?;
+    let dir = task_reports_root().ok()?.join("staging");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join(format!("{stem}.md")))
+}
+
+pub(crate) fn materialize_report_cache(id: &TaskId, content: &str) -> Option<std::path::PathBuf> {
+    let stem = safe_task_report_stem(id)?;
+    let dir = task_reports_root().ok()?.join("cache");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!("{stem}.md"));
+    std::fs::write(&path, content).ok()?;
+    Some(path)
 }
 
 fn command_error(error: anyhow::Error) -> TaskError {

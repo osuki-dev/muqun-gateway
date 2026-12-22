@@ -1009,17 +1009,11 @@ async fn tasks_send_steers_active_worker_and_resumes_settled_warm_worker_session
         .transition(
             &tid,
             crate::tasks::domain::TaskChange {
-                reopen: false,
-                reopen_count: None,
-                reopened_ms: None,
-                expected_seq: None,
                 to: TaskState::Done,
                 source: "test".into(),
-                note: None,
                 summary: Some("Parser complete".into()),
                 exit_code: Some(0),
-                binding: None,
-                session_title: None,
+                ..Default::default()
             },
         )
         .await
@@ -1613,17 +1607,9 @@ async fn a_task_change_that_moves_attention_commits_and_publishes_once() {
         .settle(
             &child,
             crate::tasks::domain::TaskChange {
-                reopen: false,
-                reopen_count: None,
-                reopened_ms: None,
-                expected_seq: None,
                 to: TaskState::Waiting,
                 source: "test".into(),
-                note: None,
-                summary: None,
-                exit_code: None,
-                binding: None,
-                session_title: None,
+                ..Default::default()
             },
         )
         .await
@@ -1860,17 +1846,9 @@ async fn a_session_starting_to_wait_is_published_without_waiting_for_the_tick() 
         .settle(
             &child,
             crate::tasks::domain::TaskChange {
-                reopen: false,
-                reopen_count: None,
-                reopened_ms: None,
-                expected_seq: None,
                 to: TaskState::Waiting,
                 source: "test".into(),
-                note: None,
-                summary: None,
-                exit_code: None,
-                binding: None,
-                session_title: None,
+                ..Default::default()
             },
         )
         .await

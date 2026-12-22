@@ -40,6 +40,14 @@ pub(crate) struct Handle {
     inner: Arc<Inner>,
 }
 
+impl Handle {
+    /// Wake the executor immediately (e.g. after pool settings change expedites
+    /// delayed quota picks).
+    pub(crate) fn wake(&self) {
+        self.inner.wake.notify_one();
+    }
+}
+
 impl std::fmt::Debug for Handle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Handle")

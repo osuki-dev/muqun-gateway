@@ -449,7 +449,10 @@ async fn start_run(
                 "The current agent session is unavailable",
             )
         })?;
-        if info.status != crate::agents::AgentSessionStatus::Idle {
+        if matches!(
+            info.status,
+            crate::agents::AgentSessionStatus::Busy | crate::agents::AgentSessionStatus::Retry
+        ) {
             return Err(api_error(
                 StatusCode::CONFLICT,
                 "coordinator_unavailable",

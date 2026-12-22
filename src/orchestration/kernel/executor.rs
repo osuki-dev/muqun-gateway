@@ -206,6 +206,7 @@ pub(super) async fn run(state: AppState, wiring: Wiring) {
         loop {
             match revisions.recv().await {
                 Ok(super::super::events::OrchestrationEvent::Updated(_))
+                | Ok(super::super::events::OrchestrationEvent::Settings(_))
                 | Err(RecvError::Lagged(_)) => woken_by_revisions.wake.notify_one(),
                 Ok(_) => {}
                 Err(RecvError::Closed) => return,
