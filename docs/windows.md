@@ -62,9 +62,10 @@ Checked on 2026-10-31 against each project's release assets and docs.
   (117 distinct messages). The **CI evidence** section below has the results
   after this branch.
 - What this branch changes, with Unix behavior unchanged:
-  - `.github/workflows/windows.yml` runs fmt, then builds and uploads a
-    release `.exe` as a run artifact (not a release), then runs clippy and
-    tests.
+  - `.github/workflows/ci.yml` runs workspace clippy (`--all-targets -D warnings`)
+    on Windows for every code PR and automatically runs the Windows Desktop and
+    Gateway test suites when platform, terminal, build, installer, dependency,
+    or CI files change.
   - `.gitattributes` keeps LF endings, because fixtures are compared byte for
     byte.
   - `state_lock` and the `config.json` lock take a real `LockFileEx` lock on

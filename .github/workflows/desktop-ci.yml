@@ -1,14 +1,24 @@
 name: Desktop CI
 
-# muqun-desktop depends on Rune via git (desktop/Cargo.toml). Build/smoke run
-# on every desktop-related push/PR; no private fork variables required.
+# Packaging, smoke, and full 3-OS release candidate pipeline for Muqun Desktop:
+# - Routine code PRs are verified by `ci.yml` without Thin-LTO `--release` packaging.
+# - PRs that touch Desktop host/platform/packaging/installer files run ONLY the
+#   Linux packaged candidate + glibc check + X11/Wayland headless smoke tests.
+# - `workflow_call` (Desktop preview & Desktop stable release) and manual
+#   `workflow_dispatch` run the complete 3-OS (`ubuntu-24.04`, `macos-15`,
+#   `windows-latest`) verification, Thin-LTO release build, and packaging matrix.
 
 on:
-  push:
-    branches: [main]
-    paths: ["src/**", "build.rs", "desktop/**", "install-desktop.sh", "install.sh", "install-desktop.ps1", "install.ps1", "Cargo.toml", "Cargo.lock", ".github/workflows/desktop-ci.yml"]
   pull_request:
-    paths: ["src/**", "build.rs", "desktop/**", "install-desktop.sh", "install.sh", "install-desktop.ps1", "install.ps1", "Cargo.toml", "Cargo.lock", ".github/workflows/desktop-ci.yml"]
+    paths:
+      - "desktop/src/platform/**"
+      - "desktop/src/main.rs"
+      - "desktop/build.rs"
+      - "desktop/webview-helper/**"
+      - "desktop/scripts/**"
+      - "install-desktop.sh"
+      - "install-desktop.ps1"
+      - ".github/workflows/desktop-ci.yml"
   workflow_dispatch:
     inputs:
       preview:
@@ -28,6 +38,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: desktop-ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
@@ -35,9 +49,12 @@ env:
 jobs:
   lint-platform-cfg:
     name: No cfg(target_os) outside platform/
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
       - uses: actions/setup-go@v6
         with:
           go-version: '1.27.4'
@@ -70,12 +87,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-latest]
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-24.04"]') || fromJSON('["ubuntu-24.04", "macos-15", "windows-latest"]') }}
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
       - uses: actions/setup-go@v6
         with:
           go-version: '1.27.4'
@@ -185,22 +204,23 @@ jobs:
 
           "GHOSTTY_SOURCE_DIR=$ghosttyDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
+      # On PRs, `ci.yml` already runs fmt, clippy, and unit tests in parallel;
+      # only standalone `workflow_call` / `workflow_dispatch` runs repeat them here.
       - name: fmt
+        if: github.event_name != 'pull_request'
         run: cargo fmt --all -- --check
-      # Workspace clippy still typechecks the gateway; full gateway tests stay
-      # in ci.yml (tmux + its own flakes). Desktop CI owns desktop only.
       - name: clippy
-        if: runner.os != 'Windows'
+        if: github.event_name != 'pull_request' && runner.os != 'Windows'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: clippy (Windows)
-        if: runner.os == 'Windows'
+        if: github.event_name != 'pull_request' && runner.os == 'Windows'
         shell: pwsh
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: test desktop
-        if: runner.os != 'Windows'
+        if: github.event_name != 'pull_request' && runner.os != 'Windows'
         run: cargo test -p muqun-desktop --locked
       - name: test desktop (Windows shell, drag & ConPTY)
-        if: runner.os == 'Windows'
+        if: github.event_name != 'pull_request' && runner.os == 'Windows'
         shell: pwsh
         run: |
           cargo test -p muqun-desktop --locked -- ui::shell::tests
@@ -208,11 +228,12 @@ jobs:
           cargo test -p muqun-desktop --locked -- term::gateway_pty::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Check WebView helper
-        if: runner.os == 'Linux' || runner.os == 'macOS'
+        if: github.event_name != 'pull_request' && (runner.os == 'Linux' || runner.os == 'macOS')
         run: |
           cargo fmt --manifest-path desktop/webview-helper/Cargo.toml -- --check
           cargo clippy --manifest-path desktop/webview-helper/Cargo.toml --all-targets --locked -- -D warnings
           cargo test --manifest-path desktop/webview-helper/Cargo.toml --locked
+
       - name: build release
         if: runner.os != 'Windows'
         run: bash desktop/scripts/build-release.sh
@@ -403,8 +424,8 @@ jobs:
     needs: [lint-platform-cfg, smoke-x11, smoke-wayland, verify-macos-signing]
     if: >-
       !cancelled() && !failure() && github.repository == 'osuki-dev/muqun-desktop' &&
-      github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
-      inputs.preview_version == ''
+      github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' &&
+      inputs.preview_version == '' && !inputs.preview
     uses: ./.github/workflows/archive-desktop-ci.yml
     with:
       signed: ${{ needs.verify-macos-signing.result == 'success' }}

@@ -1,85 +1,151 @@
 name: ci
 
-# Every push and pull request runs what AGENTS.md asks a contributor to run
-# locally: formatting, lints, the locked test suite, and the dependency audit.
-# The Herdr and tmux contracts stay behind `--ignored` -- they need a real
-# server on an isolated socket -- and are run by hand when an adapter changes.
+# Layered verification for pull requests and main:
+# 1. Every code PR runs static/SDK/audit checks, full Linux workspace clippy +
+#    tests, and fast macOS + Windows workspace clippy (--all-targets).
+# 2. PRs that touch platform, terminal, build, installer, dependency, or CI
+#    files (or carry the `full-ci` label) automatically escalate macOS and
+#    Windows to execute their test suites as well.
+# 3. Thin-LTO `--release` packaging is reserved for explicit release/preview
+#    workflows (and Linux packaging smoke in desktop-ci.yml when Desktop host
+#    or installer files change).
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - 'release-notes/**'
+      - '**.md'
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - 'release-notes/**'
+      - '**.md'
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
 jobs:
-  checks:
+  scope:
+    name: Detect change scope
+    runs-on: ubuntu-latest
+    outputs:
+      platform_changed: ${{ steps.detect.outputs.platform_changed }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+      - name: Classify changed paths
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REF: ${{ github.head_ref }}
+          HAS_FULL_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+        run: |
+          python3 - <<'PY'
+          import fnmatch, os, subprocess
+
+          event = os.environ.get("EVENT_NAME", "")
+          head_ref = os.environ.get("HEAD_REF", "")
+          has_full_label = os.environ.get("HAS_FULL_LABEL", "") == "true"
+
+          # Post-merge main pushes and version-bump `release/*` PRs keep macOS
+          # and Windows on the fast workspace-clippy lane; explicit release
+          # workflows perform full multi-platform release builds.
+          if event != "pull_request" or head_ref.startswith("release/"):
+              platform_changed = False
+          elif has_full_label:
+              platform_changed = True
+          else:
+              res = subprocess.run(
+                  ["git", "diff", "--name-only", "HEAD^1", "HEAD"],
+                  capture_output=True,
+                  text=True,
+              )
+              if res.returncode != 0:
+                  res = subprocess.run(
+                      ["git", "diff", "--name-only", "HEAD~1", "HEAD"],
+                      capture_output=True,
+                      text=True,
+                      check=True,
+                  )
+              files = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+              patterns = (
+                  "src/platform/*",
+                  "src/terminal/*",
+                  "desktop/src/platform/*",
+                  "desktop/src/term/*",
+                  "build.rs",
+                  "desktop/build.rs",
+                  "desktop/webview-helper/*",
+                  "scripts/*",
+                  "desktop/scripts/*",
+                  "install.sh",
+                  "install.ps1",
+                  "install-desktop.sh",
+                  "install-desktop.ps1",
+                  "Cargo.toml",
+                  "desktop/Cargo.toml",
+                  "Cargo.lock",
+                  ".github/workflows/*",
+              )
+              platform_changed = any(
+                  any(fnmatch.fnmatch(f, pat) or f.startswith(pat[:-1]) if pat.endswith("/*") else f == pat for pat in patterns)
+                  for f in files
+              )
+              print(f"Changed files ({len(files)}): {files}")
+
+          val = "true" if platform_changed else "false"
+          print(f"platform_changed={val}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"platform_changed={val}\n")
+          PY
+
+  static:
+    name: Static checks & SDK
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      # Match the validated Desktop compiler; async-stream 0.3.6 is not yet
-      # compatible with Rust 1.100 never-type inference.
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.1
-          components: rustfmt, clippy
-
-      - uses: Swatinem/rust-cache@v2
-
-      # The gateway drives tmux, so a test that looks it up finds it here the
-      # same way it does on a developer machine.
-      - name: Install tmux
+          components: rustfmt
+      - name: Check Rust formatting
         run: |
-          sudo grep -rlZ 'packages.microsoft.com' /etc/apt/sources.list.d/ 2>/dev/null | sudo xargs -0 -r rm -f
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux
-
-      - name: Verify release mirroring offline
-        run: python3 -m unittest discover -s scripts/tests -p test_mirror_release.py
-
-      - name: Format
-        run: cargo fmt --all -- --check
-
-      - name: Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
-
-      - name: Test
-        run: cargo test --locked
-
-  # The LaunchAgent, launchctl and proc_pidpath paths are
-  # `#[cfg(target_os = "macos")]` and compile nowhere else; release.yml builds
-  # them only when a tag is pushed. A separate job, so a macOS-only failure is
-  # reported on its own and does not hide the Linux checks. Linux-only tests
-  # stay behind their own `#[cfg(target_os = "linux")]`.
-  macos:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      # Match the validated Desktop compiler; async-stream 0.3.6 is not yet
-      # compatible with Rust 1.100 never-type inference.
-      - uses: dtolnay/rust-toolchain@master
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path desktop/webview-helper/Cargo.toml -- --check
+      - name: No cfg(target_os) outside platform/
+        run: |
+          hits="$(grep -rn --include='*.rs' 'cfg(target_os' desktop/src | grep -v '^desktop/src/platform/' || true)"
+          if [ -n "$hits" ]; then
+            echo "$hits"
+            echo "::error::cfg(target_os) is only allowed under desktop/src/platform/"
+            exit 1
+          fi
+      - name: No colour literals outside the theme
+        run: desktop/scripts/lint-theme-tokens.sh
+      - uses: oven-sh/setup-bun@v2
         with:
-          toolchain: 1.99.1
-          components: clippy
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Install tmux
-        run: brew install tmux
-
-      - name: Build
-        run: cargo build --locked
-
-      - name: Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
-
-      - name: Test
-        run: cargo test --locked
+          bun-version: 1.4.5
+      - name: Check embedded plugin SDK
+        working-directory: desktop/sdk
+        run: |
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun test
+      - name: Verify release mirroring and installer scripts offline
+        run: |
+          python3 -m unittest discover -s scripts/tests -p test_mirror_release.py
+          python3 -m unittest discover -s desktop/scripts/tests -p test_install_desktop.py
 
   audit:
     runs-on: ubuntu-latest
@@ -92,3 +158,172 @@ jobs:
       - uses: rustsec/audit-check@v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+
+  linux:
+    name: Linux (workspace clippy & tests)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Install Linux dependencies
+        run: |
+          sudo grep -rlZ 'packages.microsoft.com' /etc/apt/sources.list.d/ 2>/dev/null | sudo xargs -0 -r rm -f
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            tmux \
+            libxkbcommon-dev libwayland-dev libxrandr-dev libxinerama-dev \
+            libxcursor-dev libxi-dev libx11-dev libgl1-mesa-dev libegl1-mesa-dev \
+            libvulkan-dev mesa-vulkan-drivers libfontconfig1-dev fonts-dejavu-core \
+            libglib2.0-dev libatk1.0-dev libgtk-3-dev libwebkit2gtk-4.1-dev libdbus-1-dev libasound2-dev
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          components: clippy
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ubuntu-24.04-glibc-2.39
+      - name: Clippy (workspace + WebView helper)
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy --manifest-path desktop/webview-helper/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Test (workspace + WebView helper)
+        run: |
+          cargo test --workspace --locked
+          cargo test --manifest-path desktop/webview-helper/Cargo.toml --locked
+
+  # Cross-platform compile/lint gate on macOS: typechecks and lints every
+  # `#[cfg(target_os = "macos")]` path and test target on every PR in ~5 min,
+  # and runs the full macOS test suite only when platform/terminal/build paths change.
+  macos:
+    name: macOS
+    needs: [scope]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          components: clippy
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.2
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (workspace + WebView helper)
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy --manifest-path desktop/webview-helper/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Install tmux
+        if: needs.scope.outputs.platform_changed == 'true'
+        run: brew install tmux
+      - name: Test (workspace + WebView helper)
+        if: needs.scope.outputs.platform_changed == 'true'
+        run: |
+          cargo test --workspace --locked
+          cargo test --manifest-path desktop/webview-helper/Cargo.toml --locked
+
+  # Cross-platform compile/lint gate on Windows: typechecks and lints every
+  # `#[cfg(windows)]` path and test target on every PR in ~6 min, and executes
+  # the Windows test suites when platform/terminal/build paths change.
+  windows:
+    name: Windows
+    needs: [scope]
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          components: clippy
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.2
+      - uses: Swatinem/rust-cache@v2
+      - name: Configure Windows Strawberry Perl and Ghostty source for MSVC
+        run: |
+          $ErrorActionPreference = "Stop"
+          $perl = "C:\Strawberry\perl\bin\perl.exe"
+          if (-not (Test-Path -LiteralPath $perl)) {
+            $found = Get-Command perl.exe -All -ErrorAction SilentlyContinue |
+              Where-Object { $_.Source -notmatch '\\Git\\' } |
+              Select-Object -First 1
+            if ($found) { $perl = $found.Source }
+          }
+          if (-not (Test-Path -LiteralPath $perl)) {
+            throw "Full Windows Perl (e.g. Strawberry Perl) not found for openssl-src"
+          }
+          "OPENSSL_SRC_PERL=$perl" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "PERL=$perl" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          $ghosttyDir = Join-Path $env:RUNNER_TEMP "ghostty-src"
+          if (Test-Path -LiteralPath $ghosttyDir) {
+            Remove-Item -LiteralPath $ghosttyDir -Recurse -Force
+          }
+          git clone --filter=blob:none --no-checkout https://github.com/ghostty-org/ghostty.git $ghosttyDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C $ghosttyDir checkout a887df42c56f6de86c0fe6da9c4eeca37931e083
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $simdBuild = Join-Path $ghosttyDir "pkg\simdutf\build.zig"
+          $src = Get-Content -LiteralPath $simdBuild -Raw
+          $patched = $src.Replace(
+            'try flags.append(b.allocator, "-std=c++17");',
+            'try flags.appendSlice(b.allocator, &.{ "-std=c++17", "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" });'
+          )
+          if ($patched -eq $src) {
+            throw "Could not patch pkg/simdutf/build.zig with _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+          }
+          [System.IO.File]::WriteAllText($simdBuild, $patched)
+
+          $sharedDeps = Join-Path $ghosttyDir "src\build\SharedDeps.zig"
+          $sdSrc = Get-Content -LiteralPath $sharedDeps -Raw
+          $sdPatched = [regex]::Replace(
+            $sdSrc,
+            'try\s+flags\.append\(\s*b\.allocator,\s*"-std=c\+\+17",\s*\);',
+            'try flags.appendSlice(b.allocator, &.{ "-std=c++17", "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH", "-Wno-pragma-clang-attribute" });'
+          )
+          if ($sdPatched -eq $sdSrc) {
+            throw "Could not patch src/build/SharedDeps.zig with _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+          }
+          [System.IO.File]::WriteAllText($sharedDeps, $sdPatched)
+
+          $hwyBuild = Join-Path $ghosttyDir "pkg\highway\build.zig"
+          $hwySrc = Get-Content -LiteralPath $hwyBuild -Raw
+          $hwyPatched = $hwySrc.Replace(
+            '"-DHWY_NO_LIBCXX",',
+            '"-DHWY_NO_LIBCXX", "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",'
+          )
+          if ($hwyPatched -eq $hwySrc) {
+            throw "Could not patch pkg/highway/build.zig with _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+          }
+          [System.IO.File]::WriteAllText($hwyBuild, $hwyPatched)
+
+          "GHOSTTY_SOURCE_DIR=$ghosttyDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Clippy (workspace)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test (Windows Desktop platform/shell/ConPTY & Gateway)
+        if: needs.scope.outputs.platform_changed == 'true'
+        run: |
+          cargo test -p muqun-desktop --locked -- platform::
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p muqun-desktop --locked -- ui::shell::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p muqun-desktop --locked -- term::gateway_pty::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p muqun-gateway --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

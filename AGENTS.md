@@ -32,16 +32,21 @@ submission.
   Keep human-written `release-notes/unreleased.md` current before dispatch. Never
   move an existing preview tag or silently downgrade an installed preview.
 
-- Publish releases from reviewed, tested commits using `vX.Y.Z` tags. Creating
-  or pushing a tag requires a user request to release; a feature request does
-  not authorize publishing a version.
+- Publish stable releases from reviewed, tested `main` commits by manually
+  dispatching `.github/workflows/release.yml` (`product=both|gateway|desktop`,
+  or `.github/workflows/desktop-release.yml`) via `workflow_dispatch`.
+  Dispatching a release or creating a release tag requires an explicit user
+  request to release; a feature request does not authorize publishing a version.
 - Every GitHub Release must have human-written release notes covering changes,
   fixes, the bundled herdr-core version, App compatibility, and any required restart
-  or migration steps. Commit `release-notes/vX.Y.Z.md` before tagging. Binary
-  attachments and generated commit lists do not replace release notes.
-- `.github/workflows/release.yml` creates the release once and attaches the
-  platform binaries to that same release. Verify that its notes and every
-  expected binary are present after publishing.
+  or migration steps. Commit the version bump and `release-notes/vX.Y.Z.md`
+  (and/or `release-notes/desktop-vX.Y.Z.md`) to `main` before dispatching the
+  release workflow. Binary attachments and generated commit lists do not replace
+  release notes.
+- `.github/workflows/release.yml` and `.github/workflows/desktop-release.yml`
+  build and verify all expected platform packages before creating the Git tag,
+  publishing the GitHub Release once, and mirroring to R2. Verify that the notes
+  and every expected binary are present after publishing.
 - Add new App-facing features behind explicit capability declarations. Older
   Apps must continue to use existing endpoints, and newer Apps must be able to
   explain when a Gateway upgrade is required for an optional feature.

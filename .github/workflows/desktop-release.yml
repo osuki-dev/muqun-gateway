@@ -1,37 +1,71 @@
 name: Desktop stable release
 
+# Explicit manual publication only (dispatched via `release.yml` with
+# `product=desktop|both` or directly via `workflow_dispatch` from `main`).
 on:
-  push:
-    tags:
-      - 'desktop-v*'
-      - '!desktop-v*-preview.*'
+  workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: desktop-release-${{ github.ref }}
+  group: desktop-stable-release
   cancel-in-progress: false
 
 jobs:
   prepare:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Check the stable version and its release notes
-        env:
-          TAG: ${{ github.ref_name }}
+      - name: Require main branch
         run: |
-          python3 - <<'PY'
+          if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
+            echo "::error::Desktop stable releases must be dispatched from main (got ${GITHUB_REF})"
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - name: Verify signing prerequisites
+        env:
+          CERT: ${{ secrets.DESKTOP_MACOS_CERTIFICATE_P12 }}
+          CERT_PASSWORD: ${{ secrets.DESKTOP_MACOS_CERTIFICATE_PASSWORD }}
+          IDENTITY: ${{ secrets.DESKTOP_MACOS_SIGN_IDENTITY }}
+          API_KEY: ${{ secrets.DESKTOP_APPLE_API_KEY_P8 }}
+          KEY_ID: ${{ secrets.DESKTOP_APPLE_KEY_ID }}
+          ISSUER: ${{ secrets.DESKTOP_APPLE_ISSUER_ID }}
+        run: |
+          for name in CERT CERT_PASSWORD IDENTITY API_KEY KEY_ID ISSUER; do
+            test -n "${!name}" || { echo "::error::Missing Desktop signing prerequisite: $name"; exit 1; }
+          done
+      - name: Check stable Desktop version, release notes, and unused tag
+        id: meta
+        run: |
+          set -euo pipefail
+          tag="$(python3 - <<'PY'
           import os, re, tomllib
           from pathlib import Path
-          tag = os.environ["TAG"]
+
           version = tomllib.loads(Path("desktop/Cargo.toml").read_text())["package"]["version"]
-          if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version) or tag != f"desktop-v{version}":
-              raise SystemExit(f"{tag} does not match the stable Desktop crate version {version}")
-          if not Path(f"release-notes/{tag}.md").read_text().strip():
-              raise SystemExit("Human-written release notes are required")
+          if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version):
+              raise SystemExit(f"desktop/Cargo.toml version {version!r} is not a stable X.Y.Z version")
+          tag = f"desktop-v{version}"
+          notes = Path(f"release-notes/{tag}.md")
+          if not notes.is_file() or not notes.read_text().strip():
+              raise SystemExit(f"Human-written release-notes/{tag}.md is required before releasing")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={version}\n")
+              out.write(f"tag={tag}\n")
+          print(tag)
           PY
+          )"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "::error::Tag $tag already exists on origin; bump desktop/Cargo.toml before dispatching a new release"
+            exit 1
+          fi
 
   checks-and-build:
     needs: prepare
@@ -43,12 +77,14 @@ jobs:
     secrets: inherit
 
   publish:
-    needs: sign-macos
+    needs: [prepare, sign-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
       - uses: actions/download-artifact@v4
         with:
           name: muqun-desktop-Linux
@@ -64,28 +100,51 @@ jobs:
       - name: Verify all packages and publish the tagged release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SOURCE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          version="${TAG#desktop-v}"
           archive=muqun-desktop-linux-x86_64.tar.gz
           win_zip=muqun-desktop-windows-x86_64.zip
-          zip="muqun-desktop-$version-macos-arm64.zip"
+          zip="muqun-desktop-$VERSION-macos-arm64.zip"
           cp "linux/$archive" "linux/$archive.sha256" packages/
           cp "windows/$win_zip" "windows/$win_zip.sha256" packages/
           cd packages
-          bash ../desktop/scripts/verify-stable-packages.sh "$version"
+          bash ../desktop/scripts/verify-stable-packages.sh "$VERSION"
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "::error::Tag $TAG already exists; refusing to overwrite."
+            exit 1
+          fi
           gh release create "$TAG" \
             "$archive" "$archive.sha256" \
             "$win_zip" "$win_zip.sha256" \
             "$zip" "$zip.sha256" \
-            --verify-tag --latest=false --title "Muqun Desktop $version" --notes-file "../release-notes/$TAG.md"
+            --target "$SOURCE_SHA" --latest=false --title "Muqun Desktop $VERSION" --notes-file "../release-notes/$TAG.md"
+          gh release view "$TAG" --json isDraft,isPrerelease,assets,body > ../release.json
+          cd ..
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          version = os.environ["VERSION"]
+          expected = {
+              "muqun-desktop-linux-x86_64.tar.gz",
+              "muqun-desktop-linux-x86_64.tar.gz.sha256",
+              "muqun-desktop-windows-x86_64.zip",
+              "muqun-desktop-windows-x86_64.zip.sha256",
+              f"muqun-desktop-{version}-macos-arm64.zip",
+              f"muqun-desktop-{version}-macos-arm64.zip.sha256",
+          }
+          r = json.loads(Path("release.json").read_text())
+          assert not r["isDraft"] and not r["isPrerelease"] and r["body"].strip()
+          assert {a["name"] for a in r["assets"]} == expected
+          PY
 
   mirror:
-    needs: publish
+    needs: [prepare, publish]
     uses: ./.github/workflows/mirror-release.yml
     with:
-      tag: ${{ github.ref_name }}
+      tag: ${{ needs.prepare.outputs.tag }}
     secrets:
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
