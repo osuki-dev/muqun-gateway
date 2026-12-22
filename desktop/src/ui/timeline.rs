@@ -120,6 +120,9 @@ pub struct SessionTimeline {
     /// Group summaries by key, dropped when one of their rows changes.
     stats: RefCell<HashMap<String, std::rc::Rc<activity::Summary>>>,
     pub(super) sent_images: HashMap<String, Vec<String>>,
+    /// Fallback `(user_words, image_paths)` retained across provider row re-keying
+    /// (such as Pi's `live-0` -> persisted hex entry ID).
+    pub(super) sent_images_by_words: Vec<(String, Vec<String>)>,
     inbox_ids: HashSet<String>,
     inbox_seq: u64,
     /// The row the keyboard is on (an item id, or a group's key).
@@ -564,10 +567,25 @@ impl SessionTimeline {
         self.inbox_ids.clone()
     }
 
+    pub(crate) fn sent_image_paths_for(&self, item: &TimelineItem) -> Option<&[String]> {
+        if item.role != TimelineRole::User {
+            return None;
+        }
+        if let Some(paths) = self.sent_images.get(&item.id) {
+            return Some(paths.as_slice());
+        }
+        let said = super::echo::user_words(item).filter(|s| !s.is_empty())?;
+        self.sent_images_by_words
+            .iter()
+            .rev()
+            .find(|(w, _)| w == said)
+            .map(|(_, paths)| paths.as_slice())
+    }
+
     fn restore_sent_images(&self, item: &mut TimelineItem) {
-        if item.role == TimelineRole::User && item.attachments.as_ref().is_none_or(Vec::is_empty) {
-            if let Some(paths) = self.sent_images.get(&item.id) {
-                item.attachments = Some(paths.clone());
+        if item.attachments.as_ref().is_none_or(Vec::is_empty) {
+            if let Some(paths) = self.sent_image_paths_for(item).map(<[String]>::to_vec) {
+                item.attachments = Some(paths);
             }
         }
     }

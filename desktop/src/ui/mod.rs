@@ -917,7 +917,7 @@ pub struct UiState {
     /// The terminal panel on the right (`ui/terminal_panel.rs`).
     pub term: terminal_panel::TermPanel,
     /// What the status icon last showed (`ui/tray.rs`).
-    tray_shown: Option<(crate::config::Language, Vec<(String, String)>)>,
+    tray_shown: Option<tray::TrayShown>,
     /// The command palette (`ui/palette.rs`), when open.
     pub palette: Option<palette::Palette>,
     /// Filter query and keyboard cursor inside an empty split pane's session picker.
@@ -1423,6 +1423,7 @@ impl UiState {
         if matches!(edit, ConfigEdit::FlatToolCalls(_)) {
             self.sync_tool_grouping();
         }
+        self.sync_tray();
         self.send(Command::Edit(edit));
     }
 
@@ -2973,6 +2974,7 @@ impl UiState {
         self.send(Command::Compose(
             crate::model::compose::ComposeCommand::ListPeers,
         ));
+        self.sync_tray();
         composer::restore_attachments(self);
     }
 
@@ -3448,6 +3450,7 @@ impl UiState {
             }
             _ => {}
         }
+        self.sync_tray();
     }
 
     pub fn open_settings(&mut self, tab: SettingsTab) {
@@ -5024,6 +5027,7 @@ impl UiState {
             _ => {}
         }
         composer::restore_attachments(self);
+        self.sync_tray();
     }
 
     /// Ensure `s.term.active_tab` matches the terminal tab bound to tile `i`.

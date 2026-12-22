@@ -112,7 +112,7 @@ fn words(text: &str) -> &str {
     body
 }
 
-fn user_words(item: &TimelineItem) -> Option<&str> {
+pub(super) fn user_words(item: &TimelineItem) -> Option<&str> {
     match (&item.role, &item.part) {
         (TimelineRole::User, AgentPart::Text { text }) => Some(words(text)),
         _ => None,
@@ -162,7 +162,22 @@ fn same_attachment(asid: &str, staged: &str, received: &str) -> bool {
     else {
         return false;
     };
-    id == muqun_gateway::agents::message_images::original_asset_id(asid, staged)
+    if id == muqun_gateway::agents::message_images::original_asset_id(asid, staged) {
+        return true;
+    }
+    std::fs::canonicalize(staged).ok().is_some_and(|canon| {
+        id == muqun_gateway::agents::message_images::original_asset_id(
+            asid,
+            &canon.to_string_lossy(),
+        )
+    })
+}
+
+fn is_gateway_original_url(received: &str) -> bool {
+    received
+        .strip_prefix("/api/agent-images/")
+        .and_then(|rest| rest.strip_suffix("/original"))
+        .is_some_and(|id| !id.is_empty())
 }
 
 /// Drop each echo a new user row in `rows` stands for, one row per echo.
@@ -172,6 +187,7 @@ fn reconcile(
     echoes: &mut Vec<Echo>,
     rows: &mut [TimelineItem],
     sent_images: &mut HashMap<String, Vec<String>>,
+    sent_images_by_words: &mut Vec<(String, Vec<String>)>,
     holds_inbox: impl Fn(&str) -> bool,
 ) -> bool {
     let before = echoes.len();
@@ -182,7 +198,7 @@ fn reconcile(
         let Some(said) = user_words(row).map(|s| s.to_string()) else {
             continue;
         };
-        let Some(at) = echoes.iter().position(|e| {
+        let exact = echoes.iter().position(|e| {
             let content_matches = || {
                 e.says(&said)
                     && row.attachments.as_ref().is_none_or(|files| {
@@ -200,13 +216,55 @@ fn reconcile(
                 })
                 && !e.known.contains(&row.id)
                 && !e.known.contains(&row.message_id)
-        }) else {
+        });
+        // Adapters such as OpenCode V2 or Pi's inline image fallback persist
+        // decoded bytes (`data:image/...`), which the Gateway hashes under its
+        // content-addressed `originals/` store rather than `uploads/<uuid>`.
+        // When there is uniquely one pending echo with these exact words and
+        // attachment arity, claim it instead of leaving a duplicate bubble.
+        let at = exact.or_else(|| {
+            let files = row.attachments.as_ref()?;
+            if files.is_empty() || !files.iter().all(|u| is_gateway_original_url(u)) {
+                return None;
+            }
+            let mut candidate = None;
+            for (idx, e) in echoes.iter().enumerate() {
+                if e.state == EchoState::Failed
+                    || !e.says(&said)
+                    || e.known.contains(&row.id)
+                    || e.known.contains(&row.message_id)
+                {
+                    continue;
+                }
+                if e.inbox_id
+                    .as_ref()
+                    .is_some_and(|id| id != &row.message_id && holds_inbox(id))
+                {
+                    continue;
+                }
+                if e.files.len() != files.len() || candidate.is_some() {
+                    return None;
+                }
+                candidate = Some(idx);
+            }
+            candidate
+        });
+        let Some(at) = at else {
             continue;
         };
         let echo = echoes.remove(at);
-        if row.attachments.as_ref().is_none_or(|a| a.is_empty()) && !echo.images.is_empty() {
-            row.attachments = Some(echo.images.clone());
-            sent_images.insert(row.id.clone(), echo.images);
+        if !echo.images.is_empty() {
+            if row.attachments.as_ref().is_none_or(|a| a.is_empty()) {
+                row.attachments = Some(echo.images.clone());
+            }
+            sent_images.insert(row.id.clone(), echo.images.clone());
+            if !said.is_empty() {
+                sent_images_by_words.retain(|(w, _)| w != &said);
+                sent_images_by_words.push((said.clone(), echo.images));
+                if sent_images_by_words.len() > 16 {
+                    sent_images_by_words.remove(0);
+                }
+            }
         }
         // The row is spoken for: a second echo of the same words waits for
         // a row of its own.
@@ -388,9 +446,14 @@ impl UiState {
             return;
         };
         let inbox_ids = tl.inbox_ids_snapshot();
-        if reconcile(asid, echoes, &mut tl.items, &mut tl.sent_images, |id| {
-            inbox_ids.contains(id)
-        }) {
+        if reconcile(
+            asid,
+            echoes,
+            &mut tl.items,
+            &mut tl.sent_images,
+            &mut tl.sent_images_by_words,
+            |id| inbox_ids.contains(id),
+        ) {
             tl.regroup();
             self.echo_rev += 1;
         }
@@ -637,6 +700,7 @@ mod tests {
             &mut echoes,
             &mut rows,
             &mut HashMap::new(),
+            &mut Vec::new(),
             |_| false
         ));
         // The first send's row arrives, its file list appended by the gateway.
@@ -649,6 +713,7 @@ mod tests {
             &mut echoes,
             &mut rows,
             &mut HashMap::new(),
+            &mut Vec::new(),
             |_| false
         ));
         assert_eq!(echoes.iter().map(|e| e.token).collect::<Vec<_>>(), [2]);
@@ -658,6 +723,7 @@ mod tests {
             &mut echoes,
             &mut rows,
             &mut HashMap::new(),
+            &mut Vec::new(),
             |_| false
         ));
         rows.push(user("u2", "run the tests"));
@@ -666,6 +732,7 @@ mod tests {
             &mut echoes,
             &mut rows,
             &mut HashMap::new(),
+            &mut Vec::new(),
             |_| false
         ));
         assert!(echoes.is_empty());
@@ -690,6 +757,7 @@ mod tests {
             &mut echoes,
             &mut rows,
             &mut HashMap::new(),
+            &mut Vec::new(),
             |_| false
         ));
         assert!(echoes.is_empty());
@@ -698,6 +766,7 @@ mod tests {
             &mut echoes,
             &mut rows,
             &mut HashMap::new(),
+            &mut Vec::new(),
             |_| false
         ));
     }
@@ -720,20 +789,55 @@ mod tests {
         row.attachments = Some(vec![format!("/api/agent-images/{id}/original")]);
         let mut rows = [row];
         let mut images = HashMap::new();
+        let mut by_words = Vec::new();
         assert!(!reconcile(
             "other-session",
             &mut echoes,
             &mut rows,
             &mut images,
+            &mut by_words,
             |_| false
         ));
-        assert!(reconcile("s", &mut echoes, &mut rows, &mut images, |_| {
-            false
-        }));
+        assert!(reconcile(
+            "s",
+            &mut echoes,
+            &mut rows,
+            &mut images,
+            &mut by_words,
+            |_| false
+        ));
         assert_eq!(echoes.iter().map(|e| e.token).collect::<Vec<_>>(), [1]);
-        assert!(!reconcile("s", &mut echoes, &mut rows, &mut images, |_| {
-            false
-        }));
+        assert_eq!(
+            images.get("delivered").map(Vec::as_slice),
+            Some(["/uploads/b.jpg".to_string()].as_slice())
+        );
+        assert!(!reconcile(
+            "s",
+            &mut echoes,
+            &mut rows,
+            &mut images,
+            &mut by_words,
+            |_| false
+        ));
+
+        // A single unique echo reconciles even when the provider re-encoded the
+        // upload as content-addressed inline bytes (`ai_<content_hash>`).
+        let mut inline_row = user("inline-delivered", "[Image #1] review");
+        inline_row.attachments = Some(vec!["/api/agent-images/ai_inline_hash/original".into()]);
+        let mut inline_rows = [inline_row];
+        assert!(reconcile(
+            "s",
+            &mut echoes,
+            &mut inline_rows,
+            &mut images,
+            &mut by_words,
+            |_| false
+        ));
+        assert!(echoes.is_empty());
+        assert_eq!(
+            images.get("inline-delivered").map(Vec::as_slice),
+            Some(["/uploads/a.jpg".to_string()].as_slice())
+        );
     }
 
     #[test]

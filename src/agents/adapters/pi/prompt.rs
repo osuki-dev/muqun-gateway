@@ -35,8 +35,8 @@ pub(super) async fn prepare(text: &str, attachments: &[String]) -> Result<PiProm
 
 impl PiPrompt {
     fn from_parts(prepared: PreparedPrompt) -> Self {
-        let mut message = prepared.transcript;
         let mut images = Vec::new();
+        let mut resources = String::new();
         for part in prepared.content {
             match part.get("type").and_then(Value::as_str) {
                 Some("image") => images.push(part),
@@ -46,12 +46,21 @@ impl PiPrompt {
                             .pointer("/resource/uri")
                             .and_then(Value::as_str)
                             .unwrap_or("uploaded text");
-                        message.push_str(&format!("\n\nFile content ({uri}):\n{text}"));
+                        resources.push_str(&format!("\n\nFile content ({uri}):\n{text}"));
                     }
                 }
                 _ => {}
             }
         }
+        let message = if resources.is_empty() {
+            prepared.transcript
+        } else {
+            let (body, paths) =
+                crate::agents::ports::agent::split_attachment_paths(&prepared.transcript);
+            let owned: Vec<String> = paths.into_iter().map(str::to_owned).collect();
+            let combined = format!("{body}{resources}");
+            crate::agents::ports::agent::append_attachment_paths(&combined, &owned)
+        };
         PiPrompt { message, images }
     }
 }
@@ -298,5 +307,35 @@ mod tests {
             .as_str()
             .unwrap()
             .contains(oversize.to_str().unwrap()));
+
+        let tmp = scratch();
+        let uploads_bucket = tmp.0.join("muqun-gateway").join("uploads");
+        std::fs::create_dir_all(&uploads_bucket).unwrap();
+        let uuid_img = uploads_bucket.join("11111111-2222-4333-8444-555555555555.png");
+        let uuid_txt = uploads_bucket.join("66666666-7777-4888-8999-000000000000.txt");
+        std::fs::write(&uuid_img, png()).unwrap();
+        std::fs::write(&uuid_txt, b"sidebar config notes").unwrap();
+        let mixed_doc = upload_parts(
+            "[Image #1] check sidebar",
+            &[
+                uuid_img.to_string_lossy().into_owned(),
+                uuid_txt.to_string_lossy().into_owned(),
+            ],
+            &uploads_bucket,
+            caps,
+        )
+        .unwrap();
+        let mixed_cmd = PiPrompt::from_parts(mixed_doc)
+            .command("prompt", None)
+            .unwrap();
+        let msg_text = mixed_cmd["message"].as_str().unwrap();
+        let (clean_body, recovered) =
+            crate::agents::ports::agent::split_uploaded_attachment_suffix(msg_text);
+        assert!(clean_body.starts_with("[Image #1] check sidebar"));
+        assert!(clean_body.contains("sidebar config notes"));
+        assert_eq!(
+            recovered,
+            vec![uuid_img.to_str().unwrap(), uuid_txt.to_str().unwrap()]
+        );
     }
 }

@@ -230,9 +230,16 @@ fn main() -> anyhow::Result<()> {
                 Some(token) => tray_handle.activate(token),
                 None => tray_handle.open(),
             },
-            platform::tray::TrayRequest::Session(asid) => {
+            platform::tray::TrayRequest::Settings => {
                 tray_handle.open();
-                tray_handle.update(move |s, _| s.open_session(&asid));
+                tray_handle.update(|s, _| s.open_settings(s.settings_tab));
+            }
+            platform::tray::TrayRequest::Session { computer, asid } => {
+                tray_handle.open();
+                tray_handle.update(move |s, _| match computer.as_deref() {
+                    Some(comp) if !comp.is_empty() => s.open_session_on(comp, &asid),
+                    _ => s.open_session(&asid),
+                });
             }
             platform::tray::TrayRequest::Quit => tray_handle.quit(),
         });
