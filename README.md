@@ -11,7 +11,7 @@ place. This repository holds two programs:
   [phone app](https://muqun.dev) directly. There is no account and no server of
   ours in between.
 
-![Muqun Desktop with four Claude Code sessions running side by side](https://raw.githubusercontent.com/osuki-dev/.github/main/assets/muqun-desktop-sessions.jpg)
+![Muqun Desktop with four Claude Code sessions running side by side](https://github.com/user-attachments/assets/ec1640ad-60de-4b7f-8023-e00757947bc2)
 
 ## Install
 
