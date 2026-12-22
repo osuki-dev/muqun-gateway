@@ -11,7 +11,7 @@ place. This repository holds two programs:
   [phone app](https://muqun.dev) directly. There is no account and no server of
   ours in between.
 
-![Muqun Desktop with four Claude Code sessions running side by side](.github/muqun-desktop.webp)
+![Muqun Desktop with four Claude Code sessions running side by side](https://raw.githubusercontent.com/osuki-dev/.github/main/assets/muqun-desktop-sessions.jpg)
 
 ## Install
 
@@ -36,8 +36,7 @@ Gateway on its own](#install-the-gateway-on-its-own).
 Found a bug or missing something? [Open an issue](https://github.com/osuki-dev/muqun-desktop/issues).
 
 The rest of this page is about the Gateway. For Desktop's features, building and
-development, see [desktop/README.md](desktop/README.md); for Windows details, see
-[docs/windows.md](docs/windows.md).
+development, see [desktop/README.md](desktop/README.md).
 
 ## Architecture
 
@@ -120,8 +119,9 @@ On Windows, in PowerShell:
 irm https://muqun.dev/gateway.ps1 | iex
 ```
 
-The details below describe the macOS and Linux installer; Windows is covered in
-[docs/windows.md](docs/windows.md).
+On Windows it installs for the current user, without administrator rights, and
+starts at sign-in through Task Scheduler. The details below describe the macOS
+and Linux installer.
 
 It downloads a prebuilt, statically linked binary for your platform, so no Rust
 toolchain is needed.
@@ -471,7 +471,7 @@ without asking. To keep the prompts, set the launch arguments per kind in
 ```
 
 The gateway logs the launch arguments in effect at startup, and `manage` shows
-and switches them under Settings › Agents started from the phone. Details: [Agent API](docs/agent-api.md#terminal-agents-launched-for-remote-dispatch).
+and switches them under Settings › Agents started from the phone.
 
 Delegated agents run as your OS user. Selecting a task folder is not a sandbox;
 `agent_launch_args` and `agent_trust_folders` are owner controls, not isolation
@@ -497,9 +497,7 @@ To turn it off in `config.json`:
 `muqun-gateway agent setup codex` only explains setup; it does not start Codex or
 change authentication. Terminal Codex launch routes and their permission flags
 are unchanged and separate from this private service agent. Model selection is
-an ephemeral next-turn choice, not a durable pre-turn upstream change. See the
-[Agent API](docs/agent-api.md) and [Codex protocol reference](docs/codex-protocol.md)
-for capabilities and limits. Real Codex and paired App/macOS acceptance remain
+an ephemeral next-turn choice, not a durable pre-turn upstream change. Real Codex and paired App/macOS acceptance remain
 deferred; protocol fixtures are not live certification.
 
 ### The FX service agent
@@ -523,7 +521,7 @@ TUI may hold an exclusive lock, which Gateway respects. The Gateway mirror
 retains the timeline observed during this Gateway run. Model/effort controls
 use actual native catalog options; mode
 switching remains disabled. Unsupported controls are explicitly false in
-discovery. See [FX protocol](docs/fx-protocol.md).
+discovery.
 
 ### The Qoder CLI service agent
 
@@ -543,7 +541,7 @@ A separate Qoder terminal or IDE is not a shared live ACP connection. Session
 metadata reads do not load or take ownership of its conversation. Unsupported
 App controls remain explicitly gated: native model choices and observed effort
 options can be selected temporarily within a session; permission-mode switching
-remains unavailable. See [Qoder protocol](docs/qoder-protocol.md).
+remains unavailable.
 
 ### The Claude Code service agent
 
@@ -566,8 +564,7 @@ its transcript, and prompts from the App are typed into that terminal; no
 second Claude Code is started. Model and
 effort use the adapter's native options; the muqun MCP server is passed per
 session and `~/.claude` is never edited. A goal delegated to `claude` without
-an explicit delivery still starts in a pane. See
-[Claude Code ACP](docs/claude-acp-protocol.md).
+an explicit delivery still starts in a pane.
 
 ### The Antigravity service agent
 
@@ -579,7 +576,7 @@ muqun tools to each session directly; it never edits Antigravity's settings.
 Listing sessions reads Antigravity's own conversation index and starts nothing.
 When `agy` is not signed in, opening a session says so instead of waiting.
 Set `antigravity.binary` to an absolute executable or `antigravity.enabled:
-false` to disable it. See [Antigravity protocol](docs/antigravity-protocol.md).
+false` to disable it.
 
 ### The Cursor service agent
 
@@ -591,7 +588,7 @@ its muqun tools to each session directly; it never edits Cursor's settings.
 Listing sessions reads Cursor's ACP session folder and starts nothing. Chats
 started in Cursor's terminal UI are a separate store that ACP cannot open, so
 they are not listed. Set `cursor.binary` to an absolute executable or
-`cursor.enabled: false` to disable it. See [Cursor protocol](docs/cursor-protocol.md).
+`cursor.enabled: false` to disable it.
 
 ### The OpenCode agent
 
@@ -644,7 +641,7 @@ platform certification. Gateway absorbs the protocol mapping without requiring
 an existing App update. Session lists remain arrays; optional pagination needs
 `agent_session_pages_v1` and the selected agent's `sessionPagination` flag
 (OpenCode and Codex). The current App still requests fifty sessions and does not
-automatically fetch further pages. See the [Agent API](docs/agent-api.md#get-apiagent-sessionspage).
+automatically fetch further pages.
 
 ### DeepSeek Harness compatibility
 
@@ -675,12 +672,10 @@ once for a long-lived credential, keeps that in `t3-credential.json` in its
 state directory (readable by you only), and never needs the token again.
 `t3.runtime_mode` sets what new threads may do without asking
 (`full-access` by default, or `approval-required`, `auto-accept-edits`,
-`auto`). The full reference is in `docs/agent-api.md` under "Configuring T3
-Code". Protocol 1 or 2 is selected automatically from the server descriptor;
+`auto`). Protocol 1 or 2 is selected automatically from the server descriptor;
 an omitted protocol means 1, and unknown values are unsupported. Revert is
 available only after protocol 1 is known; it is false for V2 or an unknown
-protocol. See [T3 protocol reference](docs/t3-protocol.md) for the pinned V2
-nightly-source baseline and validation limits.
+protocol.
 
 If the configured listen IP changes or is unavailable, startup reports the
 address and asks you to update `listen` in the gateway's `config.json`, then
@@ -825,7 +820,7 @@ re-register on every Gateway build or restart. That App work is still pending.
 history in memory or SQLite, with explicit segment boundaries and no live viewport
 or native backlog stitching. The legacy `pane_captured_history` `/history` API
 remains a single prefix, not all retained segments. SQLite checkpoint support is
-still separately advertised. See [Captured history](docs/captured-history.md).
+still separately advertised.
 App capability negotiation and its history window limits are deferred; this
 Gateway contract does not mean the current App browses every segment.
 
