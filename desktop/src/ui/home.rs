@@ -1164,13 +1164,20 @@ fn quick_start(s: &UiState, k: &Kit, look: &Look, layer: &mut Vec<El>, size: [f3
         );
     }
     let attach_cwd = PathBuf::from(s.start_cwd.text.trim());
-    let tools = composer::attachment_button(k, language, Some(attach_cwd), true, "start-attach");
+    let tools = composer::attachment_button(s, k, language, Some(attach_cwd), true, "start-attach");
     let left_tools = row()
         .gap(6.0)
         .center_y()
         .flex_wrap()
         .child(tools)
         .children(s.plugins.render_composer_tools(s, k, layer, Slot::Start));
+    let send_icon = super::art::icon_or_glyph(
+        s,
+        "chrome.send",
+        &composer::SEND,
+        composer::SEND_ICON,
+        k.c.submit_fg,
+    );
     let actions = row()
         .key("start-actions")
         .gap(8.0)
@@ -1179,9 +1186,7 @@ fn quick_start(s: &UiState, k: &Kit, look: &Look, layer: &mut Vec<El>, size: [f3
         .child(
             look.glow(
                 Button::new(tr_ref(language, "Start"))
-                    .label_with(|_, ink| {
-                        rune::icon(&composer::SEND, composer::SEND_ICON).color(ink)
-                    })
+                    .label_with(move |_, _| send_icon)
                     .help(format!(
                         "{} · {}",
                         tr_ref(language, "Start"),
@@ -1211,6 +1216,11 @@ fn quick_start(s: &UiState, k: &Kit, look: &Look, layer: &mut Vec<El>, size: [f3
     let card = composer::composer_card(k, look, card, s.start_draft.focused, false, s.drop_hover)
         .on_drop_files(|s: &mut UiState, files, _| composer::attach_dropped_files(s, files))
         .on_drop_hover(|s: &mut UiState, over, _| s.drop_hover = over);
+    let card = el()
+        .key("home-composer-card-wrap")
+        .w_full()
+        .child(card)
+        .children(composer_overhang(s, size[0]));
     // A frame the pack drew to reach past the field sits over its edges.
     col()
         .key("home-dock")
@@ -1221,6 +1231,61 @@ fn quick_start(s: &UiState, k: &Kit, look: &Look, layer: &mut Vec<El>, size: [f3
         .child(card)
         .child(controls)
         .children(composer_frame(s, size))
+}
+
+const PARALLAX_SPRING: rune::Spring = rune::Spring::new(0.34, 0.0);
+
+fn apply_parallax(s: &UiState, e: El, depth_x: f32, depth_y: f32) -> El {
+    if s.home_parallax_factor() <= 0.0 {
+        return e;
+    }
+    let [dx, dy] = s.home_parallax_offset(depth_x, depth_y);
+    e.offset(dx, dy).offset_motion(PARALLAX_SPRING)
+}
+
+/// Optional 64pt rim overhang (`home.composer.decoration`): 48pt above the
+/// composer card's top rim and 16pt inside it.
+fn composer_overhang(s: &UiState, dock_w: f32) -> Option<El> {
+    let images = s.images.as_ref()?;
+    let art = crate::theme::apply::composer_decoration(s.scheme())?;
+    if s.cfg.appearance.reduced_transparency || dock_w <= 32.0 || art.look.opacity <= 0.001 {
+        return None;
+    }
+    const ENVELOPE_H: f32 = 64.0;
+    const OVERHANG_TOP: f32 = -48.0;
+    let [iw, ih] = art.size;
+    if iw <= 0.0 || ih <= 0.0 {
+        return None;
+    }
+    let pic = if art.look.cover {
+        super::art::place(
+            images,
+            &art,
+            "home-composer-overhang-pic",
+            dock_w,
+            ENVELOPE_H,
+        )
+    } else {
+        let scale = (dock_w / iw).min(ENVELOPE_H / ih);
+        let (dw, dh) = (iw * scale, ih * scale);
+        let [fx, fy] = art.look.focal;
+        let image = super::art::image(images, &art.bytes);
+        el().key("home-composer-overhang-pic")
+            .absolute((dock_w - dw) * fx, (ENVELOPE_H - dh) * fy)
+            .size(dw, dh)
+            .pixels_fit(image.pixels(), rune::SurfaceFit::Fill)
+            .a11y_hidden()
+    };
+    Some(
+        el().key("home-composer-overhang")
+            .absolute(0.0, OVERHANG_TOP)
+            .size(dock_w, ENVELOPE_H)
+            .clip_soft(0.0)
+            .opacity(art.look.opacity)
+            .inert()
+            .a11y_hidden()
+            .child(pic),
+    )
 }
 
 /// Where the stage's parts sit in the main card, `w` × `h` points (the art
@@ -1257,12 +1322,15 @@ fn stage_art(s: &UiState, k: &Kit, look: &Look, stage: Stage) -> Vec<El> {
         if ph < ART_MIN_H {
             return layers;
         }
-        layers.push(
+        layers.push(apply_parallax(
+            s,
             super::art::place(images, &art, "home-figure", w, ph)
                 .clip_fade(0.0, 0.0, 0.0, ph * 0.45)
                 .absolute(0.0, 0.0)
                 .opacity(art.look.opacity),
-        );
+            20.0,
+            14.0,
+        ));
         return layers;
     }
     // A cut-out: whole, as tall as the room over the composer allows, a
@@ -1282,7 +1350,8 @@ fn stage_art(s: &UiState, k: &Kit, look: &Look, stage: Stage) -> Vec<El> {
     let (x, y) = ((w - fw) * 0.5, dock_top + overlap - fh);
     // Light from behind, reaching past the figure so its falloff never
     // meets an edge.
-    layers.push(
+    layers.push(apply_parallax(
+        s,
         look.light(
             "home-light",
             [0.5, 0.45],
@@ -1291,25 +1360,32 @@ fn stage_art(s: &UiState, k: &Kit, look: &Look, stage: Stage) -> Vec<El> {
         )
         .absolute(x - fw, y - fh * 0.5)
         .size(fw * 3.0, fh * 2.0),
-    );
+        11.0,
+        8.0,
+    ));
     // Its foot fades from above the composer's edge to under it, so neither
     // a waist-cut figure nor a painted ground ends on a line, even through
     // the composer's glass; a square-cut side melts a little too.
-    layers.push(
+    layers.push(apply_parallax(
+        s,
         figure
             .key("home-figure")
             .clip_fade(fw * 0.04, 0.0, fw * 0.04, overlap + fh * 0.14)
             .absolute(x, y)
             .opacity(art.look.opacity),
-    );
+        20.0,
+        14.0,
+    ));
     layers
 }
 
 /// With no art: the Muqun mark (or the pack's logo) resting above the
 /// composer, lit from behind.
-fn mark(s: &UiState, k: &Kit, look: &Look, w: f32, dock_top: f32) -> Option<El> {
+fn mark(s: &UiState, k: &Kit, look: &Look, w: f32, dock_top: f32) -> Vec<El> {
     let id = crate::theme::apply::identity();
-    let images = s.images.as_ref()?;
+    let Some(images) = s.images.as_ref() else {
+        return Vec::new();
+    };
     let (mark, size) = if let Some(logo) = id.logo.clone() {
         (
             super::art::picture(images, logo, rune::SurfaceFit::Fit)
@@ -1345,25 +1421,33 @@ fn mark(s: &UiState, k: &Kit, look: &Look, w: f32, dock_top: f32) -> Option<El> 
             56.0,
         )
     } else {
-        return None;
+        return Vec::new();
     };
     let y = (dock_top * 0.62 - size * 0.5).max(ART_TOP);
-    Some(
+    let light = apply_parallax(
+        s,
+        look.light(
+            "home-light",
+            [0.5, (y + size * 0.5) / dock_top.max(1.0)],
+            [size * 4.0, size * 3.0],
+            k.c.bg_accent,
+        )
+        .absolute(0.0, 0.0)
+        .size(w, dock_top),
+        11.0,
+        8.0,
+    );
+    let mark_stage = apply_parallax(
+        s,
         el().key("home-mark-stage")
             .absolute(0.0, 0.0)
             .size(w, dock_top)
             .a11y_hidden()
-            .child(
-                look.light(
-                    "home-light",
-                    [0.5, (y + size * 0.5) / dock_top.max(1.0)],
-                    [size * 4.0, size * 3.0],
-                    k.c.bg_accent,
-                )
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)),
-            )
             .child(mark.absolute((w - size) * 0.5, y)),
-    )
+        20.0,
+        14.0,
+    );
+    vec![light, mark_stage]
 }
 
 /// The pack's composer frame (`home.composer.background` drawn to reach
@@ -1458,12 +1542,44 @@ pub fn view(
                 .pb(bottom)
                 .child(look.arrive(composer.w(dock_w), 1)),
         );
-    el().key("home-page")
+    let mut page = el()
+        .key("home-page")
         .w_full()
         .h_full()
         .child(stage)
         .on_drop_files(|s: &mut UiState, files, _| composer::attach_dropped_files(s, files))
-        .on_drop_hover(|s: &mut UiState, over, _| s.drop_hover = over)
+        .on_drop_hover(|s: &mut UiState, over, _| s.drop_hover = over);
+    if s.home_parallax_factor() > 0.0 || s.home_pointer != [0.0, 0.0] {
+        page = page
+            .on_pointer_move_local(move |s: &mut UiState, ev, tx| {
+                if !s.look().effects {
+                    if s.home_pointer != [0.0, 0.0] {
+                        s.home_pointer = [0.0, 0.0];
+                    } else {
+                        tx.live_only();
+                    }
+                    return;
+                }
+                let pw = if ev.w > 1.0 { ev.w } else { w.max(1.0) };
+                let ph = if ev.h > 1.0 { ev.h } else { h.max(1.0) };
+                let nx = ((ev.x / pw) * 2.0 - 1.0).clamp(-1.0, 1.0);
+                let ny = ((ev.y / ph) * 2.0 - 1.0).clamp(-1.0, 1.0);
+                if (nx - s.home_pointer[0]).abs() > 0.015 || (ny - s.home_pointer[1]).abs() > 0.015
+                {
+                    s.home_pointer = [nx, ny];
+                } else {
+                    tx.live_only();
+                }
+            })
+            .on_hover_change(|s: &mut UiState, inside, tx| {
+                if !inside && s.home_pointer != [0.0, 0.0] {
+                    s.home_pointer = [0.0, 0.0];
+                } else {
+                    tx.live_only();
+                }
+            });
+    }
+    page
 }
 
 #[cfg(test)]
@@ -1610,5 +1726,277 @@ mod aggregate_tests {
         assert!(sent
             .iter()
             .any(|c| matches!(c, crate::model::commands::Command::LoadAgentSettings)));
+    }
+
+    #[test]
+    fn composer_decoration_renders_64pt_rim_overhang_and_hides_under_reduced_transparency() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        crate::ui::art::with_test_theme(|| {
+            let pack = crate::theme::store::builtin(crate::theme::DEFAULT_THEME_ID).unwrap();
+            let mut manifest = pack.manifest.clone();
+            manifest.decoration.insert(
+                "home.composer.decoration".into(),
+                Some(crate::theme::pack::Slot {
+                    asset: "rim-trim".into(),
+                    compact: None,
+                    regular: None,
+                    fit: None,
+                    opacity: Some(0.85),
+                    focal_point: Some(crate::theme::pack::FocalPoint { x: 1.0, y: 0.0 }),
+                    outset: None,
+                }),
+            );
+            let mut images = BTreeMap::new();
+            images.insert("rim-trim".into(), crate::branding::app_mark_png());
+            let mut sizes = BTreeMap::new();
+            sizes.insert("rim-trim".into(), [240, 120]);
+            crate::theme::apply::activate(crate::theme::apply::AppliedTheme {
+                manifest: Arc::new(manifest),
+                scheme: crate::config::Scheme::Dark,
+                images,
+                sizes,
+                glyphs: BTreeMap::new(),
+                requested: Instant::now(),
+            })
+            .unwrap();
+
+            let (tx, _rx) = crate::model::commands::channel();
+            let mut s = super::UiState::new(tx);
+            s.images = Some(rune::ImageCache::new(Arc::new(|| {})));
+
+            let mut rt = rune::Runtime::new(
+                s,
+                |s: &super::UiState, _| {
+                    let k = rune_kit::Kit::neutral(s.dark);
+                    let mut layer = Vec::new();
+                    let root = super::view(s, &k, [1200.0, 800.0], None, &mut layer);
+                    rune_kit::root(root, layer)
+                },
+                (1200.0, 800.0),
+                rune::Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+
+            let elements = rt.elements();
+            let card = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("home-card"))
+                .expect("home-card");
+            let overhang = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("home-composer-overhang"))
+                .expect("home-composer-overhang must render when home.composer.decoration is set");
+            let pic = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("home-composer-overhang-pic"))
+                .expect("home-composer-overhang-pic");
+
+            // 64pt envelope with 48pt above the composer card's top rim and 16pt inside it.
+            assert!((overhang.rect[3] - 64.0).abs() < 0.5, "{:?}", overhang.rect);
+            assert!(
+                (overhang.rect[1] - (card.rect[1] - 48.0)).abs() < 0.5,
+                "overhang ({:?}) must sit 48pt above card top ({:?})",
+                overhang.rect,
+                card.rect
+            );
+            // 240x120 scaled proportionally into (_, 64) -> 128x64, right-aligned (focal.x = 1.0).
+            assert!((pic.rect[2] - 128.0).abs() < 0.5, "{:?}", pic.rect);
+            assert!((pic.rect[3] - 64.0).abs() < 0.5, "{:?}", pic.rect);
+            assert!(
+                ((pic.rect[0] + pic.rect[2]) - (overhang.rect[0] + overhang.rect[2])).abs() < 0.5,
+                "focalPoint x=1.0 must right-align overhang picture: pic={:?} overhang={:?}",
+                pic.rect,
+                overhang.rect
+            );
+
+            // `reduced_transparency = true` hides `home.composer.decoration`.
+            rt.state.cfg.appearance.reduced_transparency = true;
+            assert!(super::composer_overhang(&rt.state, 960.0).is_none());
+            rt.invalidate();
+            rt.settle_all();
+            for _ in 0..4 {
+                rt.frame(0.1);
+            }
+            assert!(
+                !rt.elements()
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some("home-composer-overhang")),
+                "reduced_transparency must hide home-composer-overhang"
+            );
+        });
+    }
+
+    #[test]
+    fn custom_theme_chrome_send_and_attach_glyphs_render_on_home_and_fall_back_without_theme() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        crate::ui::art::with_test_theme(|| {
+            let pack = crate::theme::store::builtin(crate::theme::DEFAULT_THEME_ID).unwrap();
+            crate::theme::apply::activate(crate::theme::apply::AppliedTheme {
+                manifest: Arc::new(pack.manifest.clone()),
+                scheme: crate::config::Scheme::Dark,
+                images: BTreeMap::new(),
+                sizes: BTreeMap::new(),
+                glyphs: BTreeMap::new(),
+                requested: Instant::now(),
+            })
+            .unwrap();
+
+            let (tx, _rx) = crate::model::commands::channel();
+            let mut s = super::UiState::new(tx);
+            s.images = Some(rune::ImageCache::new(Arc::new(|| {})));
+
+            let mut rt = rune::Runtime::new(
+                s,
+                |s: &super::UiState, _| {
+                    let k = rune_kit::Kit::neutral(s.dark);
+                    let mut layer = Vec::new();
+                    let root = super::view(s, &k, [1200.0, 800.0], None, &mut layer);
+                    rune_kit::root(root, layer)
+                },
+                (1200.0, 800.0),
+                rune::Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            let keys: Vec<_> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+            assert!(keys.iter().any(|k| k == "start"));
+            assert!(keys.iter().any(|k| k == "start-attach"));
+            assert!(!keys.iter().any(|k| k == "glyph-chrome.send"));
+            assert!(!keys.iter().any(|k| k == "glyph-chrome.attach"));
+
+            let glyph = || crate::theme::apply::Glyph {
+                width: 2,
+                height: 2,
+                rgba: Arc::from([255u8; 16]),
+                template: true,
+                direction: None,
+            };
+            let mut glyphs = BTreeMap::new();
+            glyphs.insert("chrome.send".into(), glyph());
+            glyphs.insert("chrome.attach".into(), glyph());
+            crate::theme::apply::activate(crate::theme::apply::AppliedTheme {
+                manifest: Arc::new(pack.manifest.clone()),
+                scheme: crate::config::Scheme::Dark,
+                images: BTreeMap::new(),
+                sizes: BTreeMap::new(),
+                glyphs,
+                requested: Instant::now(),
+            })
+            .unwrap();
+
+            rt.invalidate();
+            rt.frame(0.016);
+            let keys: Vec<_> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+            assert!(
+                keys.iter().any(|k| k == "glyph-chrome.send"),
+                "expected glyph-chrome.send on Home, got {keys:?}"
+            );
+            assert!(
+                keys.iter().any(|k| k == "glyph-chrome.attach"),
+                "expected glyph-chrome.attach on Home, got {keys:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn home_parallax_scales_with_pointer_and_theme_and_stops_when_disabled_or_off_home() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        crate::ui::art::with_test_theme(|| {
+            let pack = crate::theme::store::builtin(crate::theme::DEFAULT_THEME_ID).unwrap();
+            let mut manifest = pack.manifest.clone();
+            manifest.desktop = Some(crate::theme::pack::DesktopBlock {
+                parallax: Some(0.8),
+                ..Default::default()
+            });
+            crate::theme::apply::activate(crate::theme::apply::AppliedTheme {
+                manifest: Arc::new(manifest),
+                scheme: crate::config::Scheme::Dark,
+                images: BTreeMap::new(),
+                sizes: BTreeMap::new(),
+                glyphs: BTreeMap::new(),
+                requested: Instant::now(),
+            })
+            .unwrap();
+
+            let (tx, _rx) = crate::model::commands::channel();
+            let mut s = super::UiState::new(tx);
+            s.images = Some(rune::ImageCache::new(Arc::new(|| {})));
+            s.home_pointer = [0.5, -0.25];
+
+            // Scales with `home_pointer` and active theme `parallax` (0.8) on `Mode::Home`.
+            assert!((s.home_parallax_factor() - 0.8).abs() < 1e-5);
+            let [dx, dy] = s.home_parallax_offset(20.0, 14.0);
+            assert!((dx - 8.0).abs() < 1e-4, "dx={dx}");
+            assert!((dy - (-2.8)).abs() < 1e-4, "dy={dy}");
+
+            // Disabled when `theme_effects = false`.
+            s.cfg.appearance.theme_effects = false;
+            assert_eq!(s.home_parallax_offset(20.0, 14.0), [0.0, 0.0]);
+            s.cfg.appearance.theme_effects = true;
+
+            // Disabled when `reduced_motion = true`.
+            s.cfg.appearance.reduced_motion = true;
+            assert_eq!(s.home_parallax_offset(20.0, 14.0), [0.0, 0.0]);
+            s.cfg.appearance.reduced_motion = false;
+
+            // Disabled when `mode != Mode::Home`.
+            s.mode = crate::ui::Mode::Session;
+            assert_eq!(s.home_parallax_offset(20.0, 14.0), [0.0, 0.0]);
+            s.mode = crate::ui::Mode::Home;
+            s.home_pointer = [0.0, 0.0];
+
+            // Pointer tracking over `home-page` filters sub-pixel jitter and keeps `home-dock` fixed.
+            let mut rt = rune::Runtime::new(
+                s,
+                |s: &super::UiState, _| {
+                    let k = rune_kit::Kit::neutral(s.dark);
+                    let mut layer = Vec::new();
+                    let root = super::view(s, &k, [1200.0, 800.0], None, &mut layer);
+                    rune_kit::root(root, layer)
+                },
+                (1200.0, 800.0),
+                rune::Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            let dock_before = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("home-dock"))
+                .expect("home-dock")
+                .rect;
+
+            rt.pointer_move(900.0, 200.0);
+            rt.frame(0.016);
+            let p1 = rt.state.home_pointer;
+            assert!((p1[0] - 0.5).abs() < 0.02, "p1={p1:?}");
+            assert!((p1[1] - (-0.5)).abs() < 0.02, "p1={p1:?}");
+
+            // Sub-threshold pointer jitter (< 0.015 normalized) must not churn `home_pointer`.
+            rt.pointer_move(902.0, 201.0);
+            rt.frame(0.016);
+            assert_eq!(rt.state.home_pointer, p1);
+
+            for _ in 0..16 {
+                rt.frame(0.05);
+            }
+            let dock_after = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("home-dock"))
+                .expect("home-dock")
+                .rect;
+            assert_eq!(
+                dock_before, dock_after,
+                "home-dock composer must remain stationary under pointer parallax"
+            );
+        });
     }
 }

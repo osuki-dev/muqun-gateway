@@ -254,6 +254,84 @@ fn tinted(g: &apply::Glyph, color: Color) -> Arc<[u8]> {
     bytes
 }
 
+/// Active theme replacement glyph `name` at `size` points when images are
+/// mounted, falling back from `"chrome.conversation"` to `"home.arrow"`
+/// rotated upward (`-FRAC_PI_2`) to match the Mobile App icon contract.
+pub fn themed_glyph(s: &super::UiState, name: &str, size: f32, color: Color) -> Option<El> {
+    let images = s.images.as_ref()?;
+    glyph(images, name, size, color).or_else(|| {
+        (name == "chrome.conversation")
+            .then(|| {
+                glyph_toward(
+                    images,
+                    "home.arrow",
+                    size,
+                    color,
+                    Some(-std::f32::consts::FRAC_PI_2),
+                )
+            })
+            .flatten()
+    })
+}
+
+/// Active theme replacement glyph `name` at `size` points when present, or the
+/// built-in vector `fallback` tinted in `color` otherwise.
+pub fn icon_or_glyph(
+    s: &super::UiState,
+    name: &str,
+    fallback: &'static rune::Icon,
+    size: f32,
+    color: Color,
+) -> El {
+    themed_glyph(s, name, size, color).unwrap_or_else(|| rune::icon(fallback, size).color(color))
+}
+
+/// An [`IconButton`](rune_kit::IconButton) showing the active theme's replacement
+/// glyph `name` when present, or the built-in vector `fallback` otherwise.
+pub fn icon_button(
+    s: &super::UiState,
+    k: &rune_kit::Kit,
+    name: &str,
+    fallback: &'static rune::Icon,
+    size: rune_kit::ControlSize,
+    color: Color,
+) -> rune_kit::IconButton {
+    let icon_sz = k
+        .metrics
+        .icon_button
+        .unwrap_or_else(|| rune_kit::IconButtonMetrics::kit(k))
+        .get(size)
+        .icon;
+    match themed_glyph(s, name, icon_sz, color) {
+        Some(el) => rune_kit::IconButton::from_el(el),
+        None => rune_kit::IconButton::new(fallback),
+    }
+    .control_size(size)
+}
+
+/// A header [`IconButton`](rune_kit::IconButton) matching [`super::icons::header_button`]
+/// while honoring the active theme's replacement glyph `name` when present.
+pub fn header_button(
+    s: &super::UiState,
+    k: &rune_kit::Kit,
+    name: &str,
+    fallback: &'static rune::Icon,
+    label: impl Into<String>,
+) -> rune_kit::IconButton {
+    let label = label.into();
+    icon_button(
+        s,
+        k,
+        name,
+        fallback,
+        rune_kit::ControlSize::Regular,
+        k.c.icon_muted,
+    )
+    .variant(rune_kit::IconButtonVariant::GhostMuted)
+    .label(label.clone())
+    .help(label)
+}
+
 /// Theme directional artwork, normalized by its declared direction, then native
 /// rounded-stroke chevron fallback when the active theme has no `home.arrow`.
 pub fn directional_arrow(
@@ -284,4 +362,125 @@ pub fn direction_button(
 ) -> rune_kit::Button {
     let arrow = directional_arrow(s, k, 12.0, toward, k.c.icon_muted);
     rune_kit::Button::new(label).label_with(move |_, _| arrow)
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_theme<R>(f: impl FnOnce() -> R) -> R {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    struct ResetDefault;
+    impl Drop for ResetDefault {
+        fn drop(&mut self) {
+            if let Some(pack) = crate::theme::store::builtin(crate::theme::DEFAULT_THEME_ID) {
+                let _ = apply::activate(apply::AppliedTheme {
+                    manifest: Arc::new(pack.manifest.clone()),
+                    scheme: crate::config::Scheme::Dark,
+                    images: std::collections::BTreeMap::new(),
+                    sizes: std::collections::BTreeMap::new(),
+                    glyphs: std::collections::BTreeMap::new(),
+                    requested: std::time::Instant::now(),
+                });
+            }
+        }
+    }
+    let _guard = LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _reset = ResetDefault;
+    f()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+
+    fn sample_glyph(direction: Option<f32>) -> apply::Glyph {
+        apply::Glyph {
+            width: 2,
+            height: 2,
+            rgba: Arc::from([255u8; 16]),
+            template: true,
+            direction,
+        }
+    }
+
+    #[test]
+    fn icon_or_glyph_supports_conversation_arrow_fallback_and_vector_default() {
+        with_test_theme(|| {
+            let pack = crate::theme::store::builtin(crate::theme::DEFAULT_THEME_ID).unwrap();
+            let (tx, _rx) = crate::model::commands::channel();
+            let mut s = crate::ui::UiState::new(tx);
+            s.images = Some(ImageCache::new(Arc::new(|| {})));
+
+            // 1. Default theme with no custom glyphs falls back to vector icon.
+            apply::activate(apply::AppliedTheme {
+                manifest: Arc::new(pack.manifest.clone()),
+                scheme: crate::config::Scheme::Dark,
+                images: BTreeMap::new(),
+                sizes: BTreeMap::new(),
+                glyphs: BTreeMap::new(),
+                requested: Instant::now(),
+            })
+            .unwrap();
+            assert!(themed_glyph(&s, "chrome.conversation", 16.0, Color::WHITE).is_none());
+
+            // 2. Theme providing `home.arrow` (pointing right = 0.0 rad) without
+            //    `chrome.conversation` renders `glyph-home.arrow` rotated upward.
+            let mut arrow_only = BTreeMap::new();
+            arrow_only.insert("home.arrow".into(), sample_glyph(Some(0.0)));
+            apply::activate(apply::AppliedTheme {
+                manifest: Arc::new(pack.manifest.clone()),
+                scheme: crate::config::Scheme::Dark,
+                images: BTreeMap::new(),
+                sizes: BTreeMap::new(),
+                glyphs: arrow_only,
+                requested: Instant::now(),
+            })
+            .unwrap();
+
+            let mut rt = rune::Runtime::new(
+                s,
+                |s: &crate::ui::UiState, _| {
+                    icon_or_glyph(
+                        s,
+                        "chrome.conversation",
+                        &crate::ui::composer::SEND,
+                        16.0,
+                        Color::WHITE,
+                    )
+                },
+                (64.0, 64.0),
+                rune::Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            let keys: Vec<_> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+            assert!(
+                keys.iter().any(|k| k == "glyph-home.arrow"),
+                "expected upward home.arrow fallback for chrome.conversation, got {keys:?}"
+            );
+
+            // 3. Explicit `chrome.conversation` wins over `home.arrow`.
+            let mut explicit = BTreeMap::new();
+            explicit.insert("home.arrow".into(), sample_glyph(Some(0.0)));
+            explicit.insert("chrome.conversation".into(), sample_glyph(None));
+            apply::activate(apply::AppliedTheme {
+                manifest: Arc::new(pack.manifest.clone()),
+                scheme: crate::config::Scheme::Dark,
+                images: BTreeMap::new(),
+                sizes: BTreeMap::new(),
+                glyphs: explicit,
+                requested: Instant::now(),
+            })
+            .unwrap();
+            rt.invalidate();
+            rt.frame(0.016);
+            let keys: Vec<_> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+            assert!(
+                keys.iter().any(|k| k == "glyph-chrome.conversation"),
+                "expected explicit glyph-chrome.conversation, got {keys:?}"
+            );
+        });
+    }
 }

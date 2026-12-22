@@ -767,17 +767,34 @@ pub(super) fn panel_backdrop(s: &UiState, k: &Kit, panel_key: &str) -> Option<El
     if opacity <= 0.01 {
         return None;
     }
+    let factor = if s.mode == Mode::Home {
+        s.home_parallax_factor()
+    } else {
+        0.0
+    };
+    let bleed = 12.0 * factor;
+    let mut picture = art::place(
+        images,
+        &art,
+        &format!("{panel_key}-wallpaper-art"),
+        w + bleed * 2.0,
+        h + bleed * 2.0,
+    )
+    .absolute(x - panel[0] - bleed, y - panel[1] - bleed)
+    .opacity(opacity)
+    .opacity_motion(crate::theme::look::MOVE);
+    if factor > 0.0 {
+        let [dx, dy] = s.home_parallax_offset(-10.0, -7.0);
+        picture = picture
+            .offset(dx, dy)
+            .offset_motion(rune::Spring::new(0.34, 0.0));
+    }
     Some(
         el().key(format!("{panel_key}-wallpaper"))
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .clip_soft(0.0)
             .a11y_hidden()
-            .child(
-                art::place(images, &art, &format!("{panel_key}-wallpaper-art"), w, h)
-                    .absolute(x - panel[0], y - panel[1])
-                    .opacity(opacity)
-                    .opacity_motion(crate::theme::look::MOVE),
-            ),
+            .child(picture),
     )
 }
 
@@ -1186,7 +1203,10 @@ fn toolbar(s: &UiState, k: &Kit, look: &Look, layer: &mut Vec<El>) -> Toolbar {
             let fit = super::Fit::of("main");
             if fit == super::Fit::Wide {
                 bar = bar.trailing(
-                    super::icons::header_button(
+                    art::header_button(
+                        s,
+                        k,
+                        "chrome.create",
                         &super::icons::ADD_PANE,
                         tr_ref(language, "Split view"),
                     )

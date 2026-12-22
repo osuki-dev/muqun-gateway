@@ -708,7 +708,13 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
             menu = menu
                 .item(
                     MenuItem::new(tr(language, "New terminal tab"))
-                        .icon(&super::icons::PLUS)
+                        .lead(super::art::icon_or_glyph(
+                            s,
+                            "chrome.create",
+                            &super::icons::PLUS,
+                            15.0,
+                            k.c.icon_muted,
+                        ))
                         .shortcut("Ctrl+Shift+T")
                         .on_select_tx(move |s: &mut UiState, tx: &mut Tx| {
                             s.focus_terminal_tile_tx(Some(i), tx);
@@ -881,7 +887,10 @@ fn window_actions(s: &UiState, k: &Kit) -> El {
         );
     if s.tiles.len() < super::MAX_TILES {
         out = out.child(
-            super::icons::header_button(
+            super::art::header_button(
+                s,
+                k,
+                "chrome.create",
                 &super::icons::ADD_PANE,
                 tr_ref(language, "Add to split view"),
             )
@@ -997,20 +1006,26 @@ fn parked_composer(s: &UiState, k: &Kit, look: &Look, i: usize, layer: &mut Vec<
         .inert()
         .w_full();
     let tools = row().gap(action_gap).center_y().shrink().min_w(0.0).child(
-        IconButton::new(&super::parts::glyphs::ATTACH)
-            .label(tr_ref(language, "Attach"))
-            .variant(IconButtonVariant::GhostMuted)
-            .control_size(icon_ctrl_size)
-            .on_press(move |s: &mut UiState| {
-                s.focus_tile(i);
-                crate::platform::dialogs::attach_files(
-                    s.current()
-                        .and_then(|x| x.directory.as_ref())
-                        .map(std::path::PathBuf::from),
-                );
-            })
-            .build(k)
-            .key("attach"),
+        super::art::icon_button(
+            s,
+            k,
+            "chrome.attach",
+            &super::parts::glyphs::ATTACH,
+            icon_ctrl_size,
+            k.c.icon_muted,
+        )
+        .label(tr_ref(language, "Attach"))
+        .variant(IconButtonVariant::GhostMuted)
+        .on_press(move |s: &mut UiState| {
+            s.focus_tile(i);
+            crate::platform::dialogs::attach_files(
+                s.current()
+                    .and_then(|x| x.directory.as_ref())
+                    .map(std::path::PathBuf::from),
+            );
+        })
+        .build(k)
+        .key("attach"),
     );
     let mut actions = row().key("composer-actions").gap(action_gap).center_y();
     if s.cfg.voice.usable() {
@@ -1045,8 +1060,15 @@ fn parked_composer(s: &UiState, k: &Kit, look: &Look, i: usize, layer: &mut Vec<
             .key("accept-suggestion")
             .radius(send_radius)
     } else {
+        let send_icon = super::art::icon_or_glyph(
+            s,
+            "chrome.send",
+            &composer::SEND,
+            send_icon_sz,
+            k.c.submit_fg,
+        );
         Button::new(tr_ref(language, "Send"))
-            .label_with(move |_, ink| rune::icon(&composer::SEND, send_icon_sz).color(ink))
+            .label_with(move |_, _| send_icon)
             .control_size(ControlSize::Regular)
             .variant(ButtonVariant::Submit)
             .disabled(
@@ -1363,15 +1385,17 @@ fn picker(s: &UiState, k: &Kit, look: &Look, i: usize) -> El {
         .scroll_bar(k)
         .w_full();
 
-    let new_session = Button::new(tr_ref(language, "New session…"))
+    let mut new_session = Button::new(tr_ref(language, "New session…"))
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Regular)
         .on_press(move |s: &mut UiState| {
             s.pending_tile = Some(i);
             s.go(Mode::Home);
-        })
-        .build(k)
-        .key(format!("tile-new-{i}"));
+        });
+    if let Some(create_glyph) = super::art::themed_glyph(s, "chrome.create", 14.0, k.c.submit_fg) {
+        new_session = new_session.leading(create_glyph);
+    }
+    let new_session = new_session.build(k).key(format!("tile-new-{i}"));
 
     let header = row()
         .w_full()

@@ -240,7 +240,7 @@ fn nav(s: &UiState, k: &Kit, label: &str, icon: &'static rune::Icon, mode: Mode)
         } else {
             k.c.text_muted
         };
-        super::art::glyph(s.images.as_ref()?, name, 16.0, color)
+        super::art::themed_glyph(s, name, 16.0, color)
     });
     let row = SidebarRow::new(label);
     let mut row = match themed {
@@ -338,7 +338,13 @@ fn scope<'a>(s: &'a UiState, pass: &SidebarPass<'a>, k: &Kit, layer: &mut Vec<El
         .role("button")
         .label(tip.clone())
         .help(tip)
-        .child(rune::icon(&super::icons::catalog::SIDEBAR_FILTER, 15.0).color(icon_color));
+        .child(super::art::icon_or_glyph(
+            s,
+            "chrome.parameters",
+            &super::icons::catalog::SIDEBAR_FILTER,
+            15.0,
+            icon_color,
+        ));
     if open {
         trigger = trigger.fill(k.c.layer_01.alpha(0.55));
     } else {
@@ -1665,10 +1671,22 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             ComputerLink::Offline => k.c.warning.fg,
         };
 
+        let lead = if !is_paired && !local {
+            super::art::icon_or_glyph(
+                s,
+                "chrome.scan",
+                &super::parts::glyphs::COMPUTER,
+                16.0,
+                status_color,
+            )
+        } else {
+            rune::icon(&super::parts::glyphs::COMPUTER, 16.0).color(status_color)
+        };
+
         menu = menu.item(
             MenuItem::new(comp.name.clone())
                 .description(desc)
-                .lead(rune::icon(&super::parts::glyphs::COMPUTER, 16.0).color(status_color))
+                .lead(lead)
                 .checked(is_selected)
                 .on_select(move |s: &mut UiState| {
                     s.menu = None;
@@ -1680,7 +1698,13 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     menu.separator()
         .item(
             MenuItem::new(super::copy::tr_ref(language, "Manage computers"))
-                .lead(rune::icon(&super::icons::CONTROLS, 16.0).color(k.c.text_muted))
+                .lead(super::art::icon_or_glyph(
+                    s,
+                    "chrome.parameters",
+                    &super::icons::CONTROLS,
+                    16.0,
+                    k.c.text_muted,
+                ))
                 .on_select(|s: &mut UiState| {
                     s.open_settings(super::SettingsTab::Computers);
                 }),

@@ -1957,23 +1957,29 @@ fn queued_chip(
     if !item.steer {
         let send_id = id.clone();
         chip_row = chip_row.child(
-            rune_kit::IconButton::new(&SEND)
-                .label(tr_ref(language, "Send now"))
-                .help(tr_ref(language, "Send now"))
-                .variant(rune_kit::IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Large)
-                .on_press(move |s: &mut UiState| {
-                    if let Some(tile_idx) = parked {
-                        s.focus_tile(tile_idx);
-                    }
-                    toggle_queued_steer(s, &send_id, true);
-                })
-                .build(k)
-                .key(format!("queued-send-{id}"))
-                .size(QUEUED_CHIP_H, QUEUED_CHIP_H)
-                .radius(k.radius.lg)
-                .fill(k.c.bg_accent.alpha(0.12))
-                .border(1.0, k.c.border_active.alpha(0.45)),
+            super::art::icon_button(
+                s,
+                k,
+                "chrome.send",
+                &SEND,
+                ControlSize::Large,
+                k.c.icon_muted,
+            )
+            .label(tr_ref(language, "Send now"))
+            .help(tr_ref(language, "Send now"))
+            .variant(rune_kit::IconButtonVariant::GhostMuted)
+            .on_press(move |s: &mut UiState| {
+                if let Some(tile_idx) = parked {
+                    s.focus_tile(tile_idx);
+                }
+                toggle_queued_steer(s, &send_id, true);
+            })
+            .build(k)
+            .key(format!("queued-send-{id}"))
+            .size(QUEUED_CHIP_H, QUEUED_CHIP_H)
+            .radius(k.radius.lg)
+            .fill(k.c.bg_accent.alpha(0.12))
+            .border(1.0, k.c.border_active.alpha(0.45)),
         );
     }
     {
@@ -4197,16 +4203,18 @@ pub fn body() -> El {
 }
 
 pub fn attachment_button(
+    s: &UiState,
     k: &Kit,
     language: crate::config::Language,
     start: Option<PathBuf>,
     enabled: bool,
     key: &str,
 ) -> El {
-    attachment_button_sized(k, language, start, enabled, key, false)
+    attachment_button_sized(s, k, language, start, enabled, key, false)
 }
 
 pub fn attachment_button_sized(
+    s: &UiState,
     k: &Kit,
     language: crate::config::Language,
     start: Option<PathBuf>,
@@ -4222,19 +4230,26 @@ pub fn attachment_button_sized(
     let attach_press = move |_: &mut UiState| {
         crate::platform::dialogs::attach_files(start.clone());
     };
-    rune_kit::IconButton::new(&super::parts::glyphs::ATTACH)
-        .control_size(if compact {
-            ControlSize::Large
-        } else {
-            ControlSize::ExtraLarge
-        })
-        .variant(rune_kit::IconButtonVariant::GhostMuted)
-        .label(tr_ref(language, "Attach"))
-        .help(attach_help)
-        .disabled(!enabled)
-        .on_press(attach_press)
-        .build(k)
-        .key(key)
+    let ctrl_size = if compact {
+        ControlSize::Large
+    } else {
+        ControlSize::ExtraLarge
+    };
+    super::art::icon_button(
+        s,
+        k,
+        "chrome.attach",
+        &super::parts::glyphs::ATTACH,
+        ctrl_size,
+        k.c.icon_muted,
+    )
+    .variant(rune_kit::IconButtonVariant::GhostMuted)
+    .label(tr_ref(language, "Attach"))
+    .help(attach_help)
+    .disabled(!enabled)
+    .on_press(attach_press)
+    .build(k)
+    .key(key)
 }
 
 /// One editor, key handling and attachment paste path for both composer contexts.
@@ -4701,7 +4716,8 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
 
     // The row under (or inline beside) the field: the session's tools on the
     // left, dictation / send actions on the right.
-    let attach = attachment_button_sized(k, language, start, has_session, "attach", compact_tile);
+    let attach =
+        attachment_button_sized(s, k, language, start, has_session, "attach", compact_tile);
     // Measure the actual card so controls also fold inside split panes.
     use super::composer_row::{ACTION_GAP, CARD_PAD, COMPACT_ACTION_GAP};
     let action_gap = if compact_tile {
@@ -4743,8 +4759,10 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             .size(action_sz, action_sz)
             .radius(send_radius)
     } else {
+        let send_icon =
+            super::art::icon_or_glyph(s, "chrome.send", &SEND, send_icon_sz, k.c.submit_fg);
         let send = Button::new(tr_ref(language, "Send"))
-            .label_with(move |_, ink| rune::icon(&SEND, send_icon_sz).color(ink))
+            .label_with(move |_, _| send_icon)
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Regular)
             .disabled(!has_session || !has_text || s.pending_submit.is_some())

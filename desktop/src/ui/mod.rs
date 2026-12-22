@@ -645,6 +645,8 @@ pub struct UiState {
     pub dock_focused: bool,
     /// Target session binding for the Git and Activity panels (follow focus or pinned).
     pub panel_target: PanelTarget,
+    /// Normalized pointer position `[-1.0..=1.0, -1.0..=1.0]` over Home for 2.5D depth parallax.
+    pub home_pointer: [f32; 2],
     /// The open dropdown or row menu.
     pub menu: Option<OpenMenu>,
 
@@ -1057,6 +1059,7 @@ impl UiState {
             right_open: false,
             dock_focused: false,
             panel_target: PanelTarget::FollowFocused,
+            home_pointer: [0.0, 0.0],
             menu: None,
             sessions: Vec::new(),
             directories: HashMap::new(),
@@ -1328,6 +1331,7 @@ impl UiState {
             crate::theme::apply::backdrop(scheme, true),
             crate::theme::apply::backdrop(scheme, false),
             crate::theme::apply::home_artwork(scheme),
+            crate::theme::apply::composer_decoration(scheme),
         ]
         .into_iter()
         .flatten()
@@ -3421,6 +3425,9 @@ impl UiState {
             return;
         }
         self.release_plugin_page();
+        if mode != Mode::Home {
+            self.home_pointer = [0.0, 0.0];
+        }
         self.mode = mode;
         composer::restore_attachments(self);
         match mode {
@@ -8119,6 +8126,30 @@ impl UiState {
         } else {
             ColorScheme::Light
         }
+    }
+
+    /// Active Home 2.5D pointer parallax strength (`0.0..=1.0`), or `0.0` outside
+    /// Home or when theme effects / motion are disabled.
+    pub fn home_parallax_factor(&self) -> f32 {
+        if self.mode != Mode::Home || !self.look().effects {
+            return 0.0;
+        }
+        crate::theme::apply::desktop()
+            .and_then(|d| d.parallax)
+            .unwrap_or(0.35)
+            .clamp(0.0, 1.0)
+    }
+
+    /// Pointer-driven `[dx, dy]` shift for a Home depth layer.
+    pub fn home_parallax_offset(&self, depth_x: f32, depth_y: f32) -> [f32; 2] {
+        let factor = self.home_parallax_factor();
+        if factor <= 0.0 {
+            return [0.0, 0.0];
+        }
+        [
+            self.home_pointer[0] * factor * depth_x,
+            self.home_pointer[1] * factor * depth_y,
+        ]
     }
 
     /// Whether a session has a permission or form waiting on the owner.
