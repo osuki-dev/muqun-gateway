@@ -691,6 +691,7 @@ fn send_session(s: &mut UiState, queue: bool) {
         return;
     }
     if let Some((bots, text)) = extract_bot_messages(s, Slot::Session) {
+        super::fx::trigger_send_burst();
         send_bot_messages(s, Slot::Session, &bots, text);
         return;
     }
@@ -713,6 +714,7 @@ fn send_session(s: &mut UiState, queue: bool) {
         Vec::new()
     };
     s.record_prompt_history(&text);
+    super::fx::trigger_send_burst();
     let session_agent = s
         .session_by_id(&asid)
         .map(|i| i.agent_id.as_str())
@@ -4776,11 +4778,16 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             .key("send")
             .size(action_sz, action_sz)
             .radius(send_radius);
-        look.glow(
-            send,
-            k.c.bg_accent,
-            if has_text && has_session { 0.9 } else { 0.0 },
-        )
+        el().key("session-send-burst-anchor")
+            .size(action_sz, action_sz)
+            .children(s.fx_on().then(|| {
+                super::fx::send_burst_slot("session-send-burst", send_radius, k.c.bg_accent).inert()
+            }))
+            .child(look.glow(
+                send,
+                k.c.bg_accent,
+                if has_text && has_session { 0.9 } else { 0.0 },
+            ))
     };
     if s.voice.is_none() {
         actions = actions.child(primary_action);

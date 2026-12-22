@@ -271,7 +271,6 @@ pub fn glyph(name: &str) -> Option<Glyph> {
 }
 
 /// Active theme's ambient atmosphere for `scheme` (variant override, else top-level `effects`).
-#[allow(dead_code)]
 pub fn ambient(scheme: ColorScheme) -> Option<super::pack::AmbientEffects> {
     read(|c| c.manifest.ambient_effects(scheme == ColorScheme::Dark))
 }
@@ -282,7 +281,6 @@ pub fn desktop() -> Option<super::pack::DesktopBlock> {
 }
 
 /// Optional 64pt Home composer rim overhang (`home.composer.decoration`).
-#[allow(dead_code)]
 pub fn composer_decoration(scheme: ColorScheme) -> Option<Art> {
     art("home.composer.decoration", scheme)
 }

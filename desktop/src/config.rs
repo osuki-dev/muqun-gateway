@@ -546,6 +546,21 @@ pub struct Appearance {
     /// Theme ambient weather, parallax, shader borders, and interactive bursts.
     #[serde(default = "default_true")]
     pub theme_effects: bool,
+    /// Optional user override for window-wide ambient atmosphere
+    /// (`None` follows the active theme; `"none"`, `"snow"`, `"rain"`, `"stars"`,
+    /// `"embers"`, `"particles"`, `"dust"`, `"bloom"`, `"scanlines"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambient_fx: Option<String>,
+    /// Optional user override for focused composer / split-pane shader border
+    /// (`None` follows the active theme; `"liquid-metal"`, `"neon"`, `"electric"`,
+    /// `"halftone"`, `"dither"`, `"aura"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_fx: Option<String>,
+    /// Optional user override for prompt-submit one-shot GPU burst
+    /// (`None` follows the active theme; `"sparkles"`, `"shockwave"`, `"ripple"`,
+    /// `"zap"`, `"none"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_burst: Option<String>,
     pub density: Density,
     /// Text size, 0.85..=1.3 of the kit's own sizes (1 is the kit's).
     pub text_scale: f32,
@@ -628,6 +643,9 @@ impl Default for Appearance {
             reduced_motion: false,
             reduced_transparency: false,
             theme_effects: true,
+            ambient_fx: None,
+            border_fx: None,
+            send_burst: None,
             density: Density::Comfortable,
             text_scale: 1.0,
             shape: Shape::Soft,
@@ -1000,6 +1018,9 @@ pub enum ConfigEdit {
     ReducedMotion(bool),
     ReducedTransparency(bool),
     ThemeEffects(bool),
+    AmbientFx(Option<String>),
+    BorderFx(Option<String>),
+    SendBurst(Option<String>),
     WindowOpacity(Option<f32>),
     SplitGap(Option<f32>),
     Notifications(bool),
@@ -1170,6 +1191,9 @@ impl ConfigEdit {
             | Self::ReducedMotion(_)
             | Self::ReducedTransparency(_)
             | Self::ThemeEffects(_)
+            | Self::AmbientFx(_)
+            | Self::BorderFx(_)
+            | Self::SendBurst(_)
             | Self::WindowOpacity(_)
             | Self::SplitGap(_)
             | Self::Notifications(_)
@@ -1225,6 +1249,32 @@ impl DesktopConfig {
             ConfigEdit::ReducedMotion(on) => self.appearance.reduced_motion = on,
             ConfigEdit::ReducedTransparency(on) => self.appearance.reduced_transparency = on,
             ConfigEdit::ThemeEffects(on) => self.appearance.theme_effects = on,
+            ConfigEdit::AmbientFx(fx) => {
+                self.appearance.ambient_fx = fx.and_then(|s| {
+                    let w = s.trim().to_ascii_lowercase();
+                    matches!(
+                        w.as_str(),
+                        "none"
+                            | "snow"
+                            | "rain"
+                            | "stars"
+                            | "embers"
+                            | "particles"
+                            | "dust"
+                            | "bloom"
+                            | "scanlines"
+                    )
+                    .then_some(w)
+                });
+            }
+            ConfigEdit::BorderFx(fx) => {
+                self.appearance.border_fx = fx
+                    .filter(|s| crate::theme::pack::DesktopBorderFx::from_word(s.trim()).is_some());
+            }
+            ConfigEdit::SendBurst(fx) => {
+                self.appearance.send_burst = fx
+                    .filter(|s| crate::theme::pack::DesktopBurstFx::from_word(s.trim()).is_some());
+            }
             ConfigEdit::WindowOpacity(opacity) => {
                 self.appearance.window_opacity = opacity
                     .filter(|v| v.is_finite())

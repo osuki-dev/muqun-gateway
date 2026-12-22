@@ -224,16 +224,18 @@ pub(crate) fn build(
             }
         }
         AmbientKind::Stars => {
-            let count = ((20.0 * density).ceil() as usize).clamp(1, 20);
+            let count = ((28.0 * density).ceil() as usize).clamp(1, 28);
             for i in 0..count {
                 let fx =
-                    (0.06 + ((i as f32 + 1.0) * 0.618_033_95).fract() * 0.88).clamp(0.04, 0.96);
-                let fy = (0.05 + ((i as f32 + 1.0) * 0.754_877_7).fract() * 0.82).clamp(0.04, 0.92);
-                let d = ((1.8 + 2.2 * det01(i, 0x57A2)) * size_scale).clamp(1.2, 7.0);
+                    (0.05 + ((i as f32 + 1.0) * 0.618_033_95).fract() * 0.90).clamp(0.03, 0.97);
+                let fy = (0.04 + ((i as f32 + 1.0) * 0.754_877_7).fract() * 0.84).clamp(0.03, 0.93);
+                let hero = i % 3 == 0;
+                let d = ((if hero { 2.4 } else { 1.6 } + 2.4 * det01(i, 0x57A2)) * size_scale)
+                    .clamp(1.2, 8.0);
                 let x = fx * w - d * 0.5;
                 let y = fy * h - d * 0.5;
                 let color = colors[i % colors.len()];
-                let alpha = (intensity * (0.36 + 0.44 * det01(i, 0x57A3))).clamp(0.04, 0.92);
+                let alpha = (intensity * (0.42 + 0.48 * det01(i, 0x57A3))).clamp(0.05, 0.96);
                 let mut star = el()
                     .key(format!("ambient-star-{i}"))
                     .absolute(x, y)
@@ -241,13 +243,13 @@ pub(crate) fn build(
                     .radius(d * 0.5)
                     .fill(color.alpha(alpha))
                     .a11y_hidden();
-                if i % 4 == 0 {
+                if hero {
                     star = star.box_shadow(Shadow {
                         x: 0.0,
                         y: 0.0,
-                        blur: d * 2.4,
-                        spread: 0.4,
-                        color: color.alpha((alpha * 0.45).clamp(0.0, 0.5)),
+                        blur: d * 3.2,
+                        spread: 0.75,
+                        color: color.alpha((alpha * 0.58).clamp(0.0, 0.65)),
                         inset: false,
                     });
                 }
@@ -266,7 +268,7 @@ pub(crate) fn build(
             }
         }
         AmbientKind::Snow => {
-            let count = ((16.0 * density).ceil() as usize).clamp(1, 16);
+            let count = ((20.0 * density).ceil() as usize).clamp(1, 20);
             let raw_dir = eff.direction.map_or([0.14, 1.0], |d| d.vector());
             root = build_drifting_motes(
                 root,
@@ -277,10 +279,10 @@ pub(crate) fn build(
                     w,
                     h,
                     raw_dir,
-                    periods: [11.5 / speed, 8.2 / speed],
-                    size_range: [2.4 * size_scale, 5.4 * size_scale],
-                    alpha_range: [0.18 * intensity, 0.46 * intensity],
-                    glow: false,
+                    periods: [11.5 / speed, 7.8 / speed],
+                    size_range: [2.4 * size_scale, 6.2 * size_scale],
+                    alpha_range: [0.22 * intensity, 0.54 * intensity],
+                    glow: true,
                     cycle_stops: None,
                     animate,
                 },

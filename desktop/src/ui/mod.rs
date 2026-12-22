@@ -6688,6 +6688,7 @@ impl UiState {
                         self.dark = !matches!(scheme, Scheme::Light);
                         self.status = format!("Theme: {id}");
                         self.arm_splash(splash::SplashKind::Theme);
+                        fx::trigger_theme_reveal();
                     }
                     Err(err) => self.toast("Could not apply theme", Some(format!("{err:#}"))),
                 }

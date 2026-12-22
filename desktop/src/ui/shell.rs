@@ -383,6 +383,10 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
                 &look,
                 crate::platform::titlebar_inset(cx.titlebar_inset()),
             ))
+            .children(
+                s.fx_on()
+                    .then(|| super::fx::theme_reveal_slot(k.c.bg_accent).inert()),
+            )
             .children(window_resize_edges(maximized))
             .children(window_controls(s, k, cx.is_maximized()));
         return root.on_layout(|s: &mut UiState, r| s.fits.window = r[2]);
@@ -414,6 +418,10 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
             &look,
             crate::platform::titlebar_inset(cx.titlebar_inset()),
         ))
+        .children(
+            s.fx_on()
+                .then(|| super::fx::theme_reveal_slot(k.c.bg_accent).inert()),
+        )
         .children(window_resize_edges(maximized))
         .children(window_controls(s, k, cx.is_maximized()));
     // The window's width bounds the right-hand panes (`UiState::fit_panes`).

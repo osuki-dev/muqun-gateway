@@ -42,6 +42,7 @@ pub fn submit_start(s: &mut UiState) {
         return;
     }
     if let Some((bots, text)) = composer::extract_bot_messages(s, Slot::Start) {
+        super::fx::trigger_send_burst();
         composer::send_bot_messages(s, Slot::Start, &bots, text);
         return;
     }
@@ -82,6 +83,7 @@ pub fn submit_start(s: &mut UiState) {
             )
         });
         s.echo_sent(&asid.0, token, prompt.clone(), &staged, delivery);
+        super::fx::trigger_send_burst();
         s.start_draft = composer::fresh("");
         s.persist_draft(Slot::Start);
         s.open_session_current(&asid.0);
@@ -196,6 +198,7 @@ pub fn submit_start(s: &mut UiState) {
         s.pending_submit_detail = Some((token, prompt.clone(), skill_args));
     }
     s.status = "Starting…".into();
+    super::fx::trigger_send_burst();
 
     let pending_asid = format!("new-{token}");
     let pending_title = if prompt.trim().is_empty() {
@@ -1184,33 +1187,41 @@ fn quick_start(s: &UiState, k: &Kit, look: &Look, layer: &mut Vec<El>, size: [f3
         .center_y()
         .child(left_tools.grow(1.0).min_w(0.0))
         .child(
-            look.glow(
-                Button::new(tr_ref(language, "Start"))
-                    .label_with(move |_, _| send_icon)
-                    .help(format!(
-                        "{} · {}",
-                        tr_ref(language, "Start"),
-                        super::keymap::label(super::keymap::Action::Send)
-                    ))
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Large)
-                    .disabled(
-                        s.pending_submit.is_some()
-                            || !composer::ready_to_send(s, Slot::Start)
-                            || s.start_agent.is_empty(),
-                    )
-                    .on_press(submit_start)
-                    .build(k)
-                    .key("start")
-                    .size(36.0, 36.0)
-                    .radius(k.radius.lg),
-                k.c.bg_accent,
-                if !composer::ready_to_send(s, Slot::Start) {
-                    0.0
-                } else {
-                    0.6
-                },
-            ),
+            el().key("start-burst-anchor")
+                .size(36.0, 36.0)
+                .children(s.fx_on().then(|| {
+                    super::fx::send_burst_slot("start-send-burst", k.radius.lg, k.c.bg_accent)
+                        .inert()
+                }))
+                .child(
+                    look.glow(
+                        Button::new(tr_ref(language, "Start"))
+                            .label_with(move |_, _| send_icon)
+                            .help(format!(
+                                "{} · {}",
+                                tr_ref(language, "Start"),
+                                super::keymap::label(super::keymap::Action::Send)
+                            ))
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Large)
+                            .disabled(
+                                s.pending_submit.is_some()
+                                    || !composer::ready_to_send(s, Slot::Start)
+                                    || s.start_agent.is_empty(),
+                            )
+                            .on_press(submit_start)
+                            .build(k)
+                            .key("start")
+                            .size(36.0, 36.0)
+                            .radius(k.radius.lg),
+                        k.c.bg_accent,
+                        if !composer::ready_to_send(s, Slot::Start) {
+                            0.0
+                        } else {
+                            0.6
+                        },
+                    ),
+                ),
         );
     card = card.child(actions.w_full());
     let card = composer::composer_card(k, look, card, s.start_draft.focused, false, s.drop_hover)
@@ -1348,20 +1359,62 @@ fn stage_art(s: &UiState, k: &Kit, look: &Look, stage: Stage) -> Vec<El> {
     }
     let overlap = (fh * 0.1).clamp(24.0, 64.0).min(overlap);
     let (x, y) = ((w - fw) * 0.5, dock_top + overlap - fh);
-    // Light from behind, reaching past the figure so its falloff never
-    // meets an edge.
+    // Dual-plane living backlight behind the hero figure: breathes gently at
+    // 15 Hz only while focused and `look.effects` is enabled (0 FPS otherwise).
+    let breathe = s.look().effects && crate::platform::notify::window_focused();
     layers.push(apply_parallax(
         s,
-        look.light(
-            "home-light",
-            [0.5, 0.45],
-            [fw * 0.62, fh * 0.5],
-            k.c.bg_accent,
-        )
-        .absolute(x - fw, y - fh * 0.5)
-        .size(fw * 3.0, fh * 2.0),
-        11.0,
-        8.0,
+        {
+            let rim = look
+                .light(
+                    "home-light-rim",
+                    [0.58, 0.38],
+                    [fw * 0.48, fh * 0.40],
+                    k.c.info.icon,
+                )
+                .absolute(x - fw * 0.75, y - fh * 0.45)
+                .size(fw * 2.5, fh * 1.85);
+            if breathe {
+                rim.cycle(rune::Cycle {
+                    period: 6.4,
+                    phase: 0.35,
+                    stops: &[(0.0, 0.55), (0.5, 0.95), (1.0, 0.55)],
+                    still: 0.75,
+                    fps: 15.0,
+                })
+            } else {
+                rim
+            }
+        },
+        7.5,
+        5.5,
+    ));
+    layers.push(apply_parallax(
+        s,
+        {
+            let main_light = look
+                .light(
+                    "home-light",
+                    [0.5, 0.45],
+                    [fw * 0.62, fh * 0.5],
+                    k.c.bg_accent,
+                )
+                .absolute(x - fw, y - fh * 0.5)
+                .size(fw * 3.0, fh * 2.0);
+            if breathe {
+                main_light.cycle(rune::Cycle {
+                    period: 5.2,
+                    phase: 0.0,
+                    stops: &[(0.0, 0.72), (0.5, 1.0), (1.0, 0.72)],
+                    still: 0.86,
+                    fps: 15.0,
+                })
+            } else {
+                main_light
+            }
+        },
+        13.0,
+        9.5,
     ));
     // Its foot fades from above the composer's edge to under it, so neither
     // a waist-cut figure nor a painted ground ends on a line, even through
@@ -1506,6 +1559,7 @@ pub fn view(
         dock: [dock_w, dock_h],
         dock_top,
     };
+    let ambient = super::fx::ambient::view(s, k, [w, full_h], s.home_parallax_offset(6.5, 4.5));
     let art = stage_art(s, k, &look, stage);
     let composer = quick_start(s, k, &look, layer, [dock_w, dock_h]);
     // The ground the composer stands on: the page colour rising behind it,
@@ -1531,6 +1585,7 @@ pub fn view(
         .h(full_h)
         .offset(0.0, -lift)
         .offset_motion(rune::Anim::INSTANT)
+        .children(ambient)
         .children(art.into_iter().map(|a| look.arrive(a.a11y_hidden(), 0)))
         .children(ground)
         .child(

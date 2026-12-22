@@ -1067,7 +1067,7 @@ fn parked_composer(s: &UiState, k: &Kit, look: &Look, i: usize, layer: &mut Vec<
             send_icon_sz,
             k.c.submit_fg,
         );
-        Button::new(tr_ref(language, "Send"))
+        let btn = Button::new(tr_ref(language, "Send"))
             .label_with(move |_, _| send_icon)
             .control_size(ControlSize::Regular)
             .variant(ButtonVariant::Submit)
@@ -1083,7 +1083,18 @@ fn parked_composer(s: &UiState, k: &Kit, look: &Look, i: usize, layer: &mut Vec<
             .build(k)
             .size(action_sz, action_sz)
             .key("send")
-            .radius(send_radius)
+            .radius(send_radius);
+        el().key(format!("tile-send-burst-anchor-{i}"))
+            .size(action_sz, action_sz)
+            .children((s.fx_on() && i == s.focus).then(|| {
+                super::fx::send_burst_slot(
+                    &format!("tile-send-burst-{i}"),
+                    send_radius,
+                    k.c.bg_accent,
+                )
+                .inert()
+            }))
+            .child(btn)
     };
     actions = actions.child(submit);
     let mut card = col()

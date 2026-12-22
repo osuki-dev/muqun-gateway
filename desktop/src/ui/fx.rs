@@ -9,7 +9,6 @@
 //! a drawn layer moves on its own, so an idle or unfocused window stays at
 //! strictly 0 FPS.
 
-#[allow(dead_code)]
 #[path = "ambient.rs"]
 pub mod ambient;
 
@@ -46,40 +45,36 @@ pub const SEND_BURST: u32 = 7;
 /// One-shot shimmer reveal across the workspace when switching themes.
 pub const THEME_REVEAL: u32 = 8;
 
-const SEND_BURST_LIFE: f32 = 0.75;
-const THEME_REVEAL_LIFE: f32 = 0.65;
+const SEND_BURST_LIFE: f32 = 0.85;
+const THEME_REVEAL_LIFE: f32 = 1.10;
 const MAX_CONCURRENT_SHOTS: usize = 3;
 
 static SEND_BURST_SEQ: AtomicU32 = AtomicU32::new(0);
 static THEME_REVEAL_SEQ: AtomicU32 = AtomicU32::new(0);
 
 /// Trigger a one-shot prompt-send burst on the next composited frame.
-#[allow(dead_code)]
 pub fn trigger_send_burst() {
     SEND_BURST_SEQ.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Trigger a one-shot theme-switch shimmer sweep on the next composited frame.
-#[allow(dead_code)]
 pub fn trigger_theme_reveal() {
     THEME_REVEAL_SEQ.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Pinned effect overlay slot for [`SEND_BURST`].
-#[allow(dead_code)]
 pub fn send_burst_slot(key: &str, radius: f32, color: rune::Color) -> El {
     rune::el()
         .key(key.to_string())
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .radius(radius)
         .effect(SEND_BURST)
-        .effect_bleed(28.0)
+        .effect_bleed(42.0)
         .effect_data(data(color, 1.0))
         .a11y_hidden()
 }
 
 /// Pinned effect overlay slot for [`THEME_REVEAL`].
-#[allow(dead_code)]
 pub fn theme_reveal_slot(color: rune::Color) -> El {
     rune::el()
         .key("theme-reveal")
@@ -436,6 +431,7 @@ pub(crate) fn busy_layer(
 
 fn static_layer(
     kind: u32,
+    border_override: Option<DesktopBorderFx>,
     d: [f32; 4],
     shape: Shape,
     t: f32,
@@ -459,14 +455,21 @@ fn static_layer(
             .reduced(!active_motion),
         ),
         COMPOSER_RIM => {
+            // While an agent turn is actively working and the window is focused,
+            // default to a silky 3-stop Aurora ribbon unless the theme explicitly
+            // picks another busy shader; drops immediately to 0 FPS once idle/unfocused.
             let style = crate::theme::apply::desktop()
                 .and_then(|b| b.busy_fx)
-                .unwrap_or(DesktopBusyFx::Aura);
+                .unwrap_or(if active_motion {
+                    DesktopBusyFx::Aurora
+                } else {
+                    DesktopBusyFx::Aura
+                });
             Some(busy_layer(style, d, shape, t, active_motion, dark))
         }
         FOCUS_AURA | TILE_AURA => {
-            let style = crate::theme::apply::desktop()
-                .and_then(|b| b.border_fx)
+            let style = border_override
+                .or_else(|| crate::theme::apply::desktop().and_then(|b| b.border_fx))
                 .unwrap_or(DesktopBorderFx::Aura);
             Some(border_layer(kind, style, d, shape, t, active_motion, dark))
         }
@@ -582,40 +585,67 @@ impl OneShotState {
                 continue;
             }
             let age = t - shot.t0;
-            let layer = match style {
+            match style {
                 DesktopBurstFx::None => continue,
                 DesktopBurstFx::Sparkles => {
                     let params = SparkleParams {
                         color: c1,
-                        count: 14,
-                        life: 0.75,
-                        size: 7.5,
-                        margin: 20.0,
-                        intensity: strength,
+                        count: 20,
+                        life: 0.80,
+                        size: 9.0,
+                        margin: 30.0,
+                        intensity: 1.35 * strength,
                         burst: Some(shot.t0),
                     };
-                    if age >= params.burst_life() {
-                        continue;
+                    if age < params.burst_life() {
+                        let stars = rune_fx::Fx::sparkles(params)
+                            .on(shape)
+                            .at(t)
+                            .seed(shot.seed)
+                            .opacity(fade);
+                        if stars.is_animating() {
+                            out.push(stars);
+                        }
                     }
-                    rune_fx::Fx::sparkles(params)
+                    // Paired expanding luminous halo ring for crisp tactile punch.
+                    let ring_life = 0.62;
+                    if age < ring_life {
+                        let env = (1.0 - (age / ring_life).clamp(0.0, 1.0)).sqrt();
+                        let ring = rune_fx::Fx::pulse(PulseParams {
+                            style: PulseStyle::Radar,
+                            color: c0,
+                            core: c1,
+                            count: 1,
+                            period: ring_life,
+                            reach: 34.0,
+                            width: 2.0,
+                            intensity: 0.95 * strength,
+                            t0: shot.t0,
+                            duration: ring_life,
+                            ..Default::default()
+                        })
                         .on(shape)
-                        .at(t)
-                        .seed(shot.seed)
-                        .opacity(fade)
+                        .at(age)
+                        .seed(shot.seed ^ 0x9E37)
+                        .opacity(fade * env);
+                        if ring.is_animating() {
+                            out.push(ring);
+                        }
+                    }
                 }
                 DesktopBurstFx::Ripple => {
                     let center = [
                         shape.rect.x + shape.rect.w * 0.5,
                         shape.rect.y + shape.rect.h * 0.5,
                     ];
-                    let reach = (shape.rect.w.hypot(shape.rect.h) * 0.65).max(24.0);
-                    rune_fx::Fx::pulse(PulseParams {
+                    let reach = (shape.rect.w.hypot(shape.rect.h) * 0.78).max(30.0);
+                    let layer = rune_fx::Fx::pulse(PulseParams {
                         style: PulseStyle::Ripple { at: center },
                         color: c0,
                         core: c1,
                         reach,
-                        width: 2.2,
-                        intensity: 1.15 * strength,
+                        width: 2.4,
+                        intensity: 1.3 * strength,
                         t0: shot.t0,
                         duration: SEND_BURST_LIFE,
                         ..Default::default()
@@ -624,49 +654,63 @@ impl OneShotState {
                     .over()
                     .at(t)
                     .seed(shot.seed)
-                    .opacity(fade)
+                    .opacity(fade);
+                    if layer.is_animating() {
+                        out.push(layer);
+                    }
                 }
                 DesktopBurstFx::Zap => {
-                    if age >= ElectricParams::ZAP_LIFE {
-                        continue;
+                    if age < ElectricParams::ZAP_LIFE {
+                        let zap = rune_fx::Fx::electric(ElectricParams {
+                            color: c0,
+                            core: c1,
+                            cool: c2,
+                            amplitude: 3.4,
+                            glow: 8.5,
+                            forks: 0.72,
+                            fork_len: 26.0,
+                            strands: 2,
+                            intensity: strength * if dark { 1.25 } else { 0.95 },
+                            zap: Some(shot.t0),
+                            ..ElectricParams::charged()
+                        })
+                        .on(shape)
+                        .at(t)
+                        .seed(shot.seed)
+                        .opacity(fade);
+                        if zap.is_animating() {
+                            out.push(zap);
+                        }
                     }
-                    rune_fx::Fx::electric(ElectricParams {
-                        color: c0,
-                        core: c1,
-                        cool: c2,
-                        intensity: strength * if dark { 1.05 } else { 0.85 },
-                        zap: Some(shot.t0),
-                        ..ElectricParams::charged()
-                    })
-                    .on(shape)
-                    .at(t)
-                    .seed(shot.seed)
-                    .opacity(fade)
                 }
                 DesktopBurstFx::Shockwave => {
                     let u = (age / SEND_BURST_LIFE).clamp(0.0, 1.0);
                     let env = (1.0 - u).sqrt();
-                    rune_fx::Fx::pulse(PulseParams {
-                        style: PulseStyle::Radar,
-                        color: c0,
-                        core: c1,
-                        count: 1,
-                        period: SEND_BURST_LIFE,
-                        reach: 28.0,
-                        width: 1.8,
-                        intensity: 1.1 * strength,
-                        t0: shot.t0,
-                        duration: SEND_BURST_LIFE,
-                        ..Default::default()
-                    })
-                    .on(shape)
-                    .at(age)
-                    .seed(shot.seed)
-                    .opacity(fade * env)
+                    for (idx, (reach, width, col)) in
+                        [(40.0, 2.2, c0), (22.0, 1.5, c2)].into_iter().enumerate()
+                    {
+                        let wave = rune_fx::Fx::pulse(PulseParams {
+                            style: PulseStyle::Radar,
+                            color: col,
+                            core: c1,
+                            count: 1,
+                            period: SEND_BURST_LIFE,
+                            reach,
+                            width,
+                            intensity: (1.2 - 0.25 * idx as f32) * strength,
+                            t0: shot.t0,
+                            duration: SEND_BURST_LIFE,
+                            ..Default::default()
+                        })
+                        .on(shape)
+                        .at(age)
+                        .seed(shot.seed.wrapping_add(idx as u32 * 97))
+                        .opacity(fade * env);
+                        if wave.is_animating() {
+                            out.push(wave);
+                        }
+                    }
                 }
-            };
-            if layer.is_animating() {
-                out.push(layer);
             }
         }
     }
@@ -679,9 +723,9 @@ impl OneShotState {
         dark: bool,
         out: &mut Vec<FxLayer>,
     ) {
-        let [c0, c1, _] = aura_triad(d, dark);
+        let [c0, c1, c2] = aura_triad(d, dark);
         let strength = d[3].clamp(0.0, 1.5);
-        let band = (shape.rect.w * 0.14).clamp(48.0, 180.0);
+        let band = (shape.rect.w * 0.20).clamp(80.0, 260.0);
         for (shot, fade) in self.theme_reveals.live(t, THEME_REVEAL_LIFE) {
             if t < shot.t0 {
                 continue;
@@ -692,24 +736,41 @@ impl OneShotState {
             if env <= 1e-3 {
                 continue;
             }
-            let layer = rune_fx::Fx::shimmer(ShimmerParams {
+            let shimmer = rune_fx::Fx::shimmer(ShimmerParams {
                 color: c1,
                 base: c0,
                 base_alpha: 0.0,
                 period: THEME_REVEAL_LIFE,
                 band,
-                angle: 0.36,
-                intensity: strength * if dark { 0.28 } else { 0.20 },
+                angle: 0.40,
+                intensity: strength * if dark { 0.34 } else { 0.24 },
                 pause: 0.0,
-                feather: 12.0,
+                feather: 24.0,
                 ..Default::default()
             })
             .on(shape)
             .at(age)
             .seed(shot.seed)
             .opacity(fade * env);
-            if layer.is_animating() {
-                out.push(layer);
+            if shimmer.is_animating() {
+                out.push(shimmer);
+            }
+            let aurora = rune_fx::Fx::aurora(AuroraParams {
+                a: c0,
+                b: c1,
+                c: c2,
+                scale: 180.0,
+                speed: 0.55,
+                intensity: strength * if dark { 0.32 } else { 0.22 },
+                feather: 48.0,
+            })
+            .on(shape)
+            .over()
+            .at(age)
+            .seed(shot.seed ^ 0xA02A)
+            .opacity(fade * env * env);
+            if aurora.is_animating() {
+                out.push(aurora);
             }
         }
     }
@@ -772,9 +833,22 @@ impl Compositor<UiState> for Fx {
         let can_animate_fx = !reduced && rim_active && look.effects;
         self.shots.sync(t, can_animate_fx);
 
-        let burst_style = crate::theme::apply::desktop()
-            .and_then(|d| d.send_burst)
-            .unwrap_or(DesktopBurstFx::Sparkles);
+        let border_override =
+            f.rt.state
+                .cfg
+                .appearance
+                .border_fx
+                .as_deref()
+                .and_then(DesktopBorderFx::from_word);
+        let burst_style =
+            f.rt.state
+                .cfg
+                .appearance
+                .send_burst
+                .as_deref()
+                .and_then(DesktopBurstFx::from_word)
+                .or_else(|| crate::theme::apply::desktop().and_then(|d| d.send_burst))
+                .unwrap_or(DesktopBurstFx::Sparkles);
 
         let mut at: Vec<u32> = Vec::new();
         let mut layers: Vec<FxLayer> = Vec::new();
@@ -833,7 +907,9 @@ impl Compositor<UiState> for Fx {
                     let layer_reduced =
                         reduced || (matches!(kind, FOCUS_AURA | TILE_AURA) && !rim_active);
                     let active_motion = !layer_reduced && rim_active && theme_effects_on;
-                    let Some(l) = static_layer(kind, i.uv, shape, t, active_motion, dark) else {
+                    let Some(l) =
+                        static_layer(kind, border_override, i.uv, shape, t, active_motion, dark)
+                    else {
                         continue;
                     };
                     at.push(n as u32);
@@ -1045,12 +1121,11 @@ mod tests {
                 true,
                 &mut out,
             );
-            assert_eq!(
-                out.len(),
-                1,
-                "{variant:?} should emit 1 active layer mid-burst"
+            assert!(
+                !out.is_empty(),
+                "{variant:?} should emit active layer(s) mid-burst"
             );
-            assert!(out[0].is_animating());
+            assert!(out.iter().all(FxLayer::is_animating));
 
             // Past lifetime (t = 1.0 + SEND_BURST_LIFE + 0.05): pruned back to 0 layers (0 FPS).
             let after = 1.0 + SEND_BURST_LIFE + 0.05;
@@ -1070,14 +1145,14 @@ mod tests {
             );
         }
 
-        // Theme reveal lifecycle: 0.65s sweep, then prunes back to 0 layers.
+        // Theme reveal lifecycle: prism sweep + aurora wash, then prunes back to 0 layers.
         let mut pool = OneShotState::new();
         let mut out = Vec::new();
         trigger_theme_reveal();
         pool.sync(5.0, true);
-        pool.emit_theme_reveal(sample_payload(), sample_shape(), 5.25, true, &mut out);
-        assert_eq!(out.len(), 1);
-        assert!(out[0].is_animating());
+        pool.emit_theme_reveal(sample_payload(), sample_shape(), 5.35, true, &mut out);
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(FxLayer::is_animating));
 
         let after_reveal = 5.0 + THEME_REVEAL_LIFE + 0.02;
         pool.sync(after_reveal, true);
