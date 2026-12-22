@@ -1,9 +1,10 @@
 //! Settings → Themes: the themes on this computer and the published ones,
 //! as a grid of pictures one search filters, and the ways to import one.
 //!
-//! The current theme sits on a faint step of the surface toward the accent,
-//! with an In use badge, not outlined or lit; a theme without a picture shows
-//! its light and dark colours as two small windows.
+//! The current theme sits on a faint step of the surface toward the accent
+//! with a crisp accent rim, soft glow, live GPU border shader preview, and an
+//! In use badge; a theme without a picture shows its light and dark colours as
+//! two small windows.
 
 use std::path::{Path, PathBuf};
 #[cfg(test)]
@@ -149,17 +150,30 @@ fn tile(s: &UiState, k: &Kit, t: Tile, w: f32) -> El {
         .clip_rounded(radius)
         .child(t.picture);
     if t.current {
-        pic = pic.child(
-            el().key("current")
-                .pin(None, Some(8.0), Some(8.0), None)
-                .child(
-                    Badge::new(tr_ref(s.cfg.general.language, "In use"))
-                        .variant(BadgeVariant::Accent)
-                        .build(k),
-                ),
-        );
+        if s.fx_on() {
+            pic = pic.child(
+                el().key("theme-current-aura")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .radius(radius)
+                    .effect(crate::ui::fx::TILE_AURA)
+                    .effect_data(crate::ui::fx::data(k.c.bg_accent, 0.92))
+                    .inert()
+                    .a11y_hidden(),
+            );
+        }
+        pic = pic
+            .border(1.5, k.c.bg_accent.alpha(if s.dark { 0.68 } else { 0.52 }))
+            .child(
+                el().key("current")
+                    .pin(None, Some(8.0), Some(8.0), None)
+                    .child(
+                        Badge::new(tr_ref(s.cfg.general.language, "In use"))
+                            .variant(BadgeVariant::Accent)
+                            .build(k),
+                    ),
+            );
     }
-    let pic = pic.box_shadow(rune::Shadow {
+    let mut pic = pic.box_shadow(rune::Shadow {
         x: 0.0,
         y: 4.0,
         blur: 14.0,
@@ -167,6 +181,9 @@ fn tile(s: &UiState, k: &Kit, t: Tile, w: f32) -> El {
         color: k.c.black.alpha(if s.dark { 0.35 } else { 0.10 }),
         inset: false,
     });
+    if t.current {
+        pic = look.glow(pic, k.c.bg_accent, 0.28);
+    }
     let pic = match t.apply {
         Some(apply) => look
             .pressable(k, pic)
@@ -201,7 +218,7 @@ fn tile(s: &UiState, k: &Kit, t: Tile, w: f32) -> El {
                 .truncate(),
         );
     // The theme in use sits on a faint step of the surface toward the
-    // accent, a little wider than the tile: no rim, no light.
+    // accent, a little wider than the tile, paired with its lit frame.
     let backing = t.current.then(|| {
         el().key("current-backing")
             .pin(Some(-8.0), Some(-8.0), Some(-8.0), Some(-8.0))
@@ -850,5 +867,78 @@ mod tests {
 
         // Also test library_tile
         let _el_lib = library_tile(&s, &k, &s.theme_library[0], 240.0);
+    }
+
+    #[test]
+    fn current_tile_renders_gpu_shader_aura_only_when_current_and_fx_enabled() {
+        let render_keys = |current: bool, reduced_motion: bool| -> (Vec<String>, bool) {
+            let (tx, _rx) = crate::model::commands::channel();
+            let mut s = UiState::new(tx);
+            if current {
+                s.cfg.appearance.theme_id = "tokyo-night".into();
+            }
+            s.cfg.appearance.reduced_motion = reduced_motion;
+            s.theme_library = Arc::new(vec![ThemeEntry {
+                id: "tokyo-night".into(),
+                name: "Tokyo Night".into(),
+                version: "1.0.0".into(),
+                author: Some("Author".into()),
+                license: None,
+                description: None,
+                tags: vec![],
+                origin: crate::theme::store::Origin::Installed,
+                light: Swatch {
+                    background: "white".into(),
+                    surface: "gray".into(),
+                    primary: "black".into(),
+                    text: "black".into(),
+                },
+                dark: Swatch {
+                    background: "black".into(),
+                    surface: "gray".into(),
+                    primary: "blue".into(),
+                    text: "white".into(),
+                },
+                thumbnail: None,
+            }]);
+            let fx_available = s.fx_on();
+            let mut rt = rune::Runtime::new(
+                s,
+                |s: &UiState, _| {
+                    let k = Kit::neutral(s.dark);
+                    library_tile(s, &k, &s.theme_library[0], 240.0)
+                },
+                (320.0, 260.0),
+                rune::Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            let keys = rt.elements().into_iter().filter_map(|e| e.key).collect();
+            (keys, fx_available)
+        };
+
+        // Inactive theme card does not emit `theme-current-aura`.
+        let (keys, _) = render_keys(false, false);
+        assert!(keys.iter().any(|k| k == "frame"), "got {keys:?}");
+        assert!(
+            !keys.iter().any(|k| k == "theme-current-aura"),
+            "inactive tile must not emit theme-current-aura: {keys:?}"
+        );
+
+        // Active theme card emits `theme-current-aura`, `current`, and `current-backing` when fx_on().
+        let (keys, fx_available) = render_keys(true, false);
+        assert!(keys.iter().any(|k| k == "current"), "got {keys:?}");
+        assert!(keys.iter().any(|k| k == "current-backing"), "got {keys:?}");
+        assert_eq!(
+            keys.iter().any(|k| k == "theme-current-aura"),
+            fx_available,
+            "got {keys:?}"
+        );
+
+        // Reduced motion suppresses `theme-current-aura`.
+        let (keys, _) = render_keys(true, true);
+        assert!(
+            !keys.iter().any(|k| k == "theme-current-aura"),
+            "reduced_motion must suppress theme-current-aura: {keys:?}"
+        );
     }
 }

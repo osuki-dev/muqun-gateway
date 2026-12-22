@@ -556,21 +556,104 @@ fn head(s: &UiState, k: &Kit, stacked: bool) -> El {
         .child(delegate)
 }
 
+fn state_pills(s: &UiState, k: &Kit) -> El {
+    let language = s.cfg.general.language;
+    let v = &s.tasks_view;
+    let n_total = Filter::ALL.len();
+    let mut track = row()
+        .key("tasks-state")
+        .role("radiogroup")
+        .focus_group()
+        .label(tr_ref(language, "State"))
+        .gap(6.0)
+        .center_y()
+        .flex_wrap();
+    for (i, &f) in Filter::ALL.iter().enumerate() {
+        let count = s.tasks.iter().filter(|t| f.keeps(&t.state)).count();
+        let selected = v.filter == f;
+        let a11y_label = if f == Filter::All || count == 0 {
+            f.word(language).to_string()
+        } else {
+            format!("{} {count}", f.word(language))
+        };
+        let mut word = text(f.word(language))
+            .key("label")
+            .font(if selected {
+                k.ty.small_medium
+            } else {
+                k.ty.small
+            })
+            .color(if selected {
+                k.c.text_accent
+            } else {
+                k.c.text_muted
+            })
+            .single_line()
+            .a11y_hidden();
+        if !selected {
+            word = word.group_color(k.c.text_base);
+        }
+        let mut pill = row()
+            .key(format!("segment{i}"))
+            .role("radio")
+            .checked(selected)
+            .focusable(true)
+            .focus_selected(selected)
+            .label(a11y_label)
+            .position_in_set(i + 1, n_total)
+            .h(28.0)
+            .px(10.0)
+            .gap(6.0)
+            .center_y()
+            .radius(k.radius.lg)
+            .cursor(rune::Cursor::Pointer)
+            .child(word)
+            .on_press(move |s: &mut UiState| {
+                s.tasks_view.filter = Filter::ALL[i];
+                s.tasks_view.arm_cancel = None;
+                s.tasks_view.arm_clean_wt = None;
+            });
+        if count > 0 && f != Filter::All {
+            pill = pill.child(
+                el().h(16.0)
+                    .px(5.0)
+                    .radius(k.radius.sm)
+                    .center()
+                    .fill(if selected {
+                        k.c.bg_accent.alpha(0.16)
+                    } else {
+                        k.c.text_base.alpha(0.08)
+                    })
+                    .a11y_hidden()
+                    .child(
+                        text(count.to_string())
+                            .font(k.ty.caption())
+                            .color(if selected {
+                                k.c.text_accent
+                            } else {
+                                k.c.text_faint
+                            }),
+                    ),
+            );
+        }
+        if selected {
+            pill = pill
+                .fill(k.c.bg_accent.alpha(0.14))
+                .border(1.0, k.c.bg_accent.alpha(0.32));
+        } else {
+            pill = k
+                .interactive(pill)
+                .fill(k.c.layer_01.alpha(0.48))
+                .border(1.0, k.c.border_weak.alpha(0.45));
+        }
+        track = track.child(pill);
+    }
+    track
+}
+
 fn filters(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     let language = s.cfg.general.language;
     let v = &s.tasks_view;
-    let labels: Vec<String> = Filter::ALL
-        .iter()
-        .map(|f| {
-            let n = s.tasks.iter().filter(|t| f.keeps(&t.state)).count();
-            if *f == Filter::All || n == 0 {
-                f.word(language).to_string()
-            } else {
-                format!("{} {n}", f.word(language))
-            }
-        })
-        .collect();
-    let at = Filter::ALL.iter().position(|f| *f == v.filter);
     let mut bar = row()
         .key("tasks-filters")
         .w_full()
@@ -579,19 +662,7 @@ fn filters(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         .gap(12.0)
         .center_y()
         .flex_wrap()
-        .child(super::settings::segmented(
-            k,
-            "tasks-state",
-            tr_ref(language, "State"),
-            &labels,
-            at,
-            false,
-            |s: &mut UiState, i| {
-                s.tasks_view.filter = Filter::ALL[i];
-                s.tasks_view.arm_cancel = None;
-                s.tasks_view.arm_clean_wt = None;
-            },
-        ));
+        .child(state_pills(s, k));
     let mut machines: Vec<String> = s.tasks.iter().filter_map(|t| t.machine.clone()).collect();
     for comp in s.all_computers() {
         if comp.server_id != "local" && comp.server_id != "self" && comp.server_id != "all" {
@@ -602,6 +673,7 @@ fn filters(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     machines.dedup();
     if !machines.is_empty() {
         let open = s.menu == Some(super::OpenMenu::TasksComputerPicker);
+        let filtered_machine = v.machine.is_some();
         let (icon_glyph, display_name) = match &v.machine {
             None => (
                 &super::parts::glyphs::NETWORK,
@@ -614,24 +686,24 @@ fn filters(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             Some(Some(m)) => (&super::parts::glyphs::COMPUTER, m.clone()),
         };
 
-        let [c0, c1, _] = crate::theme::look::highlight_colors_for(k, k.dark);
+        let active = open || filtered_machine;
+        let ink = if active {
+            k.c.text_accent
+        } else {
+            k.c.text_base
+        };
         let mut trigger = rune::row()
             .key("tasks-computer-picker-trigger")
-            .h(32.0)
+            .h(28.0)
             .px(10.0)
             .gap(8.0)
             .center_y()
-            .radius(k.radius.md)
-            .border(0.0, c0.alpha(0.0))
+            .radius(k.radius.lg)
             .cursor(rune::Cursor::Pointer)
             .role("button")
             .label(tr_ref(language, "Filter by computer"))
-            .child(rune::icon(icon_glyph, 14.0).color(k.c.text_base))
-            .child(
-                rune::text(display_name)
-                    .font(k.ty.ui_medium)
-                    .color(k.c.text_base),
-            )
+            .child(rune::icon(icon_glyph, 14.0).color(ink))
+            .child(rune::text(display_name).font(k.ty.small_medium).color(ink))
             .child(super::art::directional_arrow(
                 s,
                 k,
@@ -641,19 +713,25 @@ fn filters(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                 } else {
                     std::f32::consts::FRAC_PI_2
                 },
-                k.c.icon_muted,
+                if active {
+                    k.c.text_accent
+                } else {
+                    k.c.icon_muted
+                },
             ))
             .on_press(|s: &mut UiState| {
                 let open = s.menu == Some(super::OpenMenu::TasksComputerPicker);
                 s.menu = (!open).then_some(super::OpenMenu::TasksComputerPicker);
             });
-        if open {
-            trigger = trigger.linear_gradient(
-                std::f32::consts::FRAC_PI_2,
-                [(0.0, c0.alpha(0.18)), (1.0, c1.alpha(0.12))],
-            );
+        if active {
+            trigger = trigger
+                .fill(k.c.bg_accent.alpha(0.14))
+                .border(1.0, k.c.bg_accent.alpha(0.32));
         } else {
-            trigger = trigger.fill(k.c.layer_01.alpha(0.55));
+            trigger = k
+                .interactive(trigger)
+                .fill(k.c.layer_01.alpha(0.48))
+                .border(1.0, k.c.border_weak.alpha(0.45));
         }
 
         let mut menu = Menu::new("tasks-computer-picker-menu")
@@ -977,7 +1055,12 @@ fn foot(s: &UiState, k: &Kit, wide: bool) -> El {
 /// Both panes' feet: the hints under the table, the actions under the detail.
 const FOOT_H: f32 = 52.0;
 
-fn section(k: &Kit, key: &str, title: &str, body: El) -> El {
+fn section(s: &UiState, k: &Kit, key: &str, title: &str, body: El) -> El {
+    let card = s
+        .look()
+        .row_card(k, col().w_full().child(body), k.radius.md)
+        .px(12.0)
+        .py(10.0);
     col()
         .key(key.to_string())
         .w_full()
@@ -987,7 +1070,7 @@ fn section(k: &Kit, key: &str, title: &str, body: El) -> El {
                 .font(k.ty.small_medium)
                 .color(k.c.text_faint),
         )
-        .child(body)
+        .child(card)
 }
 
 fn fact(k: &Kit, label: &str, value: String) -> El {
@@ -1057,26 +1140,26 @@ fn detail(s: &UiState, k: &Kit, t: &TaskRow, w: f32) -> El {
                         .w_full(),
                 ),
         );
-    let mut facts = col().key("task-facts").w_full().gap(4.0);
+    let mut fact_rows = Vec::new();
     let where_ = place(s, t);
     if !where_.is_empty() {
-        facts = facts.child(fact(k, tr_ref(language, "Runs on"), where_));
+        fact_rows.push(fact(k, tr_ref(language, "Runs on"), where_));
     }
     if let Some(cwd) = t.cwd.as_ref().filter(|c| !c.is_empty()) {
-        facts = facts.child(fact(k, tr_ref(language, "Folder"), cwd.clone()));
+        fact_rows.push(fact(k, tr_ref(language, "Folder"), cwd.clone()));
     }
     if let Some(branch) = t.worktree_branch.as_ref().filter(|b| !b.is_empty()) {
-        facts = facts.child(fact(k, tr_ref(language, "Worktree"), branch.clone()));
+        fact_rows.push(fact(k, tr_ref(language, "Worktree"), branch.clone()));
     }
     if t.started_ms > 0 {
-        facts = facts.child(fact(
+        fact_rows.push(fact(
             k,
             tr_ref(language, "Started"),
             super::ago(t.started_ms, now, language),
         ));
     }
     if t.updated_ms > 0 {
-        facts = facts.child(fact(
+        fact_rows.push(fact(
             k,
             tr_ref(language, "Updated"),
             super::ago(t.updated_ms, now, language),
@@ -1084,14 +1167,31 @@ fn detail(s: &UiState, k: &Kit, t: &TaskRow, w: f32) -> El {
     }
     let ran = duration(t, now, language);
     if !ran.is_empty() {
-        facts = facts.child(fact(k, tr_ref(language, "Duration"), ran));
+        fact_rows.push(fact(k, tr_ref(language, "Duration"), ran));
     }
     if let Some(code) = t.exit_code {
-        facts = facts.child(fact(k, tr_ref(language, "Exit code"), code.to_string()));
+        fact_rows.push(fact(k, tr_ref(language, "Exit code"), code.to_string()));
     }
+    let facts = if fact_rows.is_empty() {
+        col().key("task-facts").w_full()
+    } else {
+        s.look()
+            .row_card(
+                k,
+                col()
+                    .key("task-facts")
+                    .w_full()
+                    .gap(6.0)
+                    .children(fact_rows),
+                k.radius.md,
+            )
+            .px(12.0)
+            .py(10.0)
+    };
     body = body.child(facts);
     if !t.goal.trim().is_empty() && t.goal.trim() != t.title.trim() {
         body = body.child(section(
+            s,
             k,
             "task-goal-text",
             if t.kind == "command" {
@@ -1113,6 +1213,7 @@ fn detail(s: &UiState, k: &Kit, t: &TaskRow, w: f32) -> El {
     }
     if let Some(now_doing) = t.progress.as_ref().filter(|p| !p.is_empty()) {
         body = body.child(section(
+            s,
             k,
             "task-progress",
             tr_ref(language, "Now"),
@@ -1125,6 +1226,7 @@ fn detail(s: &UiState, k: &Kit, t: &TaskRow, w: f32) -> El {
     }
     if let Some(summary) = t.summary.as_ref().filter(|p| !p.is_empty()) {
         body = body.child(section(
+            s,
             k,
             "task-summary",
             tr_ref(language, "Summary"),
@@ -1217,7 +1319,7 @@ fn children(s: &UiState, k: &Kit, t: &TaskRow) -> El {
             .on_press(move |s: &mut UiState| select(s, id.clone())),
         );
     }
-    section(k, "task-subtasks", tr_ref(language, "Sub-tasks"), list)
+    section(s, k, "task-subtasks", tr_ref(language, "Sub-tasks"), list)
 }
 
 /// The latest state changes, newest first, as a thin timeline.
@@ -1253,7 +1355,7 @@ fn history(s: &UiState, k: &Kit, steps: &[TaskStep], now: u64) -> El {
                 ),
         );
     }
-    section(k, "task-timeline", tr_ref(language, "Timeline"), list)
+    section(s, k, "task-timeline", tr_ref(language, "Timeline"), list)
 }
 
 fn actions(s: &UiState, k: &Kit, t: &TaskRow) -> El {
@@ -1413,10 +1515,11 @@ fn actions(s: &UiState, k: &Kit, t: &TaskRow) -> El {
         .child(line)
 }
 
-/// No tasks at all: a calm line, or why the list could not be read.
+/// No tasks at all: a sculpted hero over a calm line, or why the list could not be read.
 fn empty(s: &UiState, k: &Kit) -> El {
     let language = s.cfg.general.language;
-    let (title, detail) = if s.tasks_view.error.is_some() {
+    let is_error = s.tasks_view.error.is_some();
+    let (title, detail) = if is_error {
         (
             tr_ref(language, "Tasks are unavailable"),
             tr_ref(
@@ -1433,20 +1536,41 @@ fn empty(s: &UiState, k: &Kit) -> El {
             ),
         )
     };
-    col()
-        .key("tasks-empty")
-        .w_full()
-        .h_full()
-        .center()
-        .gap(8.0)
-        .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
-        .child(
-            text(detail)
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .wrap()
-                .max_w(420.0),
-        )
+    let tint = if is_error {
+        k.c.danger.icon
+    } else {
+        k.c.text_accent
+    };
+    s.look().arrive(
+        col()
+            .key("tasks-empty")
+            .w_full()
+            .h_full()
+            .center()
+            .px(24.0)
+            .gap(10.0)
+            .child(super::art::empty_hero(
+                s,
+                k,
+                "tasks-empty-hero",
+                &super::icons::TASK,
+                tint,
+            ))
+            .child(
+                col()
+                    .center()
+                    .gap(6.0)
+                    .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
+                    .child(
+                        text(detail)
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .max_w(420.0),
+                    ),
+            ),
+        0,
+    )
 }
 
 #[cfg(test)]
@@ -1596,5 +1720,68 @@ mod tests {
         // Selecting another task disarms it
         select(&mut s, "other-task".into());
         assert_eq!(s.tasks_view.arm_clean_wt, None);
+    }
+
+    #[test]
+    fn empty_and_filtered_views_render_expected_keys() {
+        let (tx, _rx) = commands::channel();
+        let mut s = UiState::new(tx);
+        s.mode = super::super::Mode::Tasks;
+
+        let mut rt = rune::Runtime::new(
+            s,
+            |s: &UiState, _| {
+                let k = Kit::neutral(s.dark);
+                let mut layer = Vec::new();
+                view(s, &k, &mut layer)
+            },
+            (1100.0, 760.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let keys: Vec<_> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+        assert!(keys.iter().any(|k| k == "tasks"), "got {keys:?}");
+        assert!(keys.iter().any(|k| k == "tasks-empty"), "got {keys:?}");
+        assert!(keys.iter().any(|k| k == "tasks-empty-hero"), "got {keys:?}");
+
+        // Error state while empty also renders cleanly with danger hero tint.
+        rt.state.tasks_view.error = Some("offline".into());
+        rt.invalidate();
+        rt.frame(0.016);
+        let keys: Vec<_> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+        assert!(keys.iter().any(|k| k == "tasks-error"), "got {keys:?}");
+        assert!(keys.iter().any(|k| k == "tasks-empty-hero"), "got {keys:?}");
+
+        // Populated task list renders filter pills and card-framed detail sections.
+        rt.state.tasks_view.error = None;
+        rt.state.tasks.push(TaskRow {
+            id: "t1".into(),
+            state: "working".into(),
+            kind: "delegation".into(),
+            title: "Audit rendering".into(),
+            goal: "Audit all page empty states".into(),
+            progress: Some("Checking hero slots".into()),
+            summary: Some("In progress".into()),
+            cwd: Some("/tmp/project".into()),
+            ..TaskRow::default()
+        });
+        rt.invalidate();
+        rt.frame(0.032);
+        let keys: Vec<_> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+        for expected in [
+            "tasks-filters",
+            "tasks-state",
+            "segment0",
+            "segment1",
+            "task-facts",
+            "task-goal-text",
+            "task-progress",
+            "task-summary",
+        ] {
+            assert!(
+                keys.iter().any(|k| k == expected),
+                "missing {expected} in {keys:?}"
+            );
+        }
     }
 }

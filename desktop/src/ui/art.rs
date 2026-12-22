@@ -364,6 +364,75 @@ pub fn direction_button(
     rune_kit::Button::new(label).label_with(move |_, _| arrow)
 }
 
+/// Shared theme-aware empty-state hero stage.
+///
+/// Renders the active theme's `"empty.artwork"` slot fitted inside `116 × 116`
+/// over a soft radial backlight when transparency is permitted, or falls back
+/// to a sculpted frosted-glass and still liquid-metal emblem stage.
+pub fn empty_hero(
+    s: &super::UiState,
+    k: &rune_kit::Kit,
+    key: &str,
+    fallback: &'static rune::Icon,
+    tint: rune::Color,
+) -> rune::El {
+    let look = s.look();
+    if !s.cfg.appearance.reduced_transparency {
+        if let (Some(images), Some(art)) =
+            (s.images.as_ref(), apply::art("empty.artwork", s.scheme()))
+        {
+            if art.size[0] > 0.0 && art.size[1] > 0.0 {
+                let (pic, [dw, dh]) = contained(images, &art, 116.0, 116.0);
+                return el()
+                    .key(key.to_string())
+                    .size(148.0, 136.0)
+                    .center()
+                    .a11y_hidden()
+                    .child(look.light(&format!("{key}-glow"), [0.5, 0.52], [68.0, 58.0], tint))
+                    .child(
+                        pic.key(format!("{key}-art"))
+                            .clip_fade(dw * 0.08, dh * 0.06, dw * 0.08, dh * 0.10)
+                            .opacity(art.look.opacity),
+                    );
+            }
+        }
+    }
+
+    let mut badge = look
+        .panel(
+            k,
+            el().key(format!("{key}-badge")).size(60.0, 60.0).center(),
+            k.radius.xl,
+        )
+        .border(1.0, tint.alpha(if look.dark { 0.34 } else { 0.24 }))
+        .box_shadow(rune::Shadow {
+            x: 0.0,
+            y: 8.0,
+            blur: 24.0,
+            spread: -6.0,
+            color: k.c.black.alpha(if look.dark { 0.40 } else { 0.10 }),
+            inset: false,
+        });
+    if s.fx_on() {
+        badge = badge.child(
+            super::fx::metal(&format!("{key}-metal"), 60.0, k.radius.xl, tint, 0.0)
+                .opacity(if look.dark { 0.22 } else { 0.14 })
+                .absolute(0.0, 0.0),
+        );
+    }
+    badge = badge.child(rune::icon(fallback, 26.0).color(tint));
+
+    let mut stage = el()
+        .key(key.to_string())
+        .size(96.0, 88.0)
+        .center()
+        .a11y_hidden();
+    if look.glass {
+        stage = stage.child(look.light(&format!("{key}-glow"), [0.5, 0.5], [46.0, 42.0], tint));
+    }
+    stage.child(badge)
+}
+
 #[cfg(test)]
 pub(crate) fn with_test_theme<R>(f: impl FnOnce() -> R) -> R {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -481,6 +550,81 @@ mod tests {
                 keys.iter().any(|k| k == "glyph-chrome.conversation"),
                 "expected explicit glyph-chrome.conversation, got {keys:?}"
             );
+        });
+    }
+
+    #[test]
+    fn empty_hero_renders_theme_artwork_fallback_badge_and_respects_reduced_transparency() {
+        with_test_theme(|| {
+            let pack = crate::theme::store::builtin(crate::theme::DEFAULT_THEME_ID).unwrap();
+            let render_keys = |reduced_transparency: bool| -> Vec<String> {
+                let (tx, _rx) = crate::model::commands::channel();
+                let mut s = crate::ui::UiState::new(tx);
+                s.images = Some(ImageCache::new(Arc::new(|| {})));
+                s.cfg.appearance.reduced_transparency = reduced_transparency;
+                let mut rt = rune::Runtime::new(
+                    s,
+                    |s: &crate::ui::UiState, _| {
+                        let k = rune_kit::Kit::neutral(s.dark);
+                        empty_hero(s, &k, "hero", &crate::ui::icons::INBOX, k.c.text_accent)
+                    },
+                    (240.0, 200.0),
+                    rune::Env::new(true, 1.0),
+                );
+                rt.frame(0.0);
+                rt.elements().into_iter().filter_map(|e| e.key).collect()
+            };
+
+            // 1. Theme without `empty.artwork` renders the sculpted glass + metal badge.
+            apply::activate(apply::AppliedTheme {
+                manifest: Arc::new(pack.manifest.clone()),
+                scheme: crate::config::Scheme::Dark,
+                images: BTreeMap::new(),
+                sizes: BTreeMap::new(),
+                glyphs: BTreeMap::new(),
+                requested: Instant::now(),
+            })
+            .unwrap();
+
+            let keys = render_keys(false);
+            assert!(keys.iter().any(|k| k == "hero"), "got {keys:?}");
+            assert!(keys.iter().any(|k| k == "hero-badge"), "got {keys:?}");
+            assert!(keys.iter().any(|k| k == "hero-glow"), "got {keys:?}");
+            assert!(!keys.iter().any(|k| k == "hero-art"), "got {keys:?}");
+
+            // 2. Theme supplying `empty.artwork` renders `hero-art` and `hero-glow`.
+            let mut manifest = pack.manifest.clone();
+            let slot: crate::theme::pack::Slot =
+                serde_json::from_value(serde_json::json!({ "asset": "empty-pic" })).unwrap();
+            manifest
+                .decoration
+                .insert("empty.artwork".into(), Some(slot));
+            let mut images = BTreeMap::new();
+            images.insert("empty-pic".into(), crate::branding::app_mark_png());
+            let mut sizes = BTreeMap::new();
+            sizes.insert("empty-pic".into(), [128, 128]);
+            apply::activate(apply::AppliedTheme {
+                manifest: Arc::new(manifest),
+                scheme: crate::config::Scheme::Dark,
+                images,
+                sizes,
+                glyphs: BTreeMap::new(),
+                requested: Instant::now(),
+            })
+            .unwrap();
+
+            let keys = render_keys(false);
+            assert!(keys.iter().any(|k| k == "hero-art"), "got {keys:?}");
+            assert!(keys.iter().any(|k| k == "hero-glow"), "got {keys:?}");
+            assert!(!keys.iter().any(|k| k == "hero-badge"), "got {keys:?}");
+
+            // 3. `reduced_transparency = true` suppresses `empty.artwork` and glow,
+            //    falling back to the solid badge.
+            let keys = render_keys(true);
+            assert!(keys.iter().any(|k| k == "hero-badge"), "got {keys:?}");
+            assert!(!keys.iter().any(|k| k == "hero-art"), "got {keys:?}");
+            assert!(!keys.iter().any(|k| k == "hero-glow"), "got {keys:?}");
+            assert!(!keys.iter().any(|k| k == "hero-metal"), "got {keys:?}");
         });
     }
 }
