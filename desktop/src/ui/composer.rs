@@ -869,7 +869,11 @@ fn mention_agents(
                 }
             }
             if let Some(Some(limits)) = s.account_limits.get(&a.id) {
-                if limits.get("status").and_then(serde_json::Value::as_str) == Some("unavailable") {
+                if limits.get("status").and_then(serde_json::Value::as_str) == Some("unavailable")
+                    && limits.get("reason").and_then(serde_json::Value::as_str)
+                        == Some("not_authenticated")
+                    && !matches!(a.id.as_str(), "opencode" | "pi")
+                {
                     return false;
                 }
             }

@@ -574,9 +574,25 @@ fn build_pool_tier_rows(
 
     for (idx, item) in entries.iter().enumerate() {
         let agent_name = s.agent_name(&item.agent);
-        let matched_cand = latest_candidates
-            .iter()
-            .find(|c| c.agent.eq_ignore_ascii_case(&item.agent));
+        let item_model_key = item.model.as_ref().map(|m| {
+            if m.provider_id.trim().is_empty() || m.model_id.contains('/') {
+                m.model_id.trim().to_ascii_lowercase()
+            } else {
+                format!("{}/{}", m.provider_id.trim(), m.model_id.trim()).to_ascii_lowercase()
+            }
+        });
+        let matched_cand = latest_candidates.iter().find(|c| {
+            if !c.agent.eq_ignore_ascii_case(&item.agent) {
+                return false;
+            }
+            let cand_model_key = c
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_ascii_lowercase);
+            cand_model_key == item_model_key
+        });
         let live_health = matched_cand.map(|c| c.health.as_str());
         let local_exhausted = item
             .machine

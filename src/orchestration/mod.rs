@@ -407,8 +407,10 @@ fn bare_model_name(model: &str) -> &str {
         .trim()
 }
 
-fn pi_bucket_provider(id: &str) -> Option<&'static str> {
-    if id == "pi-deepseek" || id.starts_with("pi-deepseek-") {
+fn provider_scoped_bucket(id: &str) -> Option<&'static str> {
+    if id == "opencode-go" {
+        Some("opencode-go")
+    } else if id == "pi-deepseek" || id.starts_with("pi-deepseek-") {
         Some("deepseek")
     } else if id == "pi-openrouter" {
         Some("openrouter")
@@ -551,6 +553,74 @@ pub fn account_limits_min_remaining_pct(
     if limits.status != "available" {
         return None;
     }
+    let all_provider_scoped = !limits.limits.is_empty()
+        && limits
+            .limits
+            .iter()
+            .all(|l| provider_scoped_bucket(&l.id).is_some());
+    let target_provider = target_model
+        .and_then(|m| m.split_once('/'))
+        .map(|(p, _)| p.trim())
+        .filter(|p| !p.is_empty());
+    if all_provider_scoped {
+        let mut bucket_pcts = Vec::new();
+        for limit in &limits.limits {
+            if let Some(provider) = target_provider {
+                if !provider_scoped_bucket(&limit.id)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(provider))
+                {
+                    continue;
+                }
+            }
+            let mut bucket_min: Option<f64> = None;
+            let mut observe_bucket = |pct: f64| {
+                let clamped = pct.clamp(0.0, 100.0);
+                bucket_min = Some(match bucket_min {
+                    Some(cur) => cur.min(clamped),
+                    None => clamped,
+                });
+            };
+            if let Some(pct) = limit
+                .individual_limit
+                .as_ref()
+                .and_then(|il| il.remaining_percent)
+            {
+                observe_bucket(pct);
+            }
+            for w in &limit.windows {
+                if w.unit.eq_ignore_ascii_case("percent") {
+                    if let Some(rem) = w.remaining {
+                        observe_bucket(rem);
+                    } else if let Some(used) = w.used {
+                        observe_bucket(100.0 - used);
+                    }
+                } else if let (Some(rem), Some(cap)) = (w.remaining, w.limit) {
+                    if cap > 0.0 {
+                        observe_bucket((rem / cap) * 100.0);
+                    }
+                } else if let (Some(used), Some(cap)) = (w.used, w.limit) {
+                    if cap > 0.0 {
+                        observe_bucket(((cap - used) / cap) * 100.0);
+                    }
+                }
+            }
+            if let Some(pct) = bucket_min {
+                bucket_pcts.push(pct);
+            }
+        }
+        if bucket_pcts.is_empty() {
+            return None;
+        }
+        let pct = if target_provider.is_none() {
+            bucket_pcts.into_iter().reduce(f64::max)?
+        } else {
+            bucket_pcts.into_iter().reduce(f64::min)?
+        };
+        if target_provider.is_none() && pct <= 0.0 && limits.ordinary_usage_allowed == Some(true) {
+            return None;
+        }
+        return Some(pct);
+    }
     if limits.ordinary_usage_allowed == Some(false) {
         return Some(0.0);
     }
@@ -613,7 +683,7 @@ pub fn is_account_limits_exhausted(
         && limits
             .limits
             .iter()
-            .all(|l| pi_bucket_provider(&l.id).is_some())
+            .all(|l| provider_scoped_bucket(&l.id).is_some())
     {
         let target_provider = target_model
             .and_then(|m| m.split_once('/'))
@@ -624,7 +694,7 @@ pub fn is_account_limits_exhausted(
                 .limits
                 .iter()
                 .filter(|l| {
-                    pi_bucket_provider(&l.id).is_some_and(|p| p.eq_ignore_ascii_case(provider))
+                    provider_scoped_bucket(&l.id).is_some_and(|p| p.eq_ignore_ascii_case(provider))
                 })
                 .collect();
             if matching.is_empty() {
@@ -638,6 +708,9 @@ pub fn is_account_limits_exhausted(
                 .then(|| reasons.into_iter().next())
                 .flatten()
                 .map(|first_reason| (first_reason, false));
+        }
+        if limits.ordinary_usage_allowed == Some(true) {
+            return None;
         }
         let reasons: Vec<_> = limits
             .limits
