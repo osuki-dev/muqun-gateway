@@ -596,7 +596,7 @@ pub(crate) struct DelegateArgs {
     /// Optional name or id of a named Bot configured on this Gateway: fills agent_id, model, variant, machine, and reuses that Bot's single resident session when idle.
     #[serde(default)]
     pub bot: Option<String>,
-    /// Absolute project directory on this computer (any existing one).
+    /// Absolute project directory on this computer (any existing one; when parallel Bots need isolated checkouts, create a git worktree yourself and pass its directory here).
     #[serde(default)]
     pub cwd: Option<String>,
     /// Agent to use, e.g. "claude", "codex", "opencode" or "grok", run as an agent session. An agent this computer cannot run as a session is refused (feature_unsupported). Default: the primary agent. On a linked computer (machine) only agents that give each session its own tool credential take the goal (claude, grok, antigravity, copilot, qoder, fx); default there: the first of those it has.
@@ -638,7 +638,7 @@ pub(crate) struct DelegateArgs {
     /// What "done" means for this work, for handover and review (at most 8 KiB).
     #[serde(default)]
     pub acceptance: Option<String>,
-    /// "auto" (default), "shared" (work in the project directory) or "worktree" (not available yet; refused).
+    /// "auto" (default), "shared" (work in the project directory) or "worktree" (not available yet; create a git worktree yourself and pass its directory via cwd).
     #[serde(default)]
     pub isolation: Option<IsolationArg>,
     /// Optional cross-pool escalation control (default true, using all user-configured pools): set false only if this sub-task must wait/hold on the fast Bot pool rather than escalating to the Shepherd pool when every fast Bot is exhausted.
@@ -778,7 +778,7 @@ impl DelegateArgs {
         // Step 3 (parallel work) removes this guard.
         if !depends_on.is_empty() || isolation == Isolation::Worktree {
             return Err(invalid(
-                "depends_on and isolation \"worktree\" are not available yet; delegate without them",
+                "depends_on and isolation \"worktree\" are not available yet; delegate without them (for an isolated checkout, create a git worktree yourself and pass its directory via cwd)",
             ));
         }
         Ok(WorkSpec {
