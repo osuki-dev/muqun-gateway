@@ -471,15 +471,6 @@ pub(super) fn toggle_enabled(s: &mut UiState, slot: Slot) {
             if next_on {
                 s.orchestration.enabled_sessions.insert(asid.clone());
                 set_session_mao_override(s, &asid, true);
-                if !asid.starts_with("new-") {
-                    s.auto_approve.insert(asid.clone(), true);
-                    s.send(Command::Compose(
-                        crate::model::compose::ComposeCommand::SetAutoApprove {
-                            asid: AgentSessionId(asid),
-                            enabled: true,
-                        },
-                    ));
-                }
             } else {
                 s.orchestration.enabled_sessions.remove(&asid);
                 set_session_mao_override(s, &asid, false);

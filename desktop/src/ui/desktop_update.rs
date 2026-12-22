@@ -61,6 +61,7 @@ impl UiState {
 
     fn update_restart_safe(&self) -> bool {
         let has_local_edits = !self.staged.is_empty()
+            || !self.start_staged.is_empty()
             || self
                 .deferred_attachments
                 .values()

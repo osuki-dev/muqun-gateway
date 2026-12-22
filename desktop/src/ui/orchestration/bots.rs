@@ -480,7 +480,7 @@ fn finish_dispatch_batch_item(
     if batch.failed_bots.is_empty() {
         match batch.slot {
             crate::ui::Slot::Start => {
-                if s.start_draft.text.is_empty() && s.staged.is_empty() {
+                if s.start_draft.text.is_empty() && s.start_staged.is_empty() {
                     s.persist_draft(crate::ui::Slot::Start);
                 }
             }
@@ -536,7 +536,7 @@ fn finish_dispatch_batch_item(
                 s.start_draft.insert("\n");
                 s.start_draft.insert(&restored.text);
             }
-            merge_staged(&mut s.staged, batch.staged);
+            merge_staged(&mut s.start_staged, batch.staged);
             for (k, v) in batch.pending_image_previews {
                 s.pending_image_previews.entry(k).or_insert(v);
             }

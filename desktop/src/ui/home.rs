@@ -65,7 +65,12 @@ pub fn submit_start(s: &mut UiState) {
             }
         };
         let asid = asid.clone();
-        let staged = std::mem::take(&mut s.staged);
+        let staged = std::mem::take(&mut s.start_staged);
+        for file in &staged {
+            if let Some(id) = file.draft_token {
+                s.pending_image_previews.remove(&id);
+            }
+        }
         let attachments: Vec<_> = staged.iter().map(|file| file.path.clone()).collect();
         let token = s.token(Slot::Start);
         let busy = s.session_busy(&asid.0);
@@ -151,7 +156,7 @@ pub fn submit_start(s: &mut UiState) {
             mode: mode.clone(),
         });
     }
-    let attachments: Vec<String> = s.staged.iter().map(|f| f.path.clone()).collect();
+    let attachments: Vec<String> = s.start_staged.iter().map(|f| f.path.clone()).collect();
     let deliver = composer::deliver_of(s, Slot::Start, &prompt, !attachments.is_empty());
     let computer_ids = if matches!(&deliver, crate::model::compose::Deliver::Prompt(_)) {
         match composer::resolve_prompt_computers(s, Slot::Start, &prompt) {
@@ -216,7 +221,20 @@ pub fn submit_start(s: &mut UiState) {
         s.sessions.insert(0, pending_info);
     }
 
-    let staged_files = s.staged.clone();
+    let staged_files = if is_prompt {
+        let taken = std::mem::take(&mut s.start_staged);
+        for file in &taken {
+            if let Some(id) = file.draft_token {
+                s.pending_image_previews.remove(&id);
+            }
+        }
+        s.start_draft = composer::fresh("");
+        s.mention_file_tokens.clear();
+        s.persist_draft(Slot::Start);
+        taken
+    } else {
+        s.start_staged.clone()
+    };
     if is_prompt && (!prompt.trim().is_empty() || !staged_files.is_empty()) {
         s.echo_sent(&pending_asid, token, prompt.clone(), &staged_files, None);
     }
@@ -252,13 +270,6 @@ pub fn submit_start(s: &mut UiState) {
         .entry(pending_asid)
         .or_default()
         .earlier_exhausted = true;
-
-    if is_prompt {
-        s.start_draft = composer::fresh("");
-        s.mention_file_tokens.clear();
-        s.persist_draft(Slot::Start);
-        s.staged.clear();
-    }
 
     if !gateway_mao {
         s.send(Command::Compose(ComposeCommand::Submit {

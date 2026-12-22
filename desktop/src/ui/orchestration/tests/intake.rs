@@ -933,6 +933,59 @@ fn a_switch_change_from_another_device_applies() {
     assert_eq!(submits(&commands).len(), 1);
 }
 
+#[test]
+fn toggling_shepherd_pill_in_session_composer_only_writes_session_switch() {
+    let (mut s, mut rx) = shepherd_session("idle");
+    s.orchestration.enabled_sessions.insert("s1".into());
+    report(&mut s, "local", &[INTAKE, SWITCH]);
+    sent(&mut rx);
+
+    // Click 1: disable Shepherd on the active session.
+    toggle_enabled(&mut s, Slot::Session);
+    assert!(!is_session_mao_enabled(&s, "s1"));
+    let off_cmds = sent(&mut rx);
+    assert!(
+        !off_cmds
+            .iter()
+            .any(|cmd| matches!(cmd, Command::Compose(_))),
+        "disabling Shepherd must not emit legacy compose commands: {off_cmds:?}"
+    );
+    let off_switches = switch_calls(&off_cmds);
+    let [(off_ticket, CallMethod::Put, off_asid, Some(off_body))] = off_switches.as_slice() else {
+        panic!("expected PUT sessions/s1");
+    };
+    assert_eq!(off_asid, "s1");
+    assert_eq!(off_body, &serde_json::json!({"enabled": false}));
+    on_gateway_orchestration(
+        &mut s,
+        "local",
+        *off_ticket,
+        Ok(serde_json::json!({"asid": "s1", "enabled": false})),
+    );
+
+    // Click 2: re-enable Shepherd on the active session (previously hit HTTP 404 on /auto-approve).
+    toggle_enabled(&mut s, Slot::Session);
+    assert!(is_session_mao_enabled(&s, "s1"));
+    let on_cmds = sent(&mut rx);
+    assert!(
+        !on_cmds.iter().any(|cmd| matches!(cmd, Command::Compose(_))),
+        "enabling Shepherd must not call removed /auto-approve compose route: {on_cmds:?}"
+    );
+    let on_switches = switch_calls(&on_cmds);
+    let [(on_ticket, CallMethod::Put, on_asid, Some(on_body))] = on_switches.as_slice() else {
+        panic!("expected PUT sessions/s1");
+    };
+    assert_eq!(on_asid, "s1");
+    assert_eq!(on_body, &serde_json::json!({"enabled": true}));
+    on_gateway_orchestration(
+        &mut s,
+        "local",
+        *on_ticket,
+        Ok(serde_json::json!({"asid": "s1", "enabled": true})),
+    );
+    assert!(s.error.is_none());
+}
+
 // Send stays disabled while `pending_submit` is set: every answer the gateway
 // gives a message it routes must clear the marker of that message.
 

@@ -740,13 +740,6 @@ impl RemoteHub {
     }
 }
 
-/// `data.enabled` of an auto-approve answer; `null` (no session control) is off.
-fn enabled_of(json: &Value) -> bool {
-    json.pointer("/data/enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-}
-
 fn decode<T: DeserializeOwned>(value: Value) -> Result<T, HubError> {
     serde_json::from_value(value).map_err(|err| {
         HubError::Agent(AgentError::Protocol(format!(
@@ -808,10 +801,12 @@ fn map_error(status: u16, body: &Value, asid: &str, raw: &str) -> HubError {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| {
-            format!(
-                "HTTP {status}: {}",
-                raw.chars().take(200).collect::<String>()
-            )
+            let excerpt: String = raw.trim().chars().take(200).collect();
+            if excerpt.is_empty() {
+                format!("HTTP {status}")
+            } else {
+                format!("HTTP {status}: {excerpt}")
+            }
         });
     match (status, code) {
         (_, Some("coordinator_unavailable")) => HubError::Agent(AgentError::NotAvailable(message)),
@@ -2058,34 +2053,6 @@ impl SessionHub for RemoteHub {
                 )
                 .await,
             )
-        })
-    }
-
-    fn auto_approve<'a>(&'a self, asid: &'a AgentSessionId) -> HubFuture<'a, bool> {
-        Box::pin(async move {
-            let json = self
-                .session_call(Method::GET, asid, &["auto-approve"], &[], None)
-                .await?;
-            Ok(enabled_of(&json))
-        })
-    }
-
-    fn set_auto_approve<'a>(
-        &'a self,
-        asid: &'a AgentSessionId,
-        enabled: bool,
-    ) -> HubFuture<'a, bool> {
-        Box::pin(async move {
-            let json = self
-                .session_call(
-                    Method::POST,
-                    asid,
-                    &["auto-approve"],
-                    &[],
-                    Some(json!({"enabled": enabled})),
-                )
-                .await?;
-            Ok(enabled_of(&json))
         })
     }
 
@@ -5145,29 +5112,6 @@ mod tests {
         })
         .await
         .expect("the original subscription follows the new computer");
-    }
-
-    #[test]
-    fn auto_approve_answers_read_as_on_or_off() {
-        for (body, want) in [
-            (
-                r#"{"data":{"enabled":true,"native":"bypassPermissions"}}"#,
-                true,
-            ),
-            (
-                r#"{"data":{"enabled":false,"native":"bypassPermissions"}}"#,
-                false,
-            ),
-            // An agent without a session control answers null: off.
-            (r#"{"data":{"enabled":null,"native":null}}"#, false),
-            (r#"{}"#, false),
-        ] {
-            assert_eq!(
-                enabled_of(&serde_json::from_str(body).unwrap()),
-                want,
-                "{body}"
-            );
-        }
     }
 
     #[test]

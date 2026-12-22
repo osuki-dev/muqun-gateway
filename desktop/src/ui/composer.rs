@@ -211,14 +211,13 @@ pub(super) fn sync_composer_images(
     slot: Slot,
     inserted_token: Option<u64>,
 ) -> usize {
-    let unpilled_images = s
-        .staged
+    let unpilled_images = staged_of(s, slot)
         .iter()
         .filter(|f| f.image && f.draft_token.is_none())
         .count();
     let assigned = renumber_image_pills(draft_of_mut(s, slot), unpilled_images, inserted_token);
     let draft_snapshot = draft_of(s, slot).clone();
-    sync_staged_image_order(&draft_snapshot, &mut s.staged);
+    sync_staged_image_order(&draft_snapshot, staged_of_mut(s, slot));
     assigned
 }
 
@@ -253,10 +252,10 @@ pub fn insert_staged_image_pill(s: &mut UiState, token: u64) -> usize {
 
 pub fn stage_png(s: &mut UiState, png: Vec<u8>) {
     let id = s.next_token;
-    let computer = if s.mode == super::Mode::Session {
-        s.active_session_computer()
+    let (computer, target) = if s.mode == super::Mode::Session {
+        (s.active_session_computer(), s.selected.clone())
     } else {
-        s.current_computer().to_owned()
+        (s.current_computer().to_owned(), None)
     };
     if !cfg!(test) {
         let preview = std::env::temp_dir().join(format!(
@@ -267,6 +266,8 @@ pub fn stage_png(s: &mut UiState, png: Vec<u8>) {
             s.pending_image_previews.insert(id, preview);
         }
     }
+    s.pending_file_targets
+        .insert(id, (computer.clone(), target));
     s.pending_image_uploads.insert(id);
     s.next_token += 1;
     s.send(Command::Compose(ComposeCommand::Stage {
@@ -350,13 +351,30 @@ fn draft_of(s: &UiState, slot: Slot) -> &TextEdit {
     }
 }
 
+pub(super) fn staged_of(s: &UiState, slot: Slot) -> &[crate::model::compose::StagedFile] {
+    match slot {
+        Slot::Session => &s.staged,
+        Slot::Start => &s.start_staged,
+    }
+}
+
+pub(super) fn staged_of_mut(
+    s: &mut UiState,
+    slot: Slot,
+) -> &mut Vec<crate::model::compose::StagedFile> {
+    match slot {
+        Slot::Session => &mut s.staged,
+        Slot::Start => &mut s.start_staged,
+    }
+}
+
 pub(super) fn ready_to_send(s: &UiState, slot: Slot) -> bool {
     let draft = draft_of(s, slot);
     let (active_comp, target) = match slot {
         Slot::Start => (s.current_computer().to_owned(), None),
         Slot::Session => (s.active_session_computer(), s.selected.as_ref()),
     };
-    (!draft.text.trim().is_empty() || !s.staged.is_empty())
+    (!draft.text.trim().is_empty() || !staged_of(s, slot).is_empty())
         && !draft.pills().any(|(_, id)| {
             id.strip_prefix("image:")
                 .and_then(|id| id.parse().ok())
@@ -730,7 +748,11 @@ fn send_session(s: &mut UiState, queue: bool) {
     // one is its inbox item in the queue strip, as before.
     if let Deliver::Prompt(words) = &deliver {
         let staged = std::mem::take(&mut s.staged);
-        s.pending_image_previews.clear();
+        for file in &staged {
+            if let Some(id) = file.draft_token {
+                s.pending_image_previews.remove(&id);
+            }
+        }
         s.echo_sent(&asid, token, words.clone(), &staged, delivery);
         s.draft = fresh("");
         s.mention_file_tokens.clear();
@@ -961,7 +983,7 @@ pub(super) fn send_bot_messages(
         );
         return;
     }
-    let attachments: Vec<String> = s.staged.iter().map(|f| f.path.clone()).collect();
+    let attachments: Vec<String> = staged_of(s, slot).iter().map(|f| f.path.clone()).collect();
     let raw_clean_text = text.clone();
     let wire_text = if text.trim().is_empty() && attachments.is_empty() {
         "Continue working from the previous session context.".to_owned()
@@ -995,8 +1017,15 @@ pub(super) fn send_bot_messages(
     } else {
         std::mem::replace(&mut s.draft, fresh(""))
     };
-    let staged = std::mem::take(&mut s.staged);
-    let pending_image_previews = std::mem::take(&mut s.pending_image_previews);
+    let staged = std::mem::take(staged_of_mut(s, slot));
+    let mut pending_image_previews = std::collections::HashMap::new();
+    for file in &staged {
+        if let Some(id) = file.draft_token {
+            if let Some(path) = s.pending_image_previews.remove(&id) {
+                pending_image_previews.insert(id, path);
+            }
+        }
+    }
     let mention_file_tokens = std::mem::take(&mut s.mention_file_tokens);
     let batch_id = super::orchestration::bots::begin_dispatch_batch(
         s,
@@ -1284,12 +1313,18 @@ pub(super) fn on_draft_change(s: &mut UiState, slot: Slot) {
         .pills()
         .map(|(_, id)| id.to_owned())
         .collect();
-    s.staged.retain(|file| {
+    staged_of_mut(s, slot).retain(|file| {
         file.draft_token
             .is_none_or(|id| live.contains(&format!("image:{id}")))
     });
-    s.pending_image_previews
-        .retain(|id, _| live.contains(&format!("image:{id}")));
+    let draft_ref = &s.draft;
+    let start_ref = &s.start_draft;
+    let tiles_ref = &s.tiles;
+    s.pending_image_previews.retain(|&id, _| {
+        has_image_pill(draft_ref, id)
+            || has_image_pill(start_ref, id)
+            || tiles_ref.iter().any(|t| has_image_pill(&t.slot.draft, id))
+    });
     sync_composer_images(s, slot, None);
     if draft_of(s, slot).text.is_empty() {
         s.mention_file_tokens.clear();
@@ -1724,13 +1759,13 @@ fn staged_chip(
             if let Some(tile_idx) = parked {
                 s.focus_tile(tile_idx);
             }
-            if i < s.staged.len() {
-                let file = s.staged.remove(i);
-                let slot = if s.mode == super::Mode::Session {
-                    Slot::Session
-                } else {
-                    Slot::Start
-                };
+            let slot = if parked.is_some() || s.mode == super::Mode::Session {
+                Slot::Session
+            } else {
+                Slot::Start
+            };
+            if i < staged_of(s, slot).len() {
+                let file = staged_of_mut(s, slot).remove(i);
                 if let Some(id) = file.draft_token {
                     s.pending_image_previews.remove(&id);
                     remove_image_pill(draft_of_mut(s, slot), id);
@@ -1987,12 +2022,12 @@ pub(super) fn chips(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
                 .draft_token
                 .is_some_and(|id| has_image_pill(&s.start_draft, id))
         };
-        if !s.staged.iter().any(visible) {
+        if !s.start_staged.iter().any(visible) {
             return None;
         }
         let mut files = row().w_full().gap(6.0).flex_wrap();
         let mut img_idx = 0_usize;
-        for (i, file) in s.staged.iter().enumerate() {
+        for (i, file) in s.start_staged.iter().enumerate() {
             let num = file.image.then(|| {
                 img_idx += 1;
                 img_idx
@@ -4332,7 +4367,7 @@ fn draft_inline_images_sized(
         Slot::Start => s.current_computer().to_owned(),
         Slot::Session => s.active_session_computer(),
     };
-    draft_inline_images_for(s, draft, &s.staged, &comp, compact)
+    draft_inline_images_for(s, draft, staged_of(s, slot), &comp, compact)
 }
 
 pub(super) fn parked_inline_images(
@@ -5039,12 +5074,19 @@ mod tests {
         s.mode = Mode::Session;
         assert!(chips(&s, &k, &mut layer).is_some());
 
-        // In Home mode, chips NEVER displays queued/steered items from background sessions
+        // In Home mode, chips NEVER displays queued/steered items or staged files from background sessions
+        s.staged.push(StagedFile {
+            draft_token: None,
+            path: "/path/to/session-file.txt".into(),
+            name: "session-file.txt".into(),
+            size: 12,
+            image: false,
+        });
         s.mode = Mode::Home;
         assert!(chips(&s, &k, &mut layer).is_none());
 
-        // Adding staged files in Home mode displays only those staged files
-        s.staged.push(StagedFile {
+        // Adding staged files on Home (`start_staged`) displays only Home's staged files
+        s.start_staged.push(StagedFile {
             draft_token: None,
             path: "/path/to/file.txt".into(),
             name: "file.txt".into(),
@@ -6721,23 +6763,24 @@ mod tests {
 
 /// Deliver completed uploads only when their original composer is visible again.
 pub(super) fn restore_attachments(s: &mut UiState) {
-    let (comp, target) = match s.mode {
-        super::Mode::Home => (s.current_computer().to_owned(), None),
-        super::Mode::Session => (s.active_session_computer(), s.selected.clone()),
+    let (slot, comp, target) = match s.mode {
+        super::Mode::Home => (Slot::Start, s.current_computer().to_owned(), None),
+        super::Mode::Session => (
+            Slot::Session,
+            s.active_session_computer(),
+            s.selected.clone(),
+        ),
         _ => return,
     };
     if let Some(files) = s.deferred_attachments.remove(&(comp, target)) {
-        s.staged.extend(files.into_iter().filter(|file| {
-            file.draft_token.is_none_or(|id| match s.mode {
-                super::Mode::Home => has_image_pill(&s.start_draft, id),
-                _ => has_image_pill(&s.draft, id),
+        let valid: Vec<_> = files
+            .into_iter()
+            .filter(|file| {
+                file.draft_token
+                    .is_none_or(|id| has_image_pill(draft_of(s, slot), id))
             })
-        }));
-        let slot = if s.mode == super::Mode::Home {
-            Slot::Start
-        } else {
-            Slot::Session
-        };
+            .collect();
+        staged_of_mut(s, slot).extend(valid);
         sync_composer_images(s, slot, None);
     }
 }
@@ -6862,6 +6905,8 @@ pub(super) fn finish_staging(
                     .or_default()
                     .push(file);
             }
+            Some(None) => s.start_staged.push(file),
+            None if s.mode == super::Mode::Home => s.start_staged.push(file),
             _ => s.staged.push(file),
         }
         return;
@@ -6871,7 +6916,7 @@ pub(super) fn finish_staging(
         s.staged.push(file);
         sync_composer_images(s, Slot::Session, None);
     } else if has_image_pill(&s.start_draft, id) {
-        s.staged.push(file);
+        s.start_staged.push(file);
         sync_composer_images(s, Slot::Start, None);
     } else if let Some(tile) = s
         .tiles

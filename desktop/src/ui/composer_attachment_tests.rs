@@ -162,7 +162,7 @@ fn document_upload_waits_for_its_original_home_or_session() {
         };
         finish_staging(&mut s, id, Ok(file.clone()));
         assert!(
-            s.staged.is_empty(),
+            s.staged.is_empty() && s.start_staged.is_empty(),
             "the other composer must not receive this file"
         );
         s.go(if from_home {
@@ -170,7 +170,13 @@ fn document_upload_waits_for_its_original_home_or_session() {
         } else {
             super::super::Mode::Session
         });
-        assert_eq!(s.staged, vec![file]);
+        if from_home {
+            assert_eq!(s.start_staged, vec![file]);
+            assert!(s.staged.is_empty());
+        } else {
+            assert_eq!(s.staged, vec![file]);
+            assert!(s.start_staged.is_empty());
+        }
         assert!(s.deferred_attachments.is_empty());
     }
 }
@@ -203,9 +209,15 @@ fn document_upload_never_targets_another_computer_even_with_same_session_id() {
             ..uploaded()
         };
         finish_staging(&mut s, id, Ok(file.clone()));
-        assert!(s.staged.is_empty());
+        assert!(s.staged.is_empty() && s.start_staged.is_empty());
         s.switch_computer("local".into());
-        assert_eq!(s.staged, vec![file]);
+        if home {
+            assert_eq!(s.start_staged, vec![file]);
+            assert!(s.staged.is_empty());
+        } else {
+            assert_eq!(s.staged, vec![file]);
+            assert!(s.start_staged.is_empty());
+        }
         assert!(s.deferred_attachments.is_empty());
     }
 }
@@ -270,4 +282,70 @@ fn image_pills_renumber_after_existing_images_edits_deletions_and_reorderings() 
     assert!(s2.draft.text.contains("tail[Image #2]"));
     let paths: Vec<_> = s2.staged.iter().map(|f| f.path.as_str()).collect();
     assert_eq!(paths, vec!["/uploads/head.png", "/uploads/tail.png"]);
+}
+
+#[test]
+fn home_shepherd_new_session_attachment_never_leaks_into_existing_split_session() {
+    for use_pending_tile in [false, true] {
+        let (tx, mut rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        crate::ui::test_state::split(&mut s);
+        assert_eq!(s.focus, 0);
+        let existing_asid = s.tiles[0].asid.clone().expect("tile 0 session");
+
+        if use_pending_tile {
+            // Simulate opening an empty split pane and clicking "New session…" into it.
+            s.tiles[1] = crate::ui::Tile::default();
+            s.pending_tile = Some(1);
+        }
+        s.cfg.plugins_disabled.remove("mao");
+        s.cfg.ui.mao.enabled = true;
+        s.hub_label = "This computer".into();
+        s.start_agent = "claude".into();
+        s.start_cwd = rune::TextEdit::new("/tmp/repo");
+        s.go(super::super::Mode::Home);
+
+        // Stage a document on Home while tile 0 remains the previously focused session.
+        let stage_id = s.next_token;
+        stage_path(&mut s, "/tmp/第三次验证.doc".into());
+        let doc = StagedFile {
+            draft_token: None,
+            path: "/uploads/第三次验证.doc".into(),
+            name: "第三次验证.doc".into(),
+            size: 1024,
+            image: false,
+        };
+        finish_staging(&mut s, stage_id, Ok(doc.clone()));
+        assert_eq!(s.start_staged, vec![doc]);
+        assert!(
+            s.staged.is_empty(),
+            "staging on Home must never touch the active session slot"
+        );
+        assert!(s.tiles[0].slot.staged.is_empty());
+
+        s.start_draft = fresh("请帮我阅读验证文档");
+        while rx.try_recv().is_ok() {}
+        crate::ui::home::submit_start(&mut s);
+
+        // Neither the newly focused session nor the parked tile 0 session may retain Home's file.
+        assert!(s.start_staged.is_empty());
+        assert!(s.staged.is_empty());
+        for (idx, tile) in s.tiles.iter().enumerate() {
+            assert!(
+                tile.slot.staged.is_empty(),
+                "tile {idx} ({:?}) leaked Home attachment: {:?}",
+                tile.asid,
+                tile.slot.staged
+            );
+        }
+        assert!(
+            s.echoes_of(&existing_asid).is_empty(),
+            "existing session must not receive the new session's echo"
+        );
+        let new_asid = s.selected.clone().expect("new session focused");
+        assert_ne!(new_asid, existing_asid);
+        let echoes = s.echoes_of(&new_asid);
+        assert_eq!(echoes.len(), 1);
+        assert_eq!(echoes[0].files, vec!["/uploads/第三次验证.doc".to_string()]);
+    }
 }

@@ -701,6 +701,7 @@ pub struct UiState {
     start_catalog_failed: bool,
     pub completions: Vec<DirectoryEntry>,
     pub staged: Vec<StagedFile>,
+    pub start_staged: Vec<StagedFile>,
     pub queue: Vec<InboxItem>,
     pub file_hits: Vec<FileHit>,
     /// Monotonic counter for `@` file searches; stale async results are dropped.
@@ -1094,6 +1095,7 @@ impl UiState {
             start_catalog_failed: false,
             completions: Vec::new(),
             staged: Vec::new(),
+            start_staged: Vec::new(),
             queue: Vec::new(),
             file_hits: Vec::new(),
             file_search_generation: 0,
@@ -2442,7 +2444,7 @@ impl UiState {
                 selected: self.selected.take(),
                 timelines: std::mem::take(&mut self.timelines),
                 tasks: std::mem::take(&mut self.tasks),
-                staged: std::mem::take(&mut self.staged),
+                staged: std::mem::take(&mut self.start_staged),
                 branches: std::mem::take(&mut self.branches),
                 tiles: std::mem::take(&mut self.tiles),
                 focus: self.focus,
@@ -2476,7 +2478,7 @@ impl UiState {
                 self.selected = restored.selected;
                 self.timelines = restored.timelines;
                 self.tasks = restored.tasks;
-                self.staged = restored.staged;
+                self.start_staged = restored.staged;
                 self.branches = restored.branches;
                 self.tiles = if restored.tiles.is_empty() {
                     vec![Tile::default()]
@@ -2494,6 +2496,7 @@ impl UiState {
                 }
                 pending_receipts = restored.pending_receipts;
             } else {
+                self.start_staged.clear();
                 self.tiles = vec![Tile::default()];
                 self.focus = 0;
                 self.selected = None;
@@ -7878,6 +7881,7 @@ impl UiState {
                                 self.mention_file_tokens.clear();
                                 self.persist_draft(slot);
                             }
+                            self.staged.clear();
                         }
                         Slot::Start => {
                             if should_clear(&self.start_draft) {
@@ -7885,9 +7889,9 @@ impl UiState {
                                 self.mention_file_tokens.clear();
                                 self.persist_draft(slot);
                             }
+                            self.start_staged.clear();
                         }
                     }
-                    self.staged.clear();
                     if let Some((_, _, Some(args))) = detail {
                         composer::toast_skill_args(self, &args);
                     }

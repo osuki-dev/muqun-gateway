@@ -608,20 +608,6 @@ impl SessionHub for DynamicHub {
         Box::pin(async move { active.switch_mode(asid, mode).await })
     }
 
-    fn auto_approve<'a>(&'a self, asid: &'a AgentSessionId) -> HubFuture<'a, bool> {
-        let active = self.active();
-        Box::pin(async move { active.auto_approve(asid).await })
-    }
-
-    fn set_auto_approve<'a>(
-        &'a self,
-        asid: &'a AgentSessionId,
-        enabled: bool,
-    ) -> HubFuture<'a, bool> {
-        let active = self.active();
-        Box::pin(async move { active.set_auto_approve(asid, enabled).await })
-    }
-
     fn rename<'a>(&'a self, asid: &'a AgentSessionId, title: &'a str) -> HubFuture<'a, ()> {
         let active = self.active();
         Box::pin(async move { active.rename(asid, title).await })
