@@ -1226,17 +1226,20 @@ fn fbm1d(x: f32, salt: u32) -> f32 {
 /// toward the left and right window corners.
 fn snowbank_profile(u: f32, progress: f32, deep_home: bool) -> (f32, f32, f32, f32) {
     let eps = 0.0025;
+    let corner_span = if deep_home { 0.24 } else { 0.14 };
     let eval_front = |pos: f32| -> f32 {
-        let left_corner = (1.0 - (pos / 0.24).min(1.0)).powi(2);
-        let right_corner = (((pos - 0.76) / 0.24).max(0.0)).powi(2);
+        let left_corner = (1.0 - (pos / corner_span).min(1.0)).powi(2);
+        let right_corner = (((pos - (1.0 - corner_span)) / corner_span).max(0.0)).powi(2);
         let corner_bank = if deep_home {
-            0.24 * (left_corner * 0.95 + right_corner * 1.06)
+            0.22 * (left_corner * 0.95 + right_corner * 1.06)
         } else {
-            0.28 * (left_corner * 0.95 + right_corner * 1.06)
+            0.34 * (left_corner * 0.95 + right_corner * 1.06)
         };
-        let base_sill = if deep_home { 0.54 } else { 0.46 };
-        let dune = 0.16 * fbm1d(pos * 5.2 + 1.3, 0x51A1) + 0.07 * fbm1d(pos * 14.0 + 4.7, 0x51B2);
-        (base_sill + dune + corner_bank).clamp(0.30, 0.96)
+        let base_sill = if deep_home { 0.50 } else { 0.30 };
+        let dune_amp = if deep_home { 0.15 } else { 0.11 };
+        let dune =
+            dune_amp * fbm1d(pos * 5.2 + 1.3, 0x51A1) + 0.05 * fbm1d(pos * 14.0 + 4.7, 0x51B2);
+        (base_sill + dune + corner_bank).clamp(0.18, 0.86)
     };
 
     let scale = 0.42 + 0.58 * progress;
@@ -1245,21 +1248,22 @@ fn snowbank_profile(u: f32, progress: f32, deep_home: bool) -> (f32, f32, f32, f
     let f_lo = eval_front((u - eps).max(0.0));
     let slope = (f_hi - f_lo) / (2.0 * eps);
 
-    let left_c = (1.0 - (u / 0.26).min(1.0)).powi(2);
-    let right_c = (((u - 0.74) / 0.26).max(0.0)).powi(2);
-    let mid_raw = ((if deep_home { 0.60 } else { 0.52 })
-        + 0.16 * fbm1d(u * 4.1 + 7.9, 0x52C3)
+    let mid_span = if deep_home { 0.26 } else { 0.16 };
+    let left_c = (1.0 - (u / mid_span).min(1.0)).powi(2);
+    let right_c = (((u - (1.0 - mid_span)) / mid_span).max(0.0)).powi(2);
+    let mid_raw = ((if deep_home { 0.56 } else { 0.36 })
+        + 0.13 * fbm1d(u * 4.1 + 7.9, 0x52C3)
         + 0.22 * (left_c + right_c))
-        .clamp(0.34, 0.97);
-    let back_raw = ((if deep_home { 0.66 } else { 0.57 })
-        + 0.15 * fbm1d(u * 3.3 + 15.2, 0x53D4)
-        + 0.18 * (left_c * 1.08 + right_c * 0.92))
-        .clamp(0.38, 0.98);
+        .clamp(0.22, 0.88);
+    let back_raw = ((if deep_home { 0.62 } else { 0.41 })
+        + 0.12 * fbm1d(u * 3.3 + 15.2, 0x53D4)
+        + 0.20 * (left_c * 1.08 + right_c * 0.92))
+        .clamp(0.26, 0.90);
 
     (
-        (f0 * scale).clamp(0.20, 0.95),
-        (mid_raw * scale).clamp(0.24, 0.96),
-        (back_raw * scale).clamp(0.27, 0.98),
+        (f0 * scale).clamp(0.14, 0.86),
+        (mid_raw * scale).clamp(0.18, 0.88),
+        (back_raw * scale).clamp(0.21, 0.90),
         slope,
     )
 }
@@ -1364,6 +1368,9 @@ fn cached_snowbank_rgba(step: u8, dark: bool, deep_home: bool) -> Arc<[u8]> {
                 a = out_a;
             }
 
+            // Guarantee zero alpha along the top rows of the texture (`y = 0..3`)
+            // so scaling the quad can never produce a straight horizontal cutoff line.
+            a *= smoothstep(3.0, 11.0, yf);
             if a > 1e-4 {
                 let idx = (y * w + x) * 4;
                 buf[idx] = r.round().clamp(0.0, 255.0) as u8;
@@ -1475,15 +1482,14 @@ fn build_snowbank(
     snow_color: Color,
 ) -> El {
     // On Home (`deep_home = true`), build a lush deep snowfield (`14..42pt`) beneath
-    // the floating composer; on workspace tabs, build a crisp window-sill snowbank
-    // (`9..24pt`, deeper in corners, low across the center footer).
+    // the floating composer; on workspace tabs, build a crisp low window-sill snowbank
+    // (`6..18pt`, deeper in the far corners, clean below the composer footer pills).
     let ridge_h = if deep_home {
         ((18.0 + 30.0 * snow_progress) * size_scale).clamp(15.0, 62.0)
     } else {
-        ((11.0 + 16.0 * snow_progress) * size_scale).clamp(10.0, 36.0)
+        ((7.5 + 10.5 * snow_progress) * size_scale).clamp(6.5, 22.0)
     };
-    let bank_box_h = ridge_h + (4.0 + 6.0 * snow_progress) * size_scale;
-    let mist_alpha = (0.10 * intensity * snow_progress).clamp(0.0, 0.22);
+    let bank_box_h = ridge_h + (4.0 + 5.0 * snow_progress) * size_scale;
 
     let mut bank = el()
         .key("ambient-snowbank")
@@ -1492,8 +1498,14 @@ fn build_snowbank(
         .offset(parallax_x, 0.0)
         .offset_motion(Spring::new(0.34, 0.0))
         .inert()
-        .a11y_hidden()
-        .child(
+        .a11y_hidden();
+
+    // Only emit atmospheric upward mist on Home where the composer floats high
+    // above the floor; on workspace tabs a full-width mist band washes across
+    // the bottom footer pills and creates a visible horizontal box boundary.
+    if deep_home {
+        let mist_alpha = (0.08 * intensity * snow_progress).clamp(0.0, 0.16);
+        bank = bank.child(
             el().key("ambient-snow-mist")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .linear_gradient(
@@ -1505,6 +1517,7 @@ fn build_snowbank(
                 )
                 .a11y_hidden(),
         );
+    }
 
     if let Some(cache) = images {
         let step = (snow_progress * 24.0).round() as u8;

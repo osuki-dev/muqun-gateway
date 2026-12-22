@@ -194,11 +194,28 @@ pub(crate) fn border_layer(
     active_motion: bool,
     dark: bool,
 ) -> FxLayer {
+    border_layer_with_busy(kind, style, d, shape, t, active_motion, dark, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn border_layer_with_busy(
+    kind: u32,
+    style: DesktopBorderFx,
+    d: [f32; 4],
+    shape: Shape,
+    t: f32,
+    active_motion: bool,
+    dark: bool,
+    busy: bool,
+) -> FxLayer {
     let [c0, c1, c2] = aura_triad(d, dark);
     let is_tile = kind == TILE_AURA;
     let strength = d[3].clamp(0.0, if is_tile { 1.0 } else { 1.2 });
     let border_w = if is_tile { 1.6 } else { 2.2 };
+    let busy_motion = busy && active_motion;
+    let busy_boost = if busy { 1.15 } else { 1.0 };
     let alpha = (strength
+        * busy_boost
         * if is_tile {
             if dark {
                 0.56
@@ -216,8 +233,8 @@ pub(crate) fn border_layer(
         DesktopBorderFx::Aura => {
             // Keep resting focus aura static (`breathe: 0.0`, `aura_speed: 0.0`)
             // so `Fx::animating()` stays false at rest and never spins 60/120 Hz
-            // full-window redraws on 4K displays. `inner` stays near 0.0 so the
-            // interior of the input box / split tile stays 100% clean.
+            // full-window redraws on 4K displays; while an agent turn is busy,
+            // energize the user's chosen Aura smoothly.
             if is_tile {
                 (
                     rune_fx::Fx::glow(GlowParams {
@@ -245,15 +262,16 @@ pub(crate) fn border_layer(
                         color: c0,
                         core: c1,
                         third: c2,
-                        radius: 12.0,
-                        rim_width: 1.0,
-                        intensity: strength * if dark { 0.62 } else { 0.46 },
+                        radius: if busy { 13.5 } else { 12.0 },
+                        rim_width: if busy { 1.12 } else { 1.0 },
+                        intensity: strength * busy_boost * if dark { 0.62 } else { 0.46 },
                         inner: 0.04,
                         occlusion: 0.14,
-                        breathe: 0.0,
-                        aura_speed: 0.0,
-                        hot: 0.55,
-                        reach: 2.2,
+                        breathe: if busy_motion { 0.25 } else { 0.0 },
+                        breathe_period: 2.3,
+                        aura_speed: if busy_motion { 0.34 } else { 0.0 },
+                        hot: if busy { 0.74 } else { 0.55 },
+                        reach: 2.25,
                         ..Default::default()
                     }),
                     false,
@@ -276,12 +294,24 @@ pub(crate) fn border_layer(
                     LiquidMetalParams {
                         tint,
                         light,
-                        flow: if active_motion { 0.55 } else { 0.0 },
-                        speed: if active_motion { 0.32 } else { 0.0 },
+                        flow: if busy_motion {
+                            0.78
+                        } else if active_motion {
+                            0.55
+                        } else {
+                            0.0
+                        },
+                        speed: if busy_motion {
+                            0.46
+                        } else if active_motion {
+                            0.32
+                        } else {
+                            0.0
+                        },
                         scale: 52.0,
                         bevel: 6.5,
                         dome: 0.55,
-                        iridescence: 0.36,
+                        iridescence: if busy { 0.44 } else { 0.36 },
                         contrast: 1.22,
                         ..LiquidMetalParams::chrome()
                     }
@@ -298,9 +328,22 @@ pub(crate) fn border_layer(
                 color: c0,
                 core: c1,
                 third: c2,
-                radius: if is_tile { 8.0 } else { 13.0 },
-                rim_width: if is_tile { 0.78 } else { 0.98 },
+                radius: if is_tile {
+                    8.0
+                } else if busy {
+                    14.5
+                } else {
+                    13.0
+                },
+                rim_width: if is_tile {
+                    0.78
+                } else if busy {
+                    1.10
+                } else {
+                    0.98
+                },
                 intensity: strength
+                    * busy_boost
                     * if is_tile {
                         if dark {
                             0.48
@@ -314,9 +357,10 @@ pub(crate) fn border_layer(
                     },
                 inner: 0.04,
                 occlusion: 0.15,
-                hot: 0.85,
-                breathe: 0.0,
-                aura_speed: 0.0,
+                hot: if busy { 0.92 } else { 0.85 },
+                breathe: if busy_motion { 0.22 } else { 0.0 },
+                breathe_period: 2.1,
+                aura_speed: if busy_motion { 0.30 } else { 0.0 },
                 ..Default::default()
             }),
             false,
@@ -325,10 +369,14 @@ pub(crate) fn border_layer(
             rune_fx::Fx::fill(
                 DitherParams {
                     pattern: DitherPattern::Bayer8,
-                    input: FillInput::Linear,
+                    input: if busy_motion {
+                        FillInput::Noise
+                    } else {
+                        FillInput::Linear
+                    },
                     pixel: 2.0,
                     colors: Stops::new(&[c0, c1, c2]),
-                    speed: 0.0,
+                    speed: if busy_motion { 0.35 } else { 0.0 },
                     ..Default::default()
                 }
                 .border(border_w + 0.8)
@@ -339,11 +387,15 @@ pub(crate) fn border_layer(
         DesktopBorderFx::Halftone => (
             rune_fx::Fx::fill(
                 HalftoneParams {
-                    input: FillInput::Linear,
+                    input: if busy_motion {
+                        FillInput::Noise
+                    } else {
+                        FillInput::Linear
+                    },
                     ink: c0,
                     base: c1,
                     cell: 4.0,
-                    speed: 0.0,
+                    speed: if busy_motion { 0.35 } else { 0.0 },
                     ..Default::default()
                 }
                 .border(border_w + 1.2)
@@ -358,9 +410,15 @@ pub(crate) fn border_layer(
                     color: c0,
                     core: c1,
                     cool: c2,
-                    speed: if active_motion { 1.8 } else { 0.0 },
+                    speed: if busy_motion {
+                        2.5
+                    } else if active_motion {
+                        1.8
+                    } else {
+                        0.0
+                    },
                     occlusion: 0.14,
-                    intensity: strength * tile_scale * if dark { 0.78 } else { 0.60 },
+                    intensity: strength * busy_boost * tile_scale * if dark { 0.78 } else { 0.60 },
                     ..ElectricParams::charged()
                 }),
                 true,
@@ -370,7 +428,13 @@ pub(crate) fn border_layer(
             rune_fx::Fx::fill(
                 MeshGradientParams {
                     colors: Stops::new(&[c0, c1, c2]),
-                    speed: if active_motion { 0.26 } else { 0.0 },
+                    speed: if busy_motion {
+                        0.44
+                    } else if active_motion {
+                        0.26
+                    } else {
+                        0.0
+                    },
                     ..Default::default()
                 }
                 .border(border_w + 0.4)
@@ -541,16 +605,42 @@ fn static_layer(
             .reduced(!active_motion),
         ),
         COMPOSER_RIM => {
-            // While an agent turn is actively working and the window is focused,
-            // default to a silky 3-stop Aurora ribbon unless the theme explicitly
-            // picks another busy shader; drops immediately to 0 FPS once idle/unfocused.
-            let style = crate::theme::apply::desktop()
-                .and_then(|b| b.busy_fx)
-                .unwrap_or(if active_motion {
-                    DesktopBusyFx::Aurora
-                } else {
-                    DesktopBusyFx::Aura
-                });
+            // Honor an explicit user `Focus border` (`border_override`) during busy
+            // turns as well — energized with subtle live motion while working — so
+            // picking Neon / Liquid Metal / Electric never reverts to Aurora mid-turn.
+            if let Some(style) = border_override {
+                return Some(border_layer_with_busy(
+                    FOCUS_AURA,
+                    style,
+                    d,
+                    shape,
+                    t,
+                    active_motion,
+                    dark,
+                    true,
+                ));
+            }
+            let theme_block = crate::theme::apply::desktop();
+            if let Some(busy_style) = theme_block.as_ref().and_then(|b| b.busy_fx) {
+                return Some(busy_layer(busy_style, d, shape, t, active_motion, dark));
+            }
+            if let Some(border_style) = theme_block.as_ref().and_then(|b| b.border_fx) {
+                return Some(border_layer_with_busy(
+                    FOCUS_AURA,
+                    border_style,
+                    d,
+                    shape,
+                    t,
+                    active_motion,
+                    dark,
+                    true,
+                ));
+            }
+            let style = if active_motion {
+                DesktopBusyFx::Aurora
+            } else {
+                DesktopBusyFx::Aura
+            };
             Some(busy_layer(style, d, shape, t, active_motion, dark))
         }
         FOCUS_AURA | TILE_AURA => {

@@ -1447,6 +1447,7 @@ mod tests {
             .runs
             .push(run("local", "lead", json!([bot("t1", "bot")])));
 
+        state.sidebar_all_sessions = false;
         assert_eq!(sessions::listed(&state), vec!["lead", "other"]);
         assert_eq!(sessions::count(&state), 2);
         state.sidebar_all_sessions = true;
@@ -1505,6 +1506,7 @@ mod tests {
         let now = super::super::now_ms();
         let old = now - sessions::RECENT_AGE_MS - 1;
         let mut state = fresh(vec![at("lead", old), at("bot", old), at("other", now)]);
+        state.sidebar_all_sessions = false;
         let failed = json!([{"task_id": "t1", "role": "bot", "asid": "bot", "attempt": 1,
                              "status": {"kind": "failed", "reason": "exit 1"}}]);
         state.orchestration.runs.push(run("local", "lead", failed));
@@ -1521,6 +1523,7 @@ mod tests {
         let now = super::super::now_ms();
         let old = now - sessions::RECENT_AGE_MS - 1;
         let mut state = fresh(vec![at("lead", old), at("other", now)]);
+        state.sidebar_all_sessions = false;
         state
             .computer_data
             .entry("mini".into())

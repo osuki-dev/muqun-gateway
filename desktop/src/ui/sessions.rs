@@ -309,12 +309,21 @@ fn projects_with<'a>(s: &'a UiState, pass: &SidebarPass<'a>) -> Vec<Project> {
 
 fn scope<'a>(s: &'a UiState, pass: &SidebarPass<'a>, k: &Kit, layer: &mut Vec<El>) -> El {
     let open = s.menu == Some(OpenMenu::SidebarScope);
-    let t = |word| super::copy::tr(s.cfg.general.language, word);
+    let language = s.cfg.general.language;
+    let t = |word| super::copy::tr(language, word);
     let title = t(if s.sidebar_all_sessions {
         "All sessions"
     } else {
         "Recent sessions"
     });
+    let short = super::copy::tr_ref(
+        language,
+        if s.sidebar_all_sessions {
+            "All"
+        } else {
+            "Recent"
+        },
+    );
     let recent_count = pass.recent(s).len();
     let all_count = pass.all_sessions.len();
     let count = if s.sidebar_all_sessions {
@@ -323,17 +332,19 @@ fn scope<'a>(s: &'a UiState, pass: &SidebarPass<'a>, k: &Kit, layer: &mut Vec<El
         recent_count
     };
     let tip = format!("{title} ({count})");
-    let icon_color = if open {
-        k.c.text_base
+    let (icon_color, text_color) = if open {
+        (k.c.text_base, k.c.text_base)
     } else if s.sidebar_all_sessions {
-        k.c.text_accent
+        (k.c.text_accent, k.c.text_base)
     } else {
-        k.c.icon_muted
+        (k.c.icon_muted, k.c.text_muted)
     };
     let mut trigger = rune::row()
         .key("sidebar-scope")
-        .size(32.0, 32.0)
-        .center()
+        .h(32.0)
+        .px(8.0)
+        .gap(5.0)
+        .center_y()
         .radius(k.radius.md)
         .role("button")
         .label(tip.clone())
@@ -342,13 +353,14 @@ fn scope<'a>(s: &'a UiState, pass: &SidebarPass<'a>, k: &Kit, layer: &mut Vec<El
             s,
             "chrome.parameters",
             &super::icons::catalog::SIDEBAR_FILTER,
-            15.0,
+            13.5,
             icon_color,
-        ));
+        ))
+        .child(rune::text(short).font(k.ty.small_medium).color(text_color));
     if open {
         trigger = trigger.fill(k.c.layer_01.alpha(0.55));
     } else {
-        trigger = trigger.fill(k.c.bg_base.alpha(0.0)).hover(k.c.hover);
+        trigger = trigger.fill(k.c.layer_01.alpha(0.26)).hover(k.c.hover);
     }
     let trigger = k.interactive(trigger).on_press(move |s: &mut UiState| {
         s.menu = (!open).then_some(OpenMenu::SidebarScope);
@@ -360,8 +372,8 @@ fn scope<'a>(s: &'a UiState, pass: &SidebarPass<'a>, k: &Kit, layer: &mut Vec<El
         .placement(rune_kit::Placement::BottomEnd)
         .on_close(|s: &mut UiState| s.menu = None);
     for (all, word, n) in [
-        (false, "Recent sessions", recent_count),
         (true, "All sessions", all_count),
+        (false, "Recent sessions", recent_count),
     ] {
         menu = menu.item(
             MenuItem::new(format!("{} ({n})", t(word)))
@@ -2345,6 +2357,7 @@ mod tests {
     fn recent_navigation_orders_activity_across_directories_and_ignores_folder_folds() {
         let (tx, _) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
+        s.sidebar_all_sessions = false;
         let now = now_ms();
         let mut oldest = session("oldest", now - 30);
         oldest.directory = Some("/a".into());
@@ -2367,6 +2380,7 @@ mod tests {
     fn hovering_split_tiles_highlights_sidebar_without_reordering_recent_sessions() {
         let (tx, _) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
+        s.sidebar_all_sessions = false;
         let now = now_ms();
         s.sessions = vec![
             session("s1", now - 30),
@@ -2419,12 +2433,18 @@ mod tests {
     fn search_and_all_scope_reveal_old_sessions_without_changing_the_conversation() {
         let (tx, _) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
+        assert!(
+            s.sidebar_all_sessions,
+            "sidebar must default to All sessions"
+        );
         s.sessions = vec![
             session("current", now_ms()),
             session("historic", now_ms() - RECENT_AGE_MS - 1),
         ];
         s.selected = Some("current".into());
         s.draft = TextEdit::new("unfinished draft");
+        assert!(listed(&s).contains(&"historic".into()));
+        s.sidebar_all_sessions = false;
         assert!(!listed(&s).contains(&"historic".into()));
         s.sidebar_all_sessions = true;
         assert!(listed(&s).contains(&"historic".into()));
@@ -2763,6 +2783,7 @@ mod tests {
     fn sidebar_computer_scope_filters_non_destructively_and_keeps_all_computers_on_open() {
         let (tx, mut rx) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
+        s.sidebar_all_sessions = false;
         s.cfg.appearance.theme_id = "system-omarchy".into();
         s.cfg.computers.insert(
             "mini".into(),

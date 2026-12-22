@@ -915,6 +915,10 @@ pub struct UiState {
     pub timeline_search: TimelineSearch,
     /// First agents discovery finished (empty list still counts).
     pub agents_seen: bool,
+    /// Whether the interactive welcome & quick-start guide was opened on demand.
+    pub welcome_open: bool,
+    /// Active step inside the 3-step welcome & quick-start wizard.
+    pub welcome_step: welcome::WelcomeStep,
     /// What the desktop keeps on disk (Settings → Storage), once scanned.
     pub storage: Option<crate::model::storage::StorageReport>,
     pub gateway_storage: std::collections::BTreeMap<
@@ -1243,6 +1247,8 @@ impl UiState {
             composer_queue_page: None,
             timeline_search: TimelineSearch::default(),
             agents_seen: false,
+            welcome_open: false,
+            welcome_step: welcome::WelcomeStep::Agents,
             storage: None,
             gateway_storage: Default::default(),
             viewer: None,
@@ -6736,11 +6742,17 @@ impl UiState {
     pub(crate) fn reconcile_start_agent(&mut self) {
         let current = self.agents.iter().find(|a| a.id == self.start_agent);
         let hidden = current.is_some_and(|a| self.is_agent_hidden_in_picker(a));
+        let current_usable =
+            current.is_some_and(|a| agents::Standing::of(a) == agents::Standing::Usable);
         let has_visible_alternative = self.agents.iter().any(|a| {
             agents::Standing::of(a) == agents::Standing::Usable
                 && !self.is_agent_hidden_in_picker(a)
         });
-        if current.is_some() && !(hidden && has_visible_alternative) {
+        let auto_upgrade = !self.start_agent_explicit
+            && self.cfg.general.last_agent.is_none()
+            && !current_usable
+            && has_visible_alternative;
+        if current.is_some() && !(hidden && has_visible_alternative) && !auto_upgrade {
             return;
         }
         let Some(next) = self.preferred_visible_start_agent() else {
@@ -6765,22 +6777,115 @@ impl UiState {
         }
     }
 
+    pub fn open_welcome_guide(&mut self) {
+        self.palette = None;
+        self.keys_sheet = None;
+        self.menu = None;
+        self.welcome_step = welcome::WelcomeStep::Agents;
+        self.welcome_open = true;
+    }
+
+    /// One-click startup auto-configuration: select the best ready coding agent,
+    /// pre-fill the project folder from discovered local sessions when unset,
+    /// and hide uninstalled agents from the new-session picker when supported.
+    pub fn auto_configure_discovered_agents(&mut self) {
+        self.start_agent_explicit = false;
+        if let Some(best) = self.preferred_visible_start_agent() {
+            if best != self.start_agent {
+                self.start_agent = best;
+                self.start_model = None;
+                self.start_model_explicit = false;
+                self.start_mode = None;
+                self.start_catalog = None;
+                self.start_catalog_request = 0;
+                self.start_catalog_failed = false;
+                self.send(Command::LoadProjects {
+                    agent: self.start_agent.clone(),
+                });
+                self.refresh_start_catalog();
+            }
+        }
+        self.prefill_start_cwd_from_sessions();
+        let can_hide = self
+            .agent_settings
+            .loaded
+            .as_ref()
+            .is_some_and(|s| s.can_set_visibility);
+        if can_hide {
+            let to_hide: Vec<String> = self
+                .agents
+                .iter()
+                .filter(|a| {
+                    agents::Standing::of(a) == agents::Standing::NotInstalled
+                        && !self.is_agent_hidden_in_picker(a)
+                })
+                .map(|a| a.kind.clone())
+                .collect();
+            for kind in to_hide {
+                self.set_agent_visibility(kind, true);
+            }
+        }
+        let lang = self.cfg.general.language;
+        self.toast(
+            copy::tr(lang, "Agents auto-configured"),
+            Some(copy::tr(
+                lang,
+                "Ready agents and discovered sessions are set up.",
+            )),
+        );
+    }
+
+    fn prefill_start_cwd_from_sessions(&mut self) {
+        if self.start_cwd_explicit
+            || !self.cfg.general.last_cwd.is_empty()
+            || self.cfg.general.default_cwd.is_some()
+            || !matches!(self.current_computer(), "" | "self" | "local")
+        {
+            return;
+        }
+        let home = dirs::home_dir().map(|p| p.display().to_string());
+        let current = self.start_cwd.text.trim();
+        let is_default_home =
+            current.is_empty() || current == "~" || home.as_deref().is_some_and(|h| current == h);
+        if !is_default_home {
+            return;
+        }
+        if let Some(dir) = self
+            .sessions
+            .iter()
+            .filter_map(|s| s.directory.as_deref())
+            .map(str::trim)
+            .find(|d| !d.is_empty() && home.as_deref().is_none_or(|h| *d != h))
+            .map(str::to_owned)
+        {
+            self.start_cwd = TextEdit::new(dir);
+            self.refresh_start_catalog();
+        }
+    }
+
     fn on_agents(&mut self, agents: Vec<AgentDiscoveryInfo>) {
         self.status = format!("{} agent(s) discovered", agents.len());
         let first = !self.agents_seen;
         self.agents_seen = true;
         self.agents = agents;
-        let known = self.agents.iter().any(|a| a.id == self.start_agent);
-        let current_hidden = self
-            .agents
-            .iter()
-            .find(|a| a.id == self.start_agent)
-            .is_some_and(|a| self.is_agent_hidden_in_picker(a))
+        let current = self.agents.iter().find(|a| a.id == self.start_agent);
+        let known = current.is_some();
+        let current_usable =
+            current.is_some_and(|a| agents::Standing::of(a) == agents::Standing::Usable);
+        let has_usable = self.agents.iter().any(|a| {
+            agents::Standing::of(a) == agents::Standing::Usable
+                && !self.is_agent_hidden_in_picker(a)
+        });
+        let current_hidden = current.is_some_and(|a| self.is_agent_hidden_in_picker(a))
             && self
                 .agents
                 .iter()
                 .any(|a| a.enabled && !self.is_agent_hidden_in_picker(a));
-        if !known || current_hidden {
+        let auto_upgrade = !self.start_agent_explicit
+            && self.cfg.general.last_agent.is_none()
+            && !current_usable
+            && has_usable;
+        let switched_agent = if !known || current_hidden || auto_upgrade {
             self.start_agent_explicit = false;
             self.start_model = None;
             self.start_model_explicit = false;
@@ -6788,13 +6893,19 @@ impl UiState {
             self.start_catalog = None;
             self.start_catalog_request = 0;
             self.start_catalog_failed = false;
-            self.start_agent = self.preferred_visible_start_agent().unwrap_or_default();
-        }
+            let next = self.preferred_visible_start_agent().unwrap_or_default();
+            let changed = next != self.start_agent;
+            self.start_agent = next;
+            changed
+        } else {
+            false
+        };
         if first {
             if self.start_cwd.text.is_empty() {
                 let cwd = self.start_default_directory(&self.start_agent);
                 self.start_cwd = TextEdit::new(cwd.display().to_string());
             }
+            self.prefill_start_cwd_from_sessions();
             if !self.start_agent.is_empty() {
                 self.send(Command::LoadProjects {
                     agent: self.start_agent.clone(),
@@ -6805,9 +6916,13 @@ impl UiState {
             orchestration::ensure_settings_read(self);
             orchestration::bots::ensure_shown_read(self);
         } else if !self.start_agent.is_empty()
-            && self.start_catalog.is_none()
-            && self.start_catalog_request == 0
+            && (switched_agent || (self.start_catalog.is_none() && self.start_catalog_request == 0))
         {
+            if switched_agent {
+                self.send(Command::LoadProjects {
+                    agent: self.start_agent.clone(),
+                });
+            }
             self.refresh_start_catalog();
         }
         if !self.agent_settings.loading && self.agent_settings.loaded.is_none() {
@@ -6958,6 +7073,27 @@ impl UiState {
         };
         target.sort_by_key(|s| std::cmp::Reverse(s.updated_ms));
         target.truncate(SESSIONS_KEPT);
+        if is_current {
+            self.prefill_start_cwd_from_sessions();
+            if !self.start_agent_explicit && self.cfg.general.last_agent.is_none() {
+                if let Some(best) = self.preferred_visible_start_agent() {
+                    if best != self.start_agent && self.sessions.iter().any(|s| s.agent_id == best)
+                    {
+                        self.start_agent = best;
+                        self.start_model = None;
+                        self.start_model_explicit = false;
+                        self.start_mode = None;
+                        self.start_catalog = None;
+                        self.start_catalog_request = 0;
+                        self.start_catalog_failed = false;
+                        self.send(Command::LoadProjects {
+                            agent: self.start_agent.clone(),
+                        });
+                        self.refresh_start_catalog();
+                    }
+                }
+            }
+        }
     }
 
     fn on_session_directory_changed(&mut self, computer: &str, info: &AgentSessionInfo) {

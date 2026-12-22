@@ -796,6 +796,12 @@ impl Projection {
             .map(|(_, text)| text)
     }
 
+    pub fn has_assistant_activity(&self) -> bool {
+        self.rows
+            .values()
+            .any(|row| row.role == TimelineRole::Assistant)
+    }
+
     /// Bind host file paths onto the newest user text row (Cursor store photos
     /// arrive as separate content parts beside the `[Image #N]` prompt text).
     pub fn bind_latest_user_attachments(&mut self, paths: Vec<String>) {

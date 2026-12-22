@@ -126,6 +126,7 @@ struct Record {
     kind: Option<String>,
     uuid: Option<String>,
     parent_uuid: Option<String>,
+    logical_parent_uuid: Option<String>,
     session_id: Option<String>,
     #[serde(default)]
     is_sidechain: bool,
@@ -284,10 +285,8 @@ fn main_chain(
                 record.message.and_then(|m| m.content)
             },
         };
-        if nodes
-            .insert(uuid.clone(), (record.parent_uuid, chained))
-            .is_some()
-        {
+        let parent = record.parent_uuid.or(record.logical_parent_uuid);
+        if nodes.insert(uuid.clone(), (parent, chained)).is_some() {
             return Err(unavailable());
         }
         leaf = Some(uuid);
@@ -512,7 +511,8 @@ fn tail_chain_from(
             message_id: record.message.as_ref().and_then(|m| m.id.clone()),
             content: record.message.and_then(|m| m.content),
         };
-        nodes.insert(uuid.clone(), (record.parent_uuid, chained));
+        let parent = record.parent_uuid.or(record.logical_parent_uuid);
+        nodes.insert(uuid.clone(), (parent, chained));
         leaf = Some(uuid);
     }
     let Some(mut next) = leaf else {
@@ -969,14 +969,20 @@ pub(super) fn transcript_modified(directory: &str, id: &str) -> Option<std::time
 
 fn snapshot(id: &str, chain: Vec<Node>) -> NativeSnapshot {
     let mut native = NativeSnapshot::empty(id);
-    // (prompt, final assistant message id, its text)
-    let mut turn: Option<(String, Option<String>, String)> = None;
-    let finish = |native: &mut NativeSnapshot, turn: (String, Option<String>, String)| {
+    // (prompt, final assistant message id, its text, saw_assistant_record)
+    let mut turn: Option<(String, Option<String>, String, bool)> = None;
+    let finish = |native: &mut NativeSnapshot, turn: (String, Option<String>, String, bool)| {
         native
             .entries
             .push(json!({"user": turn.0, "assistant": turn.2}));
         native.last_user = Some(turn.0);
-        native.last_assistant = Some(turn.2);
+        if !turn.2.is_empty() {
+            native.last_assistant = Some(turn.2);
+        } else if turn.3 && native.last_assistant.is_none() {
+            // Mark completed tool-only turns (`Some("")`) while distinguishing
+            // unanswered turns (`turn.3 == false`, leaving `None`).
+            native.last_assistant = Some(String::new());
+        }
     };
     for node in chain {
         match node {
@@ -984,16 +990,19 @@ fn snapshot(id: &str, chain: Vec<Node>) -> NativeSnapshot {
                 if let Some(done) = turn.take() {
                     finish(&mut native, done);
                 }
-                turn = Some((text, None, String::new()));
+                turn = Some((text, None, String::new(), false));
             }
-            Node::Assistant { message, text } if !text.is_empty() => {
-                if let Some((_, current, answer)) = &mut turn {
-                    // Claude Code writes one record per content block.
-                    if message.is_none() || *current != message {
-                        answer.clear();
-                        *current = message;
+            Node::Assistant { message, text } => {
+                if let Some((_, current, answer, saw_assistant)) = &mut turn {
+                    *saw_assistant = true;
+                    if !text.is_empty() {
+                        // Claude Code writes one record per content block.
+                        if message.is_none() || *current != message {
+                            answer.clear();
+                            *current = message;
+                        }
+                        answer.push_str(&text);
                     }
-                    answer.push_str(&text);
                 }
             }
             _ => {}
@@ -1058,6 +1067,38 @@ mod tests {
         );
         // The time of the real reply, not of the synthetic one.
         assert_eq!(found.at_ms, Some(1_795_941_292_766));
+    }
+
+    #[test]
+    fn snapshot_traverses_compact_boundary_and_distinguishes_tool_only_from_unanswered() {
+        let stop = CancellationToken::new();
+        // 1. Compacted session where `compact_boundary` resets `parentUuid: null`
+        //    and links via `logicalParentUuid`, followed by a tool-only reply.
+        let (dir, path) = write(
+            &[
+                json!({"parentUuid":null,"uuid":"u1","type":"user","origin":{"kind":"human"},"message":{"content":[{"type":"text","text":"review diff"}]}}),
+                json!({"parentUuid":"u1","uuid":"a1","type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"t1","name":"tasks.complete","input":{}}]}}),
+                json!({"parentUuid":null,"logicalParentUuid":"a1","uuid":"c1","type":"system","subtype":"compact_boundary"}),
+                json!({"parentUuid":"c1","uuid":"c2","type":"user","isCompactSummary":true,"message":{"content":"summary"}}),
+            ],
+            "",
+        );
+        let snap = inspect_file(&path, "s1", &stop).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(snap.last_user.as_deref(), Some("review diff"));
+        assert_eq!(snap.last_assistant.as_deref(), Some(""));
+
+        // 2. Unanswered user prompt leaves `last_assistant` as `None`.
+        let (dir2, path2) = write(
+            &[
+                json!({"parentUuid":null,"uuid":"u2","type":"user","origin":{"kind":"human"},"message":{"content":[{"type":"text","text":"pending"}]}}),
+            ],
+            "",
+        );
+        let snap2 = inspect_file(&path2, "s2", &stop).unwrap();
+        let _ = std::fs::remove_dir_all(dir2);
+        assert_eq!(snap2.last_user.as_deref(), Some("pending"));
+        assert_eq!(snap2.last_assistant, None);
     }
 
     #[test]

@@ -29,7 +29,37 @@ const MAX_TIMELINE_ITEMS: usize = 5000;
 const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 /// Sessions held in memory at once, and how long an untouched one survives.
 const MAX_SESSIONS: usize = 200;
-const SESSION_IDLE_EVICTION_MS: u64 = 6 * 60 * 60 * 1000;
+const SESSION_IDLE_EVICTION_MS: u64 = 60 * 60 * 1000;
+/// Release serialized replay ring buffers (`up to 4 MiB` per session) once an
+/// idle session has sat untouched for 10 minutes; late reconnectors fall back
+/// cleanly to snapshot resync via `replay_floor`.
+const EVENT_LOG_IDLE_COMPACT_MS: u64 = 10 * 60 * 1000;
+
+/// Return freed glibc heap/arena pages to the OS after evicting session caches
+/// or retiring ACP child processes, throttled to at most once every 15 seconds.
+pub(crate) fn trim_allocator_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LAST_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+        let now = now_ms();
+        let prev = LAST_TRIM_MS.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) < 15_000 {
+            return;
+        }
+        if LAST_TRIM_MS
+            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            // SAFETY: `libc::malloc_trim(0)` is thread-safe in glibc and releases
+            // free top-of-heap and arena chunks back to the kernel without
+            // invalidating any live allocation.
+            unsafe {
+                libc::malloc_trim(0);
+            }
+        }
+    }
+}
 /// How long a presented prompt waits for the agent to echo it back, and how
 /// many unechoed prompts one session remembers.
 const PENDING_ORIGIN_TTL_MS: u64 = 60 * 1000;
@@ -1060,11 +1090,34 @@ impl MemoryMirror {
         Ok(())
     }
 
-    /// Drop sessions nothing has touched for a long time, and the oldest ones
-    /// beyond the cap. Called whenever a new session is admitted.
+    /// Drop sessions nothing has touched for a long time, compact idle replay
+    /// buffers, and drop the oldest sessions beyond the cap.
     fn evict(sessions: &mut HashMap<AgentSessionId, SessionState>) {
         let now = now_ms();
-        sessions.retain(|_, state| now.saturating_sub(state.touched_ms) < SESSION_IDLE_EVICTION_MS);
+        let before_len = sessions.len();
+        sessions.retain(|_, state| {
+            let active = matches!(
+                state.info.status,
+                AgentSessionStatus::Busy | AgentSessionStatus::Retry
+            ) || !state.permissions.is_empty()
+                || !state.forms.is_empty();
+            active || now.saturating_sub(state.touched_ms) < SESSION_IDLE_EVICTION_MS
+        });
+        let mut compacted_logs = false;
+        for state in sessions.values_mut() {
+            if state.event_log_bytes > 0
+                && state.info.status == AgentSessionStatus::Idle
+                && state.permissions.is_empty()
+                && state.forms.is_empty()
+                && now.saturating_sub(state.touched_ms) >= EVENT_LOG_IDLE_COMPACT_MS
+            {
+                state.replay_floor = state.replay_floor.max(state.current_seq);
+                state.event_log.clear();
+                state.event_log.shrink_to_fit();
+                state.event_log_bytes = 0;
+                compacted_logs = true;
+            }
+        }
         while sessions.len() > MAX_SESSIONS {
             let Some(oldest) = sessions
                 .iter()
@@ -1074,6 +1127,9 @@ impl MemoryMirror {
                 break;
             };
             sessions.remove(&oldest);
+        }
+        if sessions.len() < before_len || compacted_logs {
+            trim_allocator_memory();
         }
     }
 

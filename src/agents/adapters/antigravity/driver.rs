@@ -107,6 +107,8 @@ fn catalog_from_models_text(text: &str) -> AgentCatalog {
 
 pub(crate) const NOT_SIGNED_IN: &str =
     "Antigravity is not signed in on this computer; run `agy` in a terminal and sign in";
+pub(crate) const CONVERSATION_UNAVAILABLE: &str =
+    "This Antigravity conversation was created in another Antigravity app or is no longer stored on disk; start a new session in Muqun";
 
 pub struct AntigravityProvider;
 impl AcpProvider for AntigravityProvider {
@@ -356,7 +358,7 @@ impl AcpProvider for AntigravityProvider {
 }
 pub type AntigravityDriver = AcpDriver<AntigravityProvider>;
 
-/// Exact `agy` 1.4 refusals only; other native text never reaches the App.
+/// Exact `agy` 1.4+ refusals only; other native text never reaches the App.
 pub(crate) fn safe_error_message(error: &Value) -> Option<&'static str> {
     match (
         error.get("code").and_then(Value::as_i64),
@@ -364,6 +366,7 @@ pub(crate) fn safe_error_message(error: &Value) -> Option<&'static str> {
     ) {
         (Some(-32000), Some("Authentication required"))
         | (Some(-32800), Some("Sign-in was cancelled.")) => Some(NOT_SIGNED_IN),
+        (Some(-32002), _) => Some(CONVERSATION_UNAVAILABLE),
         _ => None,
     }
 }

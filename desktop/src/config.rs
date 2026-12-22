@@ -827,11 +827,15 @@ pub struct UiPrefs {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub running_open: bool,
     /// The sidebar shows "All sessions" rather than "Recent sessions".
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub sidebar_all_sessions: bool,
     /// Multi-Agent Orchestration (`ui/orchestration.rs`) reviewer & round preferences.
     #[serde(default)]
     pub mao: MaoPrefs,
+}
+
+const fn is_true(value: &bool) -> bool {
+    *value
 }
 
 /// Default placement only; opening an existing terminal never relocates it.
@@ -975,7 +979,7 @@ impl Default for UiPrefs {
             tile_layout: None,
             tile_mode: TileLayoutMode::Dwindle,
             running_open: false,
-            sidebar_all_sessions: false,
+            sidebar_all_sessions: true,
             mao: MaoPrefs::default(),
         }
     }
@@ -1680,7 +1684,7 @@ pub struct UiStatePrefs {
     pub tile_mode: TileLayoutMode,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub running_open: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub sidebar_all_sessions: bool,
 }
 
@@ -1698,7 +1702,7 @@ impl Default for UiStatePrefs {
             tile_layout: None,
             tile_mode: TileLayoutMode::Dwindle,
             running_open: false,
-            sidebar_all_sessions: false,
+            sidebar_all_sessions: true,
         }
     }
 }

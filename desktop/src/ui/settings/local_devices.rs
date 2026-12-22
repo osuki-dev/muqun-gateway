@@ -10,10 +10,10 @@ use rune_kit::Kit;
 use std::time::{Duration, Instant};
 
 pub(crate) struct InvitePanel {
-    id: u64,
-    loading: bool,
-    next_read: Instant,
-    snapshot: Option<Invite>,
+    pub(crate) id: u64,
+    pub(crate) loading: bool,
+    pub(crate) next_read: Instant,
+    pub(crate) snapshot: Option<Invite>,
 }
 
 impl UiState {
@@ -24,7 +24,7 @@ impl UiState {
         }
     }
 
-    fn toggle_local_invite(&mut self) {
+    pub(crate) fn toggle_local_invite(&mut self) {
         if self.local_invite.take().is_some() {
             self.refresh_local_pairings();
             return;
@@ -55,9 +55,8 @@ impl UiState {
     }
 
     pub(crate) fn poll_local_invite(&mut self, tx: &mut Tx) -> bool {
-        let Some(panel) = self.local_invite.as_mut() else {
-            return false;
-        };
+        let welcome_connect =
+            self.show_welcome() && self.welcome_step == crate::ui::welcome::WelcomeStep::Connect;
         let settings_visible = match self.active_plugin_page.as_deref() {
             Some(plugin) => plugin == "settings",
             None if self.mode == crate::ui::Mode::Session => self.tiles.iter().any(|tile| {
@@ -65,7 +64,13 @@ impl UiState {
             }),
             None => self.mode == crate::ui::Mode::Settings,
         };
-        if !settings_visible || self.settings_tab != crate::ui::SettingsTab::Computers {
+        let settings_tab = self.settings_tab;
+        let Some(panel) = self.local_invite.as_mut() else {
+            return false;
+        };
+        if !welcome_connect
+            && (!settings_visible || settings_tab != crate::ui::SettingsTab::Computers)
+        {
             self.local_invite = None;
             return true;
         }

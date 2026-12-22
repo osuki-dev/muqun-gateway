@@ -1793,7 +1793,10 @@ fn tile(
             .a11y_hidden(),
     );
     body = body.children(outline);
-    let tile_gpu_aura = floating && split_focus && look.effects && super::fx::fx_enabled();
+    let tile_gpu_aura = (floating || s.cfg.appearance.split_gap() > 1.0)
+        && split_focus
+        && look.effects
+        && super::fx::fx_enabled();
     if tile_gpu_aura {
         let [c0, _, _] = look.highlight_colors(k);
         body = body.child(

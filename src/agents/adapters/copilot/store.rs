@@ -7,11 +7,133 @@ use std::path::Path;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
+use crate::agents::adapters::acp::recovery::NativeSnapshot;
 use crate::agents::domain::TimelineItem;
 use crate::agents::ports::agent::AgentError;
 
 const PREVIEW_TAIL_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_EVENTS: usize = 50_000;
+
+fn session_events_path(id: &str) -> Option<std::path::PathBuf> {
+    if !valid_id(id) {
+        return None;
+    }
+    Some(
+        dirs::home_dir()?
+            .join(".copilot")
+            .join("session-state")
+            .join(id)
+            .join("events.jsonl"),
+    )
+}
+
+pub(super) fn transcript_modified(id: &str) -> Option<std::time::SystemTime> {
+    std::fs::metadata(session_events_path(id)?)
+        .ok()?
+        .modified()
+        .ok()
+}
+
+pub(super) async fn recovery_snapshot(
+    id: &str,
+    stop: &CancellationToken,
+) -> Result<NativeSnapshot, AgentError> {
+    let path = session_events_path(id)
+        .ok_or_else(|| AgentError::NotAvailable("Copilot session store unavailable".into()))?;
+    let id = id.to_owned();
+    let stop = stop.clone();
+    tokio::task::spawn_blocking(move || snapshot_file(&path, &id, &stop))
+        .await
+        .map_err(|_| AgentError::NotAvailable("Copilot recovery read interrupted".into()))?
+}
+
+fn snapshot_file(
+    path: &Path,
+    id: &str,
+    stop: &CancellationToken,
+) -> Result<NativeSnapshot, AgentError> {
+    let unavailable = || AgentError::NotAvailable("Copilot session history is incomplete".into());
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|_| unavailable())?;
+    let before = file.metadata().map_err(|_| unavailable())?;
+    if !before.is_file() || before.len() > MAX_SNAPSHOT_BYTES {
+        return Err(unavailable());
+    }
+    let mut reader = std::io::BufReader::with_capacity(128 * 1024, &file);
+    let mut line = String::new();
+    let mut native = NativeSnapshot::empty(id);
+    let mut turn: Option<(String, String, bool)> = None;
+    let finish = |native: &mut NativeSnapshot, turn: (String, String, bool)| {
+        native
+            .entries
+            .push(json!({"user": turn.0, "assistant": turn.1}));
+        native.last_user = Some(turn.0);
+        if !turn.1.is_empty() {
+            native.last_assistant = Some(turn.1);
+        } else if turn.2 && native.last_assistant.is_none() {
+            native.last_assistant = Some(String::new());
+        }
+    };
+    let mut count = 0usize;
+    while count < MAX_EVENTS {
+        if stop.is_cancelled() {
+            return Err(unavailable());
+        }
+        line.clear();
+        let read = reader.read_line(&mut line).map_err(|_| unavailable())?;
+        if read == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        count += 1;
+        let event: Value = serde_json::from_str(trimmed).map_err(|_| unavailable())?;
+        match event["type"].as_str() {
+            Some("user.message") => {
+                if let Some(content) = event["data"]["content"].as_str().filter(|t| !t.is_empty()) {
+                    if let Some(done) = turn.take() {
+                        finish(&mut native, done);
+                    }
+                    turn = Some((content.to_owned(), String::new(), false));
+                }
+            }
+            Some("assistant.message") => {
+                if let Some((_, answer, saw_assistant)) = &mut turn {
+                    *saw_assistant = true;
+                    if let Some(content) =
+                        event["data"]["content"].as_str().filter(|t| !t.is_empty())
+                    {
+                        answer.clear();
+                        answer.push_str(content);
+                    }
+                }
+            }
+            Some("tool.execution_start" | "tool.execution_complete") => {
+                if let Some((_, _, saw_assistant)) = &mut turn {
+                    *saw_assistant = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    let after = std::fs::symlink_metadata(path).map_err(|_| unavailable())?;
+    if after.len() != before.len() || after.modified().ok() != before.modified().ok() {
+        return Err(unavailable());
+    }
+    if let Some(done) = turn {
+        finish(&mut native, done);
+    }
+    Ok(native)
+}
 
 fn valid_id(id: &str) -> bool {
     !id.is_empty()

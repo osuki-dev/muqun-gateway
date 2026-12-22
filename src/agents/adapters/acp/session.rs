@@ -735,6 +735,7 @@ struct Session {
     /// Serializes queueing against a turn's end and a queued delivery, so
     /// a prompt is either queued behind a running turn or sent now.
     turn_gate: Arc<Mutex<()>>,
+    evict_now: tokio::sync::Notify,
 }
 
 impl Session {
@@ -3255,6 +3256,46 @@ impl<P: AcpProvider> AcpDriver<P> {
     /// for an empty launch-bypass rebind that must `session/new` under the
     /// flag (there is no existing native id to load). `servers`: the
     /// `mcpServers` to start it with instead of [`AcpDriver::start_servers`].
+    async fn evict_idle_for_capacity(&self) {
+        if !P::IDLE_RETIREMENT {
+            return;
+        }
+        let candidates: Vec<Arc<Session>> = {
+            let sessions = self.sessions.lock().unwrap();
+            if sessions.len() < MAX_CONNECTIONS {
+                return;
+            }
+            sessions
+                .values()
+                .filter(|s| s.connected.load(Ordering::Acquire) && !s.busy.load(Ordering::Acquire))
+                .cloned()
+                .collect()
+        };
+        let mut idle_ranked: Vec<(Duration, Arc<Session>)> = Vec::new();
+        for candidate in candidates {
+            let eligible = {
+                let state = candidate.state.lock().await;
+                (state.info.status == AgentSessionStatus::Idle
+                    && state.permissions.is_empty()
+                    && state.forms.is_empty()
+                    && !state.background_work)
+                    .then(|| state.last_activity.elapsed())
+            };
+            if let Some(idle_for) = eligible {
+                idle_ranked.push((idle_for, candidate));
+            }
+        }
+        idle_ranked.sort_by_key(|(idle_for, _)| std::cmp::Reverse(*idle_for));
+        for (_, candidate) in idle_ranked {
+            if self.sessions.lock().unwrap().len() < MAX_CONNECTIONS {
+                break;
+            }
+            let done = candidate.finished.clone();
+            candidate.evict_now.notify_one();
+            let _ = tokio::time::timeout(RETIREMENT_TIMEOUT, done.cancelled()).await;
+        }
+    }
+
     async fn open_launch(
         &self,
         directory: &str,
@@ -3262,6 +3303,9 @@ impl<P: AcpProvider> AcpDriver<P> {
         bypass: bool,
         servers: Option<Value>,
     ) -> Result<Arc<Session>, AgentError> {
+        if P::IDLE_RETIREMENT && self.sessions.lock().unwrap().len() >= MAX_CONNECTIONS {
+            self.evict_idle_for_capacity().await;
+        }
         {
             let sessions = self.sessions.lock().unwrap();
             let dormant = self.dormant.lock().unwrap();
@@ -3563,6 +3607,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             usage_refresh: AtomicBool::new(false),
             inbox: self.inbox.clone(),
             turn_gate: Arc::new(Mutex::new(())),
+            evict_now: tokio::sync::Notify::new(),
         });
         self.sessions
             .lock()
@@ -5266,10 +5311,23 @@ impl<P: AcpProvider> AcpDriver<P> {
         if projection.is_empty() {
             return snapshot.is_empty();
         }
-        snapshot.last_user.as_deref() == projection.latest_text(TimelineRole::User)
-            && snapshot.last_assistant.as_deref().is_some_and(|text| {
-                !text.is_empty() && Some(text) == projection.latest_text(TimelineRole::Assistant)
-            })
+        if snapshot.last_user.as_deref() != projection.latest_text(TimelineRole::User) {
+            return false;
+        }
+        match snapshot.last_assistant.as_deref() {
+            Some(text) if !text.is_empty() => {
+                Some(text) == projection.latest_text(TimelineRole::Assistant)
+            }
+            // Tool-only subagent turns (for example finishing via MCP `tasks.complete`
+            // without emitting trailing prose) record `Some("")` once assistant
+            // records land on disk while projection holds assistant tool/thought rows.
+            Some("") => {
+                !snapshot.is_empty()
+                    && projection.latest_text(TimelineRole::Assistant).is_none()
+                    && projection.has_assistant_activity()
+            }
+            _ => false,
+        }
     }
 
     async fn retire_idle(
@@ -5279,6 +5337,7 @@ impl<P: AcpProvider> AcpDriver<P> {
         mirror: &MemoryMirror,
         tx: &broadcast::Sender<AgentDomainEvent>,
         stop: &CancellationToken,
+        force: bool,
     ) -> Option<DormantKind> {
         let Ok(_retirement) = session.retirement.try_lock() else {
             return None;
@@ -5303,7 +5362,7 @@ impl<P: AcpProvider> AcpDriver<P> {
                 .limits_store
                 .account()
                 .is_some_and(|now| Some(now) != session.account);
-        let window = if signed_out {
+        let window = if force || signed_out {
             Duration::ZERO
         } else {
             Duration::from_secs(context.idle_timeout_secs.load(Ordering::Acquire))
@@ -5381,7 +5440,7 @@ impl<P: AcpProvider> AcpDriver<P> {
         let Ok(_inspection) = context.inspection.try_lock() else {
             return None;
         };
-        let snapshot = P::recovery_snapshot(&context.binary, &directory, &id, stop)
+        let snapshot = P::recovery_snapshot(&context.binary, &directory, &acp_id, stop)
             .await
             .ok();
         // The store holds the turn the Gateway saw, else at least the last
@@ -5391,15 +5450,15 @@ impl<P: AcpProvider> AcpDriver<P> {
             Some(snapshot) => {
                 let proven = match &evidence {
                     Some(RecoveryEvidence::Loaded(expected)) => {
-                        snapshot.session_id == id && snapshot.checkpoint() == *expected
+                        snapshot.session_id == acp_id && snapshot.checkpoint() == *expected
                     }
                     Some(RecoveryEvidence::Turn { before, expected }) => {
-                        snapshot.proves_turn(&id, before, expected)
+                        snapshot.proves_turn(&acp_id, before, expected)
                     }
                     None => false,
                 };
                 proven
-                    || (snapshot.session_id == id
+                    || (snapshot.session_id == acp_id
                         && Self::snapshot_matches_projection(
                             snapshot,
                             &session.state.lock().await.projection,
@@ -5447,8 +5506,8 @@ impl<P: AcpProvider> AcpDriver<P> {
             }
         }
         if result.is_ok() {
-            result = match P::recovery_snapshot(&context.binary, &directory, &id, stop).await {
-                Ok(after) if after.session_id == id && after.checkpoint() == confirmed => {
+            result = match P::recovery_snapshot(&context.binary, &directory, &acp_id, stop).await {
+                Ok(after) if after.session_id == acp_id && after.checkpoint() == confirmed => {
                     let state = session.state.lock().await;
                     if Self::snapshot_matches_projection(&after, &state.projection)
                         && parked_metadata_fits(&state.info)
@@ -5644,7 +5703,12 @@ impl<P: AcpProvider> AcpDriver<P> {
                         if session.in_turn().await { Self::refresh_tokens(&session, &mirror, &tx); }
                     }
                     _ = tick.tick(), if P::IDLE_RETIREMENT => {
-                        if let Some(kind) = Self::retire_idle(&session, &context, &mut events, &mirror, &tx, &stop).await {
+                        if let Some(kind) = Self::retire_idle(&session, &context, &mut events, &mirror, &tx, &stop, false).await {
+                            dormant_kind = kind; break;
+                        }
+                    }
+                    _ = session.evict_now.notified(), if P::IDLE_RETIREMENT => {
+                        if let Some(kind) = Self::retire_idle(&session, &context, &mut events, &mirror, &tx, &stop, true).await {
                             dormant_kind = kind; break;
                         }
                     }
@@ -5662,6 +5726,7 @@ impl<P: AcpProvider> AcpDriver<P> {
                 }
             }
             session.client.shutdown().await;
+            crate::agents::adapters::memory_mirror::trim_allocator_memory();
             let mut state = session.state.lock().await;
             let id = state.info.asid.0.clone();
             let runtime = match dormant_kind {

@@ -64,7 +64,7 @@ impl UiState {
         self.send(Command::LoadAgentSettings);
     }
 
-    fn set_agent_visibility(&mut self, kind: String, hidden: bool) {
+    pub(crate) fn set_agent_visibility(&mut self, kind: String, hidden: bool) {
         if !self.agent_settings.pending.insert(kind.clone()) {
             return;
         }
@@ -80,7 +80,7 @@ impl UiState {
         self.send(Command::SetAgentVisibility { kind, hidden });
     }
 
-    fn recheck_agent_sign_in(&mut self, kind: String) {
+    pub(crate) fn recheck_agent_sign_in(&mut self, kind: String) {
         if !self.agent_settings.pending.insert(kind.clone()) {
             return;
         }
