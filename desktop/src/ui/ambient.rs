@@ -1,15 +1,22 @@
-//! Ambient Home atmosphere (`effects.ambient` / `variants.<mode>.effects.ambient`).
+//! Window-wide ambient weather and atmosphere (`effects.ambient` / `appearance.ambient_fx`).
 //!
-//! Renders the eight visible theme atmosphere modes (`Scanlines`, `Bloom`,
-//! `Stars`, `Snow`, `Embers`, `Dust`, `Particles`, `Rain`) inside a single
-//! clipped, parallax-reactive background layer on Home.
+//! Renders the eight visible atmosphere modes (`Scanlines`, `Bloom`, `Stars`,
+//! `Snow`, `Embers`, `Dust`, `Particles`, `Rain`) across the entire desktop
+//! window (`"window-ambient"`), with 3-layer optical snowfall, real 70-second
+//! bottom snowdrift accumulation (`"ambient-snowbank"`), Home composer rim
+//! snow cushions (`"home-composer-snowcap"`), wet-glass rain mist & puddle
+//! splashes, smoldering ember floor underglow, and 4-point star diffraction
+//! spikes.
 //!
 //! Power discipline:
 //! * `Scanlines` is purely static (0 wakeups).
-//! * Animated modes attach paced `Cycle` / `LoopSpec::slide` tracks (`15–20 Hz`)
+//! * Animated modes attach paced `Cycle` / `LoopSpec::slide` tracks (`12–20 Hz`)
 //!   only while `look.effects` is enabled, `eff.speed > 0.0`, and the window
 //!   holds focus (`window_focused()`), so idle, unfocused, reduced-motion, or
 //!   effect-disabled windows stay at strictly 0 FPS.
+
+use std::sync::Mutex;
+use std::time::Instant;
 
 use rune::{el, Cycle, Easing, El, LineCap, LoopSpec, Shadow, Shape, Spring};
 use rune_kit::Kit;
@@ -21,27 +28,276 @@ const BLOOM_CYCLE_STOPS: &[(f32, f32)] = &[(0.0, 0.65), (0.5, 1.0), (1.0, 0.65)]
 const STAR_CYCLE_STOPS: &[(f32, f32)] = &[(0.0, 0.25), (0.5, 1.0), (1.0, 0.25)];
 const EMBER_CYCLE_STOPS: &[(f32, f32)] = &[(0.0, 0.45), (0.5, 1.0), (1.0, 0.45)];
 const PARTICLE_CYCLE_STOPS: &[(f32, f32)] = &[(0.0, 0.55), (0.5, 1.0), (1.0, 0.55)];
+const RAIN_SPLASH_STOPS: &[(f32, f32)] = &[(0.0, 0.10), (0.36, 0.95), (1.0, 0.10)];
+const SNOWBANK_CYCLE_STOPS: &[(f32, f32)] = &[(0.0, 0.96), (0.5, 1.0), (1.0, 0.96)];
 
-/// Build the Home ambient atmosphere layer for the active theme and color scheme.
+/// Duration in seconds over which falling snow accumulates from fresh dusting (`14%`)
+/// into deep settled bottom drifts (`100%`).
+const SNOW_ACCUMULATION_SECS: f32 = 70.0;
+/// Settled snowdrift depth under `reduced_motion` or static previews.
+const SNOW_SETTLED_PROGRESS: f32 = 0.55;
+/// Particle alpha multiplier on non-Home workspaces so text and code remain 100% legible.
+const WORKSPACE_CONTENT_SCALE: f32 = 0.62;
+
+/// Tracks `(session_key, started_at)` while `AmbientKind::Snow` is active so snowdrifts
+/// accumulate gradually in real time and reset cleanly when switching away from snow.
+static SNOW_ACCUMULATION: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+
+pub(crate) fn clear_snow_accumulation() {
+    if let Ok(mut guard) = SNOW_ACCUMULATION.lock() {
+        *guard = None;
+    }
+}
+
+/// Smooth ease-out accumulation curve mapping `0..=70s` onto `0.14..=1.0`.
+#[inline]
+pub(crate) fn snow_progress_for_elapsed(elapsed_secs: f32) -> f32 {
+    let u = if elapsed_secs.is_finite() {
+        (elapsed_secs / SNOW_ACCUMULATION_SECS).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (0.14 + 0.86 * (1.0 - (1.0 - u).powi(2))).clamp(0.14, 1.0)
+}
+
+fn snow_session_key(s: &UiState) -> String {
+    format!(
+        "{}\u{1f}{}",
+        s.cfg.appearance.theme_id,
+        s.cfg.appearance.ambient_fx.as_deref().unwrap_or("")
+    )
+}
+
+/// Return current snowbank accumulation progress (`0.14..=1.0`, or `0.55` under
+/// `reduced_motion`), clearing the timer whenever the active ambient is not `Snow`.
+pub(crate) fn snow_accumulation_progress(s: &UiState, eff: &AmbientEffects) -> f32 {
+    if eff.ambient != AmbientKind::Snow {
+        clear_snow_accumulation();
+        return 0.0;
+    }
+    let session_key = snow_session_key(s);
+    let now = Instant::now();
+    let elapsed = if let Ok(mut guard) = SNOW_ACCUMULATION.lock() {
+        match guard.as_ref() {
+            Some((existing, started_at)) if existing == &session_key => {
+                started_at.elapsed().as_secs_f32()
+            }
+            _ => {
+                *guard = Some((session_key, now));
+                0.0
+            }
+        }
+    } else {
+        0.0
+    };
+    if s.cfg.appearance.reduced_motion {
+        SNOW_SETTLED_PROGRESS
+    } else {
+        snow_progress_for_elapsed(elapsed)
+    }
+}
+
+/// Resolve the active window-wide [`AmbientEffects`], honoring user `ambient_fx`
+/// overrides as well as `theme_effects` and `reduced_transparency` gates.
+pub fn effective_ambient(s: &UiState) -> Option<AmbientEffects> {
+    if !s.cfg.appearance.theme_effects || s.cfg.appearance.reduced_transparency {
+        return None;
+    }
+    if let Some(ref word) = s.cfg.appearance.ambient_fx {
+        if word == "none" {
+            return None;
+        }
+        let ambient = AmbientKind::from_word(word);
+        if ambient == AmbientKind::None {
+            return None;
+        }
+        return Some(AmbientEffects {
+            ambient,
+            intensity: 0.78,
+            speed: 1.0,
+            density: 0.90,
+            size: 1.05,
+            palette: Vec::new(),
+            direction: None,
+        });
+    }
+    crate::theme::apply::ambient(s.scheme()).filter(AmbientEffects::is_visible)
+}
+
+/// Build the ambient atmosphere layer for a bounded stage.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn view(s: &UiState, k: &Kit, stage_size: [f32; 2], parallax_offset: [f32; 2]) -> Option<El> {
-    if !s.cfg.appearance.theme_effects
-        || s.cfg.appearance.reduced_transparency
-        || !stage_size[0].is_finite()
+    if !stage_size[0].is_finite()
         || !stage_size[1].is_finite()
         || stage_size[0] <= 1.0
         || stage_size[1] <= 1.0
     {
         return None;
     }
-    let eff = crate::theme::apply::ambient(s.scheme())?;
+    let Some(eff) = effective_ambient(s) else {
+        clear_snow_accumulation();
+        return None;
+    };
     if !eff.is_visible() {
+        clear_snow_accumulation();
         return None;
     }
+    let snow_progress = snow_accumulation_progress(s, &eff);
     let animate = s.look().effects
         && eff.speed > 0.0
         && !eff.ambient.is_static()
         && crate::platform::notify::window_focused();
-    build(&eff, k, stage_size, parallax_offset, animate)
+    build_with_state(
+        &eff,
+        k,
+        stage_size,
+        parallax_offset,
+        animate,
+        snow_progress,
+        1.0,
+    )
+}
+
+/// Build the window-wide ambient weather and atmosphere layer across every desktop mode.
+pub fn window_view(s: &UiState, k: &Kit, window_size: [f32; 2]) -> Option<El> {
+    if !window_size[0].is_finite()
+        || !window_size[1].is_finite()
+        || window_size[0] <= 1.0
+        || window_size[1] <= 1.0
+    {
+        return None;
+    }
+    let Some(eff) = effective_ambient(s) else {
+        clear_snow_accumulation();
+        return None;
+    };
+    if !eff.is_visible() {
+        clear_snow_accumulation();
+        return None;
+    }
+    let snow_progress = snow_accumulation_progress(s, &eff);
+    let animate = s.look().effects
+        && eff.speed > 0.0
+        && !eff.ambient.is_static()
+        && crate::platform::notify::window_focused();
+    let is_home = s.mode == crate::ui::Mode::Home;
+    let parallax = if is_home {
+        s.home_parallax_offset(6.5, 4.5)
+    } else {
+        [0.0, 0.0]
+    };
+    let content_scale = if is_home {
+        1.0
+    } else {
+        WORKSPACE_CONTENT_SCALE
+    };
+    build_with_state(
+        &eff,
+        k,
+        window_size,
+        parallax,
+        animate,
+        snow_progress,
+        content_scale,
+    )
+    .map(|layer| layer.key("window-ambient").inert().a11y_hidden())
+}
+
+/// Delicate low-profile snow cushions perched along the left and right top rim
+/// of the Home composer card while snow is falling, leaving the center editor clear.
+pub fn composer_snowcap(s: &UiState, k: &Kit, dock_w: f32) -> Option<El> {
+    if s.mode != crate::ui::Mode::Home || !dock_w.is_finite() || dock_w <= 120.0 {
+        return None;
+    }
+    let eff = effective_ambient(s)?;
+    if eff.ambient != AmbientKind::Snow || !eff.is_visible() {
+        return None;
+    }
+    let snow_progress = snow_accumulation_progress(s, &eff).clamp(0.0, 1.0);
+    if snow_progress <= 0.01 {
+        return None;
+    }
+    let colors = resolve_colors(&eff, k)?;
+    let snow_color = colors[0];
+    let intensity = if eff.intensity.is_finite() {
+        eff.intensity.clamp(0.0, 1.0)
+    } else {
+        0.75
+    };
+    let size_scale = if eff.size.is_finite() {
+        eff.size.clamp(0.5, 2.0)
+    } else {
+        1.0
+    };
+    let base_cap_h = (2.5 + 6.5 * snow_progress) * size_scale;
+    let max_side = (dock_w * 0.24).max(40.0);
+
+    // 5 overlapping cushions: 2 on the left top rim, 3 on the right top rim.
+    let w0 = (dock_w * 0.13).clamp(32.0, 118.0).min(max_side);
+    let w1 = (dock_w * 0.085).clamp(24.0, 82.0).min(max_side * 0.75);
+    let w2 = (dock_w * 0.14).clamp(34.0, 126.0).min(max_side);
+    let w3 = (dock_w * 0.095).clamp(26.0, 88.0).min(max_side * 0.8);
+    let w4 = (dock_w * 0.06).clamp(18.0, 58.0).min(max_side * 0.6);
+
+    let rim_inset = 16.0_f32.min(dock_w * 0.06);
+    let specs: [(f32, f32, f32, bool); 5] = [
+        (rim_inset, w0, 1.0, true),
+        (rim_inset + w0 * 0.58, w1, 0.78, false),
+        (dock_w - rim_inset - w2, w2, 1.04, true),
+        (dock_w - rim_inset - w2 - w3 * 0.52, w3, 0.84, false),
+        (
+            dock_w - rim_inset - w2 - w3 * 0.52 - w4 * 0.55,
+            w4,
+            0.66,
+            true,
+        ),
+    ];
+
+    let mut wrap = el()
+        .key("home-composer-snowcap")
+        .absolute(0.0, 0.0)
+        .size(dock_w, 0.0)
+        .inert()
+        .a11y_hidden();
+
+    for (i, (x, cw, h_scale, front)) in specs.into_iter().enumerate() {
+        let cap_h = (base_cap_h * h_scale).max(2.0);
+        let y = -cap_h * 0.58;
+        let top_r = cap_h * 0.82;
+        let bot_r = cap_h * 0.36;
+        let fill = if front {
+            snow_color
+                .mix(k.c.white, 0.52)
+                .alpha(((0.38 + 0.28 * snow_progress) * intensity).clamp(0.08, 0.86))
+        } else {
+            snow_color
+                .mix(k.c.bg_accent, 0.14)
+                .alpha(((0.26 + 0.20 * snow_progress) * intensity).clamp(0.06, 0.72))
+        };
+        let mut cushion = el()
+            .key(format!("home-composer-snowcap-{i}"))
+            .absolute(x, y)
+            .size(cw, cap_h)
+            .corners([top_r, top_r, bot_r, bot_r])
+            .fill(fill)
+            .inert()
+            .a11y_hidden();
+        if front {
+            cushion = cushion.box_shadow(Shadow {
+                x: 0.0,
+                y: -1.0,
+                blur: cap_h * 1.4,
+                spread: 0.2,
+                color: snow_color
+                    .mix(k.c.white, 0.6)
+                    .alpha(((0.18 + 0.16 * snow_progress) * intensity).clamp(0.0, 0.45)),
+                inset: false,
+            });
+        }
+        wrap = wrap.child(cushion);
+    }
+
+    Some(wrap)
 }
 
 fn role_color(role: EffectPaletteRole, k: &Kit) -> rune::Color {
@@ -99,12 +355,35 @@ fn quasi_pos(index: usize, salt: u32, margin_x: f32, margin_y: f32) -> [f32; 2] 
 }
 
 /// Pure element builder for a resolved [`AmbientEffects`] configuration.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build(
     eff: &AmbientEffects,
     k: &Kit,
     stage_size: [f32; 2],
     parallax_offset: [f32; 2],
     animate: bool,
+) -> Option<El> {
+    build_with_state(
+        eff,
+        k,
+        stage_size,
+        parallax_offset,
+        animate,
+        SNOW_SETTLED_PROGRESS,
+        1.0,
+    )
+}
+
+/// Pure element builder for [`AmbientEffects`] parameterized by live snow accumulation
+/// (`snow_progress` in `0.0..=1.0`) and workspace particle alpha `content_scale`.
+pub(crate) fn build_with_state(
+    eff: &AmbientEffects,
+    k: &Kit,
+    stage_size: [f32; 2],
+    parallax_offset: [f32; 2],
+    animate: bool,
+    snow_progress: f32,
+    content_scale: f32,
 ) -> Option<El> {
     if !eff.is_visible()
         || !stage_size[0].is_finite()
@@ -136,18 +415,37 @@ pub(crate) fn build(
     } else {
         1.0
     };
+    let snow_progress = if snow_progress.is_finite() {
+        snow_progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let content_scale = if content_scale.is_finite() {
+        content_scale.clamp(0.1, 1.2)
+    } else {
+        1.0
+    };
+    let scaled_intensity = (intensity * content_scale).clamp(0.0, 1.0);
     let animate = animate && !eff.ambient.is_static() && eff.speed > 0.0;
 
     let mut root = el()
         .key("home-ambient")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .clip_soft(0.0)
+        .inert()
+        .a11y_hidden();
+    let mut sky = el()
+        .key("ambient-sky")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .offset(parallax_offset[0], parallax_offset[1])
         .offset_motion(Spring::new(0.34, 0.0))
+        .inert()
         .a11y_hidden();
     if !animate {
         root = root.instant_changes();
+        sky = sky.instant_changes();
     }
+    let mut floor_layer: Option<El> = None;
 
     match eff.ambient {
         AmbientKind::None => return None,
@@ -159,8 +457,9 @@ pub(crate) fn build(
                 let fy = ((i as f32 + 0.5) / count.max(1) as f32 + jitter).clamp(0.04, 0.96);
                 let y = (h * fy).round();
                 let color = colors[i % colors.len()];
-                let alpha = (0.09 * intensity * (0.78 + 0.22 * det01(i, 0x5CA1))).clamp(0.0, 1.0);
-                root = root.child(
+                let alpha =
+                    (0.09 * scaled_intensity * (0.78 + 0.22 * det01(i, 0x5CA1))).clamp(0.0, 1.0);
+                sky = sky.child(
                     el().key(format!("ambient-scanline-{i}"))
                         .absolute(0.0, y)
                         .size(w, line_h)
@@ -182,7 +481,7 @@ pub(crate) fn build(
             let dir = eff.direction.map_or([0.0, 0.0], |d| d.vector());
             let rx = (w * 0.36 * size_scale).max(120.0);
             let ry = (h * 0.34 * size_scale).max(100.0);
-            let peak_base = (0.22 * intensity / (orb_count as f32).sqrt()).clamp(0.0, 0.48);
+            let peak_base = (0.22 * scaled_intensity / (orb_count as f32).sqrt()).clamp(0.0, 0.48);
             for (i, &color) in colors.iter().take(orb_count).enumerate() {
                 let shift = if orb_count <= 1 {
                     0.0
@@ -220,7 +519,7 @@ pub(crate) fn build(
                 } else {
                     orb = orb.opacity(0.82).instant_changes();
                 }
-                root = root.child(orb);
+                sky = sky.child(orb);
             }
         }
         AmbientKind::Stars => {
@@ -229,13 +528,13 @@ pub(crate) fn build(
                 let fx =
                     (0.05 + ((i as f32 + 1.0) * 0.618_033_95).fract() * 0.90).clamp(0.03, 0.97);
                 let fy = (0.04 + ((i as f32 + 1.0) * 0.754_877_7).fract() * 0.84).clamp(0.03, 0.93);
-                let hero = i % 3 == 0;
-                let d = ((if hero { 2.4 } else { 1.6 } + 2.4 * det01(i, 0x57A2)) * size_scale)
-                    .clamp(1.2, 8.0);
+                let hero = i % 4 == 0;
+                let d = ((if hero { 2.6 } else { 1.6 } + 2.4 * det01(i, 0x57A2)) * size_scale)
+                    .clamp(1.2, 8.5);
                 let x = fx * w - d * 0.5;
                 let y = fy * h - d * 0.5;
                 let color = colors[i % colors.len()];
-                let alpha = (intensity * (0.42 + 0.48 * det01(i, 0x57A3))).clamp(0.05, 0.96);
+                let alpha = (scaled_intensity * (0.42 + 0.48 * det01(i, 0x57A3))).clamp(0.05, 0.96);
                 let mut star = el()
                     .key(format!("ambient-star-{i}"))
                     .absolute(x, y)
@@ -244,14 +543,46 @@ pub(crate) fn build(
                     .fill(color.alpha(alpha))
                     .a11y_hidden();
                 if hero {
-                    star = star.box_shadow(Shadow {
-                        x: 0.0,
-                        y: 0.0,
-                        blur: d * 3.2,
-                        spread: 0.75,
-                        color: color.alpha((alpha * 0.58).clamp(0.0, 0.65)),
-                        inset: false,
-                    });
+                    let ray_len = (d * 4.2).max(6.0);
+                    let ray_thick = (d * 0.34).clamp(1.0, 1.8);
+                    let spike_alpha = (alpha * 0.64).clamp(0.04, 0.88);
+                    star = star
+                        .box_shadow(Shadow {
+                            x: 0.0,
+                            y: 0.0,
+                            blur: d * 3.2,
+                            spread: 0.75,
+                            color: color.alpha((alpha * 0.58).clamp(0.0, 0.65)),
+                            inset: false,
+                        })
+                        .child(
+                            el().key(format!("ambient-star-spike-h-{i}"))
+                                .absolute((d - ray_len) * 0.5, (d - ray_thick) * 0.5)
+                                .size(ray_len, ray_thick)
+                                .linear_gradient(
+                                    std::f32::consts::FRAC_PI_2,
+                                    [
+                                        (0.0, color.alpha(0.0)),
+                                        (0.5, color.alpha(spike_alpha)),
+                                        (1.0, color.alpha(0.0)),
+                                    ],
+                                )
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            el().key(format!("ambient-star-spike-v-{i}"))
+                                .absolute((d - ray_thick) * 0.5, (d - ray_len) * 0.5)
+                                .size(ray_thick, ray_len)
+                                .linear_gradient(
+                                    std::f32::consts::PI,
+                                    [
+                                        (0.0, color.alpha(0.0)),
+                                        (0.5, color.alpha(spike_alpha)),
+                                        (1.0, color.alpha(0.0)),
+                                    ],
+                                )
+                                .a11y_hidden(),
+                        );
                 }
                 if animate {
                     star = star.cycle(Cycle {
@@ -264,36 +595,44 @@ pub(crate) fn build(
                 } else {
                     star = star.opacity(0.72).instant_changes();
                 }
-                root = root.child(star);
+                sky = sky.child(star);
             }
         }
         AmbientKind::Snow => {
-            let count = ((20.0 * density).ceil() as usize).clamp(1, 20);
+            let count = ((20.0 * density).ceil() as usize).clamp(2, 20);
             let raw_dir = eff.direction.map_or([0.14, 1.0], |d| d.vector());
-            root = build_drifting_motes(
-                root,
-                DriftingSpec {
-                    tag: "snow",
-                    salt: 0x5E01,
-                    count,
-                    w,
-                    h,
-                    raw_dir,
-                    periods: [11.5 / speed, 7.8 / speed],
-                    size_range: [2.4 * size_scale, 6.2 * size_scale],
-                    alpha_range: [0.22 * intensity, 0.54 * intensity],
-                    glow: true,
-                    cycle_stops: None,
-                    animate,
-                },
+            sky = build_snowfall(
+                sky,
+                count,
+                w,
+                h,
+                raw_dir,
+                speed,
+                size_scale,
+                scaled_intensity,
+                animate,
                 &colors,
             );
+            if snow_progress > 0.01 {
+                let bank_scale = (0.72 + 0.28 * content_scale).clamp(0.4, 1.0);
+                floor_layer = Some(build_snowbank(
+                    k,
+                    w,
+                    size_scale,
+                    intensity * bank_scale,
+                    speed,
+                    snow_progress,
+                    parallax_offset[0] * 0.35,
+                    animate,
+                    colors[0],
+                ));
+            }
         }
         AmbientKind::Embers => {
             let count = ((16.0 * density).ceil() as usize).clamp(1, 16);
             let raw_dir = eff.direction.map_or([0.12, -1.0], |d| d.vector());
-            root = build_drifting_motes(
-                root,
+            sky = build_drifting_motes(
+                sky,
                 DriftingSpec {
                     tag: "ember",
                     salt: 0xE3B1,
@@ -303,19 +642,46 @@ pub(crate) fn build(
                     raw_dir,
                     periods: [9.5 / speed, 6.8 / speed],
                     size_range: [2.0 * size_scale, 4.6 * size_scale],
-                    alpha_range: [0.26 * intensity, 0.62 * intensity],
+                    alpha_range: [0.26 * scaled_intensity, 0.62 * scaled_intensity],
                     glow: true,
                     cycle_stops: Some(EMBER_CYCLE_STOPS),
                     animate,
                 },
                 &colors,
             );
+            let bed_color = colors[0];
+            let bed_alpha = (0.15 * scaled_intensity).clamp(0.0, 0.42);
+            let mut bed = el()
+                .key("ambient-ember-bed")
+                .pin(Some(0.0), None, Some(0.0), Some(0.0))
+                .h(42.0)
+                .linear_gradient(
+                    std::f32::consts::PI,
+                    [
+                        (0.0, bed_color.alpha(0.0)),
+                        (1.0, bed_color.alpha(bed_alpha)),
+                    ],
+                )
+                .inert()
+                .a11y_hidden();
+            if animate {
+                bed = bed.cycle(Cycle {
+                    period: 4.6 / speed,
+                    phase: 0.15,
+                    stops: EMBER_CYCLE_STOPS,
+                    still: 0.78,
+                    fps: 15.0,
+                });
+            } else {
+                bed = bed.opacity(0.78).instant_changes();
+            }
+            floor_layer = Some(bed);
         }
         AmbientKind::Dust => {
             let count = ((16.0 * density).ceil() as usize).clamp(1, 16);
             let raw_dir = eff.direction.map_or([0.42, -0.22], |d| d.vector());
-            root = build_drifting_motes(
-                root,
+            sky = build_drifting_motes(
+                sky,
                 DriftingSpec {
                     tag: "dust",
                     salt: 0xD057,
@@ -325,7 +691,7 @@ pub(crate) fn build(
                     raw_dir,
                     periods: [16.0 / speed, 12.0 / speed],
                     size_range: [1.5 * size_scale, 3.4 * size_scale],
-                    alpha_range: [0.12 * intensity, 0.34 * intensity],
+                    alpha_range: [0.12 * scaled_intensity, 0.34 * scaled_intensity],
                     glow: false,
                     cycle_stops: None,
                     animate,
@@ -336,8 +702,8 @@ pub(crate) fn build(
         AmbientKind::Particles => {
             let count = ((16.0 * density).ceil() as usize).clamp(1, 16);
             let raw_dir = eff.direction.map_or([0.22, -0.68], |d| d.vector());
-            root = build_drifting_motes(
-                root,
+            sky = build_drifting_motes(
+                sky,
                 DriftingSpec {
                     tag: "particle",
                     salt: 0x9A27,
@@ -347,7 +713,7 @@ pub(crate) fn build(
                     raw_dir,
                     periods: [12.5 / speed, 9.0 / speed],
                     size_range: [2.2 * size_scale, 5.2 * size_scale],
-                    alpha_range: [0.22 * intensity, 0.54 * intensity],
+                    alpha_range: [0.22 * scaled_intensity, 0.54 * scaled_intensity],
                     glow: true,
                     cycle_stops: Some(PARTICLE_CYCLE_STOPS),
                     animate,
@@ -358,22 +724,422 @@ pub(crate) fn build(
         AmbientKind::Rain => {
             let count = ((28.0 * density).ceil() as usize).clamp(1, 28);
             let raw_dir = eff.direction.map_or([0.20, 1.0], |d| d.vector());
-            root = build_rain(
-                root,
+            sky = build_rain(
+                sky,
                 count,
                 w,
                 h,
                 raw_dir,
                 [2.4 / speed, 1.65 / speed],
                 size_scale,
-                intensity,
+                scaled_intensity,
                 animate,
                 &colors,
             );
+            floor_layer = Some(build_rain_floor(
+                w,
+                size_scale,
+                scaled_intensity,
+                speed,
+                animate,
+                &colors,
+            ));
         }
     }
 
+    root = root.child(sky);
+    if let Some(floor) = floor_layer {
+        root = root.child(floor);
+    }
     Some(root)
+}
+
+/// 3-plane optical snowfall:
+/// - Plane 0 (far): `1.8..3.2pt`, slow `14.5 / speed`, crisp subtle alpha;
+/// - Plane 1 (mid): `3.6..5.8pt`, `9.5 / speed`, inside horizontal wind-flutter container;
+/// - Plane 2 (near): `7.0..11.2pt`, fast `6.3 / speed`, soft bokeh foreground glow.
+#[allow(clippy::too_many_arguments)]
+fn build_snowfall(
+    mut sky: El,
+    count: usize,
+    w: f32,
+    h: f32,
+    raw_dir: [f32; 2],
+    speed: f32,
+    size_scale: f32,
+    intensity: f32,
+    animate: bool,
+    colors: &[rune::Color],
+) -> El {
+    let count_far = count.div_ceil(2).max(1);
+    let count_mid = (count / 2).max(1);
+    let count_near = (count / 3).clamp(2, 8);
+    let (disp, vertical_primary) = seamless_displacement(w, h, raw_dir);
+    let slide_to = [disp[0] / w, disp[1] / h];
+
+    struct PlaneCfg {
+        count: usize,
+        salt: u32,
+        period: f32,
+        size_range: [f32; 2],
+        alpha_range: [f32; 2],
+        extra_margin: f32,
+        bokeh: bool,
+        flutter: bool,
+    }
+
+    let planes = [
+        PlaneCfg {
+            count: count_far,
+            salt: 0x5E10,
+            period: 14.5 / speed,
+            size_range: [1.8 * size_scale, 3.2 * size_scale],
+            alpha_range: [0.18 * intensity, 0.36 * intensity],
+            extra_margin: 8.0,
+            bokeh: false,
+            flutter: false,
+        },
+        PlaneCfg {
+            count: count_mid,
+            salt: 0x5E20,
+            period: 9.5 / speed,
+            size_range: [3.6 * size_scale, 5.8 * size_scale],
+            alpha_range: [0.26 * intensity, 0.54 * intensity],
+            extra_margin: 0.02 * w + 10.0,
+            bokeh: false,
+            flutter: true,
+        },
+        PlaneCfg {
+            count: count_near,
+            salt: 0x5E30,
+            period: 6.3 / speed,
+            size_range: [7.0 * size_scale, 11.2 * size_scale],
+            alpha_range: [0.20 * intensity, 0.44 * intensity],
+            extra_margin: 18.0,
+            bokeh: true,
+            flutter: false,
+        },
+    ];
+
+    let mut flake_idx = 0usize;
+    for (plane_idx, cfg) in planes.into_iter().enumerate() {
+        let mut children = Vec::with_capacity(cfg.count * 2);
+        for local_i in 0..cfg.count {
+            let [fx, fy] = quasi_pos(local_i, cfg.salt, 0.02, 0.02);
+            let x0 = fx * w;
+            let y0 = fy * h;
+            let t_size = det01(local_i, cfg.salt.wrapping_add(1));
+            let d = (cfg.size_range[0] + (cfg.size_range[1] - cfg.size_range[0]) * t_size)
+                .clamp(1.2, 22.0);
+            let t_alpha = det01(local_i, cfg.salt.wrapping_add(2));
+            let alpha = (cfg.alpha_range[0] + (cfg.alpha_range[1] - cfg.alpha_range[0]) * t_alpha)
+                .clamp(0.02, 0.92);
+            let color = colors[flake_idx % colors.len()];
+            let copies = lattice_copies(
+                [x0, y0],
+                [w, h],
+                disp,
+                vertical_primary,
+                d * 2.2 + cfg.extra_margin,
+                animate,
+            );
+            for (copy_idx, (cx, cy, primary)) in copies.into_iter().enumerate() {
+                let key = if primary {
+                    format!("ambient-snow-{flake_idx}")
+                } else {
+                    format!("ambient-snow-{flake_idx}-wrap-{copy_idx}")
+                };
+                let mut flake = el()
+                    .key(key)
+                    .absolute(cx - d * 0.5, cy - d * 0.5)
+                    .size(d, d)
+                    .radius(d * 0.5)
+                    .fill(color.alpha(alpha))
+                    .a11y_hidden();
+                if cfg.bokeh {
+                    flake = flake.box_shadow(Shadow {
+                        x: 0.0,
+                        y: 0.0,
+                        blur: d * 1.9,
+                        spread: 0.4,
+                        color: color.alpha((alpha * 0.55).clamp(0.0, 0.65)),
+                        inset: false,
+                    });
+                } else if plane_idx == 1 && local_i % 2 == 0 {
+                    flake = flake.box_shadow(Shadow {
+                        x: 0.0,
+                        y: 0.0,
+                        blur: d * 1.5,
+                        spread: 0.25,
+                        color: color.alpha((alpha * 0.38).clamp(0.0, 0.45)),
+                        inset: false,
+                    });
+                }
+                if !animate {
+                    flake = flake.instant_changes();
+                }
+                children.push(flake);
+            }
+            flake_idx += 1;
+        }
+
+        let mut plane = el()
+            .key(format!("ambient-snow-plane-{plane_idx}"))
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .children(children)
+            .a11y_hidden();
+        if animate {
+            plane = plane.looping(
+                LoopSpec::slide(f64::from(cfg.period.max(0.5)), [0.0, 0.0], slide_to)
+                    .easing(Easing::LINEAR)
+                    .fps(20.0),
+            );
+        } else {
+            plane = plane.instant_changes();
+        }
+
+        if cfg.flutter {
+            let mut flutter = el()
+                .key("ambient-snow-flutter")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .child(plane)
+                .a11y_hidden();
+            if animate {
+                flutter = flutter.looping(
+                    LoopSpec::slide(
+                        f64::from((4.2 / speed).max(0.5)),
+                        [-0.014, 0.0],
+                        [0.014, 0.0],
+                    )
+                    .fps(20.0),
+                );
+            } else {
+                flutter = flutter.instant_changes();
+            }
+            sky = sky.child(flutter);
+        } else {
+            sky = sky.child(plane);
+        }
+    }
+
+    sky
+}
+
+/// Layered bottom snowbank (`"ambient-snowbank"`) with upward frost-mist glow,
+/// 9 sculpted back-to-front elliptical snowdrift mounds, and 10 settled ice-glint
+/// sparkles perched along the drift crests.
+#[allow(clippy::too_many_arguments)]
+fn build_snowbank(
+    k: &Kit,
+    w: f32,
+    size_scale: f32,
+    intensity: f32,
+    speed: f32,
+    snow_progress: f32,
+    parallax_x: f32,
+    animate: bool,
+    snow_color: rune::Color,
+) -> El {
+    let mut mounds: Vec<(usize, bool, f32, f32, f32)> = Vec::with_capacity(9);
+    let mut max_mound_h = 4.0_f32;
+
+    // 4 back ridge mounds (`0..4`) followed by 5 front ridge mounds (`4..9`),
+    // spanning `-36.0 .. w + 36.0` with generous overlap.
+    for i in 0..9 {
+        let is_front = i >= 4;
+        let width_frac = 0.17 + 0.11 * det01(i, 0x5B01);
+        let mound_w = (w * width_frac).max(64.0);
+        let mound_h = (5.0 + (15.0 + 13.0 * det01(i, 0x5B02)) * snow_progress) * size_scale;
+        max_mound_h = max_mound_h.max(mound_h);
+
+        let min_x = -36.0;
+        let max_x = (w + 36.0 - mound_w).max(min_x);
+        let t = if !is_front {
+            (i as f32 + 0.5) / 4.0
+        } else {
+            (i - 4) as f32 / 4.0
+        };
+        let jitter = (det01(i, 0x5B03) - 0.5) * (w * 0.025);
+        let x = (min_x + (max_x - min_x) * t + jitter).clamp(min_x, max_x);
+        mounds.push((i, is_front, x, mound_w, mound_h));
+    }
+
+    let bank_box_h = max_mound_h + (10.0 + 14.0 * snow_progress) * size_scale;
+    let mist_alpha = (0.16 * intensity * snow_progress).clamp(0.0, 0.45);
+
+    let mut bank = el()
+        .key("ambient-snowbank")
+        .pin(Some(0.0), None, Some(0.0), Some(0.0))
+        .h(bank_box_h)
+        .offset(parallax_x, 0.0)
+        .offset_motion(Spring::new(0.34, 0.0))
+        .inert()
+        .a11y_hidden()
+        .child(
+            el().key("ambient-snow-mist")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .linear_gradient(
+                    std::f32::consts::PI,
+                    [
+                        (0.0, snow_color.alpha(0.0)),
+                        (1.0, snow_color.alpha(mist_alpha)),
+                    ],
+                )
+                .a11y_hidden(),
+        );
+
+    for &(i, is_front, x, mound_w, mound_h) in &mounds {
+        let dome_r = mound_h * 0.85;
+        let fill = if is_front {
+            snow_color
+                .mix(k.c.white, 0.45)
+                .alpha(((0.32 + 0.24 * snow_progress) * intensity).clamp(0.05, 0.82))
+        } else {
+            snow_color
+                .mix(k.c.bg_accent, 0.14)
+                .alpha(((0.20 + 0.16 * snow_progress) * intensity).clamp(0.04, 0.65))
+        };
+        let mut mound = el()
+            .key(format!("ambient-snow-mound-{i}"))
+            .absolute(x, bank_box_h - mound_h)
+            .size(mound_w, mound_h)
+            .corners([dome_r, dome_r, 0.0, 0.0])
+            .fill(fill)
+            .a11y_hidden();
+        if is_front {
+            mound = mound.box_shadow(Shadow {
+                x: 0.0,
+                y: -2.0,
+                blur: (8.0 + 10.0 * snow_progress) * size_scale,
+                spread: 0.5,
+                color: snow_color
+                    .mix(k.c.white, 0.55)
+                    .alpha(((0.18 + 0.16 * snow_progress) * intensity).clamp(0.0, 0.52)),
+                inset: false,
+            });
+        }
+        bank = bank.child(mound);
+    }
+
+    if snow_progress > 0.22 {
+        for i in 0..10 {
+            let &(_, _, mx, mw, mh) = &mounds[i % mounds.len()];
+            let d = (2.2 + 1.2 * det01(i, 0x5B10)) * size_scale;
+            let gx = (mx + mw * (0.28 + 0.44 * det01(i, 0x5B11))).clamp(6.0, (w - 6.0).max(6.0));
+            let gy = bank_box_h - mh * (0.80 + 0.16 * det01(i, 0x5B12));
+            let glint_color = snow_color.mix(k.c.white, 0.72);
+            let glint_alpha = (0.72 * intensity * snow_progress).clamp(0.08, 0.95);
+            let mut glint = el()
+                .key(format!("ambient-snow-glint-{i}"))
+                .absolute(gx - d * 0.5, gy - d * 0.5)
+                .size(d, d)
+                .radius(d * 0.5)
+                .fill(glint_color.alpha(glint_alpha))
+                .box_shadow(Shadow {
+                    x: 0.0,
+                    y: 0.0,
+                    blur: d * 2.1,
+                    spread: 0.3,
+                    color: glint_color.alpha((glint_alpha * 0.55).clamp(0.0, 0.6)),
+                    inset: false,
+                })
+                .a11y_hidden();
+            if animate {
+                glint = glint.cycle(Cycle {
+                    period: (2.8 + 1.8 * det01(i, 0x5B13)) / speed,
+                    phase: det01(i, 0x5B14),
+                    stops: STAR_CYCLE_STOPS,
+                    still: 0.68,
+                    fps: 12.0,
+                });
+            } else {
+                glint = glint.opacity(0.68).instant_changes();
+            }
+            bank = bank.child(glint);
+        }
+    }
+
+    if animate && snow_progress < 0.995 {
+        bank = bank.cycle(Cycle {
+            period: 3.2,
+            phase: 0.0,
+            stops: SNOWBANK_CYCLE_STOPS,
+            still: 1.0,
+            fps: 12.0,
+        });
+    } else if !animate {
+        bank = bank.instant_changes();
+    }
+
+    bank
+}
+
+/// Wet-glass bottom mist (`"ambient-rain-mist"`) + 6 pulsing puddle splash ovals
+/// (`"ambient-rain-splash-{i}"`) along the bottom of the window.
+fn build_rain_floor(
+    w: f32,
+    size_scale: f32,
+    intensity: f32,
+    speed: f32,
+    animate: bool,
+    colors: &[rune::Color],
+) -> El {
+    let mist_h = (28.0 * size_scale).clamp(18.0, 48.0);
+    let base_color = colors[0];
+    let mist_alpha = (0.14 * intensity).clamp(0.0, 0.36);
+
+    let mut mist = el()
+        .key("ambient-rain-mist")
+        .pin(Some(0.0), None, Some(0.0), Some(0.0))
+        .h(mist_h)
+        .linear_gradient(
+            std::f32::consts::PI,
+            [
+                (0.0, base_color.alpha(0.0)),
+                (1.0, base_color.alpha(mist_alpha)),
+            ],
+        )
+        .inert()
+        .a11y_hidden();
+    if !animate {
+        mist = mist.instant_changes();
+    }
+
+    for i in 0..6 {
+        let splash_w = (20.0 + 16.0 * det01(i, 0x2A31)) * size_scale;
+        let splash_h = (4.0 + 2.0 * det01(i, 0x2A32)) * size_scale;
+        let jitter = (det01(i, 0x2A36) - 0.5) * 0.08;
+        let fx = (0.08 + ((i as f32 + 0.5) / 6.0) * 0.84 + jitter).clamp(0.05, 0.95);
+        let x = fx * w - splash_w * 0.5;
+        let bottom_offset = (5.0 + 9.0 * det01(i, 0x2A33)) * size_scale;
+        let y = (mist_h - bottom_offset - splash_h * 0.5).max(0.0);
+        let color = colors[i % colors.len()];
+        let ring_alpha = (0.28 * intensity).clamp(0.04, 0.58);
+        let fill_alpha = (0.06 * intensity).clamp(0.01, 0.20);
+
+        let mut splash = el()
+            .key(format!("ambient-rain-splash-{i}"))
+            .absolute(x, y)
+            .size(splash_w, splash_h)
+            .radius(splash_h * 0.5)
+            .border(1.0, color.alpha(ring_alpha))
+            .fill(color.alpha(fill_alpha))
+            .a11y_hidden();
+        if animate {
+            splash = splash.cycle(Cycle {
+                period: (1.35 + 0.85 * det01(i, 0x2A34)) / speed,
+                phase: det01(i, 0x2A35),
+                stops: RAIN_SPLASH_STOPS,
+                still: 0.35,
+                fps: 15.0,
+            });
+        } else {
+            splash = splash.opacity(0.35).instant_changes();
+        }
+        mist = mist.child(splash);
+    }
+
+    mist
 }
 
 /// Seamless periodic displacement `[dx, dy]` over one plane period, paired with
@@ -749,6 +1515,199 @@ mod tests {
     }
 
     #[test]
+    fn snow_renders_three_planes_and_snowbank_grows_monotonically_with_progress() {
+        let mut prev_bank_h = 0.0_f32;
+        let mut prev_mound_h = 0.0_f32;
+
+        for progress in [0.15_f32, 0.40, 0.70, 1.0] {
+            let mut rt = rune::Runtime::new(
+                progress,
+                |&p: &f32, _| {
+                    let kit = Kit::neutral(true);
+                    let eff = sample_effects(AmbientKind::Snow);
+                    el().w_full().h_full().children(build_with_state(
+                        &eff,
+                        &kit,
+                        [1280.0, 820.0],
+                        [0.0, 0.0],
+                        false,
+                        p,
+                        1.0,
+                    ))
+                },
+                (1280.0, 820.0),
+                rune::Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            let elements = rt.elements();
+            let keys: Vec<&str> = elements.iter().filter_map(|e| e.key.as_deref()).collect();
+            assert!(keys.contains(&"ambient-snow-plane-0"));
+            assert!(keys.contains(&"ambient-snow-plane-1"));
+            assert!(keys.contains(&"ambient-snow-plane-2"));
+            assert!(keys.contains(&"ambient-snow-flutter"));
+
+            let bank = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("ambient-snowbank"))
+                .expect("ambient-snowbank");
+            let mound0 = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("ambient-snow-mound-0"))
+                .expect("ambient-snow-mound-0");
+            assert!(
+                bank.rect[3] > prev_bank_h,
+                "snowbank height ({}) at progress={progress} must exceed previous ({prev_bank_h})",
+                bank.rect[3]
+            );
+            assert!(
+                mound0.rect[3] > prev_mound_h,
+                "mound-0 height ({}) at progress={progress} must exceed previous ({prev_mound_h})",
+                mound0.rect[3]
+            );
+            prev_bank_h = bank.rect[3];
+            prev_mound_h = mound0.rect[3];
+        }
+
+        // Verify upgraded physical weather floor/diffraction elements across Rain, Embers, Stars.
+        for (kind, required_keys) in [
+            (
+                AmbientKind::Rain,
+                &[
+                    "ambient-rain-mist",
+                    "ambient-rain-splash-0",
+                    "ambient-rain-splash-5",
+                ][..],
+            ),
+            (AmbientKind::Embers, &["ambient-ember-bed"][..]),
+            (
+                AmbientKind::Stars,
+                &["ambient-star-spike-h-0", "ambient-star-spike-v-0"][..],
+            ),
+        ] {
+            let mut rt = rune::Runtime::new(
+                kind,
+                |&k_kind: &AmbientKind, _| {
+                    let kit = Kit::neutral(true);
+                    let eff = sample_effects(k_kind);
+                    el().w_full().h_full().children(build_with_state(
+                        &eff,
+                        &kit,
+                        [1280.0, 820.0],
+                        [0.0, 0.0],
+                        false,
+                        0.6,
+                        1.0,
+                    ))
+                },
+                (1280.0, 820.0),
+                rune::Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            let keys: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+            for &expected in required_keys {
+                assert!(
+                    keys.iter().any(|k| k == expected),
+                    "{kind:?} missing upgraded physical weather element {expected}"
+                );
+            }
+        }
+
+        // Verify 70s ease-out curve monotonicity from 14% fresh dusting to 100% full drift.
+        let p0 = snow_progress_for_elapsed(0.0);
+        let p_mid = snow_progress_for_elapsed(35.0);
+        let p_full = snow_progress_for_elapsed(70.0);
+        assert!((p0 - 0.14).abs() < 1e-4);
+        assert!(p_mid > p0 && p_mid < p_full);
+        assert!((p_full - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn effective_ambient_and_window_view_span_all_modes_and_honor_user_override() {
+        crate::ui::art::with_test_theme(|| {
+            let (tx, _) = crate::model::commands::channel();
+            let mut s = UiState::new(tx);
+            let kit = Kit::neutral(true);
+
+            // Activate a theme with Rain ambient effects.
+            let base_pack = crate::theme::store::builtin(crate::theme::DEFAULT_THEME_ID).unwrap();
+            let mut manifest = base_pack.manifest.clone();
+            manifest.effects = Some(sample_effects(AmbientKind::Rain));
+            crate::theme::apply::activate(crate::theme::apply::AppliedTheme {
+                manifest: std::sync::Arc::new(manifest),
+                scheme: crate::config::Scheme::Dark,
+                images: Default::default(),
+                sizes: Default::default(),
+                glyphs: Default::default(),
+                requested: Instant::now(),
+            })
+            .unwrap();
+
+            // `None` follows active theme (`Rain`).
+            s.cfg.appearance.ambient_fx = None;
+            assert_eq!(
+                effective_ambient(&s).map(|e| e.ambient),
+                Some(AmbientKind::Rain)
+            );
+
+            // `Some("snow")` overrides theme to `Snow` and enables Home composer snowcap.
+            s.cfg.appearance.ambient_fx = Some("snow".into());
+            assert_eq!(
+                effective_ambient(&s).map(|e| e.ambient),
+                Some(AmbientKind::Snow)
+            );
+            s.mode = crate::ui::Mode::Home;
+            assert!(composer_snowcap(&s, &kit, 960.0).is_some());
+
+            // `window_view` renders `"window-ambient"` across Home, Session, and Settings modes.
+            for mode in [
+                crate::ui::Mode::Home,
+                crate::ui::Mode::Session,
+                crate::ui::Mode::Settings,
+            ] {
+                s.mode = mode;
+                let mut rt = rune::Runtime::new(
+                    s.clone_for_ambient_test(mode),
+                    |st: &AmbientModeFixture, _| {
+                        let kit = Kit::neutral(true);
+                        el().w_full()
+                            .h_full()
+                            .children(window_view(&st.0, &kit, [1280.0, 820.0]))
+                    },
+                    (1280.0, 820.0),
+                    rune::Env::new(true, 1.0),
+                );
+                rt.frame(0.0);
+                let keys: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+                assert!(
+                    keys.iter().any(|k| k == "window-ambient"),
+                    "window-ambient must render in {mode:?}"
+                );
+                assert!(
+                    keys.iter().any(|k| k == "ambient-snowbank"),
+                    "ambient-snowbank must render in {mode:?}"
+                );
+            }
+
+            // `Some("none")` explicitly turns ambient weather off even when theme declares Rain.
+            s.cfg.appearance.ambient_fx = Some("none".into());
+            assert!(effective_ambient(&s).is_none());
+            assert!(window_view(&s, &kit, [1280.0, 820.0]).is_none());
+        });
+    }
+
+    struct AmbientModeFixture(UiState);
+
+    impl UiState {
+        fn clone_for_ambient_test(&self, mode: crate::ui::Mode) -> AmbientModeFixture {
+            let (tx, _) = crate::model::commands::channel();
+            let mut next = UiState::new(tx);
+            next.cfg = self.cfg.clone();
+            next.mode = mode;
+            AmbientModeFixture(next)
+        }
+    }
+
+    #[test]
     fn palette_roles_and_multi_orb_bloom_resolve_against_kit_tokens() {
         let kit = Kit::neutral(true);
         let mut eff = sample_effects(AmbientKind::Bloom);
@@ -823,33 +1782,35 @@ mod tests {
 
     #[test]
     fn view_gates_on_theme_effects_reduced_transparency_and_stage_bounds() {
-        let (tx, _) = crate::model::commands::channel();
-        let mut s = UiState::new(tx);
-        let kit = Kit::neutral(true);
+        crate::ui::art::with_test_theme(|| {
+            let (tx, _) = crate::model::commands::channel();
+            let mut s = UiState::new(tx);
+            let kit = Kit::neutral(true);
 
-        // Activate a synthetic theme manifest declaring rain ambient effects.
-        let base_pack = crate::theme::store::builtin(crate::theme::DEFAULT_THEME_ID).unwrap();
-        let mut manifest = base_pack.manifest.clone();
-        manifest.effects = Some(sample_effects(AmbientKind::Rain));
-        crate::theme::apply::activate(crate::theme::apply::AppliedTheme {
-            manifest: std::sync::Arc::new(manifest),
-            scheme: crate::config::Scheme::Dark,
-            images: Default::default(),
-            sizes: Default::default(),
-            glyphs: Default::default(),
-            requested: std::time::Instant::now(),
-        })
-        .unwrap();
+            // Activate a synthetic theme manifest declaring rain ambient effects.
+            let base_pack = crate::theme::store::builtin(crate::theme::DEFAULT_THEME_ID).unwrap();
+            let mut manifest = base_pack.manifest.clone();
+            manifest.effects = Some(sample_effects(AmbientKind::Rain));
+            crate::theme::apply::activate(crate::theme::apply::AppliedTheme {
+                manifest: std::sync::Arc::new(manifest),
+                scheme: crate::config::Scheme::Dark,
+                images: Default::default(),
+                sizes: Default::default(),
+                glyphs: Default::default(),
+                requested: std::time::Instant::now(),
+            })
+            .unwrap();
 
-        assert!(view(&s, &kit, [1200.0, 800.0], [0.0, 0.0]).is_some());
-        assert!(view(&s, &kit, [1.0, 800.0], [0.0, 0.0]).is_none());
-        assert!(view(&s, &kit, [1200.0, 0.5], [0.0, 0.0]).is_none());
+            assert!(view(&s, &kit, [1200.0, 800.0], [0.0, 0.0]).is_some());
+            assert!(view(&s, &kit, [1.0, 800.0], [0.0, 0.0]).is_none());
+            assert!(view(&s, &kit, [1200.0, 0.5], [0.0, 0.0]).is_none());
 
-        s.cfg.appearance.theme_effects = false;
-        assert!(view(&s, &kit, [1200.0, 800.0], [0.0, 0.0]).is_none());
+            s.cfg.appearance.theme_effects = false;
+            assert!(view(&s, &kit, [1200.0, 800.0], [0.0, 0.0]).is_none());
 
-        s.cfg.appearance.theme_effects = true;
-        s.cfg.appearance.reduced_transparency = true;
-        assert!(view(&s, &kit, [1200.0, 800.0], [0.0, 0.0]).is_none());
+            s.cfg.appearance.theme_effects = true;
+            s.cfg.appearance.reduced_transparency = true;
+            assert!(view(&s, &kit, [1200.0, 800.0], [0.0, 0.0]).is_none());
+        });
     }
 }

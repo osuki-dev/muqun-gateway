@@ -340,6 +340,9 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
     // unrounded `main-pane` border.
     chrome.c.border_muted = chrome.c.border_muted.alpha(0.0);
     let window = cx.layout_size("shell");
+    let ambient_size = window
+        .or_else(|| cx.layout_size("window-stage"))
+        .unwrap_or([1280.0, 820.0]);
     if s.active_plugin_page.is_some() {
         chrome.radius.lg = 0.0;
     }
@@ -377,6 +380,10 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
                     .flatten(),
             )
             .child(split.build(&chrome))
+            .children(
+                super::fx::ambient::window_view(s, k, ambient_size)
+                    .map(|a| a.inert().a11y_hidden()),
+            )
             .children(sidebar_brand(
                 s,
                 k,
@@ -412,6 +419,9 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
                 .flatten(),
         )
         .child(split.build(&chrome))
+        .children(
+            super::fx::ambient::window_view(s, k, ambient_size).map(|a| a.inert().a11y_hidden()),
+        )
         .children(sidebar_brand(
             s,
             k,

@@ -1231,7 +1231,8 @@ fn quick_start(s: &UiState, k: &Kit, look: &Look, layer: &mut Vec<El>, size: [f3
         .key("home-composer-card-wrap")
         .w_full()
         .child(card)
-        .children(composer_overhang(s, size[0]));
+        .children(composer_overhang(s, size[0]))
+        .children(super::fx::ambient::composer_snowcap(s, k, size[0]));
     // A frame the pack drew to reach past the field sits over its edges.
     col()
         .key("home-dock")
@@ -1559,7 +1560,6 @@ pub fn view(
         dock: [dock_w, dock_h],
         dock_top,
     };
-    let ambient = super::fx::ambient::view(s, k, [w, full_h], s.home_parallax_offset(6.5, 4.5));
     let art = stage_art(s, k, &look, stage);
     let composer = quick_start(s, k, &look, layer, [dock_w, dock_h]);
     // The ground the composer stands on: the page colour rising behind it,
@@ -1585,7 +1585,6 @@ pub fn view(
         .h(full_h)
         .offset(0.0, -lift)
         .offset_motion(rune::Anim::INSTANT)
-        .children(ambient)
         .children(art.into_iter().map(|a| look.arrive(a.a11y_hidden(), 0)))
         .children(ground)
         .child(
