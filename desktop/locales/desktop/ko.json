@@ -1691,5 +1691,7 @@
   "Verification check": "Verification check",
   "Needs answer": "Needs answer",
   "Batch": "Batch",
-  "Interrupted by a gateway restart before finishing": "Interrupted by a gateway restart before finishing"
+  "Interrupted by a gateway restart before finishing": "Interrupted by a gateway restart before finishing",
+  "Theme visual effects": "테마 시각 효과",
+  "Ambient weather, parallax, shader borders and interactive bursts.": "환경 파티클, 시차 효과, 셰이더 테두리 및 인터랙티브 효과를 표시합니다."
 }

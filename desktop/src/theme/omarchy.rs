@@ -141,7 +141,7 @@ fn from_bytes(bytes: &[u8], requested: Instant) -> anyhow::Result<AppliedTheme> 
     for variant in [&mut manifest.variants.light, &mut manifest.variants.dark] {
         variant.colors = colors.clone();
         variant.surfaces = None;
-        variant._effects = None;
+        variant.effects = None;
         variant.terminal = super::pack::Terminal {
             background: bg.clone(),
             background_opacity: None,

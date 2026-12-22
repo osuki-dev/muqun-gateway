@@ -1691,5 +1691,7 @@
   "Verification check": "Verification check",
   "Needs answer": "Needs answer",
   "Batch": "Batch",
-  "Interrupted by a gateway restart before finishing": "Interrupted by a gateway restart before finishing"
+  "Interrupted by a gateway restart before finishing": "Interrupted by a gateway restart before finishing",
+  "Theme visual effects": "Theme visual effects",
+  "Ambient weather, parallax, shader borders and interactive bursts.": "Ambient weather, parallax, shader borders and interactive bursts."
 }

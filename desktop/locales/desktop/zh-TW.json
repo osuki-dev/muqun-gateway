@@ -1691,5 +1691,7 @@
   "Verification check": "驗證檢查",
   "Needs answer": "待回覆",
   "Batch": "批次",
-  "Interrupted by a gateway restart before finishing": "閘道器重啟導致任務在完成前中斷"
+  "Interrupted by a gateway restart before finishing": "閘道器重啟導致任務在完成前中斷",
+  "Theme visual effects": "主題視覺特效",
+  "Ambient weather, parallax, shader borders and interactive bursts.": "環境天氣粒子、景深視差、著色器流光邊框與互動迸發特效。"
 }

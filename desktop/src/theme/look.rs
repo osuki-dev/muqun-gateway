@@ -25,6 +25,9 @@ pub struct Look {
     /// app's own frost pass would be a second, paid one).
     pub blur: bool,
     pub motion: bool,
+    /// Theme ambient weather, parallax, shader borders, and interactive bursts
+    /// (`!reduced_motion && theme_effects && !gpu_lost()`).
+    pub effects: bool,
     pub dark: bool,
     /// User's custom global desktop opacity (`0.35..=1.0`), when configured
     /// and transparency is not reduced.
@@ -177,6 +180,7 @@ impl Look {
             see_through,
             blur: glass && !see_through && pixels > 0.0 && pixels <= BLUR_PIXEL_BUDGET,
             motion: !appearance.reduced_motion,
+            effects: !appearance.reduced_motion && appearance.theme_effects && !lost,
             dark,
             opacity,
         }
@@ -489,6 +493,16 @@ impl Look {
             .a11y_hidden()
     }
 
+    /// Effective entrance spring, honoring the active theme's `desktop.effects.spring`
+    /// preset (`crisp`, `balanced`, `bouncy`) when motion is enabled.
+    pub fn arrive_spring(&self) -> Spring {
+        match super::apply::desktop().and_then(|d| d.spring) {
+            Some(super::pack::DesktopSpringPreset::Crisp) => Spring::new(0.24, 0.0),
+            Some(super::pack::DesktopSpringPreset::Bouncy) => Spring::new(0.48, 0.28),
+            _ => ARRIVE,
+        }
+    }
+
     /// An element arriving: slides up a little and fades, `i` steps late.
     pub fn arrive(&self, e: El, i: usize) -> El {
         if !self.motion {
@@ -499,7 +513,7 @@ impl Look {
                 .combined(Transition::opacity())
                 .combined(Transition::scale(0.985)),
         )
-        .motion(ARRIVE)
+        .motion(self.arrive_spring())
         .enter_delay(0.045 * i as f32)
     }
 

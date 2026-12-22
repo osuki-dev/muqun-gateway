@@ -129,6 +129,10 @@ fn default_computer() -> String {
     "local".to_string()
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 pub fn normalize_active_computer(id: &str) -> String {
     match id.trim() {
         "" | "self" | "local" | "all" => "local".to_string(),
@@ -539,6 +543,9 @@ pub struct Appearance {
     pub reduced_motion: bool,
     /// "Reduce transparency" (§6.1d): glass surfaces fall back to solid.
     pub reduced_transparency: bool,
+    /// Theme ambient weather, parallax, shader borders, and interactive bursts.
+    #[serde(default = "default_true")]
+    pub theme_effects: bool,
     pub density: Density,
     /// Text size, 0.85..=1.3 of the kit's own sizes (1 is the kit's).
     pub text_scale: f32,
@@ -620,6 +627,7 @@ impl Default for Appearance {
             theme_id: crate::theme::DEFAULT_THEME_ID.to_string(),
             reduced_motion: false,
             reduced_transparency: false,
+            theme_effects: true,
             density: Density::Comfortable,
             text_scale: 1.0,
             shape: Shape::Soft,
@@ -991,6 +999,7 @@ pub enum ConfigEdit {
     AnnouncedDesktopUpdate(String),
     ReducedMotion(bool),
     ReducedTransparency(bool),
+    ThemeEffects(bool),
     WindowOpacity(Option<f32>),
     SplitGap(Option<f32>),
     Notifications(bool),
@@ -1160,6 +1169,7 @@ impl ConfigEdit {
             | Self::GatewayLocalOnly(_)
             | Self::ReducedMotion(_)
             | Self::ReducedTransparency(_)
+            | Self::ThemeEffects(_)
             | Self::WindowOpacity(_)
             | Self::SplitGap(_)
             | Self::Notifications(_)
@@ -1214,6 +1224,7 @@ impl DesktopConfig {
             ConfigEdit::GatewayLocalOnly(on) => self.general.gateway_local_only = on,
             ConfigEdit::ReducedMotion(on) => self.appearance.reduced_motion = on,
             ConfigEdit::ReducedTransparency(on) => self.appearance.reduced_transparency = on,
+            ConfigEdit::ThemeEffects(on) => self.appearance.theme_effects = on,
             ConfigEdit::WindowOpacity(opacity) => {
                 self.appearance.window_opacity = opacity
                     .filter(|v| v.is_finite())
