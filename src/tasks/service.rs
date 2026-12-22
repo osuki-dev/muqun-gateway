@@ -1766,6 +1766,34 @@ impl TaskService {
         let _ = self.save_report(&task.id, &clean).await;
     }
 
+    /// Structured attempt/failover provenance when a run task switched
+    /// executors (`attempts.len() > 1`), so the Lead always sees the original
+    /// agent/model, why it stopped, and who took over.
+    pub(crate) async fn task_failover_json(&self, id: &TaskId) -> Option<Value> {
+        let rows = self.attempts(id).await.ok()?;
+        if rows.len() <= 1 {
+            return None;
+        }
+        let first = &rows[0];
+        let current = rows.last()?;
+        Some(json!({
+            "attempts_count": rows.len(),
+            "initial_agent": first.agent,
+            "initial_model": first.model,
+            "initial_end_reason": first.end_reason,
+            "current_agent": current.agent,
+            "current_model": current.model,
+            "current_attempt": current.n,
+            "attempts": rows.iter().map(|r| json!({
+                "n": r.n,
+                "agent": r.agent,
+                "model": r.model,
+                "asid": r.asid,
+                "end_reason": r.end_reason,
+            })).collect::<Vec<_>>(),
+        }))
+    }
+
     pub(crate) fn pending_queued_sends(&self, task_id: &TaskId) -> u32 {
         self.live
             .lock()
@@ -2839,6 +2867,9 @@ impl TaskService {
             }
             if self.has_report(&task.id).await {
                 view["has_report"] = json!(true);
+            }
+            if let Some(failover) = self.task_failover_json(&task.id).await {
+                view["failover"] = failover;
             }
             if REPORTED_STATES.contains(&task.state) {
                 let is_review_task = self

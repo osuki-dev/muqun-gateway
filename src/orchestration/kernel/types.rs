@@ -69,6 +69,8 @@ pub(crate) struct WorkSpec {
     pub tier: Option<Tier>,
     pub acceptance: Option<String>,
     pub isolation: Isolation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_escalation: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -503,6 +505,8 @@ pub(crate) enum Input {
     },
     SkipItem {
         task_id: String,
+        #[serde(default)]
+        quiet: bool,
     },
     ItemCreated {
         task_id: String,

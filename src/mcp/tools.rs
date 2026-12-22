@@ -641,6 +641,9 @@ pub(crate) struct DelegateArgs {
     /// "auto" (default), "shared" (work in the project directory) or "worktree" (not available yet; refused).
     #[serde(default)]
     pub isolation: Option<IsolationArg>,
+    /// Optional cross-pool escalation control (default true, using all user-configured pools): set false only if this sub-task must wait/hold on the fast Bot pool rather than escalating to the Shepherd pool when every fast Bot is exhausted.
+    #[serde(default)]
+    pub allow_escalation: Option<bool>,
     /// Optional caller-supplied idempotency key (1..=96 letters, digits, '-', '_', '.'): retrying a timed-out call with the same key returns the existing task instead of starting a second Bot.
     #[serde(default)]
     pub idempotency_key: Option<String>,
@@ -793,6 +796,7 @@ impl DelegateArgs {
             },
             acceptance,
             isolation,
+            allow_escalation: self.allow_escalation,
         })
     }
 
@@ -2318,7 +2322,21 @@ impl MuqunMcp {
                 )
                 .await
             {
-                Ok(view) => (view, run_id),
+                Ok(view) => {
+                    if let Some(ref rid) = run_id {
+                        let _ = crate::orchestration::kernel::submit(
+                            &self.state,
+                            rid,
+                            crate::orchestration::kernel::types::Input::SkipItem {
+                                task_id: prev.id.0.clone(),
+                                quiet: true,
+                            },
+                            None,
+                        )
+                        .await;
+                    }
+                    (view, run_id)
+                }
                 Err(error) => return Ok(delegate_error(agent.as_deref(), error)),
             }
         } else {
@@ -3024,6 +3042,9 @@ impl MuqunMcp {
                 let queued = state.tasks.pending_queued_sends(&id);
                 if queued > 0 {
                     out["pending_queued_messages"] = json!(queued);
+                }
+                if let Some(failover) = state.tasks.task_failover_json(&id).await {
+                    out["failover"] = failover;
                 }
                 redact_json_strings(&mut out);
                 return Ok(CallToolResult::structured(

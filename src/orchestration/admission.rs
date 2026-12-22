@@ -438,7 +438,7 @@ pub(crate) async fn admit(
     if !standing.lead {
         return Err(Refusal::Code(BOTS_CANNOT_DELEGATE));
     }
-    let current = super::settings::for_dispatch(&state.db, run)
+    let mut current = super::settings::for_dispatch(&state.db, run)
         .await
         .map_err(|_| {
             Refusal::Pool(PoolRefusal::new(
@@ -446,6 +446,13 @@ pub(crate) async fn admit(
                 "Current model pools could not be read; no Bot was started".into(),
             ))
         })?;
+    if let Some(ref mut effective) = current {
+        if !effective.request.agent_pool.is_empty() {
+            effective.state.worker_statuses =
+                super::candidates::probe_specs(state, effective.request.agent_pool.clone(), false)
+                    .await;
+        }
+    }
     let run = current.as_ref().unwrap_or(run);
     if current.is_some()
         && run.request.agent_pool.is_empty()
@@ -689,6 +696,13 @@ pub(crate) async fn run_overview_json(
         if let Some(u) = usage {
             entry["usage"] = u;
         }
+        if let Some(failover) = state
+            .tasks
+            .task_failover_json(&TaskId(view.task_id.clone()))
+            .await
+        {
+            entry["failover"] = failover;
+        }
         subtasks.push(entry);
     }
 
@@ -879,10 +893,37 @@ fn apply_pool_defaults_for_tier(
         }
     };
 
+    let is_exhausted = |spec: &ReviewerSpec| {
+        run.state
+            .exhausted_candidates
+            .contains(&candidate_key(spec))
+            || run
+                .state
+                .worker_statuses
+                .iter()
+                .find(|s| candidate_key(&s.spec) == candidate_key(spec))
+                .is_some_and(|s| !s.is_usable())
+    };
     let mut worker_specs: Vec<&ReviewerSpec> = Vec::new();
     for status in &run.state.worker_statuses {
-        if status.is_usable() && machine_matches(&status.spec) {
+        if status.is_usable()
+            && !run
+                .state
+                .exhausted_candidates
+                .contains(&candidate_key(&status.spec))
+            && machine_matches(&status.spec)
+        {
             worker_specs.push(&status.spec);
+        }
+    }
+    for spec in &run.request.agent_pool {
+        if !is_exhausted(spec)
+            && machine_matches(spec)
+            && !worker_specs
+                .iter()
+                .any(|existing| candidate_key(existing) == candidate_key(spec))
+        {
+            worker_specs.push(spec);
         }
     }
     for spec in &run.request.agent_pool {
@@ -1471,6 +1512,36 @@ mod worker_pool_defaults_tests {
         assert_eq!(local_default.agent_id.as_deref(), Some("codex"));
         assert_eq!(local_default.model.as_deref(), Some("openai/gpt-6.2-sol"));
         assert_eq!(local_default.variant.as_deref(), Some("xhigh"));
+    }
+
+    #[test]
+    fn pool_defaults_automatically_skip_exhausted_first_bot_to_next_configured_bot() {
+        let mut run = test_run_with_opencode_pool();
+        let first_opencode = ReviewerSpec {
+            agent: "opencode".into(),
+            model: Some("nexus-fireworks/auto".into()),
+            variant: Some("high".into()),
+            machine: None,
+        };
+        let second_claude = ReviewerSpec {
+            agent: "claude".into(),
+            model: Some("claude/default".into()),
+            variant: None,
+            machine: None,
+        };
+        run.request.agent_pool = vec![first_opencode.clone(), second_claude];
+        run.state.worker_statuses.clear();
+        run.state
+            .exhausted_candidates
+            .push(candidate_key(&first_opencode));
+
+        let mut req = crate::tasks::service::DelegateRequest {
+            goal: "implement shipping rework".into(),
+            ..Default::default()
+        };
+        apply_worker_pool_defaults_from_run(&run, &mut req, false);
+        assert_eq!(req.agent_id.as_deref(), Some("claude"));
+        assert_eq!(req.model.as_deref(), Some("claude/default"));
     }
 }
 

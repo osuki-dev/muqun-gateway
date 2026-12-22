@@ -669,6 +669,25 @@ pub(crate) async fn message(state: &AppState, child: &Task) -> String {
     let who = who.trim_start_matches(['/', '!', ':', ' ']);
     let who = if who.is_empty() { "A sub-task" } else { who };
     let mut raw = task_report_body(state, child).await.unwrap_or_default();
+    if let Some(failover) = state.tasks.task_failover_json(&child.id).await {
+        let init_agent = failover["initial_agent"].as_str().unwrap_or("unknown");
+        let init_model = failover["initial_model"]
+            .as_str()
+            .map(|m| format!(" ({m})"))
+            .unwrap_or_default();
+        let reason = failover["initial_end_reason"]
+            .as_str()
+            .unwrap_or("failover");
+        let cur_agent = failover["current_agent"].as_str().unwrap_or("unknown");
+        let cur_model = failover["current_model"]
+            .as_str()
+            .map(|m| format!(" ({m})"))
+            .unwrap_or_default();
+        let cur_n = failover["current_attempt"].as_u64().unwrap_or(2);
+        raw.push_str(&format!(
+            "\n\n[Note: executor switched automatically from {init_agent}{init_model} ({reason}) to {cur_agent}{cur_model} on attempt #{cur_n}.]"
+        ));
+    }
     if let Some((archived, _)) = state.tasks.report_of(&child.id).await {
         let chars = archived.chars().count();
         raw.push_str(&format!(

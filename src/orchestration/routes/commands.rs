@@ -192,7 +192,10 @@ pub(super) async fn skip_item(
     command(
         &state,
         &id,
-        Input::SkipItem { task_id },
+        Input::SkipItem {
+            task_id,
+            quiet: false,
+        },
         client_ref(request.client_ref)?,
     )
     .await

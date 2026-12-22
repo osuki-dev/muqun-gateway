@@ -148,7 +148,7 @@ fn offered(state: &RunState, input: &Input, action: &str) -> bool {
                     && shown.params.item.as_ref() == Some(task_id))
         }
         // The Lead cannot be skipped: nothing would be left to finish the run.
-        Input::SkipItem { task_id } => {
+        Input::SkipItem { task_id, .. } => {
             failed(task_id)
                 && state
                     .items
@@ -393,7 +393,7 @@ impl Step {
             Input::Rework { feedback, chosen } => self.rework(feedback.as_deref(), *chosen),
             Input::Cancel => self.cancel(),
             Input::RetryItem { task_id, agent } => self.retry(task_id, agent.as_ref()),
-            Input::SkipItem { task_id } => self.skip(task_id),
+            Input::SkipItem { task_id, quiet } => self.skip(task_id, *quiet),
             Input::ItemCreated {
                 task_id,
                 role,
@@ -1779,18 +1779,20 @@ impl Step {
         "remind_lead"
     }
 
-    fn skip(&mut self, task_id: &str) -> &'static str {
+    fn skip(&mut self, task_id: &str, quiet: bool) -> &'static str {
         let Some(item) = self.item_mut(task_id) else {
             return "noop";
         };
         item.status = ItemStatus::Skipped;
-        let tag = format!("s{task_id}.{}", item.attempt);
-        let text = format!(
-            "The person skipped \"{}\". Continue without it.",
-            item.title
-        );
-        if let Some(lead) = self.lead_id() {
-            self.send(&lead, tag, text, SendMode::Turn);
+        if !quiet {
+            let tag = format!("s{task_id}.{}", item.attempt);
+            let text = format!(
+                "The person dismissed failed sub-task {task_id} (\"{}\"): do not wait on or retry that failed sub-task ID (keep any work already completed elsewhere for it, and continue).",
+                item.title
+            );
+            if let Some(lead) = self.lead_id() {
+                self.send(&lead, tag, text, SendMode::Turn);
+            }
         }
         self.work_settled();
         "skip_item"
