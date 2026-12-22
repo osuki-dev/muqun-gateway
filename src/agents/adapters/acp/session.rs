@@ -128,7 +128,7 @@ pub trait AcpProvider: Send + Sync + 'static {
         false
     }
     /// Advertise form elicitation; questions arrive as `elicitation/create`.
-    const FORM_ELICITATION: bool = false;
+    const FORM_ELICITATION: bool = true;
     /// What the agent's own tool vocabulary means for a permission: the
     /// `rawInput` fields, in order, that carry an execute permission's
     /// complete shell command (the ACP convention is `command`; an agent whose

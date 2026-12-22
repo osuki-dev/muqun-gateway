@@ -234,6 +234,8 @@ impl AcpProvider for AntigravityProvider {
     const KIND: &'static str = "antigravity";
     const LABEL: &'static str = "Antigravity";
     const ARGS: &'static [&'static str] = &["acp"];
+    // `agy acp` (>= 1.5) sends `ask_question` via `elicitation/create` (`mode: "form"`).
+    const FORM_ELICITATION: bool = true;
     const DELETE_LISTED: bool = true;
     const STORED_DELETE: bool = true;
     fn supports_prompt_steering(capabilities: &Value, version: Option<&str>) -> bool {

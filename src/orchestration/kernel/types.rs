@@ -505,8 +505,6 @@ pub(crate) enum Input {
     },
     SkipItem {
         task_id: String,
-        #[serde(default)]
-        quiet: bool,
     },
     ItemCreated {
         task_id: String,

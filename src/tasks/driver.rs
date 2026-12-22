@@ -273,9 +273,11 @@ async fn pass(state: &AppState) -> usize {
                 .filter(|task| !state.tasks.stopped_there(task)),
         );
     }
-    // Track the newest dispatched delegation task bound to each agent session so
-    // older turns are never revived or reopened when a newer turn runs on it.
-    let mut latest_by_asid: HashMap<String, (u64, String)> = HashMap::new();
+    // Track the newest dispatched delegation task bound to each agent session
+    // (including earlier attempts that later failed over to a different session)
+    // so older completed turns are never revived or reopened after a restart.
+    let mut latest_by_asid: HashMap<String, (u64, String)> =
+        state.tasks.attempt_session_owners().await;
     for task in &tasks {
         if task.kind != TaskKind::Delegation
             || matches!(task.state, TaskState::Queued | TaskState::Dispatching)
@@ -312,8 +314,18 @@ async fn pass(state: &AppState) -> usize {
                     }
                     // Only a session that ran a turn since is read: reading
                     // one loads it, which for an ACP agent starts its process.
+                    // For a task that settled before this Gateway booted (with
+                    // no queued messages), pre-restart `time_idle` is historical
+                    // and must never resurrect the completed task.
                     if let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await {
-                        if !state.tasks.ran_since(&manager, asid, task.updated_ms).await {
+                        let since_ms = if task.updated_ms < state.tasks.started_ms()
+                            && state.tasks.pending_queued_sends(&task.id) == 0
+                        {
+                            state.tasks.started_ms()
+                        } else {
+                            task.updated_ms
+                        };
+                        if !state.tasks.ran_since(&manager, asid, since_ms).await {
                             continue;
                         }
                         let items = manager
@@ -489,7 +501,13 @@ async fn settle_delegation(state: &AppState, task: &Task, agent_id: &str, asid: 
     if !state.tasks.moves(task, &ended).await {
         return false;
     }
-    settled(state, task, sourced(ended, SOURCE)).await
+    let source =
+        if ended.to == TaskState::IdleUnconfirmed && task.updated_ms < state.tasks.started_ms() {
+            super::service::RESTART_INTERRUPTED
+        } else {
+            SOURCE
+        };
+    settled(state, task, sourced(ended, source)).await
 }
 
 /// A reopened task whose session shows no prompt after the agent's own
@@ -1190,5 +1208,98 @@ mod tests {
         // Even a second 60s reconcile pass while waiting on quota backoff keeps it Working!
         assert_eq!(reconcile(&state).await, 0);
         assert_eq!(state_of(&state, &id).await.state, TaskState::Working);
+    }
+
+    #[tokio::test]
+    async fn reconcile_never_resurrects_older_done_task_after_newer_task_failed_over_to_another_session(
+    ) {
+        let state = test_state("admin", Vec::new());
+        let now = now_ms();
+        let mut old_ses = fake_session("ses_noon_shipping", now + 20_000);
+        old_ses.time_idle = Some(now + 20_000);
+        let new_ses = fake_session("ses_failover_claude", now + 30_000);
+        let mut agent = FakeAgent::new("opencode");
+        agent.sessions = vec![old_ses, new_ses];
+        agent.session_timelines.insert(
+            "ses_noon_shipping".into(),
+            vec![crate::agents::domain::TimelineItem {
+                id: "u-later".into(),
+                message_id: "m-later".into(),
+                role: crate::agents::domain::TimelineRole::User,
+                part: crate::agents::domain::AgentPart::Text {
+                    text: "reused turn before quota failover".into(),
+                },
+                seq: 2,
+                updated_ms: now + 15_000,
+                ordinal: 1,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            }],
+        );
+        state.agent_runtime.attach_for_test(agent.manager()).await;
+
+        // Task 1 completed cleanly at noon on `ses_noon_shipping`.
+        let mut t1 = delegation("ses_noon_shipping");
+        t1.created_ms = now - 60_000;
+        let id1 = working(&state, t1).await;
+        state
+            .tasks
+            .move_to(
+                &id1,
+                TaskChange {
+                    to: TaskState::Done,
+                    summary: Some("noon merged shipping rework done".into()),
+                    source: "tasks_complete".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        // Task 2 reused `ses_noon_shipping` on attempt #1, then failed over on
+        // attempt #2 to `ses_failover_claude` (so its `tasks.binding` moved to
+        // `ses_failover_claude`, leaving `ses_noon_shipping` in `task_attempts`).
+        let mut t2 = delegation("ses_failover_claude");
+        t2.created_ms = now - 10_000;
+        let id2 = working(&state, t2).await;
+        state
+            .tasks
+            .move_to(
+                &id2,
+                TaskChange {
+                    to: TaskState::Done,
+                    summary: Some("later task done after failover".into()),
+                    source: "tasks_complete".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let id2_str = id2.0.clone();
+        state
+            .db
+            .call(move |db| {
+                db.execute(
+                    "INSERT INTO task_attempts(task_id,n,agent,model,asid,started_ms,ended_ms,end_reason) \
+                     VALUES(?1,1,'opencode','nexus-fireworks/auto','ses_noon_shipping',?2,?3,'quota')",
+                    rusqlite::params![id2_str, (now - 10_000) as i64, (now - 5_000) as i64],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            state
+                .tasks
+                .latest_task_id_for_session("ses_noon_shipping")
+                .await,
+            Some(id2.clone())
+        );
+        assert_eq!(reconcile(&state).await, 0);
+        assert_eq!(state_of(&state, &id1).await.state, TaskState::Done);
+        assert_eq!(state_of(&state, &id2).await.state, TaskState::Done);
     }
 }

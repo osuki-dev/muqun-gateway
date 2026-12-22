@@ -8,9 +8,10 @@
 //! cancelled rather than half-answered.
 //!
 //! Claude Code's AskUserQuestion follows each choice question `K` with a
-//! free-text `K_custom` ("Other"). For a single choice that pair is one App
-//! field that also takes a typed answer: an offered choice goes back as `K`,
-//! anything else as `K_custom`.
+//! free-text `K_custom` ("Other"), and Antigravity's `ask_question` follows
+//! `K` with `K_other`. For a single choice that pair is one App field that
+//! also takes a typed answer: an offered choice goes back as `K`, anything
+//! else as its companion key.
 use std::collections::HashMap;
 
 use serde_json::{json, Map, Value};
@@ -105,6 +106,7 @@ pub(crate) fn form(rpc_id: &Value, session: &str, params: &Value) -> Option<Elic
         }
         let companion = key
             .strip_suffix("_custom")
+            .or_else(|| key.strip_suffix("_other"))
             .filter(|select| {
                 properties[*select]["type"] == "string"
                     && choices(&properties[*select]).is_some_and(|c| !c.is_empty())
@@ -377,5 +379,58 @@ mod tests {
         ] {
             assert!(form(&id, session, &params).is_none(), "{params}");
         }
+    }
+
+    #[test]
+    fn antigravity_ask_question_elicitation_folds_other_companion_field() {
+        let params = json!({
+            "mode": "form",
+            "sessionId": "agy-s1",
+            "toolCallId": "call_q1",
+            "message": "The agent has a question.",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "q1": {
+                        "type": "string",
+                        "title": "Pick one",
+                        "oneOf": [
+                            { "const": "1", "title": "Alpha" },
+                            { "const": "2", "title": "Beta" }
+                        ]
+                    },
+                    "q1_other": {
+                        "type": "string",
+                        "title": "Other",
+                        "description": "Optional free-form answer to: Pick one"
+                    }
+                }
+            }
+        });
+        let elicitation = form(&json!(7), "agy-s1", &params).expect("agy elicitation form");
+        assert_eq!(elicitation.form.id, "elicitation:7");
+        assert_eq!(elicitation.form.fields.len(), 1);
+        assert!(matches!(
+            &elicitation.form.fields[0],
+            FormField::String {
+                key,
+                title,
+                custom: true,
+                options,
+                ..
+            } if key == "q1"
+                && title == "Pick one"
+                && options.len() == 2
+                && options[0].value == "1"
+                && options[0].label == "Alpha"
+        ));
+        assert_eq!(
+            answer(&elicitation, &json!({ "q1": "1" })).unwrap(),
+            json!({ "action": "accept", "content": { "q1": "1" } })
+        );
+        assert_eq!(
+            answer(&elicitation, &json!({ "q1": "Gamma" })).unwrap(),
+            json!({ "action": "accept", "content": { "q1_other": "Gamma" } })
+        );
     }
 }

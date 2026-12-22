@@ -29,6 +29,27 @@ const BATCH: usize = 50;
 const SWEEP: Duration = Duration::from_secs(30);
 /// How long a failed send is tried again before its result is given up.
 const RETRY_WITHIN: Duration = Duration::from_secs(60 * 60);
+/// Maximum file paths inlined in notices and summary `answer` before pointing
+/// to `result.files` / `tasks.read(what: "changes")`.
+const INLINE_FILES_CAP: usize = 6;
+
+fn format_compact_file_list(heading: &str, files: &[&str]) -> String {
+    let shown: Vec<String> = files
+        .iter()
+        .take(INLINE_FILES_CAP)
+        .map(|p| format!("`{p}`"))
+        .collect();
+    if files.len() <= INLINE_FILES_CAP {
+        format!("**{heading} ({}):** {}", files.len(), shown.join(", "))
+    } else {
+        let more = files.len() - INLINE_FILES_CAP;
+        format!(
+            "**{heading} ({}):** {} (+{more} more)",
+            files.len(),
+            shown.join(", ")
+        )
+    }
+}
 
 /// Maximum characters for a single task notice delivered to a parent session.
 /// Matches `MAX_SUMMARY_BYTES` (32 KiB) so full multi-section Bot reports are
@@ -561,8 +582,7 @@ fn append_work_result(
         if !body.is_empty() {
             body.push_str("\n\n");
         }
-        body.push_str("**Files:** ");
-        body.push_str(&missing_files.join(", "));
+        body.push_str(&format_compact_file_list("Files", &missing_files));
     }
     let missing_verify: Vec<String> = result
         .verification
@@ -570,7 +590,7 @@ fn append_work_result(
         .filter(|v| !v.command.trim().is_empty() && !body.contains(v.command.trim()))
         .map(|v| match v.passed {
             Some(true) => format!("`{}` (passed)", v.command.trim()),
-            Some(false) => format!("`{}` (failed)", v.command.trim()),
+            Some(false) => format!("`{}` (**failed**)", v.command.trim()),
             None => format!("`{}`", v.command.trim()),
         })
         .collect();
@@ -578,8 +598,19 @@ fn append_work_result(
         if !body.is_empty() {
             body.push_str("\n\n");
         }
-        body.push_str("**Verification:** ");
-        body.push_str(&missing_verify.join(", "));
+        if missing_verify.len() == 1 {
+            body.push_str("**Verification:** ");
+            body.push_str(&missing_verify[0]);
+        } else {
+            body.push_str("**Verification:**\n");
+            for (idx, item) in missing_verify.iter().enumerate() {
+                if idx > 0 {
+                    body.push('\n');
+                }
+                body.push_str("- ");
+                body.push_str(item);
+            }
+        }
     }
     let missing_open: Vec<String> = result
         .open_issues
@@ -640,8 +671,10 @@ pub(crate) async fn task_report_body(state: &AppState, child: &Task) -> Option<S
         if !raw.is_empty() {
             raw.push_str("\n\n");
         }
-        raw.push_str("**Observed modified files (session timeline):** ");
-        raw.push_str(&missing_observed.join(", "));
+        raw.push_str(&format_compact_file_list(
+            "Observed modified files (session timeline)",
+            &missing_observed,
+        ));
     }
     let (redacted, _) = crate::mcp::reducer::redact_secrets(&raw);
     let trimmed = redacted.trim();
@@ -711,10 +744,25 @@ pub(crate) async fn message(state: &AppState, child: &Task) -> String {
              warm session in place via tasks.send or tasks.delegate with reuse_task_id.)",
         );
     }
+    let restart_interrupted = child.state == TaskState::IdleUnconfirmed
+        && state
+            .tasks
+            .events_of(&child.id)
+            .await
+            .ok()
+            .and_then(|evs| {
+                evs.last()
+                    .map(|e| e.source == super::service::RESTART_INTERRUPTED)
+            })
+            .unwrap_or(false);
     let result = markdown_result_with_hint(&raw, MAX_RESULT_CHARS, Some(&child.id.0));
     let (how, fallback) = match child.state {
         TaskState::Done => ("finished", "it is done."),
         TaskState::Waiting => ("needs an answer", "it is waiting for you."),
+        TaskState::IdleUnconfirmed if restart_interrupted => (
+            "was interrupted by a gateway restart before calling tasks.complete (its session is preserved; resume via tasks.send or reuse_task_id)",
+            "its turn was interrupted by a gateway restart.",
+        ),
         TaskState::IdleUnconfirmed => (
             "stopped without saying it is finished",
             "it left no message.",

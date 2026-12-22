@@ -578,12 +578,21 @@ pub(crate) async fn run_overview_json(
         .filter(|t| Some(t.task_id.as_str()) != lead_id.as_deref())
         .collect();
 
-    // Newest task_id bound to each session `asid` in chronological order.
-    let mut newest_for_asid: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
+    // Newest task_id bound to each session `asid` in chronological order,
+    // including sessions used by earlier attempts before a failover.
+    let mut newest_for_asid: std::collections::HashMap<String, (u64, String)> =
+        state.tasks.attempt_session_owners().await;
     for view in &subtasks_raw {
         if let crate::tasks::domain::TaskBinding::AgentSession { ref asid, .. } = view.binding {
-            newest_for_asid.insert(asid.clone(), view.task_id.clone());
+            let cand = (view.created_ms, view.task_id.clone());
+            newest_for_asid
+                .entry(asid.clone())
+                .and_modify(|best| {
+                    if cand > *best {
+                        *best = cand.clone();
+                    }
+                })
+                .or_insert(cand);
         }
     }
 
@@ -599,6 +608,7 @@ pub(crate) async fn run_overview_json(
         let superseded_by = match &view.binding {
             crate::tasks::domain::TaskBinding::AgentSession { asid, .. } => newest_for_asid
                 .get(asid)
+                .map(|(_, id)| id)
                 .filter(|newest| newest.as_str() != view.task_id.as_str())
                 .cloned(),
             _ => None,
@@ -706,6 +716,8 @@ pub(crate) async fn run_overview_json(
         subtasks.push(entry);
     }
 
+    let local_pools = super::pools::read(&state.db, &run).await.ok();
+    let pool_independent = local_pools.as_ref().is_some_and(|p| p.independent);
     let (shepherd_specs, agent_specs) = current_pools_of_run(state, run_id)
         .await
         .unwrap_or_default();
@@ -771,6 +783,16 @@ pub(crate) async fn run_overview_json(
         },
         "subtasks": subtasks,
         "current_pools": {
+            "source": if pool_independent {
+                "session_override"
+            } else {
+                "global_settings"
+            },
+            "session_override_note": if pool_independent {
+                Some("This conversation uses an independent per-session pool override; global Shepherd pool additions do not apply here unless this session's pool override is reset to follow global settings.")
+            } else {
+                None
+            },
             "shepherd_pool": shepherd_health,
             "agent_pool": agent_health,
         },
@@ -1229,7 +1251,9 @@ fn pool_rule(
     if of_agent.is_empty() {
         return Err(PoolRefusal::new(
             PoolReason::Agent,
-            format!("agent `{named}` is not in this run's pools; delegate to one of: {allowed}"),
+            format!(
+                "agent `{named}` is not in this run's pools (omit agent_id and model to follow current pool priority); delegate to one of: {allowed}"
+            ),
         ));
     }
     let placed: Vec<&ReviewerSpec> = of_agent

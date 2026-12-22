@@ -88,6 +88,9 @@ const TIMELINE_PAGE: usize = 50;
 /// kept, so the page fits an MCP result whole.
 const TIMELINE_PAGE_BYTES: usize = 12 * 1024;
 const SOURCE: &str = "task_service";
+/// Event `source` recorded when a task that was `Working` before a Gateway
+/// restart settles to `IdleUnconfirmed` because the restart interrupted its turn.
+pub(crate) const RESTART_INTERRUPTED: &str = "gateway_restart";
 /// The largest completion summary taken (`tasks.complete`, `/complete`),
 /// before it is cut to one line of [`SUMMARY_CHARS`].
 pub(crate) const MAX_SUMMARY_BYTES: usize = 32 * 1024;
@@ -957,7 +960,13 @@ impl TaskService {
         let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await else {
             return false;
         };
-        if !self.ran_since(&manager, asid, task.updated_ms).await {
+        let since_ms =
+            if task.updated_ms < self.started_ms && self.pending_queued_sends(&task.id) == 0 {
+                self.started_ms
+            } else {
+                task.updated_ms
+            };
+        if !self.ran_since(&manager, asid, since_ms).await {
             return false;
         }
         // Reconciliation may discover a turn after its answer already arrived.
@@ -993,6 +1002,10 @@ impl TaskService {
             stops_owed: Mutex::default(),
             stopped_there: Mutex::default(),
         }
+    }
+
+    pub(crate) fn started_ms(&self) -> u64 {
+        self.started_ms
     }
 
     /// `line` is what open task `id` is doing now: kept for its views at
@@ -3994,7 +4007,47 @@ impl TaskService {
         }
     }
 
-    /// The newest-created task ever bound to agent session `asid`.
+    /// Newest `(created_ms, task_id)` for every agent session `asid` ever
+    /// recorded in `task_attempts`, so a session whose task later failed over
+    /// to a second session still knows a newer task ran on it.
+    pub(crate) async fn attempt_session_owners(&self) -> HashMap<String, (u64, String)> {
+        let Ok(sql) = self.sql() else {
+            return HashMap::new();
+        };
+        sql.call(|c| {
+            let mut stmt = c.prepare(
+                "SELECT a.asid, t.created_ms, t.id
+                 FROM task_attempts a
+                 JOIN tasks t ON t.id = a.task_id
+                 WHERE a.asid IS NOT NULL AND a.asid != ''",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)? as u64,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            let mut out: HashMap<String, (u64, String)> = HashMap::new();
+            for row in rows {
+                let (asid, created_ms, task_id) = row?;
+                let cand = (created_ms, task_id);
+                out.entry(asid)
+                    .and_modify(|best| {
+                        if cand > *best {
+                            *best = cand.clone();
+                        }
+                    })
+                    .or_insert(cand);
+            }
+            Ok(out)
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// The newest-created task ever bound to agent session `asid` (either via
+    /// its current `binding` or an earlier `task_attempts.asid` before failover).
     pub(crate) async fn latest_task_id_for_session(&self, asid: &str) -> Option<TaskId> {
         let tasks = self
             .store
@@ -4005,14 +4058,50 @@ impl TaskService {
             })
             .await
             .ok()?;
-        tasks
+        let from_bindings = tasks
             .into_iter()
             .filter(|t| {
                 t.kind == TaskKind::Delegation
                     && !matches!(t.state, TaskState::Queued | TaskState::Dispatching)
             })
             .max_by_key(|t| (t.created_ms, t.id.0.clone()))
-            .map(|t| t.id)
+            .map(|t| (t.created_ms, t.id));
+        let from_attempts = match self.sql() {
+            Ok(sql) => {
+                let asid_owned = asid.to_owned();
+                sql.call(move |c| {
+                    let mut stmt = c.prepare(
+                        "SELECT t.created_ms, t.id
+                         FROM task_attempts a
+                         JOIN tasks t ON t.id = a.task_id
+                         WHERE a.asid = ?1",
+                    )?;
+                    let rows = stmt.query_map([asid_owned], |row| {
+                        Ok((row.get::<_, i64>(0)? as u64, TaskId(row.get(1)?)))
+                    })?;
+                    let mut best: Option<(u64, TaskId)> = None;
+                    for row in rows {
+                        let cand = row?;
+                        if best
+                            .as_ref()
+                            .is_none_or(|b| (cand.0, &cand.1 .0) > (b.0, &b.1 .0))
+                        {
+                            best = Some(cand);
+                        }
+                    }
+                    Ok(best)
+                })
+                .await
+                .ok()
+                .flatten()
+            }
+            Err(_) => None,
+        };
+        from_bindings
+            .into_iter()
+            .chain(from_attempts)
+            .max_by(|a, b| (a.0, &a.1 .0).cmp(&(b.0, &b.1 .0)))
+            .map(|(_, id)| id)
     }
 
     /// Close one superseded open task bound to a session that now has a newer turn.

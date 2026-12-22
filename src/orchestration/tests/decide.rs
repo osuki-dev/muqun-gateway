@@ -884,12 +884,11 @@ fn a_failed_item_stops_only_that_item() {
         &lead.state,
         &Input::SkipItem {
             task_id: "a".into(),
-            quiet: false,
         },
         70,
     );
     assert_eq!(find(&skipped.state, "a").status, ItemStatus::Skipped);
-    assert_eq!(sends_to(&skipped, "lead").len(), 1);
+    assert!(sends_to(&skipped, "lead").is_empty());
 }
 
 #[test]
@@ -1123,7 +1122,6 @@ fn commands_outside_the_offered_actions_are_refused() {
             lead_failed,
             Input::SkipItem {
                 task_id: "lead".into(),
-                quiet: false,
             },
         ),
         ("working: resume", running_run(), resume),
@@ -1139,7 +1137,6 @@ fn commands_outside_the_offered_actions_are_refused() {
             running_run(),
             Input::SkipItem {
                 task_id: "bot".into(),
-                quiet: false,
             },
         ),
     ];
@@ -2882,7 +2879,6 @@ fn a_run_without_a_lead_never_sits() {
         &state,
         &Input::SkipItem {
             task_id: "a".into(),
-            quiet: false,
         },
         10,
     );
@@ -3023,7 +3019,6 @@ fn declared_commands_only_accumulate() {
         &state,
         &Input::SkipItem {
             task_id: "bot".into(),
-            quiet: false,
         },
         20,
     );

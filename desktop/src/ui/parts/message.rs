@@ -785,24 +785,139 @@ fn person(cx: &Tcx, id: &str, body: &str) -> El {
     block
 }
 
+struct ParsedTaskNotice {
+    status_label: &'static str,
+    status_tone: &'static str,
+    title: String,
+    preview: String,
+    detail_markdown: String,
+}
+
+fn strip_task_notice_mcp_jargon(raw: &str) -> String {
+    let mut lines = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("[Archived report stored in Gateway") {
+            let size_hint = rest
+                .split_once(')')
+                .and_then(|(left, _)| left.strip_prefix(" ("))
+                .map(|s| format!(" · {s}"))
+                .unwrap_or_default();
+            lines.push(format!("_Full report archived in Gateway{size_hint}_"));
+            continue;
+        }
+        if let Some((before, _)) = line.split_once(" [truncated in notice; call tasks.read(") {
+            lines.push(format!(
+                "{} _(truncated preview — open Bot session for full transcript)_",
+                before.trim_end()
+            ));
+            continue;
+        }
+        lines.push(line.to_owned());
+    }
+    lines.join("\n").trim().to_owned()
+}
+
+fn parse_task_notice_display(body: &str) -> ParsedTaskNotice {
+    let trimmed = body.trim();
+    let (first_line, tail) = match trimmed.split_once('\n') {
+        Some((head, rest)) => (head.trim(), rest.trim()),
+        None => (trimmed, ""),
+    };
+    let tail = tail.strip_prefix(first_line).map(str::trim).unwrap_or(tail);
+    let (status_label, status_tone, title) =
+        if let Some(after_prefix) = first_line.strip_prefix("The task \"") {
+            if let Some(t) = after_prefix.strip_suffix("\" finished:") {
+                ("Done", "completed", t.to_owned())
+            } else if let Some(t) = after_prefix.strip_suffix("\" needs an answer:") {
+                ("Needs answer", "warning", t.to_owned())
+            } else if let Some((t, _)) =
+                after_prefix.split_once("\" was interrupted by a gateway restart")
+            {
+                ("Interrupted", "warning", t.to_owned())
+            } else if let Some(t) =
+                after_prefix.strip_suffix("\" stopped without saying it is finished:")
+            {
+                ("Paused", "muted", t.to_owned())
+            } else if let Some(t) = after_prefix.strip_suffix("\" could not finish:") {
+                ("Failed", "failed", t.to_owned())
+            } else {
+                ("", "muted", first_line.to_owned())
+            }
+        } else if first_line.starts_with("Parallel batch \"") {
+            (
+                "Batch",
+                "completed",
+                first_line.trim_end_matches(':').to_owned(),
+            )
+        } else {
+            ("", "muted", first_line.to_owned())
+        };
+    let detail_markdown = strip_task_notice_mcp_jargon(tail);
+    let preview = detail_markdown
+        .lines()
+        .map(|l| {
+            l.trim()
+                .trim_start_matches('#')
+                .trim_start_matches('-')
+                .trim_start_matches('*')
+                .trim()
+        })
+        .find(|l| !l.is_empty() && !l.starts_with("<!--"))
+        .map(|l| l.replace("**", "").replace('`', ""))
+        .unwrap_or_default();
+    ParsedTaskNotice {
+        status_label,
+        status_tone,
+        title,
+        preview,
+        detail_markdown,
+    }
+}
+
 /// Gateway task results belong between turns, not in the person's bubble.
 pub fn task_notice(cx: &Tcx, id: &str, body: &str) -> El {
     let (source, body) = muqun_gateway::agents::ports::agent::split_task_notice_source(body);
+    let parsed = parse_task_notice_display(body);
     let k = cx.k;
     let open = cx.is_open(id, false);
-    let header = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
+    let headline = if open || parsed.preview.is_empty() || parsed.status_label.is_empty() {
+        parsed.title.clone()
+    } else {
+        format!("{} — {}", parsed.title, parsed.preview)
+    };
+    let mut header = row().w_full().gap(8.0).center_y().child(
+        text(cx.t("Task update"))
+            .font(k.ty.small_medium)
+            .color(k.c.text_muted),
+    );
+    if !parsed.status_label.is_empty() {
+        let (pill_bg, pill_fg) = match parsed.status_tone {
+            "completed" => (k.c.success.bg, k.c.success.fg),
+            "warning" => (k.c.warning.bg, k.c.warning.fg),
+            "failed" => (k.c.danger.bg, k.c.danger.fg),
+            _ => (k.c.layer_02, k.c.text_muted),
+        };
+        header = header.child(
+            row()
+                .h(18.0)
+                .px(6.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .fill(pill_bg)
+                .child(
+                    text(cx.t(parsed.status_label))
+                        .font(k.ty.caption())
+                        .color(pill_fg)
+                        .single_line(),
+                ),
+        );
+    }
+    header = header
         .child(
-            text(cx.t("Task update"))
-                .font(k.ty.small_medium)
-                .color(k.c.text_muted),
-        )
-        .child(
-            text(body.lines().next().unwrap_or("").to_owned())
+            text(headline)
                 .font(k.ty.small)
-                .color(k.c.text_faint)
+                .color(if open { k.c.text_base } else { k.c.text_faint })
                 .single_line()
                 .truncate()
                 .shrink()
@@ -855,7 +970,22 @@ pub fn task_notice(cx: &Tcx, id: &str, body: &str) -> El {
         ),
     );
     if open {
-        card = card.child(col().w_full().px(12.0).pb(12.0).child(rich(cx, id, body)));
+        let mut inner = col().w_full().px(12.0).pb(12.0).gap(6.0);
+        if parsed.status_label == "Interrupted" {
+            inner = inner.child(
+                text(cx.t(
+                    "Interrupted by Gateway restart before tasks.complete · warm session preserved",
+                ))
+                .font(k.ty.caption())
+                .color(k.c.warning.fg),
+            );
+        }
+        let detail = if parsed.detail_markdown.is_empty() {
+            body
+        } else {
+            parsed.detail_markdown.as_str()
+        };
+        card = card.child(inner.child(rich(cx, id, detail)));
     }
     card
 }
@@ -902,6 +1032,13 @@ pub fn parse_orchestration_notice(raw: &str) -> Option<(&'static str, String, St
     {
         let preview = body.lines().next().unwrap_or(body).trim().to_owned();
         return Some(("Verification check", preview, body.to_owned()));
+    }
+    if (body.starts_with("The person skipped \"") && body.ends_with("\". Continue without it."))
+        || (body.starts_with("The person dismissed failed sub-task ")
+            && body.ends_with("and continue)."))
+    {
+        let preview = body.lines().next().unwrap_or(body).trim().to_owned();
+        return Some(("Orchestration update", preview, body.to_owned()));
     }
     None
 }
@@ -1952,5 +2089,24 @@ mod tests {
             "hello, please check this code\n```text\nhi\n```"
         )
         .is_none());
+
+        let legacy_skip = "The person skipped \"卡片 #992 开发\". Continue without it.";
+        let parsed_skip = super::parse_orchestration_notice(legacy_skip).expect("legacy skip fold");
+        assert_eq!(parsed_skip.0, "Orchestration update");
+    }
+
+    #[test]
+    fn task_notice_display_strips_duplicate_headline_and_mcp_jargon() {
+        let raw = "The task \"Card #992 merged shipping rework\" stopped without saying it is finished:\n\n现在处理售后插件：新增错误、评审字段和拒绝逻辑。\n\n**Files (28):** `a.ts`, `b.ts` (+26 more)\n\n[Archived report stored in Gateway (14133 chars); call tasks.read(task_id: \"t_HA\", what: \"report\") with section/offset/limit to read on demand.]";
+        let parsed = super::parse_task_notice_display(raw);
+        assert_eq!(parsed.status_label, "Paused");
+        assert_eq!(parsed.title, "Card #992 merged shipping rework");
+        assert!(!parsed
+            .detail_markdown
+            .contains("stopped without saying it is finished"));
+        assert!(!parsed.detail_markdown.contains("call tasks.read"));
+        assert!(parsed
+            .detail_markdown
+            .contains("_Full report archived in Gateway · 14133 chars_"));
     }
 }

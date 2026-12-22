@@ -886,6 +886,8 @@ pub(crate) struct WaitArgs {
 pub(crate) enum What {
     #[default]
     Summary,
+    /// Lightweight status-only view (~200 bytes): state, one-line summary, elapsed_ms, has_report, pending_queued_messages, and failover, without repeating full answer or file lists.
+    Status,
     /// Full un-truncated final report (`answer`) and structured `WorkResult` (`result`), without echoing `goal`.
     Result,
     /// Archived Markdown report stored in Gateway DB (`tasks.complete(report | report_path)`), readable by `section` or line `offset`/`limit` and materialized to `local_cache_path` on the reader's computer.
@@ -908,7 +910,7 @@ pub(crate) struct ReadArgs {
     /// the user named, `mentions`).
     #[serde(default)]
     pub task_id: Option<String>,
-    /// "summary": the task as it stands (includes `idle_unconfirmed` when a turn ended without `tasks.complete`). "result": full un-truncated final report and structured `WorkResult`. "timeline": its recent agent items. "commands" (no task_id): the named long-running commands you started with exec.run. "run" (no task_id): the orchestration run you work in, including current model pools.
+    /// "summary": the task as it stands (includes `idle_unconfirmed` when a turn ended without `tasks.complete`). "status": ultra-compact state/one-line summary without full answer or file lists. "result": full un-truncated final report and structured `WorkResult`. "timeline": its recent agent items. "commands" (no task_id): the named long-running commands you started with exec.run. "run" (no task_id): the orchestration run you work in, including current model pools.
     #[serde(default = "summary")]
     pub what: What,
     /// Reuse the cursor from the same task and what: timeline returns only newer items; summary returns unchanged:true until its content changes. Omit for a full read. Never reuse a summary cursor for timeline or vice versa.
@@ -936,6 +938,7 @@ impl ReadArgs {
     fn what(&self) -> ReadWhat {
         match self.what {
             What::Summary
+            | What::Status
             | What::Result
             | What::Report
             | What::Changes
@@ -2329,7 +2332,6 @@ impl MuqunMcp {
                             rid,
                             crate::orchestration::kernel::types::Input::SkipItem {
                                 task_id: prev.id.0.clone(),
-                                quiet: true,
                             },
                             None,
                         )
@@ -2944,6 +2946,61 @@ impl MuqunMcp {
                 })));
             }
         }
+        if matches!(args.what, What::Status) {
+            if let Ok(observed) = state.tasks.owned(&self.by(), &id).await {
+                if crate::tasks::domain::REPORTED_STATES.contains(&observed.state) {
+                    if let Some(target) = state.tasks.notice_of(&id).await {
+                        let call = lineage::Call {
+                            tool: "tasks.read",
+                            args: vec![("what", "status"), ("task_id", &id.0)],
+                        };
+                        if lineage::caller_session(state, &self.session, &call)
+                            .await
+                            .as_ref()
+                            == Some(&target)
+                        {
+                            state.tasks.told_task(&observed).await;
+                        }
+                    }
+                }
+                let start_ms = observed.reopened_ms.unwrap_or(observed.created_ms);
+                let end_ms = if crate::tasks::service::OPEN_STATES.contains(&observed.state) {
+                    crate::tasks::domain::now_ms()
+                } else {
+                    observed.updated_ms
+                };
+                let mut out = json!({
+                    "task_id": observed.id.0,
+                    "state": observed.state,
+                    "summary": observed.summary,
+                    "has_report": state.tasks.has_report(&id).await,
+                    "elapsed_ms": end_ms.saturating_sub(start_ms),
+                });
+                if let crate::tasks::domain::TaskBinding::AgentSession {
+                    ref agent_id,
+                    ref asid,
+                } = observed.binding
+                {
+                    out["agent_id"] = json!(agent_id);
+                    out["asid"] = json!(asid);
+                    let current = state
+                        .tasks
+                        .latest_task_id_for_session(asid)
+                        .await
+                        .is_none_or(|latest| latest == observed.id);
+                    out["current_for_session"] = json!(current);
+                }
+                let queued = state.tasks.pending_queued_sends(&id);
+                if queued > 0 {
+                    out["pending_queued_messages"] = json!(queued);
+                }
+                if let Some(failover) = state.tasks.task_failover_json(&id).await {
+                    out["failover"] = failover;
+                }
+                redact_json_strings(&mut out);
+                return Ok(CallToolResult::structured(out));
+            }
+        }
         if matches!(args.what, What::Report) {
             if let Ok(observed) = state.tasks.owned(&self.by(), &id).await {
                 if matches!(
@@ -3089,6 +3146,7 @@ impl MuqunMcp {
         // Not one it created: the task this session works on, if it is that.
         let what_text = match args.what {
             What::Summary
+            | What::Status
             | What::Result
             | What::Report
             | What::Changes
