@@ -1200,9 +1200,8 @@ fn session_more(s: &UiState, k: &Kit, layer: &mut Vec<El>, asid: &str, busy: boo
                 .danger(true)
                 .on_select(move |s: &mut UiState| {
                     s.menu = None;
-                    s.send(Command::DeleteSession(
-                        muqun_gateway::agents::AgentSessionId(delete_id.clone()),
-                    ));
+                    let comp = s.active_session_computer();
+                    s.delete_session_on(&comp, &delete_id);
                 }),
         )
         .build(k, layer)

@@ -1870,7 +1870,10 @@ impl Core {
                     }
                     self.inbox.push(Update::SessionGone(asid.0));
                 }
-                Err(err) => self.fail(err),
+                Err(err) => {
+                    self.fail(err);
+                    self.refresh().await;
+                }
             },
             Command::ForkSession { asid, message_id } => {
                 match self.hub.fork(&asid, message_id.as_deref()).await {

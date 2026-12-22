@@ -20,7 +20,7 @@ use rune::compose::{Compositor, Frame};
 use rune::render::{EffectPhase, EffectSite, KIND_EFFECT};
 use rune::El;
 use rune_fx::{
-    AuroraParams, DitherParams, DitherPattern, ElectricParams, FillAnchor, FillInput, FireParams,
+    DitherParams, DitherPattern, ElectricParams, FillAnchor, FillInput, FireParams, FireStyle,
     FxFrame, FxLayer, FxOptions, FxRenderer, FxSlot, GlowParams, GlowStyle, HalftoneParams,
     LiquidMetalParams, MeshGradientParams, OneShots, PulseParams, PulseStyle, Rgb, Shape,
     ShimmerParams, SparkleParams, Stops,
@@ -212,45 +212,52 @@ pub(crate) fn border_layer(
         })
     .clamp(0.0, 1.0);
 
-    let fx = match style {
+    let (fx, force_over) = match style {
         DesktopBorderFx::Aura => {
             // Keep resting focus aura static (`breathe: 0.0`, `aura_speed: 0.0`)
             // so `Fx::animating()` stays false at rest and never spins 60/120 Hz
-            // full-window redraws on 4K displays.
+            // full-window redraws on 4K displays. `inner` stays near 0.0 so the
+            // interior of the input box / split tile stays 100% clean.
             if is_tile {
-                rune_fx::Fx::glow(GlowParams {
-                    style: GlowStyle::Aura,
-                    color: c0,
-                    core: c1,
-                    third: c2,
-                    radius: 5.5,
-                    rim_width: 0.45,
-                    intensity: strength * if dark { 0.24 } else { 0.18 },
-                    inner: if dark { 0.12 } else { 0.10 },
-                    occlusion: if dark { 0.72 } else { 0.95 },
-                    breathe: 0.0,
-                    aura_speed: 0.0,
-                    hot: 0.0,
-                    reach: 1.6,
-                    ..Default::default()
-                })
+                (
+                    rune_fx::Fx::glow(GlowParams {
+                        style: GlowStyle::Aura,
+                        color: c0,
+                        core: c1,
+                        third: c2,
+                        radius: 7.5,
+                        rim_width: 0.72,
+                        intensity: strength * if dark { 0.34 } else { 0.24 },
+                        inner: 0.03,
+                        occlusion: 0.14,
+                        breathe: 0.0,
+                        aura_speed: 0.0,
+                        hot: 0.45,
+                        reach: 1.9,
+                        ..Default::default()
+                    }),
+                    false,
+                )
             } else {
-                rune_fx::Fx::glow(GlowParams {
-                    style: GlowStyle::Aura,
-                    color: c0,
-                    core: c1,
-                    third: c2,
-                    radius: 11.0,
-                    rim_width: 0.55,
-                    intensity: strength * if dark { 0.54 } else { 0.42 },
-                    inner: if dark { 0.26 } else { 0.20 },
-                    occlusion: if dark { 0.65 } else { 0.94 },
-                    breathe: 0.0,
-                    aura_speed: 0.0,
-                    hot: 0.0,
-                    reach: 2.1,
-                    ..Default::default()
-                })
+                (
+                    rune_fx::Fx::glow(GlowParams {
+                        style: GlowStyle::Aura,
+                        color: c0,
+                        core: c1,
+                        third: c2,
+                        radius: 12.0,
+                        rim_width: 1.0,
+                        intensity: strength * if dark { 0.62 } else { 0.46 },
+                        inner: 0.04,
+                        occlusion: 0.14,
+                        breathe: 0.0,
+                        aura_speed: 0.0,
+                        hot: 0.55,
+                        reach: 2.2,
+                        ..Default::default()
+                    }),
+                    false,
+                )
             }
         }
         DesktopBorderFx::LiquidMetal => {
@@ -264,96 +271,121 @@ pub(crate) fn border_layer(
                 0.55 + 0.45 * c1.0[1],
                 0.55 + 0.45 * c1.0[2],
             ]);
-            rune_fx::Fx::fill(
-                LiquidMetalParams {
-                    tint,
-                    light,
-                    flow: if active_motion { 0.45 } else { 0.0 },
-                    speed: if active_motion { 0.28 } else { 0.0 },
-                    scale: 56.0,
-                    bevel: 6.0,
-                    dome: 0.5,
-                    iridescence: 0.28,
-                    contrast: 1.15,
-                    ..LiquidMetalParams::chrome()
-                }
-                .anchor(FillAnchor::Element)
-                .border(border_w)
-                .intensity(alpha),
+            (
+                rune_fx::Fx::fill(
+                    LiquidMetalParams {
+                        tint,
+                        light,
+                        flow: if active_motion { 0.55 } else { 0.0 },
+                        speed: if active_motion { 0.32 } else { 0.0 },
+                        scale: 52.0,
+                        bevel: 6.5,
+                        dome: 0.55,
+                        iridescence: 0.36,
+                        contrast: 1.22,
+                        ..LiquidMetalParams::chrome()
+                    }
+                    .anchor(FillAnchor::Element)
+                    .border(border_w)
+                    .intensity(alpha),
+                ),
+                true,
             )
         }
-        DesktopBorderFx::Neon => rune_fx::Fx::glow(GlowParams {
-            style: GlowStyle::Neon,
-            color: c0,
-            core: c1,
-            third: c2,
-            radius: if is_tile { 7.0 } else { 12.0 },
-            rim_width: 0.85,
-            intensity: strength
-                * if is_tile {
-                    if dark {
-                        0.42
+        DesktopBorderFx::Neon => (
+            rune_fx::Fx::glow(GlowParams {
+                style: GlowStyle::Neon,
+                color: c0,
+                core: c1,
+                third: c2,
+                radius: if is_tile { 8.0 } else { 13.0 },
+                rim_width: if is_tile { 0.78 } else { 0.98 },
+                intensity: strength
+                    * if is_tile {
+                        if dark {
+                            0.48
+                        } else {
+                            0.36
+                        }
+                    } else if dark {
+                        0.82
                     } else {
-                        0.32
-                    }
-                } else if dark {
-                    0.78
-                } else {
-                    0.60
-                },
-            inner: if dark { 0.22 } else { 0.14 },
-            occlusion: if dark { 0.55 } else { 0.88 },
-            breathe: 0.0,
-            aura_speed: 0.0,
-            ..Default::default()
-        }),
-        DesktopBorderFx::Dither => rune_fx::Fx::fill(
-            DitherParams {
-                pattern: DitherPattern::Bayer8,
-                input: FillInput::Linear,
-                pixel: 2.0,
-                colors: Stops::new(&[c0, c1, c2]),
-                speed: 0.0,
+                        0.64
+                    },
+                inner: 0.04,
+                occlusion: 0.15,
+                hot: 0.85,
+                breathe: 0.0,
+                aura_speed: 0.0,
                 ..Default::default()
-            }
-            .border(border_w + 0.8)
-            .intensity(alpha),
+            }),
+            false,
         ),
-        DesktopBorderFx::Halftone => rune_fx::Fx::fill(
-            HalftoneParams {
-                input: FillInput::Linear,
-                ink: c0,
-                base: c1,
-                cell: 4.0,
-                speed: 0.0,
-                ..Default::default()
-            }
-            .border(border_w + 1.2)
-            .intensity(alpha),
+        DesktopBorderFx::Dither => (
+            rune_fx::Fx::fill(
+                DitherParams {
+                    pattern: DitherPattern::Bayer8,
+                    input: FillInput::Linear,
+                    pixel: 2.0,
+                    colors: Stops::new(&[c0, c1, c2]),
+                    speed: 0.0,
+                    ..Default::default()
+                }
+                .border(border_w + 0.8)
+                .intensity(alpha),
+            ),
+            true,
+        ),
+        DesktopBorderFx::Halftone => (
+            rune_fx::Fx::fill(
+                HalftoneParams {
+                    input: FillInput::Linear,
+                    ink: c0,
+                    base: c1,
+                    cell: 4.0,
+                    speed: 0.0,
+                    ..Default::default()
+                }
+                .border(border_w + 1.2)
+                .intensity(alpha),
+            ),
+            true,
         ),
         DesktopBorderFx::Electric => {
             let tile_scale = if is_tile { 0.55 } else { 1.0 };
-            rune_fx::Fx::electric(ElectricParams {
-                color: c0,
-                core: c1,
-                cool: c2,
-                speed: if active_motion { 1.8 } else { 0.0 },
-                intensity: strength * tile_scale * if dark { 0.75 } else { 0.58 },
-                ..ElectricParams::charged()
-            })
+            (
+                rune_fx::Fx::electric(ElectricParams {
+                    color: c0,
+                    core: c1,
+                    cool: c2,
+                    speed: if active_motion { 1.8 } else { 0.0 },
+                    occlusion: 0.14,
+                    intensity: strength * tile_scale * if dark { 0.78 } else { 0.60 },
+                    ..ElectricParams::charged()
+                }),
+                true,
+            )
         }
-        DesktopBorderFx::MeshGradient => rune_fx::Fx::fill(
-            MeshGradientParams {
-                colors: Stops::new(&[c0, c1, c2]),
-                speed: if active_motion { 0.22 } else { 0.0 },
-                ..Default::default()
-            }
-            .border(border_w + 0.4)
-            .intensity(alpha),
+        DesktopBorderFx::MeshGradient => (
+            rune_fx::Fx::fill(
+                MeshGradientParams {
+                    colors: Stops::new(&[c0, c1, c2]),
+                    speed: if active_motion { 0.26 } else { 0.0 },
+                    ..Default::default()
+                }
+                .border(border_w + 0.4)
+                .intensity(alpha),
+            ),
+            true,
         ),
     };
 
-    fx.on(shape).at(t).reduced(!active_motion)
+    let layer = fx.on(shape).at(t).reduced(!active_motion);
+    if force_over {
+        layer.over()
+    } else {
+        layer
+    }
 }
 
 pub(crate) fn busy_layer(
@@ -367,66 +399,120 @@ pub(crate) fn busy_layer(
     let [c0, c1, c2] = aura_triad(d, dark);
     let strength = d[3].clamp(0.0, 1.2);
 
-    let fx = match style {
-        DesktopBusyFx::Aura => rune_fx::Fx::glow(GlowParams {
-            style: GlowStyle::Aura,
-            color: c0,
-            core: c1,
-            third: c2,
-            radius: 10.0,
-            rim_width: 0.6,
-            intensity: strength * if dark { 0.62 } else { 0.48 },
-            inner: if dark { 0.30 } else { 0.24 },
-            occlusion: if dark { 0.62 } else { 0.92 },
-            breathe: 0.0,
-            aura_speed: 0.0,
-            hot: 0.0,
-            reach: 2.2,
-            ..Default::default()
-        }),
-        DesktopBusyFx::Aurora => rune_fx::Fx::aurora(AuroraParams {
-            a: c0,
-            b: c1,
-            c: c2,
-            scale: 110.0,
-            speed: if active_motion { 0.28 } else { 0.0 },
-            intensity: strength * if dark { 0.55 } else { 0.40 },
-            feather: 32.0,
-        }),
-        DesktopBusyFx::Plasma => rune_fx::Fx::fire(FireParams {
-            low: c2,
-            mid: c0,
-            hot: c1,
-            height: 22.0,
-            speed: if active_motion { 0.95 } else { 0.0 },
-            intensity: strength * if dark { 0.72 } else { 0.52 },
-            ..FireParams::plasma()
-        }),
-        DesktopBusyFx::Pulse => rune_fx::Fx::pulse(PulseParams {
-            style: PulseStyle::Breathe,
-            color: c0,
-            core: c1,
-            period: 2.2,
-            reach: 12.0,
-            intensity: strength * if dark { 0.65 } else { 0.48 },
-            occlusion: if dark { 0.55 } else { 0.88 },
-            ..Default::default()
-        }),
-        DesktopBusyFx::Shimmer => rune_fx::Fx::shimmer(ShimmerParams {
-            color: c1,
-            base: c0,
-            base_alpha: 0.0,
-            period: 2.0,
-            band: 36.0,
-            angle: 0.38,
-            intensity: strength * if dark { 0.24 } else { 0.18 },
-            pause: 0.35,
-            feather: 6.0,
-            ..Default::default()
-        }),
+    // Every busy composer shader must light ONLY the perimeter rim and outer
+    // halo (`inner <= 0.04` or `.border(2.2)`), never smearing across the
+    // interior text field (`Message...`).
+    let (fx, force_over) = match style {
+        DesktopBusyFx::Aura => (
+            rune_fx::Fx::glow(GlowParams {
+                style: GlowStyle::Aura,
+                color: c0,
+                core: c1,
+                third: c2,
+                radius: 12.0,
+                rim_width: 0.95,
+                intensity: strength * if dark { 0.68 } else { 0.52 },
+                inner: 0.04,
+                occlusion: 0.14,
+                breathe: 0.0,
+                aura_speed: 0.0,
+                hot: 0.60,
+                reach: 2.2,
+                ..Default::default()
+            }),
+            false,
+        ),
+        DesktopBusyFx::Aurora => (
+            rune_fx::Fx::glow(GlowParams {
+                style: GlowStyle::Aura,
+                color: c0,
+                core: c1,
+                third: c2,
+                radius: 13.5,
+                rim_width: 1.15,
+                intensity: strength * if dark { 0.86 } else { 0.64 },
+                inner: 0.04,
+                occlusion: 0.14,
+                breathe: if active_motion { 0.26 } else { 0.0 },
+                breathe_period: 2.3,
+                aura_speed: if active_motion { 0.34 } else { 0.0 },
+                hot: 0.78,
+                reach: 2.35,
+                ..Default::default()
+            }),
+            false,
+        ),
+        DesktopBusyFx::Plasma => (
+            rune_fx::Fx::fire(FireParams {
+                style: FireStyle::Border,
+                low: c2,
+                mid: c0,
+                hot: c1,
+                height: 14.0,
+                scale: 15.0,
+                speed: if active_motion { 0.95 } else { 0.0 },
+                intensity: strength * if dark { 0.82 } else { 0.60 },
+                sides: 0.48,
+                base_glow: 0.42,
+                occlusion: 0.15,
+                swirl: 0.85,
+                ..FireParams::plasma()
+            }),
+            false,
+        ),
+        DesktopBusyFx::Pulse => (
+            rune_fx::Fx::pulse(PulseParams {
+                style: PulseStyle::Breathe,
+                color: c0,
+                core: c1,
+                period: 2.1,
+                reach: 13.0,
+                intensity: strength * if dark { 0.70 } else { 0.52 },
+                occlusion: 0.14,
+                ..Default::default()
+            }),
+            false,
+        ),
+        DesktopBusyFx::Shimmer => {
+            let tint = Rgb([
+                0.42 + 0.58 * c0.0[0],
+                0.42 + 0.58 * c0.0[1],
+                0.42 + 0.58 * c0.0[2],
+            ]);
+            let light = Rgb([
+                0.55 + 0.45 * c1.0[0],
+                0.55 + 0.45 * c1.0[1],
+                0.55 + 0.45 * c1.0[2],
+            ]);
+            (
+                rune_fx::Fx::fill(
+                    LiquidMetalParams {
+                        tint,
+                        light,
+                        flow: if active_motion { 0.68 } else { 0.0 },
+                        speed: if active_motion { 0.44 } else { 0.0 },
+                        scale: 48.0,
+                        bevel: 6.5,
+                        dome: 0.58,
+                        iridescence: 0.40,
+                        contrast: 1.25,
+                        ..LiquidMetalParams::chrome()
+                    }
+                    .anchor(FillAnchor::Element)
+                    .border(2.2)
+                    .intensity(if dark { 0.88 } else { 0.74 }),
+                ),
+                true,
+            )
+        }
     };
 
-    fx.on(shape).at(t).reduced(!active_motion)
+    let layer = fx.on(shape).at(t).reduced(!active_motion);
+    if force_over {
+        layer.over()
+    } else {
+        layer
+    }
 }
 
 fn static_layer(
@@ -755,22 +841,25 @@ impl OneShotState {
             if shimmer.is_animating() {
                 out.push(shimmer);
             }
-            let aurora = rune_fx::Fx::aurora(AuroraParams {
-                a: c0,
-                b: c1,
-                c: c2,
-                scale: 180.0,
-                speed: 0.55,
-                intensity: strength * if dark { 0.32 } else { 0.22 },
-                feather: 48.0,
+            let secondary = rune_fx::Fx::shimmer(ShimmerParams {
+                color: c2,
+                base: c0,
+                base_alpha: 0.0,
+                period: THEME_REVEAL_LIFE,
+                band: band * 0.62,
+                angle: 0.40,
+                intensity: strength * if dark { 0.22 } else { 0.16 },
+                pause: 0.0,
+                feather: 32.0,
+                ..Default::default()
             })
             .on(shape)
             .over()
-            .at(age)
+            .at((age * 0.88).max(0.0))
             .seed(shot.seed ^ 0xA02A)
             .opacity(fade * env * env);
-            if aurora.is_animating() {
-                out.push(aurora);
+            if secondary.is_animating() {
+                out.push(secondary);
             }
         }
     }

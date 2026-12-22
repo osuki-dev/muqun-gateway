@@ -593,7 +593,7 @@ pub fn composer_card_sized(
             inset: false,
         })
         .motion(look.focus_fade());
-    let gpu_aura = active && look.glass && super::fx::fx_enabled();
+    let gpu_aura = active && look.effects && super::fx::fx_enabled();
     let card = look.glow(card, c0, if active && !gpu_aura { 0.28 } else { 0.0 });
     if gpu_aura && busy && look.motion {
         card.child(
@@ -601,7 +601,9 @@ pub fn composer_card_sized(
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .radius(radius)
                 .effect(super::fx::COMPOSER_RIM)
+                .effect_bleed(28.0)
                 .effect_data(super::fx::data(c0, 1.0))
+                .inert()
                 .a11y_hidden(),
         )
     } else if gpu_aura {
@@ -610,7 +612,9 @@ pub fn composer_card_sized(
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .radius(radius)
                 .effect(super::fx::FOCUS_AURA)
+                .effect_bleed(26.0)
                 .effect_data(super::fx::data(c0, 1.0))
+                .inert()
                 .a11y_hidden(),
         )
     } else {

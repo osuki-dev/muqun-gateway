@@ -769,6 +769,11 @@ pub struct UiState {
     /// `turn/start` acceptance, so background metadata/runtime updates do not
     /// snap the composer pill back to the previous turn's model.
     pub staged_session_models: HashMap<(String, String), ModelRef>,
+    /// Optimistically deleted `(computer, asid)` entries held for a short grace
+    /// window so in-flight list polls do not flash a deleted row back into the
+    /// sidebar before `hub.delete` finishes; cleared on error so failed deletes
+    /// recover on refresh.
+    pub pending_deletes: HashMap<(String, String), std::time::Instant>,
 
     pub diff_stat: DiffStat,
     pub diff: Option<DiffState>,
@@ -1133,6 +1138,7 @@ impl UiState {
             echo_tokens: HashSet::new(),
             adoption_reads: HashMap::new(),
             staged_session_models: HashMap::new(),
+            pending_deletes: HashMap::new(),
             diff_stat: DiffStat::default(),
             diff: None,
             show_diff: false,
@@ -6056,25 +6062,16 @@ impl UiState {
                     }
                 }
                 Update::SessionGone(asid) => {
-                    self.sessions.retain(|s| s.asid.0 != asid);
-                    self.waiting_perms.remove(&asid);
-                    self.waiting_forms.remove(&asid);
-                    if let Some(i) = self.tile_of(&asid) {
-                        if self.in_split() {
-                            self.close_tile(i);
-                        }
-                    }
-                    self.timelines.remove(&asid);
-                    if self.selected.as_deref() == Some(asid.as_str()) {
-                        self.selected = None;
-                        self.mode = Mode::Home;
-                    }
+                    let comp = self.current_computer().to_string();
+                    self.pending_deletes.remove(&(comp, asid.clone()));
+                    self.evict_session_local(&asid);
                 }
                 Update::Snapshot(snapshot) => self.on_snapshot(*snapshot, false),
                 Update::SnapshotRefresh(snapshot) => self.on_snapshot(*snapshot, true),
                 Update::Event(event) => self.apply_event(*event),
                 Update::Error(mut err) => {
                     self.compacting_sessions.clear();
+                    self.pending_deletes.clear();
                     err.message = crate::model::inbox::clean_error_message(&err.message);
                     self.status = err.message.clone();
                     self.error_at = Some(std::time::Instant::now());
@@ -6836,10 +6833,71 @@ impl UiState {
         }
     }
 
+    pub(in crate::ui) fn evict_session_local(&mut self, asid: &str) {
+        self.sessions.retain(|s| s.asid.0 != asid);
+        self.waiting_perms.remove(asid);
+        self.waiting_forms.remove(asid);
+        if let Some(i) = self.tile_of(asid) {
+            if self.in_split() {
+                self.close_tile(i);
+            }
+        }
+        self.timelines.remove(asid);
+        if self.selected.as_deref() == Some(asid) {
+            self.selected = None;
+            self.mode = Mode::Home;
+        }
+    }
+
+    /// Optimistically remove `asid` on `computer` at once so the sidebar and
+    /// open tiles reflect `Delete` with zero lag, while dispatching
+    /// [`Command::DeleteSession`] to the owning hub in the background.
+    pub(in crate::ui) fn delete_session_on(&mut self, computer: &str, asid: &str) {
+        let comp = crate::config::normalize_active_computer(computer);
+        self.pending_deletes
+            .insert((comp.clone(), asid.to_owned()), std::time::Instant::now());
+        self.sync_session_computer(&comp, asid);
+        if comp == self.current_computer() {
+            self.evict_session_local(asid);
+        } else {
+            if let Some(data) = self.computer_data.get_mut(&comp) {
+                data.sessions.retain(|s| s.asid.0 != asid);
+            }
+            if self.session_open_on_computer(&comp, asid) {
+                self.waiting_perms.remove(asid);
+                self.waiting_forms.remove(asid);
+                if let Some(i) = self.tile_of_on(&comp, asid) {
+                    if self.in_split() {
+                        self.close_tile(i);
+                    }
+                }
+                self.timelines.remove(asid);
+                if !self.in_split()
+                    && self.selected.as_deref() == Some(asid)
+                    && self.active_session_computer() == comp
+                {
+                    self.selected = None;
+                    self.mode = Mode::Home;
+                }
+            }
+        }
+        self.send(Command::DeleteSession(AgentSessionId(asid.to_owned())));
+    }
+
     pub(super) fn merge_sessions_on(&mut self, computer: &str, incoming: Vec<AgentSessionInfo>) {
+        const DELETE_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
+        let now = std::time::Instant::now();
+        self.pending_deletes
+            .retain(|_, deleted_at| now.saturating_duration_since(*deleted_at) < DELETE_GRACE);
         let computer = crate::config::normalize_active_computer(computer);
         let is_current = computer == self.current_computer();
         for mut info in incoming {
+            if self
+                .pending_deletes
+                .contains_key(&(computer.clone(), info.asid.0.clone()))
+            {
+                continue;
+            }
             if let Some(preserved) = self.orchestration.preserved_titles.get(&info.asid.0) {
                 // A fresh session title is authoritative, including renames
                 // from another device. Preserve only against legacy internal
@@ -7439,6 +7497,8 @@ impl UiState {
                 }
             }
             Update::SessionGone(asid) => {
+                self.pending_deletes
+                    .remove(&(computer.clone(), asid.clone()));
                 if let Some(data) = self.computer_data.get_mut(&computer) {
                     data.sessions.retain(|s| s.asid.0 != asid);
                 }

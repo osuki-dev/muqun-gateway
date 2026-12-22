@@ -143,12 +143,12 @@ struct Tile {
 fn tile(s: &UiState, k: &Kit, t: Tile, w: f32) -> El {
     let look = s.look();
     let radius = k.radius.lg;
-    let mut pic = el()
-        .key("frame")
+    let clipped_picture = el()
         .w(w)
         .radius(radius)
         .clip_rounded(radius)
         .child(t.picture);
+    let mut pic = el().key("frame").w(w).radius(radius).child(clipped_picture);
     if t.current {
         if s.fx_on() {
             pic = pic.child(
@@ -156,6 +156,7 @@ fn tile(s: &UiState, k: &Kit, t: Tile, w: f32) -> El {
                     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                     .radius(radius)
                     .effect(crate::ui::fx::TILE_AURA)
+                    .effect_bleed(20.0)
                     .effect_data(crate::ui::fx::data(k.c.bg_accent, 0.92))
                     .inert()
                     .a11y_hidden(),

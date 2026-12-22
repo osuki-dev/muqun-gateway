@@ -1793,7 +1793,7 @@ fn tile(
             .a11y_hidden(),
     );
     body = body.children(outline);
-    let tile_gpu_aura = floating && split_focus && look.glass && super::fx::fx_enabled();
+    let tile_gpu_aura = floating && split_focus && look.effects && super::fx::fx_enabled();
     if tile_gpu_aura {
         let [c0, _, _] = look.highlight_colors(k);
         body = body.child(
@@ -1801,7 +1801,9 @@ fn tile(
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .radius(radius)
                 .effect(super::fx::TILE_AURA)
+                .effect_bleed(22.0)
                 .effect_data(super::fx::data(c0, 1.0))
+                .inert()
                 .a11y_hidden(),
         );
     }

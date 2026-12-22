@@ -802,12 +802,7 @@ fn mount_session_menu(
             .danger(true)
             .on_select(move |s: &mut UiState| {
                 s.menu = None;
-                if !s.in_split() && s.current_computer() != delete_comp {
-                    s.switch_computer(delete_comp.clone());
-                } else {
-                    s.sync_session_computer(&delete_comp, &delete_id);
-                }
-                s.send(Command::DeleteSession(AgentSessionId(delete_id.clone())));
+                s.delete_session_on(&delete_comp, &delete_id);
             }),
     )
     .build_overlay(k, layer);
