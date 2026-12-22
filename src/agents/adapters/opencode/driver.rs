@@ -184,6 +184,7 @@ pub struct OpencodeDriver {
     context_usage: Mutex<HashMap<String, crate::agents::domain::SessionContextUsage>>,
     rate_limit: Mutex<Option<ObservedOpencodeRateLimit>>,
     limits_epoch: AtomicU64,
+    active_endpoint_seen: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     limits_test: Mutex<Option<super::account_limits::TestOverrides>>,
 }
@@ -223,8 +224,26 @@ impl OpencodeDriver {
             context_usage: Mutex::new(HashMap::new()),
             rate_limit: Mutex::new(None),
             limits_epoch: AtomicU64::new(0),
+            active_endpoint_seen: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             limits_test: Mutex::new(None),
+        }
+    }
+
+    async fn overlay_active_sessions(&self, sessions: &mut [AgentSessionInfo]) {
+        if sessions.is_empty() {
+            return;
+        }
+        let Some(active) = self.client.active_sessions().await else {
+            return;
+        };
+        self.active_endpoint_seen
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        for info in sessions {
+            if active.contains(&info.asid.0) {
+                info.status = crate::agents::domain::AgentSessionStatus::Busy;
+                info.error = None;
+            }
         }
     }
 
@@ -762,6 +781,7 @@ impl AgentPort for OpencodeDriver {
                 .list_sessions(query.directory.as_deref(), &filter)
                 .await?;
             let mut sessions = map_session_list(&raw_sessions)?;
+            self.overlay_active_sessions(&mut sessions).await;
             super::child_usage::roll_up(&mut sessions).await;
             for info in &sessions {
                 self.remember_session_dir(&info.asid.0, info.directory.as_deref());
@@ -795,6 +815,7 @@ impl AgentPort for OpencodeDriver {
                 .list_sessions_page(query.directory.as_deref(), &filter)
                 .await?;
             let mut data = map_session_list(&page.data)?;
+            self.overlay_active_sessions(&mut data).await;
             super::child_usage::roll_up(&mut data).await;
             Ok(SessionPage {
                 data,
@@ -837,6 +858,8 @@ impl AgentPort for OpencodeDriver {
             let raw = self.client.get_session(session_id).await?;
             let mut info = mapper::map_session(&raw)
                 .ok_or_else(|| AgentError::SessionNotFound(session_id.to_string()))?;
+            self.overlay_active_sessions(std::slice::from_mut(&mut info))
+                .await;
             super::child_usage::roll_up(std::slice::from_mut(&mut info)).await;
             // A failed session's reason is on its failed message only.
             if info.status == crate::agents::domain::AgentSessionStatus::Failed
@@ -908,6 +931,11 @@ impl AgentPort for OpencodeDriver {
 
     fn adds_mcp_servers(&self) -> bool {
         true
+    }
+
+    fn reports_live_status(&self) -> bool {
+        self.active_endpoint_seen
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn set_session_instruction<'a>(
@@ -2327,6 +2355,67 @@ mod tests {
             .unwrap();
         assert_eq!(created.model.as_ref(), Some(&wanted));
         assert!(switched.lock().unwrap().is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn active_sessions_endpoint_marks_running_opencode_bots_busy_on_list_and_get() {
+        use crate::agents::domain::AgentSessionStatus;
+        use axum::{routing::get, Json, Router};
+
+        let app = Router::new()
+            .route(
+                "/api/session",
+                get(|| async {
+                    Json(json!({
+                        "data": [
+                            { "id": "ses_running_bot", "title": "Bot working on tool call", "time": { "updated": 20 } },
+                            { "id": "ses_idle_bot", "title": "Finished Bot", "time": { "updated": 10 } }
+                        ],
+                        "cursor": { "next": null, "previous": null }
+                    }))
+                }),
+            )
+            .route(
+                "/api/session/active",
+                get(|| async {
+                    Json(json!({
+                        "data": {
+                            "ses_running_bot": { "type": "running" }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/session/ses_running_bot",
+                get(|| async {
+                    Json(json!({
+                        "data": { "id": "ses_running_bot", "title": "Bot working on tool call", "time": { "updated": 20 } }
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let driver = OpencodeDriver::new(OpencodeEndpoint {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            password: None,
+            version: Some("2.5.1".into()),
+            pid: None,
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let listed = driver
+            .list_sessions(&SessionQuery::default())
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].asid.0, "ses_running_bot");
+        assert_eq!(listed[0].status, AgentSessionStatus::Busy);
+        assert_eq!(listed[1].asid.0, "ses_idle_bot");
+        assert_eq!(listed[1].status, AgentSessionStatus::Idle);
+
+        let single = driver.get_session("ses_running_bot").await.unwrap();
+        assert_eq!(single.status, AgentSessionStatus::Busy);
+        assert!(driver.reports_live_status());
         server.abort();
     }
 }

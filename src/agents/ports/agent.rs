@@ -486,6 +486,12 @@ pub trait AgentPort: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// Whether `list_sessions` and `get_session` already report active in-flight
+    /// execution (`Busy`), rather than needing `MemoryMirror` to supply `Busy`.
+    fn reports_live_status(&self) -> bool {
+        true
+    }
+
     /// Whether `send_prompt` takes attachments natively or wants them listed
     /// in the text as host paths.
     fn attachment_mode(&self) -> AttachmentMode {

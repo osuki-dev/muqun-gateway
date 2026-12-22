@@ -96,18 +96,38 @@ impl SessionService {
 
     async fn overlay_sessions(&self, sessions: &mut [AgentSessionInfo]) {
         for session in sessions {
-            self.stamp(session);
-            self.overlay_git_info(session);
-            self.observe_runtime(session).await;
-            if let Some(memory) = &self.memory {
-                // Native list APIs do not necessarily include live predictions.
-                // Publish the mirror's authoritative value, including a clear,
-                // so clients need not retain stale suggestions across refreshes.
-                if let Some(current) = memory.session_info(&session.asid).await {
-                    session.prompt_suggestion = current.prompt_suggestion;
+            self.overlay_one(session).await;
+        }
+    }
+
+    async fn overlay_one(&self, session: &mut AgentSessionInfo) {
+        use crate::agents::domain::AgentSessionStatus;
+        self.stamp(session);
+        self.overlay_git_info(session);
+        self.observe_runtime(session).await;
+        if let Some(memory) = &self.memory {
+            // Native list/read APIs do not necessarily include live predictions
+            // or in-flight execution/retry states (OpenCode `Session.Info`
+            // reports `Idle` whenever `outcome` is unset).
+            if let Some(current) = memory.session_info(&session.asid).await {
+                session.prompt_suggestion = current.prompt_suggestion;
+                if session.status == AgentSessionStatus::Idle
+                    && (current.status == AgentSessionStatus::Retry
+                        || (!self.agent.reports_live_status()
+                            && current.status == AgentSessionStatus::Busy))
+                {
+                    session.status = current.status;
+                    if current.error.is_some() {
+                        session.error = current.error;
+                    }
+                } else if session.status == AgentSessionStatus::Failed
+                    && session.error.is_none()
+                    && current.status == AgentSessionStatus::Failed
+                {
+                    session.error = current.error;
                 }
-                memory.overlay_read_markers(session).await;
             }
+            memory.overlay_read_markers(session).await;
         }
     }
 
@@ -134,15 +154,7 @@ impl SessionService {
     /// One session as the agent reports it, tagged with its agent.
     pub async fn get_session(&self, asid: &str) -> Result<AgentSessionInfo, AgentError> {
         let mut info = self.agent.get_session(asid).await?;
-        self.stamp(&mut info);
-        self.overlay_git_info(&mut info);
-        self.observe_runtime(&mut info).await;
-        if let Some(memory) = &self.memory {
-            if let Some(current) = memory.session_info(&info.asid).await {
-                info.prompt_suggestion = current.prompt_suggestion;
-            }
-            memory.overlay_read_markers(&mut info).await;
-        }
+        self.overlay_one(&mut info).await;
         Ok(info)
     }
 
