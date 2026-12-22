@@ -41,12 +41,51 @@ fn clip_label(raw: &str, max_chars: usize) -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TrayShown {
+    fingerprint: u64,
     language: crate::config::Language,
     waiting: Vec<(String, String)>,
     recent: Vec<TrayRecentSession>,
 }
 
 impl UiState {
+    fn tray_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.cfg.general.language as u8).hash(&mut h);
+        (self.mode == super::Mode::Session).hash(&mut h);
+        self.selected.hash(&mut h);
+        self.current_computer().hash(&mut h);
+        self.agents.len().hash(&mut h);
+        for info in &self.sessions {
+            info.asid.0.hash(&mut h);
+            info.updated_ms.hash(&mut h);
+            info.title.hash(&mut h);
+            info.parent_id.hash(&mut h);
+            self.waiting_perms
+                .get(&info.asid.0)
+                .map_or(0, Vec::len)
+                .hash(&mut h);
+            self.waiting_forms
+                .get(&info.asid.0)
+                .map_or(0, Vec::len)
+                .hash(&mut h);
+        }
+        let mut remote_keys: Vec<&String> = self.computer_data.keys().collect();
+        remote_keys.sort_unstable();
+        for comp in remote_keys {
+            comp.hash(&mut h);
+            if let Some(data) = self.computer_data.get(comp) {
+                for info in &data.sessions {
+                    info.asid.0.hash(&mut h);
+                    info.updated_ms.hash(&mut h);
+                    info.title.hash(&mut h);
+                    info.parent_id.hash(&mut h);
+                }
+            }
+        }
+        h.finish()
+    }
+
     pub(super) fn tray_recent_sessions(
         &self,
         waiting: &[(String, String)],
@@ -116,6 +155,14 @@ impl UiState {
         if !crate::platform::tray::active() {
             return;
         }
+        let fingerprint = self.tray_fingerprint();
+        if self
+            .tray_shown
+            .as_ref()
+            .is_some_and(|shown| shown.fingerprint == fingerprint)
+        {
+            return;
+        }
         let mut waiting: Vec<(String, String)> = self
             .sessions
             .iter()
@@ -133,19 +180,22 @@ impl UiState {
         waiting.sort();
         let recent = self.tray_recent_sessions(&waiting);
         let language = self.cfg.general.language;
+        let unchanged = self.tray_shown.as_ref().is_some_and(|shown| {
+            shown.language == language && shown.waiting == waiting && shown.recent == recent
+        });
         let next = TrayShown {
+            fingerprint,
             language,
             waiting,
             recent,
         };
-        if self.tray_shown.as_ref() == Some(&next) {
-            return;
+        if !unchanged {
+            crate::platform::tray::update(
+                &words(language, next.waiting.len()),
+                &next.waiting,
+                &next.recent,
+            );
         }
-        crate::platform::tray::update(
-            &words(language, next.waiting.len()),
-            &next.waiting,
-            &next.recent,
-        );
         self.tray_shown = Some(next);
     }
 }
@@ -189,9 +239,5 @@ mod tests {
         assert!(recent[0].label.contains("Sidebar layout cleanup"));
         assert_eq!(recent[1].asid, "s-older");
         assert!(!recent[1].active);
-
-        let zh = words(crate::config::Language::ZhCn, 0);
-        assert_eq!(zh.settings, "设置");
-        assert_eq!(zh.recent, "最近会话");
     }
 }

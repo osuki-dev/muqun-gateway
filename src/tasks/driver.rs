@@ -463,10 +463,15 @@ async fn settle_delegation(state: &AppState, task: &Task, agent_id: &str, asid: 
     // turn after the one that reported it (`TaskService::settle`).
     let blocked =
         task.state == TaskState::Waiting && state.tasks.blocked_at(&task.id).await.is_some();
+    if is_running(session.status) {
+        state.tasks.note_busy_seen(asid);
+    }
     if is_running(session.status) && (task.state == TaskState::IdleUnconfirmed || blocked) {
         return settled(state, task, change(TaskState::Working)).await;
     }
-    if !finished_since(&session, task.reopened_ms.unwrap_or(task.created_ms)) {
+    let clean_idle = finished_since(&session, task.reopened_ms.unwrap_or(task.created_ms));
+    let idle_after_boot = finished_since(&session, state.tasks.started_ms());
+    if !clean_idle {
         // A turn that ended where this gateway could not see it go idle: the
         // agent keeps no idle time (an ACP session, whose process a gateway
         // restart stops) and this gateway never saw the session busy. A
@@ -501,12 +506,16 @@ async fn settle_delegation(state: &AppState, task: &Task, agent_id: &str, asid: 
     if !state.tasks.moves(task, &ended).await {
         return false;
     }
-    let source =
-        if ended.to == TaskState::IdleUnconfirmed && task.updated_ms < state.tasks.started_ms() {
-            super::service::RESTART_INTERRUPTED
-        } else {
-            SOURCE
-        };
+    let source = if !clean_idle
+        && !idle_after_boot
+        && !state.tasks.saw_busy_since_boot(asid)
+        && ended.to == TaskState::IdleUnconfirmed
+        && task.updated_ms < state.tasks.started_ms()
+    {
+        super::service::RESTART_INTERRUPTED
+    } else {
+        SOURCE
+    };
     settled(state, task, sourced(ended, source)).await
 }
 
@@ -1301,5 +1310,64 @@ mod tests {
         assert_eq!(reconcile(&state).await, 0);
         assert_eq!(state_of(&state, &id1).await.state, TaskState::Done);
         assert_eq!(state_of(&state, &id2).await.state, TaskState::Done);
+    }
+
+    #[tokio::test]
+    async fn warm_session_finishing_after_boot_without_complete_uses_reconcile_source() {
+        let state = test_state("admin", Vec::new());
+        let now = now_ms();
+        let mut warm = fake_session("warm-opencode", now + 5_000);
+        warm.time_idle = Some(now + 5_000);
+        let mut agent = FakeAgent::new("opencode");
+        agent.sessions = vec![warm];
+        agent.session_timelines.insert(
+            "warm-opencode".into(),
+            vec![crate::agents::domain::TimelineItem {
+                id: "a-1".into(),
+                message_id: "m-1".into(),
+                role: crate::agents::domain::TimelineRole::Assistant,
+                part: crate::agents::domain::AgentPart::Text {
+                    text: "Finished my edits without calling complete".into(),
+                },
+                seq: 1,
+                updated_ms: now + 5_000,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            }],
+        );
+        state.agent_runtime.attach_for_test(agent.manager()).await;
+
+        let mut task = delegation("warm-opencode");
+        task.created_ms = now - 30_000;
+        let id = working(&state, task).await;
+        let backdate = (state.tasks.started_ms() - 20_000) as i64;
+        let id_str = id.0.clone();
+        state
+            .db
+            .call(move |db| {
+                db.execute(
+                    "UPDATE tasks SET updated_ms = ?1 WHERE id = ?2",
+                    rusqlite::params![backdate, id_str],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(reconcile(&state).await, 1);
+        assert_eq!(
+            state_of(&state, &id).await.state,
+            TaskState::IdleUnconfirmed
+        );
+        let events = state.tasks.events_of(&id).await.unwrap();
+        let settled_event = events
+            .iter()
+            .rev()
+            .find(|e| e.to == TaskState::IdleUnconfirmed)
+            .expect("idle_unconfirmed event");
+        assert_eq!(settled_event.source, SOURCE);
     }
 }

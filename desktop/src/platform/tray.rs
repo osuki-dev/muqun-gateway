@@ -1,6 +1,7 @@
-//! The status icon: Rune's tray (StatusNotifierItem over D-Bus on Linux, the
-//! notification area on Windows; none on macOS yet). Its tooltip says how
-//! many sessions need the owner and its menu lists them, with Open Muqun and
+//! The status icon: Rune's tray (`StatusNotifierItem` over D-Bus on Linux,
+//! `NSStatusBar` on macOS, and the notification area on Windows). Its tooltip
+//! says how many sessions need the owner and its menu offers Settings, waiting
+//! sessions, and recent sessions for 1-click switching, with Open Muqun and
 //! Quit. A primary click brings the window up. When the window is closed
 //! with "keep running in the tray" on, this is how the owner gets back.
 
@@ -207,13 +208,43 @@ mod tests {
             &waiting,
             &recent,
         );
-        assert!(built.len() >= 9);
+        let local_action = encode_session_action(Some("local"), "opencode:ses_123");
+        let remote_action = encode_session_action(Some("mini"), "pi:abc");
+        let waiting_action = encode_session_action(None, "acp:1");
+        let shape: Vec<_> = built
+            .iter()
+            .map(|item| match item {
+                TrayItem::Action { id, enabled, .. } => format!("action:{id}:{enabled}"),
+                TrayItem::Check {
+                    id,
+                    enabled,
+                    checked,
+                    ..
+                } => format!("check:{id}:{enabled}:{checked}"),
+                TrayItem::Separator => "sep".into(),
+                _ => "other".into(),
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                "action:open:true",
+                "action:settings:true",
+                "sep",
+                "action:waiting:false",
+                &format!("action:{waiting_action}:true"),
+                "sep",
+                "action:recent:false",
+                &format!("check:{local_action}:true:true"),
+                &format!("check:{remote_action}:true:false"),
+                "sep",
+                "action:quit:true",
+            ]
+        );
 
         assert_eq!(decode_request("open"), Some(TrayRequest::Open(None)));
         assert_eq!(decode_request("settings"), Some(TrayRequest::Settings));
         assert_eq!(decode_request("quit"), Some(TrayRequest::Quit));
-
-        let local_action = encode_session_action(Some("local"), "opencode:ses_123");
         assert_eq!(
             decode_request(&local_action),
             Some(TrayRequest::Session {
@@ -221,7 +252,6 @@ mod tests {
                 asid: "opencode:ses_123".into(),
             })
         );
-        let waiting_action = encode_session_action(None, "acp:1");
         assert_eq!(
             decode_request(&waiting_action),
             Some(TrayRequest::Session {

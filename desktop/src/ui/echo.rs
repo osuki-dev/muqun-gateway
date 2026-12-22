@@ -187,7 +187,6 @@ fn reconcile(
     echoes: &mut Vec<Echo>,
     rows: &mut [TimelineItem],
     sent_images: &mut HashMap<String, Vec<String>>,
-    sent_images_by_words: &mut Vec<(String, Vec<String>)>,
     holds_inbox: impl Fn(&str) -> bool,
 ) -> bool {
     let before = echoes.len();
@@ -257,14 +256,7 @@ fn reconcile(
             if row.attachments.as_ref().is_none_or(|a| a.is_empty()) {
                 row.attachments = Some(echo.images.clone());
             }
-            sent_images.insert(row.id.clone(), echo.images.clone());
-            if !said.is_empty() {
-                sent_images_by_words.retain(|(w, _)| w != &said);
-                sent_images_by_words.push((said.clone(), echo.images));
-                if sent_images_by_words.len() > 16 {
-                    sent_images_by_words.remove(0);
-                }
-            }
+            sent_images.insert(row.id.clone(), echo.images);
         }
         // The row is spoken for: a second echo of the same words waits for
         // a row of its own.
@@ -446,14 +438,9 @@ impl UiState {
             return;
         };
         let inbox_ids = tl.inbox_ids_snapshot();
-        if reconcile(
-            asid,
-            echoes,
-            &mut tl.items,
-            &mut tl.sent_images,
-            &mut tl.sent_images_by_words,
-            |id| inbox_ids.contains(id),
-        ) {
+        if reconcile(asid, echoes, &mut tl.items, &mut tl.sent_images, |id| {
+            inbox_ids.contains(id)
+        }) {
             tl.regroup();
             self.echo_rev += 1;
         }
@@ -700,7 +687,6 @@ mod tests {
             &mut echoes,
             &mut rows,
             &mut HashMap::new(),
-            &mut Vec::new(),
             |_| false
         ));
         // The first send's row arrives, its file list appended by the gateway.
@@ -713,7 +699,6 @@ mod tests {
             &mut echoes,
             &mut rows,
             &mut HashMap::new(),
-            &mut Vec::new(),
             |_| false
         ));
         assert_eq!(echoes.iter().map(|e| e.token).collect::<Vec<_>>(), [2]);
@@ -723,7 +708,6 @@ mod tests {
             &mut echoes,
             &mut rows,
             &mut HashMap::new(),
-            &mut Vec::new(),
             |_| false
         ));
         rows.push(user("u2", "run the tests"));
@@ -732,7 +716,6 @@ mod tests {
             &mut echoes,
             &mut rows,
             &mut HashMap::new(),
-            &mut Vec::new(),
             |_| false
         ));
         assert!(echoes.is_empty());
@@ -757,7 +740,6 @@ mod tests {
             &mut echoes,
             &mut rows,
             &mut HashMap::new(),
-            &mut Vec::new(),
             |_| false
         ));
         assert!(echoes.is_empty());
@@ -766,7 +748,6 @@ mod tests {
             &mut echoes,
             &mut rows,
             &mut HashMap::new(),
-            &mut Vec::new(),
             |_| false
         ));
     }
@@ -789,36 +770,24 @@ mod tests {
         row.attachments = Some(vec![format!("/api/agent-images/{id}/original")]);
         let mut rows = [row];
         let mut images = HashMap::new();
-        let mut by_words = Vec::new();
         assert!(!reconcile(
             "other-session",
             &mut echoes,
             &mut rows,
             &mut images,
-            &mut by_words,
             |_| false
         ));
-        assert!(reconcile(
-            "s",
-            &mut echoes,
-            &mut rows,
-            &mut images,
-            &mut by_words,
-            |_| false
-        ));
+        assert!(reconcile("s", &mut echoes, &mut rows, &mut images, |_| {
+            false
+        }));
         assert_eq!(echoes.iter().map(|e| e.token).collect::<Vec<_>>(), [1]);
         assert_eq!(
             images.get("delivered").map(Vec::as_slice),
             Some(["/uploads/b.jpg".to_string()].as_slice())
         );
-        assert!(!reconcile(
-            "s",
-            &mut echoes,
-            &mut rows,
-            &mut images,
-            &mut by_words,
-            |_| false
-        ));
+        assert!(!reconcile("s", &mut echoes, &mut rows, &mut images, |_| {
+            false
+        }));
 
         // A single unique echo reconciles even when the provider re-encoded the
         // upload as content-addressed inline bytes (`ai_<content_hash>`).
@@ -830,7 +799,6 @@ mod tests {
             &mut echoes,
             &mut inline_rows,
             &mut images,
-            &mut by_words,
             |_| false
         ));
         assert!(echoes.is_empty());

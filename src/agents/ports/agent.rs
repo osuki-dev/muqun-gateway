@@ -1210,10 +1210,10 @@ mod uploaded_suffix_tests {
         assert!(split_uploaded_attachment_suffix(&fenced).1.is_empty());
 
         let pi_resized = format!(
-            "[Image #1] 看看他这个侧边栏是怎样配置的{ATTACHED_FILES_MARKER}\n- {path}\n\n[Image: original 185x2048, displayed at 181x2000. Multiply coordinates by 1.02 to map to original image.]"
+            "[Image #1] Check how this sidebar is configured{ATTACHED_FILES_MARKER}\n- {path}\n\n[Image: original 185x2048, displayed at 181x2000. Multiply coordinates by 1.02 to map to original image.]"
         );
         let (pi_body, pi_att) = split_uploaded_attachment_suffix(&pi_resized);
-        assert_eq!(pi_body, "[Image #1] 看看他这个侧边栏是怎样配置的");
+        assert_eq!(pi_body, "[Image #1] Check how this sidebar is configured");
         assert_eq!(pi_att, vec![path]);
 
         let nonterminal = format!("{text}\nAfter the list");

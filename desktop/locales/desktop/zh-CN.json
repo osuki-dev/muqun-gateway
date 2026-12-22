@@ -1688,5 +1688,8 @@
   "Update this computer's Gateway to use @Bot resident sessions.": "升级该设备的 Gateway 后方可使用 @Bot 常驻会话。",
   "Review feedback": "审查反馈",
   "Orchestration update": "编排提示",
-  "Verification check": "验证检查"
+  "Verification check": "验证检查",
+  "Needs answer": "待回复",
+  "Batch": "批次",
+  "Interrupted by a gateway restart before finishing": "网关重启导致任务在完成前中断"
 }

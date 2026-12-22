@@ -973,11 +973,9 @@ pub fn task_notice(cx: &Tcx, id: &str, body: &str) -> El {
         let mut inner = col().w_full().px(12.0).pb(12.0).gap(6.0);
         if parsed.status_label == "Interrupted" {
             inner = inner.child(
-                text(cx.t(
-                    "Interrupted by Gateway restart before tasks.complete · warm session preserved",
-                ))
-                .font(k.ty.caption())
-                .color(k.c.warning.fg),
+                text(cx.t("Interrupted by a gateway restart before finishing"))
+                    .font(k.ty.caption())
+                    .color(k.c.warning.fg),
             );
         }
         let detail = if parsed.detail_markdown.is_empty() {
@@ -2047,16 +2045,18 @@ mod tests {
 
     #[test]
     fn inline_image_tokens_preserve_exact_prose_positions_and_separate_unreferenced_gallery() {
-        let (clean1, p1) =
-            super::parse_inline_image_tokens("[Image #1] [Image #2] 这个关闭没有用吗？", 4);
-        assert_eq!(clean1, "这个关闭没有用吗？");
+        let (clean1, p1) = super::parse_inline_image_tokens(
+            "[Image #1] [Image #2] Does this close button work?",
+            4,
+        );
+        assert_eq!(clean1, "Does this close button work?");
         assert_eq!(p1, vec![(0, 0), (0, 1)]);
 
         let (clean2, p2) =
-            super::parse_inline_image_tokens("[Image #3] 点击打开可以 [Image #4] 有这个", 4);
-        assert_eq!(clean2, "点击打开可以 有这个");
+            super::parse_inline_image_tokens("[Image #3] Opening works [Image #4] shows this", 4);
+        assert_eq!(clean2, "Opening works shows this");
         assert_eq!(p2[0], (0, 2));
-        assert_eq!(p2[1], ("点击打开可以 ".len(), 3));
+        assert_eq!(p2[1], ("Opening works ".len(), 3));
 
         // Out-of-range `[Image #9]` stays literal text; unreferenced attachments stay in gallery.
         let paths = vec![
@@ -2090,14 +2090,14 @@ mod tests {
         )
         .is_none());
 
-        let legacy_skip = "The person skipped \"卡片 #992 开发\". Continue without it.";
+        let legacy_skip = "The person skipped \"Card #992 implementation\". Continue without it.";
         let parsed_skip = super::parse_orchestration_notice(legacy_skip).expect("legacy skip fold");
         assert_eq!(parsed_skip.0, "Orchestration update");
     }
 
     #[test]
     fn task_notice_display_strips_duplicate_headline_and_mcp_jargon() {
-        let raw = "The task \"Card #992 merged shipping rework\" stopped without saying it is finished:\n\n现在处理售后插件：新增错误、评审字段和拒绝逻辑。\n\n**Files (28):** `a.ts`, `b.ts` (+26 more)\n\n[Archived report stored in Gateway (14133 chars); call tasks.read(task_id: \"t_HA\", what: \"report\") with section/offset/limit to read on demand.]";
+        let raw = "The task \"Card #992 merged shipping rework\" stopped without saying it is finished:\n\nUpdating aftersale plugin validation and rejection rules.\n\n**Files (28):** `a.ts`, `b.ts` (+26 more)\n\n[Archived report stored in Gateway (14133 chars); call tasks.read(task_id: \"t_HA\", what: \"report\") with section/offset/limit to read on demand.]";
         let parsed = super::parse_task_notice_display(raw);
         assert_eq!(parsed.status_label, "Paused");
         assert_eq!(parsed.title, "Card #992 merged shipping rework");

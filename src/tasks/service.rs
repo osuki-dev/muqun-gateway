@@ -184,6 +184,8 @@ struct Live {
     /// The agent sessions running a turn now (their last status was busy):
     /// their last line may still be being written ([`super::transcript`]).
     busy: HashSet<String>,
+    /// Agent sessions observed running at least once since this Gateway booted.
+    seen_busy: HashSet<String>,
     /// Whether the attempts ledger's sweep runs now ([`TaskService::sweep_turn`]).
     sweeping: bool,
     /// The child each open parent last delegated and has not been told the
@@ -1383,6 +1385,18 @@ impl TaskService {
     /// saw its status.
     pub(crate) fn is_busy(&self, asid: &str) -> bool {
         self.live.lock().is_ok_and(|live| live.busy.contains(asid))
+    }
+
+    pub(crate) fn note_busy_seen(&self, asid: &str) {
+        if let Ok(mut live) = self.live.lock() {
+            live.seen_busy.insert(asid.to_owned());
+        }
+    }
+
+    pub(crate) fn saw_busy_since_boot(&self, asid: &str) -> bool {
+        self.live
+            .lock()
+            .is_ok_and(|live| live.seen_busy.contains(asid))
     }
 
     /// Whether an open task is bound to pane `pane_id` of terminal session
@@ -3871,6 +3885,7 @@ impl TaskService {
             if let Ok(mut live) = self.live.lock() {
                 if matches!(status, AgentSessionStatus::Busy | AgentSessionStatus::Retry) {
                     live.busy.insert(asid.0.clone());
+                    live.seen_busy.insert(asid.0.clone());
                 } else {
                     live.busy.remove(&asid.0);
                 }

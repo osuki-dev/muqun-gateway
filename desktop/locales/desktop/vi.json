@@ -1688,5 +1688,8 @@
   "Update this computer's Gateway to use @Bot resident sessions.": "Update this computer's Gateway to use @Bot resident sessions.",
   "Review feedback": "Review feedback",
   "Orchestration update": "Orchestration update",
-  "Verification check": "Verification check"
+  "Verification check": "Verification check",
+  "Needs answer": "Needs answer",
+  "Batch": "Batch",
+  "Interrupted by a gateway restart before finishing": "Interrupted by a gateway restart before finishing"
 }

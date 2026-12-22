@@ -307,11 +307,11 @@ fn home_shepherd_new_session_attachment_never_leaks_into_existing_split_session(
 
         // Stage a document on Home while tile 0 remains the previously focused session.
         let stage_id = s.next_token;
-        stage_path(&mut s, "/tmp/第三次验证.doc".into());
+        stage_path(&mut s, "/tmp/third-verification.doc".into());
         let doc = StagedFile {
             draft_token: None,
-            path: "/uploads/第三次验证.doc".into(),
-            name: "第三次验证.doc".into(),
+            path: "/uploads/third-verification.doc".into(),
+            name: "third-verification.doc".into(),
             size: 1024,
             image: false,
         };
@@ -323,7 +323,7 @@ fn home_shepherd_new_session_attachment_never_leaks_into_existing_split_session(
         );
         assert!(s.tiles[0].slot.staged.is_empty());
 
-        s.start_draft = fresh("请帮我阅读验证文档");
+        s.start_draft = fresh("Please review the verification document");
         while rx.try_recv().is_ok() {}
         crate::ui::home::submit_start(&mut s);
 
@@ -346,6 +346,9 @@ fn home_shepherd_new_session_attachment_never_leaks_into_existing_split_session(
         assert_ne!(new_asid, existing_asid);
         let echoes = s.echoes_of(&new_asid);
         assert_eq!(echoes.len(), 1);
-        assert_eq!(echoes[0].files, vec!["/uploads/第三次验证.doc".to_string()]);
+        assert_eq!(
+            echoes[0].files,
+            vec!["/uploads/third-verification.doc".to_string()]
+        );
     }
 }
