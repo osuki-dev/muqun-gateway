@@ -2200,9 +2200,12 @@ impl TaskService {
             TaskBinding::AgentSession { asid, .. }
                 if matches!(view.state, TaskState::Done | TaskState::IdleUnconfirmed) =>
             {
-                full_answer(state, asid, view.reopened_ms.unwrap_or(task.created_ms)).await
+                let timeline_answer =
+                    full_answer(state, asid, view.reopened_ms.unwrap_or(task.created_ms)).await;
+                let note = self.completion_note(&task).await;
+                super::notices::prefer_fuller_report(timeline_answer, note)
             }
-            _ => None,
+            _ => self.completion_note(&task).await,
         };
         // A Lead's own wait handed it a Bot's result: its run hears of it.
         crate::orchestration::kernel::feed::waited(state, by, &view).await;
@@ -2425,6 +2428,16 @@ impl TaskService {
         if what == ReadWhat::Summary {
             use sha2::{Digest, Sha256};
             let mut view = json!(self.present(&task).await);
+            if REPORTED_STATES.contains(&task.state) {
+                if let Ok(Some(result)) = self.result_of(&task.id).await {
+                    view["result"] = json!(result);
+                }
+                if let Some(report) = super::notices::task_report_body(state, &task).await {
+                    if view["summary"].as_str() != Some(report.as_str()) {
+                        view["answer"] = json!(report);
+                    }
+                }
+            }
             // Include transient progress and child counts, not only task.seq.
             // Keep the opaque cursor exact in JavaScript clients as well.
             let digest = Sha256::digest(view.to_string().as_bytes());
@@ -3590,8 +3603,10 @@ impl TaskService {
             Outcome::Done => (TaskState::Done, "tasks_complete"),
             Outcome::Blocked => (TaskState::Waiting, COMPLETE_BLOCKED),
         };
+        let full_summary = summary.trim();
         let to = TaskChange {
             summary: Some(summary_line(summary)?.ok_or(TaskError::InvalidSummary)?),
+            note: (!full_summary.is_empty()).then(|| full_summary.to_owned()),
             source: source.into(),
             ..change(to)
         };
@@ -3681,6 +3696,27 @@ impl TaskService {
             let it = if open.len() == 1 { "it" } else { "them" };
             format!("{}; wait for {it} or cancel {it}.", open.join("; "))
         })
+    }
+
+    /// Full un-squashed `summary` or blocked reason recorded on the task's
+    /// completion/blocking event in the current round (before `tasks.summary`
+    /// collapses to a 240-character single-line preview).
+    pub(crate) async fn completion_note(&self, task: &Task) -> Option<String> {
+        let since = task.reopened_ms.unwrap_or(task.created_ms);
+        let events = self.store.events(&task.id).await.ok()?;
+        events
+            .into_iter()
+            .rev()
+            .find(|event| {
+                event.at_ms >= since
+                    && matches!(
+                        event.source.as_str(),
+                        "tasks_complete" | COMPLETE_BLOCKED | marker::MARKER_BLOCKED
+                    )
+            })
+            .and_then(|event| event.note)
+            .map(|note| note.trim().to_owned())
+            .filter(|note| !note.is_empty())
     }
 
     /// Whether the task `id` is `waiting` because its agent said it is

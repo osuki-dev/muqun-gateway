@@ -30,8 +30,13 @@ const SWEEP: Duration = Duration::from_secs(30);
 /// How long a failed send is tried again before its result is given up.
 const RETRY_WITHIN: Duration = Duration::from_secs(60 * 60);
 
-/// The longest result a line carries.
-const MAX_RESULT_CHARS: usize = 4000;
+/// Maximum characters for a single task notice delivered to a parent session.
+/// Matches `MAX_SUMMARY_BYTES` (32 KiB) so full multi-section Bot reports are
+/// never cut off mid-sentence.
+pub(crate) const MAX_RESULT_CHARS: usize = 32_000;
+/// Maximum combined characters for a parallel batch notice (`barrier_group`),
+/// giving a 4-Bot batch up to ~32k characters per Bot instead of <1k.
+pub(crate) const MAX_BATCH_RESULT_CHARS: usize = 128_000;
 
 /// Tell parents for the life of the gateway: on every child update to a
 /// reported state, every session going idle, and every [`SWEEP`].
@@ -256,20 +261,26 @@ pub(crate) async fn batch_message(
         children.len(),
         total_members
     );
-    let per_item_budget =
-        (MAX_RESULT_CHARS.saturating_sub(header.len()) / children.len().max(1)).clamp(120, 1200);
+    let per_item_budget = (MAX_BATCH_RESULT_CHARS.saturating_sub(header.len())
+        / children.len().max(1))
+    .clamp(8_000, MAX_RESULT_CHARS);
     let mut parts = Vec::with_capacity(children.len());
     for child in children {
         let message = message(state, child).await;
         let body = task_notice_body(&message).unwrap_or(&message);
         let (_, body) = crate::agents::ports::agent::split_task_notice_source(body);
-        parts.push(markdown_result(body, per_item_budget));
+        parts.push(markdown_result_with_hint(
+            body,
+            per_item_budget,
+            Some(&child.id.0),
+        ));
     }
     format!(
         "{TASK_NOTICE_PREFIX}{}",
-        markdown_result(
+        markdown_result_with_hint(
             &format!("{header}{}", parts.join("\n\n---\n\n")),
-            MAX_RESULT_CHARS
+            MAX_BATCH_RESULT_CHARS,
+            None,
         )
     )
 }
@@ -387,9 +398,27 @@ pub(crate) fn one_plain_line(text: &str, max: usize) -> String {
 }
 
 /// Keep Markdown structure while dropping terminal controls. Notices only go
-/// to agent prompts, never to a terminal or shell command parser.
-fn markdown_result(text: &str, max: usize) -> String {
-    clean_text(text).trim().chars().take(max).collect()
+/// to agent prompts, never to a terminal or shell command parser. When an
+/// unusually large output exceeds `max`, append an explicit `tasks.read` hint
+/// instead of silently chopping mid-sentence.
+fn markdown_result_with_hint(text: &str, max: usize, task_id: Option<&str>) -> String {
+    let cleaned = clean_text(text);
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() <= max {
+        return trimmed.to_owned();
+    }
+    let hint = match task_id {
+        Some(id) => format!(
+            "\n\n… [truncated in notice; call tasks.read(task_id: \"{id}\", what: \"timeline\") for full output]"
+        ),
+        None => "\n\n… [truncated in notice; call tasks.read with what: \"timeline\" for full output]".to_owned(),
+    };
+    let hint_chars = hint.chars().count();
+    if max <= hint_chars {
+        return trimmed.chars().take(max).collect();
+    }
+    let head: String = trimmed.chars().take(max - hint_chars).collect();
+    format!("{}{hint}", head.trim_end())
 }
 
 fn clean_text(text: &str) -> String {
@@ -426,6 +455,156 @@ fn clean_text(text: &str) -> String {
     plain
 }
 
+/// Choose the fuller report between a session's final assistant message and the
+/// un-squashed summary passed to `tasks.complete`.
+pub(crate) fn prefer_fuller_report(
+    timeline_answer: Option<String>,
+    event_note: Option<String>,
+) -> Option<String> {
+    let answer = timeline_answer
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let note = event_note
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    match (answer, note) {
+        (Some(a), Some(n)) => {
+            if a.contains(&n) {
+                Some(a)
+            } else if n.contains(&a) || n.chars().count() > a.chars().count() {
+                Some(n)
+            } else {
+                Some(a)
+            }
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(n)) => Some(n),
+        (None, None) => None,
+    }
+}
+
+fn append_work_result(
+    mut body: String,
+    result: &crate::orchestration::kernel::types::WorkResult,
+) -> String {
+    if let Some(question) = result.question.as_deref().map(str::trim) {
+        if !question.is_empty() && !body.contains(question) {
+            if !body.is_empty() {
+                body.push_str("\n\n");
+            }
+            body.push_str("**Question:** ");
+            body.push_str(question);
+        }
+    }
+    if let Some(review) = &result.review {
+        let verdict = match review.outcome {
+            crate::orchestration::kernel::types::ReviewOutcome::Pass => "pass",
+            crate::orchestration::kernel::types::ReviewOutcome::ChangesRequested => {
+                "changes_requested"
+            }
+        };
+        let summary = review.summary.trim();
+        if !summary.is_empty() && !body.contains(summary) {
+            if !body.is_empty() {
+                body.push_str("\n\n");
+            }
+            body.push_str(&format!("**Review ({verdict}):** {summary}"));
+        }
+        let missing_issues: Vec<String> = review
+            .issues
+            .iter()
+            .filter(|issue| !issue.note.trim().is_empty() && !body.contains(issue.note.trim()))
+            .map(|issue| match (&issue.file, issue.line) {
+                (Some(file), Some(line)) => {
+                    format!(
+                        "- [{}] `{file}:{line}`: {}",
+                        issue.severity,
+                        issue.note.trim()
+                    )
+                }
+                (Some(file), None) => {
+                    format!("- [{}] `{file}`: {}", issue.severity, issue.note.trim())
+                }
+                _ => format!("- [{}] {}", issue.severity, issue.note.trim()),
+            })
+            .collect();
+        if !missing_issues.is_empty() {
+            if !body.is_empty() {
+                body.push_str("\n\n");
+            }
+            body.push_str(&missing_issues.join("\n"));
+        }
+    }
+    let missing_files: Vec<&str> = result
+        .files
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && !body.contains(*s))
+        .collect();
+    if !missing_files.is_empty() {
+        if !body.is_empty() {
+            body.push_str("\n\n");
+        }
+        body.push_str("**Files:** ");
+        body.push_str(&missing_files.join(", "));
+    }
+    let missing_verify: Vec<String> = result
+        .verification
+        .iter()
+        .filter(|v| !v.command.trim().is_empty() && !body.contains(v.command.trim()))
+        .map(|v| match v.passed {
+            Some(true) => format!("`{}` (passed)", v.command.trim()),
+            Some(false) => format!("`{}` (failed)", v.command.trim()),
+            None => format!("`{}`", v.command.trim()),
+        })
+        .collect();
+    if !missing_verify.is_empty() {
+        if !body.is_empty() {
+            body.push_str("\n\n");
+        }
+        body.push_str("**Verification:** ");
+        body.push_str(&missing_verify.join(", "));
+    }
+    let missing_open: Vec<String> = result
+        .open_issues
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && !body.contains(*s))
+        .map(|s| format!("- {s}"))
+        .collect();
+    if !missing_open.is_empty() {
+        if !body.is_empty() {
+            body.push_str("\n\n");
+        }
+        body.push_str("**Open issues:**\n");
+        body.push_str(&missing_open.join("\n"));
+    }
+    body
+}
+
+/// Assemble the full un-squashed report body for `child` (redacted of secrets).
+pub(crate) async fn task_report_body(state: &AppState, child: &Task) -> Option<String> {
+    let timeline_answer = match &child.binding {
+        TaskBinding::AgentSession { asid, .. }
+            if matches!(child.state, TaskState::Done | TaskState::IdleUnconfirmed) =>
+        {
+            super::service::full_answer(state, asid, child.reopened_ms.unwrap_or(child.created_ms))
+                .await
+        }
+        _ => None,
+    };
+    let event_note = state.tasks.completion_note(child).await;
+    let mut raw = prefer_fuller_report(timeline_answer, event_note)
+        .or_else(|| child.summary.clone())
+        .unwrap_or_default();
+    if let Ok(Some(work_result)) = state.tasks.result_of(&child.id).await {
+        raw = append_work_result(raw, &work_result);
+    }
+    let (redacted, _) = crate::mcp::reducer::redact_secrets(&raw);
+    let trimmed = redacted.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 /// The line a parent is told: who, how it ended, and what it said.
 pub(crate) async fn message(state: &AppState, child: &Task) -> String {
     let who = match &child.binding {
@@ -446,20 +625,8 @@ pub(crate) async fn message(state: &AppState, child: &Task) -> String {
     // a vim-style command.
     let who = who.trim_start_matches(['/', '!', ':', ' ']);
     let who = if who.is_empty() { "A sub-task" } else { who };
-    // A session delegation's last message in full; else the summary line.
-    let answer = match &child.binding {
-        TaskBinding::AgentSession { asid, .. }
-            if matches!(child.state, TaskState::Done | TaskState::IdleUnconfirmed) =>
-        {
-            super::service::full_answer(state, asid, child.reopened_ms.unwrap_or(child.created_ms))
-                .await
-        }
-        _ => None,
-    };
-    let (redacted_raw, _) = crate::mcp::reducer::redact_secrets(
-        &answer.or_else(|| child.summary.clone()).unwrap_or_default(),
-    );
-    let result = markdown_result(&redacted_raw, MAX_RESULT_CHARS);
+    let raw = task_report_body(state, child).await.unwrap_or_default();
+    let result = markdown_result_with_hint(&raw, MAX_RESULT_CHARS, Some(&child.id.0));
     let (how, fallback) = match child.state {
         TaskState::Done => ("finished", "it is done."),
         TaskState::Waiting => ("needs an answer", "it is waiting for you."),
@@ -1012,5 +1179,95 @@ mod tests {
         let sent = prompts.lock().unwrap();
         assert_eq!(sent.len(), 1);
         assert!(sent[0].contains("need API key"), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn four_parallel_bot_reports_and_multiline_complete_summaries_are_not_truncated() {
+        use crate::orchestration::kernel::types::{VerifyClaim, WorkResult};
+
+        let app = test_state("admin", vec![test_device("d1", "token")]);
+        let agent = FakeAgent::new("opencode").with_sessions(&[("ses_parent", 1)]);
+        let prompts = agent.prompts.clone();
+        app.agent_runtime.attach_for_test(agent.manager()).await;
+        let parent = NoticeTarget::Session {
+            agent_id: "opencode".into(),
+            asid: "ses_parent".into(),
+        };
+
+        let mut expected_tails = Vec::new();
+        for idx in 1..=4 {
+            let id = app
+                .tasks
+                .insert_for_test(&child(TaskState::Working, None))
+                .await;
+            app.tasks
+                .notify_with_barrier(&id, &parent, Some("four-bot-audit"))
+                .await;
+            let tail_marker = format!("END_OF_BOT_{idx}_REPORT_INTACT");
+            let full_report = format!(
+                "## Bot {idx} Audit Report\n\n{}\n\n- Final conclusion: {tail_marker}",
+                "Detailed verification item covering batch shipping, address display, and after-sales filters. "
+                    .repeat(40)
+            );
+            assert!(
+                full_report.chars().count() > 3500,
+                "each Bot report exceeds old 985-char batch budget and 240-char summary_line"
+            );
+            app.tasks
+                .complete_with(
+                    &id,
+                    &full_report,
+                    crate::tasks::service::Outcome::Done,
+                    Some(&WorkResult {
+                        files: vec![format!("src/orders/bot_{idx}.ts")],
+                        verification: vec![VerifyClaim {
+                            command: format!("bun test bot_{idx}"),
+                            passed: Some(true),
+                        }],
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap();
+            let summary_read = app
+                .tasks
+                .read(
+                    &app,
+                    &TaskPrincipal {
+                        kind: PrincipalKind::Device,
+                        id: "d1".into(),
+                    },
+                    &id,
+                    crate::tasks::service::ReadWhat::Summary,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(
+                summary_read["answer"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(&tail_marker),
+                "tasks.read(summary) exposes full un-squashed answer: {summary_read}"
+            );
+            expected_tails.push(tail_marker);
+        }
+
+        assert_eq!(deliver(&app).await, 4);
+        let sent = prompts.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let delivered = &sent[0];
+        for (idx, tail) in expected_tails.iter().enumerate() {
+            let bot_num = idx + 1;
+            assert!(
+                delivered.contains(tail),
+                "Bot {bot_num} report tail missing from batch notice (len={}): {delivered}",
+                delivered.len()
+            );
+            assert!(
+                delivered.contains(&format!("src/orders/bot_{bot_num}.ts")),
+                "Bot {bot_num} WorkResult files missing from batch notice"
+            );
+        }
     }
 }
