@@ -1,12 +1,43 @@
-# Muqun Gateway
+# Muqun Desktop & Gateway
 
-The program that lets [Muqun](https://muqun.dev) reach a terminal on your
-own computer. It runs on your machine, carries its own terminal server
-(herdr-core) and drives your coding agents, and answers your phone directly — there is no account and no server of ours in between.
+[Muqun](https://muqun.dev) puts the coding agents on all your computers in one
+place. This repository holds two programs:
 
-**Get the app: [muqun.dev](https://muqun.dev)**
+- **Muqun Desktop** is a native window for macOS, Windows and Linux. Claude Code,
+  Codex, OpenCode and your other agents run side by side in it, with built-in
+  terminals, Git and the approvals waiting for you.
+- **Muqun Gateway** is the service underneath. It runs on each computer, drives
+  the agents and terminals there, and answers Muqun Desktop and the
+  [phone app](https://muqun.dev) directly. There is no account and no server of
+  ours in between.
 
-macOS and Linux. Windows is not supported yet.
+![Muqun Desktop with four Claude Code sessions running side by side](.github/muqun-desktop.webp)
+
+## Install
+
+macOS (Apple silicon) and Linux (x86_64):
+
+```sh
+curl -fsSL https://muqun.dev/desktop.sh | sh
+```
+
+Windows 10 1809 or later and Windows 11 (x86_64), in PowerShell:
+
+```powershell
+irm https://muqun.dev/desktop.ps1 | iex
+```
+
+Open Muqun afterwards. If this computer has no Gateway yet, Desktop installs it
+on first launch.
+
+To use only the phone app, or to add a computer without a screen, [install the
+Gateway on its own](#install-the-gateway-on-its-own).
+
+Found a bug or missing something? [Open an issue](https://github.com/osuki-dev/muqun-desktop/issues).
+
+The rest of this page is about the Gateway. For Desktop's features, building and
+development, see [desktop/README.md](desktop/README.md); for Windows details, see
+[docs/windows.md](docs/windows.md).
 
 ## Architecture
 
@@ -74,7 +105,7 @@ calls its port; the adapter talks to the terminal or agent; the answer
 returns through the compatibility mapper in the versioned content envelope,
 with SSE events sealed one by one.
 
-## Install
+## Install the Gateway on its own
 
 One command. It checks the machine, installs the gateway, and on a first
 install also configures it, starts it, and shows you the pairing QR:
@@ -82,6 +113,15 @@ install also configures it, starts it, and shows you the pairing QR:
 ```sh
 curl -fsSL https://muqun.dev/gateway.sh | sh
 ```
+
+On Windows, in PowerShell:
+
+```powershell
+irm https://muqun.dev/gateway.ps1 | iex
+```
+
+The details below describe the macOS and Linux installer; Windows is covered in
+[docs/windows.md](docs/windows.md).
 
 It downloads a prebuilt, statically linked binary for your platform, so no Rust
 toolchain is needed.

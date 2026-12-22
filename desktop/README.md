@@ -17,11 +17,9 @@ Desktop's release channel. The Gateway carries its own terminal server
 exit and return to setup on the next launch. Existing Gateway installations and
 remote-computer selections are preserved.
 
-For released packages, startup behavior and the local Gateway setup flow, see the [Desktop deployment guide](../docs/desktop-deployment.md).
-
 ## Install a published Desktop package
 
-Use the official `install-desktop.sh` for Linux x86_64 or macOS arm64. Stable is the default. Use `--channel preview` for a published Desktop preview. The installer installs only the Desktop package. Open Desktop to complete Gateway setup. [Installation options](../docs/desktop-deployment.md)
+Use the official `install-desktop.sh` for Linux x86_64 or macOS arm64, or `install-desktop.ps1` for Windows x86_64; the commands are in the [main README](https://github.com/osuki-dev/muqun-desktop#install). Stable is the default. Use `--channel preview` for a published Desktop preview. The installer installs only the Desktop package. Open Desktop to complete Gateway setup.
 
 ## Local development install (Linux)
 
@@ -57,7 +55,7 @@ scripts, source identity and a separate SHA-256 checksum. A dirty source tree is
 explicitly marked as a local candidate. Compatibility follows the build host's
 system libraries; a successful local Arch build does not establish support for
 older distributions. CI candidates still require platform acceptance before
-publication. Windows packaging remains outside this preview scope.
+publication. `desktop/scripts/package-windows.ps1` builds the Windows package.
 
 The launcher entry and icons come from `desktop/packaging/linux/`. The icons are generated from
 `assets/icons/app-icon.png` by `scripts/gen-linux-icons.sh` (ImageMagick) and committed, so
@@ -282,4 +280,4 @@ The UI never runs on the tokio thread: the core pushes `Update`s into the inbox
   clients; size is saved).
 * System notifications are Linux-only so far (macOS and Windows build with a no-op), and single
   instance is Unix-only (on Windows every launch is its own).
-* macOS preview distribution uses a signed and notarized app ZIP. The macOS status icon and Windows installer are still pending.
+* macOS preview distribution uses a signed and notarized app ZIP. The macOS status icon is still pending.
