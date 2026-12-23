@@ -85,9 +85,20 @@ struct QueuedBotDispatch {
     notice_target: Option<NoticeTarget>,
 }
 
-fn open_tasks_filter(asid: String) -> TaskFilter {
+/// States where a Named Bot's resident session is actively mid-assignment or
+/// waiting on an answer. `IdleUnconfirmed` is intentionally excluded because
+/// an agent turn that ended naturally in prose without `tasks.complete` has
+/// already finished and must not deadlock queued `@Bot` assignments.
+const ACTIVE_BOT_TASK_STATES: [crate::tasks::domain::TaskState; 4] = [
+    crate::tasks::domain::TaskState::Queued,
+    crate::tasks::domain::TaskState::Dispatching,
+    crate::tasks::domain::TaskState::Working,
+    crate::tasks::domain::TaskState::Waiting,
+];
+
+fn active_bot_tasks_filter(asid: String) -> TaskFilter {
     TaskFilter {
-        states: Some(crate::tasks::service::OPEN_STATES.to_vec()),
+        states: Some(ACTIVE_BOT_TASK_STATES.to_vec()),
         asid: Some(asid),
         limit: 1,
         ..Default::default()
@@ -601,6 +612,12 @@ async fn launch_bot_task_locked(
         attachments,
         spec: None,
     };
+    if let Some(asid) = existing_asid {
+        state
+            .tasks
+            .settle_prior_idle_tasks_for_new_caller(state, asid, notice_target.as_ref())
+            .await;
+    }
     let view = state
         .tasks
         .delegate_with(
@@ -924,7 +941,7 @@ pub(crate) async fn dispatch_bot(
                 resolve_directory(requested_cwd, prepared.info.directory.as_deref())?;
             let open_on_bot = state
                 .tasks
-                .open_tasks(open_tasks_filter(bot_asid.clone()))
+                .open_tasks(active_bot_tasks_filter(bot_asid.clone()))
                 .await
                 .unwrap_or_default();
             let is_busy =
@@ -1262,7 +1279,7 @@ pub(crate) async fn drain_one(state: &AppState, bot_id: &str) -> bool {
             let bot_asid = prepared.info.asid.0.clone();
             let open = state
                 .tasks
-                .open_tasks(open_tasks_filter(bot_asid.clone()))
+                .open_tasks(active_bot_tasks_filter(bot_asid.clone()))
                 .await
                 .unwrap_or_default();
             if prepared.info.status != AgentSessionStatus::Idle || !open.is_empty() {
@@ -1391,7 +1408,7 @@ pub(crate) async fn prepare_mcp_delegation(
             let asid = prepared.info.asid.0.clone();
             let open = state
                 .tasks
-                .open_tasks(open_tasks_filter(asid.clone()))
+                .open_tasks(active_bot_tasks_filter(asid.clone()))
                 .await
                 .unwrap_or_default();
             if prepared.info.status == AgentSessionStatus::Idle && open.is_empty() {

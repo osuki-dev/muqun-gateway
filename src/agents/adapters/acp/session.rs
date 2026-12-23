@@ -5371,10 +5371,20 @@ impl<P: AcpProvider> AcpDriver<P> {
                 .limits_store
                 .account()
                 .is_some_and(|now| Some(now) != session.account);
-        let window = if force || signed_out {
+        const FORCED_STORE_QUIET_FLOOR: Duration = Duration::from_secs(30);
+        let configured_window =
+            Duration::from_secs(context.idle_timeout_secs.load(Ordering::Acquire));
+        let warm_window = if force || signed_out {
             Duration::ZERO
         } else {
-            Duration::from_secs(context.idle_timeout_secs.load(Ordering::Acquire))
+            configured_window
+        };
+        let store_window = if signed_out {
+            Duration::ZERO
+        } else if force {
+            FORCED_STORE_QUIET_FLOOR.min(configured_window)
+        } else {
+            configured_window
         };
         let (id, acp_id, directory, evidence, baseline, prompted) = {
             let state = session.state.lock().await;
@@ -5384,7 +5394,7 @@ impl<P: AcpProvider> AcpDriver<P> {
                 background_work: state.background_work,
                 idle_for: state.last_activity.elapsed(),
             };
-            if warm.keeps(window) || !parked_metadata_fits(&state.info) {
+            if warm.keeps(warm_window) || !parked_metadata_fits(&state.info) {
                 return None;
             }
             (
@@ -5418,7 +5428,7 @@ impl<P: AcpProvider> AcpDriver<P> {
                     super::idle::store_work(
                         P::transcript_modified(&directory, &id),
                         std::time::SystemTime::now(),
-                        window,
+                        store_window,
                     )
                 }),
             })
@@ -5441,7 +5451,9 @@ impl<P: AcpProvider> AcpDriver<P> {
             IdleVerdict::Retire => {}
             IdleVerdict::Wait => return None,
             IdleVerdict::Rearm => {
-                session.state.lock().await.last_activity = tokio::time::Instant::now();
+                if !force {
+                    session.state.lock().await.last_activity = tokio::time::Instant::now();
+                }
                 return None;
             }
         }
@@ -5478,7 +5490,9 @@ impl<P: AcpProvider> AcpDriver<P> {
         let Some(snapshot) = snapshot.filter(|_| verified) else {
             // Read a possibly large store again after another idle period,
             // not every sweep.
-            session.state.lock().await.last_activity = tokio::time::Instant::now();
+            if !force {
+                session.state.lock().await.last_activity = tokio::time::Instant::now();
+            }
             return None;
         };
         let confirmed = snapshot.checkpoint();

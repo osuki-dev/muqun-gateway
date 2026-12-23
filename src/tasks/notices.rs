@@ -147,6 +147,13 @@ pub(crate) async fn deliver(state: &AppState) -> usize {
 }
 
 async fn deliver_one(state: &AppState, child: Task, target: &NoticeTarget) -> usize {
+    let child = match state.tasks.task(&child.id).await {
+        Ok(Some(now)) if REPORTED_STATES.contains(&now.state) => now,
+        _ => return 0,
+    };
+    if state.tasks.is_told(&child).await {
+        return 0;
+    }
     let readiness = match parent_ended(state, &child).await {
         Some(why) => Ready::Never(why),
         None => ready(state, target).await,
@@ -177,6 +184,12 @@ async fn deliver_one(state: &AppState, child: Task, target: &NoticeTarget) -> us
         tracing::info!(task = %child.id.0, why, "notices: the parent is not told");
         state.tasks.told_task(&child).await;
         return 0;
+    }
+    if let NoticeTarget::Session { asid, .. } = target {
+        state
+            .tasks
+            .settle_unrelated_idle_tasks_before_notice(state, asid, std::slice::from_ref(&child))
+            .await;
     }
     match send(state, target, &line).await {
         Ok(()) => {
@@ -255,6 +268,12 @@ async fn deliver_barrier_group(
             state.tasks.told_task(child).await;
         }
         return 0;
+    }
+    if let NoticeTarget::Session { asid, .. } = target {
+        state
+            .tasks
+            .settle_unrelated_idle_tasks_before_notice(state, asid, &active_children)
+            .await;
     }
     match send(state, target, &line).await {
         Ok(()) => {
@@ -636,6 +655,9 @@ fn append_work_result(
 /// `tasks.complete` summary, preventing pre-completion progress narration from
 /// replacing the actual final report.
 pub(crate) async fn task_report_body(state: &AppState, child: &Task) -> Option<String> {
+    if let Some(frozen) = state.tasks.turn_settled_note(child).await {
+        return Some(frozen);
+    }
     let completion = state.tasks.completion_event(child).await;
     let completion_at_ms = completion.as_ref().map(|(at_ms, _)| *at_ms);
     let event_note = completion.map(|(_, note)| note);

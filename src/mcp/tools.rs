@@ -2053,6 +2053,21 @@ impl MuqunMcp {
         };
         let run_caller = super::run_tokens::run_caller(&self.state, &self.session, &call).await;
         let parent_task_id = by.parent.as_ref().map(|t| t.0.clone());
+        if let Some(ref caller_asid) = caller_parent_asid {
+            if let Err(why) = self
+                .state
+                .tasks
+                .check_session_notice_chain(
+                    caller_asid,
+                    None,
+                    &[],
+                    crate::tasks::service::MAX_LOCAL_DELEGATION_DEPTH,
+                )
+                .await
+            {
+                return Ok(fail("delegation_loop", why));
+            }
+        }
         let (view, run_id) = if let Some(bot_query) = named_bot {
             let run_id = match admission::admit_named_bot(
                 &self.state,
@@ -2078,6 +2093,21 @@ impl MuqunMcp {
                     Ok(prepared) => prepared,
                     Err(msg) => return Ok(invalid(&msg)),
                 };
+            if let Some(ref caller_asid) = caller_parent_asid {
+                if let Err(why) = self
+                    .state
+                    .tasks
+                    .check_session_notice_chain(
+                        caller_asid,
+                        existing_asid.as_deref(),
+                        &bot.backing_asids,
+                        crate::tasks::service::MAX_LOCAL_DELEGATION_DEPTH,
+                    )
+                    .await
+                {
+                    return Ok(fail("delegation_loop", why));
+                }
+            }
             request.agent_id = Some(bot.spec.agent.clone());
             request.model = bot.spec.model.clone();
             request.variant = bot.spec.variant.clone();
@@ -2107,6 +2137,12 @@ impl MuqunMcp {
             );
             let agent = request.agent_id.clone();
             let seat = bot_seat(run_id.as_deref());
+            if let Some(ref asid) = existing_asid {
+                self.state
+                    .tasks
+                    .settle_prior_idle_tasks_for_new_caller(&self.state, asid, caller.as_ref())
+                    .await;
+            }
             match self
                 .state
                 .tasks
@@ -2178,6 +2214,21 @@ impl MuqunMcp {
                     "reuse_task_id must refer to an agent session sub-task",
                 ));
             };
+            if let Some(ref caller_asid) = caller_parent_asid {
+                if let Err(why) = self
+                    .state
+                    .tasks
+                    .check_session_notice_chain(
+                        caller_asid,
+                        Some(&asid),
+                        &[],
+                        crate::tasks::service::MAX_LOCAL_DELEGATION_DEPTH,
+                    )
+                    .await
+                {
+                    return Ok(fail("delegation_loop", why));
+                }
+            }
             if let Err(msg) =
                 wait_for_reusable_session_idle(&self.state, &agent_id, &asid, &prev.id.0).await
             {

@@ -947,7 +947,15 @@ impl TaskService {
         }
         let Some(started_ms) = items
             .iter()
-            .filter(|item| item.role == TimelineRole::User && item.updated_ms > task.updated_ms)
+            .filter(|item| {
+                item.role == TimelineRole::User
+                    && item.updated_ms > task.updated_ms
+                    && !matches!(
+                        &item.part,
+                        AgentPart::Text { text }
+                            if crate::agents::ports::agent::task_notice_body(text).is_some()
+                    )
+            })
             .map(|item| item.updated_ms)
             .min()
         else {
@@ -957,6 +965,12 @@ impl TaskService {
             return false;
         };
         if self.latest_task_id_for_session(asid).await.as_ref() != Some(&task.id) {
+            return false;
+        }
+        // A finished callback-bound task (a Named Bot turn or delegated sub-task
+        // reporting to another session) only reopens through `tasks.send`, never
+        // from an unattributed direct chat message or one-way session handoff.
+        if self.pending_queued_sends(&task.id) == 0 && self.notice_of(&task.id).await.is_some() {
             return false;
         }
         let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await else {
@@ -1216,6 +1230,24 @@ impl TaskService {
         target: &NoticeTarget,
         barrier_group: Option<&str>,
     ) {
+        if let NoticeTarget::Session {
+            asid: target_asid, ..
+        } = target
+        {
+            if let Ok(Some(task)) = self.store.get(id).await {
+                if matches!(
+                    &task.binding,
+                    TaskBinding::AgentSession { asid: bound_asid, .. } if bound_asid == target_asid
+                ) {
+                    tracing::debug!(
+                        task = %id.0,
+                        asid = %target_asid,
+                        "skipping self-referential task notice target"
+                    );
+                    return;
+                }
+            }
+        }
         if let Err(error) = self
             .store
             .set_notice_with_barrier(id, target, barrier_group)
@@ -2611,31 +2643,35 @@ impl TaskService {
             .ok()
             .flatten()
             .unwrap_or_else(|| task.clone());
-        let completion = self.completion_event(&now_task).await;
-        let completion_at_ms = completion.as_ref().map(|(at_ms, _)| *at_ms);
-        let note = completion.map(|(_, note)| note);
-        let answer = match &view.binding {
-            TaskBinding::AgentSession { .. }
-                if matches!(view.state, TaskState::Done | TaskState::IdleUnconfirmed) =>
-            {
-                let timeline_answer =
-                    task_timeline_answer(state, &now_task, completion_at_ms).await;
-                match (timeline_answer, note) {
-                    (Some(a), Some(n)) => {
-                        if a.contains(n.trim())
-                            || a.trim().chars().count() >= n.trim().chars().count()
-                        {
-                            Some(a)
-                        } else {
-                            Some(n)
+        let answer = if let Some(frozen) = self.turn_settled_note(&now_task).await {
+            Some(frozen)
+        } else {
+            let completion = self.completion_event(&now_task).await;
+            let completion_at_ms = completion.as_ref().map(|(at_ms, _)| *at_ms);
+            let note = completion.map(|(_, note)| note);
+            match &view.binding {
+                TaskBinding::AgentSession { .. }
+                    if matches!(view.state, TaskState::Done | TaskState::IdleUnconfirmed) =>
+                {
+                    let timeline_answer =
+                        task_timeline_answer(state, &now_task, completion_at_ms).await;
+                    match (timeline_answer, note) {
+                        (Some(a), Some(n)) => {
+                            if a.contains(n.trim())
+                                || a.trim().chars().count() >= n.trim().chars().count()
+                            {
+                                Some(a)
+                            } else {
+                                Some(n)
+                            }
                         }
+                        (Some(a), None) => Some(a),
+                        (None, Some(n)) => Some(n),
+                        (None, None) => None,
                     }
-                    (Some(a), None) => Some(a),
-                    (None, Some(n)) => Some(n),
-                    (None, None) => None,
                 }
+                _ => note,
             }
-            _ => note,
         };
         // A Lead's own wait handed it a Bot's result: its run hears of it.
         crate::orchestration::kernel::feed::waited(state, by, &view).await;
@@ -4167,6 +4203,240 @@ impl TaskService {
         closed
     }
 
+    /// Frozen report captured when an `IdleUnconfirmed` callback task yielded its
+    /// resident session to another caller, direct user prompt, or notice turn.
+    pub(crate) async fn turn_settled_note(&self, task: &Task) -> Option<String> {
+        let since = task.reopened_ms.unwrap_or(task.created_ms);
+        let events = self.store.events(&task.id).await.ok()?;
+        events.into_iter().rev().find_map(|event| {
+            if event.at_ms < since || event.source != TURN_SETTLED {
+                return None;
+            }
+            event
+                .note
+                .as_deref()
+                .map(str::trim)
+                .filter(|note| !note.is_empty())
+                .map(str::to_owned)
+        })
+    }
+
+    /// Seal an `IdleUnconfirmed` delegation task before an unrelated turn runs
+    /// in the same session, preserving any untold report for its original caller
+    /// while preventing the new turn from reopening it into a stale or cyclic notice.
+    pub(crate) async fn settle_idle_callback_task(&self, state: &AppState, task: &Task) -> bool {
+        if task.kind != TaskKind::Delegation || task.state != TaskState::IdleUnconfirmed {
+            return false;
+        }
+        if self.notice_of(&task.id).await.is_none() || self.is_told(task).await {
+            return self.supersede_task(task).await;
+        }
+        self.take_queued_sends(&task.id);
+        let frozen = super::notices::task_report_body(state, task).await;
+        let mut mv = change(TaskState::Done);
+        mv.source = TURN_SETTLED.into();
+        mv.summary = task.summary.clone();
+        mv.note = frozen.or_else(|| task.summary.clone());
+        self.settle(task, mv).await.is_ok()
+    }
+
+    /// Settle finished (`IdleUnconfirmed`) callback-bound tasks on `asid` before
+    /// a direct user prompt or one-way `@session` handoff starts a standalone turn.
+    pub(crate) async fn detach_idle_callback_tasks(&self, state: &AppState, asid: &str) {
+        let Ok(open) = self
+            .store
+            .list(TaskFilter {
+                asid: Some(asid.to_owned()),
+                states: Some(vec![TaskState::IdleUnconfirmed]),
+                limit: 20,
+                ..Default::default()
+            })
+            .await
+        else {
+            return;
+        };
+        for task in open {
+            if task.kind != TaskKind::Delegation || self.pending_queued_sends(&task.id) > 0 {
+                continue;
+            }
+            if self.notice_of(&task.id).await.is_some() {
+                self.settle_idle_callback_task(state, &task).await;
+            }
+        }
+    }
+
+    /// Before reusing `asid` for a new Bot assignment reporting to `incoming_target`,
+    /// freeze any untold `IdleUnconfirmed` task belonging to a different caller so
+    /// `supersede_older_session_tasks` does not swallow that earlier caller's report.
+    pub(crate) async fn settle_prior_idle_tasks_for_new_caller(
+        &self,
+        state: &AppState,
+        asid: &str,
+        incoming_target: Option<&NoticeTarget>,
+    ) {
+        let Ok(open) = self
+            .store
+            .list(TaskFilter {
+                asid: Some(asid.to_owned()),
+                states: Some(vec![TaskState::IdleUnconfirmed]),
+                limit: 20,
+                ..Default::default()
+            })
+            .await
+        else {
+            return;
+        };
+        for older in open {
+            if older.kind != TaskKind::Delegation {
+                continue;
+            }
+            let prev_target = self.notice_of(&older.id).await;
+            if prev_target.is_some() && prev_target.as_ref() != incoming_target {
+                self.settle_idle_callback_task(state, &older).await;
+            }
+        }
+    }
+
+    /// Before injecting `[Muqun task update]` for `children` into `target_asid`,
+    /// seal any `IdleUnconfirmed` callback-bound task on `target_asid` that is
+    /// not an acyclic direct parent of `children`, breaking `A <-> B` notice loops.
+    pub(crate) async fn settle_unrelated_idle_tasks_before_notice(
+        &self,
+        state: &AppState,
+        target_asid: &str,
+        children: &[Task],
+    ) {
+        let Ok(open) = self
+            .store
+            .list(TaskFilter {
+                asid: Some(target_asid.to_owned()),
+                states: Some(vec![TaskState::IdleUnconfirmed]),
+                limit: 20,
+                ..Default::default()
+            })
+            .await
+        else {
+            return;
+        };
+        let child_asids: Vec<String> = children
+            .iter()
+            .filter_map(|c| match &c.binding {
+                TaskBinding::AgentSession { asid, .. } => Some(asid.clone()),
+                _ => None,
+            })
+            .collect();
+        for task in open {
+            if task.kind != TaskKind::Delegation || self.notice_of(&task.id).await.is_none() {
+                continue;
+            }
+            let is_direct_parent = children
+                .iter()
+                .any(|child| child.parent.as_ref() == Some(&task.id));
+            let acyclic = is_direct_parent
+                && self
+                    .check_session_notice_chain(
+                        target_asid,
+                        None,
+                        &child_asids,
+                        MAX_LOCAL_DELEGATION_DEPTH,
+                    )
+                    .await
+                    .is_ok();
+            if !acyclic {
+                self.settle_idle_callback_task(state, &task).await;
+            }
+        }
+    }
+
+    async fn active_callback_task_for(&self, asid: &str) -> Option<Task> {
+        let open = self
+            .store
+            .list(TaskFilter {
+                asid: Some(asid.to_owned()),
+                states: Some(OPEN_STATES.to_vec()),
+                limit: 20,
+                ..Default::default()
+            })
+            .await
+            .ok()?;
+        let mut candidates = open;
+        candidates.sort_by(|a, b| (b.created_ms, &b.id.0).cmp(&(a.created_ms, &a.id.0)));
+        for task in candidates {
+            if task.kind != TaskKind::Delegation || self.notice_of(&task.id).await.is_none() {
+                continue;
+            }
+            if matches!(
+                task.state,
+                TaskState::Queued
+                    | TaskState::Dispatching
+                    | TaskState::Working
+                    | TaskState::Waiting
+            ) {
+                return Some(task);
+            }
+            if task.state == TaskState::IdleUnconfirmed {
+                let has_active_children = self
+                    .store
+                    .child_counts(vec![task.id.clone()])
+                    .await
+                    .ok()
+                    .and_then(|mut map| map.remove(&task.id))
+                    .is_some_and(|counts| counts.active > 0 || counts.waiting > 0);
+                if !self.is_told(&task).await || has_active_children {
+                    return Some(task);
+                }
+            }
+        }
+        None
+    }
+
+    /// Walk active `NoticeTarget::Session` edges upward from `caller_asid` to
+    /// reject cyclic delegations (`A -> B -> A`) and unbounded nested chains.
+    pub(crate) async fn check_session_notice_chain(
+        &self,
+        caller_asid: &str,
+        target_asid: Option<&str>,
+        target_bot_asids: &[String],
+        max_depth: usize,
+    ) -> Result<(), &'static str> {
+        let matches_target = |asid: &str| {
+            target_asid.is_some_and(|t| t == asid) || target_bot_asids.iter().any(|b| b == asid)
+        };
+        if matches_target(caller_asid) {
+            return Err("Delegation loop refused: cannot delegate to the calling session itself.");
+        }
+        let mut visited = HashSet::new();
+        visited.insert(caller_asid.to_owned());
+        let mut cur = caller_asid.to_owned();
+        let mut depth = 0usize;
+        loop {
+            let Some(active) = self.active_callback_task_for(&cur).await else {
+                return Ok(());
+            };
+            let Some(NoticeTarget::Session {
+                asid: parent_asid, ..
+            }) = self.notice_of(&active.id).await
+            else {
+                return Ok(());
+            };
+            depth += 1;
+            if matches_target(&parent_asid) {
+                return Err(
+                    "Delegation loop refused: target session is already waiting on this caller chain.",
+                );
+            }
+            if depth >= max_depth {
+                return Err(
+                    "Maximum nested delegation depth reached; complete this task and let the parent coordinate further work.",
+                );
+            }
+            if !visited.insert(parent_asid.clone()) {
+                return Err("Delegation loop refused: cyclic session reporting chain detected.");
+            }
+            cur = parent_asid;
+        }
+    }
+
     /// Whether an open task is bound to agent session `asid`.
     pub(crate) async fn session_has_open_task(&self, asid: &str) -> bool {
         self.open_task_for(asid).await.is_some()
@@ -4796,6 +5066,8 @@ pub(crate) const OPEN_STATES: [TaskState; 5] = [
     TaskState::Waiting,
     TaskState::IdleUnconfirmed,
 ];
+pub(crate) const MAX_LOCAL_DELEGATION_DEPTH: usize = 8;
+pub(crate) const TURN_SETTLED: &str = "turn_settled";
 const FOLLOWER: &str = "task_follower";
 /// The source of a move to `waiting` by `tasks.complete` with outcome
 /// `blocked`.

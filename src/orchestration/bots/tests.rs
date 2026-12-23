@@ -1010,3 +1010,483 @@ async fn queued_dispatches_resume_on_startup_and_report_failures_to_caller_sessi
         "expected bad-directory failure notice in caller-fail, got {sys_notices:?}"
     );
 }
+
+#[tokio::test]
+async fn mutual_bot_mentions_deliver_each_report_once_without_ping_pong_loop() {
+    use crate::agents::domain::{
+        AgentDomainEvent, AgentPart, AgentSessionId, AgentSessionStatus, TimelineItem, TimelineRole,
+    };
+    use crate::tasks::domain::{now_ms, TaskId, TaskState};
+    use crate::test_support::FakeAgent;
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    let mut s = state();
+    s.generation = format!("gen-loop-{}", uuid::Uuid::new_v4()).into();
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+
+    let pi = FakeAgent::new("pi").with_sessions(&[("pi_new", 1)]);
+    let pi_prompts = pi.prompts.clone();
+    s.agent_runtime.attach_for_test(pi.manager()).await;
+
+    let codex = FakeAgent::new("codex").with_sessions(&[("codex_new", 1)]);
+    let codex_prompts = codex.prompts.clone();
+    s.agent_runtime.attach_for_test(codex.manager()).await;
+
+    let (st, ada) = call(
+        &s,
+        "token",
+        "POST",
+        BOTS,
+        json!({"name":"Ada","role":"Frontend bot.","spec":{"agent":"pi"}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let ada_id = ada["id"].as_str().unwrap().to_owned();
+    let (_, ada_open) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{ada_id}/open"),
+        json!({}),
+    )
+    .await;
+    let ada_asid = ada_open["asid"].as_str().unwrap().to_owned();
+
+    let (st, rex) = call(
+        &s,
+        "token",
+        "POST",
+        BOTS,
+        json!({"name":"Rex","role":"Backend bot.","spec":{"agent":"codex"}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let rex_id = rex["id"].as_str().unwrap().to_owned();
+    let (_, rex_open) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{rex_id}/open"),
+        json!({}),
+    )
+    .await;
+    let rex_asid = rex_open["asid"].as_str().unwrap().to_owned();
+
+    // Inside Ada's session, dispatch `@Rex`; inside Rex's session, dispatch `@Ada` (mutual cycle!).
+    let (st, d_rex) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{rex_id}/dispatch"),
+        json!({"goal":"check API contract","source_asid":ada_asid,"cwd":cwd}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{d_rex}");
+    let rex_task = TaskId(d_rex["task_id"].as_str().unwrap().to_owned());
+
+    let (st, d_ada) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{ada_id}/dispatch"),
+        json!({"goal":"check UI props","source_asid":rex_asid,"cwd":cwd}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{d_ada}");
+    let ada_task = TaskId(d_ada["task_id"].as_str().unwrap().to_owned());
+
+    // Both Bots finish naturally in `IdleUnconfirmed` (without calling `tasks.complete`).
+    s.tasks
+        .move_for_test(
+            &rex_task,
+            TaskState::IdleUnconfirmed,
+            Some("API contract ok"),
+        )
+        .await;
+    s.tasks
+        .move_for_test(&ada_task, TaskState::IdleUnconfirmed, Some("UI props ok"))
+        .await;
+
+    let first_pass = crate::tasks::notices::deliver(&s).await;
+    assert_eq!(
+        first_pass, 2,
+        "each Bot should receive the other's report once"
+    );
+
+    let ada_notice = pi_prompts
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("notice sent to Ada");
+    let rex_notice = codex_prompts
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("notice sent to Rex");
+    assert!(ada_notice.contains("API contract ok"), "{ada_notice}");
+    assert!(rex_notice.contains("UI props ok"), "{rex_notice}");
+
+    // Simulate the full agent turn triggered by `[Muqun task update]` in BOTH Ada and Rex:
+    // User notice item arrives -> session goes Busy -> session goes Idle.
+    for (asid, notice_text) in [
+        (ada_asid.as_str(), ada_notice.as_str()),
+        (rex_asid.as_str(), rex_notice.as_str()),
+    ] {
+        let sid = AgentSessionId(asid.to_owned());
+        let notice_item = TimelineItem {
+            id: format!("notice-{asid}"),
+            message_id: format!("msg-notice-{asid}"),
+            role: TimelineRole::User,
+            part: AgentPart::Text {
+                text: notice_text.to_owned(),
+            },
+            seq: 10,
+            updated_ms: now_ms() + 50,
+            ordinal: 0,
+            attachments: None,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        };
+        s.tasks
+            .follow(
+                &s,
+                &AgentDomainEvent::TimelineUpsert {
+                    asid: sid.clone(),
+                    items: vec![notice_item],
+                    groups: Vec::new(),
+                    seq: 10,
+                },
+            )
+            .await;
+        s.tasks
+            .follow(
+                &s,
+                &AgentDomainEvent::StatusChanged {
+                    asid: sid.clone(),
+                    status: AgentSessionStatus::Busy,
+                    error: None,
+                    seq: 11,
+                },
+            )
+            .await;
+        s.tasks
+            .follow(
+                &s,
+                &AgentDomainEvent::StatusChanged {
+                    asid: sid,
+                    status: AgentSessionStatus::Idle,
+                    error: None,
+                    seq: 12,
+                },
+            )
+            .await;
+    }
+
+    // Neither task may reopen or bounce a second `[Muqun task update]` back!
+    let second_pass = crate::tasks::notices::deliver(&s).await;
+    assert_eq!(
+        second_pass, 0,
+        "mutual @Bot notices must terminate after 1 delivery each without ping-pong reopening"
+    );
+}
+
+#[tokio::test]
+async fn idle_unconfirmed_bot_drains_queued_caller_preserves_untold_report_and_detaches_direct_chats(
+) {
+    use crate::agents::domain::{
+        AgentDomainEvent, AgentPart, AgentSessionId, AgentSessionStatus, TimelineItem, TimelineRole,
+    };
+    use crate::tasks::domain::{now_ms, TaskId, TaskState};
+    use crate::tasks::service::Outcome;
+    use crate::test_support::FakeAgent;
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    let mut s = state();
+    s.generation = format!("gen-idle-drain-{}", uuid::Uuid::new_v4()).into();
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+
+    let claude = FakeAgent::new("claude").with_sessions(&[
+        ("caller-a", 1),
+        ("caller-b", 2),
+        ("caller-c", 3),
+    ]);
+    let claude_prompts = claude.prompts.clone();
+    s.agent_runtime.attach_for_test(claude.manager()).await;
+    for caller in ["caller-a", "caller-b", "caller-c"] {
+        s.agent_runtime.record_session_route(caller, "claude").await;
+    }
+
+    let pi = FakeAgent::new("pi").with_sessions(&[("pi_new", 1)]);
+    let pi_prompts = pi.prompts.clone();
+    s.agent_runtime.attach_for_test(pi.manager()).await;
+
+    let (st, ada) = call(
+        &s,
+        "token",
+        "POST",
+        BOTS,
+        json!({"name":"Ada","role":"Answers questions.","spec":{"agent":"pi"}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let ada_id = ada["id"].as_str().unwrap().to_owned();
+
+    // 1. `caller-a` dispatches `@Ada`, and `caller-b` queues behind it while `Ada` is `Working`.
+    let (st, d_a) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{ada_id}/dispatch"),
+        json!({"goal":"inspect auth logs","source_asid":"caller-a","cwd":cwd}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{d_a}");
+    assert_eq!(d_a["status"], "started");
+    let ada_asid = d_a["asid"].as_str().unwrap().to_owned();
+    let task_a = TaskId(d_a["task_id"].as_str().unwrap().to_owned());
+
+    let (st, d_b) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("{BOTS}/{ada_id}/dispatch"),
+        json!({"goal":"inspect billing logs","source_asid":"caller-b","cwd":cwd}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{d_b}");
+    assert_eq!(d_b["status"], "queued");
+
+    // 2. `Ada` finishes `caller-a`'s turn naturally in `IdleUnconfirmed` (without `tasks.complete`),
+    //    and BEFORE `notices::deliver` runs, `drain_one` launches `caller-b`'s queued assignment!
+    s.tasks
+        .move_for_test(
+            &task_a,
+            TaskState::IdleUnconfirmed,
+            Some("auth logs clean: zero 401 errors"),
+        )
+        .await;
+    super::runtime::drain_one(&s, &ada_id).await;
+
+    assert!(
+        pi_prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.contains("inspect billing logs")),
+        "IdleUnconfirmed task must not deadlock queued @Bot dispatches from other sessions"
+    );
+
+    // 3. Even though `caller-b`'s task has already taken over `ada_asid`, `caller-a` must STILL
+    //    receive `task_a`'s frozen report once when `notices::deliver` runs!
+    let delivered_a = crate::tasks::notices::deliver(&s).await;
+    assert_eq!(delivered_a, 1);
+    assert!(
+        claude_prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.contains("auth logs clean: zero 401 errors")),
+        "caller-a's untold IdleUnconfirmed report must be preserved across resident session reuse"
+    );
+
+    // Complete `caller-b`'s task and deliver its report.
+    let active_b = s
+        .tasks
+        .open_tasks(crate::tasks::domain::TaskFilter {
+            states: Some(vec![TaskState::Working]),
+            asid: Some(ada_asid.clone()),
+            limit: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(active_b.len(), 1);
+    s.tasks
+        .complete(&active_b[0].id, "billing logs clean", Outcome::Done)
+        .await
+        .unwrap();
+    assert_eq!(crate::tasks::notices::deliver(&s).await, 1);
+    claude_prompts.lock().unwrap().clear();
+
+    // 4. Now the user chats directly inside `Ada`'s room (`/prompt`) AND hands off from `caller-c`
+    //    into `Ada` (`/handoff`). Neither turn may reopen `Ada`'s old callback task or spam `caller-b`!
+    let (st, direct) = call(
+        &s,
+        "token",
+        "POST",
+        &format!("/api/agent-sessions/{ada_asid}/prompt"),
+        json!({"text":"format that table nicely"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{direct}");
+
+    let (st, handoff) = call(
+        &s,
+        "token",
+        "POST",
+        "/api/agent-sessions/caller-c/handoff",
+        json!({"target_asid": ada_asid, "text": "take over this draft"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{handoff}");
+
+    let sid = AgentSessionId(ada_asid.clone());
+    s.tasks
+        .follow(
+            &s,
+            &AgentDomainEvent::TimelineUpsert {
+                asid: sid.clone(),
+                items: vec![TimelineItem {
+                    id: "direct-user-1".into(),
+                    message_id: "msg-direct-user-1".into(),
+                    role: TimelineRole::User,
+                    part: AgentPart::Text {
+                        text: "format that table nicely".into(),
+                    },
+                    seq: 20,
+                    updated_ms: now_ms() + 100,
+                    ordinal: 0,
+                    attachments: None,
+                    image_assets: None,
+                    generation: None,
+                    origin: None,
+                }],
+                groups: Vec::new(),
+                seq: 20,
+            },
+        )
+        .await;
+    s.tasks
+        .follow(
+            &s,
+            &AgentDomainEvent::StatusChanged {
+                asid: sid.clone(),
+                status: AgentSessionStatus::Busy,
+                error: None,
+                seq: 21,
+            },
+        )
+        .await;
+    s.tasks
+        .follow(
+            &s,
+            &AgentDomainEvent::StatusChanged {
+                asid: sid,
+                status: AgentSessionStatus::Idle,
+                error: None,
+                seq: 22,
+            },
+        )
+        .await;
+
+    assert_eq!(
+        crate::tasks::notices::deliver(&s).await,
+        0,
+        "direct prompt or @session handoff into a Bot room must not send stale notices to prior callers"
+    );
+    assert!(
+        claude_prompts.lock().unwrap().is_empty(),
+        "prior callers must receive zero unexpected prompts, got {:?}",
+        claude_prompts.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn session_notice_chain_rejects_cyclic_and_overdeep_local_delegations() {
+    use crate::tasks::domain::{
+        ForwardingContext, NoticeTarget, PrincipalKind, Requested, TaskOrigin, TaskPrincipal,
+    };
+    use crate::tasks::service::{DelegateRequest, Delivery, MAX_LOCAL_DELEGATION_DEPTH};
+    use crate::test_support::FakeAgent;
+
+    let s = state();
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+
+    let session_specs: Vec<(String, u64)> = (0..=10).map(|i| (format!("ses-{i}"), 1)).collect();
+    let borrowed: Vec<(&str, u64)> = session_specs
+        .iter()
+        .map(|(id, n)| (id.as_str(), *n))
+        .collect();
+    let claude = FakeAgent::new("claude").with_sessions(&borrowed);
+    s.agent_runtime.attach_for_test(claude.manager()).await;
+    for (id, _) in &session_specs {
+        s.agent_runtime.record_session_route(id, "claude").await;
+    }
+
+    // Build chain `ses-0 <- ses-1 <- ... <- ses-8` (8 active hops).
+    for hop in 0..MAX_LOCAL_DELEGATION_DEPTH {
+        let parent_asid = format!("ses-{hop}");
+        let child_asid = format!("ses-{}", hop + 1);
+        let by = Requested {
+            forwarding: ForwardingContext::Runtime,
+            by: TaskPrincipal {
+                kind: PrincipalKind::Device,
+                id: "owner".into(),
+            },
+            origin: TaskOrigin::Agent,
+            parent: None,
+            name: None,
+            server_id: None,
+        };
+        let req = DelegateRequest {
+            delivery: Some(Delivery::Session),
+            goal: format!("hop {hop}"),
+            cwd: Some(cwd.clone()),
+            agent_id: Some("claude".into()),
+            ..Default::default()
+        };
+        let view = s
+            .tasks
+            .delegate_with(&s, by, req, Some(&child_asid), None, false, None, None)
+            .await
+            .unwrap();
+        s.tasks
+            .notify(
+                &crate::tasks::domain::TaskId(view.task_id),
+                &NoticeTarget::Session {
+                    agent_id: "claude".into(),
+                    asid: parent_asid,
+                },
+            )
+            .await;
+    }
+
+    // `ses-2` trying to delegate back to `ses-0` (or a Bot backed by `ses-0`) forms a cycle.
+    assert!(s
+        .tasks
+        .check_session_notice_chain("ses-2", Some("ses-0"), &[], MAX_LOCAL_DELEGATION_DEPTH)
+        .await
+        .is_err());
+    assert!(s
+        .tasks
+        .check_session_notice_chain(
+            "ses-2",
+            None,
+            &["ses-0".to_owned()],
+            MAX_LOCAL_DELEGATION_DEPTH
+        )
+        .await
+        .is_err());
+
+    // `ses-7` (depth 7 < 8) can still delegate to fresh `ses-10`.
+    assert!(s
+        .tasks
+        .check_session_notice_chain("ses-7", Some("ses-10"), &[], MAX_LOCAL_DELEGATION_DEPTH)
+        .await
+        .is_ok());
+
+    // `ses-8` (depth 8 == MAX_LOCAL_DELEGATION_DEPTH) is refused from delegating deeper.
+    assert!(s
+        .tasks
+        .check_session_notice_chain("ses-8", Some("ses-10"), &[], MAX_LOCAL_DELEGATION_DEPTH)
+        .await
+        .is_err());
+}

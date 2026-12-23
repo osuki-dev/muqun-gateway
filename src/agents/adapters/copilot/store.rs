@@ -88,7 +88,7 @@ fn snapshot_file(
         };
     };
     let mut count = 0usize;
-    while count < MAX_EVENTS {
+    loop {
         if stop.is_cancelled() {
             return Err(unavailable());
         }
@@ -102,6 +102,9 @@ fn snapshot_file(
             continue;
         }
         count += 1;
+        if count > MAX_EVENTS {
+            return Err(unavailable());
+        }
         let event: Value = serde_json::from_str(trimmed).map_err(|_| unavailable())?;
         match event["type"].as_str() {
             Some("user.message") => {

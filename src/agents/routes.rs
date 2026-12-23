@@ -2126,6 +2126,9 @@ async fn do_send_agent_prompt(
         .mirror()
         .held_prompt_boundary(&session_id, body.delivery.as_deref())
         .await;
+    // Direct prompts in a session start an interactive turn for the viewer
+    // rather than continuing a finished callback-bound delegation to an old caller.
+    state.tasks.detach_idle_callback_tasks(state, asid).await;
     // Stamped before it goes: the turn it starts may delegate at once.
     let prompted = state.tasks.person_prompted(asid);
     let native_message_id = manager
@@ -2367,6 +2370,10 @@ async fn do_handoff_agent_session(
     let held_since = target_manager
         .mirror()
         .held_prompt_boundary(&target_sid, body.delivery.as_deref())
+        .await;
+    state
+        .tasks
+        .detach_idle_callback_tasks(state, &target_sid.0)
         .await;
     let prompted = state.tasks.person_prompted(&target_sid.0);
     let native_message_id = target_manager
