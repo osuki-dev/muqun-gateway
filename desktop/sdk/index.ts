@@ -40,6 +40,8 @@ export type {
   PluginCommandTarget,
   PluginContributes,
   PluginIcon,
+  PluginLifecycleContribution,
+  PluginMarkdownFenceContribution,
   PluginPermission,
   PluginRepositoryObject,
   PluginSlot,
@@ -132,7 +134,7 @@ export const Avatar = (props: AvatarProps) => ({ ...props, type: "avatar" as con
 /** Branded media URI produced by `writePluginMedia` or an inline PNG/JPEG/WebP data URI. */
 export type MediaSrc =
   | `media:${string}`
-  | `data:image/${"png" | "jpeg" | "webp"};base64,${string}`
+  | `data:image/${"png" | "jpeg" | "webp" | "svg+xml"};base64,${string}`
   | (string & {});
 
 /** Original aspect ratio is preserved. Pass a `media:filename` written for this view
@@ -300,15 +302,34 @@ export type DraftViewEffect =
       title?: string;
     }>;
 
+/** Sanitized, credential-free Desktop preferences snapshot used by `"config.sync"` plugins. */
+export type ConfigSyncSnapshot = Readonly<{
+  schemaVersion: 1;
+  exportedAtMs: number;
+  userConfig: Readonly<Record<string, unknown>>;
+  installedPlugins: Readonly<Record<string, string>>;
+  digest: string;
+}>;
+
+export type ConfigSyncEffectPayload = Readonly<{
+  userConfig: Readonly<Record<string, unknown>>;
+}>;
+
+export type ConfigSyncViewEffect = Readonly<{
+  type: "applyConfigSync";
+  snapshot: ConfigSyncEffectPayload;
+}>;
+
 export type ViewEffectFor<
   Permissions extends readonly PluginPermission[] = readonly PluginPermission[],
 > =
   | BaseViewEffect
-  | ("composer.draft.append" extends Permissions[number] ? DraftViewEffect : never);
+  | ("composer.draft.append" extends Permissions[number] ? DraftViewEffect : never)
+  | ("config.sync" extends Permissions[number] ? ConfigSyncViewEffect : never);
 
-export type ViewEffect = BaseViewEffect | DraftViewEffect;
+export type ViewEffect = BaseViewEffect | DraftViewEffect | ConfigSyncViewEffect;
 
-/** Convenience constructors for host side-effects returned from `definePlugin`. */
+/** Convenience constructors for host side-effects returned from `definePlugin` or lifecycle hooks. */
 export const effect = Object.freeze({
   toast(options: {
     title: string;
@@ -341,6 +362,9 @@ export const effect = Object.freeze({
     title?: string;
   }): DraftViewEffect {
     return { type: "prefillNewSession", ...options };
+  },
+  applyConfigSync(snapshot: ConfigSyncEffectPayload): ConfigSyncViewEffect {
+    return { type: "applyConfigSync", snapshot };
   },
 });
 
@@ -1420,4 +1444,199 @@ export async function pickPath({
     throw new Error("The native file picker returned an invalid selection.");
   }
   return result;
+}
+
+// ---------------------------------------------------------------------------
+// Inline Markdown Fence Renderers, Background Lifecycle & Idle-Hibernating Worker
+// ---------------------------------------------------------------------------
+
+export type FenceRenderInput = Readonly<{
+  fenceId?: string;
+  language: string;
+  code: string;
+  theme: PluginThemeContext & Readonly<{ colors?: Readonly<Record<string, string>> }>;
+}>;
+
+export type FenceRenderOutput =
+  | Readonly<{ kind: "view"; view: ViewNode }>
+  | Readonly<{
+      kind: "svg";
+      svg: string;
+      alt?: string;
+      width?: number;
+      height?: number;
+    }>
+  | Readonly<{
+      kind: "image";
+      src: MediaSrc;
+      alt?: string;
+      width?: number;
+      height?: number;
+    }>
+  | Readonly<{ kind: "markdown"; text: string }>;
+
+export type LifecycleTrigger = "startup" | "configChanged" | "interval";
+
+export type LifecycleInput = Readonly<{
+  event: LifecycleTrigger;
+  syncSnapshot?: ConfigSyncSnapshot;
+}>;
+
+export type LifecycleResult<
+  Permissions extends readonly PluginPermission[] = readonly PluginPermission[],
+> = Readonly<{
+  effects?: readonly ViewEffectFor<Permissions>[];
+}>;
+
+/** Read the sanitized config-sync snapshot provided to `"config.sync"` plugins. */
+export async function readConfigSyncSnapshot(): Promise<ConfigSyncSnapshot | null> {
+  const path = process.env.MUQUN_CONFIG_SYNC_FILE;
+  if (!path) return null;
+  try {
+    const raw = await fsReadFile(path, "utf8");
+    const parsed = JSON.parse(raw) as ConfigSyncSnapshot;
+    return parsed && typeof parsed === "object" && parsed.userConfig ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface PluginWorkerHandlers<
+  Spec extends
+    | MuqunPackageManifest<readonly PluginPermission[]>
+    | MuqunPackageConfig<readonly PluginPermission[]>
+    | readonly PluginPermission[] = readonly PluginPermission[],
+> {
+  renderFence?: (
+    input: FenceRenderInput,
+    context: PluginContext<Spec>,
+  ) => FenceRenderOutput | Promise<FenceRenderOutput>;
+  onLifecycle?: (
+    input: LifecycleInput,
+    context: PluginContext<Spec>,
+  ) => LifecycleResult<PermissionsOf<Spec>> | void | Promise<LifecycleResult<PermissionsOf<Spec>> | void>;
+  renderView?: (
+    action: string,
+    context: PluginContext<Spec>,
+  ) => ViewResult<PermissionsOf<Spec>> | Promise<ViewResult<PermissionsOf<Spec>>>;
+}
+
+export interface PluginWorker {
+  handle(method: string, params: unknown): Promise<unknown>;
+}
+
+/**
+ * Define an on-demand resident Bun worker (`muqun.workerEntry`) that handles
+ * inline Markdown code-fence rendering, background lifecycle/config-sync ticks,
+ * and optional panel views over one multiplexed NDJSON stdio pipe (auto-hibernated
+ * by Desktop after 60 seconds of inactivity).
+ */
+export function definePluginWorker<
+  Spec extends
+    | MuqunPackageManifest<readonly PluginPermission[]>
+    | MuqunPackageConfig<readonly PluginPermission[]>
+    | readonly PluginPermission[] = readonly PluginPermission[],
+>(handlers: PluginWorkerHandlers<Spec>): PluginWorker {
+  return Object.freeze({
+    async handle(method: string, params: unknown): Promise<unknown> {
+      const p = record(params);
+      const ctx = snapshot(p.context, process.env.MUQUN_PLUGIN_LOCALE) as PluginContext<Spec>;
+      if (method === "ping") {
+        return {
+          ok: true,
+          capabilities: {
+            fence: typeof handlers.renderFence === "function",
+            lifecycle: typeof handlers.onLifecycle === "function",
+            view: typeof handlers.renderView === "function",
+          },
+        };
+      }
+      if (method === "fence") {
+        if (!handlers.renderFence) {
+          throw new Error("Worker does not implement `renderFence`.");
+        }
+        const themeRaw = record(p.theme);
+        const input: FenceRenderInput = {
+          ...(typeof p.fenceId === "string" ? { fenceId: p.fenceId } : {}),
+          language: typeof p.language === "string" ? p.language : "",
+          code: typeof p.code === "string" ? p.code : "",
+          theme: {
+            ...ctx.theme,
+            ...(themeRaw.colors && typeof themeRaw.colors === "object"
+              ? { colors: themeRaw.colors as Readonly<Record<string, string>> }
+              : {}),
+          },
+        };
+        return await handlers.renderFence(input, ctx);
+      }
+      if (method === "lifecycle") {
+        if (!handlers.onLifecycle) {
+          return { effects: [] };
+        }
+        const rawEvent = p.event;
+        const event: LifecycleTrigger =
+          rawEvent === "configChanged" || rawEvent === "interval" ? rawEvent : "startup";
+        const syncSnapshot =
+          p.syncSnapshot && typeof p.syncSnapshot === "object"
+            ? (p.syncSnapshot as ConfigSyncSnapshot)
+            : (await readConfigSyncSnapshot()) ?? undefined;
+        const out = await handlers.onLifecycle(
+          { event, ...(syncSnapshot ? { syncSnapshot } : {}) },
+          ctx,
+        );
+        return { effects: out?.effects ?? [] };
+      }
+      if (method === "view") {
+        if (!handlers.renderView) {
+          throw new Error("Worker does not implement `renderView`.");
+        }
+        const action = typeof p.action === "string" && p.action.length > 0 ? p.action : "open";
+        const rendered = await handlers.renderView(action, ctx);
+        if (isViewEnvelope(rendered as ViewResult<readonly PluginPermission[]>)) {
+          const env = rendered as Readonly<{
+            view: ViewNode | ReturnType<typeof WebView>;
+            effects?: readonly ViewEffect[];
+          }>;
+          return {
+            version: 1,
+            view: env.view,
+            ...(env.effects ? { effects: env.effects } : {}),
+          };
+        }
+        return { version: 1, view: rendered };
+      }
+      throw new Error(`Unknown worker method: ${method}`);
+    },
+  });
+}
+
+/** Run the NDJSON request/response worker loop on `stdin` -> `stdout`. */
+export async function runPluginWorker(worker: PluginWorker): Promise<void> {
+  await withProtectedStdout(async () => {
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for await (const chunk of process.stdin) {
+      buffer += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+      let newline: number;
+      while ((newline = buffer.indexOf("\n")) !== -1) {
+        const line = buffer.slice(0, newline).trim();
+        buffer = buffer.slice(newline + 1);
+        if (!line) continue;
+        let id: number | string | null = null;
+        try {
+          const msg = JSON.parse(line) as { id?: number | string; method?: string; params?: unknown };
+          id = msg.id ?? null;
+          if (msg.method === "shutdown") {
+            process.stdout.write(JSON.stringify({ id, ok: true, result: null }) + "\n");
+            return;
+          }
+          const result = await worker.handle(String(msg.method ?? ""), msg.params);
+          process.stdout.write(JSON.stringify({ id, ok: true, result }) + "\n");
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          process.stdout.write(JSON.stringify({ id, ok: false, error: message }) + "\n");
+        }
+      }
+    }
+  });
 }

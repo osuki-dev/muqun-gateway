@@ -34,6 +34,7 @@ reqwest = { version = "0.13.5", default-features = false, features = ["rustls", 
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 futures = { version = "0.3.34", default-features = false, features = ["std"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+resvg = { version = "0.51.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["ansi", "env-filter", "fmt", "std"] }
 # Theme packs (`theme/pack.rs`, `theme/gallery.rs`): ZIP inflate, CRC, SHA-256.

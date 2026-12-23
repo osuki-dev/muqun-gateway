@@ -1,0 +1,113 @@
+name: SDK Release
+
+# Publishes `desktop/sdk` (`@muqun/desktop`) to npmjs.org using OIDC Trusted
+# Publishing (zero `NPM_TOKEN` secrets), matching `react-native-ssh` and
+# `muqun-theme`:
+#   1. In `npmjs.com -> @muqun/desktop -> Settings -> Trusted Publisher`,
+#      configure GitHub Actions with Owner `osuki-dev`, Repository
+#      `muqun-desktop`, and Workflow filename `sdk-release.yml`.
+#   2. Set `"private": false` and bump `"version": "X.Y.Z"` (no `-dev`) in
+#      `desktop/sdk/package.json` on `main`.
+#   3. When merged to `main` (or manually dispatched), if `@muqun/desktop@X.Y.Z`
+#      is not yet on npm, this workflow typechecks, tests, builds `.d.ts`/`.js`,
+#      publishes with OIDC, and tags `sdk-vX.Y.Z`.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'desktop/sdk/**'
+      - '.github/workflows/sdk-release.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: sdk-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  decide:
+    name: Check SDK version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      publish: ${{ steps.check.outputs.publish }}
+      version: ${{ steps.check.outputs.version }}
+      pkg_name: ${{ steps.check.outputs.pkg_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Decide whether to publish
+        id: check
+        working-directory: desktop/sdk
+        run: |
+          IS_PRIVATE="$(bun -p "Boolean(require('./package.json').private)")"
+          PKG_NAME="$(bun -p "require('./package.json').name")"
+          VERSION="$(bun -p "require('./package.json').version")"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "pkg_name=$PKG_NAME" >> "$GITHUB_OUTPUT"
+          if [ "$IS_PRIVATE" = "true" ]; then
+            echo "package.json has private=true -> skipping publish"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          case "$VERSION" in
+            0.0.0*|*-dev*)
+              echo "development placeholder version ($VERSION) -> skipping publish"
+              echo "publish=false" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+          esac
+          if bun pm view "${PKG_NAME}@${VERSION}" version >/dev/null 2>&1; then
+            echo "${PKG_NAME}@${VERSION} is already published on npm"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "publishing ${PKG_NAME}@${VERSION}"
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Build and publish SDK
+    needs: decide
+    if: needs.decide.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # push `sdk-vX.Y.Z` tag
+      id-token: write # npm OIDC Trusted Publishing
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      # Deliberately no `registry-url`: an empty `${NODE_AUTH_TOKEN}` in `.npmrc`
+      # would take precedence over OIDC and fail with `404 Not Found - PUT`.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Upgrade npm for OIDC Trusted Publishing
+        run: npm install -g npm@^11.5.1
+
+      - name: Install, verify, and build SDK
+        working-directory: desktop/sdk
+        run: |
+          bun install --frozen-lockfile
+          bun run prepack
+
+      - name: Publish ${{ needs.decide.outputs.pkg_name }}@${{ needs.decide.outputs.version }}
+        working-directory: desktop/sdk
+        # npm rejects provenance attestation on private GitHub repositories (E422);
+        # Trusted Publishing itself works on both private and public repos.
+        env:
+          NPM_CONFIG_PROVENANCE: ${{ github.event.repository.private == false }}
+        run: |
+          npm --version
+          echo "provenance: $NPM_CONFIG_PROVENANCE"
+          npm publish --dry-run --access public
+          npm publish --access public
+          echo "published: $(bun pm view "${{ needs.decide.outputs.pkg_name }}@${{ needs.decide.outputs.version }}" version)"
+
+      - name: Tag sdk-v${{ needs.decide.outputs.version }}
+        run: |
+          TAG="sdk-v${{ needs.decide.outputs.version }}"
+          git tag "$TAG"
+          git push origin "$TAG"

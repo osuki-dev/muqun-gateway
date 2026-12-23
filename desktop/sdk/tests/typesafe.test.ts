@@ -26,6 +26,7 @@ import {
   defineForm,
   defineNotificationPoller,
   definePlugin,
+  definePluginWorker,
   effect,
   field,
   runCommand,
@@ -408,4 +409,114 @@ test("typed WebView RPC and GatewayBridgeClient enforce auth and types", async (
   expect(seenRequests).toEqual([
     { url: "http://127.0.0.1:43110/api/peers", auth: "Bearer ephemeral-secret" },
   ]);
+});
+
+test("definePackageManifest supports markdownFences, lifecycle, config.sync, and definePluginWorker handles NDJSON RPC", async () => {
+  const workerManifest = definePackageManifest({
+    name: "arch-sync",
+    version: "1.0.0",
+    main: "index.ts",
+    muqun: {
+      workerEntry: "worker.ts",
+      permissions: ["config.sync"],
+      contributes: {
+        markdownFences: [{ id: "arch-card", languages: ["arch", "flowcard"], label: "Arch Card" }],
+        lifecycle: { onStartup: true, onConfigChanged: true, intervalSeconds: 60 },
+      },
+    },
+  });
+
+  expect(workerManifest.muqun?.contributes?.markdownFences?.[0]?.languages).toEqual(["arch", "flowcard"]);
+
+  // Duplicate fence languages (case-insensitive) and intervals below 30s must be rejected
+  expect(() =>
+    definePackageManifest({
+      name: "dup-fence",
+      version: "1.0.0",
+      main: "index.ts",
+      muqun: {
+        contributes: {
+          markdownFences: [{ id: "f1", languages: ["arch", "ARCH"] }],
+        },
+      },
+    }),
+  ).toThrow();
+  expect(() =>
+    definePackageManifest({
+      name: "too-fast",
+      version: "1.0.0",
+      main: "index.ts",
+      muqun: {
+        contributes: {
+          lifecycle: { intervalSeconds: 10 },
+        },
+      },
+    }),
+  ).toThrow();
+
+  const worker = definePluginWorker<typeof workerManifest>({
+    renderFence: ({ language, code, theme }) =>
+      language === "flowcard"
+        ? {
+            kind: "svg",
+            svg: `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><text x="10" y="24">${code.trim()}</text></svg>`,
+            width: 120,
+            height: 40,
+          }
+        : {
+            kind: "view",
+            view: Badge({ text: `${language.toUpperCase()} (${theme.colorScheme}): ${code.trim()}`, tone: "accent" }),
+          },
+    onLifecycle: ({ event, syncSnapshot }) => ({
+      effects: [
+        effect.toast({ title: `Event ${event}`, level: "info" }),
+        ...(syncSnapshot
+          ? [effect.applyConfigSync({ userConfig: syncSnapshot.userConfig })]
+          : []),
+      ],
+    }),
+    renderView: (act) => ({
+      view: Text({ text: `Panel: ${act}` }),
+    }),
+  });
+
+  const ctx = createMockContext();
+
+  const pingRes = await worker.handle("ping", { context: ctx });
+  expect(pingRes).toEqual({
+    ok: true,
+    capabilities: { fence: true, lifecycle: true, view: true },
+  });
+
+  const longDiagram = "flowchart LR\n" + Array.from({ length: 12 }, (_, i) => `  Node_${i}[Step ${i}] --> Node_${i + 1}[Step ${i + 1}]`).join("\n");
+  expect(longDiagram.length).toBeGreaterThan(256);
+  const fenceRes = await worker.handle("fence", {
+    context: ctx,
+    fenceId: "arch-card",
+    language: "arch",
+    code: longDiagram,
+    theme: { colors: { accent: "#22c55e" } },
+  });
+  expect(fenceRes).toEqual({
+    kind: "view",
+    view: { type: "badge", text: `ARCH (dark): ${longDiagram}`, tone: "accent" },
+  });
+
+  const lifeRes = await worker.handle("lifecycle", {
+    context: ctx,
+    event: "startup",
+    syncSnapshot: {
+      schemaVersion: 1,
+      digest: "abc123",
+      exportedAtMs: 1700000000000,
+      userConfig: { general: { language: "en" } },
+      installedPlugins: {},
+    },
+  });
+  expect(lifeRes).toEqual({
+    effects: [
+      { type: "toast", title: "Event startup", level: "info" },
+      { type: "applyConfigSync", snapshot: { userConfig: { general: { language: "en" } } } },
+    ],
+  });
 });

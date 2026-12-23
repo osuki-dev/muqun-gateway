@@ -1771,5 +1771,13 @@
   "Computers settings": "Computers settings",
   "Skip guide": "Skip guide",
   "Split pane inner border": "Viền trong khung chia",
-  "Inset HUD shader rim inside the active split pane.": "Viền shader HUD nằm lùi bên trong khung chia đang chọn."
+  "Inset HUD shader rim inside the active split pane.": "Viền shader HUD nằm lùi bên trong khung chia đang chọn.",
+  "Flowcharts & Diagrams": "Flowcharts & Diagrams",
+  "Render Mermaid flowcharts and sequence diagrams inline inside chat messages.": "Render Mermaid flowcharts and sequence diagrams inline inside chat messages.",
+  "Flowchart": "Flowchart",
+  "Sequence diagram": "Sequence diagram",
+  "Interactive": "Interactive",
+  "Rendering…": "Rendering…",
+  "Loaded plugin": "Loaded plugin",
+  "Reloaded plugin": "Reloaded plugin"
 }

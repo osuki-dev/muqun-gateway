@@ -1771,5 +1771,9 @@
   "Computers settings": "电脑连接设置",
   "Skip guide": "跳过引导",
   "Split pane inner border": "分屏聚焦内边框",
-  "Inset HUD shader rim inside the active split pane.": "在当前激活的分屏面板内侧绘制内嵌式 HUD 流光内边框。"
+  "Inset HUD shader rim inside the active split pane.": "在当前激活的分屏面板内侧绘制内嵌式 HUD 流光内边框。",
+  "Interactive": "交互查看",
+  "Rendering…": "渲染中…",
+  "Loaded plugin": "已加载插件",
+  "Reloaded plugin": "已热更新插件"
 }

@@ -634,9 +634,15 @@ impl Appearance {
             .filter(|v| (*v - Self::DEFAULT_SPLIT_GAP).abs() >= 0.5)
     }
 
-    /// Effective gap between tiled split panes (`2.0` by default, down to `1.0`).
+    /// Effective gap between tiled split panes (`2.0` by default, or active theme's `desktop.layout.splitGap`).
     pub fn split_gap(&self) -> f32 {
-        self.custom_split_gap().unwrap_or(Self::DEFAULT_SPLIT_GAP)
+        self.custom_split_gap()
+            .or_else(|| {
+                crate::theme::apply::desktop()
+                    .and_then(|d| d.split_gap)
+                    .map(|v| v.round().clamp(Self::MIN_SPLIT_GAP, Self::MAX_SPLIT_GAP))
+            })
+            .unwrap_or(Self::DEFAULT_SPLIT_GAP)
     }
 
     /// Whether focus border shaders are enabled (`Some("none")` turns focus borders off).

@@ -54,6 +54,9 @@ fn main() -> anyhow::Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--plugin-pick-path")) {
         return platform::dialogs::plugin_pick_path(std::env::args_os().skip(2));
     }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--verify-plugin")) {
+        return plugin::watch::verify_plugin_cli(std::env::args_os().skip(2));
+    }
     let started = Instant::now();
     let (config_dir, state_dir) = platform::directories()?;
     muqun_gateway::set_directories(config_dir.clone(), state_dir.clone())?;
@@ -112,6 +115,7 @@ fn main() -> anyhow::Result<()> {
         .map_err(|_| anyhow::anyhow!("commands already installed"))?;
     theme::omarchy::watch(inbox.clone(), store.clone());
     projection::watch_user_config(inbox.clone(), store.clone());
+    plugin::watch::watch_external_plugins(inbox.clone());
     if !tooling {
         platform::gateway_bootstrap::initialize(state_dir.clone(), inbox.clone());
         term::legacy::notice_once(state_dir.clone(), inbox.clone());

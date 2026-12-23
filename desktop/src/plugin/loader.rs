@@ -4,12 +4,16 @@
 //! parses their manifests, and instantiates [`ExternalPlugin`] which implements
 //! [`DesktopPlugin`].
 
+mod fence;
+mod lifecycle;
 mod native_media;
 mod native_selection;
 mod native_view;
 mod notifications;
 mod panel;
+mod svg_render;
 mod web_surface;
+mod worker;
 pub(crate) use crate::platform::plugin_webview::webview_helper;
 
 use std::collections::{HashMap, HashSet};
@@ -129,6 +133,9 @@ pub struct ExternalPlugin {
     pending_targets: Mutex<HashMap<String, serde_json::Value>>,
     status_badge: Mutex<Option<(String, native_view::Tone)>>,
     notifications: Mutex<notifications::Poll>,
+    lifecycle: Mutex<lifecycle::LifecyclePoll>,
+    fence_cache: Mutex<fence::FenceCache>,
+    worker: worker::WorkerPool,
     web_surfaces: Mutex<HashMap<String, super::webview_preview::Surface>>,
     /// Optional override for the Bun binary resolution:
     /// - `None`: resolve via `muqun_gateway::platform::runtimes::resolve_binary(RuntimeKind::Bun, None)`
@@ -204,6 +211,9 @@ impl ExternalPlugin {
             pending_targets: Mutex::default(),
             status_badge: Mutex::new(initial_badge),
             notifications,
+            lifecycle: Mutex::new(lifecycle::LifecyclePoll::new()),
+            fence_cache: Mutex::default(),
+            worker: worker::WorkerPool::default(),
             web_surfaces: Mutex::default(),
             bun_binary_override: Mutex::new(None),
         }
@@ -258,6 +268,81 @@ impl ExternalPlugin {
     /// Access the directory where the plugin is located.
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    pub(super) fn build_worker_command(
+        &self,
+        entry_rel: &str,
+        web_ctx: &crate::plugin::context::WebContext,
+    ) -> Result<ProcessCommand, String> {
+        let Some(bun) = self.resolve_bun_binary() else {
+            return Err("Bun runtime is unavailable".into());
+        };
+        let entry_path = self.resolve_script_path(entry_rel);
+        if !entry_path.is_file() {
+            return Err(format!(
+                "Plugin script does not exist: {}",
+                entry_path.display()
+            ));
+        }
+        let mut cmd = ProcessCommand::new(bun);
+        cmd.arg("run")
+            .arg(&entry_path)
+            .current_dir(&self.dir)
+            .env("MUQUN_PLUGIN_ID", self.id)
+            .env("MUQUN_PLUGIN_DIR", self.dir.as_os_str());
+        if let Some(data_dir) = crate::plugin::packages::plugin_data_dir(self.id) {
+            cmd.env("MUQUN_PLUGIN_DATA_DIR", data_dir);
+        }
+        if let Ok(encoded) = serde_json::to_string(web_ctx) {
+            cmd.env("MUQUN_PLUGIN_CONTEXT", encoded);
+        }
+        cmd.env_remove("MUQUN_GATEWAY_BRIDGE_URL");
+        cmd.env_remove("MUQUN_GATEWAY_BRIDGE_TOKEN");
+        if self.manifest.gateway_bridge {
+            if let Some(bridge) = crate::plugin::gateway_bridge::shared() {
+                cmd.env("MUQUN_GATEWAY_BRIDGE_URL", bridge.base_url());
+                cmd.env(
+                    "MUQUN_GATEWAY_BRIDGE_TOKEN",
+                    bridge.issue_token(Duration::from_secs(300)),
+                );
+            }
+        }
+        Ok(cmd)
+    }
+
+    /// Headless smoke verification used by `muqun-desktop --verify-plugin <dir>`.
+    pub fn smoke_test_worker(&self, entry_rel: &str) -> Result<serde_json::Value, String> {
+        let Some(bun) = self.resolve_bun_binary() else {
+            return Err("Bun runtime is unavailable".into());
+        };
+        let entry_path = self.resolve_script_path(entry_rel);
+        if !entry_path.is_file() {
+            return Err(format!(
+                "Worker script does not exist: {}",
+                entry_path.display()
+            ));
+        }
+        let pool = worker::WorkerPool::new(Duration::from_secs(2));
+        let res = pool.call_blocking(
+            || {
+                let mut cmd = ProcessCommand::new(&bun);
+                cmd.arg("run")
+                    .arg(&entry_path)
+                    .current_dir(&self.dir)
+                    .env("MUQUN_PLUGIN_ID", self.id)
+                    .env("MUQUN_PLUGIN_DIR", self.dir.as_os_str());
+                if let Some(data_dir) = crate::plugin::packages::plugin_data_dir(self.id) {
+                    cmd.env("MUQUN_PLUGIN_DATA_DIR", data_dir);
+                }
+                Ok(cmd)
+            },
+            "ping",
+            serde_json::json!({ "context": {} }),
+            Duration::from_secs(10),
+        );
+        pool.shutdown();
+        res
     }
 
     fn resolve_script_path(&self, raw: &str) -> PathBuf {
@@ -870,6 +955,19 @@ impl ExternalPlugin {
                         None => prompt,
                     };
                     s.insert_into_composer(&composed);
+                }
+                native_view::ViewEffect::ApplyConfigSync { snapshot } => {
+                    if !self.manifest.config_sync {
+                        s.notify(
+                            ToastLevel::Warning,
+                            self.manifest.name.clone(),
+                            Some("Missing permission `config.sync`.".into()),
+                        );
+                        continue;
+                    }
+                    if let Err(err) = crate::plugin::config_sync::apply_snapshot(s, &snapshot) {
+                        s.toast_error(self.manifest.name.clone(), Some(err));
+                    }
                 }
             }
         }
@@ -1504,9 +1602,34 @@ impl DesktopPlugin for ExternalPlugin {
             self.view_errors.lock().unwrap().clear();
             self.tui_launched.lock().unwrap().clear();
             self.web_surfaces.lock().unwrap().clear();
+            self.worker.shutdown();
+            self.lifecycle.lock().unwrap().reset();
+            self.fence_cache.lock().unwrap().clear();
         } else if self.manifest.notification_entry.is_some() {
             self.notifications.lock().unwrap().armed = true;
         }
+    }
+
+    fn is_external(&self) -> bool {
+        true
+    }
+
+    fn version(&self) -> Option<&str> {
+        Some(&self.manifest.version)
+    }
+
+    fn markdown_fence_languages(&self) -> Vec<String> {
+        self.fence_languages()
+    }
+
+    fn render_markdown_fence(
+        &self,
+        cx: &crate::ui::parts::Tcx<'_>,
+        block_key: &str,
+        language: &str,
+        code: &str,
+    ) -> Option<El> {
+        self.render_fence(cx, block_key, language, code)
     }
 
     fn poll(&self, s: &mut UiState, tx: &mut rune::Tx) -> bool {
@@ -1515,7 +1638,10 @@ impl DesktopPlugin for ExternalPlugin {
             return false;
         }
         let notified = self.poll_notifications(s, tx);
-        let panel_changed = self.poll_panels(s, tx) || notified;
+        let lifecycle_changed = self.poll_lifecycle(s, tx);
+        let fence_changed = self.poll_fences(tx);
+        let panel_changed =
+            self.poll_panels(s, tx) || notified || lifecycle_changed || fence_changed;
         let web_changed = self.poll_web_surfaces(s) || panel_changed;
         let mut jobs = self.jobs.lock().unwrap();
         if jobs.is_empty() {

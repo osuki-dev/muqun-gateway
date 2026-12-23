@@ -1771,5 +1771,13 @@
   "Computers settings": "Computers settings",
   "Skip guide": "Skip guide",
   "Split pane inner border": "ขอบด้านในของพาเนลแบ่งหน้าจอ",
-  "Inset HUD shader rim inside the active split pane.": "แสดงขอบเชดเดอร์ HUD ด้านในของพาเนลแบ่งหน้าจอที่กำลังโฟกัส"
+  "Inset HUD shader rim inside the active split pane.": "แสดงขอบเชดเดอร์ HUD ด้านในของพาเนลแบ่งหน้าจอที่กำลังโฟกัส",
+  "Flowcharts & Diagrams": "Flowcharts & Diagrams",
+  "Render Mermaid flowcharts and sequence diagrams inline inside chat messages.": "Render Mermaid flowcharts and sequence diagrams inline inside chat messages.",
+  "Flowchart": "Flowchart",
+  "Sequence diagram": "Sequence diagram",
+  "Interactive": "Interactive",
+  "Rendering…": "Rendering…",
+  "Loaded plugin": "Loaded plugin",
+  "Reloaded plugin": "Reloaded plugin"
 }

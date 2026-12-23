@@ -360,8 +360,76 @@ fn search_highlights(
         .collect()
 }
 
-/// Prose an agent wrote, as Markdown.
-pub fn prose(cx: &Tcx, key: &str, body: &str) -> El {
+enum ProseSegment<'a> {
+    Markdown(&'a str),
+    PluginFence { lang: &'a str, code: &'a str },
+}
+
+fn split_plugin_fences<'a>(
+    body: &'a str,
+    plugins: &crate::plugin::PluginRegistry,
+    disabled: &std::collections::BTreeSet<String>,
+) -> Option<Vec<ProseSegment<'a>>> {
+    if !body.contains("```") && !body.contains("~~~") {
+        return None;
+    }
+    let mut segments = Vec::new();
+    let mut md_start = 0usize;
+    let mut offset = 0usize;
+    let mut active_fence: Option<(char, usize, &'a str, usize, usize)> = None;
+    let mut matched_any = false;
+
+    for raw_line in body.split_inclusive('\n') {
+        let line_start = offset;
+        let line_end = offset + raw_line.len();
+        offset = line_end;
+        let trimmed = raw_line.trim_end_matches(['\r', '\n']).trim_start();
+
+        if let Some((f_char, f_len, f_lang, f_open_start, code_start)) = active_fence {
+            let run = trimmed.chars().take_while(|&c| c == f_char).count();
+            if run >= f_len && trimmed[run..].trim().is_empty() {
+                if plugins.has_fence_handler(f_lang, disabled) {
+                    if f_open_start > md_start {
+                        let before = body[md_start..f_open_start].trim_matches('\n');
+                        if !before.trim().is_empty() {
+                            segments.push(ProseSegment::Markdown(before));
+                        }
+                    }
+                    let code = body[code_start..line_start].trim_end_matches(['\r', '\n']);
+                    segments.push(ProseSegment::PluginFence { lang: f_lang, code });
+                    md_start = line_end;
+                    matched_any = true;
+                }
+                active_fence = None;
+            }
+        } else if let Some(&first_ch) = trimmed.as_bytes().first() {
+            if first_ch == b'`' || first_ch == b'~' {
+                let ch = first_ch as char;
+                let run = trimmed.chars().take_while(|&c| c == ch).count();
+                if run >= 3 {
+                    let info = trimmed[run..].trim();
+                    if !(ch == '`' && info.contains('`')) {
+                        let lang = info.split_whitespace().next().unwrap_or("");
+                        active_fence = Some((ch, run, lang, line_start, line_end));
+                    }
+                }
+            }
+        }
+    }
+
+    if !matched_any {
+        return None;
+    }
+    if md_start < body.len() {
+        let tail = body[md_start..].trim_matches('\n');
+        if !tail.trim().is_empty() {
+            segments.push(ProseSegment::Markdown(tail));
+        }
+    }
+    Some(segments)
+}
+
+fn prose_plain(cx: &Tcx, key: &str, body: &str) -> El {
     let mut highlights: Vec<_> = prose_accents(body, cx.k)
         .into_iter()
         .map(|(range, paint)| (vec![range], paint))
@@ -381,6 +449,34 @@ pub fn prose(cx: &Tcx, key: &str, body: &str) -> El {
     } else {
         md.max_w(760.0)
     }
+}
+
+/// Prose an agent wrote, as Markdown (with inline plugin code-fence blocks when matched).
+pub fn prose(cx: &Tcx, key: &str, body: &str) -> El {
+    let Some(segments) = split_plugin_fences(body, &cx.s.plugins, &cx.s.cfg.plugins_disabled)
+    else {
+        return prose_plain(cx, key, body);
+    };
+    let mut block = col().key(format!("md-seg-{key}")).w_full().gap(10.0);
+    for (idx, seg) in segments.into_iter().enumerate() {
+        let seg_key = format!("{key}-s{idx}");
+        match seg {
+            ProseSegment::Markdown(md_text) => {
+                block = block.child(prose_plain(cx, &seg_key, md_text));
+            }
+            ProseSegment::PluginFence { lang, code } => {
+                if let Some(rendered) = cx.s.plugins.render_markdown_fence(cx, &seg_key, lang, code)
+                {
+                    block = block.child(rendered);
+                } else {
+                    let fence = if code.contains("```") { "~~~~" } else { "```" };
+                    let raw = format!("{fence}{lang}\n{code}\n{fence}");
+                    block = block.child(prose_plain(cx, &seg_key, &raw));
+                }
+            }
+        }
+    }
+    block
 }
 
 pub fn more_lines(cx: &Tcx, hidden: usize) -> El {
@@ -1230,6 +1326,72 @@ on:
         assert!(
             gap >= 7.5,
             "checkbox should keep an 8px breathing gap before item text, got {gap}px"
+        );
+    }
+
+    #[test]
+    fn split_plugin_fences_extracts_handled_fences_and_preserves_unhandled() {
+        use super::{split_plugin_fences, ProseSegment};
+        use crate::config::Language;
+        use crate::plugin::{DesktopPlugin, PluginRegistry, PluginViewContext};
+        use std::{collections::BTreeSet, sync::Arc};
+
+        struct MockMermaidPlugin;
+        impl DesktopPlugin for MockMermaidPlugin {
+            fn id(&self) -> &'static str {
+                "pele-mermaid"
+            }
+            fn title(&self, _lang: Language) -> String {
+                "Pele Mermaid".into()
+            }
+            fn icon(&self) -> &'static rune::Icon {
+                &crate::ui::parts::glyphs::WORKFLOW
+            }
+            fn render_tile(
+                &self,
+                _ctx: &PluginViewContext<'_>,
+                _layer: &mut Vec<rune::El>,
+            ) -> Option<rune::El> {
+                None
+            }
+            fn is_external(&self) -> bool {
+                true
+            }
+            fn markdown_fence_languages(&self) -> Vec<String> {
+                vec!["mermaid".into(), "flowchart".into()]
+            }
+        }
+
+        let mut reg = PluginRegistry::new();
+        reg.register(Arc::new(MockMermaidPlugin));
+
+        let body = "Intro text\n\n```rust\nfn main() {}\n```\n\n```mermaid\nflowchart LR\n  A --> B\n```\n\nOutro.";
+        let disabled = BTreeSet::new();
+        let segs = split_plugin_fences(body, &reg, &disabled).expect("matched mermaid fence");
+        assert_eq!(segs.len(), 3);
+        match segs[0] {
+            ProseSegment::Markdown(md) => {
+                assert!(md.contains("```rust") && md.contains("Intro text"))
+            }
+            ProseSegment::PluginFence { .. } => panic!("expected markdown before mermaid fence"),
+        }
+        match segs[1] {
+            ProseSegment::PluginFence { lang, code } => {
+                assert_eq!(lang, "mermaid");
+                assert!(code.contains("A --> B"));
+            }
+            ProseSegment::Markdown(_) => panic!("expected plugin fence"),
+        }
+        match segs[2] {
+            ProseSegment::Markdown(md) => assert_eq!(md, "Outro."),
+            ProseSegment::PluginFence { .. } => panic!("expected trailing markdown"),
+        }
+
+        let mut disabled_diagrams = BTreeSet::new();
+        disabled_diagrams.insert("pele-mermaid".to_string());
+        assert!(
+            split_plugin_fences(body, &reg, &disabled_diagrams).is_none(),
+            "disabling the fence plugin must fall back to plain markdown"
         );
     }
 }

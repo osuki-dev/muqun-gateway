@@ -154,6 +154,149 @@ description: Close Muqun tasks cleanly with tasks.complete (done or blocked) and
 - Do **not** repeat Muqun's completion protocol inside `tasks.delegate(goal=...)`; the child agent receives it automatically from Gateway.
 ",
     },
+    BuiltinSkill {
+        name: "desktop-plugins",
+        title: "Authoring & Hot-Reloading Muqun Desktop Plugins",
+        description: "Create, verify, and hot-load custom Muqun Desktop plugins (inline Markdown fence renderers, panels, background lifecycle & config sync) using @muqun/desktop.",
+        body: "\
+---
+name: desktop-plugins
+description: Create, verify, and hot-load custom Muqun Desktop plugins (inline Markdown fence renderers, panels, background lifecycle & config sync) using @muqun/desktop.
+---
+
+# Authoring & Hot-Reloading Muqun Desktop Plugins
+
+Use this playbook whenever the user asks to create, edit, or debug a custom Muqun Desktop plugin (such as an inline chat code-fence renderer for diagrams/charts, a split-tile/drawer/modal tool, or an automatic configuration sync plugin).
+
+## 1. Where to write user plugins (Zero-restart Auto-Hot-Reload)
+Muqun Desktop watches the user plugins directory every ~1.5 seconds and automatically materializes `node_modules/@muqun/desktop` inside it (no `bun install` required for `@muqun/desktop` imports):
+- **Linux**: `~/.config/muqun-desktop/plugins/<plugin-id>/`
+- **macOS**: `~/Library/Application Support/muqun-desktop/plugins/<plugin-id>/`
+- **Windows**: `%APPDATA%\\muqun-desktop\\plugins\\<plugin-id>\\`
+
+As soon as `package.json` and the entry `.ts` scripts are written or updated, the running Muqun Desktop instance hot-loads or hot-reloads the plugin automatically.
+
+## 2. Package structure (`package.json` + `index.ts` + optional `worker.ts`)
+
+```json
+{
+  \"name\": \"my-diagram-plugin\",
+  \"version\": \"0.1.0\",
+  \"main\": \"index.ts\",
+  \"description\": \"Render custom d2/architecture blocks inline in chat messages.\",
+  \"muqun\": {
+    \"displayName\": \"Architecture Cards\",
+    \"icon\": \"workflow\",
+    \"category\": \"tools\",
+    \"surfaces\": [\"drawer\", \"tile\"],
+    \"requires\": [\"native-view\", \"markdown-fences\", \"worker\"],
+    \"permissions\": [],
+    \"workerEntry\": \"worker.ts\",
+    \"contributes\": {
+      \"markdownFences\": [
+        {
+          \"id\": \"arch-fence\",
+          \"languages\": [\"arch\", \"d2\"],
+          \"label\": \"Architecture Diagram\",
+          \"surface\": \"drawer\",
+          \"action\": \"inspect\"
+        }
+      ]
+    }
+  }
+}
+```
+
+## 3. Idle-hibernating worker (`worker.ts`) for inline chat fences & background sync
+Desktop spawns `workerEntry` on demand over NDJSON stdio and automatically hibernates it after 60s of inactivity (`0 MB` idle footprint):
+
+```ts
+import {
+  Badge,
+  Card,
+  Column,
+  Row,
+  Text,
+  definePluginWorker,
+  effect,
+  runPluginWorker,
+} from \"@muqun/desktop\";
+
+const worker = definePluginWorker({
+  async renderFence({ language, code, theme }) {
+    const lines = code.split(\"\\n\").map((l) => l.trim()).filter(Boolean);
+    return {
+      kind: \"view\",
+      view: Card({
+        key: \"fence-card\",
+        label: `${language} (${theme.colorScheme})`,
+        children: [
+          Column({
+            gap: 6,
+            children: lines.map((line, i) =>
+              Row({
+                key: `row-${i}`,
+                gap: 8,
+                align: \"center\",
+                children: [Badge({ text: `#${i + 1}`, tone: \"accent\" }), Text({ text: line })],
+              }),
+            ),
+          }),
+        ],
+      }),
+    };
+  },
+  async onLifecycle({ event, syncSnapshot }) {
+    // Requires `\"permissions\": [\"config.sync\"]` and `contributes.lifecycle`
+    // (`onStartup`, `onConfigChanged`, `intervalSeconds`).
+    // `syncSnapshot` contains credential-free `userConfig` + `installedPlugins` + `digest`.
+    // Return `{ effects: [effect.applyConfigSync({ userConfig: merged })] }` to hot-reload.
+    return { effects: [] };
+  },
+});
+
+if (import.meta.main) {
+  await runPluginWorker(worker);
+}
+```
+
+`renderFence` may return:
+- `{ kind: \"svg\", svg: \"<svg ...>...</svg>\", alt?, width?, height? }` — rasterized natively by Desktop (`resvg`) off the UI thread at crisp 2x HiDPI with CSS custom-property resolution (`var(--...)`) and click-to-zoom lightbox. For Mermaid diagrams (`mermaid`, `flowchart`), use `pele` (`bun add pele`, zero-DOM synchronous Mermaid 12.1.0 -> SVG) and inject `theme.colors` into `--pele-bg`, `--pele-fg`, `--pele-surface`, `--pele-border`, `--pele-line`, `--pele-muted`, `--pele-accent`;
+- `{ kind: \"view\", view: ViewNode }` — rendered directly on the Rune GPU at 120fps;
+- `{ kind: \"image\", src: \"data:image/png;base64,...\" | \"media:chart.svg\", alt?, width?, height? }` — decoded once and cached by content hash;
+- `{ kind: \"markdown\", text: \"...\" }` — rendered as rich Markdown.
+
+## 4. Panel surface (`index.ts`)
+```ts
+import { Card, Column, Heading, Text, definePlugin, runPlugin } from \"@muqun/desktop\";
+
+const plugin = definePlugin(async (action, ctx) =>
+  Column({
+    gap: 12,
+    children: [
+      Heading({ text: \"Architecture Inspector\", level: 2 }),
+      Card({
+        key: \"status\",
+        label: \"Context\",
+        children: [Text({ text: `Action: ${action} · Theme: ${ctx.theme.id}` })],
+      }),
+    ],
+  }),
+);
+
+if (import.meta.main) {
+  await runPlugin(plugin);
+}
+```
+
+## 5. Always verify before finishing
+Run headless validation against the plugin directory so manifest schema, relative paths, and the Bun worker handshake are verified before reporting back:
+
+```bash
+muqun-desktop --verify-plugin ~/.config/muqun-desktop/plugins/<plugin-id>
+```
+",
+    },
 ];
 
 /// One materialized skill (built-in or loaded from `<config_dir>/skills/<name>`).

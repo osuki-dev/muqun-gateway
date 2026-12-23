@@ -79,6 +79,9 @@ pub(super) enum ViewEffect {
         #[serde(default)]
         title: Option<String>,
     },
+    ApplyConfigSync {
+        snapshot: serde_json::Value,
+    },
 }
 
 #[derive(Deserialize)]
@@ -679,7 +682,7 @@ impl Node {
     fn render(&self, ctx: &PluginViewContext<'_>, id: &'static str) -> El {
         self.render_child(ctx, id, false, &mut vec![])
     }
-    fn render_child(
+    pub(super) fn render_child(
         &self,
         ctx: &PluginViewContext<'_>,
         id: &'static str,
@@ -912,9 +915,9 @@ impl Node {
                     .focusable(true)
                     .cursor(rune::Cursor::Pointer)
                     .label(alt);
-                let bytes = picture.bytes.len() as u64;
+                let bytes = picture.byte_len;
                 let picture = decoded
-                    .get_or_init(|| cache.load(picture.bytes.clone()))
+                    .get_or_init(|| picture.load_into_cache(cache))
                     .clone();
                 if picture.error().is_some() {
                     return text(alt).color(k.c.text_muted).wrap();

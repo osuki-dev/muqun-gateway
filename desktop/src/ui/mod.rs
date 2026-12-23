@@ -1013,6 +1013,11 @@ pub struct UiState {
     pub runtime_statuses: Vec<muqun_gateway::platform::runtimes::RuntimeStatus>,
     /// Runtimes currently being installed or updated in the background.
     pub runtime_installing: HashSet<muqun_gateway::platform::runtimes::RuntimeKind>,
+    /// Inline plugin/diagram code-fence blocks toggled to raw source view (`"<plugin>:<block_key>"`).
+    pub fence_source_open: HashSet<String>,
+    /// Canonical SHA-256 digest of the last `config.json` applied by a `"config.sync"` plugin
+    /// (suppresses re-emitting `onConfigChanged` echo loops for that write).
+    pub last_plugin_synced_digest: Option<String>,
     /// Agents whose session list has arrived (split restore waits for them).
     listed_agents: HashSet<String>,
 }
@@ -1303,6 +1308,8 @@ impl UiState {
             quick_notes: HashMap::new(),
             runtime_statuses: Vec::new(),
             runtime_installing: HashSet::new(),
+            fence_source_open: HashSet::new(),
+            last_plugin_synced_digest: None,
             user_config_path,
             user_config_broken,
             cfg,
@@ -7979,11 +7986,45 @@ impl UiState {
                 toast_error,
                 manual,
             ),
+            UiAction::ExternalPluginsChanged => {
+                self.hot_reload_external_plugins();
+            }
             UiAction::SubmitComposer => composer::submit_session(self),
             UiAction::ComposerEdited
             | UiAction::ComposerKey { .. }
             | UiAction::QaStep(_)
-            | UiAction::DropHover(_) => {}
+            | UiAction::DropHover(_)
+            | UiAction::PluginAsyncReady => {}
+        }
+    }
+
+    pub fn hot_reload_external_plugins(&mut self) {
+        let (added, updated, removed) = self.plugins.refresh_external_plugins();
+        for gone in &removed {
+            if self.active_plugin_page.as_deref() == Some(gone.as_str()) {
+                self.active_plugin_page = None;
+            }
+            if self.active_plugin_drawer.as_deref() == Some(gone.as_str()) {
+                self.active_plugin_drawer = None;
+            }
+            if self.active_plugin_modal.as_deref() == Some(gone.as_str()) {
+                self.active_plugin_modal = None;
+            }
+            self.dock_tabs.retain(|t| t != gone);
+        }
+        let lang = self.cfg.general.language;
+        if !added.is_empty() {
+            self.notify(
+                ToastLevel::Success,
+                copy::tr(lang, "Loaded plugin"),
+                Some(added.join(", ")),
+            );
+        } else if !updated.is_empty() {
+            self.notify(
+                ToastLevel::Info,
+                copy::tr(lang, "Reloaded plugin"),
+                Some(updated.join(", ")),
+            );
         }
     }
 

@@ -1,17 +1,58 @@
 {
   "name": "@muqun/desktop",
-  "version": "0.0.9-dev",
+  "version": "0.1.0-dev",
   "private": true,
+  "description": "Type-safe plugin, inline fence renderer, lifecycle sync, and WebView SDK for Muqun Desktop.",
+  "license": "Apache-2.0",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/osuki-dev/muqun-desktop.git",
+    "directory": "desktop/sdk"
+  },
+  "homepage": "https://github.com/osuki-dev/muqun-desktop/tree/main/desktop/sdk#readme",
+  "bugs": {
+    "url": "https://github.com/osuki-dev/muqun-desktop/issues"
+  },
+  "files": [
+    "dist",
+    "index.ts",
+    "manifest.ts",
+    "webview-context.ts",
+    "testing.ts",
+    "README.md"
+  ],
   "exports": {
-    ".": "./index.ts",
-    "./webview": "./webview-context.ts",
-    "./manifest": "./manifest.ts",
-    "./testing": "./testing.ts"
+    ".": {
+      "bun": "./index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./webview": {
+      "bun": "./webview-context.ts",
+      "types": "./dist/webview-context.d.ts",
+      "default": "./dist/webview-context.js"
+    },
+    "./manifest": {
+      "bun": "./manifest.ts",
+      "types": "./dist/manifest.d.ts",
+      "default": "./dist/manifest.js"
+    },
+    "./testing": {
+      "bun": "./testing.ts",
+      "types": "./dist/testing.d.ts",
+      "default": "./dist/testing.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
+    "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "bun test tests"
+    "test": "bun test tests",
+    "prepack": "bun run typecheck && bun run test && bun run build"
   },
   "devDependencies": {
     "typescript": "7.1.2",

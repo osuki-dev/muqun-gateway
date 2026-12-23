@@ -23,12 +23,14 @@ use crate::ui::terminal_panel;
 use crate::ui::{Mode, ToastLevel, UiState};
 
 pub(crate) mod browser;
+pub mod config_sync;
 pub(crate) mod context;
 pub(crate) mod draft;
 pub(crate) mod gateway_bridge;
 pub mod loader;
 pub mod manifest;
 pub mod packages;
+pub mod watch;
 pub(crate) mod webview_preview;
 pub mod window;
 pub use window::WindowKind;
@@ -36,8 +38,9 @@ pub use window::WindowKind;
 pub use loader::{discover_plugins, BunScriptResponse, BunToastResponse, ExternalPlugin};
 pub use manifest::{
     PluginActionHook, PluginCategory, PluginCommandManifest, PluginCommandTarget,
-    PluginContributes, PluginManifest, PluginRenderKind, PluginRepository, PluginSlot,
-    PluginStatusBadge, PluginSurface, PluginTileManifest,
+    PluginContributes, PluginLifecycleManifest, PluginManifest, PluginMarkdownFence,
+    PluginRenderKind, PluginRepository, PluginSlot, PluginStatusBadge, PluginSurface,
+    PluginTileManifest,
 };
 
 /// Built-in plugins that stay on; their Settings toggle is disabled.
@@ -432,6 +435,32 @@ pub trait DesktopPlugin: Send + Sync {
         None
     }
 
+    /// Whether this plugin was loaded from an external directory or package (vs built-in).
+    fn is_external(&self) -> bool {
+        false
+    }
+
+    /// Declared package version for external plugins.
+    fn version(&self) -> Option<&str> {
+        None
+    }
+
+    /// Lowercase Markdown code-fence language tags handled inline in timeline messages.
+    fn markdown_fence_languages(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Render a matched fenced code block inline inside a timeline message.
+    fn render_markdown_fence(
+        &self,
+        _cx: &crate::ui::parts::Tcx<'_>,
+        _block_key: &str,
+        _language: &str,
+        _code: &str,
+    ) -> Option<El> {
+        None
+    }
+
     /// Clean up plugin-owned host state when the plugin is closed or disabled.
     fn on_close_windows(&self, _s: &mut UiState) {}
 
@@ -447,6 +476,7 @@ pub struct PluginRegistry {
     plugins: HashMap<String, Arc<dyn DesktopPlugin>>,
     order: Vec<String>,
     pub managed_versions: HashMap<String, String>,
+    external_stamps: HashMap<String, Vec<(String, u64, u128)>>,
 }
 
 impl PluginRegistry {
@@ -480,8 +510,11 @@ impl PluginRegistry {
         // Contextual window opened by a conversation row, outside the plugin catalog.
         r.plugins.insert(detail.id().to_owned(), Arc::new(detail));
 
+        watch::prepare_user_plugin_dirs();
         let dirs = loader::default_plugin_dirs();
         for plugin in loader::discover_plugins(&dirs) {
+            r.external_stamps
+                .insert(plugin.manifest().id.clone(), watch::dir_stamp(plugin.dir()));
             r.register(Arc::new(plugin));
         }
 
@@ -489,6 +522,8 @@ impl PluginRegistry {
             for (id, path) in entries {
                 if r.get(&id).is_none() {
                     if let Ok(plugin) = ExternalPlugin::from_dir(&path) {
+                        r.external_stamps
+                            .insert(id.clone(), watch::dir_stamp(plugin.dir()));
                         r.managed_versions
                             .insert(id, plugin.manifest().version.clone());
                         r.register(Arc::new(plugin));
@@ -573,6 +608,134 @@ impl PluginRegistry {
             .into_iter()
             .filter_map(|p| p.render_composer_tools(s, k, layer, slot))
             .collect()
+    }
+
+    /// Whether any enabled plugin renders fenced code blocks of `language` inline.
+    pub fn has_fence_handler(&self, language: &str, disabled: &BTreeSet<String>) -> bool {
+        let needle = language.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        self.order.iter().rev().any(|id| {
+            is_enabled(id, disabled)
+                && self.plugins.get(id).is_some_and(|p| {
+                    p.markdown_fence_languages()
+                        .iter()
+                        .any(|l| l.eq_ignore_ascii_case(needle))
+                })
+        })
+    }
+
+    /// Render a fenced code block inline via the highest-priority enabled plugin
+    /// (user-installed external plugins take precedence over built-ins).
+    pub fn render_markdown_fence(
+        &self,
+        cx: &crate::ui::parts::Tcx<'_>,
+        block_key: &str,
+        language: &str,
+        code: &str,
+    ) -> Option<El> {
+        let needle = language.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        for id in self.order.iter().rev() {
+            if !is_enabled(id, &cx.s.cfg.plugins_disabled) {
+                continue;
+            }
+            let Some(plugin) = self.plugins.get(id) else {
+                continue;
+            };
+            if plugin
+                .markdown_fence_languages()
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case(needle))
+            {
+                if let Some(rendered) = plugin.render_markdown_fence(cx, block_key, language, code)
+                {
+                    return Some(rendered);
+                }
+            }
+        }
+        None
+    }
+
+    /// Re-scan external plugin directories and managed packages on disk, hot-loading
+    /// new plugins, hot-reloading updated plugins, and removing deleted external plugins.
+    /// Returns `(added_names, updated_names, removed_ids)`.
+    pub fn refresh_external_plugins(&mut self) -> (Vec<String>, Vec<String>, Vec<String>) {
+        watch::prepare_user_plugin_dirs();
+        let dirs = loader::default_plugin_dirs();
+        let mut discovered: Vec<(String, ExternalPlugin, Option<String>)> =
+            loader::discover_plugins(&dirs)
+                .into_iter()
+                .map(|p| (p.manifest().id.clone(), p, None))
+                .collect();
+
+        if let Ok(entries) = packages::entries() {
+            for (id, path) in entries {
+                if !discovered.iter().any(|(d_id, _, _)| d_id == &id) {
+                    if let Ok(plugin) = ExternalPlugin::from_dir(&path) {
+                        let ver = plugin.manifest().version.clone();
+                        discovered.push((id, plugin, Some(ver)));
+                    }
+                }
+            }
+        }
+
+        let live_external_ids: std::collections::HashSet<String> =
+            discovered.iter().map(|(id, _, _)| id.clone()).collect();
+        let existing_external: Vec<String> = self
+            .order
+            .iter()
+            .filter(|id| self.plugins.get(*id).is_some_and(|p| p.is_external()))
+            .cloned()
+            .collect();
+
+        let mut removed = Vec::new();
+        for old_id in &existing_external {
+            if !live_external_ids.contains(old_id) {
+                if let Some(old) = self.plugins.remove(old_id) {
+                    old.enabled_changed(false);
+                }
+                self.managed_versions.remove(old_id);
+                self.external_stamps.remove(old_id);
+                self.order.retain(|x| x != old_id);
+                removed.push(old_id.clone());
+            }
+        }
+
+        let mut added = Vec::new();
+        let mut updated = Vec::new();
+        for (id, plugin, managed_ver) in discovered {
+            // Never overwrite a built-in plugin ID.
+            if self.plugins.get(&id).is_some_and(|p| !p.is_external()) {
+                continue;
+            }
+            let stamp = watch::dir_stamp(plugin.dir());
+            let was_present = self.plugins.contains_key(&id);
+            if was_present && self.external_stamps.get(&id) == Some(&stamp) {
+                continue;
+            }
+            let name = plugin.manifest().name.clone();
+            if let Some(old) = self.plugins.get(&id) {
+                old.enabled_changed(false);
+            }
+            if let Some(ver) = managed_ver {
+                self.managed_versions.insert(id.clone(), ver);
+            } else {
+                self.managed_versions.remove(&id);
+            }
+            self.external_stamps.insert(id, stamp);
+            self.register(Arc::new(plugin));
+            if was_present {
+                updated.push(name);
+            } else {
+                added.push(name);
+            }
+        }
+
+        (added, updated, removed)
     }
 
     /// Session banners contributed by all enabled plugins.

@@ -137,6 +137,10 @@ pub enum UiAction {
         toast_error: Option<String>,
         manual: bool,
     },
+    /// An external plugin directory or managed package was added, modified, or removed on disk.
+    ExternalPluginsChanged,
+    /// A background plugin code-fence or async render finished and is ready to drain on `poll_frame`.
+    PluginAsyncReady,
 }
 
 /// What a content search came back with.

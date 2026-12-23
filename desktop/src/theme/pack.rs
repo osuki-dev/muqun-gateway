@@ -697,6 +697,14 @@ pub struct DesktopBlock {
     pub send_burst: Option<DesktopBurstFx>,
     pub parallax: Option<f32>,
     pub spring: Option<DesktopSpringPreset>,
+    pub sidebar_side: Option<SidebarSide>,
+    pub split_gap: Option<f32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarSide {
+    Left,
+    Right,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -795,6 +803,18 @@ impl DesktopBlock {
             ),
             spring: word(get("effects", "spring").or_else(|| block.get("spring")))
                 .and_then(DesktopSpringPreset::from_word),
+            sidebar_side: match word(
+                get("layout", "sidebarSide").or_else(|| get("chrome", "sidebarSide")),
+            ) {
+                Some("left") => Some(SidebarSide::Left),
+                Some("right") => Some(SidebarSide::Right),
+                _ => None,
+            },
+            split_gap: number(
+                get("layout", "splitGap").or_else(|| get("chrome", "splitGap")),
+                1.0,
+                16.0,
+            ),
         })
     }
 }

@@ -1771,5 +1771,13 @@
   "Computers settings": "Computers settings",
   "Skip guide": "Skip guide",
   "Split pane inner border": "분할 패널 내부 테두리",
-  "Inset HUD shader rim inside the active split pane.": "활성 분할 패널 안쪽에 내장형 HUD 셰이더 내부 테두리를 표시합니다."
+  "Inset HUD shader rim inside the active split pane.": "활성 분할 패널 안쪽에 내장형 HUD 셰이더 내부 테두리를 표시합니다.",
+  "Flowcharts & Diagrams": "Flowcharts & Diagrams",
+  "Render Mermaid flowcharts and sequence diagrams inline inside chat messages.": "Render Mermaid flowcharts and sequence diagrams inline inside chat messages.",
+  "Flowchart": "Flowchart",
+  "Sequence diagram": "Sequence diagram",
+  "Interactive": "Interactive",
+  "Rendering…": "Rendering…",
+  "Loaded plugin": "Loaded plugin",
+  "Reloaded plugin": "Reloaded plugin"
 }

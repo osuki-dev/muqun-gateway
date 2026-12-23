@@ -153,27 +153,75 @@ pub fn plugin_data_dir(plugin_id: &str) -> Option<PathBuf> {
     Some(dir)
 }
 
+/// Map of installed managed plugin package IDs to their install source specifiers.
+pub fn installed_sources() -> BTreeMap<String, String> {
+    let Ok(root) = store() else {
+        return BTreeMap::new();
+    };
+    installed(&root)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(id, _)| valid_name(id))
+        .map(|(id, slot)| (id, slot.source))
+        .collect()
+}
+
+/// Materialize the embedded `@muqun/desktop` SDK under `<plugins_dir>/node_modules/@muqun/desktop`
+/// so standalone directory plugins created by coding agents inside `<config_dir>/muqun-desktop/plugins/<id>/`
+/// resolve `import ... from "@muqun/desktop"` via Bun's standard `node_modules` walk with zero `bun install`.
+pub fn ensure_shared_plugins_sdk(plugins_dir: &Path) {
+    let sdk_dir = plugins_dir.join("node_modules/@muqun/desktop");
+    if fs::create_dir_all(&sdk_dir).is_err() {
+        return;
+    }
+    let _ = write_sdk_files(&sdk_dir);
+}
+
 fn write_sdk(stage: &Path) -> Result<()> {
     let sdk = stage.join("sdk");
     fs::create_dir(&sdk)?;
-    fs::write(sdk.join("index.ts"), include_bytes!("../../sdk/index.ts"))?;
-    fs::write(
-        sdk.join("webview-context.ts"),
+    write_sdk_files(&sdk)
+}
+
+fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Ok(existing) = fs::read(path) {
+        if existing == bytes {
+            return Ok(());
+        }
+    }
+    fs::write(path, bytes)?;
+    Ok(())
+}
+
+fn write_sdk_files(sdk: &Path) -> Result<()> {
+    write_if_changed(&sdk.join("index.ts"), include_bytes!("../../sdk/index.ts"))?;
+    write_if_changed(
+        &sdk.join("webview-context.ts"),
         include_bytes!("../../sdk/webview-context.ts"),
     )?;
-    fs::write(
-        sdk.join("manifest.ts"),
+    write_if_changed(
+        &sdk.join("manifest.ts"),
         include_bytes!("../../sdk/manifest.ts"),
     )?;
-    fs::write(
-        sdk.join("testing.ts"),
+    write_if_changed(
+        &sdk.join("testing.ts"),
         include_bytes!("../../sdk/testing.ts"),
     )?;
     let mut manifest: serde_json::Map<String, serde_json::Value> =
         serde_json::from_slice(include_bytes!("../../sdk/package.json"))?;
     manifest.remove("devDependencies");
     manifest.remove("scripts");
-    fs::write(sdk.join("package.json"), serde_json::to_vec(&manifest)?)?;
+    manifest.insert(
+        "exports".into(),
+        serde_json::json!({
+            ".": "./index.ts",
+            "./webview": "./webview-context.ts",
+            "./manifest": "./manifest.ts",
+            "./testing": "./testing.ts",
+            "./package.json": "./package.json"
+        }),
+    );
+    write_if_changed(&sdk.join("package.json"), &serde_json::to_vec(&manifest)?)?;
     Ok(())
 }
 

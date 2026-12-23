@@ -304,6 +304,35 @@ pub struct PluginStatusBadge {
     pub action: Option<String>,
 }
 
+/// Inline Markdown fenced code-block renderer contributed to the chat timeline.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginMarkdownFence {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<PluginSlot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+}
+
+/// Independent background lifecycle hooks (decoupled from system notification settings).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginLifecycleManifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    #[serde(default)]
+    pub on_startup: bool,
+    #[serde(default)]
+    pub on_config_changed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_seconds: Option<u64>,
+}
+
 /// Declarative host UI extension points contributed by an external plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -316,6 +345,10 @@ pub struct PluginContributes {
     pub tool_card_actions: Vec<PluginActionHook>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_badge: Option<PluginStatusBadge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markdown_fences: Vec<PluginMarkdownFence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<PluginLifecycleManifest>,
 }
 
 /// Tile view configuration for plugins that support split view panes.
@@ -369,6 +402,14 @@ pub struct PluginManifest {
     pub composer_draft: bool,
     #[serde(skip)]
     pub gateway_bridge: bool,
+    #[serde(skip)]
+    pub config_sync: bool,
+    #[serde(
+        default,
+        rename = "workerEntry",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub worker_entry: Option<String>,
     #[serde(
         default,
         rename = "notificationEntry",
@@ -410,6 +451,7 @@ impl PluginManifest {
             #[serde(default)]
             permissions: Vec<String>,
             display_name: Option<String>,
+            worker_entry: Option<String>,
             notification_entry: Option<String>,
             icon: Option<String>,
             #[serde(default, deserialize_with = "deserialize_category")]
@@ -427,6 +469,15 @@ impl PluginManifest {
             "Missing package version"
         );
         anyhow::ensure!(!package.main.trim().is_empty(), "Missing package entry");
+        if let Some(path) = &package.muqun.worker_entry {
+            anyhow::ensure!(
+                !path.is_empty()
+                    && std::path::Path::new(path)
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_))),
+                "Worker entry must be a package-relative path"
+            );
+        }
         if let Some(path) = &package.muqun.notification_entry {
             anyhow::ensure!(
                 !path.is_empty()
@@ -436,11 +487,31 @@ impl PluginManifest {
                 "Notification entry must be a package-relative path"
             );
         }
+        if let Some(path) = package
+            .muqun
+            .contributes
+            .lifecycle
+            .as_ref()
+            .and_then(|l| l.entry.as_ref())
+        {
+            anyhow::ensure!(
+                !path.is_empty()
+                    && std::path::Path::new(path)
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_))),
+                "Lifecycle entry must be a package-relative path"
+            );
+        }
         for capability in &package.muqun.requires {
             anyhow::ensure!(
                 matches!(
                     capability.as_str(),
-                    "native-view" | "forms" | "terminal-entry"
+                    "native-view"
+                        | "forms"
+                        | "terminal-entry"
+                        | "markdown-fences"
+                        | "lifecycle"
+                        | "worker"
                 ) || (matches!(std::env::consts::OS, "linux" | "macos")
                     && capability == "webview-entry"),
                 "This plugin requires a newer Desktop capability: {capability}"
@@ -460,10 +531,13 @@ impl PluginManifest {
             .permissions
             .iter()
             .any(|p| p == "gateway.bridge");
+        let config_sync = package.muqun.permissions.iter().any(|p| p == "config.sync");
         Ok(Some(Self {
+            worker_entry: package.muqun.worker_entry,
             notification_entry: package.muqun.notification_entry,
             composer_draft,
             gateway_bridge,
+            config_sync,
             permissions: package.muqun.permissions,
             id: package.name,
             name: title.clone(),
@@ -497,6 +571,9 @@ impl PluginManifest {
         }
         if self.permissions.iter().any(|p| p == "gateway.bridge") {
             self.gateway_bridge = true;
+        }
+        if self.permissions.iter().any(|p| p == "config.sync") {
+            self.config_sync = true;
         }
     }
 
