@@ -212,6 +212,11 @@ pub trait AcpProvider: Send + Sync + 'static {
     /// How long a successful global catalog is reused. Discovery asks on
     /// every refresh, and each lookup launches a native process.
     const CATALOG_TTL: Duration = Duration::from_secs(60);
+    /// Whether `global_catalog` output varies by working directory. Providers
+    /// whose CLI model listing is account-global (`agy models`, `qodercli`)
+    /// set `false` so opening a session in a new repository reuses the warm
+    /// model cache instead of spawning another network CLI call.
+    const CATALOG_SCOPED_TO_DIRECTORY: bool = true;
     /// Where the agent reads skills from on disk, so the skills among its
     /// listed slash commands can be offered as skills too
     /// ([`super::skills`]). `None` for an agent that lists no skills as
@@ -1447,7 +1452,7 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
     }
 
-    fn has_muqun_mcp(&self) -> bool {
+    pub(crate) fn has_muqun_mcp(&self) -> bool {
         self.mcp_servers
             .lock()
             .unwrap()
@@ -1913,15 +1918,24 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
 
         let directory = directory.unwrap_or(&self.default_directory);
+        let cache_scope = if P::CATALOG_SCOPED_TO_DIRECTORY {
+            directory
+        } else {
+            ""
+        };
         let mut cached = self.global_catalog.lock().await;
+        let mut prior_good: Option<AgentCatalog> = None;
         if let Some((scope, at, result)) = &*cached {
             let ttl = if result.is_ok() {
                 P::CATALOG_TTL
             } else {
                 Duration::from_secs(5)
             };
-            if scope == directory && at.elapsed() < ttl {
+            if scope == cache_scope && at.elapsed() < ttl {
                 return Self::merge_global_catalog(result.clone(), observed);
+            }
+            if let Ok(good) = result {
+                prior_good = Some(good.clone());
             }
         }
         let result = match P::global_catalog(&self.binary, directory, &self.stop).await {
@@ -1937,10 +1951,15 @@ impl<P: AcpProvider> AcpDriver<P> {
                     last
                 })
                 .unwrap_or_default()),
+            Err(AgentError::NotAvailable(msg))
+                if msg.contains("timed out") && prior_good.is_some() =>
+            {
+                Ok(prior_good.expect("checked Some"))
+            }
             result => result,
         };
         *cached = Some((
-            directory.into(),
+            cache_scope.into(),
             tokio::time::Instant::now(),
             result.clone(),
         ));
@@ -6289,6 +6308,9 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
     }
     fn adds_mcp_servers(&self) -> bool {
         self.has_muqun_mcp()
+    }
+    fn supports_run_mcp_servers(&self) -> bool {
+        self.has_muqun_mcp() || self.store.get().is_some()
     }
     fn mcp_registration(&self) -> crate::agents::ports::agent::McpRegistration {
         crate::agents::ports::agent::McpRegistration::Startup

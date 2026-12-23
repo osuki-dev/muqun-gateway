@@ -2227,8 +2227,13 @@ impl TaskService {
         } else {
             None
         };
+        let has_mcp = if seat.is_some() {
+            manager.agent().supports_run_mcp_servers()
+        } else {
+            manager.agent().adds_mcp_servers()
+        };
         if !request.computer_ids.is_empty()
-            && (!manager.agent().adds_mcp_servers() || !crate::mcp::inject::enabled(&state.config))
+            && (!has_mcp || !crate::mcp::inject::enabled(&state.config))
         {
             return Err(crate::agents::ports::agent::AgentError::InvalidRequest(
                 "Computer tools are unavailable for this agent".into(),

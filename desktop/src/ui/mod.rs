@@ -750,6 +750,9 @@ pub struct UiState {
     pub pending_image_uploads: std::collections::HashSet<u64>,
     /// Immediate local preview paths for in-flight image attachments keyed by `draft_token`.
     pub pending_image_previews: HashMap<u64, PathBuf>,
+    /// Submit requested while an attachment upload was still finishing
+    /// (`(slot, computer, session_asid, queue)`), flushed on stage completion.
+    pub pending_staged_send: Option<(Slot, String, Option<String>, bool)>,
     pub pending_submit: Option<(u64, Slot)>,
     /// Submitted draft text and dropped skill args for non-echoed submits (`/` & `$`),
     /// so we only clear matching drafts and toast `"Skill started"` after acceptance.
@@ -1137,6 +1140,7 @@ impl UiState {
             pending_file_targets: Default::default(),
             pending_image_uploads: Default::default(),
             pending_image_previews: HashMap::new(),
+            pending_staged_send: None,
             pending_submit: None,
             pending_submit_detail: None,
             echoes: HashMap::new(),
@@ -4995,6 +4999,7 @@ impl UiState {
             return;
         }
         let old = self.take_slot();
+        self.pending_staged_send = None;
         self.tiles[self.focus].slot = old;
         let new = std::mem::take(&mut self.tiles[i].slot);
         self.put_slot(new);
@@ -8673,7 +8678,9 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     if s.error.is_some() || !s.toasts.is_empty() || s.file_lookup.is_some() {
         layer.push(notifications::region(s, &k));
     }
-    rune_kit::root(body, layer)
+    rune_kit::root(body, layer).on_paste_content(|s: &mut UiState, content, tx| {
+        composer::take_window_paste(s, content, tx)
+    })
 }
 
 /// Park on the inbox condition variable and push coalesced batches into Rune state.

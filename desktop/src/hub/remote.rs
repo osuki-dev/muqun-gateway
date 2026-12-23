@@ -969,8 +969,16 @@ impl SessionHub for RemoteHub {
                                 && (keeps_settings || value.as_array().is_some_and(Vec::is_empty)))
                         });
                     }
-                    self.call(Method::POST, &["api", "orchestrations"], &[], Some(body))
-                        .await
+                    let (status, json, text) = self
+                        .call_raw_json(Method::POST, &["api", "orchestrations"], &[], Some(body))
+                        .await?;
+                    if (200..300).contains(&status) {
+                        Ok(json)
+                    } else if status == 409 {
+                        Ok(json!({ "conflict": json }))
+                    } else {
+                        Err(map_error(status, &json, "", &text))
+                    }
                 }
                 super::OrchestrationRequest::Approve(id) => {
                     self.call(

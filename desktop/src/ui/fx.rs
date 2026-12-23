@@ -1671,10 +1671,38 @@ impl OneShotState {
 
 type CornerShapeSlice = (Shape, [f32; 4], [u32; 4]);
 
+/// Preserves rounded container corner clip masks (`fade[3]`) on any axis-aligned
+/// sub-clip cut from `parent_clip`: corners of `sub_clip` that coincide with
+/// `parent_clip` keep their exact signed corner radius (`[tl, tr, br, bl]`),
+/// while interior cut edges use `0.0`.
+fn sub_clip_fade(parent_clip: [f32; 4], parent_fade: [u32; 4], sub_clip: [f32; 4]) -> [u32; 4] {
+    if parent_fade[3] == 0 {
+        return [parent_fade[0], parent_fade[1], parent_fade[2], 0];
+    }
+    let [tl, tr, br, bl] = rune::render::unpack_clip_radii(parent_fade[3]);
+    let at_l = (sub_clip[0] - parent_clip[0]).abs() < 0.5;
+    let at_t = (sub_clip[1] - parent_clip[1]).abs() < 0.5;
+    let at_r = (sub_clip[2] - parent_clip[2]).abs() < 0.5;
+    let at_b = (sub_clip[3] - parent_clip[3]).abs() < 0.5;
+    let sub_radii = [
+        if at_l && at_t { tl } else { 0.0 },
+        if at_r && at_t { tr } else { 0.0 },
+        if at_r && at_b { br } else { 0.0 },
+        if at_l && at_b { bl } else { 0.0 },
+    ];
+    [
+        parent_fade[0],
+        parent_fade[1],
+        parent_fade[2],
+        rune::render::pack_clip_radii(sub_clip, sub_radii),
+    ]
+}
+
 /// Decomposes a potentially non-uniform four-corner element (`[tl, tr, br, bl]`
 /// in device pixels) into 1..=4 `(Shape, clip, fade)` slices sharing the exact
 /// same full `(x, y, w, h)` element coordinate frame so fill/border UVs meet
-/// with zero seam while each corner uses its own exact radius.
+/// with zero seam while each corner uses its own exact radius and keeps the
+/// parent container's rounded clip mask.
 fn corner_shape_slices(
     rect_px: [f32; 4],
     radii_px: [f32; 4],
@@ -1691,10 +1719,10 @@ fn corner_shape_slices(
     }
 
     let mut len = 0usize;
-    let slice_fade = [fade[0], fade[1], fade[2], 0];
     let mut push = |r_pt: f32, sub: [f32; 4]| {
         if sub[2] > sub[0] && sub[3] > sub[1] {
-            out[len] = (Shape::rounded(x, y, w, h, r_pt), sub, slice_fade);
+            let sub_fade = sub_clip_fade(clip, fade, sub);
+            out[len] = (Shape::rounded(x, y, w, h, r_pt), sub, sub_fade);
             len += 1;
         }
     };
@@ -1714,45 +1742,6 @@ fn corner_shape_slices(
         push(bl, [clip[0], clip[1].max(my), clip[2].min(mx), clip[3]]);
     }
     (out, len)
-}
-
-/// Splits a packed Rune rounded-clip word (`fade[3]`) into `(top_band_w, bottom_band_w)`
-/// so top/bottom hollow edge bands preserve outer rounded container corners while
-/// keeping their inner horizontal cut lines flat (`0` radius).
-fn split_packed_clip_radii(w: u32) -> (u32, u32) {
-    if w == 0 {
-        return (0, 0);
-    }
-    if (w & 0x6000_0000) == 0x6000_0000 {
-        let flags = w & 0xF000_0000;
-        let top = if (w & 0x0000_3FFF) != 0 {
-            flags | (w & 0x0000_3FFF)
-        } else {
-            0
-        };
-        let bot = if (w & 0x0FFF_C000) != 0 {
-            flags | (w & 0x0FFF_C000)
-        } else {
-            0
-        };
-        return (top, bot);
-    }
-    let r = f32::from_bits(w);
-    if !r.is_finite() || r == 0.0 {
-        return (0, 0);
-    }
-    let sgn = if r < 0.0 { 0x8000_0000 } else { 0 };
-    let ar = r.abs();
-    let (step_bit, q) = if ar <= 63.5 {
-        (0u32, ((ar * 2.0).round() as u32).min(127))
-    } else {
-        (0x1000_0000u32, ((ar * 0.5).round() as u32).min(127))
-    };
-    if q == 0 {
-        return (0, 0);
-    }
-    let flags = sgn | 0x6000_0000 | step_bit;
-    (flags | q | (q << 7), flags | (q << 14) | (q << 21))
 }
 
 type HollowClipBand = ([f32; 4], [u32; 4]);
@@ -1784,39 +1773,26 @@ fn hollow_perimeter_clips(
     let x_right = (rect_px[0] + rect_px[2] - in_x).ceil();
     let y_top = (rect_px[1] + in_y).floor();
     let y_bot = (rect_px[1] + rect_px[3] - in_y).ceil();
-    let (top_r, bot_r) = split_packed_clip_radii(fade[3]);
-    let bands = [
-        (
-            [clip[0], clip[1], clip[2], clip[3].min(y_top)],
-            [0, 0, 0, top_r],
-        ),
-        (
-            [clip[0], clip[1].max(y_bot), clip[2], clip[3]],
-            [0, 0, 0, bot_r],
-        ),
-        (
-            [
-                clip[0],
-                clip[1].max(y_top),
-                clip[2].min(x_left),
-                clip[3].min(y_bot),
-            ],
-            [0; 4],
-        ),
-        (
-            [
-                clip[0].max(x_right),
-                clip[1].max(y_top),
-                clip[2],
-                clip[3].min(y_bot),
-            ],
-            [0; 4],
-        ),
+    let raw_bands = [
+        [clip[0], clip[1], clip[2], clip[3].min(y_top)],
+        [clip[0], clip[1].max(y_bot), clip[2], clip[3]],
+        [
+            clip[0],
+            clip[1].max(y_top),
+            clip[2].min(x_left),
+            clip[3].min(y_bot),
+        ],
+        [
+            clip[0].max(x_right),
+            clip[1].max(y_top),
+            clip[2],
+            clip[3].min(y_bot),
+        ],
     ];
     let mut len = 0usize;
-    for (b, f_words) in bands {
+    for b in raw_bands {
         if b[2] > b[0] && b[3] > b[1] {
-            out[len] = (b, f_words);
+            out[len] = (b, sub_clip_fade(clip, fade, b));
             len += 1;
         }
     }
@@ -1989,8 +1965,25 @@ impl Compositor<UiState> for Fx {
                     } else {
                         t
                     };
+                    let effective_rect = if kind == TILE_AURA
+                        && i.clip.into_iter().all(|v| v.is_finite() && v.abs() < 1.0e8)
+                        && i.clip[2] > i.clip[0]
+                        && i.clip[3] > i.clip[1]
+                    {
+                        let x0 = i.rect[0].max(i.clip[0]);
+                        let y0 = i.rect[1].max(i.clip[1]);
+                        let x1 = (i.rect[0] + i.rect[2]).min(i.clip[2]);
+                        let y1 = (i.rect[1] + i.rect[3]).min(i.clip[3]);
+                        if x1 > x0 && y1 > y0 {
+                            [x0, y0, x1 - x0, y1 - y0]
+                        } else {
+                            i.rect
+                        }
+                    } else {
+                        i.rect
+                    };
                     let (slices, slice_len) =
-                        corner_shape_slices(i.rect, i.radii, i.clip, i.fade, k);
+                        corner_shape_slices(effective_rect, i.radii, i.clip, i.fade, k);
                     for &(slice_shape, slice_clip, slice_fade) in &slices[..slice_len] {
                         scratch.clear();
                         emit_static_layers(
@@ -2014,7 +2007,7 @@ impl Compositor<UiState> for Fx {
                         }
                         if matches!(kind, TILE_AURA | FOCUS_AURA | COMPOSER_RIM) {
                             let (rim_clips, rim_len) = hollow_perimeter_clips(
-                                i.rect,
+                                effective_rect,
                                 slice_shape.radius,
                                 slice_clip,
                                 slice_fade,
@@ -2544,6 +2537,45 @@ mod tests {
         assert!(
             band_area < full_area * 0.18,
             "hollow perimeter bands ({band_area}) should cull >82% of split-pane area ({full_area})"
+        );
+    }
+
+    #[test]
+    fn mixed_corner_split_panes_preserve_rounded_clip_masks() {
+        // Sidebar-closed left split pane: left outer corners 0, right inner corners 24px (12pt @ 2x).
+        let rect = [0.0, 0.0, 1200.0, 1800.0];
+        let clip = [0.0, 0.0, 1200.0, 1800.0];
+        let mixed_radii = [0.0, 24.0, 24.0, 0.0];
+        let fade = [0, 0, 0, rune::render::pack_clip_radii(clip, mixed_radii)];
+
+        let (slices, slice_len) = corner_shape_slices(rect, mixed_radii, clip, fade, 2.0);
+        assert_eq!(
+            slice_len, 2,
+            "left=0, right=12pt splits cleanly into left/right slices"
+        );
+        assert_eq!(
+            rune::render::unpack_clip_radii(slices[0].2[3]),
+            [0.0, 0.0, 0.0, 0.0],
+            "left outer slice stays flush square against the window edge"
+        );
+        assert_eq!(
+            rune::render::unpack_clip_radii(slices[1].2[3]),
+            [0.0, 24.0, 24.0, 0.0],
+            "right inner slice preserves top-right and bottom-right rounded clip masks"
+        );
+
+        let (bands, band_len) =
+            hollow_perimeter_clips(rect, slices[1].0.radius, slices[1].1, slices[1].2, 2.0);
+        assert!(band_len >= 2);
+        assert_eq!(
+            rune::render::unpack_clip_radii(bands[0].1[3]),
+            [0.0, 24.0, 0.0, 0.0],
+            "top band of right slice keeps top-right rounded corner mask"
+        );
+        assert_eq!(
+            rune::render::unpack_clip_radii(bands[1].1[3]),
+            [0.0, 0.0, 24.0, 0.0],
+            "bottom band of right slice keeps bottom-right rounded corner mask"
         );
     }
 }

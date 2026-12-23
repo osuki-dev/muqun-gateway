@@ -319,6 +319,47 @@ pub fn attach_dropped_files(s: &mut UiState, files: &[PathBuf]) {
     }
 }
 
+/// Parse `file://` URIs from Linux/GTK file-manager clipboard formats such as
+/// `x-special/gnome-copied-files` (`copy\nfile:///path/to/image.png`).
+pub(crate) fn parse_copied_file_uris(raw: &[u8]) -> Vec<PathBuf> {
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') || matches!(line, "copy" | "cut") {
+                return None;
+            }
+            let rest = line.strip_prefix("file://")?;
+            let path_part = rest
+                .strip_prefix("localhost/")
+                .map_or(rest, |_| &rest["localhost".len()..]);
+            let decoded = percent_decode_path(path_part)?;
+            let path = PathBuf::from(decoded);
+            path.is_file().then_some(path)
+        })
+        .collect()
+}
+
+fn percent_decode_path(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// Ctrl/Cmd+V into the draft: stage copied files or a clipboard image; leave
 /// plain text to the editor. Returns true when the paste was consumed.
 pub fn take_paste(s: &mut UiState, content: &rune::ClipboardContent) -> bool {
@@ -328,6 +369,20 @@ pub fn take_paste(s: &mut UiState, content: &rune::ClipboardContent) -> bool {
         super::fx::trigger_typing_pulse();
         return true;
     }
+    for mime in [
+        "x-special/gnome-copied-files",
+        "x-special/mate-copied-files",
+        "text/uri-list",
+    ] {
+        if let Some(raw) = content.custom_type(mime) {
+            let extra_files = parse_copied_file_uris(raw);
+            if !extra_files.is_empty() {
+                attach_dropped_files(s, &extra_files);
+                super::fx::trigger_typing_pulse();
+                return true;
+            }
+        }
+    }
     if let Some(image) = content.image() {
         let token = s.next_token;
         stage_png(s, image.png().to_vec());
@@ -336,6 +391,48 @@ pub fn take_paste(s: &mut UiState, content: &rune::ClipboardContent) -> bool {
         return true;
     }
     false
+}
+
+/// Root-window paste fallback when neither `"draft"` nor `"start-draft"` holds
+/// keyboard focus (for example right after taking a screenshot, Alt-Tabbing, or
+/// clicking the session timeline or split-pane header).
+pub fn take_window_paste(s: &mut UiState, content: &rune::ClipboardContent, tx: &mut Tx) {
+    if s.gateway_setup.is_some()
+        || s.palette.is_some()
+        || s.keys_sheet.is_some()
+        || s.pairing_target.is_some()
+        || s.zoom.is_some()
+        || s.rename_asid.is_some()
+        || s.active_plugin_modal.is_some()
+        || s.is_terminal_focused()
+        || s.search.focused
+        || s.timeline_search.active
+    {
+        return;
+    }
+    let slot = match s.mode {
+        super::Mode::Session if s.selected.is_some() && s.active_plugin_page.is_none() => {
+            s.draft.focused = true;
+            s.term.sink.focused = false;
+            tx.focus("draft", false);
+            Slot::Session
+        }
+        super::Mode::Home if s.active_plugin_page.is_none() => {
+            s.start_draft.focused = true;
+            s.term.sink.focused = false;
+            tx.focus("start-draft", false);
+            Slot::Start
+        }
+        _ => return,
+    };
+    if take_paste(s, content) {
+        return;
+    }
+    let text = content.text();
+    if !text.is_empty() {
+        draft_of_mut(s, slot).insert(text);
+        on_draft_change(s, slot);
+    }
 }
 
 /// Catalogue for the active composer surface.
@@ -370,26 +467,30 @@ pub(super) fn staged_of_mut(
     }
 }
 
-pub(super) fn ready_to_send(s: &UiState, slot: Slot) -> bool {
+pub(super) fn has_pending_staging(s: &UiState, slot: Slot) -> bool {
     let draft = draft_of(s, slot);
     let (active_comp, target) = match slot {
         Slot::Start => (s.current_computer().to_owned(), None),
         Slot::Session => (s.active_session_computer(), s.selected.as_ref()),
     };
-    (!draft.text.trim().is_empty() || !staged_of(s, slot).is_empty())
-        && !draft.pills().any(|(_, id)| {
-            id.strip_prefix("image:")
-                .and_then(|id| id.parse().ok())
-                .is_some_and(|id| s.pending_image_uploads.contains(&id))
+    draft.pills().any(|(_, id)| {
+        id.strip_prefix("image:")
+            .and_then(|id| id.parse().ok())
+            .is_some_and(|id| s.pending_image_uploads.contains(&id))
+    }) || s
+        .pending_file_targets
+        .iter()
+        .any(|(id, (computer, session))| {
+            !s.pending_image_uploads.contains(id)
+                && computer == &active_comp
+                && session.as_ref() == target
         })
-        && !s
-            .pending_file_targets
-            .iter()
-            .any(|(id, (computer, session))| {
-                !s.pending_image_uploads.contains(id)
-                    && computer == &active_comp
-                    && session.as_ref() == target
-            })
+}
+
+pub(super) fn ready_to_send(s: &UiState, slot: Slot) -> bool {
+    let draft = draft_of(s, slot);
+    (!draft.text.trim().is_empty() || !staged_of(s, slot).is_empty())
+        && !has_pending_staging(s, slot)
 }
 
 fn draft_of_mut(s: &mut UiState, slot: Slot) -> &mut TextEdit {
@@ -696,8 +797,22 @@ pub fn queue_session(s: &mut UiState) {
 fn send_session(s: &mut UiState, queue: bool) {
     let text = s.draft.text.trim().to_string();
     if !ready_to_send(s, Slot::Session) {
+        if let Some(asid) = s
+            .selected
+            .clone()
+            .filter(|_| has_pending_staging(s, Slot::Session) && s.pending_submit.is_none())
+        {
+            s.pending_staged_send = Some((
+                Slot::Session,
+                s.active_session_computer(),
+                Some(asid),
+                queue,
+            ));
+            s.status = "Uploading…".into();
+        }
         return;
     }
+    s.pending_staged_send = None;
     let Some(asid) = s.selected.clone() else {
         s.status = "Pick a session first".into();
         return;
@@ -1310,6 +1425,7 @@ pub(super) fn on_draft_change(s: &mut UiState, slot: Slot) {
     if slot == Slot::Session {
         s.shared_draft_edited();
     }
+    s.pending_staged_send = None;
     s.reset_prompt_history_cursor();
     use crate::model::composer_mentions::{delete_mention_atomically, mention_ranges};
 
@@ -4735,7 +4851,7 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     let start = s
         .current()
         .and_then(|i| i.directory.clone().map(PathBuf::from));
-    let has_text = ready_to_send(s, Slot::Session);
+    let has_text = ready_to_send(s, Slot::Session) || has_pending_staging(s, Slot::Session);
     let in_split = s.in_split();
     let compact_tile = is_compact_tile(s);
     let action_sz = if compact_tile {
@@ -6888,6 +7004,7 @@ pub(super) fn finish_staging(
     let mut file = match result {
         Ok(file) => file,
         Err(err) => {
+            s.pending_staged_send = None;
             s.pending_image_previews.remove(&id);
             if linked {
                 remove_image_pill(&mut s.draft, id);
@@ -6983,6 +7100,7 @@ pub(super) fn finish_staging(
             None if s.mode == super::Mode::Home => s.start_staged.push(file),
             _ => s.staged.push(file),
         }
+        flush_pending_staged_send(s);
         return;
     }
     file.draft_token = Some(id);
@@ -7010,6 +7128,34 @@ pub(super) fn finish_staging(
         s.pending_image_previews.remove(&id);
     }
     // A removed pill cancels staging even if the upload finishes later.
+    flush_pending_staged_send(s);
+}
+
+fn flush_pending_staged_send(s: &mut UiState) {
+    let Some((slot, ref comp, ref target, queue)) = s.pending_staged_send else {
+        return;
+    };
+    let matches_active = match slot {
+        Slot::Session => {
+            s.mode == super::Mode::Session
+                && s.active_session_computer() == *comp
+                && s.selected == *target
+        }
+        Slot::Start => {
+            s.mode == super::Mode::Home && s.current_computer() == comp && target.is_none()
+        }
+    };
+    if !matches_active {
+        s.pending_staged_send = None;
+        return;
+    }
+    if ready_to_send(s, slot) {
+        s.pending_staged_send = None;
+        match slot {
+            Slot::Session => send_session(s, queue),
+            Slot::Start => super::home::submit_start(s),
+        }
+    }
 }
 
 #[cfg(test)]

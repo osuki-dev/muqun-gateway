@@ -644,6 +644,13 @@ pub trait AgentPort: Send + Sync {
         false
     }
 
+    /// Whether the adapter can attach per-run Muqun MCP tools for an
+    /// orchestration run (`run_tokens::session_servers`), even when its shared
+    /// runtime credential is currently withheld by a retained isolated session.
+    fn supports_run_mcp_servers(&self) -> bool {
+        self.adds_mcp_servers()
+    }
+
     fn mcp_registration(&self) -> McpRegistration {
         McpRegistration::RuntimeToken
     }

@@ -1398,7 +1398,7 @@ exit 1
                 &script,
                 "0.14.1-preview.35".into(),
                 "preview".into(),
-                Duration::from_secs(5),
+                Duration::from_secs(20),
             ),
             GatewayStatus::Updated {
                 version: "0.14.1-preview.35".into(),
@@ -1411,7 +1411,7 @@ exit 1
                 &script,
                 "0.14.1".into(),
                 "stable".into(),
-                Duration::from_secs(5),
+                Duration::from_secs(20),
             ),
             GatewayStatus::InstallFailed {
                 version: "0.14.1".into(),

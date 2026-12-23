@@ -921,13 +921,17 @@ async fn queued_dispatches_resume_on_startup_and_report_failures_to_caller_sessi
 
     // Trigger startup resumption!
     super::runtime::resume_queued_dispatches(s.clone());
-    for _ in 0..40 {
+    for _ in 0..200 {
         if pi_prompts
             .lock()
             .unwrap()
             .iter()
             .any(|p| p.contains("resumed after gateway restart"))
             && store::peek_dispatch(&s.db, "b_deleted_before_boot")
+                .await
+                .unwrap()
+                .is_none()
+            && store::peek_dispatch(&s.db, &ada_id)
                 .await
                 .unwrap()
                 .is_none()

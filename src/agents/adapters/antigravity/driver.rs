@@ -173,19 +173,41 @@ impl AcpProvider for AntigravityProvider {
             },
         )
     }
+    const CATALOG_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+    const CATALOG_SCOPED_TO_DIRECTORY: bool = false;
     fn global_catalog<'a>(
         binary: &'a str,
         directory: &'a str,
         stop: &'a CancellationToken,
     ) -> AgentFuture<'a, AgentCatalog> {
         Box::pin(async move {
-            let bytes = crate::agents::adapters::acp::session::read_metadata_output(
+            let timeout = std::time::Duration::from_secs(25);
+            let bytes = match crate::agents::adapters::acp::session::read_metadata_output_bounded(
                 binary,
                 &["models"],
                 directory,
                 stop,
+                1024 * 1024,
+                timeout,
             )
-            .await?;
+            .await
+            {
+                Ok(bytes) => bytes,
+                Err(AgentError::NotAvailable(msg))
+                    if msg.contains("timed out") && !stop.is_cancelled() =>
+                {
+                    crate::agents::adapters::acp::session::read_metadata_output_bounded(
+                        binary,
+                        &["models"],
+                        directory,
+                        stop,
+                        1024 * 1024,
+                        timeout,
+                    )
+                    .await?
+                }
+                Err(err) => return Err(err),
+            };
             let text = String::from_utf8(bytes).map_err(|_| {
                 AgentError::Protocol("Antigravity models output was not UTF-8".into())
             })?;

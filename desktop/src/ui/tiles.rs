@@ -207,7 +207,7 @@ fn layout_motion(s: &UiState) -> rune::Spring {
     if s.cfg.appearance.reduced_motion || s.tile_card_drag.is_some() || s.tile_drag.is_some() {
         rune::Spring::NONE
     } else {
-        rune::Spring::new(0.42, 0.14)
+        super::panes::SPRING
     }
 }
 
@@ -1593,7 +1593,6 @@ fn tile(
         .key(id.clone())
         .matched(id.clone())
         .matched_crop()
-        .hold_landing_width()
         .grow(1.0)
         // Panes share a cramped window by the split, rather than the first
         // giving all its room up to the others' floors.

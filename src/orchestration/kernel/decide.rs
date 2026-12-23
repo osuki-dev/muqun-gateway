@@ -2105,6 +2105,9 @@ impl Step {
         if self.paused() {
             return "recorded";
         }
+        if self.state.skip_review && self.state.gates.rejection.is_none() {
+            return self.finish();
+        }
         let mut health: Vec<CandidateStatus> = Vec::new();
         let known = self
             .state

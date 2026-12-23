@@ -1573,6 +1573,9 @@ impl AgentPort for PiDriver {
     fn adds_mcp_servers(&self) -> bool {
         self.has_muqun_mcp()
     }
+    fn supports_run_mcp_servers(&self) -> bool {
+        self.has_muqun_mcp() || self.db.get().is_some()
+    }
     fn mcp_registration(&self) -> crate::agents::ports::agent::McpRegistration {
         crate::agents::ports::agent::McpRegistration::Startup
     }

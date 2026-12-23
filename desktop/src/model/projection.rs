@@ -1142,6 +1142,12 @@ impl Core {
                             token,
                             ok: false,
                         })));
+                } else if let Command::Compose(ComposeCommand::Stage { id, .. }) = command {
+                    self.inbox
+                        .push(Update::Composer(Box::new(ComposerUpdate::Staged {
+                            id,
+                            result: Err("Computer is not connected".into()),
+                        })));
                 }
                 if let Command::VcsAgentCommit { asid, push, .. } = &command {
                     self.inbox.push(Update::VcsActionResult {
@@ -1392,6 +1398,12 @@ impl Core {
                     .push(Update::Composer(Box::new(ComposerUpdate::Submitted {
                         token,
                         ok: false,
+                    })));
+            } else if let Command::Compose(ComposeCommand::Stage { id, .. }) = command {
+                self.inbox
+                    .push(Update::Composer(Box::new(ComposerUpdate::Staged {
+                        id,
+                        result: Err("Computer is not connected".into()),
                     })));
             }
             if let Command::CheckGatewayUpdate = &command {

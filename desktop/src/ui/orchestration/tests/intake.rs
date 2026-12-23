@@ -1201,3 +1201,89 @@ fn explicit_home_agent_model_and_effort_survive_shepherd_pool_and_plain_routing(
         other => panic!("unexpected command: {other:?}"),
     }
 }
+
+#[test]
+fn existing_session_lead_unavailable_falls_back_to_plain_submit_with_attachments() {
+    let (mut s, mut rx) = shepherd_session("idle");
+    report(&mut s, "local", &[INTAKE]);
+    s.staged.push(crate::model::compose::StagedFile {
+        draft_token: Some(1),
+        path: "/uploads/screenshot.jpg".into(),
+        name: "screenshot.jpg".into(),
+        size: 12_345,
+        image: true,
+    });
+    type_and_send(&mut s, "[Image #1] Fix this layout overflow");
+    let token = last_token(&s);
+    let (ticket, _) = start_body(&sent(&mut rx));
+
+    // HTTP 409 `lead_unavailable` from Gateway must not fail chat or drop the image:
+    // the open session receives the prompt and attachment directly via `send_plain`.
+    on_gateway_orchestration(
+        &mut s,
+        "local",
+        ticket,
+        Ok(serde_json::json!({
+            "conflict": {
+                "error": {
+                    "code": "lead_unavailable",
+                    "message": "This session's agent cannot lead an orchestration now"
+                }
+            }
+        })),
+    );
+    let commands = sent(&mut rx);
+    let submitted = submits(&commands);
+    assert_eq!(submitted.len(), 1);
+    match submitted[0] {
+        Command::Compose(ComposeCommand::Submit {
+            token: submit_tok,
+            target: Target::Session(asid),
+            deliver: crate::model::compose::Deliver::Prompt(words),
+            attachments,
+            ..
+        }) => {
+            assert_eq!(*submit_tok, token);
+            assert_eq!(asid.0, "s1");
+            assert_eq!(words, "[Image #1] Fix this layout overflow");
+            assert_eq!(attachments, &["/uploads/screenshot.jpg".to_string()]);
+        }
+        other => panic!("unexpected fallback command: {other:?}"),
+    }
+    assert!(
+        s.toasts.is_empty(),
+        "fallback to plain session chat must not pop an orchestration error toast: {:?}",
+        s.toasts
+    );
+    assert_ne!(
+        echo_state(&s, "s1", token),
+        Some(crate::ui::echo::EchoState::Failed)
+    );
+}
+
+#[test]
+fn attachment_only_message_in_idle_shepherd_session_routes_to_gateway_lead_without_client_parsing()
+{
+    let (mut s, mut rx) = shepherd_session("idle");
+    report(&mut s, "local", &[INTAKE]);
+    s.staged.push(crate::model::compose::StagedFile {
+        draft_token: Some(1),
+        path: "/uploads/only-image.png".into(),
+        name: "only-image.png".into(),
+        size: 4096,
+        image: true,
+    });
+    type_and_send(&mut s, "[Image #1]");
+    let commands = sent(&mut rx);
+    assert!(
+        submits(&commands).is_empty(),
+        "Desktop must not hardcode prompt/attachment heuristics on the client: {commands:?}"
+    );
+    let (_, body) = start_body(&commands);
+    assert_eq!(body["asid"], "s1");
+    assert_eq!(body["goal"], "[Image #1]");
+    assert_eq!(
+        body["attachments"],
+        serde_json::json!(["/uploads/only-image.png"])
+    );
+}

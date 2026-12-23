@@ -39,8 +39,14 @@ pub fn submit_start(s: &mut UiState) {
     }
     let mut prompt = s.start_draft.text.trim().to_string();
     if !composer::ready_to_send(s, Slot::Start) {
+        if composer::has_pending_staging(s, Slot::Start) && s.pending_submit.is_none() {
+            s.pending_staged_send =
+                Some((Slot::Start, s.current_computer().to_owned(), None, false));
+            s.status = "Uploading…".into();
+        }
         return;
     }
+    s.pending_staged_send = None;
     if let Some((bots, text)) = composer::extract_bot_messages(s, Slot::Start) {
         super::fx::trigger_send_burst();
         composer::send_bot_messages(s, Slot::Start, &bots, text);
@@ -1206,7 +1212,8 @@ fn quick_start(s: &UiState, k: &Kit, look: &Look, layer: &mut Vec<El>, size: [f3
                             .control_size(ControlSize::Large)
                             .disabled(
                                 s.pending_submit.is_some()
-                                    || !composer::ready_to_send(s, Slot::Start)
+                                    || (!composer::ready_to_send(s, Slot::Start)
+                                        && !composer::has_pending_staging(s, Slot::Start))
                                     || s.start_agent.is_empty(),
                             )
                             .on_press(submit_start)

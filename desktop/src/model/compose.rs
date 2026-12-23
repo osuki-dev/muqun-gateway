@@ -729,7 +729,15 @@ pub async fn run(
             name,
             source,
         } => {
-            let result = stage(hub.as_ref(), &name, source).await;
+            let result = match tokio::time::timeout(
+                std::time::Duration::from_secs(45),
+                stage(hub.as_ref(), &name, source),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => Err("Attachment upload timed out".into()),
+            };
             push(&inbox, ComposerUpdate::Staged { id, result });
             None
         }

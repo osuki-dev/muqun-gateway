@@ -352,3 +352,75 @@ fn home_shepherd_new_session_attachment_never_leaks_into_existing_split_session(
         );
     }
 }
+
+#[test]
+fn pressing_enter_while_image_upload_is_in_flight_auto_sends_when_staged() {
+    let (tx, mut rx) = crate::model::commands::channel();
+    let mut s = UiState::new(tx);
+    s.sessions.push(
+        serde_json::from_value(serde_json::json!({
+            "asid": "sess-fast",
+            "agent_id": "antigravity",
+            "title": "Fast Paste",
+            "directory": "/tmp/repo",
+            "status": "idle",
+            "updated_ms": 1_u64,
+        }))
+        .unwrap(),
+    );
+    s.selected = Some("sess-fast".into());
+    s.mode = super::super::Mode::Session;
+
+    // Paste an image (`Stage` in flight) and immediately press Enter before upload finishes.
+    let token = s.next_token;
+    stage_png(&mut s, vec![0x89, b'P', b'N', b'G']);
+    insert_staged_image_pill(&mut s, token);
+    while rx.try_recv().is_ok() {}
+
+    submit_session(&mut s);
+    assert_eq!(s.status, "Uploading…");
+    assert!(
+        rx.try_recv().is_err(),
+        "submit must wait until the image upload completes"
+    );
+
+    finish_staging(
+        &mut s,
+        token,
+        Ok(StagedFile {
+            draft_token: None,
+            path: "/uploads/fast-paste.png".into(),
+            name: "pasted.png".into(),
+            size: 2048,
+            image: true,
+        }),
+    );
+
+    let mut sent_attachments = None;
+    while let Ok(cmd) = rx.try_recv() {
+        if let crate::model::commands::Command::Compose(
+            crate::model::compose::ComposeCommand::Submit { attachments, .. },
+        ) = cmd
+        {
+            sent_attachments = Some(attachments);
+        }
+    }
+    assert_eq!(
+        sent_attachments,
+        Some(vec!["/uploads/fast-paste.png".to_string()]),
+        "deferred Enter must flush automatically as soon as staging finishes"
+    );
+}
+
+#[test]
+fn parse_copied_file_uris_decodes_gtk_file_manager_clipboard_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("my screen 1.png");
+    std::fs::write(&img, b"png").unwrap();
+    let encoded = format!(
+        "copy\nfile://{}\n",
+        img.to_string_lossy().replace(' ', "%20")
+    );
+    let parsed = parse_copied_file_uris(encoded.as_bytes());
+    assert_eq!(parsed, vec![img]);
+}

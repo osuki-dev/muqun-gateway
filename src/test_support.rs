@@ -1554,6 +1554,10 @@ impl agents::ports::agent::AgentPort for FakeAgent {
         self.mcp.is_some()
     }
 
+    fn supports_run_mcp_servers(&self) -> bool {
+        self.adds_mcp_servers() || self.scoped_session_credentials()
+    }
+
     fn mcp_registration(&self) -> agents::ports::agent::McpRegistration {
         self.mcp_registration
     }

@@ -862,10 +862,11 @@ fn next_ticket(s: &mut UiState) -> u64 {
     ticket
 }
 
-/// Ordinary follow-ups use the agent's prompt path, including a busy Lead.
-/// Orchestration commands must not gate chat delivery or send a second copy.
-/// New work can still start orchestration; explicit run actions and retries
-/// keep their recorded routing and request identity.
+/// Ordinary follow-ups while a run or turn is active use the agent's prompt
+/// path, including a busy Lead. Orchestration commands must not gate chat
+/// delivery or send a second copy. Idle turns go to the gateway without any
+/// client-side prompt parsing; explicit run actions and retries keep their
+/// recorded routing and request identity.
 pub fn submit_shepherd_message(
     s: &mut UiState,
     asid: &str,
@@ -1479,7 +1480,7 @@ fn send_start(s: &mut UiState, start: StartTarget, mut message: ShepherdMessage)
         body["max_review_rounds"] = serde_json::json!(effective_max_rounds(s, asid));
         body["auto_failover"] = serde_json::json!(effective_auto_failover(s, asid));
         body["auto_review"] = serde_json::json!(effective_auto_review(s, asid));
-    } else if start.asid.is_none() && (start.explicit_lead || start.model.is_some()) {
+    } else if start.asid.is_none() && start.explicit_lead {
         if !start.agent.trim().is_empty() {
             body["preferred_coordinator"] = serde_json::json!(start.agent);
         }
@@ -2258,12 +2259,24 @@ pub fn on_gateway_orchestration(
     };
     let pending_start = s.orchestration.gateway_start_tokens.remove(&ticket);
     // A start the gateway refused (409) failed, outright.
+    let conflict_code = pending_start
+        .as_ref()
+        .and(result.as_ref().ok())
+        .and_then(|a| {
+            a.pointer("/conflict/error/code")
+                .or_else(|| a.pointer("/conflict/code"))
+                .and_then(|v| v.as_str())
+        })
+        .map(str::to_owned);
     let refused =
         pending_start.is_some() && matches!(&result, Ok(a) if a.get("conflict").is_some());
     let result = match result {
         Ok(answer) if refused => Err(crate::hub::OrchestrationError {
             message: answer
-                .pointer("/conflict/code")
+                .pointer("/conflict/error/message")
+                .or_else(|| answer.pointer("/conflict/message"))
+                .or_else(|| answer.pointer("/conflict/error/code"))
+                .or_else(|| answer.pointer("/conflict/code"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("conflict")
                 .to_string(),
@@ -2295,7 +2308,37 @@ pub fn on_gateway_orchestration(
             let Some((pending_asid, token)) = pending_start else {
                 return;
             };
+            // When the person sends a prompt or attachment inside an already-open
+            // session and the Gateway definitively refuses before dispatching an
+            // orchestration (`lead_unavailable`, `coordinator_unavailable`, or
+            // `shepherd_off` — never `run_active`, `client_ref_conflict`, or an
+            // uncertain network failure), deliver the prompt and its attachments
+            // straight to that session instead of blocking chat.
+            let plain_session_fallback = matches!(
+                conflict_code.as_deref(),
+                Some("lead_unavailable" | "coordinator_unavailable" | "shepherd_off")
+            ) || (!err.uncertain
+                && conflict_code.is_none()
+                && (err.message.contains("cannot lead an orchestration now")
+                    || err.message.contains("Orchestration is switched off")
+                    || err.message.contains("cannot carry attachments")));
             match out {
+                Some(Outgoing {
+                    route:
+                        Route::Start {
+                            target: Target::Session(asid),
+                            ..
+                        },
+                    message,
+                    ..
+                }) if plain_session_fallback => {
+                    if conflict_code.as_deref() == Some("shepherd_off")
+                        || err.message.contains("Orchestration is switched off")
+                    {
+                        store_session_switch(s, &asid.0, false);
+                    }
+                    send_plain(s, Target::Session(asid), message);
+                }
                 // A message typed in a session shows as failed. Its Retry
                 // repeats the request, which may have been taken; after a
                 // refusal it is routed anew.

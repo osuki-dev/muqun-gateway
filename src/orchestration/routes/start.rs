@@ -12,7 +12,7 @@ use crate::orchestration::candidates::{
     check_candidate_quota, dispatch_cwd_for_machine, is_self_machine, mark_candidate_exhausted,
     select_fallback_candidate,
 };
-use crate::orchestration::intake::{self, classify, Intake, Routed};
+use crate::orchestration::intake::{self, Routed};
 use crate::orchestration::kernel::types::FailedAgent;
 use crate::orchestration::Phase;
 use crate::orchestration::{
@@ -37,11 +37,11 @@ fn routed(answer: ApiResult<Json<Value>>, how: &str) -> ApiResult<Json<Value>> {
 }
 
 /// `POST /api/orchestrations`. A body without `coordinator` leaves the
-/// routing to the gateway: in an existing Lead session the message
-/// is answered as a plain message, as is a question
-/// (`routed: "plain"`, no run), and anything else starts a run whose Lead is
-/// the first available entry of the Shepherd pool. A body that names its
-/// `coordinator` starts a run as it always did.
+/// routing to the gateway: in a Lead session that already has an active run
+/// or turn under way, the message is answered via normal prompt steering
+/// (`routed: "plain"`, no duplicate run); otherwise it goes straight to the
+/// Lead, which decides itself how to answer or delegate. A body that names
+/// its `coordinator` starts a run as it always did.
 pub(super) async fn start(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -416,7 +416,7 @@ async fn start_run(
                 && (!crate::mcp::inject::enabled(&state.config)
                     || manager
                         .as_ref()
-                        .is_none_or(|m| !m.agent().adds_mcp_servers())))
+                        .is_none_or(|m| !m.agent().supports_run_mcp_servers())))
         {
             return Err(api_error(
                 StatusCode::CONFLICT,
@@ -552,7 +552,7 @@ async fn start_run(
             run.state.original_coder_title = original_coder_title;
         }
         run.state.route_decision = Some(decision.clone());
-        run.state.skip_review = decision.skip_review;
+        run.state.skip_review = decision.skip_review || request.auto_review == Some(false);
         if let Some((from_spec, to_spec, reason, agent_wide)) = pre_failover {
             mark_candidate_exhausted(&mut run.state.exhausted_candidates, &from_spec, agent_wide);
             run.state.active_coder = Some(to_spec.clone());
@@ -623,7 +623,6 @@ async fn start_run(
         // Bot pool and how to talk to a running Bot through `tasks.send`
         // (skipped when an earlier prompt in this session already carries it).
         let extra_pool_inst = if !already_briefed
-            && !decision.skip_review
             && (!run.request.agent_pool.is_empty()
                 || !run.request.shepherd_pool.is_empty()
                 || worker_statuses.len() >= 2
@@ -889,9 +888,12 @@ fn lead_unavailable() -> (StatusCode, Json<Value>) {
     )
 }
 
-/// How the gateway takes a message: ordinary chat for an existing Lead
-/// session or a question, otherwise
-/// a run. A body that names its `coordinator` always starts a run.
+/// How the gateway takes a message: ordinary queue/steer chat while an
+/// existing Lead session already has an unfinished run or active turn,
+/// otherwise a Lead run (with zero hardcoded prompt/question heuristics —
+/// the Lead model itself understands the message and decides whether to
+/// answer directly or delegate tasks). A body that names its `coordinator`
+/// always starts a run.
 async fn route(state: &AppState, request: &Start, picks_lead: bool) -> ApiResult<Routed> {
     if !picks_lead {
         return Ok(Routed::Run);
@@ -922,9 +924,6 @@ async fn route(state: &AppState, request: &Start, picks_lead: bool) -> ApiResult
                 }
             }
         }
-    }
-    if classify(&request.goal) == Intake::Conversational {
-        return Ok(Routed::Plain);
     }
     Ok(Routed::Run)
 }
