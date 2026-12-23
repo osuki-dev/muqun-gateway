@@ -1771,5 +1771,13 @@
   "Computers settings": "電腦連線設定",
   "Skip guide": "跳過引導",
   "Split pane inner border": "分割聚焦內邊框",
-  "Inset HUD shader rim inside the active split pane.": "在目前作用中的分割面板內側繪製內嵌式 HUD 流光內邊框。"
+  "Inset HUD shader rim inside the active split pane.": "在目前作用中的分割面板內側繪製內嵌式 HUD 流光內邊框。",
+  "Flowcharts & Diagrams": "流程圖與架構圖",
+  "Render Mermaid flowcharts and sequence diagrams inline inside chat messages.": "在聊天訊息列表中內聯渲染 Mermaid 流程圖與時序圖。",
+  "Flowchart": "流程圖",
+  "Sequence diagram": "時序圖",
+  "Interactive": "互動檢視",
+  "Rendering…": "渲染中…",
+  "Loaded plugin": "已載入外掛",
+  "Reloaded plugin": "已熱更新外掛"
 }

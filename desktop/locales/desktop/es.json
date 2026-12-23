@@ -1771,5 +1771,13 @@
   "Computers settings": "Computers settings",
   "Skip guide": "Skip guide",
   "Split pane inner border": "Borde interior de panel dividido",
-  "Inset HUD shader rim inside the active split pane.": "Marco interior HUD con shader dentro del panel dividido activo."
+  "Inset HUD shader rim inside the active split pane.": "Marco interior HUD con shader dentro del panel dividido activo.",
+  "Flowcharts & Diagrams": "Flowcharts & Diagrams",
+  "Render Mermaid flowcharts and sequence diagrams inline inside chat messages.": "Render Mermaid flowcharts and sequence diagrams inline inside chat messages.",
+  "Flowchart": "Flowchart",
+  "Sequence diagram": "Sequence diagram",
+  "Interactive": "Interactive",
+  "Rendering…": "Rendering…",
+  "Loaded plugin": "Loaded plugin",
+  "Reloaded plugin": "Reloaded plugin"
 }

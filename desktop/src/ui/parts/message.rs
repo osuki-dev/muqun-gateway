@@ -19,7 +19,11 @@ fn looks_like_note(body: &str) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 enum Segment {
     Prose(String),
-    Code { lang: String, code: String },
+    Code {
+        lang: String,
+        code: String,
+        closed: bool,
+    },
 }
 
 struct FenceOpen<'a> {
@@ -96,7 +100,11 @@ fn parse_code_segments(body: &str) -> Vec<Segment> {
             if is_fence_close(line, fence.char, fence.len) {
                 let lang = fence.lang.to_string();
                 let code = code_lines.join("\n");
-                segments.push(Segment::Code { lang, code });
+                segments.push(Segment::Code {
+                    lang,
+                    code,
+                    closed: true,
+                });
                 code_lines.clear();
                 active_fence = None;
             } else {
@@ -128,7 +136,11 @@ fn parse_code_segments(body: &str) -> Vec<Segment> {
     if let Some(fence) = active_fence {
         let lang = fence.lang.to_string();
         let code = code_lines.join("\n");
-        segments.push(Segment::Code { lang, code });
+        segments.push(Segment::Code {
+            lang,
+            code,
+            closed: false,
+        });
     } else if !prose_lines.is_empty() {
         let prose = prose_lines.join("\n");
         let trimmed = prose.trim_matches('\n');
@@ -140,7 +152,19 @@ fn parse_code_segments(body: &str) -> Vec<Segment> {
     segments
 }
 
-fn render_code_card(cx: &Tcx, id: &str, i: usize, lang: &str, code_str: &str) -> El {
+fn render_code_card(cx: &Tcx, id: &str, i: usize, lang: &str, code_str: &str, closed: bool) -> El {
+    let trimmed_lang = lang.trim();
+    // Wait until a streamed code fence has closed before invoking plugin fence renderers
+    // so token-by-token streaming never floods the worker or cache with partial syntax.
+    if closed && !trimmed_lang.is_empty() {
+        let fence_key = format!("{id}-fence-{i}");
+        if let Some(rendered) =
+            cx.s.plugins
+                .render_markdown_fence(cx, &fence_key, trimmed_lang, code_str)
+        {
+            return rendered.mt(4.0).mb(4.0);
+        }
+    }
     let display_lang = if lang.is_empty() { "code" } else { lang };
     let copy_code = code_str.to_string();
     let copy_label = crate::ui::copy::t_ref(cx.lang, "Copy");
@@ -234,8 +258,8 @@ fn rich(cx: &Tcx, id: &str, body: &str) -> El {
                     block = block.child(prose(cx, &format!("{id}-p{i}"), &text));
                 }
             }
-            Segment::Code { lang, code } => {
-                block = block.child(render_code_card(cx, id, i, &lang, &code));
+            Segment::Code { lang, code, closed } => {
+                block = block.child(render_code_card(cx, id, i, &lang, &code, closed));
             }
         }
     }
@@ -756,8 +780,8 @@ fn person_with_images(cx: &Tcx, id: &str, body: &str, paths: &[PathBuf], pending
                     }
                 }
             }
-            Segment::Code { lang, code } => {
-                block = block.child(render_code_card(cx, id, i, &lang, &code));
+            Segment::Code { lang, code, closed } => {
+                block = block.child(render_code_card(cx, id, i, &lang, &code, closed));
             }
         }
     }
@@ -777,8 +801,8 @@ fn person(cx: &Tcx, id: &str, body: &str) -> El {
                     block = block.child(prose(cx, &format!("{id}-p{i}"), &text));
                 }
             }
-            Segment::Code { lang, code } => {
-                block = block.child(render_code_card(cx, id, i, &lang, &code));
+            Segment::Code { lang, code, closed } => {
+                block = block.child(render_code_card(cx, id, i, &lang, &code, closed));
             }
         }
     }
@@ -2112,6 +2136,7 @@ mod tests {
             vec![Segment::Code {
                 lang: "rust".to_string(),
                 code: "fn main() {\n    println!(\"hi\");\n}".to_string(),
+                closed: true,
             }]
         );
     }
@@ -2126,10 +2151,12 @@ mod tests {
                 Segment::Code {
                     lang: "".to_string(),
                     code: "echo hello".to_string(),
+                    closed: true,
                 },
                 Segment::Code {
                     lang: "python".to_string(),
                     code: "print(123)".to_string(),
+                    closed: true,
                 },
             ]
         );
@@ -2146,11 +2173,13 @@ mod tests {
                 Segment::Code {
                     lang: "bash".to_string(),
                     code: "ls -la".to_string(),
+                    closed: true,
                 },
                 Segment::Prose("Middle text.".to_string()),
                 Segment::Code {
                     lang: "json".to_string(),
                     code: "{\"ok\": true}".to_string(),
+                    closed: true,
                 },
                 Segment::Prose("Outro.".to_string()),
             ]
@@ -2168,6 +2197,7 @@ mod tests {
                 Segment::Code {
                     lang: "typescript".to_string(),
                     code: "const x = 42;".to_string(),
+                    closed: false,
                 },
             ]
         );
@@ -2182,6 +2212,7 @@ mod tests {
             vec![Segment::Code {
                 lang: "rust".to_string(),
                 code: "let a = 1;\n  let b = 2;".to_string(),
+                closed: true,
             }]
         );
     }

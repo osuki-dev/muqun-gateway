@@ -1771,5 +1771,13 @@
   "Computers settings": "Computers settings",
   "Skip guide": "Skip guide",
   "Split pane inner border": "Innerer Rahmen für geteilte Bereiche",
-  "Inset HUD shader rim inside the active split pane.": "Eingelassener HUD-Shader-Innenrahmen im aktiven geteilten Bereich."
+  "Inset HUD shader rim inside the active split pane.": "Eingelassener HUD-Shader-Innenrahmen im aktiven geteilten Bereich.",
+  "Flowcharts & Diagrams": "Flowcharts & Diagrams",
+  "Render Mermaid flowcharts and sequence diagrams inline inside chat messages.": "Render Mermaid flowcharts and sequence diagrams inline inside chat messages.",
+  "Flowchart": "Flowchart",
+  "Sequence diagram": "Sequence diagram",
+  "Interactive": "Interactive",
+  "Rendering…": "Rendering…",
+  "Loaded plugin": "Loaded plugin",
+  "Reloaded plugin": "Reloaded plugin"
 }

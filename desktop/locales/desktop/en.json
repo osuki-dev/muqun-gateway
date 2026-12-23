@@ -1771,5 +1771,9 @@
   "Computers settings": "Computers settings",
   "Skip guide": "Skip guide",
   "Split pane inner border": "Split pane inner border",
-  "Inset HUD shader rim inside the active split pane.": "Inset HUD shader rim inside the active split pane."
+  "Inset HUD shader rim inside the active split pane.": "Inset HUD shader rim inside the active split pane.",
+  "Interactive": "Interactive",
+  "Rendering…": "Rendering…",
+  "Loaded plugin": "Loaded plugin",
+  "Reloaded plugin": "Reloaded plugin"
 }

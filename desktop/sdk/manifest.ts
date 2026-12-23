@@ -12,13 +12,16 @@ export type PluginCategory = "core" | "tools" | "diagnostics" | "extensions";
  * Read-only workspace/Git/session context, plugin-owned persistent storage (`MUQUN_PLUGIN_DATA_DIR`),
  * and local UI navigation effects are available out of the box without permissions.
  */
-export type PluginPermission = "composer.draft.append" | "gateway.bridge";
+export type PluginPermission = "composer.draft.append" | "gateway.bridge" | "config.sync";
 
 export type PluginCapabilityRequirement =
   | "native-view"
   | "forms"
   | "terminal-entry"
-  | "webview-entry";
+  | "webview-entry"
+  | "markdown-fences"
+  | "lifecycle"
+  | "worker";
 
 export type PluginBuiltinIcon =
   | "terminal"
@@ -79,6 +82,29 @@ export interface PluginStatusBadgeContribution {
   readonly action?: string;
 }
 
+export interface PluginMarkdownFenceContribution {
+  readonly id: string;
+  /** Fence language tags handled inline in timeline messages (e.g. `["mermaid", "flowchart"]`). */
+  readonly languages: readonly string[];
+  readonly label?: string;
+  /** Optional relative script override when not handled by `workerEntry`. */
+  readonly entry?: string;
+  /** Optional surface opened when the user clicks "Interactive view" on the rendered block. */
+  readonly surface?: PluginSlot;
+  readonly action?: string;
+}
+
+export interface PluginLifecycleContribution {
+  /** Optional relative script override when not handled by `workerEntry`. */
+  readonly entry?: string;
+  /** Run asynchronously after Desktop boots (independent of system notification settings). */
+  readonly onStartup?: boolean;
+  /** Run (debounced ~3s) after safe user configuration preferences change. */
+  readonly onConfigChanged?: boolean;
+  /** Periodic background tick interval in seconds (minimum 30s). */
+  readonly intervalSeconds?: number;
+}
+
 export interface PluginContributes {
   /** Buttons added to the Home / Session composer toolbar. */
   readonly composerTools?: readonly PluginActionHookContribution[];
@@ -88,6 +114,10 @@ export interface PluginContributes {
   readonly toolCardActions?: readonly PluginActionHookContribution[];
   /** Compact status pill shown in the session header when active. */
   readonly statusBadge?: PluginStatusBadgeContribution;
+  /** Inline Markdown fenced code-block renderers inside the chat timeline. */
+  readonly markdownFences?: readonly PluginMarkdownFenceContribution[];
+  /** Independent background lifecycle hooks (startup, config sync, periodic timer). */
+  readonly lifecycle?: PluginLifecycleContribution;
 }
 
 export interface MuqunPackageConfig<
@@ -99,6 +129,8 @@ export interface MuqunPackageConfig<
   readonly surfaces?: readonly PluginSlot[];
   readonly requires?: readonly PluginCapabilityRequirement[];
   readonly permissions?: Permissions;
+  /** Optional idle-hibernating Bun JSON-RPC worker script (`definePluginWorker`). */
+  readonly workerEntry?: string;
   readonly notificationEntry?: string;
   readonly commands?: readonly PluginCommandContribution[];
   readonly contributes?: PluginContributes;
@@ -134,6 +166,7 @@ export interface StandalonePluginManifest {
   readonly entry?: string;
   readonly surfaces?: readonly PluginSlot[];
   readonly permissions?: readonly PluginPermission[];
+  readonly workerEntry?: string;
   readonly notificationEntry?: string;
   readonly commands?: readonly PluginCommandContribution[];
   readonly contributes?: PluginContributes;
@@ -147,12 +180,19 @@ export interface StandalonePluginManifest {
 }
 
 const VALID_SLOTS = new Set<string>(["tile", "page", "drawer", "modal"]);
-const VALID_PERMISSIONS = new Set<string>(["composer.draft.append", "gateway.bridge"]);
+const VALID_PERMISSIONS = new Set<string>([
+  "composer.draft.append",
+  "gateway.bridge",
+  "config.sync",
+]);
 const VALID_REQUIRES = new Set<string>([
   "native-view",
   "forms",
   "terminal-entry",
   "webview-entry",
+  "markdown-fences",
+  "lifecycle",
+  "worker",
 ]);
 
 function isRelativePackagePath(path: string): boolean {
@@ -180,8 +220,51 @@ export function definePackageManifest<
     throw new Error("Plugin package `main` must be a package-relative file path.");
   }
   const { muqun } = manifest;
+  if (muqun.workerEntry !== undefined && !isRelativePackagePath(muqun.workerEntry)) {
+    throw new Error("`muqun.workerEntry` must be a package-relative file path.");
+  }
   if (muqun.notificationEntry !== undefined && !isRelativePackagePath(muqun.notificationEntry)) {
     throw new Error("`muqun.notificationEntry` must be a package-relative file path.");
+  }
+  if (
+    muqun.contributes?.lifecycle?.entry !== undefined &&
+    !isRelativePackagePath(muqun.contributes.lifecycle.entry)
+  ) {
+    throw new Error("`muqun.contributes.lifecycle.entry` must be a package-relative file path.");
+  }
+  const intervalSecs = muqun.contributes?.lifecycle?.intervalSeconds;
+  if (
+    intervalSecs !== undefined &&
+    (!Number.isFinite(intervalSecs) || intervalSecs < 30)
+  ) {
+    throw new Error("`muqun.contributes.lifecycle.intervalSeconds` must be at least 30 seconds.");
+  }
+  const fenceIds = new Set<string>();
+  const fenceLangs = new Set<string>();
+  for (const fence of muqun.contributes?.markdownFences ?? []) {
+    if (!fence.id.trim()) {
+      throw new Error("`markdownFences` entries require a non-empty `id`.");
+    }
+    if (fenceIds.has(fence.id)) {
+      throw new Error(`Duplicate markdownFence id: ${fence.id}`);
+    }
+    fenceIds.add(fence.id);
+    if (!fence.languages.length) {
+      throw new Error(`markdownFence "${fence.id}" requires at least one language tag.`);
+    }
+    for (const lang of fence.languages) {
+      const normalized = lang.trim().toLowerCase();
+      if (!normalized || !/^[a-z0-9_+.-]+$/.test(normalized)) {
+        throw new Error(`Invalid markdownFence language tag: ${String(lang)}`);
+      }
+      if (fenceLangs.has(normalized)) {
+        throw new Error(`Duplicate markdownFence language tag: ${normalized}`);
+      }
+      fenceLangs.add(normalized);
+    }
+    if (fence.entry !== undefined && !isRelativePackagePath(fence.entry)) {
+      throw new Error(`markdownFence "${fence.id}" entry must be a package-relative file path.`);
+    }
   }
   for (const slot of muqun.surfaces ?? []) {
     if (!VALID_SLOTS.has(slot)) {

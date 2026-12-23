@@ -59,13 +59,22 @@ fn card(s: &UiState, k: &Kit, plugin: &dyn DesktopPlugin, width: f32) -> El {
     let category = plugin.category();
     let toggle_id = id.to_owned();
     let title = plugin.title(language);
-    let version = s.plugins.managed_versions.get(id);
+    let version = s
+        .plugins
+        .managed_versions
+        .get(id)
+        .map(String::as_str)
+        .or_else(|| plugin.version());
 
     let mut sub_parts = vec![category.label(language).to_owned()];
     if let Some(v) = version {
         sub_parts.push(format!("v{v}"));
     } else {
         sub_parts.push(id.to_owned());
+    }
+    let fences = plugin.markdown_fence_languages();
+    if !fences.is_empty() {
+        sub_parts.push(format!("```{}", fences.join(", ")));
     }
     let subtitle_line = sub_parts.join(" · ");
 
@@ -364,10 +373,19 @@ pub(super) fn catalog(s: &UiState, k: &Kit) -> El {
         1
     };
     let card_width = ((width - GAP * (columns - 1) as f32) / columns as f32).max(0.0);
+    let is_ext_plugin = |p: &dyn DesktopPlugin| {
+        p.is_external()
+            || matches!(p.category(), PluginCategory::Extensions)
+            || s.plugins.managed_versions.contains_key(p.id())
+    };
+    let matches_category = |p: &dyn DesktopPlugin, cat: PluginCategory| {
+        p.category() == cat || (cat == PluginCategory::Extensions && is_ext_plugin(p))
+    };
+
     let mut plugins = s.plugins.all();
     plugins.sort_by_key(|plugin| {
         (
-            !matches!(plugin.category(), PluginCategory::Extensions),
+            !is_ext_plugin(plugin.as_ref()),
             plugin.title(language).to_lowercase(),
         )
     });
@@ -380,7 +398,7 @@ pub(super) fn catalog(s: &UiState, k: &Kit) -> El {
         .copied()
         .filter(|plugin| {
             s.plugin_category
-                .is_none_or(|category| plugin.category() == category)
+                .is_none_or(|category| matches_category(plugin.as_ref(), category))
         })
         .collect();
 
@@ -400,7 +418,7 @@ pub(super) fn catalog(s: &UiState, k: &Kit) -> El {
         let selected = s.plugin_category == category;
         let count = search_matched
             .iter()
-            .filter(|p| category.is_none_or(|c| p.category() == c))
+            .filter(|p| category.is_none_or(|c| matches_category(p.as_ref(), c)))
             .count();
         let base_label = category.map_or(tr_ref(language, "All"), |c| c.label(language));
         let label = if count > 0 {
@@ -467,18 +485,12 @@ pub(super) fn catalog(s: &UiState, k: &Kit) -> El {
         let extensions: Vec<_> = visible
             .iter()
             .copied()
-            .filter(|p| {
-                matches!(p.category(), PluginCategory::Extensions)
-                    || s.plugins.managed_versions.contains_key(p.id())
-            })
+            .filter(|p| is_ext_plugin(p.as_ref()))
             .collect();
         let builtins: Vec<_> = visible
             .iter()
             .copied()
-            .filter(|p| {
-                !matches!(p.category(), PluginCategory::Extensions)
-                    && !s.plugins.managed_versions.contains_key(p.id())
-            })
+            .filter(|p| !is_ext_plugin(p.as_ref()))
             .collect();
         if !extensions.is_empty() {
             content = content

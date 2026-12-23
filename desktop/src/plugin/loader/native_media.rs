@@ -13,10 +13,69 @@ const VIEW_BYTES: usize = 16 * 1024 * 1024;
 const VIEW_PIXELS: u64 = 32_000_000;
 
 #[derive(Clone, Debug)]
+pub(super) enum PicturePayload {
+    Encoded(Arc<[u8]>),
+    Rgba {
+        px_w: u32,
+        px_h: u32,
+        rgba: Arc<[u8]>,
+    },
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct Picture {
-    pub bytes: Arc<[u8]>,
+    payload: Arc<std::sync::Mutex<Option<PicturePayload>>>,
+    pub byte_len: u64,
     pub width: u32,
     pub height: u32,
+}
+
+impl Picture {
+    pub(super) fn encoded(bytes: Arc<[u8]>, width: u32, height: u32) -> Self {
+        let byte_len = bytes.len() as u64;
+        Self {
+            payload: Arc::new(std::sync::Mutex::new(Some(PicturePayload::Encoded(bytes)))),
+            byte_len,
+            width,
+            height,
+        }
+    }
+
+    pub(super) fn from_pixels(
+        px_w: u32,
+        px_h: u32,
+        rgba: Arc<[u8]>,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        let byte_len = rgba.len() as u64;
+        Self {
+            payload: Arc::new(std::sync::Mutex::new(Some(PicturePayload::Rgba {
+                px_w,
+                px_h,
+                rgba,
+            }))),
+            byte_len,
+            width,
+            height,
+        }
+    }
+
+    /// Hand pixel data to Rune's `ImageCache` once and immediately drop our CPU buffer copy.
+    pub(super) fn load_into_cache(&self, cache: &rune::ImageCache) -> rune::Image {
+        match self
+            .payload
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            Some(PicturePayload::Encoded(bytes)) => cache.load(bytes),
+            Some(PicturePayload::Rgba { px_w, px_h, rgba }) => {
+                (rune::ImageCache::rgba)(cache, px_w, px_h, rgba)
+            }
+            None => (rune::ImageCache::rgba)(cache, 1, 1, vec![0u8; 4]),
+        }
+    }
 }
 
 pub(super) type Images = HashMap<String, Picture>;
@@ -63,7 +122,10 @@ fn source_bytes(src: &str, dir: &Path, limit: u64) -> Option<Vec<u8>> {
     let (mime, data) = src.split_once(',')?;
     if !matches!(
         mime,
-        "data:image/jpeg;base64" | "data:image/png;base64" | "data:image/webp;base64"
+        "data:image/jpeg;base64"
+            | "data:image/png;base64"
+            | "data:image/webp;base64"
+            | "data:image/svg+xml;base64"
     ) || data.len() as u64 > limit.div_ceil(3) * 4
     {
         return None;
@@ -98,6 +160,30 @@ pub(super) fn read_view(output: &str, dir: &Path) -> Images {
         let Some(bytes) = source_bytes(src, dir, FILE_LIMIT.min(remaining_bytes as u64)) else {
             continue;
         };
+        let is_svg = src.starts_with("data:image/svg+xml;base64,")
+            || src
+                .strip_prefix("media:")
+                .is_some_and(|n| n.to_ascii_lowercase().ends_with(".svg"));
+        if is_svg {
+            let Ok(svg_str) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+            let Ok(picture) = super::svg_render::rasterize_svg_to_picture(svg_str) else {
+                continue;
+            };
+            let pixels = u64::from(picture.width) * u64::from(picture.height);
+            let byte_cost = picture.byte_len as usize;
+            if pixels == 0
+                || pixels > 12_000_000.min(remaining_pixels)
+                || byte_cost > remaining_bytes
+            {
+                continue;
+            }
+            remaining_bytes -= byte_cost;
+            remaining_pixels -= pixels;
+            images.insert(src.to_owned(), picture);
+            continue;
+        }
         let Ok(
             format
             @ (image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP),
@@ -118,11 +204,7 @@ pub(super) fn read_view(output: &str, dir: &Path) -> Images {
         remaining_pixels -= pixels;
         images.insert(
             src.to_owned(),
-            Picture {
-                bytes: bytes.into(),
-                width,
-                height,
-            },
+            Picture::encoded(bytes.into(), width, height),
         );
     }
     images
@@ -164,6 +246,6 @@ mod tests {
         assert_eq!(images.len(), 1);
         let img = &images["media:picture.png"];
         assert_eq!((img.width, img.height), (1, 1));
-        assert!(!img.bytes.is_empty());
+        assert!(img.byte_len > 0);
     }
 }
