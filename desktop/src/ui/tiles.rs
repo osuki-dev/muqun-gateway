@@ -1109,7 +1109,10 @@ fn parked_composer(s: &UiState, k: &Kit, look: &Look, i: usize, layer: &mut Vec<
             }
             s.drop_hover = over;
         })
-        .on_background_press(move |s: &mut UiState| s.focus_tile(i))
+        .on_background_press(move |s: &mut UiState, tx: &mut rune::Tx| {
+            s.focus_tile(i);
+            s.focus_pane_input(tx);
+        })
         .w_full()
         .gap(4.0);
     card = if compact_tile {
@@ -1607,9 +1610,10 @@ fn tile(
                 tx.live_only();
             }
         })
-        .on_background_press(move |s: &mut UiState| {
+        .on_background_press(move |s: &mut UiState, tx: &mut rune::Tx| {
             if s.focus != i {
                 s.focus_tile(i);
+                s.focus_pane_input(tx);
             }
         });
     body = look.panel(k, body, radius);
@@ -1796,10 +1800,10 @@ fn tile(
             .a11y_hidden(),
     );
     body = body.children(outline);
-    let tile_gpu_aura = (floating || s.cfg.appearance.split_gap() > 1.0)
-        && split_focus
-        && look.effects
-        && super::fx::fx_enabled();
+    // Docked split panes indicate focus via `tile-scrim` contrast and header tone
+    // without an outer focus border; floating cards only draw one when opted in.
+    let tile_gpu_aura =
+        floating && split_focus && look.effects && look.focus_border && super::fx::fx_enabled();
     if tile_gpu_aura {
         let [c0, _, _] = look.highlight_colors(k);
         body = body.child(
@@ -4748,7 +4752,7 @@ mod tests {
     }
 
     #[test]
-    fn docked_split_tile_focus_aura_inherits_rounded_panel_corners() {
+    fn split_panes_and_composers_default_to_no_focus_border_and_keep_draft_focus_on_click() {
         use rune::{Env, Runtime};
 
         let (tx, _rx) = crate::model::commands::channel();
@@ -4756,62 +4760,67 @@ mod tests {
         crate::ui::test_state::split(&mut s);
         s.splash = None;
         s.cfg.appearance.theme_effects = true;
-        s.cfg.appearance.border_fx = Some("halftone".into());
         s.cfg.appearance.split_gap = Some(2.0);
         s.focus_tile(0);
         s.draft.focused = true;
 
         let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
         rt.track_marks = true;
-        for _ in 0..15 {
+        for _ in 0..10 {
             rt.frame(1.0 / 60.0);
         }
 
-        if crate::ui::fx::fx_enabled() {
-            // Left docked split tile borders both the sidebar gap and the split gap,
-            // so all four corners of `TILE_AURA` must carry the panel's rounded radius
-            // instead of `0.0` (which previously clipped off the corner arcs).
-            let tile_aura_inst = rt
-                .marks
-                .iter()
-                .enumerate()
-                .find(|(_, &m)| m == crate::ui::fx::TILE_AURA)
-                .and_then(|(idx, _)| rt.instances.get(idx))
-                .expect("focused split pane must emit TILE_AURA");
-            assert!(
-                tile_aura_inst.radii.iter().all(|&r| r.abs() >= 10.0),
-                "left docked split tile focus aura must match rounded panel corners, got {:?}",
-                tile_aura_inst.radii
-            );
+        // 1. Default (`border_fx = None`): neither the split pane nor the composer draws a focus border.
+        assert!(
+            !rt.marks.iter().any(|&m| matches!(
+                m,
+                crate::ui::fx::TILE_AURA
+                    | crate::ui::fx::FOCUS_AURA
+                    | crate::ui::fx::COMPOSER_RIM
+            )),
+            "default Focus border (Off) must emit no split-pane or composer border shader, got {:?}",
+            rt.marks
+        );
 
-            // Composer focus aura must sit outside `composer-card`'s own rounded clip
-            // so outer shader bleed and corner arcs are not clipped to `card.rect`.
-            let card_rect = rt
-                .elements()
-                .into_iter()
-                .find(|e| {
-                    e.key
-                        .as_deref()
-                        .is_some_and(|k| k.starts_with("composer-card-"))
-                })
-                .expect("focused split composer card")
-                .rect;
-            let focus_aura_inst = rt
-                .marks
-                .iter()
-                .enumerate()
-                .find(|(_, &m)| {
-                    matches!(m, crate::ui::fx::FOCUS_AURA | crate::ui::fx::COMPOSER_RIM)
-                })
-                .and_then(|(idx, _)| rt.instances.get(idx))
-                .expect("focused composer must emit FOCUS_AURA or COMPOSER_RIM");
+        // 2. Explicit `border_fx = Some("halftone")`: docked split pane still stays borderless,
+        // while the focused composer emits its border without changing tree depth, and clicking
+        // the parked second pane immediately gives `"draft"` native Rune keyboard/paste focus.
+        rt.state.cfg.appearance.border_fx = Some("halftone".into());
+        rt.invalidate();
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            !rt.marks.contains(&crate::ui::fx::TILE_AURA),
+            "docked split panes must never draw outer TILE_AURA box-in-a-box border"
+        );
+        if crate::ui::fx::fx_enabled() {
             assert!(
-                focus_aura_inst.clip[0] < card_rect[0]
-                    || focus_aura_inst.clip[2] > card_rect[0] + card_rect[2],
-                "composer shader rim must not be clipped to composer-card's inner rect: clip={:?}, card_rect={:?}",
-                focus_aura_inst.clip,
-                card_rect
+                rt.marks
+                    .iter()
+                    .any(|&m| matches!(m, crate::ui::fx::FOCUS_AURA | crate::ui::fx::COMPOSER_RIM)),
+                "explicit Focus border must still light the focused composer"
             );
         }
+
+        let mut drafts: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref() == Some("draft"))
+            .collect();
+        drafts.sort_by(|a, b| a.rect[0].total_cmp(&b.rect[0]));
+        let parked_rect = drafts[1].rect;
+        rt.pointer_down(parked_rect[0] + 18.0, parked_rect[1] + 16.0);
+        rt.pointer_up(parked_rect[0] + 18.0, parked_rect[1] + 16.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.focus, 1);
+        assert!(rt.state.draft.focused);
+        rt.paste("pasted-ok");
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.draft.text.contains("pasted-ok"),
+            "clicking parked split-pane composer must immediately accept clipboard paste, got {:?}",
+            rt.state.draft.text
+        );
     }
 }

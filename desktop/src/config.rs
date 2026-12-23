@@ -634,6 +634,14 @@ impl Appearance {
     pub fn split_gap(&self) -> f32 {
         self.custom_split_gap().unwrap_or(Self::DEFAULT_SPLIT_GAP)
     }
+
+    /// Whether an explicit focus border style is enabled (`None` or `"none"` keeps focus borders off).
+    pub fn focus_border_enabled(&self) -> bool {
+        self.border_fx
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("none"))
+    }
 }
 
 impl Default for Appearance {

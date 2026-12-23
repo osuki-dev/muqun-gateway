@@ -28,6 +28,9 @@ pub struct Look {
     /// Theme ambient weather, parallax, shader borders, and interactive bursts
     /// (`!reduced_motion && theme_effects && !gpu_lost()`).
     pub effects: bool,
+    /// Explicit focus border shader opted in (`Settings → Appearance → Focus border`).
+    /// Off by default so composers and split panes stay clean and borderless.
+    pub focus_border: bool,
     pub dark: bool,
     /// User's custom global desktop opacity (`0.35..=1.0`), when configured
     /// and transparency is not reduced.
@@ -181,6 +184,7 @@ impl Look {
             blur: glass && !see_through && pixels > 0.0 && pixels <= BLUR_PIXEL_BUDGET,
             motion: !appearance.reduced_motion,
             effects: !appearance.reduced_motion && appearance.theme_effects && !lost,
+            focus_border: appearance.focus_border_enabled(),
             dark,
             opacity,
         }

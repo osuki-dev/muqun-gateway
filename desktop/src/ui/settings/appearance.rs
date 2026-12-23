@@ -22,7 +22,8 @@ const AMBIENT_WEATHER_OPTIONS: &[(Option<&str>, &str)] = &[
 ];
 
 const BORDER_FX_OPTIONS: &[(Option<&str>, &str)] = &[
-    (None, "Theme"),
+    (None, "Off"),
+    (Some("theme"), "Theme"),
     (Some("liquid-metal"), "Metal"),
     (Some("neon"), "Neon"),
     (Some("electric"), "Electric"),
@@ -498,7 +499,9 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
                         "border-fx",
                         tr_ref(language, "Focus border"),
                         BORDER_FX_OPTIONS,
-                        ap.border_fx.as_deref(),
+                        ap.border_fx
+                            .as_deref()
+                            .filter(|v| !v.trim().is_empty() && !v.eq_ignore_ascii_case("none")),
                         theme_effects,
                         false,
                         |s, opt| s.edit(ConfigEdit::BorderFx(opt.map(str::to_owned))),

@@ -593,8 +593,9 @@ pub fn composer_card_sized(
             inset: false,
         })
         .motion(look.focus_fade());
-    let gpu_aura = active && look.effects && super::fx::fx_enabled();
-    let card = look.glow(card, c0, if active && !gpu_aura { 0.28 } else { 0.0 });
+    let show_border = active && look.focus_border;
+    let gpu_aura = show_border && look.effects && super::fx::fx_enabled();
+    let card = look.glow(card, c0, if show_border && !gpu_aura { 0.28 } else { 0.0 });
     if gpu_aura {
         let aura = if busy && look.motion {
             el().key("composer-energy")
@@ -615,12 +616,9 @@ pub fn composer_card_sized(
                 .inert()
                 .a11y_hidden()
         };
-        // Keep the shader rim and its outer glow outside `card`'s rounded content
-        // clip so bleed and rounded border arcs are never shaved off by `panel`.
-        el().w_full()
-            .radius(radius)
-            .child(card.w_full())
-            .child(aura)
+        // Keep `card` as the invariant root element across unfocused/focused
+        // transitions so `"draft"` never remounts or loses clipboard/keyboard focus.
+        card.child(aura)
     } else {
         card
     }
