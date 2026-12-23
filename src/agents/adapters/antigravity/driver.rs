@@ -107,6 +107,8 @@ fn catalog_from_models_text(text: &str) -> AgentCatalog {
 
 pub(crate) const NOT_SIGNED_IN: &str =
     "Antigravity is not signed in on this computer; run `agy` in a terminal and sign in";
+pub(crate) const CONVERSATION_UNAVAILABLE: &str =
+    "This Antigravity conversation was created in another Antigravity app or is no longer stored on disk; start a new session in Muqun";
 
 pub struct AntigravityProvider;
 impl AcpProvider for AntigravityProvider {
@@ -171,19 +173,41 @@ impl AcpProvider for AntigravityProvider {
             },
         )
     }
+    const CATALOG_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+    const CATALOG_SCOPED_TO_DIRECTORY: bool = false;
     fn global_catalog<'a>(
         binary: &'a str,
         directory: &'a str,
         stop: &'a CancellationToken,
     ) -> AgentFuture<'a, AgentCatalog> {
         Box::pin(async move {
-            let bytes = crate::agents::adapters::acp::session::read_metadata_output(
+            let timeout = std::time::Duration::from_secs(25);
+            let bytes = match crate::agents::adapters::acp::session::read_metadata_output_bounded(
                 binary,
                 &["models"],
                 directory,
                 stop,
+                1024 * 1024,
+                timeout,
             )
-            .await?;
+            .await
+            {
+                Ok(bytes) => bytes,
+                Err(AgentError::NotAvailable(msg))
+                    if msg.contains("timed out") && !stop.is_cancelled() =>
+                {
+                    crate::agents::adapters::acp::session::read_metadata_output_bounded(
+                        binary,
+                        &["models"],
+                        directory,
+                        stop,
+                        1024 * 1024,
+                        timeout,
+                    )
+                    .await?
+                }
+                Err(err) => return Err(err),
+            };
             let text = String::from_utf8(bytes).map_err(|_| {
                 AgentError::Protocol("Antigravity models output was not UTF-8".into())
             })?;
@@ -234,6 +258,8 @@ impl AcpProvider for AntigravityProvider {
     const KIND: &'static str = "antigravity";
     const LABEL: &'static str = "Antigravity";
     const ARGS: &'static [&'static str] = &["acp"];
+    // `agy acp` (>= 1.5) sends `ask_question` via `elicitation/create` (`mode: "form"`).
+    const FORM_ELICITATION: bool = true;
     const DELETE_LISTED: bool = true;
     const STORED_DELETE: bool = true;
     fn supports_prompt_steering(capabilities: &Value, version: Option<&str>) -> bool {
@@ -354,7 +380,7 @@ impl AcpProvider for AntigravityProvider {
 }
 pub type AntigravityDriver = AcpDriver<AntigravityProvider>;
 
-/// Exact `agy` 1.4 refusals only; other native text never reaches the App.
+/// Exact `agy` 1.4+ refusals only; other native text never reaches the App.
 pub(crate) fn safe_error_message(error: &Value) -> Option<&'static str> {
     match (
         error.get("code").and_then(Value::as_i64),
@@ -362,6 +388,11 @@ pub(crate) fn safe_error_message(error: &Value) -> Option<&'static str> {
     ) {
         (Some(-32000), Some("Authentication required"))
         | (Some(-32800), Some("Sign-in was cancelled.")) => Some(NOT_SIGNED_IN),
+        (Some(-32002), Some(msg))
+            if msg == "Session not found" || msg.starts_with("Session not found: ") =>
+        {
+            Some(CONVERSATION_UNAVAILABLE)
+        }
         _ => None,
     }
 }

@@ -933,6 +933,59 @@ fn a_switch_change_from_another_device_applies() {
     assert_eq!(submits(&commands).len(), 1);
 }
 
+#[test]
+fn toggling_shepherd_pill_in_session_composer_only_writes_session_switch() {
+    let (mut s, mut rx) = shepherd_session("idle");
+    s.orchestration.enabled_sessions.insert("s1".into());
+    report(&mut s, "local", &[INTAKE, SWITCH]);
+    sent(&mut rx);
+
+    // Click 1: disable Shepherd on the active session.
+    toggle_enabled(&mut s, Slot::Session);
+    assert!(!is_session_mao_enabled(&s, "s1"));
+    let off_cmds = sent(&mut rx);
+    assert!(
+        !off_cmds
+            .iter()
+            .any(|cmd| matches!(cmd, Command::Compose(_))),
+        "disabling Shepherd must not emit legacy compose commands: {off_cmds:?}"
+    );
+    let off_switches = switch_calls(&off_cmds);
+    let [(off_ticket, CallMethod::Put, off_asid, Some(off_body))] = off_switches.as_slice() else {
+        panic!("expected PUT sessions/s1");
+    };
+    assert_eq!(off_asid, "s1");
+    assert_eq!(off_body, &serde_json::json!({"enabled": false}));
+    on_gateway_orchestration(
+        &mut s,
+        "local",
+        *off_ticket,
+        Ok(serde_json::json!({"asid": "s1", "enabled": false})),
+    );
+
+    // Click 2: re-enable Shepherd on the active session (previously hit HTTP 404 on /auto-approve).
+    toggle_enabled(&mut s, Slot::Session);
+    assert!(is_session_mao_enabled(&s, "s1"));
+    let on_cmds = sent(&mut rx);
+    assert!(
+        !on_cmds.iter().any(|cmd| matches!(cmd, Command::Compose(_))),
+        "enabling Shepherd must not call removed /auto-approve compose route: {on_cmds:?}"
+    );
+    let on_switches = switch_calls(&on_cmds);
+    let [(on_ticket, CallMethod::Put, on_asid, Some(on_body))] = on_switches.as_slice() else {
+        panic!("expected PUT sessions/s1");
+    };
+    assert_eq!(on_asid, "s1");
+    assert_eq!(on_body, &serde_json::json!({"enabled": true}));
+    on_gateway_orchestration(
+        &mut s,
+        "local",
+        *on_ticket,
+        Ok(serde_json::json!({"asid": "s1", "enabled": true})),
+    );
+    assert!(s.error.is_none());
+}
+
 // Send stays disabled while `pending_submit` is set: every answer the gateway
 // gives a message it routes must clear the marker of that message.
 
@@ -1147,4 +1200,90 @@ fn explicit_home_agent_model_and_effort_survive_shepherd_pool_and_plain_routing(
         }
         other => panic!("unexpected command: {other:?}"),
     }
+}
+
+#[test]
+fn existing_session_lead_unavailable_falls_back_to_plain_submit_with_attachments() {
+    let (mut s, mut rx) = shepherd_session("idle");
+    report(&mut s, "local", &[INTAKE]);
+    s.staged.push(crate::model::compose::StagedFile {
+        draft_token: Some(1),
+        path: "/uploads/screenshot.jpg".into(),
+        name: "screenshot.jpg".into(),
+        size: 12_345,
+        image: true,
+    });
+    type_and_send(&mut s, "[Image #1] Fix this layout overflow");
+    let token = last_token(&s);
+    let (ticket, _) = start_body(&sent(&mut rx));
+
+    // HTTP 409 `lead_unavailable` from Gateway must not fail chat or drop the image:
+    // the open session receives the prompt and attachment directly via `send_plain`.
+    on_gateway_orchestration(
+        &mut s,
+        "local",
+        ticket,
+        Ok(serde_json::json!({
+            "conflict": {
+                "error": {
+                    "code": "lead_unavailable",
+                    "message": "This session's agent cannot lead an orchestration now"
+                }
+            }
+        })),
+    );
+    let commands = sent(&mut rx);
+    let submitted = submits(&commands);
+    assert_eq!(submitted.len(), 1);
+    match submitted[0] {
+        Command::Compose(ComposeCommand::Submit {
+            token: submit_tok,
+            target: Target::Session(asid),
+            deliver: crate::model::compose::Deliver::Prompt(words),
+            attachments,
+            ..
+        }) => {
+            assert_eq!(*submit_tok, token);
+            assert_eq!(asid.0, "s1");
+            assert_eq!(words, "[Image #1] Fix this layout overflow");
+            assert_eq!(attachments, &["/uploads/screenshot.jpg".to_string()]);
+        }
+        other => panic!("unexpected fallback command: {other:?}"),
+    }
+    assert!(
+        s.toasts.is_empty(),
+        "fallback to plain session chat must not pop an orchestration error toast: {:?}",
+        s.toasts
+    );
+    assert_ne!(
+        echo_state(&s, "s1", token),
+        Some(crate::ui::echo::EchoState::Failed)
+    );
+}
+
+#[test]
+fn attachment_only_message_in_idle_shepherd_session_routes_to_gateway_lead_without_client_parsing()
+{
+    let (mut s, mut rx) = shepherd_session("idle");
+    report(&mut s, "local", &[INTAKE]);
+    s.staged.push(crate::model::compose::StagedFile {
+        draft_token: Some(1),
+        path: "/uploads/only-image.png".into(),
+        name: "only-image.png".into(),
+        size: 4096,
+        image: true,
+    });
+    type_and_send(&mut s, "[Image #1]");
+    let commands = sent(&mut rx);
+    assert!(
+        submits(&commands).is_empty(),
+        "Desktop must not hardcode prompt/attachment heuristics on the client: {commands:?}"
+    );
+    let (_, body) = start_body(&commands);
+    assert_eq!(body["asid"], "s1");
+    assert_eq!(body["goal"], "[Image #1]");
+    assert_eq!(
+        body["attachments"],
+        serde_json::json!(["/uploads/only-image.png"])
+    );
 }

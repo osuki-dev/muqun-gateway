@@ -123,17 +123,11 @@ fn main() -> anyhow::Result<()> {
     }
     let _ = theme::install(&config_dir, &state_dir, &config.appearance);
 
-    let mut ui_config = config.clone();
-    if config.appearance.theme_id == theme::omarchy::ID {
-        if let Some((_, scheme)) = theme::apply::current_choice() {
-            ui_config.appearance.scheme = scheme;
-        }
-    }
     ui::seed_config_status(
         store.user_config_path().to_path_buf(),
         store.user_config_broken(),
     );
-    ui::seed_config(ui_config);
+    ui::seed_config(config.clone());
     let geometry = config.window.clamped();
 
     rune::set_app_id(branding::APP_ID);
@@ -230,9 +224,16 @@ fn main() -> anyhow::Result<()> {
                 Some(token) => tray_handle.activate(token),
                 None => tray_handle.open(),
             },
-            platform::tray::TrayRequest::Session(asid) => {
+            platform::tray::TrayRequest::Settings => {
                 tray_handle.open();
-                tray_handle.update(move |s, _| s.open_session(&asid));
+                tray_handle.update(|s, _| s.open_settings(s.settings_tab));
+            }
+            platform::tray::TrayRequest::Session { computer, asid } => {
+                tray_handle.open();
+                tray_handle.update(move |s, _| match computer.as_deref() {
+                    Some(comp) if !comp.is_empty() => s.open_session_on(comp, &asid),
+                    _ => s.open_session(&asid),
+                });
             }
             platform::tray::TrayRequest::Quit => tray_handle.quit(),
         });

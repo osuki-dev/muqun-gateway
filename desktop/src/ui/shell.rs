@@ -340,6 +340,9 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
     // unrounded `main-pane` border.
     chrome.c.border_muted = chrome.c.border_muted.alpha(0.0);
     let window = cx.layout_size("shell");
+    let ambient_size = window
+        .or_else(|| cx.layout_size("window-stage"))
+        .unwrap_or([1280.0, 820.0]);
     if s.active_plugin_page.is_some() {
         chrome.radius.lg = 0.0;
     }
@@ -377,12 +380,20 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
                     .flatten(),
             )
             .child(split.build(&chrome))
+            .children(
+                super::fx::ambient::window_view(s, k, ambient_size)
+                    .map(|a| a.inert().a11y_hidden()),
+            )
             .children(sidebar_brand(
                 s,
                 k,
                 &look,
                 crate::platform::titlebar_inset(cx.titlebar_inset()),
             ))
+            .children(
+                s.fx_on()
+                    .then(|| super::fx::theme_reveal_slot(k.c.bg_accent).inert()),
+            )
             .children(window_resize_edges(maximized))
             .children(window_controls(s, k, cx.is_maximized()));
         return root.on_layout(|s: &mut UiState, r| s.fits.window = r[2]);
@@ -408,12 +419,19 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
                 .flatten(),
         )
         .child(split.build(&chrome))
+        .children(
+            super::fx::ambient::window_view(s, k, ambient_size).map(|a| a.inert().a11y_hidden()),
+        )
         .children(sidebar_brand(
             s,
             k,
             &look,
             crate::platform::titlebar_inset(cx.titlebar_inset()),
         ))
+        .children(
+            s.fx_on()
+                .then(|| super::fx::theme_reveal_slot(k.c.bg_accent).inert()),
+        )
         .children(window_resize_edges(maximized))
         .children(window_controls(s, k, cx.is_maximized()));
     // The window's width bounds the right-hand panes (`UiState::fit_panes`).
@@ -767,17 +785,34 @@ pub(super) fn panel_backdrop(s: &UiState, k: &Kit, panel_key: &str) -> Option<El
     if opacity <= 0.01 {
         return None;
     }
+    let factor = if s.mode == Mode::Home {
+        s.home_parallax_factor()
+    } else {
+        0.0
+    };
+    let bleed = 12.0 * factor;
+    let mut picture = art::place(
+        images,
+        &art,
+        &format!("{panel_key}-wallpaper-art"),
+        w + bleed * 2.0,
+        h + bleed * 2.0,
+    )
+    .absolute(x - panel[0] - bleed, y - panel[1] - bleed)
+    .opacity(opacity)
+    .opacity_motion(crate::theme::look::MOVE);
+    if factor > 0.0 {
+        let [dx, dy] = s.home_parallax_offset(-10.0, -7.0);
+        picture = picture
+            .offset(dx, dy)
+            .offset_motion(rune::Spring::new(0.34, 0.0));
+    }
     Some(
         el().key(format!("{panel_key}-wallpaper"))
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .clip_soft(0.0)
             .a11y_hidden()
-            .child(
-                art::place(images, &art, &format!("{panel_key}-wallpaper-art"), w, h)
-                    .absolute(x - panel[0], y - panel[1])
-                    .opacity(opacity)
-                    .opacity_motion(crate::theme::look::MOVE),
-            ),
+            .child(picture),
     )
 }
 
@@ -1165,9 +1200,8 @@ fn session_more(s: &UiState, k: &Kit, layer: &mut Vec<El>, asid: &str, busy: boo
                 .danger(true)
                 .on_select(move |s: &mut UiState| {
                     s.menu = None;
-                    s.send(Command::DeleteSession(
-                        muqun_gateway::agents::AgentSessionId(delete_id.clone()),
-                    ));
+                    let comp = s.active_session_computer();
+                    s.delete_session_on(&comp, &delete_id);
                 }),
         )
         .build(k, layer)
@@ -1186,7 +1220,10 @@ fn toolbar(s: &UiState, k: &Kit, look: &Look, layer: &mut Vec<El>) -> Toolbar {
             let fit = super::Fit::of("main");
             if fit == super::Fit::Wide {
                 bar = bar.trailing(
-                    super::icons::header_button(
+                    art::header_button(
+                        s,
+                        k,
+                        "chrome.create",
                         &super::icons::ADD_PANE,
                         tr_ref(language, "Split view"),
                     )

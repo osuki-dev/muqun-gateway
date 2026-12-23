@@ -147,9 +147,95 @@ async fn apply(
     drop(guard);
     if let Some(rev) = committed {
         next.rev = rev;
+        present_terminal_review_notice(state, &read, &next).await;
         crate::orchestration::changed(state, &next).await;
         // Every revision: it may have planned actions or stopped the run.
         state.orchestration_kernel.inner.wake.notify_one();
     }
     Ok(next)
+}
+
+/// Surface a collapsible `Independent review` notice card in the Lead session
+/// timeline when the final review gate settles without starting another rework
+/// turn (`Passed`, or `ChangesRequested` at `MAX_REVIEW_ROUNDS`).
+async fn present_terminal_review_notice(state: &AppState, prev: &Run, next: &Run) {
+    use crate::orchestration::kernel::types::{GateStatus, ReviewOutcome};
+    if prev.state.gates.review == next.state.gates.review {
+        return;
+    }
+    if !matches!(
+        next.state.gates.review,
+        GateStatus::Passed | GateStatus::ChangesRequested
+    ) {
+        return;
+    }
+    let Some(verdict) = next
+        .state
+        .gates
+        .verdict
+        .as_ref()
+        .or(next.state.gates.rejection.as_ref())
+    else {
+        return;
+    };
+    let lead_asid = match next
+        .state
+        .coder_asid
+        .as_deref()
+        .or(next.request.asid.as_deref())
+    {
+        Some(asid) if !asid.trim().is_empty() => Some(asid.to_owned()),
+        _ => {
+            if let Some(lead_tid) = next.state.lead_task_id.as_ref().or(next.task_id.as_ref()) {
+                match state
+                    .tasks
+                    .task(&crate::tasks::domain::TaskId(lead_tid.clone()))
+                    .await
+                {
+                    Ok(Some(t)) => match t.binding {
+                        crate::tasks::domain::TaskBinding::AgentSession { asid, .. } => Some(asid),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+    };
+    let Some(lead_asid) = lead_asid else {
+        return;
+    };
+    let Some(mgr) = state.agent_runtime.manager_for_session(&lead_asid).await else {
+        return;
+    };
+    let status = match verdict.outcome {
+        ReviewOutcome::Pass => "**Passed**",
+        ReviewOutcome::ChangesRequested => "**Changes requested**",
+    };
+    let summary = verdict.summary.trim();
+    let mut body = if summary.is_empty() {
+        status.to_owned()
+    } else {
+        format!("{status} — {summary}")
+    };
+    if !verdict.issues.is_empty() {
+        body.push_str("\n\n");
+        for issue in &verdict.issues {
+            let sev = issue.severity.trim().to_ascii_uppercase();
+            let place = match (&issue.file, issue.line) {
+                (Some(f), Some(l)) => format!(" `{f}:{l}` —"),
+                (Some(f), None) => format!(" `{f}` —"),
+                _ => String::new(),
+            };
+            body.push_str(&format!("- **[{sev}]**{place} {}\n", issue.note.trim()));
+        }
+    }
+    mgr.mirror()
+        .present_system_notice(
+            &crate::agents::domain::AgentSessionId(lead_asid),
+            "Independent review",
+            body.trim(),
+        )
+        .await;
 }

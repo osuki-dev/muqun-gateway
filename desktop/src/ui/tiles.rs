@@ -207,7 +207,7 @@ fn layout_motion(s: &UiState) -> rune::Spring {
     if s.cfg.appearance.reduced_motion || s.tile_card_drag.is_some() || s.tile_drag.is_some() {
         rune::Spring::NONE
     } else {
-        rune::Spring::new(0.42, 0.14)
+        super::panes::SPRING
     }
 }
 
@@ -399,7 +399,7 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
                     s.agent_name(&info.agent_id)
                 };
                 head = head
-                    .child(super::agents::mark(&info.agent_id, 14.0, s.dark).a11y_hidden())
+                    .child(super::agents::mark(&info.agent_id, 14.0, k.dark).a11y_hidden())
                     .child(
                         text(title_of(info))
                             .key("tile-title")
@@ -708,7 +708,13 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
             menu = menu
                 .item(
                     MenuItem::new(tr(language, "New terminal tab"))
-                        .icon(&super::icons::PLUS)
+                        .lead(super::art::icon_or_glyph(
+                            s,
+                            "chrome.create",
+                            &super::icons::PLUS,
+                            15.0,
+                            k.c.icon_muted,
+                        ))
                         .shortcut("Ctrl+Shift+T")
                         .on_select_tx(move |s: &mut UiState, tx: &mut Tx| {
                             s.focus_terminal_tile_tx(Some(i), tx);
@@ -881,7 +887,10 @@ fn window_actions(s: &UiState, k: &Kit) -> El {
         );
     if s.tiles.len() < super::MAX_TILES {
         out = out.child(
-            super::icons::header_button(
+            super::art::header_button(
+                s,
+                k,
+                "chrome.create",
                 &super::icons::ADD_PANE,
                 tr_ref(language, "Add to split view"),
             )
@@ -997,20 +1006,26 @@ fn parked_composer(s: &UiState, k: &Kit, look: &Look, i: usize, layer: &mut Vec<
         .inert()
         .w_full();
     let tools = row().gap(action_gap).center_y().shrink().min_w(0.0).child(
-        IconButton::new(&super::parts::glyphs::ATTACH)
-            .label(tr_ref(language, "Attach"))
-            .variant(IconButtonVariant::GhostMuted)
-            .control_size(icon_ctrl_size)
-            .on_press(move |s: &mut UiState| {
-                s.focus_tile(i);
-                crate::platform::dialogs::attach_files(
-                    s.current()
-                        .and_then(|x| x.directory.as_ref())
-                        .map(std::path::PathBuf::from),
-                );
-            })
-            .build(k)
-            .key("attach"),
+        super::art::icon_button(
+            s,
+            k,
+            "chrome.attach",
+            &super::parts::glyphs::ATTACH,
+            icon_ctrl_size,
+            k.c.icon_muted,
+        )
+        .label(tr_ref(language, "Attach"))
+        .variant(IconButtonVariant::GhostMuted)
+        .on_press(move |s: &mut UiState| {
+            s.focus_tile(i);
+            crate::platform::dialogs::attach_files(
+                s.current()
+                    .and_then(|x| x.directory.as_ref())
+                    .map(std::path::PathBuf::from),
+            );
+        })
+        .build(k)
+        .key("attach"),
     );
     let mut actions = row().key("composer-actions").gap(action_gap).center_y();
     if s.cfg.voice.usable() {
@@ -1045,8 +1060,15 @@ fn parked_composer(s: &UiState, k: &Kit, look: &Look, i: usize, layer: &mut Vec<
             .key("accept-suggestion")
             .radius(send_radius)
     } else {
-        Button::new(tr_ref(language, "Send"))
-            .label_with(move |_, ink| rune::icon(&composer::SEND, send_icon_sz).color(ink))
+        let send_icon = super::art::icon_or_glyph(
+            s,
+            "chrome.send",
+            &composer::SEND,
+            send_icon_sz,
+            k.c.submit_fg,
+        );
+        let btn = Button::new(tr_ref(language, "Send"))
+            .label_with(move |_, _| send_icon)
             .control_size(ControlSize::Regular)
             .variant(ButtonVariant::Submit)
             .disabled(
@@ -1061,7 +1083,18 @@ fn parked_composer(s: &UiState, k: &Kit, look: &Look, i: usize, layer: &mut Vec<
             .build(k)
             .size(action_sz, action_sz)
             .key("send")
-            .radius(send_radius)
+            .radius(send_radius);
+        el().key(format!("tile-send-burst-anchor-{i}"))
+            .size(action_sz, action_sz)
+            .children((s.fx_on() && i == s.focus).then(|| {
+                super::fx::send_burst_slot(
+                    &format!("tile-send-burst-{i}"),
+                    send_radius,
+                    k.c.bg_accent,
+                )
+                .inert()
+            }))
+            .child(btn)
     };
     actions = actions.child(submit);
     let mut card = col()
@@ -1076,7 +1109,10 @@ fn parked_composer(s: &UiState, k: &Kit, look: &Look, i: usize, layer: &mut Vec<
             }
             s.drop_hover = over;
         })
-        .on_background_press(move |s: &mut UiState| s.focus_tile(i))
+        .on_background_press(move |s: &mut UiState, tx: &mut rune::Tx| {
+            s.focus_tile(i);
+            s.focus_pane_input(tx);
+        })
         .w_full()
         .gap(4.0);
     card = if compact_tile {
@@ -1363,15 +1399,17 @@ fn picker(s: &UiState, k: &Kit, look: &Look, i: usize) -> El {
         .scroll_bar(k)
         .w_full();
 
-    let new_session = Button::new(tr_ref(language, "New session…"))
+    let mut new_session = Button::new(tr_ref(language, "New session…"))
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Regular)
         .on_press(move |s: &mut UiState| {
             s.pending_tile = Some(i);
             s.go(Mode::Home);
-        })
-        .build(k)
-        .key(format!("tile-new-{i}"));
+        });
+    if let Some(create_glyph) = super::art::themed_glyph(s, "chrome.create", 14.0, k.c.submit_fg) {
+        new_session = new_session.leading(create_glyph);
+    }
+    let new_session = new_session.build(k).key(format!("tile-new-{i}"));
 
     let header = row()
         .w_full()
@@ -1555,7 +1593,6 @@ fn tile(
         .key(id.clone())
         .matched(id.clone())
         .matched_crop()
-        .hold_landing_width()
         .grow(1.0)
         // Panes share a cramped window by the split, rather than the first
         // giving all its room up to the others' floors.
@@ -1572,12 +1609,14 @@ fn tile(
                 tx.live_only();
             }
         })
-        .on_background_press(move |s: &mut UiState| {
+        .on_background_press(move |s: &mut UiState, tx: &mut rune::Tx| {
             if s.focus != i {
                 s.focus_tile(i);
+                s.focus_pane_input(tx);
             }
         });
     body = look.panel(k, body, radius);
+    let mut tile_radii = [radius; 4];
     let mut outline = None;
     if !floating {
         let (radii, sides) = super::shell::docked_panel_corners_with_outer(
@@ -1588,18 +1627,21 @@ fn tile(
         );
         let sides = super::shell::trim_outer_borders(sides, place.inner_edges, look.solid_panels());
         if split_gap > 1.0 {
+            tile_radii = radii;
             body = body.corners(radii).clip_corners(radii);
             if sides.iter().any(|&w| w > 0.0) {
                 // Keep decorative borders outside the content clip. Rune clips
                 // bordered containers to their inner edge, which trims the header.
                 outline = Some(
-                    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    el().key("tile-outline")
+                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                         .corners(radii)
                         .border_sides(sides, k.c.border_muted)
                         .a11y_hidden(),
                 );
             }
         } else if radii.iter().any(|&c| c > 0.0) {
+            tile_radii = radii;
             body = body.corners(radii).clip_corners(radii);
         } else {
             body = body.clip_soft(0.0);
@@ -1757,18 +1799,28 @@ fn tile(
             .opacity_motion(look.focus_fade())
             .a11y_hidden(),
     );
-    body = body.children(outline);
-    let tile_gpu_aura = floating && split_focus && look.glass && super::fx::fx_enabled();
+    // Single flush inner shader border (`0pt` inside `body.clip_corners(tile_radii)`):
+    // replaces `outline` on the active split pane so there is never a double
+    // outer+inner frame, while `clip_corners` keeps the 2pt split gap razor-clean.
+    let tile_gpu_aura = (floating || s.cfg.appearance.split_gap() > 1.0)
+        && split_focus
+        && look.effects
+        && look.split_focus_border
+        && super::fx::fx_enabled();
     if tile_gpu_aura {
         let [c0, _, _] = look.highlight_colors(k);
         body = body.child(
             el().key("tile-focus-aura")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .radius(radius)
+                .corners(tile_radii)
                 .effect(super::fx::TILE_AURA)
+                .effect_bleed(14.0)
                 .effect_data(super::fx::data(c0, 1.0))
+                .inert()
                 .a11y_hidden(),
         );
+    } else {
+        body = body.children(outline);
     }
     let body = if floating {
         look.luminous(k, body, split_focus && !tile_gpu_aura)
@@ -4338,10 +4390,11 @@ mod tests {
             .collect();
         cols.sort_by(|a, b| a.rect[0].total_cmp(&b.rect[0]));
         assert!(cols.len() >= 2, "both tiles should render tl-column rows");
+        let expected_col_w = 1222.0 - crate::config::Appearance::DEFAULT_SPLIT_GAP * 0.5;
         for col_node in &cols {
             assert!(
-                (col_node.rect[2] - 1218.0).abs() < 1.0,
-                "multi-tile tl-column should expand to 100% tile width minus 2*24px padding (1218.0), got {:?}",
+                (col_node.rect[2] - expected_col_w).abs() < 1.0,
+                "multi-tile tl-column should expand to 100% tile width minus 2*24px padding ({expected_col_w}), got {:?}",
                 col_node.rect
             );
         }
@@ -4700,6 +4753,130 @@ mod tests {
             (zoomed_footer[3] - 32.0).abs() < 1.0,
             "zoomed single tile must restore 32pt footer, got {:?}",
             zoomed_footer
+        );
+    }
+
+    #[test]
+    fn split_panes_and_composers_support_off_inset_inner_border_and_keep_draft_focus_on_click() {
+        use rune::{Env, Runtime};
+
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        crate::ui::test_state::split(&mut s);
+        s.splash = None;
+        s.cfg.appearance.theme_effects = true;
+        s.cfg.appearance.border_fx = Some("none".into());
+        s.cfg.appearance.split_gap = Some(2.0);
+        s.focus_tile(0);
+        s.draft.focused = true;
+
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.track_marks = true;
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // 1. `border_fx = Some("none")` (`Off` at the end of Focus border): zero border shaders.
+        assert!(
+            !rt.marks.iter().any(|&m| matches!(
+                m,
+                crate::ui::fx::TILE_AURA | crate::ui::fx::FOCUS_AURA | crate::ui::fx::COMPOSER_RIM
+            )),
+            "Focus border = Off must emit no split-pane or composer border shader, got {:?}",
+            rt.marks
+        );
+
+        // 2. Explicit `border_fx = Some("electric")`: both the composer and the 2.5pt-inset
+        // split-pane HUD inner rim light up, and `split_focus_border = false` turns off ONLY
+        // the split-pane inner rim while keeping the composer border and draft focus stable.
+        rt.state.cfg.appearance.border_fx = Some("electric".into());
+        rt.invalidate();
+        rt.settle_all();
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+        if crate::ui::fx::fx_enabled() {
+            let tile_aura_inst = rt
+                .marks
+                .iter()
+                .enumerate()
+                .find(|(idx, &m)| {
+                    m == crate::ui::fx::TILE_AURA
+                        && rt
+                            .instances
+                            .get(*idx)
+                            .is_some_and(|i| i.params[1] == rune::render::KIND_EFFECT)
+                })
+                .and_then(|(idx, _)| rt.instances.get(idx))
+                .expect("split_focus_border=true must emit inset KIND_EFFECT TILE_AURA");
+            assert!(
+                tile_aura_inst.radii.iter().all(|&r| r.abs() >= 10.0),
+                "flush split-pane inner border must match pane corners with no outer moat, got {:?}",
+                tile_aura_inst.radii
+            );
+            let outline_count = rt
+                .elements()
+                .into_iter()
+                .filter(|e| e.key.as_deref() == Some("tile-outline"))
+                .count();
+            assert_eq!(
+                outline_count, 1,
+                "active split pane must suppress its outer tile-outline so no double border renders"
+            );
+            assert!(
+                rt.marks
+                    .iter()
+                    .any(|&m| matches!(m, crate::ui::fx::FOCUS_AURA | crate::ui::fx::COMPOSER_RIM)),
+                "explicit Focus border must light the focused composer"
+            );
+        }
+
+        rt.state.cfg.appearance.split_focus_border = false;
+        rt.invalidate();
+        rt.settle_all();
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            !rt.marks.contains(&crate::ui::fx::TILE_AURA),
+            "turning off Split pane inner border must suppress TILE_AURA independently"
+        );
+        let outline_count_when_off = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref() == Some("tile-outline"))
+            .count();
+        assert_eq!(
+            outline_count_when_off, 2,
+            "turning off Split pane inner border restores the standard 1pt pane outline"
+        );
+        if crate::ui::fx::fx_enabled() {
+            assert!(
+                rt.marks
+                    .iter()
+                    .any(|&m| matches!(m, crate::ui::fx::FOCUS_AURA | crate::ui::fx::COMPOSER_RIM)),
+                "turning off Split pane inner border must preserve composer Focus border"
+            );
+        }
+
+        let mut drafts: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref() == Some("draft"))
+            .collect();
+        drafts.sort_by(|a, b| a.rect[0].total_cmp(&b.rect[0]));
+        let parked_rect = drafts[1].rect;
+        rt.pointer_down(parked_rect[0] + 18.0, parked_rect[1] + 16.0);
+        rt.pointer_up(parked_rect[0] + 18.0, parked_rect[1] + 16.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.focus, 1);
+        assert!(rt.state.draft.focused);
+        rt.paste("pasted-ok");
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.draft.text.contains("pasted-ok"),
+            "clicking parked split-pane composer must immediately accept clipboard paste, got {:?}",
+            rt.state.draft.text
         );
     }
 }

@@ -19,7 +19,11 @@ export default function (pi) {
   let bridgeReady = true;
   if (url && token) {
     try {
-      pi.registerMcpServer("muqun", { url, headers: { Authorization: `Bearer ${token}` } });
+      pi.registerMcpServer("muqun", {
+        url,
+        headers: { Authorization: `Bearer ${token}` },
+        exposure: "direct",
+      });
     } catch {
       // Keep the approval handler installed even when registration fails.
       bridgeReady = false;

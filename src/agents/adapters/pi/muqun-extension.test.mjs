@@ -12,7 +12,16 @@ test("MCP registration failure preserves a closed tool gate", async () => {
     process.env.MUQUN_MCP_URL = "http://127.0.0.1/isolated";
     process.env.MUQUN_MCP_TOKEN = "isolated-token";
     let handler;
-    extension({ registerMcpServer() { throw new Error("private registration failure"); }, on(name, fn) { if (name === "tool_call") handler = fn; } });
+    let registered;
+    extension({
+      registerMcpServer(name, cfg) {
+        registered = { name, cfg };
+        throw new Error("private registration failure");
+      },
+      on(name, fn) { if (name === "tool_call") handler = fn; },
+    });
+    assert.equal(registered?.name, "muqun");
+    assert.equal(registered?.cfg?.exposure, "direct");
     assert.equal((await handler({ toolName: "write" }, { hasUI: true })).block, true);
   } finally {
     for (const [key, value] of Object.entries(original)) {

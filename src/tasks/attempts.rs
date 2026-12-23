@@ -1199,10 +1199,12 @@ impl TaskService {
     /// `task` has just ended (every terminal move passes here, after its
     /// commit). Its attempts ended before no longer keep anything open (a
     /// reopen starts afresh), and a start in flight fails. A failed or
-    /// cancelled run task's live attempt ends with it and its credential is
-    /// owed a revocation ([`Self::pay_revocations`]); a done one keeps its
-    /// attempt, so rework sent to it goes on in the same session with the
-    /// same credential, until its run ends ([`Self::end_run_attempts`]).
+    /// cancelled non-Lead run task's live attempt ends with it and its
+    /// credential is owed a revocation ([`Self::pay_revocations`]); a done
+    /// task—or a live run's Lead conversation whose single turn was
+    /// interrupted or errored—keeps its live attempt, so subsequent turns or
+    /// rework continue in the same session until the run itself ends
+    /// ([`Self::end_run_attempts`]) or a failover attempt replaces it.
     pub(super) async fn on_task_settled(&self, task: &Task) {
         let reason = match task.state {
             TaskState::Done => None,
@@ -1218,12 +1220,24 @@ impl TaskService {
         let settled = db
             .call(move |c| {
                 let tx = c.transaction()?;
-                let in_run: bool = tx.query_row(
-                    "SELECT run_id IS NOT NULL FROM tasks WHERE id = ?1",
-                    [&id],
-                    |row| row.get(0),
-                )?;
-                if in_run {
+                let run_id: Option<String> = tx
+                    .query_row("SELECT run_id FROM tasks WHERE id = ?1", [&id], |row| {
+                        row.get(0)
+                    })
+                    .optional()?
+                    .flatten();
+                if let Some(run_id) = run_id {
+                    let is_live_run_lead = crate::mcp::run_tokens::run_liveness(&tx, &run_id)
+                        == crate::mcp::run_tokens::Liveness::Live
+                        && (super::store_sqlite::lead_task_of_run(&tx, &run_id)?
+                            .is_some_and(|lead| lead.0 == id)
+                            || tx.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM run_session_credentials \
+                                   WHERE run_id = ?1 AND task_id = ?2 AND role = 'lead' \
+                                   AND agent_id != '')",
+                                params![run_id, id],
+                                |row| row.get::<_, bool>(0),
+                            )?);
                     tx.execute(
                         "UPDATE task_attempts SET end_requested = ?2 \
                          WHERE task_id = ?1 AND ended_ms IS NOT NULL AND end_requested IS NULL",
@@ -1235,7 +1249,7 @@ impl TaskService {
                            AND (asid IS NULL OR end_requested = ?5)",
                         params![id, now_ms() as i64, START_FAILED, REVOKE, STARTING],
                     )?;
-                    match reason {
+                    match reason.filter(|_| !is_live_run_lead) {
                         Some(reason) => {
                             tx.execute(
                                 "UPDATE task_attempts SET ended_ms = ?2, end_reason = ?3, \
@@ -1243,8 +1257,9 @@ impl TaskService {
                                 params![id, now_ms() as i64, reason, REVOKE],
                             )?;
                         }
-                        // Done: an end asked of its attempt is moot; rework
-                        // goes on in it.
+                        // Done (or a live run's Lead between turns): an end
+                        // asked of its attempt is moot; follow-up turns or
+                        // rework go on in it.
                         None => {
                             tx.execute(
                                 "UPDATE task_attempts SET end_requested = NULL \
@@ -1908,11 +1923,13 @@ impl TaskService {
                 )));
             }
         }
-        let initial_session_title = {
-            let trimmed = initial_title.trim();
-            (!trimmed.is_empty() && !untitled_placeholder(&asid.0, trimmed))
-                .then(|| trimmed.to_owned())
-        };
+        let initial_session_title = (!existing)
+            .then(|| {
+                let trimmed = initial_title.trim();
+                (!trimmed.is_empty() && !untitled_placeholder(&asid.0, trimmed))
+                    .then(|| trimmed.to_owned())
+            })
+            .flatten();
         state
             .agent_runtime
             .record_session_route(&asid.0, agent_id)

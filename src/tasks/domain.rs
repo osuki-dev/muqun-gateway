@@ -339,6 +339,9 @@ pub(crate) struct TaskEvent {
 pub(crate) struct TaskChange {
     /// A verified new turn on the same live binding; never a generic state move.
     pub reopen: bool,
+    /// Clear previous round's `summary`, `exit_code`, and `result_json`, and
+    /// advance `reopened_ms` when resuming a paused/waiting task.
+    pub clear_round: bool,
     pub reopen_count: Option<u64>,
     pub reopened_ms: Option<u64>,
     pub expected_seq: Option<u64>,

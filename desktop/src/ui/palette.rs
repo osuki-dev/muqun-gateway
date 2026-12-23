@@ -59,6 +59,7 @@ pub enum Act {
     Theme(String),
     ToggleScheme,
     Dictation,
+    WelcomeGuide,
     OpenUserConfig,
     ReloadUserConfig,
     /// A keymap command (`ui/keymap.rs`).
@@ -116,6 +117,7 @@ impl Act {
             Self::Theme(id) => format!("theme:{id}"),
             Self::ToggleScheme => "scheme".into(),
             Self::Dictation => "dictation".into(),
+            Self::WelcomeGuide => "welcome_guide".into(),
             Self::OpenUserConfig => "open_user_config".into(),
             Self::ReloadUserConfig => "reload_user_config".into(),
             Self::Key(action) => format!("key:{action:?}"),
@@ -374,6 +376,16 @@ pub fn entries(s: &UiState) -> Vec<Entry> {
         Act::ToggleScheme,
     ));
     out.push(Entry {
+        label: tr(language, "Welcome & quick-start guide"),
+        detail: tr(
+            language,
+            "Auto-detect coding agents, explore Desktop workflow, and pair Muqun App",
+        ),
+        hint: act.clone(),
+        act: Act::WelcomeGuide,
+        agent: None,
+    });
+    out.push(Entry {
         label: tr(language, "Open Config File"),
         detail: s.user_config_path.display().to_string(),
         hint: act.clone(),
@@ -582,6 +594,7 @@ impl UiState {
                 Scheme::Dark
             }),
             Act::Dictation => self.toggle_voice(),
+            Act::WelcomeGuide => self.open_welcome_guide(),
             Act::OpenUserConfig => self.open_user_config(),
             Act::ReloadUserConfig => self.reload_user_config(),
             Act::Key(action) => {

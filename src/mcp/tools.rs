@@ -251,6 +251,9 @@ fn task_error(error: TaskError) -> CallToolResult {
         TaskError::InvalidSummary => invalid("summary must be non-empty and at most 32 KiB"),
         TaskError::InvalidRequest(why) => invalid(&why),
         TaskError::ChildrenOpen(which) => fail("children_open", &which),
+        error @ TaskError::QueuedMessagesPending(_) => {
+            fail("queued_messages_pending", &error.to_string())
+        }
         error @ TaskError::BetweenAttempts => fail("between_attempts", &error.to_string()),
         TaskError::RunClosed => admission_refusal(admission::RUN_CLOSED),
         TaskError::NoTerminal => fail(
@@ -363,10 +366,17 @@ const TASK_SESSION_INSTRUCTIONS: &str = "Muqun Gateway on this computer. This se
 pub(crate) const CHILD_REMINDER: &str =
     "If this result finishes your own task, call tasks.complete with a one-line summary.";
 
+fn is_run_lead(session: &AssistantSession) -> bool {
+    matches!(
+        &session.binding,
+        super::tokens::TokenBinding::Run { role, .. } if role == "lead"
+    )
+}
+
 /// `answer` about `child` (a `tasks.read` or `tasks.wait`) with
 /// [`CHILD_REMINDER`] as `when_finished`, when the child has a result and was
-/// delegated by a task still open. The line typed into a parent's pane stays
-/// plain prose; the reminder rides on what the agent reads.
+/// delegated by a non-Lead task still open. The line typed into a parent's pane
+/// stays plain prose; the reminder rides on what the agent reads.
 pub(crate) async fn with_reminder(state: &AppState, mut answer: Value, child: &TaskId) -> Value {
     let Ok(Some(task)) = state.tasks.task(child).await else {
         return answer;
@@ -596,7 +606,7 @@ pub(crate) struct DelegateArgs {
     /// Optional name or id of a named Bot configured on this Gateway: fills agent_id, model, variant, machine, and reuses that Bot's single resident session when idle.
     #[serde(default)]
     pub bot: Option<String>,
-    /// Absolute project directory on this computer (any existing one).
+    /// Absolute project directory on this computer (any existing one; when parallel Bots need isolated checkouts, create a git worktree yourself and pass its directory here).
     #[serde(default)]
     pub cwd: Option<String>,
     /// Agent to use, e.g. "claude", "codex", "opencode" or "grok", run as an agent session. An agent this computer cannot run as a session is refused (feature_unsupported). Default: the primary agent. On a linked computer (machine) only agents that give each session its own tool credential take the goal (claude, grok, antigravity, copilot, qoder, fx); default there: the first of those it has.
@@ -638,9 +648,15 @@ pub(crate) struct DelegateArgs {
     /// What "done" means for this work, for handover and review (at most 8 KiB).
     #[serde(default)]
     pub acceptance: Option<String>,
-    /// "auto" (default), "shared" (work in the project directory) or "worktree" (not available yet; refused).
+    /// "auto" (default), "shared" (work in the project directory) or "worktree" (not available yet; create a git worktree yourself and pass its directory via cwd).
     #[serde(default)]
     pub isolation: Option<IsolationArg>,
+    /// Optional cross-pool escalation control (default true, using all user-configured pools): set false only if this sub-task must wait/hold on the fast Bot pool rather than escalating to the Shepherd pool when every fast Bot is exhausted.
+    #[serde(default)]
+    pub allow_escalation: Option<bool>,
+    /// Optional caller-supplied idempotency key (1..=96 letters, digits, '-', '_', '.'): retrying a timed-out call with the same key returns the existing task instead of starting a second Bot.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 /// One string or a list of strings.
@@ -772,7 +788,7 @@ impl DelegateArgs {
         // Step 3 (parallel work) removes this guard.
         if !depends_on.is_empty() || isolation == Isolation::Worktree {
             return Err(invalid(
-                "depends_on and isolation \"worktree\" are not available yet; delegate without them",
+                "depends_on and isolation \"worktree\" are not available yet; delegate without them (for an isolated checkout, create a git worktree yourself and pass its directory via cwd)",
             ));
         }
         Ok(WorkSpec {
@@ -790,6 +806,7 @@ impl DelegateArgs {
             },
             acceptance,
             isolation,
+            allow_escalation: self.allow_escalation,
         })
     }
 
@@ -874,30 +891,53 @@ pub(crate) struct WaitArgs {
     pub timeout_s: Option<u64>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum What {
+    #[default]
     Summary,
+    /// Lightweight status-only view (~200 bytes): state, one-line summary, elapsed_ms, has_report, pending_queued_messages, and failover, without repeating full answer or file lists.
+    Status,
+    /// Full un-truncated final report (`answer`) and structured `WorkResult` (`result`), without echoing `goal`.
+    Result,
+    /// Archived Markdown report stored in Gateway DB (`tasks.complete(report | report_path)`), readable by `section` or line `offset`/`limit` and materialized to `local_cache_path` on the reader's computer.
+    Report,
+    /// Isolated touched-file manifest and per-file unified diff (`file`, `offset`, `limit`) for this specific task, extracted from the Bot session's timeline and declared `result.files`.
+    Changes,
     Timeline,
     /// The named commands this caller started with exec.run.
     Commands,
-    /// The orchestration run this session works in, summed up.
+    /// Compact dashboard of the orchestration run this session works in: sub-tasks (with supersede status, progress, elapsed time, token spend), live pool quota health, and Named Bots.
     Run,
+    /// Full workspace git status/diff handover summary of the orchestration run.
+    RunChanges,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 pub(crate) struct ReadArgs {
     /// A task_id you created. Leave it out to ask whether this session is
     /// working on a Muqun task, and which (its summary lists the computers
     /// the user named, `mentions`).
     #[serde(default)]
     pub task_id: Option<String>,
-    /// "summary": the task as it stands. "timeline": its recent agent items. "commands" (no task_id): the named long-running commands you started with exec.run, running ones first. "run" (no task_id): the orchestration run you work in, summed up: goal, requirements, who is doing what, verification.
+    /// "summary": the task as it stands (includes `idle_unconfirmed` when a turn ended without `tasks.complete`). "status": ultra-compact state/one-line summary without full answer or file lists. "result": full un-truncated final report and structured `WorkResult`. "timeline": its recent agent items. "commands" (no task_id): the named long-running commands you started with exec.run. "run" (no task_id): the orchestration run you work in, including current model pools.
     #[serde(default = "summary")]
     pub what: What,
     /// Reuse the cursor from the same task and what: timeline returns only newer items; summary returns unchanged:true until its content changes. Omit for a full read. Never reuse a summary cursor for timeline or vice versa.
     #[serde(default)]
     pub cursor: Option<u64>,
+    /// With what: "timeline" (1..=50 items) or what: "report" (1..=500 lines, default 200): maximum items/lines to return.
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// With what: "report": 0-based starting line number for paginated reading.
+    #[serde(default)]
+    pub offset: Option<u32>,
+    /// With what: "report": optional Markdown heading substring (e.g. "Findings") to read only that section.
+    #[serde(default)]
+    pub section: Option<String>,
+    /// With what: "changes": optional workspace-relative file path to read that file's unified diff (supports `offset`/`limit` lines). Omit to list all files touched by this task.
+    #[serde(default)]
+    pub file: Option<String>,
 }
 
 fn summary() -> What {
@@ -907,7 +947,14 @@ fn summary() -> What {
 impl ReadArgs {
     fn what(&self) -> ReadWhat {
         match self.what {
-            What::Summary | What::Commands | What::Run => ReadWhat::Summary,
+            What::Summary
+            | What::Status
+            | What::Result
+            | What::Report
+            | What::Changes
+            | What::Commands
+            | What::Run
+            | What::RunChanges => ReadWhat::Summary,
             What::Timeline => ReadWhat::Timeline,
         }
     }
@@ -946,6 +993,15 @@ pub(crate) struct CompleteArgs {
     /// 8 KiB). In an orchestration run it goes to the Lead first.
     #[serde(default)]
     pub question: Option<String>,
+    /// Optional detailed Markdown report (up to 256 KiB) archived in the Gateway
+    /// database so the Lead, reviewers, or follow-up Bots on any computer can
+    /// read sections on demand via `tasks.read(what: "report")`.
+    #[serde(default)]
+    pub report: Option<String>,
+    /// Optional path to a Markdown report file inside your workspace `cwd` or
+    /// your assigned `report_file` to archive into the Gateway database.
+    #[serde(default)]
+    pub report_path: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -960,7 +1016,9 @@ pub(crate) struct ResultArgs {
     /// What is still wrong or left to do.
     #[serde(default)]
     pub open_issues: Vec<String>,
-    /// Your verdict, when this task was a review.
+    /// Reviewer verdict ONLY when this task was delegated as a read-only review
+    /// (`purpose="review"` or gateway final review). Coding Bots should omit
+    /// this field and report via `summary` / `open_issues` instead.
     #[serde(default)]
     pub review: Option<ReviewArgs>,
 }
@@ -1099,7 +1157,7 @@ impl CompleteArgs {
     }
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 pub(crate) struct SendArgs {
     /// Target Bot task_id returned by tasks.delegate.
     pub task_id: String,
@@ -1111,6 +1169,9 @@ pub(crate) struct SendArgs {
     /// Optional barrier group key (<=128 chars) for wakeup coalescing when the target settles.
     #[serde(default)]
     pub barrier_group: Option<String>,
+    /// Optional caller-supplied idempotency key (1..=96 letters, digits, '-', '_', '.'): retrying a timed-out send with the same key returns the prior receipt without re-sending the message.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1378,11 +1439,16 @@ impl MuqunMcp {
         }
     }
 
-    /// `tasks.read(what: "run")`: the summary of the run the caller works in.
-    async fn read_run(&self) -> CallToolResult {
+    /// `tasks.read(what: "run" | "run_changes")`: compact run dashboard or full handover diff.
+    async fn read_run(&self, include_changes: bool) -> CallToolResult {
+        let what_arg = if include_changes {
+            "run_changes"
+        } else {
+            "run"
+        };
         let call = lineage::Call {
             tool: "tasks.read",
-            args: vec![("what", "run")],
+            args: vec![("what", what_arg)],
         };
         let state = &self.state;
         let run_caller = super::run_tokens::run_caller(state, &self.session, &call).await;
@@ -1407,11 +1473,24 @@ impl MuqunMcp {
                 "This session works in no orchestration run; what: \"run\" has nothing to show.",
             );
         };
-        match crate::orchestration::handoff::run_summary(state, standing.run_id()).await {
-            Ok(summary) => ok(json!({ "run_id": standing.run_id(), "summary": summary })),
+        if include_changes {
+            return match crate::orchestration::handoff::run_summary(state, standing.run_id()).await
+            {
+                Ok(summary) => ok(json!({ "run_id": standing.run_id(), "summary": summary })),
+                Err(error) => {
+                    tracing::warn!(run = standing.run_id(), "run summary failed: {error}");
+                    fail("internal", "The run summary could not be read.")
+                }
+            };
+        }
+        match admission::run_overview_json(state, standing.run_id()).await {
+            Ok(mut overview) => {
+                redact_json_strings(&mut overview);
+                ok(overview)
+            }
             Err(error) => {
-                tracing::warn!(run = standing.run_id(), "run summary failed: {error}");
-                fail("internal", "The run summary could not be read.")
+                tracing::warn!(run = standing.run_id(), "run overview failed: {error}");
+                fail("internal", "The run overview could not be read.")
             }
         }
     }
@@ -1897,6 +1976,36 @@ impl MuqunMcp {
             Ok(spec) => spec,
             Err(refused) => return Ok(refused),
         };
+        let idem_ref = match parse_idempotency_key(args.idempotency_key.as_deref()) {
+            Ok(Some(key)) => Some(format!("idem:{key}")),
+            Ok(None) => None,
+            Err(refused) => return Ok(refused),
+        };
+        if let Some(ref client_ref) = idem_ref {
+            if let Ok(Some(existing)) = self
+                .state
+                .tasks
+                .find_idempotent_delegation(&self.by(), client_ref)
+                .await
+            {
+                let mut body = json!(existing);
+                compact_mcp_goal(&mut body);
+                body["deduplicated"] = json!(true);
+                return Ok(ok(body));
+            }
+        }
+        let requested_agent = args
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let requested_model = args
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let goal = args.goal.clone();
         let named_bot = args
             .bot
@@ -1929,6 +2038,7 @@ impl MuqunMcp {
             Ok(request) => request,
             Err(refused) => return Ok(refused),
         };
+        request.client_ref = idem_ref;
         let mut call = lineage::Call {
             tool: "tasks.delegate",
             args: vec![("goal", &goal)],
@@ -1953,6 +2063,21 @@ impl MuqunMcp {
         };
         let run_caller = super::run_tokens::run_caller(&self.state, &self.session, &call).await;
         let parent_task_id = by.parent.as_ref().map(|t| t.0.clone());
+        if let Some(ref caller_asid) = caller_parent_asid {
+            if let Err(why) = self
+                .state
+                .tasks
+                .check_session_notice_chain(
+                    caller_asid,
+                    None,
+                    &[],
+                    crate::tasks::service::MAX_LOCAL_DELEGATION_DEPTH,
+                )
+                .await
+            {
+                return Ok(fail("delegation_loop", why));
+            }
+        }
         let (view, run_id) = if let Some(bot_query) = named_bot {
             let run_id = match admission::admit_named_bot(
                 &self.state,
@@ -1978,6 +2103,21 @@ impl MuqunMcp {
                     Ok(prepared) => prepared,
                     Err(msg) => return Ok(invalid(&msg)),
                 };
+            if let Some(ref caller_asid) = caller_parent_asid {
+                if let Err(why) = self
+                    .state
+                    .tasks
+                    .check_session_notice_chain(
+                        caller_asid,
+                        existing_asid.as_deref(),
+                        &bot.backing_asids,
+                        crate::tasks::service::MAX_LOCAL_DELEGATION_DEPTH,
+                    )
+                    .await
+                {
+                    return Ok(fail("delegation_loop", why));
+                }
+            }
             request.agent_id = Some(bot.spec.agent.clone());
             request.model = bot.spec.model.clone();
             request.variant = bot.spec.variant.clone();
@@ -1998,8 +2138,21 @@ impl MuqunMcp {
                 .is_some()
                 .then(|| spec.clone())
                 .filter(|spec| *spec != WorkSpec::default());
+            let request_cwd = request.cwd.clone();
+            let local_bot = crate::fleet::manifest::is_self(
+                bot.spec.machine.as_deref(),
+                &self.state.config.server_id,
+                &self.state.config.label,
+                &self.state.peers.selectors(),
+            );
             let agent = request.agent_id.clone();
             let seat = bot_seat(run_id.as_deref());
+            if let Some(ref asid) = existing_asid {
+                self.state
+                    .tasks
+                    .settle_prior_idle_tasks_for_new_caller(&self.state, asid, caller.as_ref())
+                    .await;
+            }
             match self
                 .state
                 .tasks
@@ -2025,6 +2178,32 @@ impl MuqunMcp {
                             bot.rev,
                         )
                         .await;
+                    } else if existing_asid.is_none() && local_bot {
+                        if let crate::tasks::domain::TaskBinding::AgentSession {
+                            ref agent_id,
+                            ref asid,
+                        } = view.binding
+                        {
+                            if let Ok(Some(updated)) =
+                                crate::orchestration::bots::store::record_bot_session(
+                                    &self.state.db,
+                                    &bot.id,
+                                    agent_id,
+                                    asid,
+                                    request_cwd.as_deref().unwrap_or(""),
+                                    if extra_role.is_some() { bot.rev } else { 0 },
+                                )
+                                .await
+                            {
+                                let _ = self.state.orchestration_events.send(
+                                    crate::orchestration::events::OrchestrationEvent::Bots(
+                                        crate::orchestration::bots::BotsChange::Upsert(Box::new(
+                                            updated,
+                                        )),
+                                    ),
+                                );
+                            }
+                        }
                     }
                     (view, run_id)
                 }
@@ -2045,6 +2224,26 @@ impl MuqunMcp {
                     "reuse_task_id must refer to an agent session sub-task",
                 ));
             };
+            if let Some(ref caller_asid) = caller_parent_asid {
+                if let Err(why) = self
+                    .state
+                    .tasks
+                    .check_session_notice_chain(
+                        caller_asid,
+                        Some(&asid),
+                        &[],
+                        crate::tasks::service::MAX_LOCAL_DELEGATION_DEPTH,
+                    )
+                    .await
+                {
+                    return Ok(fail("delegation_loop", why));
+                }
+            }
+            if let Err(msg) =
+                wait_for_reusable_session_idle(&self.state, &agent_id, &asid, &prev.id.0).await
+            {
+                return Ok(invalid(&msg));
+            }
             // What the warm session runs unless this request names another
             // model: the pool rule judges that, not only what was asked.
             let running = match self.state.agent_runtime.manager_for_agent(&agent_id).await {
@@ -2131,6 +2330,24 @@ impl MuqunMcp {
                          Nothing was started."
                     )));
                 }
+                Err(admission::Refusal::Pool(admission::PoolRefusal {
+                    reason: admission::PoolReason::Agent,
+                    text,
+                })) => {
+                    match admission::admit_same_run_warm_reuse(
+                        &self.state,
+                        run_caller.as_ref(),
+                        caller_parent_asid.as_deref(),
+                        parent_task_id.as_deref(),
+                        &prev.id,
+                        request.agent_id.as_deref().unwrap_or(""),
+                    )
+                    .await
+                    {
+                        Some(same_run) => Some(same_run),
+                        None => return Ok(admission_refusal(&text)),
+                    }
+                }
                 Err(refusal) => return Ok(admission_refusal(&refusal.into_text())),
             };
             // Admission may canonicalize the provider to the current pool.
@@ -2169,7 +2386,20 @@ impl MuqunMcp {
                 )
                 .await
             {
-                Ok(view) => (view, run_id),
+                Ok(view) => {
+                    if let Some(ref rid) = run_id {
+                        let _ = crate::orchestration::kernel::submit(
+                            &self.state,
+                            rid,
+                            crate::orchestration::kernel::types::Input::SkipItem {
+                                task_id: prev.id.0.clone(),
+                            },
+                            None,
+                        )
+                        .await;
+                    }
+                    (view, run_id)
+                }
                 Err(error) => return Ok(delegate_error(agent.as_deref(), error)),
             }
         } else {
@@ -2275,6 +2505,55 @@ impl MuqunMcp {
             self.state.tasks.waits_on(&parent, &child).await;
         }
         let mut body = json!(view);
+        compact_mcp_goal(&mut body);
+        let eff_agent = match &view.binding {
+            TaskBinding::AgentSession { agent_id, .. } => Some(agent_id.as_str()),
+            TaskBinding::Peer { agent_id, .. } => agent_id.as_deref(),
+            _ => None,
+        };
+        if let Some(eff_agent) = eff_agent {
+            body["effective_agent"] = json!(eff_agent);
+            if requested_agent
+                .as_deref()
+                .is_some_and(|req| !req.eq_ignore_ascii_case(eff_agent))
+            {
+                body["routed_differently"] = json!(true);
+            }
+        }
+        if let Some(ref eff_model) = view.model {
+            body["effective_model"] = json!(eff_model);
+            if requested_model
+                .as_deref()
+                .is_some_and(|req| !req.eq_ignore_ascii_case(eff_model))
+            {
+                body["routed_differently"] = json!(true);
+            }
+        }
+        if let Some(ref declared_scope) = spec.scope {
+            let parent_ref = view.parent_task_id.as_deref().map(|p| TaskId(p.to_owned()));
+            let task_cwd = self
+                .state
+                .tasks
+                .task(&id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|t| t.cwd);
+            let warnings = self
+                .state
+                .tasks
+                .overlapping_scope_warnings(
+                    &id,
+                    run_id.as_deref(),
+                    parent_ref.as_ref(),
+                    task_cwd.as_deref(),
+                    declared_scope,
+                )
+                .await;
+            if !warnings.is_empty() {
+                body["scope_warnings"] = json!(warnings);
+            }
+        }
         if let Some(ref p_asid) = caller_parent_asid {
             body["parent_asid"] = json!(p_asid);
         }
@@ -2301,7 +2580,7 @@ impl MuqunMcp {
 
     #[tool(
         name = "tasks.send",
-        description = "Send a message to a delegated Bot session by task_id (mid-turn update, or follow-up to resume its warm session). Success means accepted by the session adapter, possibly queued; it does not confirm the Bot has read or acted on it. Works across local and linked computers.",
+        description = "Send a message to a delegated Bot session by task_id (mid-turn update, answer to a waiting task, or follow-up to resume an idle_unconfirmed/done warm session). Returns delivery_state (\"steered_active_turn\", \"queued_after_turn\", or \"started_new_turn\"); starting a new turn clears the previous round's summary and result. Works across local and linked computers.",
         annotations(
             title = "Send to task",
             read_only_hint = false,
@@ -2317,6 +2596,21 @@ impl MuqunMcp {
         let tid = args.task_id.trim();
         if tid.is_empty() {
             return Ok(invalid("task_id must not be empty"));
+        }
+        let idem_key = match parse_idempotency_key(args.idempotency_key.as_deref()) {
+            Ok(key) => key,
+            Err(refused) => return Ok(refused),
+        };
+        if let Some(ref key) = idem_key {
+            if let Some((cached_view, cached_delivery)) =
+                self.state.tasks.find_send_receipt(&self.by(), tid, key)
+            {
+                let mut body = json!(cached_view);
+                compact_mcp_goal(&mut body);
+                body["delivery_state"] = json!(cached_delivery);
+                body["deduplicated"] = json!(true);
+                return Ok(ok(body));
+            }
         }
         let barrier_group = match args.barrier_group.as_deref() {
             Some(raw) => {
@@ -2336,10 +2630,10 @@ impl MuqunMcp {
         };
         let caller = lineage::caller_session(&self.state, &self.session, &call).await;
         let id = TaskId(tid.to_owned());
-        let view = match self
+        let (view, delivery_state) = match self
             .state
             .tasks
-            .send_to_task(
+            .send_to_task_with_delivery(
                 &self.state,
                 &self.by(),
                 self.scope == super::run_tokens::ToolScope::All,
@@ -2349,9 +2643,17 @@ impl MuqunMcp {
             )
             .await
         {
-            Ok(view) => view,
+            Ok(res) => res,
             Err(error) => return Ok(task_error(error)),
         };
+        if let Some(key) = idem_key {
+            self.state.tasks.remember_send_receipt(
+                self.by(),
+                tid.to_owned(),
+                key,
+                (view.clone(), delivery_state),
+            );
+        }
         if let Some(caller) = caller {
             self.state
                 .tasks
@@ -2359,6 +2661,8 @@ impl MuqunMcp {
                 .await;
         }
         let mut body = json!(view);
+        compact_mcp_goal(&mut body);
+        body["delivery_state"] = json!(delivery_state);
         if let Some(group) = barrier_group {
             body["barrier_group"] = json!(group);
         }
@@ -2488,6 +2792,18 @@ impl MuqunMcp {
                         if let Some(answer) = waited.answer {
                             entry["answer"] = json!(answer);
                         }
+                        if settled {
+                            if let Ok(Some(work_result)) = self
+                                .state
+                                .tasks
+                                .result_of(&TaskId(waited.task.task_id.clone()))
+                                .await
+                            {
+                                let mut res_json = json!(work_result);
+                                redact_json_strings(&mut res_json);
+                                entry["result"] = res_json;
+                            }
+                        }
                         if let Some(tail) = waited.stdout_tail {
                             entry["stdout_tail"] = json!(tail);
                         }
@@ -2552,10 +2868,24 @@ impl MuqunMcp {
             Ok(mut waited) => {
                 let key_errors = sanitize_waited(&mut waited);
                 let mut payload = json!(waited);
+                if let Some(task_obj) = payload.get_mut("task") {
+                    compact_mcp_goal(task_obj);
+                }
+                if let Ok(Some(work_result)) = self.state.tasks.result_of(&id).await {
+                    let mut res_json = json!(work_result);
+                    redact_json_strings(&mut res_json);
+                    payload["result"] = res_json;
+                }
                 if !key_errors.is_empty() {
                     payload["key_errors"] = json!(key_errors);
                 }
-                ok(with_reminder(&self.state, payload, &id).await)
+                let mut payload = with_reminder(&self.state, payload, &id).await;
+                if is_run_lead(&self.session) {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.remove("when_finished");
+                    }
+                }
+                ok(payload)
             }
             Err(error) => task_error(error),
         })
@@ -2563,7 +2893,7 @@ impl MuqunMcp {
 
     #[tool(
         name = "tasks.read",
-        description = "Read a task's summary or timeline. Reuse its cursor on later reads to avoid repeating unchanged content. For several tasks use one tasks.wait(task_ids: [...]) first; read details only when needed, not each task repeatedly. Omit task_id to check your own active task; what: \"commands\" lists your named exec.run commands.",
+        description = "Read a task's summary, full result (what: \"result\"), isolated touched files and per-file diff (what: \"changes\", optional file/offset/limit), archived report (what: \"report\", optional section/offset/limit), or timeline (supports limit: N for tail items). Note: state \"idle_unconfirmed\" means the Bot's turn ended without calling tasks.complete. Reuse cursor on later reads to avoid repeating unchanged content. Omit task_id to check your own active task; what: \"commands\" lists named exec.run commands; what: \"run\" summarizes your orchestration run, auto_review gate, and current model pools.",
         annotations(title = "Read task", read_only_hint = true, open_world_hint = false)
     )]
     async fn tasks_read(
@@ -2571,6 +2901,7 @@ impl MuqunMcp {
         Parameters(args): Parameters<ReadArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let (state, what) = (&self.state, args.what());
+        let timeline_limit = args.limit.map(|n| n.clamp(1, 50) as usize);
         if matches!(args.what, What::Commands) {
             return Ok(match state.tasks.named_commands(&self.by(), None).await {
                 Ok(found) => {
@@ -2598,8 +2929,8 @@ impl MuqunMcp {
                 Err(error) => task_error(TaskError::from(error)),
             });
         }
-        if matches!(args.what, What::Run) {
-            return Ok(self.read_run().await);
+        if matches!(args.what, What::Run | What::RunChanges) {
+            return Ok(self.read_run(matches!(args.what, What::RunChanges)).await);
         }
         let Some(task_id) = args.task_id.clone() else {
             let call = lineage::Call {
@@ -2609,20 +2940,257 @@ impl MuqunMcp {
             let own = lineage::own_task(state, &self.session, &call, None).await;
             return Ok(match own {
                 Some(id) => match state.tasks.own_view(&id).await {
-                    Ok(task) => CallToolResult::structured(json!({
-                        "your_task": task,
-                        "when_finished": "call tasks.complete with a one-line summary \
-                                          (outcome blocked and the reason if you need the user)",
-                    })),
+                    Ok(task) => {
+                        let mut payload = if is_run_lead(&self.session) {
+                            json!({
+                                "your_task": task,
+                                "when_finished": "reply directly in chat once all delegated sub-tasks have settled; \
+                                                  Shepherd runs final verification and review automatically",
+                            })
+                        } else {
+                            json!({
+                                "your_task": task,
+                                "when_finished": "call tasks.complete with a one-line summary \
+                                                  (outcome blocked and the reason if you need the user); \
+                                                  pass report or write to report_file for long findings",
+                            })
+                        };
+                        if let Some(report_file) = crate::tasks::service::staging_report_path(&id) {
+                            payload["report_file"] = json!(report_file.to_string_lossy());
+                        }
+                        CallToolResult::structured(payload)
+                    }
                     Err(error) => task_error(error),
                 },
                 None => CallToolResult::structured(json!({ "your_task": null, "note": NO_TASK })),
             });
         };
         let id = TaskId(task_id);
+        if matches!(args.what, What::Changes) {
+            if let Ok(observed) = state.tasks.owned(&self.by(), &id).await {
+                let extracted = crate::tasks::service::extract_task_changes(state, &observed).await;
+                if let Some(requested_file) = args
+                    .file
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let cwd = observed.cwd.as_deref().unwrap_or("");
+                    let norm = crate::orchestration::normalize_changed_path(cwd, requested_file);
+                    let entry = extracted
+                        .touched_files
+                        .iter()
+                        .find(|f| f.path == norm || f.path == requested_file);
+                    let (diff_source, raw_diff) = crate::tasks::service::read_task_file_diff(
+                        observed.cwd.as_deref(),
+                        entry,
+                        &norm,
+                    )
+                    .await;
+                    let (clean_diff, _) = super::reducer::redact_secrets(&raw_diff);
+                    let all_lines: Vec<&str> = clean_diff.lines().collect();
+                    let total_lines = all_lines.len();
+                    let start = (args.offset.unwrap_or(0) as usize).min(total_lines);
+                    let max_lines = args.limit.unwrap_or(200).clamp(1, 500) as usize;
+                    let end = (start + max_lines).min(total_lines);
+                    let mut out = json!({
+                        "task_id": id.0,
+                        "state": observed.state,
+                        "file": norm,
+                        "in_task_manifest": entry.is_some(),
+                        "diff_source": diff_source,
+                        "total_lines": total_lines,
+                        "offset": start,
+                        "returned_lines": end.saturating_sub(start),
+                        "truncated": end < total_lines,
+                        "content": all_lines[start..end].join("\n"),
+                    });
+                    if end < total_lines {
+                        out["next_offset"] = json!(end);
+                    }
+                    return Ok(CallToolResult::structured(out));
+                }
+                return Ok(CallToolResult::structured(json!({
+                    "task_id": id.0,
+                    "state": observed.state,
+                    "cwd": observed.cwd,
+                    "total_files": extracted.touched_files.len(),
+                    "unreported_files": extracted.unreported_files,
+                    "touched_files": extracted.touched_files,
+                    "note": "Pass file: \"<path>\" (with optional offset/limit) to read that file's unified diff without loading unrelated workspace changes.",
+                })));
+            }
+        }
+        if matches!(args.what, What::Status) {
+            if let Ok(observed) = state.tasks.owned(&self.by(), &id).await {
+                if crate::tasks::domain::REPORTED_STATES.contains(&observed.state) {
+                    if let Some(target) = state.tasks.notice_of(&id).await {
+                        let call = lineage::Call {
+                            tool: "tasks.read",
+                            args: vec![("what", "status"), ("task_id", &id.0)],
+                        };
+                        if lineage::caller_session(state, &self.session, &call)
+                            .await
+                            .as_ref()
+                            == Some(&target)
+                        {
+                            state.tasks.told_task(&observed).await;
+                        }
+                    }
+                }
+                let start_ms = observed.reopened_ms.unwrap_or(observed.created_ms);
+                let end_ms = if crate::tasks::service::OPEN_STATES.contains(&observed.state) {
+                    crate::tasks::domain::now_ms()
+                } else {
+                    observed.updated_ms
+                };
+                let mut out = json!({
+                    "task_id": observed.id.0,
+                    "state": observed.state,
+                    "summary": observed.summary,
+                    "has_report": state.tasks.has_report(&id).await,
+                    "elapsed_ms": end_ms.saturating_sub(start_ms),
+                });
+                if let crate::tasks::domain::TaskBinding::AgentSession {
+                    ref agent_id,
+                    ref asid,
+                } = observed.binding
+                {
+                    out["agent_id"] = json!(agent_id);
+                    out["asid"] = json!(asid);
+                    let current = state
+                        .tasks
+                        .latest_task_id_for_session(asid)
+                        .await
+                        .is_none_or(|latest| latest == observed.id);
+                    out["current_for_session"] = json!(current);
+                }
+                let queued = state.tasks.pending_queued_sends(&id);
+                if queued > 0 {
+                    out["pending_queued_messages"] = json!(queued);
+                }
+                if let Some(failover) = state.tasks.task_failover_json(&id).await {
+                    out["failover"] = failover;
+                }
+                redact_json_strings(&mut out);
+                return Ok(CallToolResult::structured(out));
+            }
+        }
+        if matches!(args.what, What::Report) {
+            if let Ok(observed) = state.tasks.owned(&self.by(), &id).await {
+                if matches!(
+                    observed.state,
+                    crate::tasks::domain::TaskState::Failed
+                        | crate::tasks::domain::TaskState::IdleUnconfirmed
+                ) {
+                    state
+                        .tasks
+                        .ensure_interrupted_handoff_report(state, &observed)
+                        .await;
+                }
+                let archived = state.tasks.report_of(&id).await;
+                let has_report = archived.is_some();
+                let raw_text = match archived {
+                    Some((text, _)) => text,
+                    None => crate::tasks::notices::task_report_body(state, &observed)
+                        .await
+                        .unwrap_or_default(),
+                };
+                let (clean_report, _) = super::reducer::redact_secrets(&raw_text);
+                let cache_path = (!clean_report.is_empty())
+                    .then(|| crate::tasks::service::materialize_report_cache(&id, &clean_report))
+                    .flatten()
+                    .map(|p| p.to_string_lossy().into_owned());
+                let out = slice_markdown_report(
+                    &id.0,
+                    observed.state,
+                    has_report,
+                    cache_path,
+                    &clean_report,
+                    args.section.as_deref(),
+                    args.offset,
+                    args.limit,
+                );
+                return Ok(CallToolResult::structured(out));
+            }
+        }
+        if matches!(args.what, What::Result) {
+            if let Ok(observed) = state.tasks.owned(&self.by(), &id).await {
+                if crate::tasks::domain::REPORTED_STATES.contains(&observed.state) {
+                    if let Some(target) = state.tasks.notice_of(&id).await {
+                        let call = lineage::Call {
+                            tool: "tasks.read",
+                            args: vec![("what", "result"), ("task_id", &id.0)],
+                        };
+                        if lineage::caller_session(state, &self.session, &call)
+                            .await
+                            .as_ref()
+                            == Some(&target)
+                        {
+                            state.tasks.told_task(&observed).await;
+                        }
+                    }
+                }
+                let answer = crate::tasks::notices::task_report_body(state, &observed).await;
+                let work_result = state.tasks.result_of(&id).await.ok().flatten();
+                let is_review_task =
+                    state
+                        .tasks
+                        .spec_of(&id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|s| {
+                            s.purpose == crate::orchestration::kernel::types::WorkPurpose::Review
+                        });
+                let start_ms = observed.reopened_ms.unwrap_or(observed.created_ms);
+                let end_ms = if crate::tasks::service::OPEN_STATES.contains(&observed.state) {
+                    crate::tasks::domain::now_ms()
+                } else {
+                    observed.updated_ms
+                };
+                let mut out = json!({
+                    "task_id": observed.id.0,
+                    "state": observed.state,
+                    "summary": observed.summary,
+                    "answer": answer,
+                    "result": work_result,
+                    "has_report": state.tasks.has_report(&id).await,
+                    "elapsed_ms": end_ms.saturating_sub(start_ms),
+                    "truncated": false,
+                });
+                if work_result.as_ref().is_some_and(|res| res.review.is_some()) {
+                    out["review_source"] = json!(if is_review_task {
+                        "independent_review_task"
+                    } else {
+                        "author_self_report"
+                    });
+                }
+                if let Some(usage) =
+                    crate::tasks::service::session_usage_json(state, &observed.binding).await
+                {
+                    out["usage"] = usage;
+                }
+                let queued = state.tasks.pending_queued_sends(&id);
+                if queued > 0 {
+                    out["pending_queued_messages"] = json!(queued);
+                }
+                if let Some(failover) = state.tasks.task_failover_json(&id).await {
+                    out["failover"] = failover;
+                }
+                redact_json_strings(&mut out);
+                let mut out = with_reminder(state, out, &id).await;
+                if is_run_lead(&self.session) {
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.remove("when_finished");
+                    }
+                }
+                return Ok(CallToolResult::structured(out));
+            }
+        }
         match state
             .tasks
-            .read_observed(state, &self.by(), &id, what, args.cursor)
+            .read_observed_with_limit(state, &self.by(), &id, what, args.cursor, timeline_limit)
             .await
         {
             Err(TaskError::NotYours) => {}
@@ -2646,14 +3214,30 @@ impl MuqunMcp {
                         }
                     }
                 }
+                if matches!(args.what, What::Summary) {
+                    compact_mcp_goal(&mut read);
+                }
                 redact_json_strings(&mut read);
-                return Ok(ok(with_reminder(state, read, &id).await));
+                let mut out = with_reminder(state, read, &id).await;
+                if is_run_lead(&self.session) {
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.remove("when_finished");
+                    }
+                }
+                return Ok(ok(out));
             }
             Err(error) => return reply(Err::<Value, _>(error)),
         }
         // Not one it created: the task this session works on, if it is that.
         let what_text = match args.what {
-            What::Summary | What::Commands | What::Run => "summary",
+            What::Summary
+            | What::Status
+            | What::Result
+            | What::Report
+            | What::Changes
+            | What::Commands
+            | What::Run
+            | What::RunChanges => "summary",
             What::Timeline => "timeline",
         };
         let call = lineage::Call {
@@ -2661,7 +3245,11 @@ impl MuqunMcp {
             args: vec![("what", what_text), ("task_id", &id.0)],
         };
         match lineage::own_task(state, &self.session, &call, Some(&id)).await {
-            Some(own) => match state.tasks.read_own(state, &own, what, args.cursor).await {
+            Some(own) => match state
+                .tasks
+                .read_own_with_limit(state, &own, what, args.cursor, timeline_limit)
+                .await
+            {
                 Ok(mut val) => {
                     redact_json_strings(&mut val);
                     Ok(ok(val))
@@ -2711,6 +3299,28 @@ impl MuqunMcp {
                  Do not retry, print a completion marker, read credentials, or call guessed HTTP endpoints.",
             ));
         };
+        let report_body = match resolve_completion_report(
+            &self.state,
+            &id,
+            args.report.take(),
+            args.report_path.take(),
+        )
+        .await
+        {
+            Ok(text) => text,
+            Err(refused) => return Ok(refused),
+        };
+        if let Some(ref body) = report_body {
+            if let Err(err) = self.state.tasks.save_report(&id, body).await {
+                return Ok(task_error(err));
+            }
+        } else {
+            self.state.tasks.ingest_staged_report_if_present(&id).await;
+        }
+        self.state
+            .tasks
+            .refresh_queued_sends_before_complete(&self.state, &id)
+            .await;
         reply(
             self.state
                 .tasks
@@ -2912,6 +3522,221 @@ impl MuqunMcp {
             )),
             Err(super::hub::HubCallError::UpstreamFailed(msg)) => {
                 Ok(fail("upstream_failed", &msg))
+            }
+        }
+    }
+}
+
+fn parse_idempotency_key(raw: Option<&str>) -> Result<Option<String>, CallToolResult> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 96
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(invalid(
+            "idempotency_key must be 1..=96 ASCII letters, digits, '-', '_' or '.'",
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+const COMPACT_GOAL_CHARS: usize = 240;
+
+async fn resolve_completion_report(
+    state: &AppState,
+    task_id: &TaskId,
+    inline_report: Option<String>,
+    report_path: Option<String>,
+) -> Result<Option<String>, CallToolResult> {
+    const MAX_REPORT_BYTES: usize = 256 * 1024;
+    if let Some(inline) = inline_report {
+        let trimmed = inline.trim();
+        if trimmed.len() > MAX_REPORT_BYTES {
+            return Err(invalid("report must be at most 256 KiB"));
+        }
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed.to_owned()));
+        }
+    }
+    let Some(raw_path) = report_path
+        .map(|p| p.trim().to_owned())
+        .filter(|p| !p.is_empty())
+    else {
+        return Ok(None);
+    };
+    let canonical = std::fs::canonicalize(&raw_path)
+        .map_err(|_| invalid("report_path does not exist or could not be read"))?;
+    let meta = std::fs::symlink_metadata(&canonical)
+        .map_err(|_| invalid("report_path metadata could not be read"))?;
+    if !meta.is_file() || meta.len() > MAX_REPORT_BYTES as u64 {
+        return Err(invalid(
+            "report_path must be a regular file of at most 256 KiB",
+        ));
+    }
+    let allowed_staging = crate::tasks::service::task_reports_root()
+        .ok()
+        .and_then(|d| std::fs::canonicalize(d).ok());
+    let allowed_cwd = state
+        .tasks
+        .task(task_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|t| t.cwd)
+        .and_then(|cwd| std::fs::canonicalize(cwd).ok());
+    let permitted = allowed_staging
+        .as_ref()
+        .is_some_and(|root| canonical.starts_with(root))
+        || allowed_cwd
+            .as_ref()
+            .is_some_and(|root| canonical.starts_with(root));
+    if !permitted {
+        return Err(invalid(
+            "report_path must reside inside your assigned report_file directory or your task's workspace cwd",
+        ));
+    }
+    let text = std::fs::read_to_string(&canonical)
+        .map_err(|_| invalid("report_path must contain valid UTF-8 Markdown text"))?;
+    let trimmed = text.trim();
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn slice_markdown_report(
+    task_id: &str,
+    state: crate::tasks::domain::TaskState,
+    has_report: bool,
+    local_cache_path: Option<String>,
+    full: &str,
+    section: Option<&str>,
+    offset: Option<u32>,
+    limit: Option<u32>,
+) -> Value {
+    let all_lines: Vec<&str> = full.lines().collect();
+    let headings: Vec<String> = all_lines
+        .iter()
+        .copied()
+        .filter(|line| line.trim_start().starts_with('#'))
+        .take(64)
+        .map(str::to_owned)
+        .collect();
+    let total_lines = all_lines.len();
+    let total_chars = full.chars().count();
+
+    let (start_idx, slice_lines): (usize, &[&str]) =
+        if let Some(query) = section.map(str::trim).filter(|s| !s.is_empty()) {
+            let q_lower = query.to_lowercase();
+            if let Some(sec_start) = all_lines.iter().position(|line| {
+                let trimmed = line.trim_start();
+                trimmed.starts_with('#') && trimmed.to_lowercase().contains(&q_lower)
+            }) {
+                let level = all_lines[sec_start]
+                    .trim_start()
+                    .chars()
+                    .take_while(|&c| c == '#')
+                    .count();
+                let sec_end = all_lines[sec_start + 1..]
+                    .iter()
+                    .position(|line| {
+                        let trimmed = line.trim_start();
+                        let h = trimmed.chars().take_while(|&c| c == '#').count();
+                        h > 0 && h <= level && trimmed.chars().nth(h) == Some(' ')
+                    })
+                    .map_or(total_lines, |rel| sec_start + 1 + rel);
+                (sec_start, &all_lines[sec_start..sec_end])
+            } else {
+                (0, &[])
+            }
+        } else {
+            (0, &all_lines[..])
+        };
+
+    let rel_offset = (offset.unwrap_or(0) as usize).min(slice_lines.len());
+    let max_lines = limit.unwrap_or(200).clamp(1, 500) as usize;
+    let rel_end = (rel_offset + max_lines).min(slice_lines.len());
+    let window = &slice_lines[rel_offset..rel_end];
+    let truncated = rel_end < slice_lines.len();
+
+    json!({
+        "task_id": task_id,
+        "state": state,
+        "has_report": has_report,
+        "local_cache_path": local_cache_path,
+        "total_lines": total_lines,
+        "total_chars": total_chars,
+        "headings": headings,
+        "offset_line": start_idx + rel_offset,
+        "returned_lines": window.len(),
+        "truncated": truncated,
+        "content": window.join("\n"),
+    })
+}
+
+fn compact_mcp_goal(payload: &mut Value) {
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    let Some(goal) = obj.get("goal").and_then(Value::as_str) else {
+        return;
+    };
+    let total = goal.chars().count();
+    if total <= COMPACT_GOAL_CHARS {
+        return;
+    }
+    let head: String = goal.chars().take(COMPACT_GOAL_CHARS).collect();
+    let preview = format!("{}… [{total} chars total]", head.trim_end());
+    obj.insert("goal".into(), json!(preview));
+    obj.insert("goal_chars".into(), json!(total));
+}
+
+async fn wait_for_reusable_session_idle(
+    state: &AppState,
+    agent_id: &str,
+    asid: &str,
+    prev_task_id: &str,
+) -> Result<(), String> {
+    let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await else {
+        return Ok(());
+    };
+    let Ok(initial) = manager.sessions().get_session(asid).await else {
+        return Ok(());
+    };
+    if !crate::tasks::service::is_running(initial.status) {
+        return Ok(());
+    }
+    if let Some(open_id) = state.tasks.running_task_for_session(asid).await {
+        return Err(format!(
+            "Session is currently running open task {}; use tasks.send(task_id: \"{}\", message: ..., delivery: \"queue\") to queue follow-up instructions immediately, or wait for it to finish.",
+            open_id.0, open_id.0
+        ));
+    }
+    let mut events = state.agent_runtime.subscribe_events();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(info) = manager.sessions().get_session(asid).await {
+            if !crate::tasks::service::is_running(info.status) {
+                return Ok(());
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "Session is still finishing its previous turn after 20s; use tasks.send(task_id: \"{prev_task_id}\", message: ..., delivery: \"queue\") to queue follow-up work immediately, or retry once idle."
+            ));
+        }
+        let step_wait = Duration::from_millis(500).min(deadline - tokio::time::Instant::now());
+        if let Ok(Ok(crate::agents::domain::AgentDomainEvent::StatusChanged {
+            asid: ev_asid,
+            status,
+            ..
+        })) = tokio::time::timeout(step_wait, events.recv()).await
+        {
+            if ev_asid.0 == asid && !crate::tasks::service::is_running(status) {
+                return Ok(());
             }
         }
     }
@@ -3548,6 +4373,7 @@ mod tests {
             task_id: Some(run["task_id"].as_str().unwrap().into()),
             what: What::Timeline,
             cursor: None,
+            ..Default::default()
         };
         let (error, _, body) = answer(mcp.tasks_read(Parameters(args)).await);
         assert!(error);
@@ -3563,6 +4389,7 @@ mod tests {
             task_id: Some(id),
             what: What::Summary,
             cursor: None,
+            ..Default::default()
         };
         let (error, _, body) = answer(other.tasks_read(Parameters(args)).await);
         assert!(error);
@@ -3595,6 +4422,7 @@ mod tests {
                 task_id: Some(id.0.clone()),
                 what: What::Summary,
                 cursor,
+                ..Default::default()
             }))
         };
         let (_, _, first) = answer(read(None).await);
@@ -3643,6 +4471,7 @@ mod tests {
                         task_id: Some(id.0.clone()),
                         what: What::Summary,
                         cursor: None,
+                        ..Default::default()
                     }))
                     .await
                 } else {
@@ -3681,6 +4510,7 @@ mod tests {
             task_id: None,
             what: What::Summary,
             cursor: None,
+            ..Default::default()
         };
         let (error, _, body) = answer(mcp.tasks_read(Parameters(args)).await);
         assert!(!error, "{body}");
@@ -3987,6 +4817,7 @@ mod tests {
                 task_id: task_id.clone(),
                 what: What::Summary,
                 cursor: None,
+                ..Default::default()
             };
             let (error, _, body) = answer(mcp.tasks_read(Parameters(args)).await);
             match expected {
@@ -4023,6 +4854,7 @@ mod tests {
             task_id: Some(id),
             what: What::Timeline,
             cursor: None,
+            ..Default::default()
         };
         let (error, text, body) = answer(mcp.tasks_read(Parameters(args)).await);
         assert!(!error, "{body}");
@@ -4278,6 +5110,7 @@ mod tests {
                 message: "carry on".into(),
                 delivery: None,
                 barrier_group: None,
+                ..Default::default()
             }))
             .await,
         );
@@ -4589,6 +5422,7 @@ for line in sys.stdin:
                     task_id: None,
                     what: What::Commands,
                     cursor: None,
+                    ..Default::default()
                 }))
                 .await,
         );
@@ -4901,6 +5735,7 @@ for line in sys.stdin:
                     task_id: None,
                     what: What::Commands,
                     cursor: None,
+                    ..Default::default()
                 }))
                 .await,
         );
@@ -5384,6 +6219,7 @@ for line in sys.stdin:
                             message: "second".into(),
                             delivery: None,
                             barrier_group: None,
+                            ..Default::default()
                         }))
                         .await,
                     )
@@ -6515,6 +7351,451 @@ for line in sys.stdin:
                 .await
                 .unwrap()
                 .is_empty());
+        }
+
+        #[tokio::test]
+        async fn warm_reuse_survives_mid_run_pool_agent_switch() {
+            let state = test_state("admin", Vec::new());
+            let claude_bot = FakeAgent::new("claude").with_sessions(&[("claude_new", 1)]);
+            let opencode_bot = FakeAgent::new("opencode").with_sessions(&[(ASID, 1)]);
+            state
+                .agent_runtime
+                .attach_for_test(claude_bot.manager())
+                .await;
+            state
+                .agent_runtime
+                .attach_for_test(opencode_bot.manager())
+                .await;
+            let lead = pane_task(&state, "%7").await;
+            store_run(
+                &state,
+                Setup {
+                    lead_task: Some(&lead.0),
+                    lead_asid: None,
+                    agent_pool: vec![spec("claude")],
+                    shepherd_pool: Vec::new(),
+                    reviewer: None,
+                    phase: "coding",
+                    frozen: false,
+                },
+            )
+            .await;
+            let mcp = MuqunMcp::new(state.clone(), session("%7"));
+            let (error, _, first) = answer(
+                mcp.tasks_delegate(Parameters(goal("implement merged shipping")))
+                    .await,
+            );
+            assert!(!error, "{first}");
+            assert_eq!(first["effective_agent"], "claude");
+            let first_id = TaskId(first["task_id"].as_str().unwrap().into());
+            state
+                .tasks
+                .complete(&first_id, "initial implementation complete", Outcome::Done)
+                .await
+                .unwrap();
+
+            // Mid-run pool switch replaces `claude` with `opencode`!
+            crate::orchestration::settings::write(
+                &state.db,
+                crate::orchestration::settings::Patch {
+                    enabled: Some(true),
+                    agent_pool: Some(vec![spec("opencode")]),
+                    ..Default::default()
+                },
+                "owner",
+            )
+            .await
+            .unwrap();
+
+            // Continuing the existing warm `claude` Bot session for review rework MUST succeed!
+            let (error, _, rework) = answer(
+                mcp.tasks_delegate(Parameters(DelegateArgs {
+                    reuse_task_id: Some(first_id.0.clone()),
+                    ..goal("fix the 28 review findings in the same session")
+                }))
+                .await,
+            );
+            assert!(
+                !error,
+                "warm rework must be allowed after mid-run pool change: {rework}"
+            );
+            assert_eq!(rework["binding"]["asid"], "claude_new");
+            assert_eq!(rework["effective_agent"], "claude");
+        }
+
+        #[tokio::test]
+        async fn failed_429_session_stays_reusable_via_reuse_task_id() {
+            let state = test_state("admin", Vec::new());
+            let mut bot = FakeAgent::new("opencode").with_sessions(&[(ASID, 1)]);
+            bot.sessions[0].status = crate::agents::domain::AgentSessionStatus::Failed;
+            state.agent_runtime.attach_for_test(bot.manager()).await;
+            let mcp = MuqunMcp::new(state.clone(), session("%7"));
+            let (error, _, first) = answer(
+                mcp.tasks_delegate(Parameters(goal("implement aftersale")))
+                    .await,
+            );
+            assert!(!error, "{first}");
+            let first_id = first["task_id"].as_str().unwrap().to_owned();
+
+            let (error, _, resumed) = answer(
+                mcp.tasks_delegate(Parameters(DelegateArgs {
+                    reuse_task_id: Some(first_id.clone()),
+                    ..goal("continue aftersale after 429 cleared")
+                }))
+                .await,
+            );
+            assert!(
+                !error,
+                "failed session must remain reusable via reuse_task_id: {resumed}"
+            );
+            assert_ne!(resumed["task_id"].as_str().unwrap(), first_id);
+            assert_eq!(resumed["binding"]["asid"], ASID);
+        }
+
+        #[tokio::test]
+        async fn mcp_goal_compaction_idempotency_timeline_limit_result_and_scope_warnings() {
+            let state = test_state("admin", Vec::new());
+            let timeline: Vec<TimelineItem> = (1..=10)
+                .map(|seq| assistant_text(seq, format!("step-{seq}")))
+                .collect();
+            let bot = FakeAgent::new("opencode")
+                .with_sessions(&[("ses_a", 1), ("ses_b", 2)])
+                .with_timeline(timeline);
+            state.agent_runtime.attach_for_test(bot.manager()).await;
+            let lead = pane_task(&state, "%7").await;
+            store_run(
+                &state,
+                Setup {
+                    lead_task: Some(&lead.0),
+                    lead_asid: None,
+                    agent_pool: vec![spec("opencode")],
+                    shepherd_pool: Vec::new(),
+                    reviewer: None,
+                    phase: "coding",
+                    frozen: false,
+                },
+            )
+            .await;
+            let mcp = MuqunMcp::new(state.clone(), session("%7"));
+            let long_goal = format!("Implement card 992: {}", "detail ".repeat(120));
+
+            // 1. Idempotent tasks.delegate + compact goal preview on parent reply.
+            let (error, _, d1) = answer(
+                mcp.tasks_delegate(Parameters(DelegateArgs {
+                    goal: long_goal.clone(),
+                    scope: Some(vec!["plugins/platform/order/src".into()]),
+                    idempotency_key: Some("card-992-order-1".into()),
+                    ..Default::default()
+                }))
+                .await,
+            );
+            assert!(!error, "{d1}");
+            let t1 = d1["task_id"].as_str().unwrap().to_owned();
+            assert_eq!(d1["goal_chars"], long_goal.chars().count());
+            assert!(d1["goal"].as_str().unwrap().len() < long_goal.len());
+
+            // Retry with same idempotency_key returns existing task without starting a second one.
+            let (error, _, d1_retry) = answer(
+                mcp.tasks_delegate(Parameters(DelegateArgs {
+                    goal: long_goal.clone(),
+                    idempotency_key: Some("card-992-order-1".into()),
+                    ..Default::default()
+                }))
+                .await,
+            );
+            assert!(!error, "{d1_retry}");
+            assert_eq!(d1_retry["task_id"], t1);
+            assert_eq!(d1_retry["deduplicated"], true);
+
+            // 2. Second sibling with overlapping scope produces scope_warnings.
+            let (error, _, d2) = answer(
+                mcp.tasks_delegate(Parameters(DelegateArgs {
+                    goal: "edit order tests".into(),
+                    scope: Some(vec!["plugins/platform/order/src/workbench.ts".into()]),
+                    ..Default::default()
+                }))
+                .await,
+            );
+            assert!(!error, "{d2}");
+            assert_eq!(d2["scope_warnings"][0]["task_id"], t1, "{d2}");
+
+            // 3. timeline limit returns only tail N items.
+            let (error, _, tl) = answer(
+                mcp.tasks_read(Parameters(ReadArgs {
+                    task_id: Some(t1.clone()),
+                    what: What::Timeline,
+                    limit: Some(3),
+                    ..Default::default()
+                }))
+                .await,
+            );
+            assert!(!error, "{tl}");
+            let items = tl["items"].as_array().unwrap();
+            assert_eq!(items.len(), 3, "{tl}");
+
+            // 4. tasks.send idempotency + delivery_state.
+            let (error, _, s1) = answer(
+                mcp.tasks_send(Parameters(SendArgs {
+                    task_id: t1.clone(),
+                    message: "also check permissions".into(),
+                    idempotency_key: Some("send-key-1".into()),
+                    ..Default::default()
+                }))
+                .await,
+            );
+            assert!(!error, "{s1}");
+            assert_eq!(s1["delivery_state"], "steered_active_turn");
+            let (error, _, s1_retry) = answer(
+                mcp.tasks_send(Parameters(SendArgs {
+                    task_id: t1.clone(),
+                    message: "also check permissions".into(),
+                    idempotency_key: Some("send-key-1".into()),
+                    ..Default::default()
+                }))
+                .await,
+            );
+            assert!(!error, "{s1_retry}");
+            assert_eq!(s1_retry["deduplicated"], true);
+
+            // 5. tasks.read(what: "result") returns full un-truncated answer + result without goal bloat.
+            let full_report = format!("Complete audit report:\n{}", "- verified line\n".repeat(40));
+            state
+                .tasks
+                .complete_with(
+                    &TaskId(t1.clone()),
+                    &full_report,
+                    Outcome::Done,
+                    Some(&WorkResult {
+                        files: vec!["plugins/platform/order/src/index.ts".into()],
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap();
+            let (error, _, res_read) = answer(
+                mcp.tasks_read(Parameters(ReadArgs {
+                    task_id: Some(t1),
+                    what: What::Result,
+                    ..Default::default()
+                }))
+                .await,
+            );
+            assert!(!error, "{res_read}");
+            assert!(res_read.get("goal").is_none(), "{res_read}");
+            assert_eq!(res_read["truncated"], false);
+            assert!(res_read["answer"]
+                .as_str()
+                .unwrap()
+                .contains("Complete audit report:"));
+            assert_eq!(
+                res_read["result"]["files"][0],
+                "plugins/platform/order/src/index.ts"
+            );
+
+            // 6. tasks.read(what: "run") returns compact subtask table, supersede status, and live pool health.
+            let (error, _, run_view) = answer(
+                mcp.tasks_read(Parameters(ReadArgs {
+                    what: What::Run,
+                    ..Default::default()
+                }))
+                .await,
+            );
+            assert!(!error, "{run_view}");
+            assert_eq!(
+                run_view["subtasks"].as_array().unwrap().len(),
+                2,
+                "{run_view}"
+            );
+            assert_eq!(run_view["totals"]["done_subtasks"], 1);
+            assert_eq!(run_view["totals"]["active_subtasks"], 1);
+            assert_eq!(
+                run_view["current_pools"]["agent_pool"][0]["spec"]["agent"],
+                "opencode"
+            );
+            assert_eq!(
+                run_view["current_pools"]["agent_pool"][0]["health"],
+                "healthy"
+            );
+            assert!(
+                run_view["auto_review"]["review_gate"].is_string(),
+                "{run_view}"
+            );
+
+            // 7. DB-archived report + section slicing + local reader cache materialization.
+            state
+                .tasks
+                .save_report(
+                    &TaskId(d2["task_id"].as_str().unwrap().to_owned()),
+                    "# Audit Overview\nIntro line.\n\n## Must Fix\n- Fix lock order in shipping.ts:88\n\n## Verification\n- bun test passed",
+                )
+                .await
+                .unwrap();
+            let (error, _, rep_sec) = answer(
+                mcp.tasks_read(Parameters(ReadArgs {
+                    task_id: Some(d2["task_id"].as_str().unwrap().to_owned()),
+                    what: What::Report,
+                    section: Some("Must Fix".into()),
+                    ..Default::default()
+                }))
+                .await,
+            );
+            assert!(!error, "{rep_sec}");
+            assert_eq!(rep_sec["has_report"], true);
+            assert!(rep_sec["local_cache_path"].as_str().is_some(), "{rep_sec}");
+            assert!(
+                rep_sec["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("shipping.ts:88"),
+                "{rep_sec}"
+            );
+            assert!(
+                !rep_sec["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("bun test passed"),
+                "section filter must stop before next peer heading: {rep_sec}"
+            );
+
+            // 8. tasks.read(what: "changes") returns per-task touched files & per-file diff.
+            let (error, _, changes_manifest) = answer(
+                mcp.tasks_read(Parameters(ReadArgs {
+                    task_id: Some(d2["task_id"].as_str().unwrap().to_owned()),
+                    what: What::Changes,
+                    ..Default::default()
+                }))
+                .await,
+            );
+            assert!(!error, "{changes_manifest}");
+            assert!(
+                changes_manifest["touched_files"].is_array(),
+                "{changes_manifest}"
+            );
+        }
+
+        #[tokio::test]
+        async fn reusing_completed_scoped_bot_refreshes_credentials_updates_title_and_explains_cancellation(
+        ) {
+            let state = test_state("admin", Vec::new());
+            let mut bot = FakeAgent::new("pi").with_sessions(&[("pi_new", 1)]);
+            bot.sessions[0].title = "Research only — change no code, commit nothing".into();
+            let scoped_servers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            bot.scoped = Some(scoped_servers);
+            let calls = bot.calls.clone();
+            state.agent_runtime.attach_for_test(bot.manager()).await;
+
+            let lead = pane_task(&state, "%7").await;
+            store_run(
+                &state,
+                Setup {
+                    lead_task: Some(&lead.0),
+                    lead_asid: None,
+                    agent_pool: vec![spec("pi")],
+                    shepherd_pool: Vec::new(),
+                    reviewer: None,
+                    phase: "coding",
+                    frozen: false,
+                },
+            )
+            .await;
+
+            let mcp = MuqunMcp::new(state.clone(), session("%7"));
+            let (error, _, first) = answer(
+                mcp.tasks_delegate(Parameters(goal(
+                    "Research only — change no code, commit nothing",
+                )))
+                .await,
+            );
+            assert!(!error, "{first}");
+            let first_id = TaskId(first["task_id"].as_str().unwrap().to_owned());
+            state
+                .tasks
+                .complete(&first_id, "research findings ready", Outcome::Done)
+                .await
+                .unwrap();
+
+            calls.lock().unwrap().clear();
+            let (error, _, second) = answer(
+                mcp.tasks_delegate(Parameters(DelegateArgs {
+                    reuse_task_id: Some(first_id.0.clone()),
+                    ..goal("Implement COS split-order storage and tests")
+                }))
+                .await,
+            );
+            assert!(!error, "{second}");
+            let second_id = TaskId(second["task_id"].as_str().unwrap().to_owned());
+            assert_ne!(second_id, first_id);
+            assert_eq!(second["binding"]["asid"], "pi_new");
+            assert_eq!(
+                second["title"], "Implement COS split-order storage and tests",
+                "reused task must carry its new goal title, not the previous session title: {second}"
+            );
+            assert!(
+                calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry == "refresh_credentials pi_new"),
+                "reusing a completed scoped session must refresh credentials before prompting"
+            );
+
+            // Simulate the driver reload triggered by `refresh_session_credentials`:
+            // it must mint a live token bound to the NEW task (`second_id`).
+            let crate::mcp::run_tokens::RunSession::Fresh(servers) =
+                crate::mcp::run_tokens::session_servers(&state.db, "pi", "pi_new").await
+            else {
+                panic!("expected a fresh run token for the reused session");
+            };
+            let header = servers[0]["headers"][0]["value"].as_str().unwrap();
+            let raw_token = header.strip_prefix("Bearer ").unwrap();
+            let crate::mcp::tokens::Resolved::Live(bot_session) =
+                state.mcp_tokens.resolve(raw_token).await.unwrap()
+            else {
+                panic!("freshly rotated run token must resolve as live");
+            };
+            assert!(
+                matches!(
+                    &bot_session.binding,
+                    crate::mcp::tokens::TokenBinding::Run { task_id, .. } if task_id == &second_id.0
+                ),
+                "rotated token must bind to the new task: {:?}",
+                bot_session.binding
+            );
+            let bot_mcp = MuqunMcp::new(state.clone(), bot_session);
+            let (bot_err, _, own_task) = answer(
+                bot_mcp
+                    .tasks_read(Parameters(ReadArgs {
+                        task_id: Some(second_id.0.clone()),
+                        ..Default::default()
+                    }))
+                    .await,
+            );
+            assert!(
+                !bot_err,
+                "bot must read its reused task without 403: {own_task}"
+            );
+            assert_eq!(own_task["task_id"], second_id.0);
+
+            // Cancelling via tasks.cancel records explicit actor provenance in notices.
+            let (cancel_err, _, _) = answer(
+                mcp.tasks_cancel(Parameters(CancelArgs {
+                    task_id: second_id.0.clone(),
+                    name: None,
+                }))
+                .await,
+            );
+            assert!(!cancel_err);
+            let cancelled = state.tasks.task(&second_id).await.unwrap().unwrap();
+            assert_eq!(cancelled.state, TaskState::Cancelled);
+            let notice = crate::tasks::notices::message(&state, &cancelled).await;
+            assert!(
+                notice.contains("it was cancelled by the parent assistant (tasks.cancel)."),
+                "cancellation notice must state who cancelled and why: {notice}"
+            );
+            assert!(
+                notice.contains("Implement COS split-order storage and tests"),
+                "cancellation notice must name the new task title: {notice}"
+            );
         }
     }
 }

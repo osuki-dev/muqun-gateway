@@ -62,14 +62,20 @@ fn page_head(s: &UiState, k: &Kit, stacked: bool) -> El {
         .center_y()
         .flex_wrap()
         .child(
-            icons::header_button(&icons::SETTINGS, tr_ref(language, "Global model defaults"))
-                .on_press(|s: &mut UiState| {
-                    s.orchestration.show_global_pools = !s.orchestration.show_global_pools;
-                    s.orchestration.pool_editor = None;
-                    s.menu = None;
-                })
-                .build(k)
-                .key("mao-global-pools"),
+            crate::ui::art::header_button(
+                s,
+                k,
+                "chrome.settings",
+                &icons::SETTINGS,
+                tr_ref(language, "Global model defaults"),
+            )
+            .on_press(|s: &mut UiState| {
+                s.orchestration.show_global_pools = !s.orchestration.show_global_pools;
+                s.orchestration.pool_editor = None;
+                s.menu = None;
+            })
+            .build(k)
+            .key("mao-global-pools"),
         )
         .child(
             Button::new(tr_ref(language, "New task"))
@@ -128,24 +134,46 @@ fn page_filters(s: &UiState, k: &Kit) -> El {
             if attention {
                 k.c.warning.icon.alpha(0.18)
             } else {
-                k.c.text_base.alpha(0.10)
+                k.c.bg_accent.alpha(0.13)
             }
         } else if attention {
             k.c.warning.icon.alpha(0.10)
         } else {
             k.c.layer_01.alpha(0.45)
         };
+        let border = if selected {
+            if attention {
+                k.c.warning.icon.alpha(0.36)
+            } else {
+                k.c.bg_accent.alpha(0.28)
+            }
+        } else if attention {
+            k.c.warning.icon.alpha(0.22)
+        } else {
+            k.c.border_weak.alpha(0.45)
+        };
         let ink = if selected {
             if attention {
                 k.c.warning.fg
             } else {
-                k.c.text_base
+                k.c.text_accent
             }
         } else if attention {
             k.c.warning.fg
         } else {
             k.c.text_muted
         };
+        let mut word = text(f.word(language))
+            .font(if selected {
+                k.ty.small_medium
+            } else {
+                k.ty.small
+            })
+            .color(ink)
+            .single_line();
+        if !selected && !attention {
+            word = word.group_color(k.c.text_base);
+        }
         let mut pill = row()
             .key(format!("mao-filter-{f:?}"))
             .h(28.0)
@@ -153,21 +181,11 @@ fn page_filters(s: &UiState, k: &Kit) -> El {
             .gap(6.0)
             .center_y()
             .radius(k.radius.lg)
-            .fill(fill)
             .cursor(rune::Cursor::Pointer)
             .on_press(move |s: &mut UiState| {
                 s.orchestration.filter = f;
             })
-            .child(
-                text(f.word(language))
-                    .font(if selected {
-                        k.ty.small_medium
-                    } else {
-                        k.ty.small
-                    })
-                    .color(ink)
-                    .single_line(),
-            );
+            .child(word);
         if count > 0 && f != Filter::All {
             pill = pill.child(
                 el().h(16.0)
@@ -176,6 +194,8 @@ fn page_filters(s: &UiState, k: &Kit) -> El {
                     .center()
                     .fill(if attention {
                         k.c.warning.icon.alpha(0.22)
+                    } else if selected {
+                        k.c.bg_accent.alpha(0.16)
                     } else {
                         k.c.text_base.alpha(0.08)
                     })
@@ -184,12 +204,18 @@ fn page_filters(s: &UiState, k: &Kit) -> El {
                             .font(k.ty.caption())
                             .color(if attention {
                                 k.c.warning.fg
+                            } else if selected {
+                                k.c.text_accent
                             } else {
                                 k.c.text_faint
                             }),
                     ),
             );
         }
+        if !selected {
+            pill = k.interactive(pill);
+        }
+        pill = pill.fill(fill).border(1.0, border);
         pills = pills.child(pill);
     }
 
@@ -214,39 +240,45 @@ fn page_filters(s: &UiState, k: &Kit) -> El {
 
 pub(super) fn page_empty(s: &UiState, k: &Kit) -> El {
     let language = s.cfg.general.language;
+    let look = s.look();
+    let cta = look.glow(
+        Button::new(tr_ref(language, "Start collaborating"))
+            .variant(ButtonVariant::Submit)
+            .on_press(|s: &mut UiState| {
+                if !s.cfg.ui.mao.enabled {
+                    toggle_enabled(s, Slot::Start);
+                }
+                s.go(Mode::Home);
+            })
+            .build(k)
+            .key("mao-empty-cta"),
+        k.c.bg_accent,
+        0.45,
+    );
 
-    col()
-        .key("mao-empty")
-        .w_full()
-        .h_full()
-        .center()
-        .padding(28.0)
-        .gap(18.0)
-        .child(
-            el().size(52.0, 52.0)
-                .radius(k.radius.xl)
-                .fill(k.c.bg_accent.alpha(0.12))
-                .border(1.0, k.c.bg_accent.alpha(0.35))
-                .center()
-                .child(icon(&glyphs::WORKFLOW, 26.0).color(k.c.text_accent)),
-        )
-        .child(
-            text(tr_ref(language, "No collaboration runs yet"))
-                .font(k.ty.ui_medium)
-                .color(k.c.text_base),
-        )
-        .child(
-            Button::new(tr_ref(language, "Start collaborating"))
-                .variant(ButtonVariant::Submit)
-                .on_press(|s: &mut UiState| {
-                    if !s.cfg.ui.mao.enabled {
-                        toggle_enabled(s, Slot::Start);
-                    }
-                    s.go(Mode::Home);
-                })
-                .build(k)
-                .key("mao-empty-cta"),
-        )
+    look.arrive(
+        col()
+            .key("mao-empty")
+            .w_full()
+            .h_full()
+            .center()
+            .padding(28.0)
+            .gap(14.0)
+            .child(crate::ui::art::empty_hero(
+                s,
+                k,
+                "mao-empty-hero",
+                &glyphs::WORKFLOW,
+                k.c.text_accent,
+            ))
+            .child(
+                text(tr_ref(language, "No collaboration runs yet"))
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base),
+            )
+            .child(cta),
+        0,
+    )
 }
 
 /// Count reported work separately from unconfirmed stops. Cancelled attempts
@@ -362,21 +394,19 @@ fn page_list(s: &UiState, k: &Kit, groups: &[(&MaoRun, usize)], layer: &mut Vec<
                 },
             }
         };
-        let mut card = col()
-            .key(format!("mao-row-{}", run.session_group_key()))
-            .w_full()
-            .padding(16.0)
-            .gap(8.0)
-            .radius(k.radius.lg)
-            .fill(k.c.layer_01.alpha(0.52))
-            .border(
-                1.0,
-                if needs_you {
-                    k.c.warning.icon.alpha(0.5)
-                } else {
-                    k.c.border_weak
-                },
-            )
+        let mut card = s.look().row_card(
+            k,
+            col()
+                .key(format!("mao-row-{}", run.session_group_key()))
+                .w_full()
+                .padding(16.0)
+                .gap(8.0),
+            k.radius.lg,
+        );
+        if needs_you {
+            card = card.border(1.0, k.c.warning.icon.alpha(0.5));
+        }
+        let mut card = card
             .cursor(rune::Cursor::Pointer)
             .on_press(move |s: &mut UiState| open_run_inspector(s, &id))
             .child(
@@ -609,5 +639,78 @@ mod tests {
             summary: String::new(),
         };
         assert!(Filter::Done.keeps(&run));
+    }
+
+    #[test]
+    fn page_view_renders_empty_hero_themed_settings_and_filter_pills() {
+        crate::ui::art::with_test_theme(|| {
+            let pack = crate::theme::store::builtin(crate::theme::DEFAULT_THEME_ID).unwrap();
+            let mut glyphs = std::collections::BTreeMap::new();
+            glyphs.insert(
+                "chrome.settings".into(),
+                crate::theme::apply::Glyph {
+                    width: 2,
+                    height: 2,
+                    rgba: Arc::from([255u8; 16]),
+                    template: true,
+                    direction: None,
+                },
+            );
+            crate::theme::apply::activate(crate::theme::apply::AppliedTheme {
+                manifest: Arc::new(pack.manifest.clone()),
+                scheme: crate::config::Scheme::Dark,
+                images: std::collections::BTreeMap::new(),
+                sizes: std::collections::BTreeMap::new(),
+                glyphs,
+                requested: std::time::Instant::now(),
+            })
+            .unwrap();
+
+            let (tx, _rx) = crate::model::commands::channel();
+            let mut s = UiState::new(tx);
+            s.images = Some(rune::ImageCache::new(Arc::new(|| {})));
+
+            let mut rt = rune::Runtime::new(
+                s,
+                |s: &UiState, _| {
+                    let k = Kit::neutral(s.dark);
+                    let mut layer = Vec::new();
+                    page_view(s, &k, &mut layer)
+                },
+                (1120.0, 760.0),
+                rune::Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            let keys: Vec<_> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+            for expected in [
+                "mao",
+                "mao-head",
+                "mao-global-pools",
+                "glyph-chrome.settings",
+                "mao-empty",
+                "mao-empty-hero",
+                "mao-empty-cta",
+            ] {
+                assert!(
+                    keys.iter().any(|k| k == expected),
+                    "missing {expected} in {keys:?}"
+                );
+            }
+
+            rt.state.orchestration.runs.push(MaoRun {
+                id: "r1".into(),
+                coder_asid: "chat-1".into(),
+                ..Default::default()
+            });
+            rt.invalidate();
+            rt.frame(0.016);
+            let keys: Vec<_> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+            for expected in ["mao-filters", "mao-state-filter", "mao-filter-All"] {
+                assert!(
+                    keys.iter().any(|k| k == expected),
+                    "missing {expected} in {keys:?}"
+                );
+            }
+        });
     }
 }

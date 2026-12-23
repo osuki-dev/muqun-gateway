@@ -1332,10 +1332,11 @@ echo 1.1.0 > "$PREFIX/share/muqun-desktop/installers/VERSION"
     #[test]
     fn gateway_installer_rejects_invalid_channel_or_version() {
         let tmp = tempfile::tempdir().unwrap();
-        let script = tmp.path().join("install.sh");
-        std::fs::write(
-            &script,
-            r#"#!/bin/sh
+        let script = if cfg!(unix) {
+            let p = tmp.path().join("install.sh");
+            std::fs::write(
+                &p,
+                r#"#!/bin/sh
 set -eu
 [ "$#" -eq 2 ] && [ "$1" = "--channel" ]
 if [ "$2" = "preview" ]; then
@@ -1346,8 +1347,25 @@ echo "first detail line" >&2
 echo "Error: simulated download failure" >&2
 exit 1
 "#,
-        )
-        .unwrap();
+            )
+            .unwrap();
+            p
+        } else {
+            let p = tmp.path().join("install.ps1");
+            std::fs::write(
+                &p,
+                r#"if ($args.Count -eq 2 -and $args[0] -eq '--channel' -and $args[1] -eq 'preview') {
+    Write-Output 'updated preview'
+    exit 0
+}
+[Console]::Error.WriteLine('first detail line')
+[Console]::Error.WriteLine('Error: simulated download failure')
+exit 1
+"#,
+            )
+            .unwrap();
+            p
+        };
 
         for (version, channel) in [
             ("0.14.1", "nightly"),
@@ -1380,7 +1398,7 @@ exit 1
                 &script,
                 "0.14.1-preview.35".into(),
                 "preview".into(),
-                Duration::from_secs(5),
+                Duration::from_secs(20),
             ),
             GatewayStatus::Updated {
                 version: "0.14.1-preview.35".into(),
@@ -1393,7 +1411,7 @@ exit 1
                 &script,
                 "0.14.1".into(),
                 "stable".into(),
-                Duration::from_secs(5),
+                Duration::from_secs(20),
             ),
             GatewayStatus::InstallFailed {
                 version: "0.14.1".into(),

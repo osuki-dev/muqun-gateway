@@ -394,10 +394,9 @@ fn strip_trailing_orchestration_appendix(text: &str) -> Option<&str> {
 /// at the end of the goal for an agent without a per-session instruction
 /// (`mcp::inject::with_task_sentence`), the fleet line and any injected
 /// orchestration appendix after it included.
-fn without_request(text: &str) -> Option<String> {
-    let body = crate::mcp::inject::without_discovery_briefing(text);
+fn without_request_core(body: &str, stripped_discovery: bool) -> Option<String> {
     let mut trimmed = body.trim_end();
-    let mut stripped_appendix = body.len() != text.len();
+    let mut stripped_appendix = stripped_discovery;
     while let Some(before) = strip_trailing_orchestration_appendix(trimmed) {
         trimmed = before;
         stripped_appendix = true;
@@ -422,6 +421,23 @@ fn without_request(text: &str) -> Option<String> {
         }
     }
     stripped_appendix.then(|| trimmed.to_owned())
+}
+
+fn without_request(text: &str) -> Option<String> {
+    let body = crate::mcp::inject::without_discovery_briefing(text);
+    let (head, attachments) = crate::agents::ports::agent::split_uploaded_attachment_suffix(body);
+    if !attachments.is_empty() {
+        let head_clean = crate::mcp::inject::without_discovery_briefing(head);
+        let stripped_discovery = head_clean.len() != head.len() || body.len() != text.len();
+        if let Some(cleaned) = without_request_core(head_clean, stripped_discovery) {
+            let owned: Vec<String> = attachments.into_iter().map(str::to_owned).collect();
+            return Some(crate::agents::ports::agent::append_attachment_paths(
+                &cleaned, &owned,
+            ));
+        }
+        return None;
+    }
+    without_request_core(body, body.len() != text.len())
 }
 
 /// `text` for a line the ledger shows of its own (an idle task's hint, a
@@ -1053,5 +1069,21 @@ mod tests {
         // Only a trailing one-line paragraph is cut: what the person typed after one stays whole.
         let typed = format!("{block}\n\nfix the build");
         assert_eq!(without_request(&typed), None);
+
+        // When ByPath attachments (plus Pi's dimension note) follow the task/Shepherd
+        // footer, `without_request` still strips the footer while keeping the
+        // attachment envelope intact for `promote_uploaded_attachment_suffix`.
+        let upload =
+            "/home/ryu/.local/share/muqun-gateway/uploads/a7e07799-3dbb-465b-889c-01f431e0a663.jpg";
+        let with_photo = format!(
+            "[Image #1] inspect sidebar\n\n{sentence}\n\n{lead}\n\nAttached files (on this host):\n- {upload}\n\n[Image: original 185x2048, displayed at 181x2000. Multiply coordinates by 1.02 to map to original image.]"
+        );
+        assert_eq!(
+            without_request(&with_photo).as_deref(),
+            Some(
+                format!("[Image #1] inspect sidebar\n\nAttached files (on this host):\n- {upload}")
+                    .as_str()
+            )
+        );
     }
 }

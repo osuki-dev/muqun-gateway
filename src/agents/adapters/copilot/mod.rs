@@ -25,7 +25,23 @@ impl AcpProvider for CopilotProvider {
     });
     // No login/authenticate request or blanket permission flag is sent.
     const TASK_SENTENCE_IN_PROMPT: bool = true;
+    const IDLE_RETIREMENT: bool = true;
+    const STORE_ACTIVITY: bool = true;
     const PREVIEW_TIMELINE: bool = true;
+    fn transcript_modified(_directory: &str, id: &str) -> Option<std::time::SystemTime> {
+        store::transcript_modified(id)
+    }
+    fn recovery_snapshot<'a>(
+        _binary: &'a str,
+        _directory: &'a str,
+        id: &'a str,
+        stop: &'a tokio_util::sync::CancellationToken,
+    ) -> crate::agents::ports::agent::AgentFuture<
+        'a,
+        crate::agents::adapters::acp::recovery::NativeSnapshot,
+    > {
+        Box::pin(store::recovery_snapshot(id, stop))
+    }
     fn account_limits<'a>(
         _binary: &'a str,
         _directory: &'a str,

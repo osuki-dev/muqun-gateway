@@ -88,6 +88,67 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Bot> {
     })
 }
 
+fn legacy_bot_task_sessions(db: &rusqlite::Connection, bot_name: &str) -> Vec<(String, String)> {
+    let wanted_prefix = format!("@{}:", name_key(bot_name));
+    let Ok(mut stmt) = db.prepare(
+        "SELECT label,
+                json_extract(binding, '$.agent_id'),
+                json_extract(binding, '$.asid')
+         FROM tasks
+         WHERE label LIKE '@%'
+           AND json_extract(binding, '$.kind') = 'agent_session'
+         ORDER BY updated_ms DESC, id ASC",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (label, agent_id, asid) in rows.flatten() {
+        if let (Some(agent_id), Some(asid)) = (agent_id, asid) {
+            if !asid.is_empty() && name_key(&label).starts_with(&wanted_prefix) {
+                let pair = (agent_id, asid);
+                if !out.contains(&pair) {
+                    out.push(pair);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_bot_session_pairs(
+    db: &rusqlite::Connection,
+    bot_id: &str,
+    bot_name: &str,
+) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut stmt = db.prepare(
+        "SELECT agent_id, asid FROM bot_sessions WHERE bot_id=?1 ORDER BY updated_ms DESC, asid ASC",
+    )?;
+    for item in stmt.query_map([bot_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let pair = item?;
+        if !pairs.contains(&pair) {
+            pairs.push(pair);
+        }
+    }
+    for pair in legacy_bot_task_sessions(db, bot_name) {
+        if !pairs.iter().any(|(_, asid)| asid == &pair.1) {
+            pairs.push(pair);
+        }
+    }
+    Ok(pairs)
+}
+
 fn hydrate(db: &rusqlite::Connection, mut bot: Bot) -> rusqlite::Result<Bot> {
     if let Some((agent_id, asid)) = db
         .query_row(
@@ -100,19 +161,20 @@ fn hydrate(db: &rusqlite::Connection, mut bot: Bot) -> rusqlite::Result<Bot> {
         bot.active_agent = Some(agent_id);
         bot.active_asid = Some(asid);
     }
-    let mut stmt = db.prepare(
-        "SELECT asid FROM bot_sessions WHERE bot_id=?1 ORDER BY updated_ms DESC, asid ASC",
-    )?;
-    let mut backing: Vec<String> = Vec::new();
-    for item in stmt.query_map([&bot.id], |r| r.get::<_, String>(0))? {
-        let asid = item?;
-        if !backing.contains(&asid) {
-            backing.push(asid);
+    let pairs = collect_bot_session_pairs(db, &bot.id, &bot.name)?;
+    if bot.active_asid.is_none() {
+        if let Some((agent_id, asid)) = pairs.first() {
+            bot.active_agent = Some(agent_id.clone());
+            bot.active_asid = Some(asid.clone());
         }
     }
+    let mut backing: Vec<String> = Vec::new();
     if let Some(active) = bot.active_asid.as_ref() {
-        if !backing.contains(active) {
-            backing.insert(0, active.clone());
+        backing.push(active.clone());
+    }
+    for (_, asid) in pairs {
+        if !backing.contains(&asid) {
+            backing.push(asid);
         }
     }
     bot.backing_asids = backing;
@@ -373,6 +435,88 @@ pub(crate) async fn set_bot_home(
         let hydrated = by(&tx, "id", &bot_id)?;
         tx.commit()?;
         Ok(hydrated)
+    })
+    .await
+}
+
+/// Record a secondary/overflow session `(agent_id, asid)` created for `bot_id`
+/// (for instance when `tasks.delegate(bot=...)` fans out while the Bot's
+/// resident session is already busy). Preserves an existing `bot_homes` row so
+/// the Bot keeps one primary resident session while Gateway deduplicates all
+/// secondary sessions from session listings.
+pub(crate) async fn record_bot_session(
+    db: &SqliteStore,
+    bot_id: &str,
+    agent_id: &str,
+    asid: &str,
+    cwd: &str,
+    role_rev: u64,
+) -> anyhow::Result<Option<Bot>> {
+    let (bot_id, agent_id, asid, cwd) = (
+        bot_id.to_owned(),
+        agent_id.to_owned(),
+        asid.to_owned(),
+        cwd.to_owned(),
+    );
+    let now = crate::tasks::domain::now_ms() as i64;
+    db.call(move |db| {
+        let tx = db.transaction()?;
+        let Some(stored) = by(&tx, "id", &bot_id)? else {
+            return Ok(None);
+        };
+        tx.execute(
+            "INSERT OR IGNORE INTO bot_homes(bot_id, agent_id, asid, cwd, role_rev, updated_ms)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            params![bot_id, agent_id, asid, cwd, role_rev as i64, now],
+        )?;
+        tx.execute(
+            "INSERT INTO bot_sessions(agent_id, asid, bot_id, bot_name, role_rev, updated_ms)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(agent_id, asid) DO UPDATE SET
+               bot_id=excluded.bot_id,
+               bot_name=excluded.bot_name,
+               role_rev=excluded.role_rev,
+               updated_ms=excluded.updated_ms",
+            params![agent_id, asid, bot_id, stored.name, role_rev as i64, now],
+        )?;
+        let hydrated = by(&tx, "id", &bot_id)?;
+        tx.commit()?;
+        Ok(hydrated)
+    })
+    .await
+}
+
+/// Every `(agent_id_lowercase, asid)` belonging to a Named Bot that has been
+/// superseded by that Bot's single active resident session. Session listing
+/// routes drop these at the Gateway boundary so App, Desktop, and CLI never
+/// see multiple sessions for one Named Bot.
+pub(crate) async fn superseded_bot_sessions(
+    db: &SqliteStore,
+) -> anyhow::Result<std::collections::HashSet<(String, String)>> {
+    db.call(|db| {
+        let mut stmt = db.prepare(&format!("SELECT {COLUMNS} FROM bots"))?;
+        let raw: Vec<Bot> = stmt.query_map([], row)?.collect::<Result<_, _>>()?;
+        let mut superseded = std::collections::HashSet::new();
+        for bot in raw {
+            let active_home = db
+                .query_row(
+                    "SELECT agent_id, asid FROM bot_homes WHERE bot_id=?1",
+                    [&bot.id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?;
+            let pairs = collect_bot_session_pairs(db, &bot.id, &bot.name)?;
+            let keep = active_home
+                .or_else(|| pairs.first().cloned())
+                .map(|(agent_id, asid)| (agent_id.to_ascii_lowercase(), asid));
+            for (agent_id, asid) in pairs {
+                let candidate = (agent_id.to_ascii_lowercase(), asid);
+                if keep.as_ref() != Some(&candidate) {
+                    superseded.insert(candidate);
+                }
+            }
+        }
+        Ok(superseded)
     })
     .await
 }

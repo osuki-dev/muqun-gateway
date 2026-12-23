@@ -240,7 +240,7 @@ fn nav(s: &UiState, k: &Kit, label: &str, icon: &'static rune::Icon, mode: Mode)
         } else {
             k.c.text_muted
         };
-        super::art::glyph(s.images.as_ref()?, name, 16.0, color)
+        super::art::themed_glyph(s, name, 16.0, color)
     });
     let row = SidebarRow::new(label);
     let mut row = match themed {
@@ -309,7 +309,8 @@ fn projects_with<'a>(s: &'a UiState, pass: &SidebarPass<'a>) -> Vec<Project> {
 
 fn scope<'a>(s: &'a UiState, pass: &SidebarPass<'a>, k: &Kit, layer: &mut Vec<El>) -> El {
     let open = s.menu == Some(OpenMenu::SidebarScope);
-    let t = |word| super::copy::tr(s.cfg.general.language, word);
+    let language = s.cfg.general.language;
+    let t = |word| super::copy::tr(language, word);
     let title = t(if s.sidebar_all_sessions {
         "All sessions"
     } else {
@@ -338,11 +339,17 @@ fn scope<'a>(s: &'a UiState, pass: &SidebarPass<'a>, k: &Kit, layer: &mut Vec<El
         .role("button")
         .label(tip.clone())
         .help(tip)
-        .child(rune::icon(&super::icons::catalog::SIDEBAR_FILTER, 15.0).color(icon_color));
+        .child(super::art::icon_or_glyph(
+            s,
+            "chrome.parameters",
+            &super::icons::catalog::SIDEBAR_FILTER,
+            15.0,
+            icon_color,
+        ));
     if open {
         trigger = trigger.fill(k.c.layer_01.alpha(0.55));
     } else {
-        trigger = trigger.fill(k.c.bg_base.alpha(0.0)).hover(k.c.hover);
+        trigger = trigger.fill(rune::Color::TRANSPARENT).hover(k.c.hover);
     }
     let trigger = k.interactive(trigger).on_press(move |s: &mut UiState| {
         s.menu = (!open).then_some(OpenMenu::SidebarScope);
@@ -354,8 +361,8 @@ fn scope<'a>(s: &'a UiState, pass: &SidebarPass<'a>, k: &Kit, layer: &mut Vec<El
         .placement(rune_kit::Placement::BottomEnd)
         .on_close(|s: &mut UiState| s.menu = None);
     for (all, word, n) in [
-        (false, "Recent sessions", recent_count),
         (true, "All sessions", all_count),
+        (false, "Recent sessions", recent_count),
     ] {
         menu = menu.item(
             MenuItem::new(format!("{} ({n})", t(word)))
@@ -796,12 +803,7 @@ fn mount_session_menu(
             .danger(true)
             .on_select(move |s: &mut UiState| {
                 s.menu = None;
-                if !s.in_split() && s.current_computer() != delete_comp {
-                    s.switch_computer(delete_comp.clone());
-                } else {
-                    s.sync_session_computer(&delete_comp, &delete_id);
-                }
-                s.send(Command::DeleteSession(AgentSessionId(delete_id.clone())));
+                s.delete_session_on(&delete_comp, &delete_id);
             }),
     )
     .build_overlay(k, layer);
@@ -1571,10 +1573,12 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     };
     let mut trigger = rune::row()
         .key("computer-switcher-trigger")
-        .w_full()
+        .max_w(148.0)
+        .shrink()
+        .min_w(0.0)
         .h(32.0)
-        .px(10.0)
-        .gap(7.0)
+        .px(8.0)
+        .gap(6.0)
         .center_y()
         .radius(k.radius.lg)
         .cursor(rune::Cursor::Pointer)
@@ -1586,7 +1590,7 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .font(k.ty.ui)
                 .color(text_ink)
                 .truncate()
-                .grow(1.0)
+                .shrink()
                 .min_w(0.0),
         )
         .child(super::art::directional_arrow(
@@ -1665,10 +1669,22 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             ComputerLink::Offline => k.c.warning.fg,
         };
 
+        let lead = if !is_paired && !local {
+            super::art::icon_or_glyph(
+                s,
+                "chrome.scan",
+                &super::parts::glyphs::COMPUTER,
+                16.0,
+                status_color,
+            )
+        } else {
+            rune::icon(&super::parts::glyphs::COMPUTER, 16.0).color(status_color)
+        };
+
         menu = menu.item(
             MenuItem::new(comp.name.clone())
                 .description(desc)
-                .lead(rune::icon(&super::parts::glyphs::COMPUTER, 16.0).color(status_color))
+                .lead(lead)
                 .checked(is_selected)
                 .on_select(move |s: &mut UiState| {
                     s.menu = None;
@@ -1680,7 +1696,13 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     menu.separator()
         .item(
             MenuItem::new(super::copy::tr_ref(language, "Manage computers"))
-                .lead(rune::icon(&super::icons::CONTROLS, 16.0).color(k.c.text_muted))
+                .lead(super::art::icon_or_glyph(
+                    s,
+                    "chrome.parameters",
+                    &super::icons::CONTROLS,
+                    16.0,
+                    k.c.text_muted,
+                ))
                 .on_select(|s: &mut UiState| {
                     s.open_settings(super::SettingsTab::Computers);
                 }),
@@ -2029,11 +2051,30 @@ fn bots_sidebar_view(s: &UiState, k: &Kit) -> Option<El> {
 /// retain the full-width search input while focused or while a query exists.
 fn search_toolbar<'a>(s: &'a UiState, pass: &SidebarPass<'a>, k: &Kit, layer: &mut Vec<El>) -> El {
     let expanded = s.search.focused || !s.search.text.is_empty();
+    let language = s.cfg.general.language;
     let motion = if s.cfg.appearance.reduced_motion {
         rune::Spring::NONE
     } else {
         rune::Spring::new(0.3, 0.04)
     };
+    let new_btn = k
+        .interactive(
+            rune::row()
+                .key("sidebar-new-session-btn")
+                .size(32.0, 32.0)
+                .center()
+                .radius(k.radius.md)
+                .fill(k.c.bg_base.alpha(0.0))
+                .hover(k.c.hover)
+                .role("button")
+                .label(super::copy::tr_ref(language, "New session"))
+                .help(super::copy::tr_ref(language, "New session"))
+                .child(rune::icon(&super::icons::PLUS, 15.0).color(k.c.icon_muted)),
+        )
+        .on_press(|s: &mut UiState| {
+            s.menu = None;
+            s.new_session_from_sidebar();
+        });
     rune::row()
         .key("sidebar-search-toolbar")
         .w_full()
@@ -2050,7 +2091,8 @@ fn search_toolbar<'a>(s: &'a UiState, pass: &SidebarPass<'a>, k: &Kit, layer: &m
                 .clip_soft(0.0)
                 .opacity(if expanded { 0.0 } else { 1.0 })
                 .motion(motion)
-                .child(computer_switcher(s, k, layer).grow(1.0).min_w(0.0))
+                .child(computer_switcher(s, k, layer).shrink().min_w(0.0))
+                .child(el().grow(1.0))
                 .child(scope(s, pass, k, layer)),
         )
         .child(
@@ -2059,6 +2101,15 @@ fn search_toolbar<'a>(s: &'a UiState, pass: &SidebarPass<'a>, k: &Kit, layer: &m
                 .min_w(32.0)
                 .grow(if expanded { 1.0 } else { 0.0 })
                 .motion(motion),
+        )
+        .child(
+            rune::row()
+                .w(if expanded { 0.0 } else { 32.0 })
+                .min_w(0.0)
+                .clip_soft(0.0)
+                .opacity(if expanded { 0.0 } else { 1.0 })
+                .motion(motion)
+                .child(new_btn),
         )
 }
 
@@ -2326,6 +2377,7 @@ mod tests {
     fn recent_navigation_orders_activity_across_directories_and_ignores_folder_folds() {
         let (tx, _) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
+        s.sidebar_all_sessions = false;
         let now = now_ms();
         let mut oldest = session("oldest", now - 30);
         oldest.directory = Some("/a".into());
@@ -2348,6 +2400,7 @@ mod tests {
     fn hovering_split_tiles_highlights_sidebar_without_reordering_recent_sessions() {
         let (tx, _) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
+        s.sidebar_all_sessions = false;
         let now = now_ms();
         s.sessions = vec![
             session("s1", now - 30),
@@ -2406,6 +2459,8 @@ mod tests {
         ];
         s.selected = Some("current".into());
         s.draft = TextEdit::new("unfinished draft");
+        assert!(listed(&s).contains(&"historic".into()));
+        s.sidebar_all_sessions = false;
         assert!(!listed(&s).contains(&"historic".into()));
         s.sidebar_all_sessions = true;
         assert!(listed(&s).contains(&"historic".into()));
@@ -2744,6 +2799,7 @@ mod tests {
     fn sidebar_computer_scope_filters_non_destructively_and_keeps_all_computers_on_open() {
         let (tx, mut rx) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
+        s.sidebar_all_sessions = false;
         s.cfg.appearance.theme_id = "system-omarchy".into();
         s.cfg.computers.insert(
             "mini".into(),
@@ -3095,19 +3151,33 @@ mod tests {
             .iter()
             .find(|n| n.key.as_deref() == Some("search"))
             .expect("search icon button");
+        let plus_btn = nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("sidebar-new-session-btn"))
+            .expect("new session + icon button");
 
-        // All three controls share one single horizontal header line.
+        // All four controls share one single horizontal header line.
         assert!(
             (switcher.rect[1] - filter_btn.rect[1]).abs() < 2.0
-                && (filter_btn.rect[1] - search_btn.rect[1]).abs() < 2.0,
-            "computer switcher ({:?}), filter ({:?}), and search ({:?}) must share one row",
+                && (filter_btn.rect[1] - search_btn.rect[1]).abs() < 2.0
+                && (search_btn.rect[1] - plus_btn.rect[1]).abs() < 2.0,
+            "computer switcher ({:?}), filter ({:?}), search ({:?}), and plus ({:?}) must share one row",
             switcher.rect,
             filter_btn.rect,
-            search_btn.rect
+            search_btn.rect,
+            plus_btn.rect
         );
         assert!(
-            switcher.rect[0] < filter_btn.rect[0] && filter_btn.rect[0] < search_btn.rect[0],
-            "order must be computer switcher -> filter -> search"
+            switcher.rect[0] < filter_btn.rect[0]
+                && filter_btn.rect[0] < search_btn.rect[0]
+                && search_btn.rect[0] < plus_btn.rect[0],
+            "order must be computer switcher -> filter -> search -> plus"
+        );
+        assert!(
+            switcher.rect[0] + switcher.rect[2] < filter_btn.rect[0] - 8.0,
+            "computer switcher ({:?}) should hug its label instead of stretching to filter ({:?})",
+            switcher.rect,
+            filter_btn.rect
         );
         // Computer switcher trigger must have no right-side 6×6 colored status dot.
         assert!(

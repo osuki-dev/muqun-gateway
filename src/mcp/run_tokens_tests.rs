@@ -468,13 +468,19 @@ async fn a_lead_credential_files_children_under_its_run() {
     );
 }
 
-/// Review item 2: a Lead's task is reopened by every wake and may be ended
-/// between its turns; its credential keeps serving the Lead's tools. A
-/// cancelled run's Lead task ends it.
+/// Review item 2: a Lead's task is reopened by every wake and may be ended,
+/// interrupted, or errored between turns while its run stays live; its
+/// credential keeps serving the Lead's tools. Once the run itself ends, a warm
+/// Lead token degrades to ordinary local `Runtime` authority instead of 403.
 #[tokio::test]
 async fn a_reopened_lead_task_keeps_its_credential() {
     let state = with_agent().await;
-    for (task_state, reopen_count) in [(TaskState::Working, 3), (TaskState::Done, 1)] {
+    for (task_state, reopen_count) in [
+        (TaskState::Working, 3),
+        (TaskState::Done, 1),
+        (TaskState::Cancelled, 1),
+        (TaskState::Failed, 1),
+    ] {
         let lead = run_task(&state, "lead-asid", task_state, reopen_count).await;
         let (token, _) = handed(&state, &lead, 1, Role::Lead, "lead-asid").await;
         let (status, names) = tools(&state, &token).await;
@@ -487,9 +493,37 @@ async fn a_reopened_lead_task_keeps_its_credential() {
     let lead = run_task(&state, "lead-asid", TaskState::Working, 0).await;
     let (token, _) = handed(&state, &lead, 1, Role::Lead, "lead-asid").await;
     move_task(&state, &lead, TaskState::Cancelled).await;
+    state.tasks.pay_revocations(&state).await;
+    let (status, names) = tools(&state, &token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(names.iter().any(|n| n == "tasks.delegate"));
+    let session = state
+        .mcp_tokens
+        .resolve(&token)
+        .await
+        .unwrap()
+        .live()
+        .unwrap();
+    assert!(matches!(session.binding, TokenBinding::Run { .. }));
+
+    // Ending the run itself drops Lead run attribution while keeping ordinary
+    // local tools working without 403.
+    set_phase(&state, RUN, "cancelled").await;
     let (status, _) = tools(&state, &token).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(!live(&state, &token).await);
+    assert_eq!(status, StatusCode::OK);
+    let session = state
+        .mcp_tokens
+        .resolve(&token)
+        .await
+        .unwrap()
+        .live()
+        .unwrap();
+    assert_eq!(
+        session.binding,
+        TokenBinding::Runtime {
+            agent_id: AGENT.into(),
+        }
+    );
 }
 
 /// A Lead that takes over owns what the Lead before it created.
@@ -521,47 +555,74 @@ async fn a_takeover_lead_reads_its_predecessors_tasks() {
     assert_eq!(error, None, "{body}");
 }
 
-/// Review item 3: ending one attempt revokes that attempt's token by its
-/// id, not every token its owner key shares; the attempt's sessions, with
-/// a token or still without one, get neither a run token nor the shared
-/// credential again.
+/// Review item 3: ending one attempt strips that attempt's run authority
+/// without breaking the next attempt or stranding ordinary local sessions
+/// without tools; peer-isolated sessions still fail closed.
 #[tokio::test]
 async fn an_ended_attempts_credential_stops_working() {
     let state = with_agent().await;
     let lead = run_task(&state, "lead-1", TaskState::Working, 0).await;
     let (first, _) = handed(&state, &lead, 1, Role::Lead, "lead-1").await;
     let (second, _) = handed(&state, &lead, 2, Role::Lead, "lead-2").await;
-    // A session of the same attempt recorded before it had a token.
-    let pending = TokenBinding::Run {
-        run_id: RUN.into(),
-        task_id: lead.0.clone(),
-        attempt: 1,
-        role: "lead".into(),
-        agent_id: AGENT.into(),
-    };
-    record(&state, "lead-pending", &pending, None)
+
+    let peer_task = run_task(&state, "peer-bot", TaskState::Working, 0).await;
+    crate::mcp::session_tokens::record(&state, AGENT, "peer-bot", &peer_task)
         .await
         .unwrap();
+    let (peer_token, _) = handed(&state, &peer_task, 1, Role::Bot, "peer-bot").await;
 
     revoke_attempt(&state, &lead.0, 1).await.unwrap();
-    let (status, body) = send(&state, rpc(&first, "tools/list", json!({}), None)).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["error"]["code"], "invalid_token", "{body}");
+    revoke_attempt(&state, &peer_task.0, 1).await.unwrap();
+
+    // Local `lead-1` loses run-Lead authority (`Runtime` fallback, not `Run`),
+    // while keeping ordinary local tool access (`200 OK`, not `403`).
+    let (status, _) = tools(&state, &first).await;
+    assert_eq!(status, StatusCode::OK);
+    let first_resolved = state
+        .mcp_tokens
+        .resolve(&first)
+        .await
+        .unwrap()
+        .live()
+        .unwrap();
+    assert_eq!(
+        first_resolved.binding,
+        TokenBinding::Runtime {
+            agent_id: AGENT.into(),
+        }
+    );
+    assert_eq!(
+        run_caller(
+            &state,
+            &first_resolved,
+            &Call {
+                tool: "tasks.delegate",
+                args: Vec::new(),
+            }
+        )
+        .await,
+        None
+    );
+
+    // Peer-isolated session is hard-revoked and remains isolated.
+    let (peer_status, peer_body) =
+        send(&state, rpc(&peer_token, "tools/list", json!({}), None)).await;
+    assert_eq!(peer_status, StatusCode::FORBIDDEN, "{peer_body}");
+    assert_eq!(peer_body["error"]["code"], "invalid_token", "{peer_body}");
+    assert!(isolated(&state, "peer-bot").await);
+
     let (status, _) = tools(&state, &second).await;
     assert_eq!(status, StatusCode::OK, "the next attempt is untouched");
 
     assert_eq!(
         servers_for_session(&state.db, AGENT, "lead-1").await,
         None,
-        "an ended attempt is not given a new token"
+        "an ended attempt is not given a new run token"
     );
-    assert!(isolated(&state, "lead-1").await);
-    assert_eq!(
-        servers_for_session(&state.db, AGENT, "lead-pending").await,
-        None,
-        "nor is one that never had a token"
+    assert!(
+        !isolated(&state, "lead-1").await,
+        "released back to shared local runtime credential"
     );
-    assert!(isolated(&state, "lead-pending").await);
     assert!(servers_for_session(&state.db, AGENT, "lead-2")
         .await
         .is_some());
@@ -682,23 +743,59 @@ async fn the_sweep_revokes_run_tokens_whose_task_is_over() {
         .unwrap();
 
     crate::mcp::issue::sweep_task_tokens(&state).await;
-    assert!(live(&state, &lead_token).await, "a Lead between turns");
+    let binding_of = |tok: String| {
+        let state = state.clone();
+        async move {
+            state
+                .mcp_tokens
+                .resolve(&tok)
+                .await
+                .unwrap()
+                .live()
+                .map(|s| s.binding)
+        }
+    };
     assert!(
-        live(&state, &done_token).await,
-        "a done Bot awaiting review"
+        matches!(
+            binding_of(lead_token.clone()).await,
+            Some(TokenBinding::Run { .. })
+        ),
+        "a Lead between turns stays a run credential"
     );
-    assert!(!live(&state, &failed_token).await);
-    assert!(!live(&state, &cancelled_token).await);
-    assert!(!live(&state, &elsewhere).await, "not that run's task");
-    assert!(!live(&state, &ended_token).await, "its attempt ended");
+    assert!(
+        matches!(
+            binding_of(done_token.clone()).await,
+            Some(TokenBinding::Run { .. })
+        ),
+        "a done Bot awaiting review stays a run credential"
+    );
+    let runtime_binding = Some(TokenBinding::Runtime {
+        agent_id: AGENT.into(),
+    });
+    assert_eq!(binding_of(failed_token).await, runtime_binding);
+    assert_eq!(binding_of(cancelled_token).await, runtime_binding);
+    assert!(
+        !live(&state, &elsewhere).await,
+        "unrecorded foreign-run token is revoked"
+    );
+    assert_eq!(binding_of(ended_token).await, runtime_binding);
 
     set_phase(&state, RUN, "approved").await;
     crate::mcp::issue::sweep_task_tokens(&state).await;
-    assert!(!live(&state, &lead_token).await, "its run is over");
-    assert!(!live(&state, &done_token).await, "its run is over");
+    assert_eq!(
+        binding_of(lead_token).await,
+        runtime_binding,
+        "finished run degrades warm local Lead to Runtime"
+    );
+    assert_eq!(
+        binding_of(done_token).await,
+        runtime_binding,
+        "finished run degrades warm local Bot to Runtime"
+    );
 }
 
-/// A finished run revokes its tokens and gives its sessions back.
+/// A finished run settles its tokens (downgrading warm local sessions to
+/// `Runtime`) and releases its sessions for future loads.
 #[tokio::test]
 async fn a_finished_run_releases_its_sessions() {
     let state = with_agent().await;
@@ -707,7 +804,18 @@ async fn a_finished_run_releases_its_sessions() {
     assert!(isolated(&state, "lead-asid").await);
     set_phase(&state, RUN, "approved").await;
     assert_eq!(revoke_run(&state, RUN).await.unwrap(), 1);
-    assert!(!live(&state, &token).await);
+    assert_eq!(
+        state
+            .mcp_tokens
+            .resolve(&token)
+            .await
+            .unwrap()
+            .live()
+            .map(|s| s.binding),
+        Some(TokenBinding::Runtime {
+            agent_id: AGENT.into(),
+        })
+    );
     assert!(!isolated(&state, "lead-asid").await);
     assert_eq!(
         servers_for_session(&state.db, AGENT, "lead-asid").await,
@@ -715,10 +823,10 @@ async fn a_finished_run_releases_its_sessions() {
     );
 }
 
-/// Ruling 1: a run credential is good only while its run is live. A Lead
-/// token of a finished run is refused although nobody called `revoke_run`,
-/// and its session is released to the ordinary credential; so is one whose
-/// run is gone.
+/// Ruling 1: a run credential acts as a run caller only while its run is live.
+/// A warm local Lead token of a finished run degrades cleanly to ordinary
+/// `Runtime` authority on its next call even if nobody called `revoke_run`,
+/// while an unrecorded token on a missing run is refused with 403.
 #[tokio::test]
 async fn a_finished_runs_lead_credential_is_refused() {
     let state = with_agent().await;
@@ -726,15 +834,27 @@ async fn a_finished_runs_lead_credential_is_refused() {
     let (token, _) = handed(&state, &lead, 1, Role::Lead, "lead-asid").await;
     set_phase(&state, RUN, "approved").await;
     let (status, _) = tools(&state, &token).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(!live(&state, &token).await);
+    assert_eq!(status, StatusCode::OK);
+    let resolved = state
+        .mcp_tokens
+        .resolve(&token)
+        .await
+        .unwrap()
+        .live()
+        .expect("warm local token stays live as Runtime");
+    assert_eq!(
+        resolved.binding,
+        TokenBinding::Runtime {
+            agent_id: AGENT.into(),
+        }
+    );
     assert_eq!(
         servers_for_session(&state.db, AGENT, "lead-asid").await,
         None
     );
     assert!(!isolated(&state, "lead-asid").await, "released");
 
-    // A task filed under a run that no longer exists.
+    // A task filed under a run that no longer exists, with an unrecorded raw token.
     let gone = "o_deleted-run";
     let task = run_task(&state, "other-asid", TaskState::Working, 0).await;
     let id = task.0.clone();
@@ -754,7 +874,11 @@ async fn a_finished_runs_lead_credential_is_refused() {
         .is_err());
     let token = raw_token(&state, gone, &task, 1).await;
     let (status, _) = tools(&state, &token).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "a missing run");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "an unrecorded missing-run token"
+    );
 }
 
 /// Ruling 3: a Bot's credential follows its attempt, not its task's first
@@ -913,7 +1037,18 @@ async fn a_reworked_run_gives_its_sessions_run_credentials_again() {
 
     set_phase(&state, RUN, "failed").await;
     revoke_run(&state, RUN).await.unwrap();
-    assert!(!live(&state, &token).await);
+    assert_eq!(
+        state
+            .mcp_tokens
+            .resolve(&token)
+            .await
+            .unwrap()
+            .live()
+            .map(|s| s.binding),
+        Some(TokenBinding::Runtime {
+            agent_id: AGENT.into(),
+        })
+    );
     assert_eq!(
         servers_for_session(&state.db, AGENT, "lead-asid").await,
         None
@@ -927,6 +1062,10 @@ async fn a_reworked_run_gives_its_sessions_run_credentials_again() {
     );
     let servers = servers_for_session(&state.db, AGENT, "lead-asid").await;
     let fresh = token_of(&servers.expect("a run entry again"));
+    assert!(
+        !live(&state, &token).await,
+        "load rotated the degraded warm token"
+    );
     let (status, names) = tools(&state, &fresh).await;
     assert_eq!(status, StatusCode::OK);
     assert!(names.iter().any(|n| n == "tasks.delegate"));
@@ -1220,8 +1359,12 @@ async fn a_session_seated_as_lead_keeps_what_it_delegated_before() {
         .db
         .call(move |c| {
             c.execute(
-                "UPDATE orchestration_runs SET task_id = ?1 WHERE id = ?2",
-                rusqlite::params![lead_id, RUN],
+                "UPDATE orchestration_runs SET task_id = ?1, request = ?3 WHERE id = ?2",
+                rusqlite::params![
+                    lead_id,
+                    RUN,
+                    r#"{"client_ref":"c","goal":"g","cwd":"/tmp","coordinator":"claude","model":null,"variant":null}"#
+                ],
             )?;
             Ok(())
         })
@@ -1374,4 +1517,331 @@ async fn a_lead_seated_again_before_a_load_keeps_its_work() {
     assert!(reads(&state, &shared, &child).await);
     let again = load(&state, "person-asid").await;
     assert!(reads(&state, &again, &child).await);
+}
+
+#[tokio::test]
+async fn lead_run_token_refuses_tasks_complete_and_omits_completion_reminder() {
+    let state = with_agent().await;
+    let lead = run_task(&state, "lead-asid", TaskState::Working, 0).await;
+    let (lead_token, _) = handed(&state, &lead, 1, Role::Lead, "lead-asid").await;
+
+    // A native subagent sharing Lead's Run token must never prematurely end Lead.
+    let (_, error, body) = call(
+        &state,
+        &lead_token,
+        "tasks.complete",
+        json!({ "summary": "subagent verification done" }),
+    )
+    .await;
+    assert_eq!(error.as_deref(), Some("task_not_found"), "{body}");
+    assert_eq!(
+        state.tasks.get_for_test(&lead).await.state,
+        TaskState::Working
+    );
+
+    // Reading own task as Lead does not instruct calling tasks.complete.
+    let (_, err_read, read_body) = call(&state, &lead_token, "tasks.read", json!({})).await;
+    assert_eq!(err_read, None, "{read_body}");
+    let when_finished = read_body["result"]["structuredContent"]["when_finished"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        !when_finished.contains("tasks.complete"),
+        "Lead tasks.read must not prompt calling tasks.complete: {when_finished}"
+    );
+}
+
+#[tokio::test]
+async fn queued_send_blocks_premature_done_until_follow_up_user_turn_arrives() {
+    let state = with_agent().await;
+    let bot = run_task(&state, "bot-q", TaskState::Working, 0).await;
+    let (bot_token, _) = handed(&state, &bot, 1, Role::Bot, "bot-q").await;
+
+    state.tasks.note_queued_send(&bot);
+    let queued_at = now_ms();
+
+    let (_, error, body) = call(
+        &state,
+        &bot_token,
+        "tasks.complete",
+        json!({
+            "task_id": bot.0,
+            "summary": "turn 1 finished before reading queued follow-up",
+            "result": { "files": ["src/lib.rs"] }
+        }),
+    )
+    .await;
+    assert_eq!(error.as_deref(), Some("queued_messages_pending"), "{body}");
+    assert_eq!(
+        state.tasks.get_for_test(&bot).await.state,
+        TaskState::Working,
+        "task must remain Working so no premature completion notice fires"
+    );
+    assert_eq!(
+        state
+            .tasks
+            .result_of(&bot)
+            .await
+            .unwrap()
+            .expect("partial WorkResult preserved")
+            .files,
+        vec!["src/lib.rs".to_string()]
+    );
+
+    // Once the queued follow-up prompt enters the session timeline as Turn 2,
+    // `tasks.complete` drains `queued_sends` and completes cleanly.
+    let fake_with_turn2 = crate::test_support::FakeAgent::new(AGENT)
+        .with_sessions(&[("bot-q", 1)])
+        .with_timeline(vec![crate::agents::domain::TimelineItem {
+            id: "u-follow".into(),
+            message_id: "m-follow".into(),
+            role: crate::agents::domain::TimelineRole::User,
+            part: crate::agents::domain::AgentPart::Text {
+                text: "Also fix item 2 from review".into(),
+            },
+            seq: 2,
+            updated_ms: queued_at + 5,
+            ordinal: 1,
+            attachments: None,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        }]);
+    state
+        .agent_runtime
+        .attach_for_test(fake_with_turn2.manager())
+        .await;
+
+    let (_, error2, body2) = call(
+        &state,
+        &bot_token,
+        "tasks.complete",
+        json!({
+            "task_id": bot.0,
+            "summary": "completed turn 1 and queued follow-up"
+        }),
+    )
+    .await;
+    assert_eq!(error2, None, "{body2}");
+    assert_eq!(state.tasks.get_for_test(&bot).await.state, TaskState::Done);
+    assert_eq!(state.tasks.pending_queued_sends(&bot), 0);
+}
+
+#[tokio::test]
+async fn warm_idle_unconfirmed_children_do_not_block_parent_completion() {
+    let state = with_agent().await;
+    let parent = run_task(&state, "parent-bot", TaskState::Working, 0).await;
+    let (parent_token, _) = handed(&state, &parent, 1, Role::Bot, "parent-bot").await;
+
+    // Seed a child task under `parent` that is actively Working -> blocks completion.
+    let child_id = state
+        .tasks
+        .insert_for_test(&Task {
+            id: TaskId("t_child_warm".into()),
+            kind: TaskKind::Delegation,
+            goal: "Inspect schema".into(),
+            cwd: None,
+            binding: TaskBinding::AgentSession {
+                agent_id: AGENT.into(),
+                asid: "warm-child-asid".into(),
+            },
+            state: TaskState::Working,
+            summary: None,
+            exit_code: None,
+            created_by: TaskPrincipal {
+                kind: PrincipalKind::Device,
+                id: "phone".into(),
+            },
+            created_ms: 100,
+            updated_ms: 100,
+            seq: 1,
+            parent: Some(parent.clone()),
+            origin: TaskOrigin::Agent,
+            label: Some("Warm helper".into()),
+            requester_name: None,
+            session_title: None,
+            mentions: Vec::new(),
+            client_ref: None,
+            requester_server_id: None,
+            reopened_ms: None,
+            reopen_count: 0,
+        })
+        .await;
+
+    let (_, err_working, body_working) = call(
+        &state,
+        &parent_token,
+        "tasks.complete",
+        json!({ "task_id": parent.0, "summary": "parent done" }),
+    )
+    .await;
+    assert_eq!(
+        err_working.as_deref(),
+        Some("children_open"),
+        "{body_working}"
+    );
+
+    // Once the child finishes its turn naturally (`IdleUnconfirmed`, session kept warm)
+    // and its report has been delivered/read (`told_task`), `children_open` no longer blocks.
+    state
+        .tasks
+        .notify(
+            &child_id,
+            &NoticeTarget::Session {
+                agent_id: AGENT.into(),
+                asid: "parent-bot".into(),
+            },
+        )
+        .await;
+    move_task(&state, &child_id, TaskState::IdleUnconfirmed).await;
+    let settled_child = state.tasks.get_for_test(&child_id).await;
+    state.tasks.told_task(&settled_child).await;
+    let (_, err_idle, body_idle) = call(
+        &state,
+        &parent_token,
+        "tasks.complete",
+        json!({ "task_id": parent.0, "summary": "parent done" }),
+    )
+    .await;
+    assert_eq!(err_idle, None, "{body_idle}");
+    assert_eq!(
+        state.tasks.get_for_test(&parent).await.state,
+        TaskState::Done
+    );
+}
+
+#[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
+#[tokio::test]
+async fn interrupted_live_lead_heals_after_restart_when_damaged_by_older_gateway() {
+    let state = with_agent().await;
+    let lead = run_task(&state, "damaged-lead-asid", TaskState::Cancelled, 1).await;
+    let lead_id = lead.0.clone();
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "UPDATE orchestration_runs SET task_id = ?1, request = ?3 WHERE id = ?2",
+                rusqlite::params![
+                    lead_id,
+                    RUN,
+                    r#"{"client_ref":"c","goal":"g","cwd":"/tmp","coordinator":"claude","model":null,"variant":null}"#
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (old_token, _) = handed(&state, &lead, 1, Role::Lead, "damaged-lead-asid").await;
+
+    // Simulate the damaged state written by an older gateway when a single
+    // Lead chat turn was interrupted: attempt 1 settled as `interrupted` +
+    // `run_session_credentials.token_id = 'ended'` + synthetic attempt marker.
+    let damaged_task = lead.0.clone();
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "UPDATE task_attempts SET ended_ms = 100, end_reason = 'interrupted', \
+                 end_requested = 'settled' WHERE task_id = ?1 AND n = 1",
+                [&damaged_task],
+            )?;
+            c.execute(
+                "UPDATE run_session_credentials SET token_id = 'ended' \
+                 WHERE agent_id = ?1 AND asid = 'damaged-lead-asid'",
+                [AGENT],
+            )?;
+            c.execute(
+                "INSERT OR IGNORE INTO run_session_credentials(agent_id, asid, run_id, task_id, \
+                 attempt, role, token_id, created_ms) VALUES('', ?1, ?2, ?3, 1, '', 'ended', 100)",
+                rusqlite::params![format!("attempt:{damaged_task}:1"), RUN, damaged_task],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let _ = state.mcp_tokens.revoke(&old_token).await;
+
+    crate::mcp::session_tokens::end_after_restart(&state).await;
+
+    let servers = servers_for_session(&state.db, AGENT, "damaged-lead-asid")
+        .await
+        .expect("damaged live Shepherd Lead heals and receives a fresh run credential");
+    let healed_token = token_of(&servers);
+    let child = delegate(&state, &healed_token).await;
+    assert_eq!(
+        state.tasks.run_of(&child).await.unwrap().as_deref(),
+        Some(RUN)
+    );
+}
+
+#[tokio::test]
+async fn warm_reused_bot_token_switches_to_new_task_in_place_without_403() {
+    let state = with_agent().await;
+    let first_task = run_task(&state, "bot-warm", TaskState::Working, 0).await;
+    let (warm_token, _) = handed(&state, &first_task, 1, Role::Bot, "bot-warm").await;
+
+    let (_, err_done, body_done) = call(
+        &state,
+        &warm_token,
+        "tasks.complete",
+        json!({ "task_id": first_task.0, "summary": "research complete" }),
+    )
+    .await;
+    assert_eq!(err_done, None, "{body_done}");
+
+    // Reassign the same warm session to a second task in the run (`token_id: None`),
+    // without restarting the child process (`warm_token` is still sent by the client).
+    let second_task = run_task(&state, "bot-warm", TaskState::Working, 0).await;
+    let second_binding = TokenBinding::Run {
+        run_id: RUN.into(),
+        task_id: second_task.0.clone(),
+        attempt: 1,
+        role: "bot".into(),
+        agent_id: AGENT.into(),
+    };
+    record(&state, "bot-warm", &second_binding, None)
+        .await
+        .unwrap();
+
+    let (status_read, err_read, read_body) =
+        call(&state, &warm_token, "tasks.read", json!({})).await;
+    assert_eq!(status_read, StatusCode::OK, "{read_body}");
+    assert_eq!(err_read, None, "{read_body}");
+    assert_eq!(
+        answer(&read_body)["your_task"]["task_id"].as_str(),
+        Some(second_task.0.as_str()),
+        "{read_body}"
+    );
+
+    let (status_complete, err_complete, complete_body) = call(
+        &state,
+        &warm_token,
+        "tasks.complete",
+        json!({ "summary": "implementation complete" }),
+    )
+    .await;
+    assert_eq!(status_complete, StatusCode::OK, "{complete_body}");
+    assert_eq!(err_complete, None, "{complete_body}");
+    assert_eq!(
+        state.tasks.get_for_test(&second_task).await.state,
+        TaskState::Done
+    );
+}
+
+#[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
+#[tokio::test]
+async fn warm_lead_token_keeps_reading_run_children_after_run_approves() {
+    let state = with_agent().await;
+    let lead = run_task(&state, "warm-lead", TaskState::Working, 0).await;
+    let (warm_lead_token, _) = handed(&state, &lead, 1, Role::Lead, "warm-lead").await;
+    let child = delegate(&state, &warm_lead_token).await;
+
+    set_phase(&state, RUN, "approved").await;
+    revoke_run(&state, RUN).await.unwrap();
+
+    // Without reloading the session, the warm process's existing token still
+    // works with 200 OK and reads the child task it delegated during the run.
+    let (status, _) = tools(&state, &warm_lead_token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(reads(&state, &warm_lead_token, &child).await);
 }

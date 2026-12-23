@@ -64,7 +64,7 @@ impl UiState {
         self.send(Command::LoadAgentSettings);
     }
 
-    fn set_agent_visibility(&mut self, kind: String, hidden: bool) {
+    pub(crate) fn set_agent_visibility(&mut self, kind: String, hidden: bool) {
         if !self.agent_settings.pending.insert(kind.clone()) {
             return;
         }
@@ -80,7 +80,7 @@ impl UiState {
         self.send(Command::SetAgentVisibility { kind, hidden });
     }
 
-    fn recheck_agent_sign_in(&mut self, kind: String) {
+    pub(crate) fn recheck_agent_sign_in(&mut self, kind: String) {
         if !self.agent_settings.pending.insert(kind.clone()) {
             return;
         }
@@ -455,6 +455,13 @@ pub(super) fn page(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
         .build(k)
         .key("agents-toggle-all");
 
+    let guide_btn = rune_kit::Button::new(tr_ref(language, "Open guide"))
+        .variant(rune_kit::ButtonVariant::Ghost)
+        .control_size(rune_kit::ControlSize::Small)
+        .on_press(UiState::open_welcome_guide)
+        .build(k)
+        .key("agents-open-guide");
+
     let list_header = hrow()
         .key("agents-list-header")
         .w_full()
@@ -481,6 +488,7 @@ pub(super) fn page(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
                 ),
         )
         .child(el().grow(1.0))
+        .child(guide_btn)
         .child(toggle_all_btn);
 
     let agent_cards = ordered.into_iter().map(|(a, standing)| {

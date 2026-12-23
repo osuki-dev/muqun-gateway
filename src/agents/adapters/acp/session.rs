@@ -128,6 +128,7 @@ pub trait AcpProvider: Send + Sync + 'static {
         false
     }
     /// Advertise form elicitation; questions arrive as `elicitation/create`.
+    /// Disabled by default so only verified providers opt in.
     const FORM_ELICITATION: bool = false;
     /// What the agent's own tool vocabulary means for a permission: the
     /// `rawInput` fields, in order, that carry an execute permission's
@@ -211,6 +212,11 @@ pub trait AcpProvider: Send + Sync + 'static {
     /// How long a successful global catalog is reused. Discovery asks on
     /// every refresh, and each lookup launches a native process.
     const CATALOG_TTL: Duration = Duration::from_secs(60);
+    /// Whether `global_catalog` output varies by working directory. Providers
+    /// whose CLI model listing is account-global (`agy models`, `qodercli`)
+    /// set `false` so opening a session in a new repository reuses the warm
+    /// model cache instead of spawning another network CLI call.
+    const CATALOG_SCOPED_TO_DIRECTORY: bool = true;
     /// Where the agent reads skills from on disk, so the skills among its
     /// listed slash commands can be offered as skills too
     /// ([`super::skills`]). `None` for an agent that lists no skills as
@@ -734,6 +740,7 @@ struct Session {
     /// Serializes queueing against a turn's end and a queued delivery, so
     /// a prompt is either queued behind a running turn or sent now.
     turn_gate: Arc<Mutex<()>>,
+    evict_tx: mpsc::Sender<tokio::sync::oneshot::Sender<bool>>,
 }
 
 impl Session {
@@ -783,6 +790,7 @@ struct ListenerContext {
     idle_timeout_secs: Arc<AtomicU64>,
     binary: String,
     inspection: Arc<Mutex<()>>,
+    evict_rx: mpsc::Receiver<tokio::sync::oneshot::Sender<bool>>,
 }
 
 struct Admission<'a> {
@@ -1444,7 +1452,7 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
     }
 
-    fn has_muqun_mcp(&self) -> bool {
+    pub(crate) fn has_muqun_mcp(&self) -> bool {
         self.mcp_servers
             .lock()
             .unwrap()
@@ -1910,15 +1918,24 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
 
         let directory = directory.unwrap_or(&self.default_directory);
+        let cache_scope = if P::CATALOG_SCOPED_TO_DIRECTORY {
+            directory
+        } else {
+            ""
+        };
         let mut cached = self.global_catalog.lock().await;
+        let mut prior_good: Option<AgentCatalog> = None;
         if let Some((scope, at, result)) = &*cached {
             let ttl = if result.is_ok() {
                 P::CATALOG_TTL
             } else {
                 Duration::from_secs(5)
             };
-            if scope == directory && at.elapsed() < ttl {
+            if scope == cache_scope && at.elapsed() < ttl {
                 return Self::merge_global_catalog(result.clone(), observed);
+            }
+            if let Ok(good) = result {
+                prior_good = Some(good.clone());
             }
         }
         let result = match P::global_catalog(&self.binary, directory, &self.stop).await {
@@ -1934,10 +1951,15 @@ impl<P: AcpProvider> AcpDriver<P> {
                     last
                 })
                 .unwrap_or_default()),
+            Err(AgentError::NotAvailable(msg))
+                if msg.contains("timed out") && prior_good.is_some() =>
+            {
+                Ok(prior_good.expect("checked Some"))
+            }
             result => result,
         };
         *cached = Some((
-            directory.into(),
+            cache_scope.into(),
             tokio::time::Instant::now(),
             result.clone(),
         ));
@@ -3254,6 +3276,55 @@ impl<P: AcpProvider> AcpDriver<P> {
     /// for an empty launch-bypass rebind that must `session/new` under the
     /// flag (there is no existing native id to load). `servers`: the
     /// `mcpServers` to start it with instead of [`AcpDriver::start_servers`].
+    async fn evict_idle_for_capacity(&self) {
+        if !P::IDLE_RETIREMENT {
+            return;
+        }
+        let candidates: Vec<Arc<Session>> = {
+            let sessions = self.sessions.lock().unwrap();
+            if sessions.len() < MAX_CONNECTIONS {
+                return;
+            }
+            sessions
+                .values()
+                .filter(|s| s.connected.load(Ordering::Acquire) && !s.busy.load(Ordering::Acquire))
+                .cloned()
+                .collect()
+        };
+        let mut idle_ranked: Vec<(Duration, Arc<Session>)> = Vec::new();
+        for candidate in candidates {
+            let eligible = {
+                let state = candidate.state.lock().await;
+                (state.info.status == AgentSessionStatus::Idle
+                    && state.permissions.is_empty()
+                    && state.forms.is_empty()
+                    && !state.background_work)
+                    .then(|| state.last_activity.elapsed())
+            };
+            if let Some(idle_for) = eligible {
+                idle_ranked.push((idle_for, candidate));
+            }
+        }
+        idle_ranked.sort_by_key(|(idle_for, _)| std::cmp::Reverse(*idle_for));
+        for (_, candidate) in idle_ranked {
+            if self.sessions.lock().unwrap().len() < MAX_CONNECTIONS {
+                break;
+            }
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            if candidate.evict_tx.try_send(ack_tx).is_ok() {
+                // `ack_rx` resolves immediately (`Ok(false)`) when `retire_idle`
+                // declines this candidate, avoiding a 15s timeout stall per session.
+                if matches!(
+                    tokio::time::timeout(RETIREMENT_TIMEOUT, ack_rx).await,
+                    Ok(Ok(true))
+                ) && self.sessions.lock().unwrap().len() < MAX_CONNECTIONS
+                {
+                    break;
+                }
+            }
+        }
+    }
+
     async fn open_launch(
         &self,
         directory: &str,
@@ -3261,6 +3332,9 @@ impl<P: AcpProvider> AcpDriver<P> {
         bypass: bool,
         servers: Option<Value>,
     ) -> Result<Arc<Session>, AgentError> {
+        if P::IDLE_RETIREMENT && self.sessions.lock().unwrap().len() >= MAX_CONNECTIONS {
+            self.evict_idle_for_capacity().await;
+        }
         {
             let sessions = self.sessions.lock().unwrap();
             let dormant = self.dormant.lock().unwrap();
@@ -3531,6 +3605,7 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
         state.last_activity = tokio::time::Instant::now();
         let account = P::signed_in_account(&self.stop).await.ok().flatten();
+        let (evict_tx, evict_rx) = mpsc::channel(1);
         let session = Arc::new(Session {
             client,
             mcp_servers: StdMutex::new(servers),
@@ -3562,6 +3637,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             usage_refresh: AtomicBool::new(false),
             inbox: self.inbox.clone(),
             turn_gate: Arc::new(Mutex::new(())),
+            evict_tx,
         });
         self.sessions
             .lock()
@@ -3583,6 +3659,7 @@ impl<P: AcpProvider> AcpDriver<P> {
                 idle_timeout_secs: self.idle_timeout_secs.clone(),
                 binary: self.binary.clone(),
                 inspection: self.inspection.clone(),
+                evict_rx,
             },
             events,
             completed,
@@ -5265,12 +5342,22 @@ impl<P: AcpProvider> AcpDriver<P> {
         if projection.is_empty() {
             return snapshot.is_empty();
         }
-        snapshot.last_user.as_deref() == projection.latest_text(TimelineRole::User)
-            && snapshot.last_assistant.as_deref().is_some_and(|text| {
-                !text.is_empty() && Some(text) == projection.latest_text(TimelineRole::Assistant)
-            })
+        if snapshot.last_user.as_deref() != projection.latest_text(TimelineRole::User) {
+            return false;
+        }
+        let (turn_assistant_text, turn_had_assistant) = projection.latest_turn_assistant();
+        match snapshot.last_assistant.as_deref() {
+            Some(text) if !text.is_empty() => Some(text) == turn_assistant_text,
+            // Tool-only subagent turns (for example finishing via MCP `tasks.complete`
+            // without emitting trailing prose) record `Some("")` for the final turn
+            // once assistant records land on disk while projection holds assistant
+            // tool/thought rows strictly after the final user prompt.
+            Some("") => !snapshot.is_empty() && turn_assistant_text.is_none() && turn_had_assistant,
+            _ => false,
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn retire_idle(
         session: &Session,
         context: &ListenerContext,
@@ -5278,6 +5365,7 @@ impl<P: AcpProvider> AcpDriver<P> {
         mirror: &MemoryMirror,
         tx: &broadcast::Sender<AgentDomainEvent>,
         stop: &CancellationToken,
+        force: bool,
     ) -> Option<DormantKind> {
         let Ok(_retirement) = session.retirement.try_lock() else {
             return None;
@@ -5302,10 +5390,20 @@ impl<P: AcpProvider> AcpDriver<P> {
                 .limits_store
                 .account()
                 .is_some_and(|now| Some(now) != session.account);
-        let window = if signed_out {
+        const FORCED_STORE_QUIET_FLOOR: Duration = Duration::from_secs(30);
+        let configured_window =
+            Duration::from_secs(context.idle_timeout_secs.load(Ordering::Acquire));
+        let warm_window = if force || signed_out {
             Duration::ZERO
         } else {
-            Duration::from_secs(context.idle_timeout_secs.load(Ordering::Acquire))
+            configured_window
+        };
+        let store_window = if signed_out {
+            Duration::ZERO
+        } else if force {
+            FORCED_STORE_QUIET_FLOOR.min(configured_window)
+        } else {
+            configured_window
         };
         let (id, acp_id, directory, evidence, baseline, prompted) = {
             let state = session.state.lock().await;
@@ -5315,7 +5413,7 @@ impl<P: AcpProvider> AcpDriver<P> {
                 background_work: state.background_work,
                 idle_for: state.last_activity.elapsed(),
             };
-            if warm.keeps(window) || !parked_metadata_fits(&state.info) {
+            if warm.keeps(warm_window) || !parked_metadata_fits(&state.info) {
                 return None;
             }
             (
@@ -5349,7 +5447,7 @@ impl<P: AcpProvider> AcpDriver<P> {
                     super::idle::store_work(
                         P::transcript_modified(&directory, &id),
                         std::time::SystemTime::now(),
-                        window,
+                        store_window,
                     )
                 }),
             })
@@ -5372,7 +5470,9 @@ impl<P: AcpProvider> AcpDriver<P> {
             IdleVerdict::Retire => {}
             IdleVerdict::Wait => return None,
             IdleVerdict::Rearm => {
-                session.state.lock().await.last_activity = tokio::time::Instant::now();
+                if !force {
+                    session.state.lock().await.last_activity = tokio::time::Instant::now();
+                }
                 return None;
             }
         }
@@ -5380,7 +5480,7 @@ impl<P: AcpProvider> AcpDriver<P> {
         let Ok(_inspection) = context.inspection.try_lock() else {
             return None;
         };
-        let snapshot = P::recovery_snapshot(&context.binary, &directory, &id, stop)
+        let snapshot = P::recovery_snapshot(&context.binary, &directory, &acp_id, stop)
             .await
             .ok();
         // The store holds the turn the Gateway saw, else at least the last
@@ -5390,15 +5490,15 @@ impl<P: AcpProvider> AcpDriver<P> {
             Some(snapshot) => {
                 let proven = match &evidence {
                     Some(RecoveryEvidence::Loaded(expected)) => {
-                        snapshot.session_id == id && snapshot.checkpoint() == *expected
+                        snapshot.session_id == acp_id && snapshot.checkpoint() == *expected
                     }
                     Some(RecoveryEvidence::Turn { before, expected }) => {
-                        snapshot.proves_turn(&id, before, expected)
+                        snapshot.proves_turn(&acp_id, before, expected)
                     }
                     None => false,
                 };
                 proven
-                    || (snapshot.session_id == id
+                    || (snapshot.session_id == acp_id
                         && Self::snapshot_matches_projection(
                             snapshot,
                             &session.state.lock().await.projection,
@@ -5409,7 +5509,9 @@ impl<P: AcpProvider> AcpDriver<P> {
         let Some(snapshot) = snapshot.filter(|_| verified) else {
             // Read a possibly large store again after another idle period,
             // not every sweep.
-            session.state.lock().await.last_activity = tokio::time::Instant::now();
+            if !force {
+                session.state.lock().await.last_activity = tokio::time::Instant::now();
+            }
             return None;
         };
         let confirmed = snapshot.checkpoint();
@@ -5446,8 +5548,8 @@ impl<P: AcpProvider> AcpDriver<P> {
             }
         }
         if result.is_ok() {
-            result = match P::recovery_snapshot(&context.binary, &directory, &id, stop).await {
-                Ok(after) if after.session_id == id && after.checkpoint() == confirmed => {
+            result = match P::recovery_snapshot(&context.binary, &directory, &acp_id, stop).await {
+                Ok(after) if after.session_id == acp_id && after.checkpoint() == confirmed => {
                     let state = session.state.lock().await;
                     if Self::snapshot_matches_projection(&after, &state.projection)
                         && parked_metadata_fits(&state.info)
@@ -5486,7 +5588,7 @@ impl<P: AcpProvider> AcpDriver<P> {
 
     fn listen(
         session: Arc<Session>,
-        context: ListenerContext,
+        mut context: ListenerContext,
         mut events: broadcast::Receiver<AcpEvent>,
         mut completed: mpsc::UnboundedReceiver<Result<Value, super::client::Rejected>>,
         mirror: Arc<MemoryMirror>,
@@ -5494,6 +5596,7 @@ impl<P: AcpProvider> AcpDriver<P> {
         stop: CancellationToken,
     ) {
         tokio::spawn(async move {
+            let mut pending_evict_ack: Option<tokio::sync::oneshot::Sender<bool>> = None;
             let mut tick = tokio::time::interval(Duration::from_secs(30));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // Subagents spend while the main agent reports nothing (a turn
@@ -5643,9 +5746,21 @@ impl<P: AcpProvider> AcpDriver<P> {
                         if session.in_turn().await { Self::refresh_tokens(&session, &mirror, &tx); }
                     }
                     _ = tick.tick(), if P::IDLE_RETIREMENT => {
-                        if let Some(kind) = Self::retire_idle(&session, &context, &mut events, &mirror, &tx, &stop).await {
+                        if let Some(kind) = Self::retire_idle(&session, &context, &mut events, &mirror, &tx, &stop, false).await {
                             dormant_kind = kind; break;
                         }
+                    }
+                    Some(ack) = context.evict_rx.recv(), if P::IDLE_RETIREMENT => {
+                        let still_at_capacity = !ack.is_closed()
+                            && context.sessions.lock().unwrap().len() >= MAX_CONNECTIONS;
+                        if still_at_capacity {
+                            if let Some(kind) = Self::retire_idle(&session, &context, &mut events, &mirror, &tx, &stop, true).await {
+                                pending_evict_ack = Some(ack);
+                                dormant_kind = kind;
+                                break;
+                            }
+                        }
+                        let _ = ack.send(false);
                     }
                 }
             }
@@ -5661,6 +5776,7 @@ impl<P: AcpProvider> AcpDriver<P> {
                 }
             }
             session.client.shutdown().await;
+            crate::agents::adapters::memory_mirror::trim_allocator_memory();
             let mut state = session.state.lock().await;
             let id = state.info.asid.0.clone();
             let runtime = match dormant_kind {
@@ -5710,6 +5826,9 @@ impl<P: AcpProvider> AcpDriver<P> {
                 }
             }
             session.finished.cancel();
+            if let Some(ack) = pending_evict_ack {
+                let _ = ack.send(true);
+            }
         });
     }
 }
@@ -6189,6 +6308,9 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
     }
     fn adds_mcp_servers(&self) -> bool {
         self.has_muqun_mcp()
+    }
+    fn supports_run_mcp_servers(&self) -> bool {
+        self.has_muqun_mcp() || self.store.get().is_some()
     }
     fn mcp_registration(&self) -> crate::agents::ports::agent::McpRegistration {
         crate::agents::ports::agent::McpRegistration::Startup

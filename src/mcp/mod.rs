@@ -391,18 +391,22 @@ async fn serve(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     request: Request,
 ) -> Response {
-    let session =
+    let mut session =
         match auth::authenticate(state.mcp_tokens.as_ref(), Some(peer), request.headers()).await {
             Ok(session) => session,
             Err(refusal) => return refusal.into_response(),
         };
+    if matches!(session.binding, tokens::TokenBinding::Run { .. }) {
+        session = run_tokens::sync_session_run_token(&state, session).await;
+    }
     // Every token kind gets its scope from `scope_for`; a task-bound or
     // run-bound one only while its bound task holds.
     let authority = run_tokens::bound_task(&state, &session.binding).await;
     let bound = authority.as_ref().ok().and_then(Option::as_ref);
     let Some(scope) = run_tokens::scope_for(&session.binding, bound) else {
-        // A task-session or run token outlives nothing: revoked at its
-        // first use after its authority ended, if nothing got to it before.
+        // A task-session or unrecorded/isolated run token outlives nothing:
+        // revoked at its first use after its authority ended, if nothing got
+        // to it before.
         if matches!(authority, Ok(None))
             && (session_tokens::agent_of_label(&session.label).is_some()
                 || matches!(session.binding, tokens::TokenBinding::Run { .. }))

@@ -127,6 +127,53 @@ fn listing_reads_top_level_conversations_with_folders_newest_first() {
     assert!(store::list_at(absent, None, &stop).unwrap().is_empty());
 }
 
+#[test]
+fn listing_excludes_other_antigravity_apps_and_missing_step_files() {
+    let base = scratch();
+    let cli_root = base.0.join("antigravity-cli");
+    std::fs::create_dir_all(cli_root.join("conversations")).unwrap();
+    std::fs::write(
+        cli_root.join("conversations").join("cli-live.db"),
+        b"sqlite",
+    )
+    .unwrap();
+
+    let db = rusqlite::Connection::open(cli_root.join("conversation_summaries.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE conversation_summaries (
+           conversation_id text PRIMARY KEY,
+           title text NOT NULL DEFAULT '',
+           preview text NOT NULL DEFAULT '',
+           step_count integer NOT NULL DEFAULT 0,
+           last_modified_time datetime NOT NULL,
+           workspace_uris text NOT NULL,
+           parent_conversation_id text NOT NULL DEFAULT '',
+           nesting_depth integer NOT NULL DEFAULT 0,
+           last_user_input_time datetime NOT NULL,
+           app_data_dir text NOT NULL DEFAULT ''
+         );",
+    )
+    .unwrap();
+    let ts = "2026-12-22 10:00:00+00:00";
+    for (id, title, app_dir) in [
+        ("cli-live", "CLI session on disk", "antigravity-cli"),
+        ("cli-orphan", "Deleted trajectory", "antigravity-cli"),
+        ("desktop-ide", "Google Drive session", "antigravity"),
+    ] {
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1,?2,'',3,?3,'[\"file:///work/seafun\"]','',0,?3,?4)",
+            rusqlite::params![id, title, ts, app_dir],
+        )
+        .unwrap();
+    }
+    drop(db);
+
+    let stop = CancellationToken::new();
+    let listed = store::list_at(&cli_root, None, &stop).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["sessionId"], "cli-live");
+}
+
 /// A length-delimited protobuf field; keys and lengths here fit two bytes.
 fn field(number: u64, bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();

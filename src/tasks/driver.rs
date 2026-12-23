@@ -273,9 +273,11 @@ async fn pass(state: &AppState) -> usize {
                 .filter(|task| !state.tasks.stopped_there(task)),
         );
     }
-    // Track the newest dispatched delegation task bound to each agent session so
-    // older turns are never revived or reopened when a newer turn runs on it.
-    let mut latest_by_asid: HashMap<String, (u64, String)> = HashMap::new();
+    // Track the newest dispatched delegation task bound to each agent session
+    // (including earlier attempts that later failed over to a different session)
+    // so older completed turns are never revived or reopened after a restart.
+    let mut latest_by_asid: HashMap<String, (u64, String)> =
+        state.tasks.attempt_session_owners().await;
     for task in &tasks {
         if task.kind != TaskKind::Delegation
             || matches!(task.state, TaskState::Queued | TaskState::Dispatching)
@@ -312,8 +314,18 @@ async fn pass(state: &AppState) -> usize {
                     }
                     // Only a session that ran a turn since is read: reading
                     // one loads it, which for an ACP agent starts its process.
+                    // For a task that settled before this Gateway booted (with
+                    // no queued messages), pre-restart `time_idle` is historical
+                    // and must never resurrect the completed task.
                     if let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await {
-                        if !state.tasks.ran_since(&manager, asid, task.updated_ms).await {
+                        let since_ms = if task.updated_ms < state.tasks.started_ms()
+                            && state.tasks.pending_queued_sends(&task.id) == 0
+                        {
+                            state.tasks.started_ms()
+                        } else {
+                            task.updated_ms
+                        };
+                        if !state.tasks.ran_since(&manager, asid, since_ms).await {
                             continue;
                         }
                         let items = manager
@@ -431,6 +443,19 @@ async fn settle_delegation(state: &AppState, task: &Task, agent_id: &str, asid: 
     state.tasks.session_named(asid, &session.title).await;
     if session.status == AgentSessionStatus::Failed {
         let error = session.error.as_ref();
+        if let Some(to) = state
+            .tasks
+            .on_session_end(
+                state,
+                task,
+                asid,
+                super::attempts::SessionEnd::Failed(error),
+            )
+            .await
+        {
+            return state.tasks.moves(task, &to).await
+                && settled(state, task, sourced(to, SOURCE)).await;
+        }
         let why = session_failure(Some(&manager), error, asid, task.created_ms).await;
         return fail(state, task, &why).await;
     }
@@ -438,10 +463,15 @@ async fn settle_delegation(state: &AppState, task: &Task, agent_id: &str, asid: 
     // turn after the one that reported it (`TaskService::settle`).
     let blocked =
         task.state == TaskState::Waiting && state.tasks.blocked_at(&task.id).await.is_some();
+    if is_running(session.status) {
+        state.tasks.note_busy_seen(asid);
+    }
     if is_running(session.status) && (task.state == TaskState::IdleUnconfirmed || blocked) {
         return settled(state, task, change(TaskState::Working)).await;
     }
-    if !finished_since(&session, task.reopened_ms.unwrap_or(task.created_ms)) {
+    let clean_idle = finished_since(&session, task.reopened_ms.unwrap_or(task.created_ms));
+    let idle_after_boot = finished_since(&session, state.tasks.started_ms());
+    if !clean_idle {
         // A turn that ended where this gateway could not see it go idle: the
         // agent keeps no idle time (an ACP session, whose process a gateway
         // restart stops) and this gateway never saw the session busy. A
@@ -467,13 +497,26 @@ async fn settle_delegation(state: &AppState, task: &Task, agent_id: &str, asid: 
             return moved(state, task, ended).await;
         }
     }
+    if state.tasks.on_session_idle(state, task, asid).await {
+        return false;
+    }
     // Marker first: a turn that ended while the gateway was down is done
     // only if the agent said so.
     let ended = turn_end(&turn_timeline(&manager, asid, task).await);
     if !state.tasks.moves(task, &ended).await {
         return false;
     }
-    settled(state, task, sourced(ended, SOURCE)).await
+    let source = if !clean_idle
+        && !idle_after_boot
+        && !state.tasks.saw_busy_since_boot(asid)
+        && ended.to == TaskState::IdleUnconfirmed
+        && task.updated_ms < state.tasks.started_ms()
+    {
+        super::service::RESTART_INTERRUPTED
+    } else {
+        SOURCE
+    };
+    settled(state, task, sourced(ended, source)).await
 }
 
 /// A reopened task whose session shows no prompt after the agent's own
@@ -519,7 +562,15 @@ async fn ended_unreported(state: &AppState, task: &Task) -> bool {
 /// [`moved`] for a session delegation, which a blocked task may refuse.
 async fn settled(state: &AppState, task: &Task, to: TaskChange) -> bool {
     match state.tasks.settle(task, to).await {
-        Ok(now) => now.seq != task.seq,
+        Ok(now) => {
+            if matches!(now.state, TaskState::Failed | TaskState::IdleUnconfirmed) {
+                state
+                    .tasks
+                    .ensure_interrupted_handoff_report(state, &now)
+                    .await;
+            }
+            now.seq != task.seq
+        }
         Err(error) => {
             tracing::debug!(task = %task.id.0, %error, "task driver: move refused");
             false
@@ -543,7 +594,16 @@ async fn fail(state: &AppState, task: &Task, why: &str) -> bool {
         summary: Some(one_line(why, SUMMARY_CHARS)),
         ..change(TaskState::Failed)
     };
-    moved(state, task, failed).await
+    let did_move = moved(state, task, failed).await;
+    if did_move {
+        if let Ok(Some(now)) = state.tasks.task(&task.id).await {
+            state
+                .tasks
+                .ensure_interrupted_handoff_report(state, &now)
+                .await;
+        }
+    }
+    did_move
 }
 
 async fn moved(state: &AppState, task: &Task, to: TaskChange) -> bool {
@@ -1103,5 +1163,211 @@ mod tests {
         assert_eq!(state_of(&state, &id1).await.state, TaskState::Done);
         assert_eq!(state_of(&state, &id2).await.state, TaskState::Done);
         assert_eq!(state_of(&state, &id3).await.state, TaskState::Working);
+    }
+
+    #[tokio::test]
+    async fn reconcile_preserves_run_bot_waiting_on_429_quota_instead_of_marking_failed() {
+        let state = test_state("admin", Vec::new());
+        let mut failed_429 = fake_session("ses_429_bot", 1);
+        failed_429.status = crate::agents::domain::AgentSessionStatus::Failed;
+        failed_429.error = Some(crate::agents::domain::AgentErrorInfo {
+            retry_after_ms: None,
+            name: "APIError".into(),
+            message: "OpenCode's model provider refused the request (429)".into(),
+            status: None,
+        });
+        let mut agent = FakeAgent::new("opencode");
+        agent.sessions = vec![failed_429];
+        state.agent_runtime.attach_for_test(agent.manager()).await;
+
+        // Seed an active orchestration run and seat the Bot task inside it.
+        let run_id = "o_test_429_driver_quota";
+        let id = working(&state, delegation("ses_429_bot")).await;
+        state
+            .db
+            .call(move |db| {
+                let request = serde_json::json!({
+                    "client_ref": "driver-429",
+                    "goal": "verify 429 quota wait survives reconcile",
+                    "cwd": "/work",
+                    "coordinator": "opencode",
+                    "asid": "lead"
+                });
+                db.execute(
+                    "INSERT OR IGNORE INTO orchestration_runs(id,owner,client_ref,request,created_ms) \
+                     VALUES(?1,'admin','driver-429',?2,0)",
+                    rusqlite::params![run_id, request.to_string()],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        state.tasks.assign_run(&id, run_id).await.unwrap();
+
+        // Background 60s reconcile runs while session.status == Failed (429):
+        // must route through `on_session_end` -> `ended: quota` (`Working`), NEVER `Failed`!
+        let _ = reconcile(&state).await;
+        let after_first = state_of(&state, &id).await;
+        assert_eq!(
+            after_first.state,
+            TaskState::Working,
+            "run Bot hitting 429 must stay open for quota retry/failover, not turn Failed: {after_first:?}"
+        );
+
+        // Even a second 60s reconcile pass while waiting on quota backoff keeps it Working!
+        assert_eq!(reconcile(&state).await, 0);
+        assert_eq!(state_of(&state, &id).await.state, TaskState::Working);
+    }
+
+    #[tokio::test]
+    async fn reconcile_never_resurrects_older_done_task_after_newer_task_failed_over_to_another_session(
+    ) {
+        let state = test_state("admin", Vec::new());
+        let now = now_ms();
+        let mut old_ses = fake_session("ses_noon_shipping", now + 20_000);
+        old_ses.time_idle = Some(now + 20_000);
+        let new_ses = fake_session("ses_failover_claude", now + 30_000);
+        let mut agent = FakeAgent::new("opencode");
+        agent.sessions = vec![old_ses, new_ses];
+        agent.session_timelines.insert(
+            "ses_noon_shipping".into(),
+            vec![crate::agents::domain::TimelineItem {
+                id: "u-later".into(),
+                message_id: "m-later".into(),
+                role: crate::agents::domain::TimelineRole::User,
+                part: crate::agents::domain::AgentPart::Text {
+                    text: "reused turn before quota failover".into(),
+                },
+                seq: 2,
+                updated_ms: now + 15_000,
+                ordinal: 1,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            }],
+        );
+        state.agent_runtime.attach_for_test(agent.manager()).await;
+
+        // Task 1 completed cleanly at noon on `ses_noon_shipping`.
+        let mut t1 = delegation("ses_noon_shipping");
+        t1.created_ms = now - 60_000;
+        let id1 = working(&state, t1).await;
+        state
+            .tasks
+            .move_to(
+                &id1,
+                TaskChange {
+                    to: TaskState::Done,
+                    summary: Some("noon merged shipping rework done".into()),
+                    source: "tasks_complete".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        // Task 2 reused `ses_noon_shipping` on attempt #1, then failed over on
+        // attempt #2 to `ses_failover_claude` (so its `tasks.binding` moved to
+        // `ses_failover_claude`, leaving `ses_noon_shipping` in `task_attempts`).
+        let mut t2 = delegation("ses_failover_claude");
+        t2.created_ms = now - 10_000;
+        let id2 = working(&state, t2).await;
+        state
+            .tasks
+            .move_to(
+                &id2,
+                TaskChange {
+                    to: TaskState::Done,
+                    summary: Some("later task done after failover".into()),
+                    source: "tasks_complete".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let id2_str = id2.0.clone();
+        state
+            .db
+            .call(move |db| {
+                db.execute(
+                    "INSERT INTO task_attempts(task_id,n,agent,model,asid,started_ms,ended_ms,end_reason) \
+                     VALUES(?1,1,'opencode','nexus-fireworks/auto','ses_noon_shipping',?2,?3,'quota')",
+                    rusqlite::params![id2_str, (now - 10_000) as i64, (now - 5_000) as i64],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            state
+                .tasks
+                .latest_task_id_for_session("ses_noon_shipping")
+                .await,
+            Some(id2.clone())
+        );
+        assert_eq!(reconcile(&state).await, 0);
+        assert_eq!(state_of(&state, &id1).await.state, TaskState::Done);
+        assert_eq!(state_of(&state, &id2).await.state, TaskState::Done);
+    }
+
+    #[tokio::test]
+    async fn warm_session_finishing_after_boot_without_complete_uses_reconcile_source() {
+        let state = test_state("admin", Vec::new());
+        let now = now_ms();
+        let mut warm = fake_session("warm-opencode", now + 5_000);
+        warm.time_idle = Some(now + 5_000);
+        let mut agent = FakeAgent::new("opencode");
+        agent.sessions = vec![warm];
+        agent.session_timelines.insert(
+            "warm-opencode".into(),
+            vec![crate::agents::domain::TimelineItem {
+                id: "a-1".into(),
+                message_id: "m-1".into(),
+                role: crate::agents::domain::TimelineRole::Assistant,
+                part: crate::agents::domain::AgentPart::Text {
+                    text: "Finished my edits without calling complete".into(),
+                },
+                seq: 1,
+                updated_ms: now + 5_000,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            }],
+        );
+        state.agent_runtime.attach_for_test(agent.manager()).await;
+
+        let mut task = delegation("warm-opencode");
+        task.created_ms = now - 30_000;
+        let id = working(&state, task).await;
+        let backdate = (state.tasks.started_ms() - 20_000) as i64;
+        let id_str = id.0.clone();
+        state
+            .db
+            .call(move |db| {
+                db.execute(
+                    "UPDATE tasks SET updated_ms = ?1 WHERE id = ?2",
+                    rusqlite::params![backdate, id_str],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(reconcile(&state).await, 1);
+        assert_eq!(
+            state_of(&state, &id).await.state,
+            TaskState::IdleUnconfirmed
+        );
+        let events = state.tasks.events_of(&id).await.unwrap();
+        let settled_event = events
+            .iter()
+            .rev()
+            .find(|e| e.to == TaskState::IdleUnconfirmed)
+            .expect("idle_unconfirmed event");
+        assert_eq!(settled_event.source, SOURCE);
     }
 }

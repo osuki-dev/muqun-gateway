@@ -152,17 +152,20 @@ impl UiState {
     }
     pub(crate) fn poll_shared_drafts(&mut self, tx: &mut Tx) {
         // Uploads may finish in an unfocused tile without a text-change event.
+        // `self.draft` and `self.staged` always own the focused session's slot
+        // even while visiting `Mode::Home` (`start_draft` / `start_staged`).
         let mut snapshots = Vec::new();
-        if self.mode == super::Mode::Session {
-            if let Some(asid) = &self.selected {
-                snapshots.push((
-                    self.session_draft_key(asid),
-                    self.draft.text.clone(),
-                    self.staged.clone(),
-                ));
-            }
+        if let Some(asid) = &self.selected {
+            snapshots.push((
+                self.session_draft_key(asid),
+                self.draft.text.clone(),
+                self.staged.clone(),
+            ));
         }
-        for tile in &self.tiles {
+        for (idx, tile) in self.tiles.iter().enumerate() {
+            if idx == self.focus && self.selected.is_some() {
+                continue;
+            }
             if let Some(asid) = &tile.asid {
                 let computer = tile
                     .computer
@@ -336,7 +339,11 @@ impl UiState {
             return;
         };
         let current_computer = self.current_computer().to_string();
-        for tile in &mut self.tiles {
+        let focus = self.focus;
+        for (idx, tile) in self.tiles.iter_mut().enumerate() {
+            if active && idx == focus {
+                continue;
+            }
             if tile.asid.as_deref() == Some(&job.asid)
                 && tile.computer.as_deref().unwrap_or(&current_computer) == job.computer
                 && tile.slot.draft.text == before

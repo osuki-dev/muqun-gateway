@@ -143,6 +143,8 @@ async fn write_settings(
         .map_err(internal)?
     {
         Written::Changed(settings) => {
+            let _ = super::kernel::store::expedite_delayed_picks(&state.db, None).await;
+            state.orchestration_kernel.wake();
             let _ = state
                 .orchestration_events
                 .send(super::events::OrchestrationEvent::Settings(

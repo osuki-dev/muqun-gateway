@@ -480,9 +480,28 @@ async fn resolve_auth(
         queries.push(ProviderQuery::OpenRouter { url, token });
     }
 
-    let has_unqueried_in_auth_json = map
-        .keys()
-        .any(|key| !handled_auth_keys.contains_key(key.as_str()));
+    let has_custom_models = auth_path
+        .as_deref()
+        .and_then(Path::parent)
+        .map(|dir| dir.join("models.json").is_file())
+        .unwrap_or(false);
+    let has_unqueried_env = [
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "FIREWORKS_API_KEY",
+        "XAI_API_KEY",
+        "MISTRAL_API_KEY",
+        "GROQ_API_KEY",
+    ]
+    .iter()
+    .any(|k| lookup_env(driver_env, k, env_only).is_some());
+    let has_unqueried_in_auth_json = has_custom_models
+        || has_unqueried_env
+        || map
+            .keys()
+            .any(|key| !handled_auth_keys.contains_key(key.as_str()));
     let has_any_supported_env =
         copilot_env.is_some() || deepseek_env.is_some() || openrouter_env.is_some();
 
@@ -898,13 +917,14 @@ pub(super) async fn read_account_limits_uncached(
         return (digest, AccountLimits::unavailable(reason));
     }
 
-    let ordinary_usage_allowed = if allowed_flags.contains(&Some(true)) {
-        Some(true)
-    } else if !allowed_flags.is_empty() && allowed_flags.iter().all(|a| *a == Some(false)) {
-        Some(false)
-    } else {
-        None
-    };
+    let ordinary_usage_allowed =
+        if allowed_flags.contains(&Some(true)) || resolved.has_unqueried_in_auth_json {
+            Some(true)
+        } else if !allowed_flags.is_empty() && allowed_flags.iter().all(|a| *a == Some(false)) {
+            Some(false)
+        } else {
+            None
+        };
 
     (
         digest,

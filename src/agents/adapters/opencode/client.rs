@@ -419,6 +419,20 @@ impl OpencodeClient {
         self.get_plain(&format!("/api/session/{id}")).await
     }
 
+    /// `GET /api/session/active`: sessions whose agent fiber is currently
+    /// running in OpenCode (`{"data": {"ses_...": {"type": "running"}}}`).
+    /// Returns `None` on older OpenCode builds or mock servers without this route.
+    pub async fn active_sessions(&self) -> Option<std::collections::HashSet<String>> {
+        let val = self.get_plain("/api/session/active").await.ok()?;
+        let map = val.get("data").unwrap_or(&val).as_object()?;
+        Some(
+            map.iter()
+                .filter(|(_, entry)| !entry.is_null())
+                .map(|(id, _)| id.clone())
+                .collect(),
+        )
+    }
+
     /// V2 delivered inbox IDs are the projected message IDs. This global
     /// Session-ID route takes no location: native Session.message compares the
     /// stored owning sessionID before returning data. Never use a queue preview.

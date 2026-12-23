@@ -185,15 +185,73 @@ pub fn split_attachment_paths(text: &str) -> (&str, Vec<&str>) {
 /// attachments. Include this process's configured directory: isolated and
 /// portable installations need not use the platform's default folder name.
 pub fn gateway_upload_name(path: &str) -> Option<&str> {
-    let absolute = path.strip_prefix("file://").unwrap_or(path);
-    if !absolute.starts_with('/')
-        || absolute
-            .bytes()
-            .any(|b| matches!(b, b'\\' | b'%' | b'?' | b'#' | 0..=0x1f | 0x7f))
+    let path = if let Some(rest) = path.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\')
+        {
+            rest
+        } else {
+            return None;
+        }
+    } else {
+        path
+    };
+    if path
+        .bytes()
+        .any(|b| matches!(b, b'%' | b'?' | b'#' | 0..=0x1f | 0x7f))
     {
         return None;
     }
-    let name = absolute.rsplit('/').next()?;
+    let absolute = if let Some(rest) = path.strip_prefix("file://") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 4
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+            && matches!(bytes[3], b'/' | b'\\')
+        {
+            &rest[1..]
+        } else {
+            rest
+        }
+    } else if let Some(rest) = path.strip_prefix("sandbox://localhost") {
+        rest
+    } else if let Some(rest) = path.strip_prefix("sandbox://") {
+        rest
+    } else if let Some(rest) = path.strip_prefix("sandbox:") {
+        rest
+    } else {
+        path
+    };
+    if absolute.starts_with("//") || absolute.starts_with(r"\\") {
+        return None;
+    }
+    let bytes = absolute.as_bytes();
+    let after_root = if let Some(stripped) = absolute.strip_prefix('/') {
+        if stripped.contains('\\') {
+            return None;
+        }
+        stripped
+    } else if bytes.len() >= 4
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+    {
+        &absolute[3..]
+    } else {
+        return None;
+    };
+    let mut name = None;
+    for seg in after_root.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        name = Some(seg);
+    }
+    let name = name?;
     let (stem, ext) = name.rsplit_once('.')?;
     if ext.is_empty() || ext.len() > 10 || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return None;
@@ -215,13 +273,48 @@ pub fn gateway_upload_name(path: &str) -> Option<&str> {
     {
         return Some(name);
     }
-    if !absolute.contains("/muqun-gateway/uploads/") {
+    let normalized = if absolute.contains('\\') {
+        std::borrow::Cow::Owned(absolute.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(absolute)
+    };
+    if !normalized.contains("/muqun-gateway/uploads/") {
         return None;
     }
     // Refuse nested folders (`…/uploads/cursor-store/…`); App only accepts the
     // direct uploads file.
-    let after = absolute.split("/muqun-gateway/uploads/").nth(1)?;
+    let after = normalized.split("/muqun-gateway/uploads/").nth(1)?;
     (after == name).then_some(name)
+}
+
+/// True only for Pi's synthetic `formatDimensionNote` line appended after an
+/// uploaded image larger than 2000px (`[Image: original WxH, displayed at
+/// W2xH2. Multiply coordinates by S to map to original image.]`).
+fn is_pi_image_dimension_note(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("[Image: original ") else {
+        return false;
+    };
+    let Some(rest) = rest.strip_suffix(" to map to original image.]") else {
+        return false;
+    };
+    let Some((orig, after_orig)) = rest.split_once(", displayed at ") else {
+        return false;
+    };
+    let Some((disp, scale)) = after_orig.split_once(". Multiply coordinates by ") else {
+        return false;
+    };
+    let valid_dims = |dims: &str| {
+        dims.split_once('x').is_some_and(|(w, h)| {
+            !w.is_empty()
+                && !h.is_empty()
+                && w.bytes().all(|b| b.is_ascii_digit())
+                && h.bytes().all(|b| b.is_ascii_digit())
+        })
+    };
+    let valid_scale = !scale.is_empty()
+        && scale.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && scale.bytes().filter(|&b| b == b'.').count() <= 1;
+    valid_dims(orig) && valid_dims(disp) && valid_scale
 }
 
 /// App `splitUploadedAttachmentSuffix`: recover ByPath handoff paths and the
@@ -265,14 +358,22 @@ pub fn split_uploaded_attachment_suffix(text: &str) -> (&str, Vec<&str>) {
         return (text, Vec::new());
     }
     let mut attachments = Vec::new();
+    let mut saw_trailing_note = false;
     for line in lines {
-        let Some(path) = line.strip_prefix("- ") else {
-            return (text, Vec::new());
-        };
-        if gateway_upload_name(path).is_none() {
-            return (text, Vec::new());
+        if !saw_trailing_note {
+            if let Some(path) = line.strip_prefix("- ") {
+                if gateway_upload_name(path).is_none() {
+                    return (text, Vec::new());
+                }
+                attachments.push(path);
+                continue;
+            }
         }
-        attachments.push(path);
+        if !attachments.is_empty() && (line.is_empty() || is_pi_image_dimension_note(line)) {
+            saw_trailing_note = true;
+            continue;
+        }
+        return (text, Vec::new());
     }
     if attachments.is_empty() {
         return (text, Vec::new());
@@ -486,6 +587,12 @@ pub trait AgentPort: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// Whether `list_sessions` and `get_session` already report active in-flight
+    /// execution (`Busy`), rather than needing `MemoryMirror` to supply `Busy`.
+    fn reports_live_status(&self) -> bool {
+        true
+    }
+
     /// Whether `send_prompt` takes attachments natively or wants them listed
     /// in the text as host paths.
     fn attachment_mode(&self) -> AttachmentMode {
@@ -535,6 +642,13 @@ pub trait AgentPort: Send + Sync {
     /// strategy declares whether this uses launch wiring or a runtime API.
     fn adds_mcp_servers(&self) -> bool {
         false
+    }
+
+    /// Whether the adapter can attach per-run Muqun MCP tools for an
+    /// orchestration run (`run_tokens::session_servers`), even when its shared
+    /// runtime credential is currently withheld by a retained isolated session.
+    fn supports_run_mcp_servers(&self) -> bool {
+        self.adds_mcp_servers()
     }
 
     fn mcp_registration(&self) -> McpRegistration {
@@ -1069,8 +1183,23 @@ mod uploaded_suffix_tests {
             gateway_upload_name(ok),
             Some("fc263af9-df7b-4438-a079-861883eee43f.jpg")
         );
+        for win in [
+            r"C:\Users\ryu\AppData\Local\muqun-gateway\uploads\fc263af9-df7b-4438-a079-861883eee43f.jpg",
+            r"\\?\C:\Users\ryu\AppData\Local\muqun-gateway\uploads\fc263af9-df7b-4438-a079-861883eee43f.jpg",
+            "file:///C:/Users/ryu/AppData/Local/muqun-gateway/uploads/fc263af9-df7b-4438-a079-861883eee43f.jpg",
+        ] {
+            assert_eq!(
+                gateway_upload_name(win),
+                Some("fc263af9-df7b-4438-a079-861883eee43f.jpg"),
+                "{win}"
+            );
+        }
         assert!(gateway_upload_name(
             "/home/ryu/.local/share/muqun-gateway/uploads/cursor-store/s/a.jpg"
+        )
+        .is_none());
+        assert!(gateway_upload_name(
+            r"\\host\share\muqun-gateway\uploads\fc263af9-df7b-4438-a079-861883eee43f.jpg"
         )
         .is_none());
         assert!(gateway_upload_name("/tmp/photo.jpg").is_none());
@@ -1086,6 +1215,16 @@ mod uploaded_suffix_tests {
         assert_eq!(attachments, vec![path]);
         let fenced = format!("```\n{ATTACHED_FILES_MARKER}\n- {path}\n```");
         assert!(split_uploaded_attachment_suffix(&fenced).1.is_empty());
+
+        let pi_resized = format!(
+            "[Image #1] Check how this sidebar is configured{ATTACHED_FILES_MARKER}\n- {path}\n\n[Image: original 185x2048, displayed at 181x2000. Multiply coordinates by 1.02 to map to original image.]"
+        );
+        let (pi_body, pi_att) = split_uploaded_attachment_suffix(&pi_resized);
+        assert_eq!(pi_body, "[Image #1] Check how this sidebar is configured");
+        assert_eq!(pi_att, vec![path]);
+
+        let nonterminal = format!("{text}\nAfter the list");
+        assert!(split_uploaded_attachment_suffix(&nonterminal).1.is_empty());
     }
 
     #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]

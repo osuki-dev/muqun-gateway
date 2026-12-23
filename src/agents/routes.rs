@@ -1113,8 +1113,10 @@ async fn do_list_agent_sessions(
     }
 
     append_linked_children(state, query, agent_id, &mut sessions).await;
-    // Hide internal ephemeral sessions and dead sessions whose working directory no longer exists on disk.
+    // Hide internal ephemeral sessions, superseded Named Bot backing sessions,
+    // and dead sessions whose working directory no longer exists on disk.
     sessions.retain(|s| !state.agent_runtime.is_ephemeral_session(&s.asid.0));
+    filter_superseded_bot_sessions(state, &mut sessions).await;
     drop_missing_directory_sessions(&mut sessions, query.directory.as_deref());
     apply_session_parent_links(state, &mut sessions).await;
     sessions.retain(|session| query.keeps_parent(session.parent_id.as_deref()));
@@ -2124,6 +2126,9 @@ async fn do_send_agent_prompt(
         .mirror()
         .held_prompt_boundary(&session_id, body.delivery.as_deref())
         .await;
+    // Direct prompts in a session start an interactive turn for the viewer
+    // rather than continuing a finished callback-bound delegation to an old caller.
+    state.tasks.detach_idle_callback_tasks(state, asid).await;
     // Stamped before it goes: the turn it starts may delegate at once.
     let prompted = state.tasks.person_prompted(asid);
     let native_message_id = manager
@@ -2365,6 +2370,10 @@ async fn do_handoff_agent_session(
     let held_since = target_manager
         .mirror()
         .held_prompt_boundary(&target_sid, body.delivery.as_deref())
+        .await;
+    state
+        .tasks
+        .detach_idle_callback_tasks(state, &target_sid.0)
         .await;
     let prompted = state.tasks.person_prompted(&target_sid.0);
     let native_message_id = target_manager
@@ -3558,6 +3567,21 @@ pub async fn get_global_agent_catalog(
 // Global route handlers
 // ---------------------------------------------------------------------------
 
+async fn filter_superseded_bot_sessions(
+    state: &AppState,
+    sessions: &mut Vec<super::domain::AgentSessionInfo>,
+) {
+    if let Ok(superseded) =
+        crate::orchestration::bots::store::superseded_bot_sessions(&state.db).await
+    {
+        if !superseded.is_empty() {
+            sessions.retain(|s| {
+                !superseded.contains(&(s.agent_id.to_ascii_lowercase(), s.asid.0.clone()))
+            });
+        }
+    }
+}
+
 async fn list_agent_sessions_global(
     State(state): State<AppState>,
     Query(query): Query<AgentSessionsQuery>,
@@ -3595,6 +3619,7 @@ async fn list_agent_sessions_page(
         .map_err(agent_error)?;
     page.data
         .retain(|s| !state.agent_runtime.is_ephemeral_session(&s.asid.0));
+    filter_superseded_bot_sessions(&state, &mut page.data).await;
     drop_missing_directory_sessions(&mut page.data, query.directory.as_deref());
     apply_session_parent_links(&state, &mut page.data).await;
     page.data

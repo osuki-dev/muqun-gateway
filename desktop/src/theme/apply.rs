@@ -25,12 +25,23 @@ pub const DRAWN_SLOTS: &[&str] = &[
     "home.wallpaper",
     "shell.wallpaper",
     "home.composer.background",
+    "home.composer.decoration",
     "empty.artwork",
     "launch.artwork",
 ];
 
 /// The chrome glyphs this host replaces.
-pub const DRAWN_ICONS: &[&str] = &["chrome.settings", "home.arrow"];
+pub const DRAWN_ICONS: &[&str] = &[
+    "chrome.back",
+    "chrome.send",
+    "chrome.attach",
+    "chrome.create",
+    "chrome.scan",
+    "chrome.settings",
+    "chrome.parameters",
+    "chrome.conversation",
+    "home.arrow",
+];
 
 /// A replacement glyph, decoded: straight RGBA, `template` when its alpha is
 /// the shape and the theme supplies the colour.
@@ -257,6 +268,21 @@ pub fn current_title() -> Option<(String, Option<String>)> {
 /// The pack's replacement for chrome glyph `name`.
 pub fn glyph(name: &str) -> Option<Glyph> {
     read(|c| c.glyphs.get(name).cloned())
+}
+
+/// Active theme's ambient atmosphere for `scheme` (variant override, else top-level `effects`).
+pub fn ambient(scheme: ColorScheme) -> Option<super::pack::AmbientEffects> {
+    read(|c| c.manifest.ambient_effects(scheme == ColorScheme::Dark))
+}
+
+/// Active theme's optional `desktop` customization block (`schemaVersion` 2 or lenient extension).
+pub fn desktop() -> Option<super::pack::DesktopBlock> {
+    read(|c| c.manifest.desktop.clone())
+}
+
+/// Optional 64pt Home composer rim overhang (`home.composer.decoration`).
+pub fn composer_decoration(scheme: ColorScheme) -> Option<Art> {
+    art("home.composer.decoration", scheme)
 }
 
 /// Install `applied` now. Main thread. Returns how long the swap took.

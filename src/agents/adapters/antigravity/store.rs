@@ -68,6 +68,29 @@ pub(super) async fn list(
     .await
 }
 
+fn has_column(db: &rusqlite::Connection, table: &str, column: &str) -> bool {
+    let Ok(mut stmt) = db.prepare(&format!("PRAGMA table_info({table})")) else {
+        return false;
+    };
+    let found = match stmt.query_map([], |row| row.get::<_, String>(1)) {
+        Ok(mut rows) => rows.any(|row| row.ok().as_deref() == Some(column)),
+        Err(_) => false,
+    };
+    found
+}
+
+fn has_any_step_db(conversations_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(conversations_dir) else {
+        return false;
+    };
+    entries.take(256).filter_map(Result::ok).any(|entry| {
+        entry
+            .path()
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("db"))
+    })
+}
+
 pub(super) fn list_at(
     root: &Path,
     directory: Option<&str>,
@@ -78,29 +101,55 @@ pub(super) fn list_at(
         return Ok(Vec::new());
     }
     let db = open(&path)?;
-    let mut query = db
-        .prepare(
-            "SELECT conversation_id, title, preview, workspace_uris,
-                    max(strftime('%Y-%m-%dT%H:%M:%fZ', last_modified_time),
-                        strftime('%Y-%m-%dT%H:%M:%fZ', last_user_input_time))
-             FROM conversation_summaries
-             WHERE nesting_depth = 0 AND parent_conversation_id = '' AND step_count > 0
-             ORDER BY 5 DESC LIMIT ?1",
-        )
-        .map_err(|_| unavailable())?;
-    let rows = query
-        .query_map([MAX_ROWS as i64], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, Option<String>>(4)?,
-            ))
-        })
-        .map_err(|_| unavailable())?;
+    let has_app_dir = has_column(&db, "conversation_summaries", "app_data_dir");
+    let root_name = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("antigravity-cli");
+    let conversations_dir = root.join("conversations");
+    let require_step_file = has_any_step_db(&conversations_dir);
+
+    let sql = if has_app_dir {
+        "SELECT conversation_id, title, preview, workspace_uris,
+                max(strftime('%Y-%m-%dT%H:%M:%fZ', last_modified_time),
+                    strftime('%Y-%m-%dT%H:%M:%fZ', last_user_input_time))
+         FROM conversation_summaries
+         WHERE nesting_depth = 0
+           AND parent_conversation_id = ''
+           AND step_count > 0
+           AND (app_data_dir = '' OR app_data_dir = ?2)
+         ORDER BY 5 DESC LIMIT ?1"
+    } else {
+        "SELECT conversation_id, title, preview, workspace_uris,
+                max(strftime('%Y-%m-%dT%H:%M:%fZ', last_modified_time),
+                    strftime('%Y-%m-%dT%H:%M:%fZ', last_user_input_time))
+         FROM conversation_summaries
+         WHERE nesting_depth = 0 AND parent_conversation_id = '' AND step_count > 0
+         ORDER BY 5 DESC LIMIT ?1"
+    };
+    let mut query = db.prepare(sql).map_err(|_| unavailable())?;
+    let map_row = |row: &rusqlite::Row<'_>| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, Option<String>>(4)?,
+        ))
+    };
+    let collected: Vec<_> = if has_app_dir {
+        query
+            .query_map(rusqlite::params![MAX_ROWS as i64, root_name], map_row)
+            .map_err(|_| unavailable())?
+            .collect()
+    } else {
+        query
+            .query_map([MAX_ROWS as i64], map_row)
+            .map_err(|_| unavailable())?
+            .collect()
+    };
     let mut sessions = Vec::new();
-    for row in rows {
+    for row in collected {
         if stop.is_cancelled() {
             return Err(unavailable());
         }
@@ -109,6 +158,9 @@ pub(super) fn list_at(
             continue;
         };
         if !valid_id(&id) || directory.is_some_and(|wanted| wanted != cwd) {
+            continue;
+        }
+        if require_step_file && !conversations_dir.join(format!("{id}.db")).is_file() {
             continue;
         }
         // A task's first prompt ends with the task sentence; a preview

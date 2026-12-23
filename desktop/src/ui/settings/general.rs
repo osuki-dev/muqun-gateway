@@ -69,6 +69,24 @@ pub(super) fn page(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
         )],
     );
     let mut groups = vec![
+        group(
+            k,
+            "general-onboarding",
+            tr_ref(language, "Getting started"),
+            vec![row(
+                k,
+                "welcome-guide",
+                tr_ref(language, "Welcome & quick-start guide"),
+                tr_ref(
+                    language,
+                    "Review detected coding agents, auto-configure defaults, and pair Muqun App.",
+                ),
+                button(tr_ref(language, "Open guide"))
+                    .on_press(UiState::open_welcome_guide)
+                    .build(k)
+                    .key("open-welcome-guide"),
+            )],
+        ),
         group(k, "file-opening", tr_ref(language, "Files"), vec![row(k, "files-in-editor",
             tr_ref(language, "Open files directly in editor"),
             tr_ref(language, "Text and code use the editor below; images keep the built-in preview."),

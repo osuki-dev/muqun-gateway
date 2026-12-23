@@ -9,7 +9,7 @@ use super::{AgentOrigin, AgentRuntime};
 use crate::agents::ports::agent::{AgentError, AgentPort};
 use crate::discovery::{AgentAvailability, AgentDiscoveryInfo, AgentFeatures};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CopilotConfig {
     #[serde(default)]
@@ -17,6 +17,23 @@ pub struct CopilotConfig {
     /// An absolute executable path, otherwise normal PATH lookup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary: Option<String>,
+    /// Release verified idle native children; background reads never extend it.
+    #[serde(default = "default_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+}
+
+fn default_idle_timeout_secs() -> u64 {
+    crate::agents::adapters::acp::session::DEFAULT_IDLE_TIMEOUT_SECS
+}
+
+impl Default for CopilotConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            binary: None,
+            idle_timeout_secs: default_idle_timeout_secs(),
+        }
+    }
 }
 
 impl CopilotConfig {
@@ -78,6 +95,16 @@ impl CopilotState {
         // A lazy GitHub Copilot CLI driver owns sessions independently: a failed session's child
         // must not discard the other live sessions or trigger prompt replay.
         if runtime.manager_for_agent("copilot").await.is_some() {
+            if let Some(driver) = self.driver.get() {
+                if !driver.has_muqun_mcp() {
+                    if let Some(servers) = runtime
+                        .acp_muqun_mcp_servers("copilot", "GitHub Copilot CLI")
+                        .await
+                    {
+                        driver.set_mcp_servers(servers);
+                    }
+                }
+            }
             return true;
         }
         if self
@@ -105,6 +132,9 @@ impl CopilotState {
             Some(version),
             runtime.events_tx.clone(),
         );
+        driver.set_idle_timeout(std::time::Duration::from_secs(
+            self.config.idle_timeout_secs.max(1),
+        ));
         if let Some(servers) = runtime
             .acp_muqun_mcp_servers("copilot", "GitHub Copilot CLI")
             .await
@@ -268,6 +298,7 @@ printf 'GitHub Copilot CLI 1.0.114.\n'
                     copilot: CopilotConfig {
                         enabled,
                         binary: Some(binary.to_string_lossy().into_owned()),
+                        ..Default::default()
                     },
                     ..Default::default()
                 },

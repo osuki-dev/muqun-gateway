@@ -1784,14 +1784,6 @@ impl Step {
             return "noop";
         };
         item.status = ItemStatus::Skipped;
-        let tag = format!("s{task_id}.{}", item.attempt);
-        let text = format!(
-            "The person skipped \"{}\". Continue without it.",
-            item.title
-        );
-        if let Some(lead) = self.lead_id() {
-            self.send(&lead, tag, text, SendMode::Turn);
-        }
         self.work_settled();
         "skip_item"
     }
@@ -2112,6 +2104,9 @@ impl Step {
     fn review_step(&mut self) -> &'static str {
         if self.paused() {
             return "recorded";
+        }
+        if self.state.skip_review && self.state.gates.rejection.is_none() {
+            return self.finish();
         }
         let mut health: Vec<CandidateStatus> = Vec::new();
         let known = self

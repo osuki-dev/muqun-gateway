@@ -73,6 +73,12 @@ ALTER TABLE tasks ADD COLUMN result_json TEXT;
 CREATE INDEX tasks_by_run ON tasks(run_id) WHERE run_id IS NOT NULL;
 ", "
 CREATE INDEX tasks_by_client_ref ON tasks(client_ref) WHERE client_ref IS NOT NULL;
+", "
+CREATE TABLE task_reports(
+  task_id TEXT PRIMARY KEY,
+  report TEXT NOT NULL,
+  updated_ms INTEGER NOT NULL
+);
 "],
 };
 
@@ -320,7 +326,9 @@ impl TaskStore for SqliteTaskStore {
             let from = task.state;
             let seq = next_seq(&tx)?;
             task.state = change.to;
-            if let Some(summary) = change.summary {
+            if change.clear_round {
+                task.summary = change.summary;
+            } else if let Some(summary) = change.summary {
                 task.summary = Some(summary);
             }
             if let Some(code) = change.exit_code {
@@ -334,13 +342,15 @@ impl TaskStore for SqliteTaskStore {
             }
             task.updated_ms = now_ms();
             task.seq = seq;
-            if reopens {
+            if reopens || change.clear_round {
                 task.reopened_ms = Some(change.reopened_ms.unwrap_or(task.updated_ms));
-                task.reopen_count = change.reopen_count.unwrap_or(task.reopen_count + 1);
+                if reopens {
+                    task.reopen_count = change.reopen_count.unwrap_or(task.reopen_count + 1);
+                }
                 task.exit_code = None;
             }
             tx.execute(
-                "UPDATE tasks SET state=?2, summary=?3, exit_code=?4, binding=?5, updated_ms=?6, seq=?7, session_title=?8, reopened_ms=?9, reopen_count=?10 WHERE id=?1",
+                "UPDATE tasks SET state=?2, summary=?3, exit_code=?4, binding=?5, updated_ms=?6, seq=?7, session_title=?8, reopened_ms=?9, reopen_count=?10, result_json=CASE WHEN ?11 THEN NULL ELSE result_json END WHERE id=?1",
                 params![
                     task.id.0,
                     enum_text(&task.state)?,
@@ -352,6 +362,7 @@ impl TaskStore for SqliteTaskStore {
                     task.session_title,
                     task.reopened_ms.map(|at| at as i64),
                     task.reopen_count as i64,
+                    change.clear_round,
                 ],
             )?;
             append_event(
@@ -512,6 +523,7 @@ impl TaskStore for SqliteTaskStore {
                 "SELECT {TASK_COLUMNS}, target, barrier_group FROM tasks JOIN task_notices ON task_id = id \
                  WHERE state IN ({reported}) AND updated_ms >= ?1 \
                  AND (told_seq IS NULL OR told_seq != seq) \
+                 AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.task_id = tasks.id AND e.seq = tasks.seq AND e.source = 'superseded') \
                  ORDER BY updated_ms DESC LIMIT ?2"
             ))?;
             let rows = stmt.query_map(params![since_ms as i64, limit as i64], |r| {
@@ -978,6 +990,10 @@ fn delete_tasks(
         "DELETE FROM task_notices WHERE task_id NOT IN (SELECT id FROM tasks)",
         [],
     )?;
+    tx.execute(
+        "DELETE FROM task_reports WHERE task_id NOT IN (SELECT id FROM tasks)",
+        [],
+    )?;
     // A deleted session's tombstone is needed only while a ledger
     // task still names it.
     tx.execute(
@@ -1153,6 +1169,7 @@ mod tests {
             None,
             &[
                 MIGRATION,
+                crate::tasks::attempts::MIGRATION,
                 crate::mcp::session_tokens::MIGRATION,
                 crate::mcp::run_tokens::MIGRATION,
                 crate::orchestration::MIGRATION,

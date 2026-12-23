@@ -635,6 +635,7 @@ pub struct UiState {
     pub user_config_broken: Option<String>,
     pub dark: bool,
     pub system_dark: std::cell::Cell<Option<bool>>,
+    pub omarchy_dark: std::cell::Cell<Option<bool>>,
     pub system_reduced_motion: std::cell::Cell<bool>,
     pub mode: Mode,
     pub settings_tab: SettingsTab,
@@ -645,6 +646,8 @@ pub struct UiState {
     pub dock_focused: bool,
     /// Target session binding for the Git and Activity panels (follow focus or pinned).
     pub panel_target: PanelTarget,
+    /// Normalized pointer position `[-1.0..=1.0, -1.0..=1.0]` over Home for 2.5D depth parallax.
+    pub home_pointer: [f32; 2],
     /// The open dropdown or row menu.
     pub menu: Option<OpenMenu>,
 
@@ -701,6 +704,7 @@ pub struct UiState {
     start_catalog_failed: bool,
     pub completions: Vec<DirectoryEntry>,
     pub staged: Vec<StagedFile>,
+    pub start_staged: Vec<StagedFile>,
     pub queue: Vec<InboxItem>,
     pub file_hits: Vec<FileHit>,
     /// Monotonic counter for `@` file searches; stale async results are dropped.
@@ -746,6 +750,9 @@ pub struct UiState {
     pub pending_image_uploads: std::collections::HashSet<u64>,
     /// Immediate local preview paths for in-flight image attachments keyed by `draft_token`.
     pub pending_image_previews: HashMap<u64, PathBuf>,
+    /// Submit requested while an attachment upload was still finishing
+    /// (`(slot, computer, session_asid, queue)`), flushed on stage completion.
+    pub pending_staged_send: Option<(Slot, String, Option<String>, bool)>,
     pub pending_submit: Option<(u64, Slot)>,
     /// Submitted draft text and dropped skill args for non-echoed submits (`/` & `$`),
     /// so we only clear matching drafts and toast `"Skill started"` after acceptance.
@@ -766,6 +773,11 @@ pub struct UiState {
     /// `turn/start` acceptance, so background metadata/runtime updates do not
     /// snap the composer pill back to the previous turn's model.
     pub staged_session_models: HashMap<(String, String), ModelRef>,
+    /// Optimistically deleted `(computer, asid)` entries held for a short grace
+    /// window so in-flight list polls do not flash a deleted row back into the
+    /// sidebar before `hub.delete` finishes; cleared on error so failed deletes
+    /// recover on refresh.
+    pub pending_deletes: HashMap<(String, String), std::time::Instant>,
 
     pub diff_stat: DiffStat,
     pub diff: Option<DiffState>,
@@ -907,6 +919,10 @@ pub struct UiState {
     pub timeline_search: TimelineSearch,
     /// First agents discovery finished (empty list still counts).
     pub agents_seen: bool,
+    /// Whether the interactive welcome & quick-start guide was opened on demand.
+    pub welcome_open: bool,
+    /// Active step inside the 3-step welcome & quick-start wizard.
+    pub welcome_step: welcome::WelcomeStep,
     /// What the desktop keeps on disk (Settings → Storage), once scanned.
     pub storage: Option<crate::model::storage::StorageReport>,
     pub gateway_storage: std::collections::BTreeMap<
@@ -916,7 +932,7 @@ pub struct UiState {
     /// The terminal panel on the right (`ui/terminal_panel.rs`).
     pub term: terminal_panel::TermPanel,
     /// What the status icon last showed (`ui/tray.rs`).
-    tray_shown: Option<(crate::config::Language, Vec<(String, String)>)>,
+    tray_shown: Option<tray::TrayShown>,
     /// The command palette (`ui/palette.rs`), when open.
     pub palette: Option<palette::Palette>,
     /// Filter query and keyboard cursor inside an empty split pane's session picker.
@@ -1044,6 +1060,7 @@ impl UiState {
             computer_generations: HashMap::new(),
             dark,
             system_dark: Default::default(),
+            omarchy_dark: Default::default(),
             system_reduced_motion: Default::default(),
             mode: Mode::Home,
             settings_tab: SettingsTab::Agents,
@@ -1056,6 +1073,7 @@ impl UiState {
             right_open: false,
             dock_focused: false,
             panel_target: PanelTarget::FollowFocused,
+            home_pointer: [0.0, 0.0],
             menu: None,
             sessions: Vec::new(),
             directories: HashMap::new(),
@@ -1094,6 +1112,7 @@ impl UiState {
             start_catalog_failed: false,
             completions: Vec::new(),
             staged: Vec::new(),
+            start_staged: Vec::new(),
             queue: Vec::new(),
             file_hits: Vec::new(),
             file_search_generation: 0,
@@ -1121,6 +1140,7 @@ impl UiState {
             pending_file_targets: Default::default(),
             pending_image_uploads: Default::default(),
             pending_image_previews: HashMap::new(),
+            pending_staged_send: None,
             pending_submit: None,
             pending_submit_detail: None,
             echoes: HashMap::new(),
@@ -1128,6 +1148,7 @@ impl UiState {
             echo_tokens: HashSet::new(),
             adoption_reads: HashMap::new(),
             staged_session_models: HashMap::new(),
+            pending_deletes: HashMap::new(),
             diff_stat: DiffStat::default(),
             diff: None,
             show_diff: false,
@@ -1232,6 +1253,8 @@ impl UiState {
             composer_queue_page: None,
             timeline_search: TimelineSearch::default(),
             agents_seen: false,
+            welcome_open: false,
+            welcome_step: welcome::WelcomeStep::Agents,
             storage: None,
             gateway_storage: Default::default(),
             viewer: None,
@@ -1326,6 +1349,7 @@ impl UiState {
             crate::theme::apply::backdrop(scheme, true),
             crate::theme::apply::backdrop(scheme, false),
             crate::theme::apply::home_artwork(scheme),
+            crate::theme::apply::composer_decoration(scheme),
         ]
         .into_iter()
         .flatten()
@@ -1421,6 +1445,7 @@ impl UiState {
         if matches!(edit, ConfigEdit::FlatToolCalls(_)) {
             self.sync_tool_grouping();
         }
+        self.sync_tray();
         self.send(Command::Edit(edit));
     }
 
@@ -1482,12 +1507,7 @@ impl UiState {
             let old_disabled = self.cfg.plugins_disabled.clone();
 
             self.cfg.apply_user_config(user_cfg);
-            if self.cfg.appearance.theme_id == crate::theme::omarchy::ID {
-                if let Some((_, scheme)) = crate::theme::apply::current_choice() {
-                    self.cfg.appearance.scheme = scheme;
-                }
-            }
-            self.dark = !matches!(self.cfg.appearance.scheme, Scheme::Light);
+            self.dark = self.effective_dark();
             keymap::sync_active_keymap(&self.cfg.keymap);
             self.sync_tool_grouping();
 
@@ -2442,7 +2462,7 @@ impl UiState {
                 selected: self.selected.take(),
                 timelines: std::mem::take(&mut self.timelines),
                 tasks: std::mem::take(&mut self.tasks),
-                staged: std::mem::take(&mut self.staged),
+                staged: std::mem::take(&mut self.start_staged),
                 branches: std::mem::take(&mut self.branches),
                 tiles: std::mem::take(&mut self.tiles),
                 focus: self.focus,
@@ -2476,7 +2496,7 @@ impl UiState {
                 self.selected = restored.selected;
                 self.timelines = restored.timelines;
                 self.tasks = restored.tasks;
-                self.staged = restored.staged;
+                self.start_staged = restored.staged;
                 self.branches = restored.branches;
                 self.tiles = if restored.tiles.is_empty() {
                     vec![Tile::default()]
@@ -2494,6 +2514,7 @@ impl UiState {
                 }
                 pending_receipts = restored.pending_receipts;
             } else {
+                self.start_staged.clear();
                 self.tiles = vec![Tile::default()];
                 self.focus = 0;
                 self.selected = None;
@@ -2757,8 +2778,8 @@ impl UiState {
     }
 
     pub fn set_scheme(&mut self, scheme: Scheme) {
-        self.dark = !matches!(scheme, Scheme::Light);
         self.edit(ConfigEdit::Scheme(scheme));
+        self.dark = self.effective_dark();
     }
 
     /// Waiting prompts across every session: (asid, permission or form count).
@@ -2970,6 +2991,7 @@ impl UiState {
         self.send(Command::Compose(
             crate::model::compose::ComposeCommand::ListPeers,
         ));
+        self.sync_tray();
         composer::restore_attachments(self);
     }
 
@@ -3416,6 +3438,9 @@ impl UiState {
             return;
         }
         self.release_plugin_page();
+        if mode != Mode::Home {
+            self.home_pointer = [0.0, 0.0];
+        }
         self.mode = mode;
         composer::restore_attachments(self);
         match mode {
@@ -3445,6 +3470,7 @@ impl UiState {
             }
             _ => {}
         }
+        self.sync_tray();
     }
 
     pub fn open_settings(&mut self, tab: SettingsTab) {
@@ -4915,6 +4941,7 @@ impl UiState {
 
     /// Route native keyboard focus after activating a split pane.
     pub(super) fn focus_pane_input(&mut self, tx: &mut rune::Tx) {
+        fx::trigger_kinetic_wake();
         match self.tiles.get(self.focus).map(|tile| &tile.content) {
             Some(TileContent::Session(_)) if !self.timeline_search.active => {
                 tx.focus("draft", false)
@@ -4927,6 +4954,7 @@ impl UiState {
     /// Give tile `i` the keyboard: its session or window becomes active,
     /// and the old focused tile keeps its state in its slot.
     pub fn focus_tile(&mut self, i: usize) {
+        fx::trigger_kinetic_wake();
         self.dock_focused = self
             .tiles
             .get(i)
@@ -4971,6 +4999,7 @@ impl UiState {
             return;
         }
         let old = self.take_slot();
+        self.pending_staged_send = None;
         self.tiles[self.focus].slot = old;
         let new = std::mem::take(&mut self.tiles[i].slot);
         self.put_slot(new);
@@ -5021,6 +5050,7 @@ impl UiState {
             _ => {}
         }
         composer::restore_attachments(self);
+        self.sync_tray();
     }
 
     /// Ensure `s.term.active_tab` matches the terminal tab bound to tile `i`.
@@ -6042,25 +6072,16 @@ impl UiState {
                     }
                 }
                 Update::SessionGone(asid) => {
-                    self.sessions.retain(|s| s.asid.0 != asid);
-                    self.waiting_perms.remove(&asid);
-                    self.waiting_forms.remove(&asid);
-                    if let Some(i) = self.tile_of(&asid) {
-                        if self.in_split() {
-                            self.close_tile(i);
-                        }
-                    }
-                    self.timelines.remove(&asid);
-                    if self.selected.as_deref() == Some(asid.as_str()) {
-                        self.selected = None;
-                        self.mode = Mode::Home;
-                    }
+                    let comp = self.current_computer().to_string();
+                    self.pending_deletes.remove(&(comp, asid.clone()));
+                    self.evict_session_local(&asid);
                 }
                 Update::Snapshot(snapshot) => self.on_snapshot(*snapshot, false),
                 Update::SnapshotRefresh(snapshot) => self.on_snapshot(*snapshot, true),
                 Update::Event(event) => self.apply_event(*event),
                 Update::Error(mut err) => {
                     self.compacting_sessions.clear();
+                    self.pending_deletes.clear();
                     err.message = crate::model::inbox::clean_error_message(&err.message);
                     self.status = err.message.clone();
                     self.error_at = Some(std::time::Instant::now());
@@ -6657,23 +6678,29 @@ impl UiState {
                 }
             }
             ThemeUpdate::SystemRefreshed(applied) => {
-                if self.cfg.appearance.theme_id == crate::theme::omarchy::ID {
-                    let scheme = applied.scheme;
-                    if crate::theme::apply::activate(applied).is_ok() {
-                        self.cfg.appearance.scheme = scheme;
-                        self.dark = scheme == Scheme::Dark;
-                    }
+                self.omarchy_dark.set(Some(applied.scheme == Scheme::Dark));
+                if self.cfg.appearance.theme_id == crate::theme::omarchy::ID
+                    && crate::theme::apply::activate(applied).is_ok()
+                {
+                    self.dark = self.effective_dark();
                 }
+            }
+            ThemeUpdate::SystemModeChanged(dark) => {
+                self.omarchy_dark.set(Some(dark));
+                self.dark = self.effective_dark();
             }
             ThemeUpdate::Applied(applied) => {
                 let (id, scheme) = (applied.manifest.id.clone(), applied.scheme);
                 match crate::theme::apply::activate(applied) {
                     Ok(_) => {
                         self.cfg.appearance.theme_id = id.clone();
-                        self.cfg.appearance.scheme = scheme;
-                        self.dark = !matches!(scheme, Scheme::Light);
+                        if id != crate::theme::omarchy::ID {
+                            self.cfg.appearance.scheme = scheme;
+                        }
+                        self.dark = self.effective_dark();
                         self.status = format!("Theme: {id}");
                         self.arm_splash(splash::SplashKind::Theme);
+                        fx::trigger_theme_reveal();
                     }
                     Err(err) => self.toast("Could not apply theme", Some(format!("{err:#}"))),
                 }
@@ -6724,11 +6751,17 @@ impl UiState {
     pub(crate) fn reconcile_start_agent(&mut self) {
         let current = self.agents.iter().find(|a| a.id == self.start_agent);
         let hidden = current.is_some_and(|a| self.is_agent_hidden_in_picker(a));
+        let current_usable =
+            current.is_some_and(|a| agents::Standing::of(a) == agents::Standing::Usable);
         let has_visible_alternative = self.agents.iter().any(|a| {
             agents::Standing::of(a) == agents::Standing::Usable
                 && !self.is_agent_hidden_in_picker(a)
         });
-        if current.is_some() && !(hidden && has_visible_alternative) {
+        let auto_upgrade = !self.start_agent_explicit
+            && self.cfg.general.last_agent.is_none()
+            && !current_usable
+            && has_visible_alternative;
+        if current.is_some() && !(hidden && has_visible_alternative) && !auto_upgrade {
             return;
         }
         let Some(next) = self.preferred_visible_start_agent() else {
@@ -6753,22 +6786,130 @@ impl UiState {
         }
     }
 
+    pub fn open_welcome_guide(&mut self) {
+        self.palette = None;
+        self.keys_sheet = None;
+        self.menu = None;
+        self.welcome_step = welcome::WelcomeStep::Agents;
+        self.welcome_open = true;
+    }
+
+    /// One-click startup auto-configuration: select the best ready coding agent
+    /// (preserving an already-usable explicit choice) and pre-fill the project
+    /// folder from discovered local sessions when unset, reporting accurately
+    /// what changed.
+    pub fn auto_configure_discovered_agents(&mut self) {
+        let lang = self.cfg.general.language;
+        let has_usable = self
+            .agents
+            .iter()
+            .any(|a| agents::Standing::of(a) == agents::Standing::Usable);
+        if !has_usable {
+            self.toast(
+                copy::tr(lang, "No ready coding agent found"),
+                Some(copy::tr(
+                    lang,
+                    "Sign in via terminal or enable an agent in Settings → Agents.",
+                )),
+            );
+            return;
+        }
+        let current_usable = self
+            .agents
+            .iter()
+            .find(|a| a.id == self.start_agent)
+            .is_some_and(|a| {
+                agents::Standing::of(a) == agents::Standing::Usable
+                    && !self.is_agent_hidden_in_picker(a)
+            });
+        let mut changed_agent = false;
+        if !(self.start_agent_explicit && current_usable) {
+            if let Some(best) = self.preferred_visible_start_agent() {
+                if best != self.start_agent {
+                    self.start_agent = best;
+                    self.start_agent_explicit = false;
+                    self.start_model = None;
+                    self.start_model_explicit = false;
+                    self.start_mode = None;
+                    self.start_catalog = None;
+                    self.start_catalog_request = 0;
+                    self.start_catalog_failed = false;
+                    self.send(Command::LoadProjects {
+                        agent: self.start_agent.clone(),
+                    });
+                    self.refresh_start_catalog();
+                    changed_agent = true;
+                }
+            }
+        }
+        let prev_cwd = self.start_cwd.text.clone();
+        self.prefill_start_cwd_from_sessions();
+        let changed_cwd = self.start_cwd.text != prev_cwd;
+        let chosen_name = agents::name(&self.start_agent, &self.agents);
+        if changed_agent || changed_cwd {
+            self.toast(
+                copy::tr(lang, "Agents auto-configured"),
+                Some(format!("{}: {chosen_name}", copy::tr_ref(lang, "Default"))),
+            );
+        } else {
+            self.toast(
+                copy::tr(lang, "Ready to start"),
+                Some(format!("{}: {chosen_name}", copy::tr_ref(lang, "Default"))),
+            );
+        }
+    }
+
+    fn prefill_start_cwd_from_sessions(&mut self) {
+        if self.start_cwd_explicit
+            || !self.cfg.general.last_cwd.is_empty()
+            || self.cfg.general.default_cwd.is_some()
+            || !matches!(self.current_computer(), "" | "self" | "local")
+        {
+            return;
+        }
+        let home = dirs::home_dir().map(|p| p.display().to_string());
+        let current = self.start_cwd.text.trim();
+        let is_default_home =
+            current.is_empty() || current == "~" || home.as_deref().is_some_and(|h| current == h);
+        if !is_default_home {
+            return;
+        }
+        if let Some(dir) = self
+            .sessions
+            .iter()
+            .filter_map(|s| s.directory.as_deref())
+            .map(str::trim)
+            .find(|d| !d.is_empty() && home.as_deref().is_none_or(|h| *d != h))
+            .map(str::to_owned)
+        {
+            self.start_cwd = TextEdit::new(dir);
+            self.refresh_start_catalog();
+        }
+    }
+
     fn on_agents(&mut self, agents: Vec<AgentDiscoveryInfo>) {
         self.status = format!("{} agent(s) discovered", agents.len());
         let first = !self.agents_seen;
         self.agents_seen = true;
         self.agents = agents;
-        let known = self.agents.iter().any(|a| a.id == self.start_agent);
-        let current_hidden = self
-            .agents
-            .iter()
-            .find(|a| a.id == self.start_agent)
-            .is_some_and(|a| self.is_agent_hidden_in_picker(a))
+        let current = self.agents.iter().find(|a| a.id == self.start_agent);
+        let known = current.is_some();
+        let current_usable =
+            current.is_some_and(|a| agents::Standing::of(a) == agents::Standing::Usable);
+        let has_usable = self.agents.iter().any(|a| {
+            agents::Standing::of(a) == agents::Standing::Usable
+                && !self.is_agent_hidden_in_picker(a)
+        });
+        let current_hidden = current.is_some_and(|a| self.is_agent_hidden_in_picker(a))
             && self
                 .agents
                 .iter()
                 .any(|a| a.enabled && !self.is_agent_hidden_in_picker(a));
-        if !known || current_hidden {
+        let auto_upgrade = !self.start_agent_explicit
+            && self.cfg.general.last_agent.is_none()
+            && !current_usable
+            && has_usable;
+        let switched_agent = if !known || current_hidden || auto_upgrade {
             self.start_agent_explicit = false;
             self.start_model = None;
             self.start_model_explicit = false;
@@ -6776,13 +6917,19 @@ impl UiState {
             self.start_catalog = None;
             self.start_catalog_request = 0;
             self.start_catalog_failed = false;
-            self.start_agent = self.preferred_visible_start_agent().unwrap_or_default();
-        }
+            let next = self.preferred_visible_start_agent().unwrap_or_default();
+            let changed = next != self.start_agent;
+            self.start_agent = next;
+            changed
+        } else {
+            false
+        };
         if first {
             if self.start_cwd.text.is_empty() {
                 let cwd = self.start_default_directory(&self.start_agent);
                 self.start_cwd = TextEdit::new(cwd.display().to_string());
             }
+            self.prefill_start_cwd_from_sessions();
             if !self.start_agent.is_empty() {
                 self.send(Command::LoadProjects {
                     agent: self.start_agent.clone(),
@@ -6793,9 +6940,13 @@ impl UiState {
             orchestration::ensure_settings_read(self);
             orchestration::bots::ensure_shown_read(self);
         } else if !self.start_agent.is_empty()
-            && self.start_catalog.is_none()
-            && self.start_catalog_request == 0
+            && (switched_agent || (self.start_catalog.is_none() && self.start_catalog_request == 0))
         {
+            if switched_agent {
+                self.send(Command::LoadProjects {
+                    agent: self.start_agent.clone(),
+                });
+            }
             self.refresh_start_catalog();
         }
         if !self.agent_settings.loading && self.agent_settings.loaded.is_none() {
@@ -6821,10 +6972,71 @@ impl UiState {
         }
     }
 
+    pub(in crate::ui) fn evict_session_local(&mut self, asid: &str) {
+        self.sessions.retain(|s| s.asid.0 != asid);
+        self.waiting_perms.remove(asid);
+        self.waiting_forms.remove(asid);
+        if let Some(i) = self.tile_of(asid) {
+            if self.in_split() {
+                self.close_tile(i);
+            }
+        }
+        self.timelines.remove(asid);
+        if self.selected.as_deref() == Some(asid) {
+            self.selected = None;
+            self.mode = Mode::Home;
+        }
+    }
+
+    /// Optimistically remove `asid` on `computer` at once so the sidebar and
+    /// open tiles reflect `Delete` with zero lag, while dispatching
+    /// [`Command::DeleteSession`] to the owning hub in the background.
+    pub(in crate::ui) fn delete_session_on(&mut self, computer: &str, asid: &str) {
+        let comp = crate::config::normalize_active_computer(computer);
+        self.pending_deletes
+            .insert((comp.clone(), asid.to_owned()), std::time::Instant::now());
+        self.sync_session_computer(&comp, asid);
+        if comp == self.current_computer() {
+            self.evict_session_local(asid);
+        } else {
+            if let Some(data) = self.computer_data.get_mut(&comp) {
+                data.sessions.retain(|s| s.asid.0 != asid);
+            }
+            if self.session_open_on_computer(&comp, asid) {
+                self.waiting_perms.remove(asid);
+                self.waiting_forms.remove(asid);
+                if let Some(i) = self.tile_of_on(&comp, asid) {
+                    if self.in_split() {
+                        self.close_tile(i);
+                    }
+                }
+                self.timelines.remove(asid);
+                if !self.in_split()
+                    && self.selected.as_deref() == Some(asid)
+                    && self.active_session_computer() == comp
+                {
+                    self.selected = None;
+                    self.mode = Mode::Home;
+                }
+            }
+        }
+        self.send(Command::DeleteSession(AgentSessionId(asid.to_owned())));
+    }
+
     pub(super) fn merge_sessions_on(&mut self, computer: &str, incoming: Vec<AgentSessionInfo>) {
+        const DELETE_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
+        let now = std::time::Instant::now();
+        self.pending_deletes
+            .retain(|_, deleted_at| now.saturating_duration_since(*deleted_at) < DELETE_GRACE);
         let computer = crate::config::normalize_active_computer(computer);
         let is_current = computer == self.current_computer();
         for mut info in incoming {
+            if self
+                .pending_deletes
+                .contains_key(&(computer.clone(), info.asid.0.clone()))
+            {
+                continue;
+            }
             if let Some(preserved) = self.orchestration.preserved_titles.get(&info.asid.0) {
                 // A fresh session title is authoritative, including renames
                 // from another device. Preserve only against legacy internal
@@ -6885,6 +7097,27 @@ impl UiState {
         };
         target.sort_by_key(|s| std::cmp::Reverse(s.updated_ms));
         target.truncate(SESSIONS_KEPT);
+        if is_current {
+            self.prefill_start_cwd_from_sessions();
+            if !self.start_agent_explicit && self.cfg.general.last_agent.is_none() {
+                if let Some(best) = self.preferred_visible_start_agent() {
+                    if best != self.start_agent && self.sessions.iter().any(|s| s.agent_id == best)
+                    {
+                        self.start_agent = best;
+                        self.start_model = None;
+                        self.start_model_explicit = false;
+                        self.start_mode = None;
+                        self.start_catalog = None;
+                        self.start_catalog_request = 0;
+                        self.start_catalog_failed = false;
+                        self.send(Command::LoadProjects {
+                            agent: self.start_agent.clone(),
+                        });
+                        self.refresh_start_catalog();
+                    }
+                }
+            }
+        }
     }
 
     fn on_session_directory_changed(&mut self, computer: &str, info: &AgentSessionInfo) {
@@ -7424,6 +7657,8 @@ impl UiState {
                 }
             }
             Update::SessionGone(asid) => {
+                self.pending_deletes
+                    .remove(&(computer.clone(), asid.clone()));
                 if let Some(data) = self.computer_data.get_mut(&computer) {
                     data.sessions.retain(|s| s.asid.0 != asid);
                 }
@@ -7878,6 +8113,7 @@ impl UiState {
                                 self.mention_file_tokens.clear();
                                 self.persist_draft(slot);
                             }
+                            self.staged.clear();
                         }
                         Slot::Start => {
                             if should_clear(&self.start_draft) {
@@ -7885,9 +8121,9 @@ impl UiState {
                                 self.mention_file_tokens.clear();
                                 self.persist_draft(slot);
                             }
+                            self.start_staged.clear();
                         }
                     }
-                    self.staged.clear();
                     if let Some((_, _, Some(args))) = detail {
                         composer::toast_skill_args(self, &args);
                     }
@@ -8098,7 +8334,12 @@ impl UiState {
     /// the scheme follows it (`Scheme::System`), else the configured one.
     /// `dark` alone is the configured preference, not the system appearance.
     pub fn effective_dark(&self) -> bool {
-        self.is_dark(self.system_dark.get().unwrap_or(self.dark))
+        let sys = self
+            .omarchy_dark
+            .get()
+            .or_else(|| self.system_dark.get())
+            .unwrap_or(self.dark);
+        self.is_dark(sys)
     }
 
     pub fn look(&self) -> Look {
@@ -8111,6 +8352,30 @@ impl UiState {
         } else {
             ColorScheme::Light
         }
+    }
+
+    /// Active Home 2.5D pointer parallax strength (`0.0..=1.0`), or `0.0` outside
+    /// Home or when theme effects / motion are disabled.
+    pub fn home_parallax_factor(&self) -> f32 {
+        if self.mode != Mode::Home || !self.look().effects {
+            return 0.0;
+        }
+        crate::theme::apply::desktop()
+            .and_then(|d| d.parallax)
+            .unwrap_or(0.35)
+            .clamp(0.0, 1.0)
+    }
+
+    /// Pointer-driven `[dx, dy]` shift for a Home depth layer.
+    pub fn home_parallax_offset(&self, depth_x: f32, depth_y: f32) -> [f32; 2] {
+        let factor = self.home_parallax_factor();
+        if factor <= 0.0 {
+            return [0.0, 0.0];
+        }
+        [
+            self.home_pointer[0] * factor * depth_x,
+            self.home_pointer[1] * factor * depth_y,
+        ]
     }
 
     /// Whether a session has a permission or form waiting on the owner.
@@ -8353,8 +8618,12 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     if FIRST_FRAME.swap(false, std::sync::atomic::Ordering::Relaxed) {
         tracing::debug!("build_ui");
     }
-    let system_dark = cx.system_dark();
-    s.system_dark.set(Some(system_dark));
+    let portal_dark = cx.system_dark();
+    if s.system_dark.get() != Some(portal_dark) {
+        s.system_dark.set(Some(portal_dark));
+        s.omarchy_dark.set(None);
+    }
+    let system_dark = s.omarchy_dark.get().unwrap_or(portal_dark);
     s.system_reduced_motion.set(cx.is_reduced_motion());
     let dark = s.is_dark(system_dark);
     let scheme = if dark {
@@ -8409,7 +8678,9 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     if s.error.is_some() || !s.toasts.is_empty() || s.file_lookup.is_some() {
         layer.push(notifications::region(s, &k));
     }
-    rune_kit::root(body, layer)
+    rune_kit::root(body, layer).on_paste_content(|s: &mut UiState, content, tx| {
+        composer::take_window_paste(s, content, tx)
+    })
 }
 
 /// Park on the inbox condition variable and push coalesced batches into Rune state.
@@ -9721,5 +9992,92 @@ mod tests {
         rt.frame(0.016);
         assert!(rt.state.toasts.is_empty());
         assert!(rt.stats.commits > commits_after_settle);
+    }
+
+    #[test]
+    fn custom_theme_preserves_system_scheme_after_omarchy_light_and_follows_dark_transition() {
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.splash = None;
+        s.cfg.appearance.scheme = Scheme::System;
+
+        let manifest: Arc<crate::theme::pack::Manifest> = Arc::new(
+            serde_json::from_str(crate::theme::COVER_COURIER_JSON).expect("cover-courier manifest"),
+        );
+
+        // 1. User is on `system-omarchy` during daytime Light mode (`applied.scheme == Light`).
+        let mut omarchy_manifest = (*manifest).clone();
+        omarchy_manifest.id = crate::theme::omarchy::ID.to_string();
+        s.on_theme(ThemeUpdate::Applied(crate::theme::apply::AppliedTheme {
+            manifest: Arc::new(omarchy_manifest),
+            scheme: Scheme::Light,
+            images: Default::default(),
+            sizes: Default::default(),
+            glyphs: Default::default(),
+            requested: std::time::Instant::now(),
+        }));
+        assert_eq!(
+            s.cfg.appearance.scheme,
+            Scheme::System,
+            "applying system-omarchy in Light mode must never overwrite Scheme::System"
+        );
+        assert!(!s.is_dark(false));
+
+        // 2. User switches to a custom theme (`orbital-console`) while system is still Light.
+        let mut custom_manifest = (*manifest).clone();
+        custom_manifest.id = "orbital-console".to_string();
+        let requested_scheme = s.cfg.appearance.scheme;
+        assert_eq!(requested_scheme, Scheme::System);
+        s.on_theme(ThemeUpdate::Applied(crate::theme::apply::AppliedTheme {
+            manifest: Arc::new(custom_manifest),
+            scheme: requested_scheme,
+            images: Default::default(),
+            sizes: Default::default(),
+            glyphs: Default::default(),
+            requested: std::time::Instant::now(),
+        }));
+        assert_eq!(s.cfg.appearance.theme_id, "orbital-console");
+        assert_eq!(s.cfg.appearance.scheme, Scheme::System);
+
+        // 3. System starts in Light mode (`Env::new(false, 1.0)`), then transitions to Dark mode.
+        let mut rt = rune::Runtime::new(s, view, (900.0, 600.0), rune::Env::new(false, 1.0));
+        rt.frame(0.016);
+        assert!(
+            !rt.state.effective_dark(),
+            "custom theme must render Light when OS is Light"
+        );
+
+        // Live Omarchy palette mode change flips Desktop to Dark even before portal event arrives,
+        // and flips back to Light when Omarchy changes back.
+        rt.state.on_theme(ThemeUpdate::SystemModeChanged(true));
+        rt.invalidate();
+        rt.frame(0.016);
+        assert!(
+            rt.state.effective_dark(),
+            "Omarchy SystemModeChanged(true) must flip custom theme to Dark"
+        );
+        rt.state.on_theme(ThemeUpdate::SystemModeChanged(false));
+        rt.invalidate();
+        rt.frame(0.016);
+        assert!(
+            !rt.state.effective_dark(),
+            "Omarchy SystemModeChanged(false) must flip custom theme back to Light"
+        );
+
+        // Portal/OS live dark-mode transition (`set_system_dark`) also drives custom theme cleanly
+        // and clears any earlier Omarchy override when the portal reports a fresh change.
+        rt.state.on_theme(ThemeUpdate::SystemModeChanged(false));
+        rt.set_system_dark(true);
+        rt.frame(0.016);
+        assert!(
+            rt.state.effective_dark(),
+            "OS portal transition to Dark must flip custom theme to Dark without clicking System"
+        );
+        rt.set_system_dark(false);
+        rt.frame(0.016);
+        assert!(
+            !rt.state.effective_dark(),
+            "OS portal transition back to Light must flip custom theme to Light"
+        );
     }
 }

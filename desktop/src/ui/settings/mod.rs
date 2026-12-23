@@ -203,6 +203,21 @@ pub(super) fn control_w() -> f32 {
     }
 }
 
+/// Width budget for multi-pill effect pickers (`Visual effects`), allowing a
+/// 9-pill row (`Theme … Off`) to stay on one crisp right-aligned line when the
+/// page has spare horizontal room beside its label column.
+pub(super) fn fx_pills_w() -> f32 {
+    if stacked() {
+        INNER_W.get().max(0.0)
+    } else {
+        (INNER_W.get() - LABEL_MIN_W - COLUMN_GAP - 24.0).clamp(column_w(), 564.0)
+    }
+}
+
+pub(super) fn is_stacked() -> bool {
+    stacked()
+}
+
 /// The control column beside the labels.
 fn column_w() -> f32 {
     (INNER_W.get() * CONTROL_SHARE).clamp(CONTROL_MIN, CONTROL_MAX)

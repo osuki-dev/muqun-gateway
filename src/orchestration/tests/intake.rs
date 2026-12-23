@@ -138,29 +138,58 @@ async fn run_count(state: &crate::AppState) -> usize {
 }
 
 #[tokio::test]
-async fn a_conversational_message_starts_no_run() {
+async fn every_idle_message_routes_straight_to_the_lead_without_keyword_or_question_heuristics() {
     let state = state();
     let mut lead = FakeAgent::new("opencode");
     lead.mcp = Some(Arc::new(Mutex::new(FakeMcp::default())));
     let prompts = lead.prompts.clone();
     state.agent_runtime.attach_for_test(lead.manager()).await;
+    let pools = json!({
+        "shepherd_pool": [{"agent": "opencode", "model": "deepseek/deepseek-pro"}],
+        "agent_pool": [{"agent": "opencode"}],
+    });
+    let (status, _) = call(
+        &state,
+        "token",
+        "PUT",
+        "/api/orchestrations/settings",
+        pools,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 
-    let body = routed_body("plain-1", "what does this function do?");
-    let (status, answer) = call(&state, "token", "POST", "/api/orchestrations", body).await;
-    assert_eq!(status, StatusCode::OK, "{answer}");
-    assert_eq!(answer, json!({"routed": "plain"}));
-    assert_eq!(run_count(&state).await, 0);
-    assert!(prompts.lock().unwrap().is_empty());
+    let uploads = crate::uploads_dir().unwrap();
+    std::fs::create_dir_all(&uploads).unwrap();
+    let staged = uploads.join(format!("test-intake-{}.png", uuid::Uuid::new_v4()));
+    std::fs::write(&staged, b"png").unwrap();
+    struct RemoveOnDrop(std::path::PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = RemoveOnDrop(staged.clone());
+    let staged_str = staged.to_string_lossy().into_owned();
 
-    // A body that names its Lead is an older client's: it starts a run as
-    // before, whatever the message is.
-    let mut older = request();
-    older.client_ref = "older-1".into();
-    older.goal = "what does this function do?".into();
-    let (status, answer) = call(&state, "token", "POST", "/api/orchestrations", json!(older)).await;
-    assert_eq!(status, StatusCode::OK, "{answer}");
-    assert_eq!(answer["routed"], "run");
-    assert_eq!(run_count(&state).await, 1);
+    for (idx, (goal, attachments)) in [
+        ("what does this function do?", json!([])),
+        ("这个是什么问题啊？", json!([])),
+        ("为什么这里会报错？", json!([])),
+        ("[Image #1]", json!([staged_str])),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut body = routed_body(&format!("lead-msg-{idx}"), goal);
+        body["attachments"] = attachments;
+        let (status, answer) = call(&state, "token", "POST", "/api/orchestrations", body).await;
+        assert_eq!(status, StatusCode::OK, "{goal}: {answer}");
+        assert_eq!(answer["routed"], "run", "{goal}: {answer}");
+    }
+    assert_eq!(run_count(&state).await, 4);
+    let sent = prompts.lock().unwrap();
+    assert_eq!(sent.len(), 4);
+    assert!(sent[0].contains(SHEPHERD_LEAD_PREFIX), "{}", sent[0]);
 }
 
 #[tokio::test]
@@ -375,34 +404,6 @@ async fn a_session_switch_write_sends_one_frame_and_an_unchanged_one_none() {
     assert_eq!(frame["data"], json!({"asid": "s1", "enabled": true}));
 }
 
-#[test]
-fn classify_tells_questions_from_work() {
-    use crate::orchestration::intake::{classify, Intake::*};
-    let long_question = format!("{}?", "why is this slow ".repeat(20));
-    for (text, expected) in [
-        ("what does this function do?", Conversational),
-        ("explain the retry loop in the uploader", Conversational),
-        ("汇总进度", Conversational),
-        ("汇总进度并修复剩余问题", Work),
-        ("can you fix the login redirect?", Work),
-        ("the login page is blank after a refresh", Work),
-        (long_question.as_str(), Work),
-        ("   ", Work),
-        // A question word inside a sentence in a language without spaces.
-        (
-            "\u{8fd9}\u{4e2a}\u{51fd}\u{6570}\u{4e3a}\u{4ec0}\u{4e48}\u{6162}",
-            Conversational,
-        ),
-        // ... and an edit word in it wins.
-        (
-            "\u{4e3a}\u{4ec0}\u{4e48}\u{4e0d}\u{4fee}\u{590d}\u{5b83}",
-            Work,
-        ),
-    ] {
-        assert_eq!(classify(text), expected, "{text:?}");
-    }
-}
-
 #[tokio::test]
 async fn an_existing_session_whose_agent_cannot_lead_is_refused_not_moved() {
     let state = state();
@@ -548,43 +549,37 @@ async fn a_repeated_plain_message_is_answered_plain_again() {
     lead.mcp = Some(Arc::new(Mutex::new(FakeMcp::default())));
     state.agent_runtime.attach_for_test(lead.manager()).await;
 
-    let mut question = routed_body("ask-1", "what does this function do?");
-    question["asid"] = json!("s1");
+    // Start a run so a follow-up in `s1` is routed as `plain`, then cancel the
+    // run and verify repeating the recorded `plain` client_ref still answers
+    // `plain` rather than starting a new run.
+    let mut work = routed_body("run-1", "Add a retry to the upload and verify it");
+    work["asid"] = json!("s1");
+    let (status, run) = call(&state, "token", "POST", "/api/orchestrations", work).await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+
+    let mut followup = routed_body("ask-1", "also cover timeout errors");
+    followup["asid"] = json!("s1");
     let (_, answer) = call(
         &state,
         "token",
         "POST",
         "/api/orchestrations",
-        question.clone(),
+        followup.clone(),
     )
     .await;
     assert_eq!(answer, json!({"routed": "plain"}));
 
-    // A run starts in the session; the repeat is still the plain message it
-    // was, not a requirement for that run.
-    let mut work = routed_body("run-1", "Add a retry to the upload and verify it");
-    work["asid"] = json!("s1");
-    let (status, run) = call(&state, "token", "POST", "/api/orchestrations", work).await;
-    assert_eq!(status, StatusCode::OK, "{run}");
-    let (status, again) = call(&state, "token", "POST", "/api/orchestrations", question).await;
+    let cancel = format!(
+        "/api/orchestrations/{}/cancel",
+        run["run"]["id"].as_str().unwrap()
+    );
+    let (status, _) = call(&state, "token", "POST", &cancel, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, again) = call(&state, "token", "POST", "/api/orchestrations", followup).await;
     assert_eq!(status, StatusCode::OK, "{again}");
     assert_eq!(again, json!({"routed": "plain"}));
-}
-
-#[test]
-fn a_request_is_work_whatever_it_ends_with() {
-    use crate::orchestration::intake::{classify, is_lightweight_query, Intake::Work};
-    for text in [
-        "Can you make the header bigger?",
-        "  could you rename foo to bar?",
-        "Please explain the cache layer?",
-        "WOULD YOU look at the flaky test?",
-        "@bot  can   you move the save button?",
-        "(\"Please\" explain the cache layer?)",
-    ] {
-        assert_eq!(classify(text), Work, "{text:?}");
-        assert!(!is_lightweight_query(text), "{text:?}");
-    }
+    assert_eq!(run_count(&state).await, 1);
 }
 
 #[tokio::test]
@@ -820,8 +815,14 @@ async fn a_start_that_loses_the_reserve_race_keeps_its_record() {
 #[tokio::test]
 async fn a_recorded_run_that_never_started_is_routed_afresh() {
     let state = state();
-    // The gateway stopped between recording `run` and reserving it.
-    let body = routed_body("stale-1", "what does this function do?");
+    let mut lead = FakeAgent::new("opencode").with_sessions(&[("s1", 1)]);
+    lead.sessions[0].status = crate::agents::AgentSessionStatus::Busy;
+    state.agent_runtime.attach_for_test(lead.manager()).await;
+
+    // The gateway stopped between recording `run` and reserving it; by the
+    // time the client retries, `s1` is already busy so fresh routing records `plain`.
+    let mut body = routed_body("stale-1", "continue checking the upload path");
+    body["asid"] = json!("s1");
     let hash = crate::orchestration::intake::body_hash(&body);
     use crate::orchestration::intake::{record, recorded, Routed};
     record(&state.db, "owner", "stale-1", &hash, &Routed::Run)
@@ -896,4 +897,42 @@ async fn a_busy_session_continues_normally_after_its_run_has_ended() {
         prompts.lock().unwrap().is_empty(),
         "the client delivers the prompt once"
     );
+}
+
+#[tokio::test]
+async fn a_scoped_credential_lead_can_lead_even_when_shared_runtime_mcp_is_withheld() {
+    let state = state();
+    // Reproduce Antigravity / Claude when a retained session withholds the
+    // driver-wide `Runtime` token (`mcp == None`, `adds_mcp_servers() == false`)
+    // while per-run scoped credentials (`scoped.is_some()`) remain operational.
+    let mut lead = with_a_message(
+        FakeAgent::new("antigravity").with_sessions(&[("s1", 1)]),
+        "s1",
+    );
+    lead.mcp = None;
+    lead.scoped = Some(Arc::default());
+    let prompts = lead.prompts.clone();
+    state.agent_runtime.attach_for_test(lead.manager()).await;
+
+    let pools = json!({
+        "shepherd_pool": [{"agent": "antigravity", "model": "antigravity/gemini-pro-orchestrator"}],
+        "agent_pool": []
+    });
+    let (status, _) = call(
+        &state,
+        "token",
+        "PUT",
+        "/api/orchestrations/settings",
+        pools,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 1. Existing Antigravity session leads without throwing `lead_unavailable`.
+    let mut in_session = routed_body("scoped-lead-session", "Implement the retry policy");
+    in_session["asid"] = json!("s1");
+    let (status, answer) = call(&state, "token", "POST", "/api/orchestrations", in_session).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(run_count(&state).await, 1);
+    assert_eq!(prompts.lock().unwrap().len(), 1);
 }

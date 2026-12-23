@@ -44,6 +44,12 @@ pub(super) async fn write(
     let changed = pools::write(&state.db, &run, patch)
         .await
         .map_err(internal)?;
+    if changed {
+        let _ =
+            crate::orchestration::kernel::store::expedite_delayed_picks(&state.db, Some(&run.id))
+                .await;
+        state.orchestration_kernel.wake();
+    }
     Ok((
         if changed {
             StatusCode::OK

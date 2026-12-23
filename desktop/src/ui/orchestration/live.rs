@@ -595,8 +595,10 @@ fn antigravity_model_chat_group(bare: &str) -> Option<&'static str> {
     }
 }
 
-fn pi_bucket_provider(id: &str) -> Option<&'static str> {
-    if id == "pi-deepseek" || id.starts_with("pi-deepseek-") {
+fn provider_scoped_bucket(id: &str) -> Option<&'static str> {
+    if id == "opencode-go" {
+        Some("opencode-go")
+    } else if id == "pi-deepseek" || id.starts_with("pi-deepseek-") {
         Some("deepseek")
     } else if id == "pi-openrouter" {
         Some("openrouter")
@@ -620,10 +622,17 @@ pub(crate) fn agent_min_remaining_pct(
     if raw.get("status").and_then(|v| v.as_str()) != Some("available") {
         return None;
     }
-    if raw.get("ordinary_usage_allowed").and_then(|v| v.as_bool()) == Some(false) {
+    let ordinary_allowed = raw.get("ordinary_usage_allowed").and_then(|v| v.as_bool());
+    let buckets = raw.get("limits").and_then(|v| v.as_array())?;
+    let all_provider_scoped = !buckets.is_empty()
+        && buckets.iter().all(|b| {
+            b.get("id")
+                .and_then(|v| v.as_str())
+                .is_some_and(|id| provider_scoped_bucket(id).is_some())
+        });
+    if !all_provider_scoped && ordinary_allowed == Some(false) {
         return Some(0.0);
     }
-    let buckets = raw.get("limits").and_then(|v| v.as_array())?;
     if buckets.is_empty() {
         return None;
     }
@@ -645,11 +654,6 @@ pub(crate) fn agent_min_remaining_pct(
             .and_then(|v| v.as_str())
             .is_some_and(|id| id.starts_with("antigravity-"))
     });
-    let all_pi = buckets.iter().all(|b| {
-        b.get("id")
-            .and_then(|v| v.as_str())
-            .is_some_and(|id| pi_bucket_provider(id).is_some())
-    });
     let agy_group = target_bare
         .as_deref()
         .and_then(antigravity_model_chat_group);
@@ -665,9 +669,10 @@ pub(crate) fn agent_min_remaining_pct(
                     continue;
                 }
             }
-        } else if all_pi {
+        } else if all_provider_scoped {
             if let Some(provider) = target_provider {
-                if !pi_bucket_provider(bucket_id).is_some_and(|p| p.eq_ignore_ascii_case(provider))
+                if !provider_scoped_bucket(bucket_id)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(provider))
                 {
                     continue;
                 }
@@ -738,12 +743,20 @@ pub(crate) fn agent_min_remaining_pct(
     // buckets) report the best available group when no specific group/provider
     // is pinned; single-account agents always report the tightest constraint.
     let independent_unpinned =
-        (all_agy && agy_group.is_none()) || (all_pi && target_provider.is_none());
-    if independent_unpinned {
-        bucket_pcts.into_iter().reduce(f64::max)
+        (all_agy && agy_group.is_none()) || (all_provider_scoped && target_provider.is_none());
+    let pct = if independent_unpinned {
+        bucket_pcts.into_iter().reduce(f64::max)?
     } else {
-        bucket_pcts.into_iter().reduce(f64::min)
+        bucket_pcts.into_iter().reduce(f64::min)?
+    };
+    if all_provider_scoped
+        && target_provider.is_none()
+        && pct <= 0.0
+        && ordinary_allowed == Some(true)
+    {
+        return None;
     }
+    Some(pct)
 }
 
 pub(crate) fn agent_limits_exhausted(
@@ -755,10 +768,17 @@ pub(crate) fn agent_limits_exhausted(
     if raw.get("status").and_then(|v| v.as_str()) != Some("available") {
         return None;
     }
-    if raw.get("ordinary_usage_allowed").and_then(|v| v.as_bool()) == Some(false) {
+    let ordinary_allowed = raw.get("ordinary_usage_allowed").and_then(|v| v.as_bool());
+    let buckets = raw.get("limits").and_then(|v| v.as_array())?;
+    let all_provider_scoped = !buckets.is_empty()
+        && buckets.iter().all(|b| {
+            b.get("id")
+                .and_then(|v| v.as_str())
+                .is_some_and(|id| provider_scoped_bucket(id).is_some())
+        });
+    if !all_provider_scoped && ordinary_allowed == Some(false) {
         return Some("account usage limit reached".into());
     }
-    let buckets = raw.get("limits").and_then(|v| v.as_array())?;
     if buckets.is_empty() {
         return None;
     }
@@ -825,19 +845,14 @@ pub(crate) fn agent_limits_exhausted(
             .then(|| reasons.into_iter().next())
             .flatten();
     }
-    let all_pi = buckets.iter().all(|b| {
-        b.get("id")
-            .and_then(|v| v.as_str())
-            .is_some_and(|id| pi_bucket_provider(id).is_some())
-    });
-    if all_pi {
+    if all_provider_scoped {
         if let Some(provider) = target_provider {
             let matching: Vec<_> = buckets
                 .iter()
                 .filter(|b| {
                     b.get("id")
                         .and_then(|v| v.as_str())
-                        .and_then(pi_bucket_provider)
+                        .and_then(provider_scoped_bucket)
                         .is_some_and(|p| p.eq_ignore_ascii_case(provider))
                 })
                 .collect();
@@ -851,6 +866,9 @@ pub(crate) fn agent_limits_exhausted(
             return (reasons.len() == matching.len())
                 .then(|| reasons.into_iter().next())
                 .flatten();
+        }
+        if ordinary_allowed == Some(true) {
+            return None;
         }
         let reasons: Vec<_> = buckets
             .iter()

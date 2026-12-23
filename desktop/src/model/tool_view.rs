@@ -65,7 +65,9 @@ pub fn classify(name: &str) -> ToolKind {
         "skill" | "load_skill" => ToolKind::Skill,
         "todowrite" | "todoread" | "todo" | "tasks" | "updatetodos" | "todo_write"
         | "update_steps" => ToolKind::Todo,
-        "question" | "ask" | "askuserquestion" | "ask_question" => ToolKind::Question,
+        "question" | "ask" | "askuserquestion" | "ask_question" | "ask_user_question" => {
+            ToolKind::Question
+        }
         "execute" | "code" => ToolKind::Execute,
         "browser" => ToolKind::Browser,
         _ => ToolKind::Mcp,
@@ -1126,10 +1128,14 @@ pub fn parse_questions(rec: &Map<String, Value>) -> Vec<Question> {
                 _ => {}
             }
         }
-        let multiple = [q.get("multiple"), q.get("multiSelect")]
-            .into_iter()
-            .flatten()
-            .any(|v| v == &Value::Bool(true));
+        let multiple = [
+            q.get("multiple"),
+            q.get("multiSelect"),
+            q.get("is_multi_select"),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|v| v == &Value::Bool(true));
         out.push(Question {
             header: header.into(),
             question: question.into(),
@@ -1140,26 +1146,88 @@ pub fn parse_questions(rec: &Map<String, Value>) -> Vec<Question> {
     out
 }
 
-/// App `questionAnswersFromMetadata`: one list per question.
-pub fn question_answers(call: &ToolCall) -> Vec<Vec<String>> {
-    let Some(raw) = metadata(call)
-        .and_then(|m| m.get("answers"))
-        .and_then(Value::as_array)
-    else {
+fn antigravity_receipt_answers(questions: &[Question], output: &str) -> Vec<Vec<String>> {
+    if questions.is_empty() || output.trim().is_empty() {
         return Vec::new();
-    };
-    raw.iter()
-        .map(|entry| match entry {
-            Value::String(s) if !s.is_empty() => vec![s.clone()],
-            Value::Array(list) => list
-                .iter()
-                .filter_map(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect(),
-            _ => Vec::new(),
+    }
+    let mut by_index: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        let Some(rest) = line.strip_prefix('A').or_else(|| line.strip_prefix('a')) else {
+            continue;
+        };
+        let Some((digits, val)) = rest.split_once(':') else {
+            continue;
+        };
+        if let Ok(idx) = digits.trim().parse::<usize>() {
+            let val = val.trim();
+            if idx >= 1 && !val.is_empty() {
+                by_index.insert(idx - 1, val.to_owned());
+            }
+        }
+    }
+    if by_index.is_empty() {
+        return Vec::new();
+    }
+    questions
+        .iter()
+        .enumerate()
+        .map(|(idx, q)| {
+            let Some(raw_ans) = by_index.get(&idx) else {
+                return Vec::new();
+            };
+            let parts: Vec<&str> = if q.multiple {
+                raw_ans
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            } else {
+                vec![raw_ans.as_str()]
+            };
+            parts
+                .into_iter()
+                .map(|part| {
+                    if let Ok(num) = part.parse::<usize>() {
+                        if num >= 1 && num <= q.options.len() {
+                            return q.options[num - 1].label.clone();
+                        }
+                    }
+                    part.to_owned()
+                })
+                .collect()
         })
         .collect()
+}
+
+/// App `questionAnswersFromMetadata`: one list per question.
+pub fn question_answers(call: &ToolCall) -> Vec<Vec<String>> {
+    if let Some(raw) = metadata(call)
+        .and_then(|m| m.get("answers"))
+        .and_then(Value::as_array)
+    {
+        return raw
+            .iter()
+            .map(|entry| match entry {
+                Value::String(s) if !s.is_empty() => vec![s.clone()],
+                Value::Array(list) => list
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+    }
+    if classify(&call.name) == ToolKind::Question {
+        if let Some(rec) = input_record(call) {
+            let questions = parse_questions(&rec);
+            let out = output_text(call);
+            return antigravity_receipt_answers(&questions, &out.stdout);
+        }
+    }
+    Vec::new()
 }
 
 /// A todo tool's checklist (`todos` / `items` / `steps`, `content` / `text` / `title`).
@@ -1934,5 +2002,38 @@ mod tests {
         let (old, new) = edit_strings(rec.as_object()).unwrap();
         assert_eq!(old, "println!(\"hello\");");
         assert_eq!(new, "println!(\"world\");");
+    }
+
+    #[test]
+    fn antigravity_ask_question_parses_options_and_a1_receipts() {
+        let c = call(
+            "ask_question",
+            json!({
+                "questions": [
+                    {
+                        "question": "Pick approach",
+                        "options": ["(Recommended) Fast path", "Fallback"]
+                    },
+                    {
+                        "question": "Targets",
+                        "is_multi_select": true,
+                        "options": ["iOS", "Android", "Desktop"]
+                    }
+                ]
+            }),
+            json!("Q1: Pick approach\nA1: 1\n\nQ2: Targets\nA2: 1, 3"),
+        );
+        assert_eq!(classify(&c.name), ToolKind::Question);
+        let qs = parse_questions(input_record(&c).as_ref().unwrap());
+        assert_eq!(qs.len(), 2);
+        assert!(!qs[0].multiple);
+        assert!(qs[1].multiple);
+        assert_eq!(
+            question_answers(&c),
+            vec![
+                vec!["(Recommended) Fast path".to_string()],
+                vec!["iOS".to_string(), "Desktop".to_string()],
+            ]
+        );
     }
 }

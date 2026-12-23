@@ -91,6 +91,13 @@ impl FxState {
         // A lazy FX driver owns sessions independently: a failed session's child
         // must not discard the other live sessions or trigger prompt replay.
         if runtime.manager_for_agent("fx").await.is_some() {
+            if let Some(driver) = self.driver.get() {
+                if !driver.has_muqun_mcp() {
+                    if let Some(servers) = runtime.acp_muqun_mcp_servers("fx", "FX").await {
+                        driver.set_mcp_servers(servers);
+                    }
+                }
+            }
             return true;
         }
         if self

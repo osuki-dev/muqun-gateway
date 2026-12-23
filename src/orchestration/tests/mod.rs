@@ -654,6 +654,80 @@ fn pi_multi_provider_exhaustion_scopes_per_target_provider_and_requires_all_when
 }
 
 #[test]
+fn opencode_go_exhaustion_never_blocks_third_party_provider_models_or_other_configured_providers() {
+    use crate::agents::domain::account_limits::{AccountLimit, AccountLimitWindow, AccountLimits};
+
+    let go_exhausted_only = AccountLimits {
+        status: "available",
+        reason: None,
+        observed_at_ms: 1,
+        ordinary_usage_allowed: Some(false),
+        reset_credits: None,
+        limits: vec![AccountLimit {
+            id: "opencode-go".into(),
+            name: Some("OpenCode Go".into()),
+            plan_type: Some("Go".into()),
+            model_id: None,
+            credits: None,
+            individual_limit: None,
+            spend_control_reached: None,
+            limit_reached_reason: Some("quota_exhausted".into()),
+            windows: vec![AccountLimitWindow {
+                id: "rolling".into(),
+                label: None,
+                unit: "percent".into(),
+                used: Some(100.0),
+                limit: Some(100.0),
+                remaining: Some(0.0),
+                window_duration_minutes: Some(300),
+                resets_at_ms: None,
+            }],
+        }],
+    };
+
+    // Third-party provider models (e.g. Nexus Fireworks, OpenRouter, Anthropic)
+    // and OpenCode API models must neither be marked exhausted nor report 0%.
+    assert!(super::is_account_limits_exhausted(
+        &go_exhausted_only,
+        Some("nexus-fireworks/nexus-auto")
+    )
+    .is_none());
+    assert_eq!(
+        super::account_limits_min_remaining_pct(
+            &go_exhausted_only,
+            Some("nexus-fireworks/nexus-auto")
+        ),
+        None
+    );
+    assert!(
+        super::is_account_limits_exhausted(&go_exhausted_only, Some("openrouter/deepseek-v3"))
+            .is_none()
+    );
+
+    // Explicit `opencode-go/...` models DO observe the OpenCode Go quota.
+    assert_eq!(
+        super::is_account_limits_exhausted(&go_exhausted_only, Some("opencode-go/glm-5")),
+        Some(("quota_exhausted".into(), false))
+    );
+    assert_eq!(
+        super::account_limits_min_remaining_pct(&go_exhausted_only, Some("opencode-go/glm-5")),
+        Some(0.0)
+    );
+
+    // When OpenCode also has third-party providers configured (`ordinary_usage_allowed = Some(true)`),
+    // even unpinned `target_model = None` ("Use agent default") remains usable.
+    let go_exhausted_with_other_providers = AccountLimits {
+        ordinary_usage_allowed: Some(true),
+        ..go_exhausted_only
+    };
+    assert!(super::is_account_limits_exhausted(&go_exhausted_with_other_providers, None).is_none());
+    assert_eq!(
+        super::account_limits_min_remaining_pct(&go_exhausted_with_other_providers, None),
+        None
+    );
+}
+
+#[test]
 fn antigravity_model_group_buckets_scope_exhaustion_per_family() {
     use crate::agents::domain::account_limits::{AccountLimit, AccountLimitWindow, AccountLimits};
 
@@ -935,17 +1009,11 @@ async fn tasks_send_steers_active_worker_and_resumes_settled_warm_worker_session
         .transition(
             &tid,
             crate::tasks::domain::TaskChange {
-                reopen: false,
-                reopen_count: None,
-                reopened_ms: None,
-                expected_seq: None,
                 to: TaskState::Done,
                 source: "test".into(),
-                note: None,
                 summary: Some("Parser complete".into()),
                 exit_code: Some(0),
-                binding: None,
-                session_title: None,
+                ..Default::default()
             },
         )
         .await
@@ -1539,17 +1607,9 @@ async fn a_task_change_that_moves_attention_commits_and_publishes_once() {
         .settle(
             &child,
             crate::tasks::domain::TaskChange {
-                reopen: false,
-                reopen_count: None,
-                reopened_ms: None,
-                expected_seq: None,
                 to: TaskState::Waiting,
                 source: "test".into(),
-                note: None,
-                summary: None,
-                exit_code: None,
-                binding: None,
-                session_title: None,
+                ..Default::default()
             },
         )
         .await
@@ -1786,17 +1846,9 @@ async fn a_session_starting_to_wait_is_published_without_waiting_for_the_tick() 
         .settle(
             &child,
             crate::tasks::domain::TaskChange {
-                reopen: false,
-                reopen_count: None,
-                reopened_ms: None,
-                expected_seq: None,
                 to: TaskState::Waiting,
                 source: "test".into(),
-                note: None,
-                summary: None,
-                exit_code: None,
-                binding: None,
-                session_title: None,
+                ..Default::default()
             },
         )
         .await

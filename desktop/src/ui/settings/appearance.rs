@@ -4,9 +4,133 @@ use rune::{col, el, row as hrow, text, El};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Slider};
 
 use super::{choice, flag, group, row, SettingsTab};
-use crate::config::{Appearance, ConfigEdit, Density, Scheme, Shape};
+use crate::config::{Appearance, ConfigEdit, Density, Language, Scheme, Shape};
 use crate::ui::copy::{tr, tr_ref};
 use crate::ui::UiState;
+
+const AMBIENT_WEATHER_OPTIONS: &[(Option<&str>, &str)] = &[
+    (None, "Theme"),
+    (Some("snow"), "Snow"),
+    (Some("rain"), "Rain"),
+    (Some("stars"), "Stars"),
+    (Some("embers"), "Embers"),
+    (Some("particles"), "Particles"),
+    (Some("dust"), "Dust"),
+    (Some("bloom"), "Bloom"),
+    (Some("scanlines"), "Scanlines"),
+    (Some("none"), "Off"),
+];
+
+const BORDER_FX_OPTIONS: &[(Option<&str>, &str)] = &[
+    (None, "Theme"),
+    (Some("neon"), "Neon"),
+    (Some("electric"), "Electric"),
+    (Some("plasma"), "Plasma"),
+    (Some("holo"), "Holo"),
+    (Some("starlight"), "Starlight"),
+    (Some("pulse"), "Pulse"),
+    (Some("crystal"), "Crystal"),
+    (Some("none"), "Off"),
+];
+
+const SEND_BURST_OPTIONS: &[(Option<&str>, &str)] = &[
+    (None, "Theme"),
+    (Some("sparkles"), "Sparkles"),
+    (Some("shockwave"), "Shockwave"),
+    (Some("ripple"), "Ripple"),
+    (Some("zap"), "Zap"),
+    (Some("none"), "Off"),
+];
+
+#[allow(clippy::too_many_arguments)]
+fn fx_pills(
+    k: &Kit,
+    language: Language,
+    group_key: &str,
+    aria_label: &str,
+    options: &'static [(Option<&'static str>, &'static str)],
+    current: Option<&str>,
+    master_on: bool,
+    with_burst_preview: bool,
+    pick: impl Fn(&mut UiState, Option<&'static str>) + Clone + 'static,
+) -> El {
+    let total = options.len();
+    let mut wrap = hrow()
+        .key(format!("pills-{group_key}"))
+        .max_w(super::fx_pills_w())
+        .gap(4.0)
+        .flex_wrap()
+        .role("radiogroup")
+        .focus_group()
+        .label(aria_label.to_string());
+    if !super::is_stacked() {
+        wrap = wrap.justify_end();
+    }
+    if !master_on {
+        wrap = wrap.opacity(0.55);
+    }
+
+    for (idx, &(opt_val, label_key)) in options.iter().enumerate() {
+        let selected = current == opt_val;
+        let slug = opt_val.unwrap_or("theme");
+        let label_str = tr_ref(language, label_key);
+        let pick = pick.clone();
+
+        let mut word = text(label_str)
+            .font(if selected {
+                k.ty.small_medium
+            } else {
+                k.ty.small
+            })
+            .color(if selected {
+                k.c.text_base
+            } else {
+                k.c.text_muted
+            })
+            .a11y_hidden();
+        if !selected {
+            word = word.group_color(k.c.text_base);
+        }
+
+        let mut pill = hrow()
+            .key(format!("pill-{group_key}-{slug}"))
+            .role("radio")
+            .checked(selected)
+            .focusable(true)
+            .focus_selected(selected)
+            .label(label_str)
+            .position_in_set(idx + 1, total)
+            .h(28.0)
+            .px(10.0)
+            .center()
+            .radius(k.radius.md)
+            .children((with_burst_preview && selected && master_on).then(|| {
+                crate::ui::fx::send_burst_slot(
+                    "appearance-burst-preview",
+                    k.radius.md,
+                    k.c.bg_accent,
+                )
+                .inert()
+            }))
+            .child(word)
+            .on_press(move |s: &mut UiState| pick(s, opt_val));
+
+        if selected {
+            pill = pill
+                .fill(k.c.bg_accent.alpha(if k.dark { 0.22 } else { 0.14 }))
+                .border(1.0, k.c.bg_accent.alpha(if k.dark { 0.62 } else { 0.48 }));
+        } else {
+            pill = k
+                .interactive(
+                    pill.fill(k.c.layer_02.alpha(0.75))
+                        .border(1.0, k.c.border_weak.alpha(0.55)),
+                )
+                .cursor(rune::Cursor::Pointer);
+        }
+        wrap = wrap.child(pill);
+    }
+    wrap
+}
 
 /// The current theme as a picture: its Home art (else its wallpaper) across
 /// a banner, its name and line over a scrim on the near side, and the way to
@@ -124,7 +248,9 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
         Scheme::System => 2,
     };
     let density = usize::from(ap.density == Density::Compact);
-    let (motion, glass) = (ap.reduced_motion, ap.reduced_transparency);
+    let (theme_effects, motion, glass) =
+        (ap.theme_effects, ap.reduced_motion, ap.reduced_transparency);
+    let effects_title = tr_ref(language, "Theme visual effects");
     let motion_title = tr_ref(language, "Reduce motion");
     let glass_title = tr_ref(language, "Reduce transparency");
     vec![
@@ -328,6 +454,128 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
         ),
         group(
             k,
+            "appearance-fx",
+            tr_ref(language, "Visual effects"),
+            vec![
+                row(
+                    k,
+                    "theme-effects",
+                    effects_title,
+                    tr_ref(
+                        language,
+                        "Ambient weather, parallax, shader borders and interactive bursts.",
+                    ),
+                    flag(k, "theme-effects", theme_effects, effects_title, move |s| {
+                        s.edit(ConfigEdit::ThemeEffects(!theme_effects));
+                        if !theme_effects {
+                            crate::ui::fx::trigger_kinetic_wake();
+                        }
+                    }),
+                ),
+                row(
+                    k,
+                    "ambient-weather",
+                    tr_ref(language, "Ambient weather"),
+                    tr_ref(
+                        language,
+                        "Window-wide weather and atmosphere behind every panel (snow slowly accumulates at the bottom).",
+                    ),
+                    fx_pills(
+                        k,
+                        language,
+                        "ambient-weather",
+                        tr_ref(language, "Ambient weather"),
+                        AMBIENT_WEATHER_OPTIONS,
+                        ap.ambient_fx.as_deref(),
+                        theme_effects,
+                        false,
+                        |s, opt| s.edit(ConfigEdit::AmbientFx(opt.map(str::to_owned))),
+                    ),
+                ),
+                row(
+                    k,
+                    "border-fx",
+                    tr_ref(language, "Focus border"),
+                    tr_ref(
+                        language,
+                        "GPU shader rim around focused composers and split panes.",
+                    ),
+                    fx_pills(
+                        k,
+                        language,
+                        "border-fx",
+                        tr_ref(language, "Focus border"),
+                        BORDER_FX_OPTIONS,
+                        ap.border_fx.as_deref(),
+                        theme_effects,
+                        false,
+                        |s, opt| {
+                            s.edit(ConfigEdit::BorderFx(opt.map(str::to_owned)));
+                            if opt != Some("none") {
+                                crate::ui::fx::trigger_kinetic_wake();
+                            }
+                        },
+                    ),
+                ),
+                row(
+                    k,
+                    "split-focus-border",
+                    tr_ref(language, "Split pane inner border"),
+                    tr_ref(
+                        language,
+                        "Inset HUD shader rim inside the active split pane.",
+                    ),
+                    {
+                        let split_border_on = ap.split_focus_border;
+                        let active_master = theme_effects && ap.focus_border_enabled();
+                        let toggle = flag(
+                            k,
+                            "split-focus-border",
+                            split_border_on,
+                            tr_ref(language, "Split pane inner border"),
+                            move |s| {
+                                s.edit(ConfigEdit::SplitFocusBorder(!split_border_on));
+                                if !split_border_on {
+                                    crate::ui::fx::trigger_kinetic_wake();
+                                }
+                            },
+                        );
+                        if active_master {
+                            toggle
+                        } else {
+                            toggle.opacity(0.55)
+                        }
+                    },
+                ),
+                row(
+                    k,
+                    "send-burst",
+                    tr_ref(language, "Send burst"),
+                    tr_ref(
+                        language,
+                        "One-shot GPU particles when submitting a prompt.",
+                    ),
+                    fx_pills(
+                        k,
+                        language,
+                        "send-burst",
+                        tr_ref(language, "Send burst"),
+                        SEND_BURST_OPTIONS,
+                        ap.send_burst.as_deref(),
+                        theme_effects,
+                        true,
+                        |s, opt| {
+                            s.edit(ConfigEdit::SendBurst(opt.map(str::to_owned)));
+                            if opt != Some("none") {
+                                crate::ui::fx::trigger_send_burst();
+                            }
+                        },
+                    ),
+                ),
+            ],
+        ),
+        group(
+            k,
             "appearance-access",
             tr_ref(language, "Accessibility"),
             vec![
@@ -352,4 +600,122 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
             ],
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_effects_toggle_appears_above_reduce_motion_and_updates_config() {
+        let (tx, _) = crate::model::commands::channel();
+        let state = UiState::new(tx);
+        assert!(state.cfg.appearance.theme_effects);
+
+        let mut rt = rune::Runtime::new(
+            state,
+            |s: &UiState, _| {
+                let k = Kit::neutral(true);
+                col().w_full().children(page(s, &k))
+            },
+            (960.0, 1400.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+
+        let elements = rt.elements();
+        let fx_row = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("set-theme-effects"))
+            .expect("set-theme-effects row");
+        let motion_row = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("set-motion"))
+            .expect("set-motion row");
+        assert!(
+            fx_row.rect[1] < motion_row.rect[1],
+            "Theme visual effects row ({}) must appear above Reduce motion ({})",
+            fx_row.rect[1],
+            motion_row.rect[1]
+        );
+
+        let sw = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("sw-theme-effects"))
+            .expect("sw-theme-effects switch");
+        rt.pointer_down(sw.rect[0] + sw.rect[2] * 0.5, sw.rect[1] + sw.rect[3] * 0.5);
+        rt.pointer_up(sw.rect[0] + sw.rect[2] * 0.5, sw.rect[1] + sw.rect[3] * 0.5);
+        rt.frame(0.02);
+        assert!(!rt.state.cfg.appearance.theme_effects);
+    }
+
+    #[test]
+    fn visual_effects_studio_pills_render_and_update_desktop_config() {
+        let (tx, _) = crate::model::commands::channel();
+        let state = UiState::new(tx);
+        assert_eq!(state.cfg.appearance.ambient_fx, None);
+        assert_eq!(state.cfg.appearance.border_fx, None);
+        assert_eq!(state.cfg.appearance.send_burst, None);
+
+        let mut rt = rune::Runtime::new(
+            state,
+            |s: &UiState, _| {
+                let k = Kit::neutral(true);
+                col().w_full().children(page(s, &k))
+            },
+            (960.0, 1400.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+
+        let keys: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+        assert!(keys.iter().any(|k| k == "appearance-fx"));
+        assert!(keys.iter().any(|k| k == "set-ambient-weather"));
+        assert!(keys.iter().any(|k| k == "set-border-fx"));
+        assert!(keys.iter().any(|k| k == "set-send-burst"));
+        assert!(keys.iter().any(|k| k == "appearance-burst-preview"));
+
+        let click = |rt: &mut rune::Runtime<UiState>, key: &str| {
+            let el = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing pill {key}"));
+            let cx = el.rect[0] + el.rect[2] * 0.5;
+            let cy = el.rect[1] + el.rect[3] * 0.5;
+            rt.pointer_down(cx, cy);
+            rt.pointer_up(cx, cy);
+            rt.frame(0.02);
+        };
+
+        click(&mut rt, "pill-ambient-weather-snow");
+        assert_eq!(rt.state.cfg.appearance.ambient_fx.as_deref(), Some("snow"));
+
+        click(&mut rt, "pill-ambient-weather-theme");
+        assert_eq!(rt.state.cfg.appearance.ambient_fx, None);
+
+        click(&mut rt, "pill-border-fx-holo");
+        assert_eq!(rt.state.cfg.appearance.border_fx.as_deref(), Some("holo"));
+
+        click(&mut rt, "pill-border-fx-starlight");
+        assert_eq!(
+            rt.state.cfg.appearance.border_fx.as_deref(),
+            Some("starlight")
+        );
+
+        click(&mut rt, "pill-border-fx-plasma");
+        assert_eq!(rt.state.cfg.appearance.border_fx.as_deref(), Some("plasma"));
+
+        click(&mut rt, "pill-border-fx-none");
+        assert_eq!(rt.state.cfg.appearance.border_fx.as_deref(), Some("none"));
+
+        click(&mut rt, "pill-send-burst-shockwave");
+        assert_eq!(
+            rt.state.cfg.appearance.send_burst.as_deref(),
+            Some("shockwave")
+        );
+
+        click(&mut rt, "pill-send-burst-none");
+        assert_eq!(rt.state.cfg.appearance.send_burst.as_deref(), Some("none"));
+    }
 }

@@ -888,7 +888,7 @@ fn a_failed_item_stops_only_that_item() {
         70,
     );
     assert_eq!(find(&skipped.state, "a").status, ItemStatus::Skipped);
-    assert_eq!(sends_to(&skipped, "lead").len(), 1);
+    assert!(sends_to(&skipped, "lead").is_empty());
 }
 
 #[test]

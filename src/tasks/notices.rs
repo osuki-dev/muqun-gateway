@@ -29,9 +29,35 @@ const BATCH: usize = 50;
 const SWEEP: Duration = Duration::from_secs(30);
 /// How long a failed send is tried again before its result is given up.
 const RETRY_WITHIN: Duration = Duration::from_secs(60 * 60);
+/// Maximum file paths inlined in notices and summary `answer` before pointing
+/// to `result.files` / `tasks.read(what: "changes")`.
+const INLINE_FILES_CAP: usize = 6;
 
-/// The longest result a line carries.
-const MAX_RESULT_CHARS: usize = 4000;
+fn format_compact_file_list(heading: &str, files: &[&str]) -> String {
+    let shown: Vec<String> = files
+        .iter()
+        .take(INLINE_FILES_CAP)
+        .map(|p| format!("`{p}`"))
+        .collect();
+    if files.len() <= INLINE_FILES_CAP {
+        format!("**{heading} ({}):** {}", files.len(), shown.join(", "))
+    } else {
+        let more = files.len() - INLINE_FILES_CAP;
+        format!(
+            "**{heading} ({}):** {} (+{more} more)",
+            files.len(),
+            shown.join(", ")
+        )
+    }
+}
+
+/// Maximum characters for a single task notice delivered to a parent session.
+/// Matches `MAX_SUMMARY_BYTES` (32 KiB) so full multi-section Bot reports are
+/// never cut off mid-sentence.
+pub(crate) const MAX_RESULT_CHARS: usize = 32_000;
+/// Maximum combined characters for a parallel batch notice (`barrier_group`),
+/// giving a 4-Bot batch up to ~32k characters per Bot instead of <1k.
+pub(crate) const MAX_BATCH_RESULT_CHARS: usize = 128_000;
 
 /// Tell parents for the life of the gateway: on every child update to a
 /// reported state, every session going idle, and every [`SWEEP`].
@@ -121,6 +147,13 @@ pub(crate) async fn deliver(state: &AppState) -> usize {
 }
 
 async fn deliver_one(state: &AppState, child: Task, target: &NoticeTarget) -> usize {
+    let child = match state.tasks.task(&child.id).await {
+        Ok(Some(now)) if REPORTED_STATES.contains(&now.state) => now,
+        _ => return 0,
+    };
+    if state.tasks.is_told(&child).await {
+        return 0;
+    }
     let readiness = match parent_ended(state, &child).await {
         Some(why) => Ready::Never(why),
         None => ready(state, target).await,
@@ -136,6 +169,12 @@ async fn deliver_one(state: &AppState, child: Task, target: &NoticeTarget) -> us
         Ready::Now => {}
     }
     let line = message(state, &child).await;
+    // The child may have been reopened or moved to a failover attempt while
+    // we prepared the message: never tell a stale reported state.
+    match state.tasks.task(&child.id).await {
+        Ok(Some(now)) if now.seq == child.seq && REPORTED_STATES.contains(&now.state) => {}
+        _ => return 0,
+    }
     // The run's own message may have listed it since it was read.
     if state.tasks.is_told(&child).await {
         return 0;
@@ -145,6 +184,12 @@ async fn deliver_one(state: &AppState, child: Task, target: &NoticeTarget) -> us
         tracing::info!(task = %child.id.0, why, "notices: the parent is not told");
         state.tasks.told_task(&child).await;
         return 0;
+    }
+    if let NoticeTarget::Session { asid, .. } = target {
+        state
+            .tasks
+            .settle_unrelated_idle_tasks_before_notice(state, asid, std::slice::from_ref(&child))
+            .await;
     }
     match send(state, target, &line).await {
         Ok(()) => {
@@ -178,6 +223,10 @@ async fn deliver_barrier_group(
     for child in children {
         if state.tasks.is_told(&child).await {
             continue;
+        }
+        match state.tasks.task(&child.id).await {
+            Ok(Some(now)) if now.seq == child.seq && REPORTED_STATES.contains(&now.state) => {}
+            _ => continue,
         }
         if let Some(why) = parent_ended(state, &child).await {
             tracing::info!(task = %child.id.0, barrier_group = %group, why, "notices: the parent is not told");
@@ -220,6 +269,12 @@ async fn deliver_barrier_group(
         }
         return 0;
     }
+    if let NoticeTarget::Session { asid, .. } = target {
+        state
+            .tasks
+            .settle_unrelated_idle_tasks_before_notice(state, asid, &active_children)
+            .await;
+    }
     match send(state, target, &line).await {
         Ok(()) => {
             let count = active_children.len();
@@ -256,20 +311,26 @@ pub(crate) async fn batch_message(
         children.len(),
         total_members
     );
-    let per_item_budget =
-        (MAX_RESULT_CHARS.saturating_sub(header.len()) / children.len().max(1)).clamp(120, 1200);
+    let per_item_budget = (MAX_BATCH_RESULT_CHARS.saturating_sub(header.len())
+        / children.len().max(1))
+    .clamp(8_000, MAX_RESULT_CHARS);
     let mut parts = Vec::with_capacity(children.len());
     for child in children {
         let message = message(state, child).await;
         let body = task_notice_body(&message).unwrap_or(&message);
         let (_, body) = crate::agents::ports::agent::split_task_notice_source(body);
-        parts.push(markdown_result(body, per_item_budget));
+        parts.push(markdown_result_with_hint(
+            body,
+            per_item_budget,
+            Some(&child.id.0),
+        ));
     }
     format!(
         "{TASK_NOTICE_PREFIX}{}",
-        markdown_result(
+        markdown_result_with_hint(
             &format!("{header}{}", parts.join("\n\n---\n\n")),
-            MAX_RESULT_CHARS
+            MAX_BATCH_RESULT_CHARS,
+            None,
         )
     )
 }
@@ -387,9 +448,27 @@ pub(crate) fn one_plain_line(text: &str, max: usize) -> String {
 }
 
 /// Keep Markdown structure while dropping terminal controls. Notices only go
-/// to agent prompts, never to a terminal or shell command parser.
-fn markdown_result(text: &str, max: usize) -> String {
-    clean_text(text).trim().chars().take(max).collect()
+/// to agent prompts, never to a terminal or shell command parser. When an
+/// unusually large output exceeds `max`, append an explicit `tasks.read` hint
+/// instead of silently chopping mid-sentence.
+fn markdown_result_with_hint(text: &str, max: usize, task_id: Option<&str>) -> String {
+    let cleaned = clean_text(text);
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() <= max {
+        return trimmed.to_owned();
+    }
+    let hint = match task_id {
+        Some(id) => format!(
+            "\n\n… [truncated in notice; call tasks.read(task_id: \"{id}\", what: \"timeline\") for full output]"
+        ),
+        None => "\n\n… [truncated in notice; call tasks.read with what: \"timeline\" for full output]".to_owned(),
+    };
+    let hint_chars = hint.chars().count();
+    if max <= hint_chars {
+        return trimmed.chars().take(max).collect();
+    }
+    let head: String = trimmed.chars().take(max - hint_chars).collect();
+    format!("{}{hint}", head.trim_end())
 }
 
 fn clean_text(text: &str) -> String {
@@ -426,6 +505,204 @@ fn clean_text(text: &str) -> String {
     plain
 }
 
+/// Choose the fuller report between a session's final assistant message and the
+/// un-squashed summary passed to `tasks.complete`.
+pub(crate) fn prefer_fuller_report(
+    timeline_answer: Option<String>,
+    event_note: Option<String>,
+) -> Option<String> {
+    let answer = timeline_answer
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let note = event_note
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    match (answer, note) {
+        (Some(a), Some(n)) => {
+            if a.contains(&n) {
+                Some(a)
+            } else if n.contains(&a) || n.chars().count() > a.chars().count() {
+                Some(n)
+            } else {
+                Some(a)
+            }
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(n)) => Some(n),
+        (None, None) => None,
+    }
+}
+
+fn append_work_result(
+    mut body: String,
+    result: &crate::orchestration::kernel::types::WorkResult,
+    is_review_task: bool,
+) -> String {
+    if let Some(question) = result.question.as_deref().map(str::trim) {
+        if !question.is_empty() && !body.contains(question) {
+            if !body.is_empty() {
+                body.push_str("\n\n");
+            }
+            body.push_str("**Question:** ");
+            body.push_str(question);
+        }
+    }
+    if let Some(review) = &result.review {
+        let verdict = match review.outcome {
+            crate::orchestration::kernel::types::ReviewOutcome::Pass => "pass",
+            crate::orchestration::kernel::types::ReviewOutcome::ChangesRequested => {
+                "changes_requested"
+            }
+        };
+        let label = if is_review_task {
+            format!("**Review ({verdict}):**")
+        } else {
+            format!("**Author self-check ({verdict}, not independent review):**")
+        };
+        let summary = review.summary.trim();
+        if !summary.is_empty() && !body.contains(summary) {
+            if !body.is_empty() {
+                body.push_str("\n\n");
+            }
+            body.push_str(&format!("{label} {summary}"));
+        }
+        let missing_issues: Vec<String> = review
+            .issues
+            .iter()
+            .filter(|issue| !issue.note.trim().is_empty() && !body.contains(issue.note.trim()))
+            .map(|issue| match (&issue.file, issue.line) {
+                (Some(file), Some(line)) => {
+                    format!(
+                        "- [{}] `{file}:{line}`: {}",
+                        issue.severity,
+                        issue.note.trim()
+                    )
+                }
+                (Some(file), None) => {
+                    format!("- [{}] `{file}`: {}", issue.severity, issue.note.trim())
+                }
+                _ => format!("- [{}] {}", issue.severity, issue.note.trim()),
+            })
+            .collect();
+        if !missing_issues.is_empty() {
+            if !body.is_empty() {
+                body.push_str("\n\n");
+            }
+            body.push_str(&missing_issues.join("\n"));
+        }
+    }
+    let missing_files: Vec<&str> = result
+        .files
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && !body.contains(*s))
+        .collect();
+    if !missing_files.is_empty() {
+        if !body.is_empty() {
+            body.push_str("\n\n");
+        }
+        body.push_str(&format_compact_file_list("Files", &missing_files));
+    }
+    let missing_verify: Vec<String> = result
+        .verification
+        .iter()
+        .filter(|v| !v.command.trim().is_empty() && !body.contains(v.command.trim()))
+        .map(|v| match v.passed {
+            Some(true) => format!("`{}` (passed)", v.command.trim()),
+            Some(false) => format!("`{}` (**failed**)", v.command.trim()),
+            None => format!("`{}`", v.command.trim()),
+        })
+        .collect();
+    if !missing_verify.is_empty() {
+        if !body.is_empty() {
+            body.push_str("\n\n");
+        }
+        if missing_verify.len() == 1 {
+            body.push_str("**Verification:** ");
+            body.push_str(&missing_verify[0]);
+        } else {
+            body.push_str("**Verification:**\n");
+            for (idx, item) in missing_verify.iter().enumerate() {
+                if idx > 0 {
+                    body.push('\n');
+                }
+                body.push_str("- ");
+                body.push_str(item);
+            }
+        }
+    }
+    let missing_open: Vec<String> = result
+        .open_issues
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && !body.contains(*s))
+        .map(|s| format!("- {s}"))
+        .collect();
+    if !missing_open.is_empty() {
+        if !body.is_empty() {
+            body.push_str("\n\n");
+        }
+        body.push_str("**Open issues:**\n");
+        body.push_str(&missing_open.join("\n"));
+    }
+    body
+}
+
+/// Assemble the full un-squashed report body for `child` (redacted of secrets).
+///
+/// When `child` completed via `tasks.complete`, only assistant messages emitted
+/// *after* the `tasks.complete` tool call are considered alongside the
+/// `tasks.complete` summary, preventing pre-completion progress narration from
+/// replacing the actual final report.
+pub(crate) async fn task_report_body(state: &AppState, child: &Task) -> Option<String> {
+    if let Some(frozen) = state.tasks.turn_settled_note(child).await {
+        return Some(frozen);
+    }
+    let completion = state.tasks.completion_event(child).await;
+    let completion_at_ms = completion.as_ref().map(|(at_ms, _)| *at_ms);
+    let event_note = completion.map(|(_, note)| note);
+    let timeline_answer = match &child.binding {
+        TaskBinding::AgentSession { .. }
+            if matches!(child.state, TaskState::Done | TaskState::IdleUnconfirmed) =>
+        {
+            super::service::task_timeline_answer(state, child, completion_at_ms).await
+        }
+        _ => None,
+    };
+    let mut raw = prefer_fuller_report(timeline_answer, event_note)
+        .or_else(|| child.summary.clone())
+        .unwrap_or_default();
+    if let Ok(Some(work_result)) = state.tasks.result_of(&child.id).await {
+        let is_review_task = state
+            .tasks
+            .spec_of(&child.id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.purpose == crate::orchestration::kernel::types::WorkPurpose::Review);
+        raw = append_work_result(raw, &work_result, is_review_task);
+    }
+    let observed_changes = super::service::extract_task_changes(state, child).await;
+    let missing_observed: Vec<&str> = observed_changes
+        .unreported_files
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !p.is_empty() && !raw.contains(*p))
+        .collect();
+    if !missing_observed.is_empty() {
+        if !raw.is_empty() {
+            raw.push_str("\n\n");
+        }
+        raw.push_str(&format_compact_file_list(
+            "Observed modified files (session timeline)",
+            &missing_observed,
+        ));
+    }
+    let (redacted, _) = crate::mcp::reducer::redact_secrets(&raw);
+    let trimmed = redacted.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 /// The line a parent is told: who, how it ended, and what it said.
 pub(crate) async fn message(state: &AppState, child: &Task) -> String {
     let who = match &child.binding {
@@ -446,28 +723,81 @@ pub(crate) async fn message(state: &AppState, child: &Task) -> String {
     // a vim-style command.
     let who = who.trim_start_matches(['/', '!', ':', ' ']);
     let who = if who.is_empty() { "A sub-task" } else { who };
-    // A session delegation's last message in full; else the summary line.
-    let answer = match &child.binding {
-        TaskBinding::AgentSession { asid, .. }
-            if matches!(child.state, TaskState::Done | TaskState::IdleUnconfirmed) =>
-        {
-            super::service::full_answer(state, asid, child.reopened_ms.unwrap_or(child.created_ms))
-                .await
-        }
-        _ => None,
+    let mut raw = task_report_body(state, child).await.unwrap_or_default();
+    if let Some(failover) = state.tasks.task_failover_json(&child.id).await {
+        let init_agent = failover["initial_agent"].as_str().unwrap_or("unknown");
+        let init_model = failover["initial_model"]
+            .as_str()
+            .map(|m| format!(" ({m})"))
+            .unwrap_or_default();
+        let reason = failover["initial_end_reason"]
+            .as_str()
+            .unwrap_or("failover");
+        let cur_agent = failover["current_agent"].as_str().unwrap_or("unknown");
+        let cur_model = failover["current_model"]
+            .as_str()
+            .map(|m| format!(" ({m})"))
+            .unwrap_or_default();
+        let cur_n = failover["current_attempt"].as_u64().unwrap_or(2);
+        raw.push_str(&format!(
+            "\n\n[Note: executor switched automatically from {init_agent}{init_model} ({reason}) to {cur_agent}{cur_model} on attempt #{cur_n}.]"
+        ));
+    }
+    if let Some((archived, _)) = state.tasks.report_of(&child.id).await {
+        let chars = archived.chars().count();
+        raw.push_str(&format!(
+            "\n\n[Archived report stored in Gateway ({chars} chars); call tasks.read(task_id: \"{}\", what: \"report\") with section/offset/limit to read on demand.]",
+            child.id.0
+        ));
+    }
+    let pending_queued = state.tasks.pending_queued_sends(&child.id);
+    if pending_queued > 0 && matches!(child.state, TaskState::Done | TaskState::IdleUnconfirmed) {
+        raw.push_str(&format!(
+            "\n\n[Note: {pending_queued} queued tasks.send message(s) had not been processed when this turn ended; wait for the session's next turn or follow up via reuse_task_id if it remains idle.]"
+        ));
+    }
+    if child.state == TaskState::Failed
+        && (raw.contains("(429)") || crate::orchestration::is_quota_or_capacity_error(&raw))
+        && state.tasks.run_of(&child.id).await.ok().flatten().is_some()
+    {
+        raw.push_str(
+            "\n\n(No other healthy Bot remained in the active pool for automatic failover. \
+             Once rate limits recover or another model is added to the Bot pool, resume this \
+             warm session in place via tasks.send or tasks.delegate with reuse_task_id.)",
+        );
+    }
+    let restart_interrupted = child.state == TaskState::IdleUnconfirmed
+        && state
+            .tasks
+            .events_of(&child.id)
+            .await
+            .ok()
+            .and_then(|evs| {
+                evs.last()
+                    .map(|e| e.source == super::service::RESTART_INTERRUPTED)
+            })
+            .unwrap_or(false);
+    let cancel_note = if child.state == TaskState::Cancelled && raw.is_empty() {
+        state.tasks.cancellation_note(child).await
+    } else {
+        None
     };
-    let (redacted_raw, _) = crate::mcp::reducer::redact_secrets(
-        &answer.or_else(|| child.summary.clone()).unwrap_or_default(),
-    );
-    let result = markdown_result(&redacted_raw, MAX_RESULT_CHARS);
+    let result = markdown_result_with_hint(&raw, MAX_RESULT_CHARS, Some(&child.id.0));
     let (how, fallback) = match child.state {
         TaskState::Done => ("finished", "it is done."),
         TaskState::Waiting => ("needs an answer", "it is waiting for you."),
+        TaskState::IdleUnconfirmed if restart_interrupted => (
+            "was interrupted by a gateway restart before calling tasks.complete (its session is preserved; resume via tasks.send or reuse_task_id)",
+            "its turn was interrupted by a gateway restart.",
+        ),
         TaskState::IdleUnconfirmed => (
             "stopped without saying it is finished",
             "it left no message.",
         ),
-        TaskState::Cancelled => ("could not finish", "it was cancelled."),
+        TaskState::Cancelled => (
+            "could not finish",
+            cancel_note.as_deref().unwrap_or("it was cancelled."),
+        ),
         _ => ("could not finish", "it failed."),
     };
     let result = if result.is_empty() { fallback } else { &result };
@@ -1012,5 +1342,288 @@ mod tests {
         let sent = prompts.lock().unwrap();
         assert_eq!(sent.len(), 1);
         assert!(sent[0].contains("need API key"), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn four_parallel_bot_reports_and_multiline_complete_summaries_are_not_truncated() {
+        use crate::orchestration::kernel::types::{VerifyClaim, WorkResult};
+
+        let app = test_state("admin", vec![test_device("d1", "token")]);
+        let agent = FakeAgent::new("opencode").with_sessions(&[("ses_parent", 1)]);
+        let prompts = agent.prompts.clone();
+        app.agent_runtime.attach_for_test(agent.manager()).await;
+        let parent = NoticeTarget::Session {
+            agent_id: "opencode".into(),
+            asid: "ses_parent".into(),
+        };
+
+        let mut expected_tails = Vec::new();
+        for idx in 1..=4 {
+            let id = app
+                .tasks
+                .insert_for_test(&child(TaskState::Working, None))
+                .await;
+            app.tasks
+                .notify_with_barrier(&id, &parent, Some("four-bot-audit"))
+                .await;
+            let tail_marker = format!("END_OF_BOT_{idx}_REPORT_INTACT");
+            let full_report = format!(
+                "## Bot {idx} Audit Report\n\n{}\n\n- Final conclusion: {tail_marker}",
+                "Detailed verification item covering batch shipping, address display, and after-sales filters. "
+                    .repeat(40)
+            );
+            assert!(
+                full_report.chars().count() > 3500,
+                "each Bot report exceeds old 985-char batch budget and 240-char summary_line"
+            );
+            app.tasks
+                .complete_with(
+                    &id,
+                    &full_report,
+                    crate::tasks::service::Outcome::Done,
+                    Some(&WorkResult {
+                        files: vec![format!("src/orders/bot_{idx}.ts")],
+                        verification: vec![VerifyClaim {
+                            command: format!("bun test bot_{idx}"),
+                            passed: Some(true),
+                        }],
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap();
+            let summary_read = app
+                .tasks
+                .read(
+                    &app,
+                    &TaskPrincipal {
+                        kind: PrincipalKind::Device,
+                        id: "d1".into(),
+                    },
+                    &id,
+                    crate::tasks::service::ReadWhat::Summary,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(
+                summary_read["answer"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(&tail_marker),
+                "tasks.read(summary) exposes full un-squashed answer: {summary_read}"
+            );
+            expected_tails.push(tail_marker);
+        }
+
+        assert_eq!(deliver(&app).await, 4);
+        let sent = prompts.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let delivered = &sent[0];
+        for (idx, tail) in expected_tails.iter().enumerate() {
+            let bot_num = idx + 1;
+            assert!(
+                delivered.contains(tail),
+                "Bot {bot_num} report tail missing from batch notice (len={}): {delivered}",
+                delivered.len()
+            );
+            assert!(
+                delivered.contains(&format!("src/orders/bot_{bot_num}.ts")),
+                "Bot {bot_num} WorkResult files missing from batch notice"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_completion_progress_sentence_never_overrides_tasks_complete_summary() {
+        use crate::agents::domain::{
+            AgentPart, TimelineItem, TimelineRole, ToolCall, ToolCallStatus,
+        };
+        use crate::orchestration::kernel::types::WorkResult;
+        use crate::tasks::service::Outcome;
+
+        let app = test_state("admin", vec![test_device("d1", "token")]);
+        let agent = FakeAgent::new("claude")
+            .with_sessions(&[("bot-claude", 1), ("ses_parent", 1)])
+            .with_timeline(vec![
+                TimelineItem {
+                    id: "progress".into(),
+                    message_id: "m1".into(),
+                    role: TimelineRole::Assistant,
+                    part: AgentPart::Text {
+                        text: "Everything passes except a stale generated shipping README; regenerating it now, then reporting.".into(),
+                    },
+                    seq: 1,
+                    updated_ms: 100,
+                    ordinal: 1,
+                    attachments: None,
+                    image_assets: None,
+                    generation: None,
+                    origin: None,
+                },
+                TimelineItem {
+                    id: "complete-call".into(),
+                    message_id: "m2".into(),
+                    role: TimelineRole::Assistant,
+                    part: AgentPart::Tool(ToolCall {
+                        id: "toolu_1".into(),
+                        name: "mcp__muqun__tasks_complete".into(),
+                        state: ToolCallStatus::Completed,
+                        status: ToolCallStatus::Completed,
+                        title: None,
+                        input: serde_json::json!({}),
+                        input_partial: None,
+                        output: None,
+                        content: None,
+                        metadata: None,
+                        error: None,
+                        child_session_id: None,
+                        background: false,
+                        truncated: false,
+                        time: crate::agents::domain::ToolTime::default(),
+                    }),
+                    seq: 2,
+                    updated_ms: 200,
+                    ordinal: 2,
+                    attachments: None,
+                    image_assets: None,
+                    generation: None,
+                    origin: None,
+                },
+            ]);
+        app.agent_runtime.attach_for_test(agent.manager()).await;
+        let id = app
+            .tasks
+            .insert_for_test(&Task {
+                binding: TaskBinding::AgentSession {
+                    agent_id: "claude".into(),
+                    asid: "bot-claude".into(),
+                },
+                created_ms: 50,
+                ..child(TaskState::Working, None)
+            })
+            .await;
+        let result = WorkResult {
+            files: vec!["plugins/platform/shipping/README.md".into()],
+            ..Default::default()
+        };
+        app.tasks
+            .complete_with(
+                &id,
+                "Merged shipping finished; cross-plugin flow uses compensating saga rollback",
+                Outcome::Done,
+                Some(&result),
+            )
+            .await
+            .unwrap();
+
+        let completed = app.tasks.get_for_test(&id).await;
+        let notice = message(&app, &completed).await;
+        assert!(
+            notice.contains("compensating saga rollback"),
+            "expected tasks.complete summary in notice, got: {notice}"
+        );
+        assert!(
+            !notice.contains("regenerating it now"),
+            "pre-tasks.complete intermediate progress leaked into notice: {notice}"
+        );
+        assert!(
+            notice.contains("plugins/platform/shipping/README.md"),
+            "expected WorkResult files in notice: {notice}"
+        );
+    }
+
+    #[tokio::test]
+    async fn answering_blocked_task_clears_stale_question_and_superseded_task_stays_silent() {
+        use crate::orchestration::kernel::types::WorkResult;
+        use crate::tasks::service::Outcome;
+
+        let app = test_state("admin", vec![test_device("d1", "token")]);
+        let agent = FakeAgent::new("opencode").with_sessions(&[("bot-wait", 1), ("ses_parent", 1)]);
+        let prompts = agent.prompts.clone();
+        app.agent_runtime.attach_for_test(agent.manager()).await;
+
+        let owner = TaskPrincipal {
+            kind: PrincipalKind::Assistant,
+            id: "a".into(),
+        };
+        let id = app
+            .tasks
+            .insert_for_test(&Task {
+                binding: TaskBinding::AgentSession {
+                    agent_id: "opencode".into(),
+                    asid: "bot-wait".into(),
+                },
+                ..child(TaskState::Working, None)
+            })
+            .await;
+        let parent = NoticeTarget::Session {
+            agent_id: "opencode".into(),
+            asid: "ses_parent".into(),
+        };
+        app.tasks.notify(&id, &parent).await;
+
+        let blocked_res = WorkResult {
+            question: Some("Which courier sort order should win?".into()),
+            ..Default::default()
+        };
+        app.tasks
+            .complete_with(
+                &id,
+                "Blocked on courier sort order",
+                Outcome::Blocked,
+                Some(&blocked_res),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deliver(&app).await, 1);
+
+        // Answer via send_to_task_with_delivery -> clears summary & result.question, returns started_new_turn.
+        let (resumed_view, delivery_state) = app
+            .tasks
+            .send_to_task_with_delivery(&app, &owner, true, &id, "Use displayOrder ASC", None)
+            .await
+            .unwrap();
+        assert_eq!(delivery_state, "started_new_turn");
+        assert_eq!(resumed_view.state, TaskState::Working);
+        assert!(
+            resumed_view.summary.is_none(),
+            "stale blocked summary must be cleared: {resumed_view:?}"
+        );
+        assert!(
+            app.tasks.result_of(&id).await.unwrap().is_none(),
+            "stale blocked result.question must be cleared"
+        );
+
+        // Supersede the open task (as reuse_task_id does) -> must NOT emit a bogus finished notice!
+        prompts.lock().unwrap().clear();
+        let now_task = app.tasks.get_for_test(&id).await;
+        assert!(app.tasks.supersede_task(&now_task).await);
+        assert_eq!(
+            deliver(&app).await,
+            0,
+            "superseded old task must never emit a finished notice"
+        );
+        assert!(prompts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn author_self_report_review_field_is_labelled_distinct_from_independent_review() {
+        use crate::orchestration::kernel::types::{ReviewOutcome, ReviewVerdict, WorkResult};
+        let res = WorkResult {
+            review: Some(ReviewVerdict {
+                outcome: ReviewOutcome::Pass,
+                summary: "Addressed all 28 shipping rework items.".into(),
+                issues: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        let coding_body = append_work_result("Finished rework.".into(), &res, false);
+        assert!(
+            coding_body.contains("**Author self-check (pass, not independent review):**"),
+            "{coding_body}"
+        );
+        let review_body = append_work_result("Reviewed diff.".into(), &res, true);
+        assert!(review_body.contains("**Review (pass):**"), "{review_body}");
     }
 }

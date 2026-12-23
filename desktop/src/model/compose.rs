@@ -396,15 +396,6 @@ pub enum ComposeCommand {
         asid: AgentSessionId,
         mode: String,
     },
-    /// Read whether the session runs in the agent's bypass mode (YOLO).
-    AutoApprove {
-        asid: AgentSessionId,
-    },
-    /// Switch it; the answer is the state the agent reports afterwards.
-    SetAutoApprove {
-        asid: AgentSessionId,
-        enabled: bool,
-    },
     InboxCancel {
         asid: AgentSessionId,
         item: String,
@@ -738,7 +729,15 @@ pub async fn run(
             name,
             source,
         } => {
-            let result = stage(hub.as_ref(), &name, source).await;
+            let result = match tokio::time::timeout(
+                std::time::Duration::from_secs(45),
+                stage(hub.as_ref(), &name, source),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => Err("Attachment upload timed out".into()),
+            };
             push(&inbox, ComposerUpdate::Staged { id, result });
             None
         }
@@ -755,32 +754,6 @@ pub async fn run(
             }
         }
         ComposeCommand::SwitchMode { asid, mode } => hub.switch_mode(&asid, &mode).await.err(),
-        ComposeCommand::AutoApprove { asid } => {
-            let enabled = hub.auto_approve(&asid).await.ok();
-            push(
-                &inbox,
-                ComposerUpdate::AutoApprove {
-                    asid: asid.0,
-                    enabled,
-                },
-            );
-            None
-        }
-        ComposeCommand::SetAutoApprove { asid, enabled } => {
-            let (shown, error) = match hub.set_auto_approve(&asid, enabled).await {
-                Ok(now) => (Some(now), None),
-                // Show what the agent really has, and the gateway's reason.
-                Err(err) => (hub.auto_approve(&asid).await.ok(), Some(err)),
-            };
-            push(
-                &inbox,
-                ComposerUpdate::AutoApprove {
-                    asid: asid.0,
-                    enabled: shown,
-                },
-            );
-            error
-        }
         ComposeCommand::InboxCancel { asid, item } => hub.inbox_cancel(&asid, &item).await.err(),
         ComposeCommand::InboxDelivery { asid, item, steer } => hub
             .inbox_delivery(&asid, &item, if steer { "steer" } else { "queue" })

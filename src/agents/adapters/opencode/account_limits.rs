@@ -44,6 +44,7 @@ struct GoCredential {
 struct ResolvedCredentials {
     candidates: Vec<GoCredential>,
     saw_expired_oauth: bool,
+    has_other_providers: bool,
 }
 
 fn json_u64(v: &Value) -> Option<u64> {
@@ -154,10 +155,41 @@ fn push_cred_from_value(provider: &str, val: &Value, now_ms: u64, out: &mut Reso
     }
 }
 
+fn has_custom_opencode_providers() -> bool {
+    let mut dirs = Vec::new();
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            dirs.push(PathBuf::from(trimmed).join("opencode"));
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        dirs.push(home.join(".config").join("opencode"));
+    }
+    for dir in dirs {
+        for filename in ["opencode.json", "config.json"] {
+            if let Some(Value::Object(map)) =
+                read_regular_json(&dir.join(filename), MAX_AUTH_FILE_BYTES)
+            {
+                if let Some(Value::Object(providers)) = map.get("provider") {
+                    if providers.keys().any(|k| {
+                        let lower = k.trim().to_ascii_lowercase();
+                        !lower.is_empty() && !matches!(lower.as_str(), "opencode" | "opencode-go")
+                    }) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn read_db_credentials(db_path: Option<&Path>, now_ms: u64) -> ResolvedCredentials {
     let mut out = ResolvedCredentials {
         candidates: Vec::new(),
         saw_expired_oauth: false,
+        has_other_providers: false,
     };
     let conn = match db_path {
         Some(path) => rusqlite::Connection::open_with_flags(
@@ -170,6 +202,16 @@ fn read_db_credentials(db_path: Option<&Path>, now_ms: u64) -> ResolvedCredentia
     let Some(conn) = conn else {
         return out;
     };
+    if let Ok(mut other_stmt) = conn.prepare(
+        "SELECT 1 FROM credential
+         WHERE LOWER(TRIM(integration_id)) NOT IN ('opencode', 'opencode-go')
+           AND (active = 1 OR active IS NULL)
+         LIMIT 1",
+    ) {
+        if other_stmt.exists([]).unwrap_or(false) {
+            out.has_other_providers = true;
+        }
+    }
     let Ok(mut stmt) = conn.prepare(
         "SELECT integration_id, value FROM credential
          WHERE integration_id IN ('opencode', 'opencode-go')
@@ -202,6 +244,7 @@ async fn resolve_credentials(ov: &TestOverrides, now_ms: u64) -> ResolvedCredent
         ResolvedCredentials {
             candidates: Vec::new(),
             saw_expired_oauth: false,
+            has_other_providers: false,
         }
     } else {
         tokio::task::spawn_blocking(move || read_db_credentials(db_path.as_deref(), now_ms))
@@ -209,6 +252,7 @@ async fn resolve_credentials(ov: &TestOverrides, now_ms: u64) -> ResolvedCredent
             .unwrap_or(ResolvedCredentials {
                 candidates: Vec::new(),
                 saw_expired_oauth: false,
+                has_other_providers: false,
             })
     };
 
@@ -218,12 +262,21 @@ async fn resolve_credentials(ov: &TestOverrides, now_ms: u64) -> ResolvedCredent
         .or_else(|| (!store_only).then(default_auth_json_path).flatten());
     if let Some(path) = auth_path {
         if let Some(Value::Object(map)) = read_regular_json(&path, MAX_AUTH_FILE_BYTES) {
+            if map.keys().any(|k| {
+                let lower = k.trim().to_ascii_lowercase();
+                !lower.is_empty() && !matches!(lower.as_str(), "opencode" | "opencode-go")
+            }) {
+                resolved.has_other_providers = true;
+            }
             for provider in ["opencode", "opencode-go"] {
                 if let Some(val) = map.get(provider) {
                     push_cred_from_value(provider, val, now_ms, &mut resolved);
                 }
             }
         }
+    }
+    if !store_only && !resolved.has_other_providers && has_custom_opencode_providers() {
+        resolved.has_other_providers = true;
     }
     resolved.candidates.sort_by_key(|c| !c.is_oauth);
     resolved.candidates.truncate(MAX_CANDIDATES);
@@ -374,7 +427,14 @@ pub(crate) async fn read_account_limits(
         saw_refreshable |= cand.has_refresh_token;
         match fetch_go_usage(&http, url, &cand.token).await {
             FetchOutcome::Json(val) => {
-                if let Some(projected) = project_go_usage(&val, now_ms) {
+                if let Some(mut projected) = project_go_usage(&val, now_ms) {
+                    // OpenCode is a multi-provider router: when third-party providers
+                    // (e.g. Nexus Fireworks, OpenRouter, Anthropic) are configured,
+                    // exhausting OpenCode Go only affects `opencode-go` models and
+                    // must not block ordinary OpenCode usage across other providers.
+                    if resolved.has_other_providers {
+                        projected.ordinary_usage_allowed = Some(true);
+                    }
                     return Some(projected);
                 }
             }

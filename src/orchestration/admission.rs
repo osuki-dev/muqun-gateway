@@ -269,13 +269,49 @@ pub(crate) async fn continuation_pool(
         &current.agent_pool
     };
     let here = Here::of(state);
-    let available: Vec<ReviewerSpec> = pool
+    let mut available: Vec<ReviewerSpec> = pool
         .iter()
         .filter(|entry| {
             entry.agent.eq_ignore_ascii_case(agent) && here.bound(entry).allows(false, None)
         })
         .cloned()
         .collect();
+    if available.is_empty() && !review {
+        let secondary = if spec.tier == Some(Tier::Strong) {
+            &current.agent_pool
+        } else {
+            &current.shepherd_pool
+        };
+        available.extend(
+            secondary
+                .iter()
+                .filter(|entry| {
+                    entry.agent.eq_ignore_ascii_case(agent) && here.bound(entry).allows(false, None)
+                })
+                .cloned(),
+        );
+    }
+    if available.is_empty() && state.agent_runtime.manager_for_agent(agent).await.is_some() {
+        if let Some(prev_attempt) = state.tasks.attempts(task).await.ok().and_then(|rows| {
+            rows.into_iter()
+                .rev()
+                .find(|row| row.agent.eq_ignore_ascii_case(agent))
+        }) {
+            available.push(ReviewerSpec {
+                agent: prev_attempt.agent,
+                model: prev_attempt.model,
+                variant: prev_attempt.variant,
+                machine: prev_attempt.machine,
+            });
+        } else if run.is_some() {
+            available.push(ReviewerSpec {
+                agent: agent.to_owned(),
+                model: None,
+                variant: None,
+                machine: None,
+            });
+        }
+    }
     if available.is_empty() {
         return Err(TaskError::InvalidRequest(
             "This Bot's agent is not in the current pool; delegate a new Bot using the current configuration. No message was sent".into(),
@@ -402,7 +438,7 @@ pub(crate) async fn admit(
     if !standing.lead {
         return Err(Refusal::Code(BOTS_CANNOT_DELEGATE));
     }
-    let current = super::settings::for_dispatch(&state.db, run)
+    let mut current = super::settings::for_dispatch(&state.db, run)
         .await
         .map_err(|_| {
             Refusal::Pool(PoolRefusal::new(
@@ -410,6 +446,13 @@ pub(crate) async fn admit(
                 "Current model pools could not be read; no Bot was started".into(),
             ))
         })?;
+    if let Some(ref mut effective) = current {
+        if !effective.request.agent_pool.is_empty() {
+            effective.state.worker_statuses =
+                super::candidates::probe_specs(state, effective.request.agent_pool.clone(), false)
+                    .await;
+        }
+    }
     let run = current.as_ref().unwrap_or(run);
     if current.is_some()
         && run.request.agent_pool.is_empty()
@@ -500,6 +543,295 @@ pub(crate) async fn admit_named_bot(
     Ok(Some(run.id.clone()))
 }
 
+/// Read the effective `(shepherd_pool, agent_pool)` currently governing `run_id`.
+pub(crate) async fn current_pools_of_run(
+    state: &AppState,
+    run_id: &str,
+) -> Option<(Vec<ReviewerSpec>, Vec<ReviewerSpec>)> {
+    let run = store::read(&state.db, run_id.to_owned()).await.ok()??;
+    match super::pools::effective(&state.db, &run).await {
+        Ok(eff) if eff.rev > 0 => Some((eff.shepherd_pool, eff.agent_pool)),
+        _ => Some((run.request.shepherd_pool, run.request.agent_pool)),
+    }
+}
+
+/// Compact structured overview of `run_id` for `tasks.read(what: "run")`:
+/// sub-task table (with session-supersede tracking, elapsed time, and token
+/// usage), live pool quota health, Named Bots, and run totals — without dumping
+/// thousands of lines of `git diff --stat`.
+pub(crate) async fn run_overview_json(
+    state: &AppState,
+    run_id: &str,
+) -> anyhow::Result<serde_json::Value> {
+    use serde_json::json;
+    let run = store::read(&state.db, run_id.to_owned())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no run {run_id}"))?;
+    let lead_id = run
+        .state
+        .lead_task_id
+        .clone()
+        .or_else(|| run.task_id.clone());
+    let all_tasks = state.tasks.tasks_of_run(run_id).await.unwrap_or_default();
+    let subtasks_raw: Vec<_> = all_tasks
+        .into_iter()
+        .filter(|t| Some(t.task_id.as_str()) != lead_id.as_deref())
+        .collect();
+
+    // Newest task_id bound to each session `asid` in chronological order,
+    // including sessions used by earlier attempts before a failover.
+    let mut newest_for_asid: std::collections::HashMap<String, (u64, String)> =
+        state.tasks.attempt_session_owners().await;
+    for view in &subtasks_raw {
+        if let crate::tasks::domain::TaskBinding::AgentSession { ref asid, .. } = view.binding {
+            let cand = (view.created_ms, view.task_id.clone());
+            newest_for_asid
+                .entry(asid.clone())
+                .and_modify(|best| {
+                    if cand > *best {
+                        *best = cand.clone();
+                    }
+                })
+                .or_insert(cand);
+        }
+    }
+
+    let now = crate::tasks::domain::now_ms();
+    let mut subtasks = Vec::with_capacity(subtasks_raw.len());
+    let (mut active_c, mut done_c, mut failed_c, mut waiting_c, mut idle_c) =
+        (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut counted_asids = std::collections::HashSet::new();
+    let (mut total_in, mut total_out) = (0u64, 0u64);
+    let mut total_cost = 0.0f64;
+
+    for view in &subtasks_raw {
+        let superseded_by = match &view.binding {
+            crate::tasks::domain::TaskBinding::AgentSession { asid, .. } => newest_for_asid
+                .get(asid)
+                .map(|(_, id)| id)
+                .filter(|newest| newest.as_str() != view.task_id.as_str())
+                .cloned(),
+            _ => None,
+        };
+        let superseded = superseded_by.is_some();
+        let closed_as_superseded = state
+            .tasks
+            .events_of(&TaskId(view.task_id.clone()))
+            .await
+            .ok()
+            .and_then(|evs| evs.last().map(|e| e.source == "superseded"))
+            .unwrap_or(false);
+        if !closed_as_superseded {
+            match view.state {
+                crate::tasks::domain::TaskState::Queued
+                | crate::tasks::domain::TaskState::Dispatching
+                | crate::tasks::domain::TaskState::Working => active_c += 1,
+                crate::tasks::domain::TaskState::Done => done_c += 1,
+                crate::tasks::domain::TaskState::Failed => failed_c += 1,
+                crate::tasks::domain::TaskState::Waiting => waiting_c += 1,
+                crate::tasks::domain::TaskState::IdleUnconfirmed => idle_c += 1,
+                crate::tasks::domain::TaskState::Cancelled => {}
+            }
+        }
+        let start_ms = view.reopened_ms.unwrap_or(view.created_ms);
+        let end_ms = if crate::tasks::service::OPEN_STATES.contains(&view.state) {
+            now
+        } else {
+            view.updated_ms
+        };
+        let elapsed_ms = end_ms.saturating_sub(start_ms);
+        let (agent_id, asid) = match &view.binding {
+            crate::tasks::domain::TaskBinding::AgentSession { agent_id, asid } => {
+                (Some(agent_id.as_str()), Some(asid.as_str()))
+            }
+            crate::tasks::domain::TaskBinding::Peer {
+                agent_id,
+                peer_name,
+                ..
+            } => (agent_id.as_deref(), Some(peer_name.as_str())),
+            _ => (None, None),
+        };
+        let usage = crate::tasks::service::session_usage_json(state, &view.binding).await;
+        if let (Some(asid_key), Some(ref u)) = (asid, &usage) {
+            if counted_asids.insert(asid_key.to_owned()) {
+                total_in = total_in.saturating_add(u["input_tokens"].as_u64().unwrap_or(0));
+                total_out = total_out.saturating_add(u["output_tokens"].as_u64().unwrap_or(0));
+                total_cost += u["cost_usd"].as_f64().unwrap_or(0.0);
+            }
+        }
+        let has_report = state.tasks.has_report(&TaskId(view.task_id.clone())).await;
+        let purpose = state
+            .tasks
+            .spec_of(&TaskId(view.task_id.clone()))
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.purpose);
+        let mut entry = json!({
+            "task_id": view.task_id,
+            "title": view.title,
+            "state": view.state,
+            "current_for_session": !superseded,
+            "superseded": superseded,
+            "has_report": has_report,
+            "elapsed_ms": elapsed_ms,
+        });
+        if let Some(p) = purpose {
+            entry["purpose"] = json!(p);
+        }
+        if let Some(by) = superseded_by {
+            entry["superseded_by"] = json!(by);
+        }
+        if let Some(a) = agent_id {
+            entry["agent_id"] = json!(a);
+        }
+        if let Some(ref m) = view.model {
+            entry["model"] = json!(m);
+        }
+        if let Some(s) = asid {
+            entry["asid"] = json!(s);
+        }
+        if let Some(ref summary) = view.summary {
+            entry["summary"] = json!(summary);
+        }
+        if let Some(ref progress) = view.progress {
+            entry["progress"] = json!(progress);
+        }
+        let queued = state
+            .tasks
+            .pending_queued_sends(&TaskId(view.task_id.clone()));
+        if queued > 0 {
+            entry["pending_queued_messages"] = json!(queued);
+        }
+        if let Some(u) = usage {
+            entry["usage"] = u;
+        }
+        if let Some(failover) = state
+            .tasks
+            .task_failover_json(&TaskId(view.task_id.clone()))
+            .await
+        {
+            entry["failover"] = failover;
+        }
+        subtasks.push(entry);
+    }
+
+    let local_pools = super::pools::read(&state.db, &run).await.ok();
+    let pool_independent = local_pools.as_ref().is_some_and(|p| p.independent);
+    let (shepherd_specs, agent_specs) = current_pools_of_run(state, run_id)
+        .await
+        .unwrap_or_default();
+    let shepherd_health = super::candidates::probe_specs(state, shepherd_specs.clone(), true).await;
+    let agent_health = super::candidates::probe_specs(state, agent_specs, false).await;
+    let mut authors = run.state.gates.authors.clone();
+    authors.extend(run.state.active_coder.clone());
+    for item in &run.state.items {
+        if item.role == super::kernel::types::Role::Lead
+            || (item.role == super::kernel::types::Role::Bot
+                && item.spec.purpose != super::kernel::types::WorkPurpose::Review)
+        {
+            if let Some(ref spec) = item.agent {
+                authors.push(spec.clone());
+            }
+        }
+    }
+    let independent_reviewer_available = !run.state.gates.authors_unknown
+        && authors.iter().all(|a| a.model.is_some())
+        && matches!(
+            super::quality::pick_reviewer(&shepherd_specs, &authors, &shepherd_health),
+            super::kernel::types::ReviewerPick::Independent(_)
+        );
+    let named_bots: Vec<_> = super::bots::store::list(&state.db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|b| {
+            json!({
+                "name": b.name,
+                "agent": b.spec.agent,
+                "model": b.spec.model,
+                "variant": b.spec.variant,
+                "machine": b.spec.machine,
+            })
+        })
+        .collect();
+
+    let goal_total = run.request.goal.chars().count();
+    let goal_preview = if goal_total > 240 {
+        let head: String = run.request.goal.chars().take(240).collect();
+        format!("{}… [{goal_total} chars total]", head.trim_end())
+    } else {
+        run.request.goal.clone()
+    };
+
+    Ok(json!({
+        "run_id": run_id,
+        "phase": run.state.mao_phase,
+        "lead_task_id": lead_id,
+        "goal": goal_preview,
+        "goal_chars": goal_total,
+        "totals": {
+            "active_subtasks": active_c,
+            "done_subtasks": done_c,
+            "failed_subtasks": failed_c,
+            "waiting_subtasks": waiting_c,
+            "idle_unconfirmed_subtasks": idle_c,
+            "all_rows": subtasks.len(),
+            "input_tokens": total_in,
+            "output_tokens": total_out,
+            "cost_usd": total_cost,
+        },
+        "subtasks": subtasks,
+        "current_pools": {
+            "source": if pool_independent {
+                "session_override"
+            } else {
+                "global_settings"
+            },
+            "session_override_note": if pool_independent {
+                Some("This conversation uses an independent per-session pool override; global Shepherd pool additions do not apply here unless this session's pool override is reset to follow global settings.")
+            } else {
+                None
+            },
+            "shepherd_pool": shepherd_health,
+            "agent_pool": agent_health,
+        },
+        "auto_review": {
+            "enabled": run.request.auto_review.unwrap_or(true) && !run.state.skip_review,
+            "independent_reviewer_available": independent_reviewer_available,
+            "trigger": "Runs once automatically after the Lead finishes its turn with all sub-tasks settled (when a Shepherd model distinct from the coding authors is available). A pass completes the run directly; changes_requested returns findings to the Lead.",
+            "verification_gate": run.state.gates.verification,
+            "review_gate": run.state.gates.review,
+            "review_rounds": run.state.gates.review_rounds,
+            "max_review_rounds": run.state.max_rounds,
+            "reviewer": run.state.gates.reviewer,
+            "verdict": run.state.gates.verdict,
+        },
+        "named_bots": named_bots,
+        "note": "Workspace git diff is omitted here to keep context compact; pass what: \"run_changes\" if you need the full workspace handover summary.",
+    }))
+}
+
+/// Allow `reuse_task_id` to continue an already-admitted warm Bot session of
+/// the caller's active run even when its agent left the anonymous pools mid-run
+/// or ran via Shepherd failover, preserving rework context.
+pub(crate) async fn admit_same_run_warm_reuse(
+    state: &AppState,
+    caller: Option<&RunCaller>,
+    caller_asid: Option<&str>,
+    parent_task_id: Option<&str>,
+    prev_task: &TaskId,
+    prev_agent: &str,
+) -> Option<String> {
+    state.agent_runtime.manager_for_agent(prev_agent).await?;
+    let standing = standing(state, caller, caller_asid, parent_task_id).await?;
+    if attention::finished(&standing.run) || frozen(&standing.run) || !standing.lead {
+        return None;
+    }
+    let prev_run = state.tasks.run_of(prev_task).await.ok().flatten()?;
+    (prev_run == standing.run.id).then_some(standing.run.id)
+}
+
 fn model_id_matches(configured: &str, requested: &str) -> bool {
     let cfg = configured.trim().to_ascii_lowercase();
     let req = requested.trim().to_ascii_lowercase();
@@ -583,10 +915,37 @@ fn apply_pool_defaults_for_tier(
         }
     };
 
+    let is_exhausted = |spec: &ReviewerSpec| {
+        run.state
+            .exhausted_candidates
+            .contains(&candidate_key(spec))
+            || run
+                .state
+                .worker_statuses
+                .iter()
+                .find(|s| candidate_key(&s.spec) == candidate_key(spec))
+                .is_some_and(|s| !s.is_usable())
+    };
     let mut worker_specs: Vec<&ReviewerSpec> = Vec::new();
     for status in &run.state.worker_statuses {
-        if status.is_usable() && machine_matches(&status.spec) {
+        if status.is_usable()
+            && !run
+                .state
+                .exhausted_candidates
+                .contains(&candidate_key(&status.spec))
+            && machine_matches(&status.spec)
+        {
             worker_specs.push(&status.spec);
+        }
+    }
+    for spec in &run.request.agent_pool {
+        if !is_exhausted(spec)
+            && machine_matches(spec)
+            && !worker_specs
+                .iter()
+                .any(|existing| candidate_key(existing) == candidate_key(spec))
+        {
+            worker_specs.push(spec);
         }
     }
     for spec in &run.request.agent_pool {
@@ -892,7 +1251,9 @@ fn pool_rule(
     if of_agent.is_empty() {
         return Err(PoolRefusal::new(
             PoolReason::Agent,
-            format!("agent `{named}` is not in this run's pools; delegate to one of: {allowed}"),
+            format!(
+                "agent `{named}` is not in this run's pools (omit agent_id and model to follow current pool priority); delegate to one of: {allowed}"
+            ),
         ));
     }
     let placed: Vec<&ReviewerSpec> = of_agent
@@ -944,7 +1305,7 @@ fn pool_rule(
             return Err(PoolRefusal::new(
                 PoolReason::Variant,
                 format!(
-                    "agent `{named}` takes only these variants in this run's pools: {}",
+                    "agent `{named}` takes only these variants in this run's pools: {} (omit model and variant on new delegations to use the current pool default)",
                     offered.join(", ")
                 ),
             ));
@@ -962,7 +1323,7 @@ fn pool_rule(
         return Err(PoolRefusal::new(
             PoolReason::Model,
             format!(
-                "agent `{named}` takes only these models in this run's pools: {}",
+                "agent `{named}` takes only these models in this run's pools: {} (omit model and variant on new delegations to use the current pool default)",
                 offered.join(", ")
             ),
         ));
@@ -970,9 +1331,9 @@ fn pool_rule(
     request.agent_id = Some(named);
     if model.is_none() {
         request.model = normalized_opt(fits.model.as_deref()).map(str::to_owned);
-        if variant.is_none() {
-            request.variant = normalized_opt(fits.variant.as_deref()).map(str::to_owned);
-        }
+    }
+    if variant.is_none() {
+        request.variant = normalized_opt(fits.variant.as_deref()).map(str::to_owned);
     }
     Ok(())
 }
@@ -1175,6 +1536,36 @@ mod worker_pool_defaults_tests {
         assert_eq!(local_default.agent_id.as_deref(), Some("codex"));
         assert_eq!(local_default.model.as_deref(), Some("openai/gpt-6.2-sol"));
         assert_eq!(local_default.variant.as_deref(), Some("xhigh"));
+    }
+
+    #[test]
+    fn pool_defaults_automatically_skip_exhausted_first_bot_to_next_configured_bot() {
+        let mut run = test_run_with_opencode_pool();
+        let first_opencode = ReviewerSpec {
+            agent: "opencode".into(),
+            model: Some("nexus-fireworks/auto".into()),
+            variant: Some("high".into()),
+            machine: None,
+        };
+        let second_claude = ReviewerSpec {
+            agent: "claude".into(),
+            model: Some("claude/default".into()),
+            variant: None,
+            machine: None,
+        };
+        run.request.agent_pool = vec![first_opencode.clone(), second_claude];
+        run.state.worker_statuses.clear();
+        run.state
+            .exhausted_candidates
+            .push(candidate_key(&first_opencode));
+
+        let mut req = crate::tasks::service::DelegateRequest {
+            goal: "implement shipping rework".into(),
+            ..Default::default()
+        };
+        apply_worker_pool_defaults_from_run(&run, &mut req, false);
+        assert_eq!(req.agent_id.as_deref(), Some("claude"));
+        assert_eq!(req.model.as_deref(), Some("claude/default"));
     }
 }
 

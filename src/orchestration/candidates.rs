@@ -336,7 +336,8 @@ pub(super) async fn check_candidate_quota(
         return Err((format!("{} {NOT_SIGNED_IN}", spec.agent), true));
     }
     if require_mcp
-        && (!crate::mcp::inject::enabled(&state.config) || !manager.agent().adds_mcp_servers())
+        && (!crate::mcp::inject::enabled(&state.config)
+            || !manager.agent().supports_run_mcp_servers())
     {
         return Err((
             format!("agent `{}` has no Muqun MCP tools", spec.agent),

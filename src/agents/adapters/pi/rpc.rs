@@ -41,8 +41,9 @@ const CLOSE_GRACE: Duration = Duration::from_secs(5);
 /// for a grandchild that inherited stdout and keeps it open).
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
 /// Text deltas arrive in bursts; a slow subscriber lags rather than blocking
-/// the reader (which would stall Pi through stdout backpressure).
-const EVENT_CAPACITY: usize = 32;
+/// the reader (which would stall Pi through stdout backpressure). Memory across
+/// all queued records remains strictly bounded by `EVENT_BYTES`.
+const EVENT_CAPACITY: usize = 2048;
 /// One budget shared across every child's reader and the driver's queue.
 /// Arc clones retain the reservation until both queues release a record.
 const EVENT_BYTES: usize = 16 * 1024 * 1024;
@@ -658,6 +659,16 @@ impl PiChild {
         self.shared
             .fail_all(AgentError::NotAvailable(reason.into()));
         self.kill.notify_one();
+    }
+
+    pub(super) fn closed_reason(&self) -> Option<String> {
+        self.shared
+            .pending
+            .lock()
+            .ok()?
+            .closed
+            .as_ref()
+            .map(ToString::to_string)
     }
 
     async fn write(&self, record: &Value) -> Result<(), AgentError> {

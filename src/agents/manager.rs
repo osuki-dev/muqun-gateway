@@ -1398,10 +1398,15 @@ impl AgentManager {
             }
             // Step usage is per request, not cumulative. OpenCode publishes
             // session.usage.updated after adding it to the session totals.
-            "session.step.started"
-            | "session.step.streamed"
-            | "session.step.ended"
-            | "session.step.failed" => {}
+            // Ensure mid-turn reconnects or step starts during tool loops mark
+            // the session Busy even when session.execution.started was missed.
+            "session.step.started" | "session.step.first-token" | "session.step.streamed" => {
+                if let Some(asid) = session_id.map(str::to_string).map(AgentSessionId) {
+                    ctx.ensure_session(&asid).await;
+                    ctx.set_status(&asid, AgentSessionStatus::Busy, None).await;
+                }
+            }
+            "session.step.ended" | "session.step.failed" => {}
             "session.usage.updated" => {
                 let Some(asid) = session_id.map(str::to_string).map(AgentSessionId) else {
                     return;
@@ -2076,6 +2081,12 @@ impl AgentManager {
         };
 
         ctx.upsert_tool(&asid, msg_id, call_id, patch).await;
+        if matches!(
+            event_type,
+            "session.tool.input.started" | "session.tool.called" | "session.tool.progress"
+        ) {
+            ctx.set_status(&asid, AgentSessionStatus::Busy, None).await;
+        }
     }
 }
 

@@ -64,21 +64,40 @@ pub(crate) struct LiveProcess {
 /// keeps `<config>/sessions/<pid>.json` naming its current session.
 /// `elsewhere(pid, proc_start)` says whether that pid is alive, is the same
 /// process (start time), and is not one of this Gateway's own children.
+#[cfg_attr(not(test), allow(dead_code))]
 fn live_in(
     registry: &Path,
+    elsewhere: impl Fn(u32, Option<&str>) -> bool,
+) -> HashMap<String, LiveProcess> {
+    live_in_filtered(registry, |_| true, elsewhere)
+}
+
+fn live_in_filtered(
+    registry: &Path,
+    pid_alive: impl Fn(u32) -> bool,
     elsewhere: impl Fn(u32, Option<&str>) -> bool,
 ) -> HashMap<String, LiveProcess> {
     let Ok(entries) = std::fs::read_dir(registry) else {
         return HashMap::new();
     };
+    // Filter by alive PID from the `<pid>.json` filename before `.take(MAX_REGISTRY)`
+    // and before reading file bytes so hundreds of stale `<dead_pid>.json` files
+    // left behind by older runs never starve live registry detection.
     entries
-        .take(MAX_REGISTRY)
+        .take(MAX_ENTRIES)
         .filter_map(Result::ok)
         .filter(|entry| {
-            entry.file_name().to_str().is_some_and(|name| {
-                name.strip_suffix(".json")
-                    .is_some_and(|pid| pid.bytes().all(|b| b.is_ascii_digit()))
-            }) && entry
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_suffix(".json"))
+                .filter(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|pid| pid.parse::<u32>().ok())
+                .is_some_and(&pid_alive)
+        })
+        .take(MAX_REGISTRY)
+        .filter(|entry| {
+            entry
                 .metadata()
                 .is_ok_and(|stat| stat.is_file() && stat.len() <= MAX_REGISTRY_BYTES)
         })
@@ -146,9 +165,11 @@ pub(crate) fn registry_work(id: &str, root: u32) -> crate::agents::adapters::acp
     let Some(config) = config_dir() else {
         return Work::Unknown;
     };
-    let entries = live_in(&config.join("sessions"), |pid, start| {
-        running(pid, start) && crate::terminal::backend::descends_from(pid, root)
-    });
+    let entries = live_in_filtered(
+        &config.join("sessions"),
+        |pid| crate::terminal::backend::process_parent(pid).is_some(),
+        |pid, start| running(pid, start) && crate::terminal::backend::descends_from(pid, root),
+    );
     match entries.get(id).and_then(|process| process.busy) {
         Some(false) => Work::Quiet,
         Some(true) => Work::Active,
@@ -159,7 +180,11 @@ pub(crate) fn registry_work(id: &str, root: u32) -> crate::agents::adapters::acp
 /// Claude Code sessions open in another running process, by session id.
 pub(crate) fn live_sessions() -> HashMap<String, LiveProcess> {
     match config_dir() {
-        Some(config) => live_in(&config.join("sessions"), running_elsewhere),
+        Some(config) => live_in_filtered(
+            &config.join("sessions"),
+            |pid| crate::terminal::backend::process_parent(pid).is_some(),
+            running_elsewhere,
+        ),
         None => HashMap::new(),
     }
 }

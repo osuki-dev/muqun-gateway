@@ -142,8 +142,57 @@ pub struct SessionTimeline {
 }
 
 impl SessionTimeline {
+    /// Migrate local `sent_images` 1-to-1 when a provisional live user row
+    /// (e.g. Pi's `live-0`) is replaced by its persisted entry ID on snapshot
+    /// or upsert. Never matches non-provisional rows or rows that carry no images.
+    fn migrate_provisional_sent_images(&mut self, incoming: &[TimelineItem]) {
+        if self.sent_images.is_empty() {
+            return;
+        }
+        let incoming_ids: HashSet<&str> = incoming.iter().map(|i| i.id.as_str()).collect();
+        let existing_ids: HashSet<&str> = self.items.iter().map(|i| i.id.as_str()).collect();
+        let orphaned: Vec<String> = self
+            .sent_images
+            .keys()
+            .filter(|id| {
+                muqun_gateway::agents::adapters::pi::mapper::is_provisional(id)
+                    && !incoming_ids.contains(id.as_str())
+            })
+            .cloned()
+            .collect();
+        if orphaned.is_empty() {
+            return;
+        }
+        let mut claimed_targets: HashSet<String> = HashSet::new();
+        for old_id in orphaned {
+            let Some(old_row) = self.items.iter().find(|r| r.id == old_id) else {
+                continue;
+            };
+            let old_words = super::echo::user_words(old_row);
+            let target = incoming
+                .iter()
+                .find(|item| {
+                    item.role == TimelineRole::User
+                        && !muqun_gateway::agents::adapters::pi::mapper::is_provisional(&item.id)
+                        && !existing_ids.contains(item.id.as_str())
+                        && !self.sent_images.contains_key(&item.id)
+                        && !claimed_targets.contains(&item.id)
+                        && super::parts::images::carries_images(item)
+                        && super::echo::user_words(item) == old_words
+                })
+                .map(|item| item.id.clone());
+            if let Some(new_id) = target {
+                if let Some(paths) = self.sent_images.remove(&old_id) {
+                    claimed_targets.insert(new_id.clone());
+                    self.sent_images.insert(new_id, paths);
+                }
+            }
+        }
+    }
+
     /// A snapshot: the whole list, as of now. Reader state stays.
     pub fn replace(&mut self, mut items: Vec<TimelineItem>) {
+        self.migrate_provisional_sent_images(&items);
         for item in &mut items {
             self.restore_sent_images(item);
         }
@@ -191,6 +240,7 @@ impl SessionTimeline {
     /// item's [`activity::Class`] alone (a streamed token, a call's output or
     /// state) changes no row; an append touches only the end of the list.
     pub fn upsert(&mut self, items: Vec<TimelineItem>) {
+        self.migrate_provisional_sent_images(&items);
         let mut regroup = false;
         for mut item in items {
             self.restore_sent_images(&mut item);
@@ -564,10 +614,17 @@ impl SessionTimeline {
         self.inbox_ids.clone()
     }
 
+    pub(crate) fn sent_image_paths_for(&self, item: &TimelineItem) -> Option<&[String]> {
+        if item.role != TimelineRole::User {
+            return None;
+        }
+        self.sent_images.get(&item.id).map(Vec::as_slice)
+    }
+
     fn restore_sent_images(&self, item: &mut TimelineItem) {
-        if item.role == TimelineRole::User && item.attachments.as_ref().is_none_or(Vec::is_empty) {
-            if let Some(paths) = self.sent_images.get(&item.id) {
-                item.attachments = Some(paths.clone());
+        if item.attachments.as_ref().is_none_or(Vec::is_empty) {
+            if let Some(paths) = self.sent_image_paths_for(item).map(<[String]>::to_vec) {
+                item.attachments = Some(paths);
             }
         }
     }
@@ -2648,5 +2705,64 @@ mod tests {
             seq: 4,
         })]);
         assert_eq!(s.timelines["s-grp"].expanded_groups["grp_t2:c1"].len(), 4);
+    }
+
+    #[test]
+    fn sent_images_bind_only_to_their_row_and_migrate_provisional_rows_once() {
+        let user_row = |id: &str, text: &str, attachments: Option<Vec<String>>| TimelineItem {
+            id: id.into(),
+            message_id: format!("m-{id}"),
+            role: TimelineRole::User,
+            part: AgentPart::Text { text: text.into() },
+            seq: 1,
+            updated_ms: 100,
+            ordinal: 0,
+            attachments,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        };
+
+        let mut tl = SessionTimeline::default();
+        let earlier = user_row("u-earlier", "inspect sidebar", None);
+        let live_img = user_row(
+            "live-0",
+            "[Image #1] inspect sidebar",
+            Some(vec!["/api/agent-images/ai_1/original".into()]),
+        );
+        tl.sent_images
+            .insert("live-0".into(), vec!["/uploads/shot.png".into()]);
+        tl.replace(vec![earlier.clone(), live_img]);
+        assert!(tl.items[0].attachments.is_none());
+        assert_eq!(
+            tl.sent_image_paths_for(&tl.items[1]),
+            Some(["/uploads/shot.png".to_string()].as_slice())
+        );
+
+        // Snapshot re-keys `live-0` -> `persisted-1` and adds a later text-only
+        // resend with the exact same words: only `persisted-1` gets the image.
+        let persisted_img = user_row(
+            "persisted-1",
+            "[Image #1] inspect sidebar",
+            Some(vec!["/api/agent-images/ai_1/original".into()]),
+        );
+        let resend_plain = user_row("u-later-plain", "inspect sidebar", None);
+        let resend_same_token_no_upload = user_row("u-phone", "[Image #1] inspect sidebar", None);
+        tl.replace(vec![
+            earlier,
+            persisted_img,
+            resend_plain,
+            resend_same_token_no_upload,
+        ]);
+
+        assert!(tl.items[0].attachments.is_none());
+        assert_eq!(
+            tl.sent_image_paths_for(&tl.items[1]),
+            Some(["/uploads/shot.png".to_string()].as_slice())
+        );
+        assert!(tl.items[2].attachments.is_none());
+        assert!(tl.sent_image_paths_for(&tl.items[2]).is_none());
+        assert!(tl.items[3].attachments.is_none());
+        assert!(tl.sent_image_paths_for(&tl.items[3]).is_none());
     }
 }

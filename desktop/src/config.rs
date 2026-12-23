@@ -49,7 +49,7 @@ pub const DEFAULT_USER_CONFIG_TEMPLATE: &str = "\
     \"text_scale\": 1.0,
     \"reduced_motion\": false,
     \"reduced_transparency\": false
-    // \"split_gap\": 8.0 // 1..=16 (default 8pt; 1pt = hairline divider)
+    // \"split_gap\": 2.0 // 1..=16 (default 2pt; 1pt = hairline divider)
   },
   // Desktop notifications for background sessions
   \"notifications\": {
@@ -127,6 +127,10 @@ impl Default for KeymapConfig {
 
 fn default_computer() -> String {
     "local".to_string()
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 pub fn normalize_active_computer(id: &str) -> String {
@@ -539,6 +543,28 @@ pub struct Appearance {
     pub reduced_motion: bool,
     /// "Reduce transparency" (§6.1d): glass surfaces fall back to solid.
     pub reduced_transparency: bool,
+    /// Theme ambient weather, parallax, shader borders, and interactive bursts.
+    #[serde(default = "default_true")]
+    pub theme_effects: bool,
+    /// Optional user override for window-wide ambient atmosphere
+    /// (`None` follows the active theme; `"none"`, `"snow"`, `"rain"`, `"stars"`,
+    /// `"embers"`, `"particles"`, `"dust"`, `"bloom"`, `"scanlines"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambient_fx: Option<String>,
+    /// Optional user override for focused composer / split-pane shader border
+    /// (`None` / `"none"` = off; `"theme"` follows active theme; `"liquid-metal"`,
+    /// `"neon"`, `"electric"`, `"mesh-gradient"`, `"halftone"`, `"dither"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_fx: Option<String>,
+    /// Draw an inset HUD inner shader rim inside the active split pane when
+    /// `border_fx` is enabled.
+    #[serde(default = "default_true")]
+    pub split_focus_border: bool,
+    /// Optional user override for prompt-submit one-shot GPU burst
+    /// (`None` follows the active theme; `"sparkles"`, `"shockwave"`, `"ripple"`,
+    /// `"zap"`, `"none"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_burst: Option<String>,
     pub density: Density,
     /// Text size, 0.85..=1.3 of the kit's own sizes (1 is the kit's).
     pub text_scale: f32,
@@ -549,7 +575,7 @@ pub struct Appearance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_opacity: Option<f32>,
     /// Space between tiled split panes in points (`1.0..=16.0`).
-    /// `None` uses [`Appearance::DEFAULT_SPLIT_GAP`] (`8.0`); `1.0` draws a 1pt hairline divider.
+    /// `None` uses [`Appearance::DEFAULT_SPLIT_GAP`] (`2.0`); `1.0` draws a 1pt hairline divider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split_gap: Option<f32>,
 }
@@ -580,7 +606,7 @@ impl Appearance {
     pub const MIN_OPACITY: f32 = 0.35;
     pub const DEFAULT_OPACITY: f32 = 0.86;
     pub const MIN_SPLIT_GAP: f32 = 1.0;
-    pub const DEFAULT_SPLIT_GAP: f32 = 8.0;
+    pub const DEFAULT_SPLIT_GAP: f32 = 2.0;
     pub const MAX_SPLIT_GAP: f32 = 16.0;
 
     /// The stored text scale, forced into range (a hand-edited value never
@@ -600,16 +626,26 @@ impl Appearance {
             .map(|v| v.clamp(Self::MIN_OPACITY, 1.0))
     }
 
-    /// The user's custom split-pane gap in points (`1.0..=16.0`), if customized.
+    /// The user's custom split-pane gap in points (`1.0..=16.0`), if different from [`Self::DEFAULT_SPLIT_GAP`].
     pub fn custom_split_gap(&self) -> Option<f32> {
         self.split_gap
             .filter(|v| v.is_finite())
             .map(|v| v.round().clamp(Self::MIN_SPLIT_GAP, Self::MAX_SPLIT_GAP))
+            .filter(|v| (*v - Self::DEFAULT_SPLIT_GAP).abs() >= 0.5)
     }
 
-    /// Effective gap between tiled split panes (`8.0` by default, down to `1.0`).
+    /// Effective gap between tiled split panes (`2.0` by default, down to `1.0`).
     pub fn split_gap(&self) -> f32 {
         self.custom_split_gap().unwrap_or(Self::DEFAULT_SPLIT_GAP)
+    }
+
+    /// Whether focus border shaders are enabled (`Some("none")` turns focus borders off).
+    pub fn focus_border_enabled(&self) -> bool {
+        !self
+            .border_fx
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| v.eq_ignore_ascii_case("none"))
     }
 }
 
@@ -620,6 +656,11 @@ impl Default for Appearance {
             theme_id: crate::theme::DEFAULT_THEME_ID.to_string(),
             reduced_motion: false,
             reduced_transparency: false,
+            theme_effects: true,
+            ambient_fx: None,
+            border_fx: None,
+            split_focus_border: true,
+            send_burst: None,
             density: Density::Comfortable,
             text_scale: 1.0,
             shape: Shape::Soft,
@@ -801,11 +842,15 @@ pub struct UiPrefs {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub running_open: bool,
     /// The sidebar shows "All sessions" rather than "Recent sessions".
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub sidebar_all_sessions: bool,
     /// Multi-Agent Orchestration (`ui/orchestration.rs`) reviewer & round preferences.
     #[serde(default)]
     pub mao: MaoPrefs,
+}
+
+const fn is_true(value: &bool) -> bool {
+    *value
 }
 
 /// Default placement only; opening an existing terminal never relocates it.
@@ -949,7 +994,7 @@ impl Default for UiPrefs {
             tile_layout: None,
             tile_mode: TileLayoutMode::Dwindle,
             running_open: false,
-            sidebar_all_sessions: false,
+            sidebar_all_sessions: true,
             mao: MaoPrefs::default(),
         }
     }
@@ -991,6 +1036,11 @@ pub enum ConfigEdit {
     AnnouncedDesktopUpdate(String),
     ReducedMotion(bool),
     ReducedTransparency(bool),
+    ThemeEffects(bool),
+    AmbientFx(Option<String>),
+    BorderFx(Option<String>),
+    SplitFocusBorder(bool),
+    SendBurst(Option<String>),
     WindowOpacity(Option<f32>),
     SplitGap(Option<f32>),
     Notifications(bool),
@@ -1160,6 +1210,11 @@ impl ConfigEdit {
             | Self::GatewayLocalOnly(_)
             | Self::ReducedMotion(_)
             | Self::ReducedTransparency(_)
+            | Self::ThemeEffects(_)
+            | Self::AmbientFx(_)
+            | Self::BorderFx(_)
+            | Self::SplitFocusBorder(_)
+            | Self::SendBurst(_)
             | Self::WindowOpacity(_)
             | Self::SplitGap(_)
             | Self::Notifications(_)
@@ -1214,16 +1269,52 @@ impl DesktopConfig {
             ConfigEdit::GatewayLocalOnly(on) => self.general.gateway_local_only = on,
             ConfigEdit::ReducedMotion(on) => self.appearance.reduced_motion = on,
             ConfigEdit::ReducedTransparency(on) => self.appearance.reduced_transparency = on,
+            ConfigEdit::ThemeEffects(on) => self.appearance.theme_effects = on,
+            ConfigEdit::AmbientFx(fx) => {
+                self.appearance.ambient_fx = fx.and_then(|s| {
+                    let w = s.trim().to_ascii_lowercase();
+                    matches!(
+                        w.as_str(),
+                        "none"
+                            | "snow"
+                            | "rain"
+                            | "stars"
+                            | "embers"
+                            | "particles"
+                            | "dust"
+                            | "bloom"
+                            | "scanlines"
+                    )
+                    .then_some(w)
+                });
+            }
+            ConfigEdit::BorderFx(fx) => {
+                self.appearance.border_fx = fx.and_then(|s| {
+                    let w = s.trim().to_ascii_lowercase();
+                    (w == "none" || crate::theme::pack::DesktopBorderFx::from_word(&w).is_some())
+                        .then_some(w)
+                });
+            }
+            ConfigEdit::SplitFocusBorder(on) => {
+                self.appearance.split_focus_border = on;
+            }
+            ConfigEdit::SendBurst(fx) => {
+                self.appearance.send_burst = fx
+                    .filter(|s| crate::theme::pack::DesktopBurstFx::from_word(s.trim()).is_some());
+            }
             ConfigEdit::WindowOpacity(opacity) => {
                 self.appearance.window_opacity = opacity
                     .filter(|v| v.is_finite())
                     .map(|v| v.clamp(Appearance::MIN_OPACITY, 1.0));
             }
             ConfigEdit::SplitGap(gap) => {
-                self.appearance.split_gap = gap.filter(|v| v.is_finite()).map(|v| {
-                    v.round()
-                        .clamp(Appearance::MIN_SPLIT_GAP, Appearance::MAX_SPLIT_GAP)
-                });
+                self.appearance.split_gap = gap
+                    .filter(|v| v.is_finite())
+                    .map(|v| {
+                        v.round()
+                            .clamp(Appearance::MIN_SPLIT_GAP, Appearance::MAX_SPLIT_GAP)
+                    })
+                    .filter(|v| (*v - Appearance::DEFAULT_SPLIT_GAP).abs() >= 0.5);
             }
             ConfigEdit::Notifications(on) => self.notifications.enabled = on,
             ConfigEdit::CloseToTray(on) => self.general.close_to_tray = on,
@@ -1619,7 +1710,7 @@ pub struct UiStatePrefs {
     pub tile_mode: TileLayoutMode,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub running_open: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub sidebar_all_sessions: bool,
 }
 
@@ -1637,7 +1728,7 @@ impl Default for UiStatePrefs {
             tile_layout: None,
             tile_mode: TileLayoutMode::Dwindle,
             running_open: false,
-            sidebar_all_sessions: false,
+            sidebar_all_sessions: true,
         }
     }
 }
@@ -2801,6 +2892,10 @@ mod tests {
         );
         assert_eq!(
             ConfigEdit::SplitGap(Some(1.0)).save_targets(),
+            SaveTargets::USER_CONFIG
+        );
+        assert_eq!(
+            ConfigEdit::SplitFocusBorder(false).save_targets(),
             SaveTargets::USER_CONFIG
         );
         assert_eq!(

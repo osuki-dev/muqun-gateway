@@ -331,11 +331,34 @@ pub(crate) async fn sweep_task_tokens(state: &AppState) -> usize {
     };
     let mut revoked = 0;
     for row in rows {
-        if !matches!(
-            row.binding,
-            TokenBinding::Task { .. } | TokenBinding::Run { .. }
-        ) {
-            continue;
+        match &row.binding {
+            TokenBinding::Task { .. } => {}
+            TokenBinding::Run { .. } => {
+                let synced = super::run_tokens::sync_session_run_token(
+                    state,
+                    super::tokens::AssistantSession {
+                        token_id: row.id.clone(),
+                        binding: row.binding.clone(),
+                        label: row.label.clone(),
+                        expires_ms: row.expires_ms,
+                    },
+                )
+                .await;
+                if !matches!(synced.binding, TokenBinding::Run { .. }) {
+                    continue;
+                }
+                if !matches!(
+                    super::run_tokens::bound_task(state, &synced.binding).await,
+                    Ok(None)
+                ) {
+                    continue;
+                }
+                if matches!(state.mcp_tokens.revoke(&row.id).await, Ok(true)) {
+                    revoked += 1;
+                }
+                continue;
+            }
+            _ => continue,
         }
         // Store failure does not prove a task was deleted.
         if matches!(

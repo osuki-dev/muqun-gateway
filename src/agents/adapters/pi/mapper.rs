@@ -470,6 +470,37 @@ pub(super) fn apply_history_outcome(row: &mut TimelineItem, entry: &Value) {
 ///
 /// Row ids are `key` for a single-block message and `key:<contentIndex>`
 /// otherwise; `ordinal` is the content index. `seq` is left for the caller.
+fn user_image_attachments(content: Option<&Value>, body: &str) -> Option<Vec<String>> {
+    if !crate::agents::ports::agent::split_uploaded_attachment_suffix(body)
+        .1
+        .is_empty()
+    {
+        return None;
+    }
+    let blocks = content.and_then(Value::as_array)?;
+    let mut budget = crate::agents::attachment_images::MAX_REFERENCE_RESPONSE_BYTES;
+    let mut attachments = Vec::new();
+    for block in blocks {
+        if text(block, "type") != Some("image") {
+            continue;
+        }
+        let Some(encoded) = text(block, "data") else {
+            continue;
+        };
+        let mime = text(block, "mimeType")
+            .or_else(|| text(block, "mime"))
+            .unwrap_or("application/octet-stream");
+        if let Some(inline) =
+            crate::agents::attachment_images::inline_reference(mime, encoded, &mut budget)
+        {
+            if !attachments.contains(&inline) {
+                attachments.push(inline);
+            }
+        }
+    }
+    (!attachments.is_empty()).then_some(attachments)
+}
+
 fn message_items(
     key: &str,
     updated_ms: u64,
@@ -484,17 +515,20 @@ fn message_items(
     match text(message, "role") {
         Some("user") => {
             let body = content_text(message.get("content"));
-            if body.is_empty() {
+            let attachments = user_image_attachments(message.get("content"), &body);
+            if body.is_empty() && attachments.is_none() {
                 return vec![];
             }
-            vec![item(
+            let mut row = item(
                 key.to_string(),
                 mid,
                 TimelineRole::User,
                 AgentPart::Text { text: body },
                 0,
                 updated_ms,
-            )]
+            );
+            row.attachments = attachments;
+            vec![row]
         }
         Some("assistant") => {
             let blocks = message
@@ -913,12 +947,24 @@ impl LiveFolder {
                     });
                 }
                 // A stop by the user wins over whatever the provider said;
+                // an unexpected process exit fails the run with its cause;
                 // otherwise a run whose last reply was an error failed, and
                 // the App must hear why rather than see a quiet Idle.
-                changes.push(match self.failure.take() {
+                let crash_reason = record
+                    .get("crashReason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                changes.push(match (self.failure.take(), crash_reason) {
                     _ if aborted => LiveChange::Status(AgentSessionStatus::Interrupted),
-                    Some(error) => LiveChange::Failed(error),
-                    None => LiveChange::Status(AgentSessionStatus::Idle),
+                    (_, Some(reason)) => LiveChange::Failed(AgentErrorInfo {
+                        name: "pi_process_exited".into(),
+                        message: reason.to_owned(),
+                        status: None,
+                        retry_after_ms: None,
+                    }),
+                    (Some(error), None) => LiveChange::Failed(error),
+                    (None, None) => LiveChange::Status(AgentSessionStatus::Idle),
                 });
                 changes
             }
@@ -1728,6 +1774,22 @@ mod tests {
     }
 
     #[test]
+    fn unexpected_process_exit_settles_failed_instead_of_user_interrupted() {
+        let mut folder = LiveFolder::new("s1".into());
+        folder.fold(&json!({"type": "agent_start"}));
+        let settled = folder.fold(&json!({
+            "type": "agent_settled",
+            "aborted": false,
+            "crashReason": "The Pi agent process exited unexpectedly during the turn.",
+        }));
+        let [LiveChange::Failed(error)] = settled.as_slice() else {
+            panic!("expected process exit failure, got {settled:?}");
+        };
+        assert_eq!(error.name, "pi_process_exited");
+        assert!(error.message.contains("exited unexpectedly"));
+    }
+
+    #[test]
     fn malformed_mutating_permissions_are_cancelled_instead_of_becoming_unscoped_cards() {
         for payload in [
             json!({"tool":"unknown","input":{}}),
@@ -1887,6 +1949,55 @@ mod tests {
                 ("review", "Review a change", false),
                 ("unprefixed", "Older spelling", false)
             ]
+        );
+    }
+
+    #[test]
+    fn user_messages_recover_native_image_blocks_without_duplicating_upload_envelopes() {
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6qlsAAAAASUVORK5CYII=";
+        let native_only = json!({
+            "id": "u-img",
+            "type": "message",
+            "timestamp": "2026-12-22T09:31:52.320Z",
+            "message": {
+                "role": "user",
+                "content": [
+                    { "type": "image", "mimeType": "image/png", "data": png_b64 }
+                ]
+            }
+        });
+        let rows = timeline_from_entries(&[native_only]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].role, TimelineRole::User);
+        assert!(rows[0]
+            .attachments
+            .as_ref()
+            .is_some_and(|a| a.len() == 1 && a[0].starts_with("data:image/png;base64,")));
+
+        let upload_path =
+            "/home/ryu/.local/share/muqun-gateway/uploads/a7e07799-3dbb-465b-889c-01f431e0a663.png";
+        let with_envelope = json!({
+            "id": "u-env",
+            "type": "message",
+            "timestamp": "2026-12-22T09:31:53.000Z",
+            "message": {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": format!(
+                            "[Image #1] check this\n\nAttached files (on this host):\n- {upload_path}\n\n[Image: original 185x2048, displayed at 181x2000. Multiply coordinates by 1.02 to map to original image.]"
+                        )
+                    },
+                    { "type": "image", "mimeType": "image/png", "data": png_b64 }
+                ]
+            }
+        });
+        let env_rows = timeline_from_entries(&[with_envelope]);
+        assert_eq!(env_rows.len(), 1);
+        assert!(
+            env_rows[0].attachments.is_none(),
+            "upload envelope is promoted once by promote_uploaded_attachment_suffix without duplicating inline blocks"
         );
     }
 }

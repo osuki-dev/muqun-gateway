@@ -148,6 +148,26 @@ pub fn item_image_paths(s: &UiState, asid: &str, item: &TimelineItem) -> Vec<Pat
             }
         }
     }
+    if paths.is_empty() {
+        if let Some(sent) = s
+            .timelines
+            .get(asid)
+            .and_then(|tl| tl.sent_image_paths_for(item))
+        {
+            for src in sent {
+                if let Some(path) = crate::model::media::cached_upload(&comp, src) {
+                    if !paths.contains(&path) {
+                        paths.push(path);
+                    }
+                } else if !remote {
+                    push_resolved(&mut paths, src, directory);
+                }
+                if paths.len() >= MAX_IMAGES {
+                    break;
+                }
+            }
+        }
+    }
     paths
 }
 

@@ -321,7 +321,7 @@ pub fn view_in_surface(s: &UiState, k: &Kit, full_page: bool) -> El {
         col()
             .key("inbox")
             .child(page_head(k, language, 0).max_w(420.0))
-            .child(empty(k, language).grow(1.0).min_h(0.0))
+            .child(empty(s, k, language).grow(1.0).min_h(0.0))
     } else {
         row()
             .key("inbox")
@@ -498,13 +498,13 @@ fn group_head(s: &UiState, k: &Kit, item: &Item<'_>, first: bool) -> El {
     let (mark, title) = match (info, &item.what) {
         (_, What::Remote(p)) => (None, s.computer_name(&p.computer)),
         (Some(info), _) => (
-            Some(super::agents::mark(&info.agent_id, 12.0, s.dark).a11y_hidden()),
+            Some(super::agents::mark(&info.agent_id, 12.0, k.dark).a11y_hidden()),
             title_of(info),
         ),
         (None, What::Task(t)) => (
             t.agent_id
                 .as_deref()
-                .map(|a| super::agents::mark(a, 12.0, s.dark).a11y_hidden()),
+                .map(|a| super::agents::mark(a, 12.0, k.dark).a11y_hidden()),
             t.machine.clone().map_or_else(
                 || tr(language, "Tasks"),
                 |m| format!("{}: {m}", tr(language, "Tasks on")),
@@ -685,7 +685,12 @@ fn detail(s: &UiState, k: &Kit, item: &Item<'_>) -> El {
                     row()
                         .key("danger")
                         .w_full()
+                        .px(12.0)
+                        .py(9.0)
                         .gap(8.0)
+                        .radius(k.radius.md)
+                        .fill(k.c.danger.icon.alpha(if look.dark { 0.14 } else { 0.10 }))
+                        .border(1.0, k.c.danger.icon.alpha(0.32))
                         .child(icon(&glyphs::WARNING, 14.0).color(k.c.danger.icon).mt(2.0))
                         .child(
                             text(approval::danger_reason(language, reason))
@@ -718,11 +723,17 @@ fn detail(s: &UiState, k: &Kit, item: &Item<'_>) -> El {
                 .unwrap_or_else(|| t.goal.clone());
             if !note.is_empty() {
                 body = body.child(
-                    text(note)
-                        .font(k.ty.body)
-                        .color(k.c.text_muted)
-                        .wrap()
-                        .w_full(),
+                    look.row_card(
+                        k,
+                        text(note)
+                            .font(k.ty.body)
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .w_full(),
+                        k.radius.md,
+                    )
+                    .px(12.0)
+                    .py(10.0),
                 );
             }
             let mut actions = row().key("answers").gap(8.0).flex_wrap();
@@ -783,7 +794,7 @@ fn session_line(s: &UiState, k: &Kit, info: &muqun_gateway::agents::AgentSession
         .w_full()
         .gap(10.0)
         .center_y()
-        .child(super::agents::mark(&info.agent_id, 16.0, s.dark).a11y_hidden())
+        .child(super::agents::mark(&info.agent_id, 16.0, k.dark).a11y_hidden())
         .child(
             text(title.clone())
                 .font(k.ty.ui)
@@ -824,6 +835,7 @@ fn session_line(s: &UiState, k: &Kit, info: &muqun_gateway::agents::AgentSession
 /// timeline: the context the prompt came out of.
 fn said(s: &UiState, k: &Kit, asid: Option<&str>) -> Option<El> {
     let language = s.cfg.general.language;
+    let look = s.look();
     let tl = s.timelines.get(asid?)?;
     let last = tl
         .items
@@ -847,28 +859,40 @@ fn said(s: &UiState, k: &Kit, asid: Option<&str>) -> Option<El> {
                     .color(k.c.text_faint),
             )
             .child(
-                row()
-                    .key("said-body")
-                    .w_full()
-                    .gap(12.0)
-                    .child(
-                        el().key("said-bar")
-                            .w(2.0)
-                            .h_full()
-                            .radius(1.0)
-                            .fill(k.c.border_weak)
-                            .a11y_hidden(),
-                    )
-                    .child(
-                        col().key("said-text").grow(1.0).shrink().min_w(0.0).child(
-                            Markdown::new(shown)
-                                .selectable(true)
-                                .on_link_tx(|s: &mut UiState, url: &str, tx: &mut rune::Tx| {
-                                    crate::ui::parts::open_markdown_link(s, url, tx);
-                                })
-                                .build(k),
+                look.row_card(
+                    k,
+                    row()
+                        .key("said-body")
+                        .w_full()
+                        .gap(12.0)
+                        .child(
+                            el().key("said-bar")
+                                .w(2.5)
+                                .h_full()
+                                .radius(1.25)
+                                .linear_gradient(
+                                    std::f32::consts::PI,
+                                    [
+                                        (0.0, k.c.bg_accent.alpha(0.58)),
+                                        (1.0, k.c.bg_accent.alpha(0.30)),
+                                    ],
+                                )
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            col().key("said-text").grow(1.0).shrink().min_w(0.0).child(
+                                Markdown::new(shown)
+                                    .selectable(true)
+                                    .on_link_tx(|s: &mut UiState, url: &str, tx: &mut rune::Tx| {
+                                        crate::ui::parts::open_markdown_link(s, url, tx);
+                                    })
+                                    .build(k),
+                            ),
                         ),
-                    ),
+                    k.radius.md,
+                )
+                .px(12.0)
+                .py(10.0),
             ),
     )
 }
@@ -959,36 +983,44 @@ fn hints(s: &UiState, k: &Kit, item: &Item<'_>) -> El {
         .child(line)
 }
 
-/// Nothing waiting: a calm line in the middle of the card.
-fn empty(k: &Kit, language: Language) -> El {
-    col()
-        .key("inbox-empty")
-        .w_full()
-        .center()
-        .gap(8.0)
-        .child(
-            row()
-                .key("empty-mark")
-                .size(40.0, 40.0)
-                .radius(k.radius.xl)
-                .center()
-                .fill(k.alpha(k.c.success.icon, 0.12))
-                .child(icon(&glyphs::DONE, 18.0).color(k.c.success.icon))
-                .a11y_hidden(),
-        )
-        .child(
-            text(tr_ref(language, "Nothing needs you"))
-                .font(k.ty.ui_medium)
-                .color(k.c.text_base),
-        )
-        .child(
-            text(tr_ref(
-                language,
-                "Approvals and questions from your agents land here.",
+/// Nothing waiting: a sculpted hero above a calm line in the middle of the card.
+fn empty(s: &UiState, k: &Kit, language: Language) -> El {
+    s.look().arrive(
+        col()
+            .key("inbox-empty")
+            .w_full()
+            .center()
+            .px(24.0)
+            .gap(10.0)
+            .child(super::art::empty_hero(
+                s,
+                k,
+                "inbox-empty-hero",
+                &super::icons::INBOX,
+                k.c.text_accent,
             ))
-            .font(k.ty.small)
-            .color(k.c.text_muted),
-        )
+            .child(
+                col()
+                    .center()
+                    .gap(6.0)
+                    .child(
+                        text(tr_ref(language, "Nothing needs you"))
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base),
+                    )
+                    .child(
+                        text(tr_ref(
+                            language,
+                            "Approvals and questions from your agents land here.",
+                        ))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .max_w(420.0),
+                    ),
+            ),
+        0,
+    )
 }
 
 #[cfg(test)]
@@ -1033,5 +1065,78 @@ mod tests {
         assert_eq!(selected(&s).as_deref(), Some("p:a"));
         // No "always" was offered, so Shift+A does nothing.
         assert!(!key(&mut s, Action::AllowAlways));
+    }
+
+    #[test]
+    fn empty_and_detail_views_render_expected_keys() {
+        let render_keys = |s: UiState| -> Vec<String> {
+            let mut rt = rune::Runtime::new(
+                s,
+                |s: &UiState, _| {
+                    let k = Kit::neutral(s.dark);
+                    view(s, &k)
+                },
+                (1080.0, 720.0),
+                rune::Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            rt.elements().into_iter().filter_map(|e| e.key).collect()
+        };
+
+        let (tx, _rx) = commands::channel();
+        let mut empty_state = UiState::new(tx);
+        empty_state.mode = super::super::Mode::Inbox;
+        let keys = render_keys(empty_state);
+        assert!(keys.iter().any(|k| k == "inbox"), "got {keys:?}");
+        assert!(keys.iter().any(|k| k == "inbox-empty"), "got {keys:?}");
+        assert!(keys.iter().any(|k| k == "inbox-empty-hero"), "got {keys:?}");
+
+        // Add a session, an assistant quote, and a waiting permission.
+        let (tx, _rx) = commands::channel();
+        let mut s = UiState::new(tx);
+        s.mode = super::super::Mode::Inbox;
+        s.sessions.push(
+            serde_json::from_value(serde_json::json!({
+                "asid": "s1",
+                "agent_id": "codex",
+                "title": "Build UI",
+                "status": "busy",
+                "directory": "/tmp",
+                "updated_ms": 0,
+            }))
+            .expect("session"),
+        );
+        let mut tl = super::super::timeline::SessionTimeline::default();
+        tl.items.push(muqun_gateway::agents::TimelineItem {
+            id: "m1".into(),
+            message_id: "msg-1".into(),
+            role: TimelineRole::Assistant,
+            part: AgentPart::Text {
+                text: "May I run tests?".into(),
+            },
+            seq: 0,
+            updated_ms: 0,
+            ordinal: 0,
+            attachments: None,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        });
+        s.timelines.insert("s1".into(), tl);
+        s.waiting_perms.insert("s1".into(), vec![perm("p1", "s1")]);
+        let keys = render_keys(s);
+        for expected in [
+            "inbox",
+            "said",
+            "said-body",
+            "said-bar",
+            "answers",
+            "open-session",
+        ] {
+            assert!(
+                keys.iter().any(|k| k == expected),
+                "missing {expected} in {keys:?}"
+            );
+        }
     }
 }

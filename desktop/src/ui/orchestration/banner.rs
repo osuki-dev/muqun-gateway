@@ -461,7 +461,7 @@ pub(super) fn shown(run: &MaoRun, language: Language) -> Shown {
             return Shown::Text(tr(language, "A session is waiting for your answer"))
         }
         code => {
-            if let Some(text) = worded(code, params, language) {
+            if let Some(text) = worded(code, params, run, language) {
                 return Shown::Text(text);
             }
             match gateway_text(&attention.line) {
@@ -472,9 +472,42 @@ pub(super) fn shown(run: &MaoRun, language: Language) -> Shown {
     })
 }
 
+fn short_item_failure_reason(run: &MaoRun, item_id: Option<&str>) -> Option<String> {
+    let raw = item_id.and_then(|id| {
+        run.v2
+            .items
+            .iter()
+            .find(|it| it.task_id == id)
+            .and_then(|it| it.status.reason.as_deref())
+            .or_else(|| {
+                run.subtasks
+                    .iter()
+                    .find(|sub| sub.task_id == id)
+                    .and_then(|sub| sub.summary.as_deref())
+            })
+    })?;
+    let clean = gateway_text(raw);
+    if matches!(clean.as_str(), "" | "Failed" | "failed" | "it failed.") {
+        return None;
+    }
+    const MAX_REASON: usize = 72;
+    if clean.chars().count() <= MAX_REASON {
+        Some(clean)
+    } else {
+        let mut cut: String = clean.chars().take(MAX_REASON - 1).collect();
+        cut.push('…');
+        Some(cut)
+    }
+}
+
 /// The desktop's words for a step-2 `attention.code`; `None` for a code it
 /// does not know.
-fn worded(code: &str, params: &MaoAttentionParams, language: Language) -> Option<String> {
+fn worded(
+    code: &str,
+    params: &MaoAttentionParams,
+    run: &MaoRun,
+    language: Language,
+) -> Option<String> {
     let param = |value: &Option<String>| {
         value
             .as_deref()
@@ -502,10 +535,35 @@ fn worded(code: &str, params: &MaoAttentionParams, language: Language) -> Option
             language,
             "Out of quota. Resume when an agent has quota again",
         ),
-        "item_failed" => match title {
-            Some(title) => tr(language, "Task failed: {title}").replace("{title}", &title),
-            None => tr(language, "A task failed"),
-        },
+        "item_failed" => {
+            let v2_failed = run
+                .v2
+                .items
+                .iter()
+                .filter(|it| it.status.kind == "failed")
+                .count();
+            let sub_failed = run
+                .subtasks
+                .iter()
+                .filter(|sub| sub.state == "failed")
+                .count();
+            let failed_count = v2_failed.max(sub_failed);
+            let mut base = match title.as_deref() {
+                Some(t) if failed_count > 1 => format!(
+                    "{} (1/{failed_count})",
+                    tr(language, "Task failed: {title}").replace("{title}", t)
+                ),
+                Some(t) => tr(language, "Task failed: {title}").replace("{title}", t),
+                None => tr(language, "A task failed"),
+            };
+            if let Some(reason) = short_item_failure_reason(run, params.item.as_deref()) {
+                if title.as_deref().is_none_or(|t| !reason.contains(t)) {
+                    base.push_str(" — ");
+                    base.push_str(&reason);
+                }
+            }
+            base
+        }
         "verifying" => tr(language, "Running verification"),
         "verify_failed" => match command {
             Some(command) => {

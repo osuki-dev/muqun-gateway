@@ -115,6 +115,10 @@ pub struct Manifest {
     pub tags: Vec<String>,
     #[serde(default)]
     pub preview: Option<String>,
+    /// Optional top-level ambient atmosphere (`effects.ambient`), inherited by
+    /// variants that do not declare their own `effects`.
+    #[serde(default, deserialize_with = "lenient_ambient")]
+    pub effects: Option<AmbientEffects>,
     pub variants: Variants,
     #[serde(default)]
     pub assets: BTreeMap<String, Asset>,
@@ -152,9 +156,9 @@ pub struct Variant {
     pub colors: MuqunColors,
     #[serde(default)]
     pub surfaces: Option<Surfaces>,
-    /// Ambient effects: an App feature this host does not draw.
-    #[serde(default, rename = "effects")]
-    pub _effects: Option<serde_json::Value>,
+    /// Variant-specific ambient atmosphere (`variants.<mode>.effects`).
+    #[serde(default, deserialize_with = "lenient_ambient")]
+    pub effects: Option<AmbientEffects>,
     pub terminal: Terminal,
 }
 
@@ -280,6 +284,13 @@ impl Slot {
     /// How the wide window shows it: the `regular` replacement's own fit,
     /// opacity and focal point, each falling back to the slot's.
     pub fn look(&self) -> SlotLook {
+        self.look_with_default_opacity(1.0)
+    }
+
+    /// [`Slot::look`] using `default_opacity` when neither `regular` nor the
+    /// base slot specifies an explicit `opacity` (e.g. `0.18` for
+    /// `home.composer.decoration`).
+    pub fn look_with_default_opacity(&self, default_opacity: f32) -> SlotLook {
         let r = self.regular.as_ref();
         let fit = r.and_then(|r| r.fit.as_deref()).or(self.fit.as_deref());
         SlotLook {
@@ -288,7 +299,7 @@ impl Slot {
                 .and_then(|r| r.opacity)
                 .or(self.opacity)
                 .filter(|o| o.is_finite())
-                .map_or(1.0, |o| o.clamp(0.0, 1.0)),
+                .map_or(default_opacity, |o| o.clamp(0.0, 1.0)),
             focal: r
                 .and_then(|r| r.focal_point)
                 .or(self.focal_point)
@@ -382,6 +393,289 @@ fn lenient<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(
     Ok(serde_json::from_value(value).ok())
 }
 
+/// Ambient atmosphere declared in `effects` or `variants.<mode>.effects`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AmbientKind {
+    #[default]
+    None,
+    Rain,
+    Particles,
+    Scanlines,
+    Bloom,
+    Dust,
+    Embers,
+    Snow,
+    Stars,
+}
+
+impl AmbientKind {
+    pub fn from_word(word: &str) -> Self {
+        match word {
+            "rain" => Self::Rain,
+            "particles" => Self::Particles,
+            "scanlines" => Self::Scanlines,
+            "bloom" => Self::Bloom,
+            "dust" => Self::Dust,
+            "embers" => Self::Embers,
+            "snow" => Self::Snow,
+            "stars" => Self::Stars,
+            _ => Self::None,
+        }
+    }
+
+    pub const fn uses_density(self) -> bool {
+        !matches!(self, Self::None | Self::Bloom)
+    }
+
+    pub const fn is_static(self) -> bool {
+        matches!(self, Self::None | Self::Scanlines)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectPaletteRole {
+    Primary,
+    Text,
+    TextMuted,
+    Info,
+    Success,
+    Warning,
+}
+
+impl EffectPaletteRole {
+    pub fn from_word(word: &str) -> Option<Self> {
+        match word {
+            "primary" => Some(Self::Primary),
+            "text" => Some(Self::Text),
+            "textMuted" => Some(Self::TextMuted),
+            "info" => Some(Self::Info),
+            "success" => Some(Self::Success),
+            "warning" => Some(Self::Warning),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+    UpLeft,
+    UpRight,
+    DownLeft,
+    DownRight,
+}
+
+impl EffectDirection {
+    pub fn from_word(word: &str) -> Option<Self> {
+        match word {
+            "up" => Some(Self::Up),
+            "down" => Some(Self::Down),
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            "up-left" => Some(Self::UpLeft),
+            "up-right" => Some(Self::UpRight),
+            "down-left" => Some(Self::DownLeft),
+            "down-right" => Some(Self::DownRight),
+            _ => None,
+        }
+    }
+
+    pub const fn vector(self) -> [f32; 2] {
+        let x = match self {
+            Self::Left | Self::UpLeft | Self::DownLeft => -1.0,
+            Self::Right | Self::UpRight | Self::DownRight => 1.0,
+            Self::Up | Self::Down => 0.0,
+        };
+        let y = match self {
+            Self::Up | Self::UpLeft | Self::UpRight => -1.0,
+            Self::Down | Self::DownLeft | Self::DownRight => 1.0,
+            Self::Left | Self::Right => 0.0,
+        };
+        [x, y]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AmbientEffects {
+    pub ambient: AmbientKind,
+    pub intensity: f32,
+    pub speed: f32,
+    pub density: f32,
+    pub size: f32,
+    pub palette: Vec<EffectPaletteRole>,
+    pub direction: Option<EffectDirection>,
+}
+
+impl Default for AmbientEffects {
+    fn default() -> Self {
+        Self {
+            ambient: AmbientKind::None,
+            intensity: 0.5,
+            speed: 1.0,
+            density: 1.0,
+            size: 1.0,
+            palette: Vec::new(),
+            direction: None,
+        }
+    }
+}
+
+impl AmbientEffects {
+    pub fn from_value(value: &serde_json::Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        let ambient = obj
+            .get("ambient")
+            .and_then(|v| v.as_str())
+            .map(AmbientKind::from_word)
+            .unwrap_or(AmbientKind::None);
+        let clamp_num = |key: &str, default: f32, min: f32, max: f32| {
+            obj.get(key)
+                .and_then(|v| v.as_f64())
+                .filter(|n| n.is_finite())
+                .map_or(default, |n| (n as f32).clamp(min, max))
+        };
+        let palette = obj
+            .get("palette")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.as_str().and_then(EffectPaletteRole::from_word))
+                    .take(4)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let direction = obj
+            .get("direction")
+            .and_then(|v| v.as_str())
+            .and_then(EffectDirection::from_word);
+        Some(Self {
+            ambient,
+            intensity: clamp_num("intensity", 0.5, 0.0, 1.0),
+            speed: clamp_num("speed", 1.0, 0.0, 2.0),
+            density: clamp_num("density", 1.0, 0.0, 1.0),
+            size: clamp_num("size", 1.0, 0.5, 2.0),
+            palette,
+            direction,
+        })
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.ambient != AmbientKind::None
+            && self.intensity > 0.0
+            && (!self.ambient.uses_density() || self.density > 0.0)
+    }
+}
+
+fn lenient_ambient<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AmbientEffects>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(AmbientEffects::from_value(&value))
+}
+
+/// GPU border / focus shader style selectable in `desktop.effects.borderFx`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopBorderFx {
+    Aura,
+    LiquidMetal,
+    Neon,
+    Dither,
+    Halftone,
+    Electric,
+    Plasma,
+    Holo,
+    Starlight,
+    Pulse,
+    Crystal,
+    MeshGradient,
+}
+
+impl DesktopBorderFx {
+    pub fn from_word(word: &str) -> Option<Self> {
+        match word {
+            "aura" => Some(Self::Aura),
+            "liquid-metal" | "liquid_metal" | "metal" => Some(Self::LiquidMetal),
+            "neon" => Some(Self::Neon),
+            "dither" => Some(Self::Dither),
+            "halftone" => Some(Self::Halftone),
+            "electric" => Some(Self::Electric),
+            "plasma" | "fire" => Some(Self::Plasma),
+            "holo" | "hologram" | "prism" => Some(Self::Holo),
+            "starlight" | "stars" | "sparkle" => Some(Self::Starlight),
+            "pulse" | "sonar" | "hud" => Some(Self::Pulse),
+            "crystal" | "voronoi" | "lattice" => Some(Self::Crystal),
+            "mesh-gradient" | "mesh_gradient" | "mesh" => Some(Self::MeshGradient),
+            _ => None,
+        }
+    }
+}
+
+/// GPU busy-turn composer shader style selectable in `desktop.effects.busyFx`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopBusyFx {
+    Aura,
+    Aurora,
+    Plasma,
+    Pulse,
+    Shimmer,
+}
+
+impl DesktopBusyFx {
+    pub fn from_word(word: &str) -> Option<Self> {
+        match word {
+            "aura" => Some(Self::Aura),
+            "aurora" => Some(Self::Aurora),
+            "plasma" => Some(Self::Plasma),
+            "pulse" => Some(Self::Pulse),
+            "shimmer" => Some(Self::Shimmer),
+            _ => None,
+        }
+    }
+}
+
+/// Interactive one-shot burst style selectable in `desktop.effects.sendBurst`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopBurstFx {
+    None,
+    Sparkles,
+    Ripple,
+    Zap,
+    Shockwave,
+}
+
+impl DesktopBurstFx {
+    pub fn from_word(word: &str) -> Option<Self> {
+        match word {
+            "none" => Some(Self::None),
+            "sparkles" => Some(Self::Sparkles),
+            "ripple" => Some(Self::Ripple),
+            "zap" => Some(Self::Zap),
+            "shockwave" => Some(Self::Shockwave),
+            _ => None,
+        }
+    }
+}
+
+/// Spring motion feel selectable in `desktop.effects.spring`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopSpringPreset {
+    Crisp,
+    Balanced,
+    Bouncy,
+}
+
+impl DesktopSpringPreset {
+    pub fn from_word(word: &str) -> Option<Self> {
+        match word {
+            "crisp" => Some(Self::Crisp),
+            "balanced" => Some(Self::Balanced),
+            "bouncy" => Some(Self::Bouncy),
+            _ => None,
+        }
+    }
+}
+
 /// The optional desktop block (architecture §5). Every field is optional;
 /// values outside the documented set or range are dropped.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -398,6 +692,11 @@ pub struct DesktopBlock {
     pub density: Option<Density>,
     pub radius: Option<String>,
     pub cover: Option<CoverUse>,
+    pub border_fx: Option<DesktopBorderFx>,
+    pub busy_fx: Option<DesktopBusyFx>,
+    pub send_burst: Option<DesktopBurstFx>,
+    pub parallax: Option<f32>,
+    pub spring: Option<DesktopSpringPreset>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -483,6 +782,19 @@ impl DesktopBlock {
                 Some("none") => Some(CoverUse::None),
                 _ => None,
             },
+            border_fx: word(get("effects", "borderFx").or_else(|| block.get("borderFx")))
+                .and_then(DesktopBorderFx::from_word),
+            busy_fx: word(get("effects", "busyFx").or_else(|| block.get("busyFx")))
+                .and_then(DesktopBusyFx::from_word),
+            send_burst: word(get("effects", "sendBurst").or_else(|| block.get("sendBurst")))
+                .and_then(DesktopBurstFx::from_word),
+            parallax: number(
+                get("effects", "parallax").or_else(|| block.get("parallax")),
+                0.0,
+                1.0,
+            ),
+            spring: word(get("effects", "spring").or_else(|| block.get("spring")))
+                .and_then(DesktopSpringPreset::from_word),
         })
     }
 }
@@ -749,20 +1061,38 @@ impl Manifest {
     /// How the slot's image is shown in `scheme` (fit, opacity, focal point),
     /// from the scheme's own decoration, else the shared one.
     pub fn slot_look(&self, slot: &str, dark: bool) -> Option<SlotLook> {
+        let default_opacity = if slot == "home.composer.decoration" {
+            0.18
+        } else {
+            1.0
+        };
         let own = if dark {
             &self.variant_decorations.dark
         } else {
             &self.variant_decorations.light
         };
         match own.get(slot) {
-            Some(Some(s)) => Some(s.look()),
+            Some(Some(s)) => Some(s.look_with_default_opacity(default_opacity)),
             Some(None) => None,
             None => self
                 .decoration
                 .get(slot)
                 .and_then(|s| s.as_ref())
-                .map(Slot::look),
+                .map(|s| s.look_with_default_opacity(default_opacity)),
         }
+    }
+
+    /// Effective ambient atmosphere for `scheme`: variant override, else top-level `effects`.
+    pub fn ambient_effects(&self, dark: bool) -> Option<AmbientEffects> {
+        let variant_eff = if dark {
+            self.variants.dark.effects.as_ref()
+        } else {
+            self.variants.light.effects.as_ref()
+        };
+        variant_eff
+            .or(self.effects.as_ref())
+            .filter(|e| e.is_visible())
+            .cloned()
     }
 
     /// The Home hero for `scheme`: the pack's `home.artwork` (unless its
@@ -1538,5 +1868,61 @@ pub(crate) mod tests {
                 .map(String::as_str),
             Some("up-right")
         );
+    }
+
+    #[test]
+    fn ambient_effects_and_desktop_fx_extensions_parse_and_inherit_leniently() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(crate::theme::COVER_COURIER_JSON).unwrap();
+        value["schemaVersion"] = serde_json::json!(2);
+        value["effects"] = serde_json::json!({
+            "ambient": "stars",
+            "intensity": 0.7,
+            "speed": 1.2,
+            "density": 0.8,
+            "size": 1.4,
+            "palette": ["primary", "warning"]
+        });
+        value["variants"]["dark"]["effects"] = serde_json::json!({
+            "ambient": "embers",
+            "intensity": 0.9,
+            "direction": "up-right"
+        });
+        value["decoration"]["home.composer.decoration"] = serde_json::json!({
+            "asset": "paper-light",
+            "focalPoint": { "x": 1.0, "y": 0.0 }
+        });
+        if let Some(obj) = value["variantDecorations"]["light"].as_object_mut() {
+            obj.remove("home.composer.decoration");
+        }
+        value["desktop"] = serde_json::json!({
+            "effects": {
+                "borderFx": "liquid-metal",
+                "busyFx": "aurora",
+                "sendBurst": "sparkles",
+                "parallax": 0.55,
+                "spring": "bouncy"
+            }
+        });
+        let m = parse_manifest(&serde_json::to_vec(&value).unwrap()).unwrap();
+        let light_eff = m.ambient_effects(false).unwrap();
+        assert_eq!(light_eff.ambient, AmbientKind::Stars);
+        assert_eq!(light_eff.intensity, 0.7);
+        assert_eq!(
+            light_eff.palette,
+            vec![EffectPaletteRole::Primary, EffectPaletteRole::Warning]
+        );
+        let dark_eff = m.ambient_effects(true).unwrap();
+        assert_eq!(dark_eff.ambient, AmbientKind::Embers);
+        assert_eq!(dark_eff.direction, Some(EffectDirection::UpRight));
+        let dec_look = m.slot_look("home.composer.decoration", false).unwrap();
+        assert!((dec_look.opacity - 0.18).abs() < 1e-5);
+        assert_eq!(dec_look.focal, [1.0, 0.0]);
+        let d = m.desktop.unwrap();
+        assert_eq!(d.border_fx, Some(DesktopBorderFx::LiquidMetal));
+        assert_eq!(d.busy_fx, Some(DesktopBusyFx::Aurora));
+        assert_eq!(d.send_burst, Some(DesktopBurstFx::Sparkles));
+        assert_eq!(d.parallax, Some(0.55));
+        assert_eq!(d.spring, Some(DesktopSpringPreset::Bouncy));
     }
 }

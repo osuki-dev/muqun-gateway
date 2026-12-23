@@ -245,13 +245,27 @@ async fn served(state: &AppState, token: &str) -> bool {
     app.oneshot(request).await.unwrap().status() == StatusCode::OK
 }
 
-/// `token` is refused within 10 s.
+/// `token` loses its `TokenBinding::Run` authority within 10 s while keeping
+/// ordinary local `/mcp` access (`200 OK`, never `403 invalid_token`).
 async fn until_refused(state: &AppState, token: &str, what: &str) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while served(state, token).await {
+    loop {
+        let _ = served(state, token).await;
+        let downgraded = matches!(
+            state.mcp_tokens.resolve(token).await,
+            Ok(crate::mcp::tokens::Resolved::Live(session))
+                if matches!(session.binding, crate::mcp::tokens::TokenBinding::Runtime { .. })
+        );
+        if downgraded {
+            assert!(
+                served(state, token).await,
+                "{what} should stay 200 OK after losing run authority"
+            );
+            return;
+        }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "{what} still served"
+            "{what} still held run authority"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

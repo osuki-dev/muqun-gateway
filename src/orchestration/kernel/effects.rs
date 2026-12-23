@@ -67,10 +67,10 @@ impl Effects for RunEffects {
                     send(state, run, key, task_id, text, *mode).await
                 }
                 Action::PickCandidate {
-                    task_id: _,
+                    task_id,
                     tier,
                     exclude,
-                } => pick(state, run, *tier, exclude).await,
+                } => pick(state, run, task_id, *tier, exclude).await,
                 Action::StartAttempt {
                     task_id,
                     spec,
@@ -249,7 +249,18 @@ async fn mark_told(state: &AppState, told: &[Told]) {
 
 /// `PickCandidate`: the next agent from the run's pools, by live health.
 /// Reads only; nothing to find again.
-async fn pick(state: &AppState, run: &Run, tier: Tier, exclude: &[String]) -> ActionOutcome {
+///
+/// By default (`spec.allow_escalation == false`), a `Tier::Fast` coding Bot
+/// fails over only within `agent_pool` (`pools.fast`) and enters quota wait
+/// when `agent_pool` is exhausted, rather than silently escalating to the
+/// expensive `shepherd_pool` (`pools.strong`).
+async fn pick(
+    state: &AppState,
+    run: &Run,
+    task_id: &str,
+    tier: Tier,
+    exclude: &[String],
+) -> ActionOutcome {
     // Every agent taken here works here: never on a run whose Lead works on
     // another computer.
     if feed::workspace(state, run).await.machine.is_some() {
@@ -274,10 +285,25 @@ async fn pick(state: &AppState, run: &Run, tier: Tier, exclude: &[String]) -> Ac
         fast: fast.iter().map(|s| s.spec.clone()).collect(),
     };
     let health: Vec<_> = strong.into_iter().chain(fast).collect();
+    let allow_escalation = run
+        .state
+        .items
+        .iter()
+        .find(|item| item.task_id == task_id)
+        .and_then(|item| item.spec.allow_escalation)
+        .unwrap_or(true);
     match handoff::next_candidate(&pools, &health, tier, exclude) {
-        Choice::Next(spec) | Choice::Escalate(spec) => ActionOutcome::Picked {
+        Choice::Next(spec) => ActionOutcome::Picked {
             spec: Some(spec),
             resets_at_ms: None,
+        },
+        Choice::Escalate(spec) if allow_escalation => ActionOutcome::Picked {
+            spec: Some(spec),
+            resets_at_ms: None,
+        },
+        Choice::Escalate(_) => ActionOutcome::Picked {
+            spec: None,
+            resets_at_ms: candidates::earliest_reset(&pools.fast, &health),
         },
         Choice::WaitQuota { resets_at_ms } => ActionOutcome::Picked {
             spec: None,
@@ -386,7 +412,7 @@ async fn select_attempt(
             }
             planned.clone()
         } else {
-            match pick(state, run, tier, &exclude).await {
+            match pick(state, run, task_id, tier, &exclude).await {
                 ActionOutcome::Picked {
                     spec: Some(spec), ..
                 } => spec,
@@ -829,7 +855,11 @@ pub(crate) async fn end_run(state: &AppState, run_id: &str) -> Result<(), String
         .await
         .map(|_| ())
         .map_err(|error| error.to_string());
-    ended.and(revoked)
+    let out = ended.and(revoked);
+    if out.is_ok() {
+        crate::mcp::run_tokens::refresh_released_run_sessions(state, run_id).await;
+    }
+    out
 }
 
 enum CancelTarget {

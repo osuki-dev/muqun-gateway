@@ -255,15 +255,13 @@ impl ConfigStore {
         self.state.lock().unwrap().config.clone()
     }
 
-    /// Read the active theme id without cloning drafts or full configuration.
-    pub fn theme_id(&self) -> String {
-        self.state
-            .lock()
-            .unwrap()
-            .config
-            .appearance
-            .theme_id
-            .clone()
+    /// Read the active theme id and colour scheme without cloning drafts or full configuration.
+    pub fn theme_choice(&self) -> (String, crate::config::Scheme) {
+        let guard = self.state.lock().unwrap();
+        (
+            guard.config.appearance.theme_id.clone(),
+            guard.config.appearance.scheme,
+        )
     }
 
     /// Background connection maintenance does not need to clone drafts or UI state.
@@ -966,8 +964,6 @@ impl Core {
                 }
                 | ComposeCommand::SwitchModel { asid, .. }
                 | ComposeCommand::SwitchMode { asid, .. }
-                | ComposeCommand::AutoApprove { asid }
-                | ComposeCommand::SetAutoApprove { asid, .. }
                 | ComposeCommand::InboxCancel { asid, .. }
                 | ComposeCommand::InboxDelivery { asid, .. }
                 | ComposeCommand::DiscardFile {
@@ -1145,6 +1141,12 @@ impl Core {
                         .push(Update::Composer(Box::new(ComposerUpdate::Submitted {
                             token,
                             ok: false,
+                        })));
+                } else if let Command::Compose(ComposeCommand::Stage { id, .. }) = command {
+                    self.inbox
+                        .push(Update::Composer(Box::new(ComposerUpdate::Staged {
+                            id,
+                            result: Err("Computer is not connected".into()),
                         })));
                 }
                 if let Command::VcsAgentCommit { asid, push, .. } = &command {
@@ -1396,6 +1398,12 @@ impl Core {
                     .push(Update::Composer(Box::new(ComposerUpdate::Submitted {
                         token,
                         ok: false,
+                    })));
+            } else if let Command::Compose(ComposeCommand::Stage { id, .. }) = command {
+                self.inbox
+                    .push(Update::Composer(Box::new(ComposerUpdate::Staged {
+                        id,
+                        result: Err("Computer is not connected".into()),
                     })));
             }
             if let Command::CheckGatewayUpdate = &command {
@@ -1872,7 +1880,10 @@ impl Core {
                     }
                     self.inbox.push(Update::SessionGone(asid.0));
                 }
-                Err(err) => self.fail(err),
+                Err(err) => {
+                    self.fail(err);
+                    self.refresh().await;
+                }
             },
             Command::ForkSession { asid, message_id } => {
                 match self.hub.fork(&asid, message_id.as_deref()).await {
@@ -3187,7 +3198,7 @@ impl Core {
             }
             return;
         };
-        let (asid, created_new) = match target {
+        let (asid, _created_new) = match target {
             Target::Session(asid) => (asid, false),
             Target::New {
                 agent,
@@ -3282,17 +3293,6 @@ impl Core {
                 }
             }
         };
-        if auto_approve && !created_new {
-            let shown = match self.hub.set_auto_approve(&asid, true).await {
-                Ok(now) => Some(now),
-                Err(_) => self.hub.auto_approve(&asid).await.ok(),
-            };
-            self.inbox
-                .push(Update::Composer(Box::new(ComposerUpdate::AutoApprove {
-                    asid: asid.0.clone(),
-                    enabled: shown,
-                })));
-        }
         let result = compose::deliver(
             self.hub.as_ref(),
             &asid,
@@ -4267,19 +4267,6 @@ impl Core {
 
     async fn open(self: &Arc<Self>, asid: &AgentSessionId) {
         let started = std::time::Instant::now();
-        let hub_auto = Arc::clone(&self.hub);
-        let auto_asid = asid.clone();
-        let inbox_auto = Arc::clone(&self.inbox);
-        crate::hub::spawn_connected(async move {
-            if let Ok(enabled) = hub_auto.auto_approve(&auto_asid).await {
-                inbox_auto.push(Update::Composer(Box::new(
-                    crate::model::compose::ComposerUpdate::AutoApprove {
-                        asid: auto_asid.0,
-                        enabled: Some(enabled),
-                    },
-                )));
-            }
-        });
         let core_vcs = Arc::clone(self);
         let vcs_asid = asid.clone();
         crate::hub::spawn_connected(async move {
@@ -7263,19 +7250,6 @@ mod tests {
             _mode: &'a str,
         ) -> crate::hub::HubFuture<'a, ()> {
             Box::pin(async { Ok(()) })
-        }
-        fn auto_approve<'a>(
-            &'a self,
-            _asid: &'a AgentSessionId,
-        ) -> crate::hub::HubFuture<'a, bool> {
-            Box::pin(async { Ok(false) })
-        }
-        fn set_auto_approve<'a>(
-            &'a self,
-            _asid: &'a AgentSessionId,
-            enabled: bool,
-        ) -> crate::hub::HubFuture<'a, bool> {
-            Box::pin(async move { Ok(enabled) })
         }
         fn rename<'a>(
             &'a self,

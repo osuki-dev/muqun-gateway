@@ -91,6 +91,14 @@ impl QoderState {
         // A lazy Qoder CLI driver owns sessions independently: a failed session's child
         // must not discard the other live sessions or trigger prompt replay.
         if runtime.manager_for_agent("qoder").await.is_some() {
+            if let Some(driver) = self.driver.get() {
+                if !driver.has_muqun_mcp() {
+                    if let Some(servers) = runtime.acp_muqun_mcp_servers("qoder", "Qoder CLI").await
+                    {
+                        driver.set_mcp_servers(servers);
+                    }
+                }
+            }
             return true;
         }
         if self

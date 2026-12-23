@@ -141,7 +141,7 @@ fn from_bytes(bytes: &[u8], requested: Instant) -> anyhow::Result<AppliedTheme> 
     for variant in [&mut manifest.variants.light, &mut manifest.variants.dark] {
         variant.colors = colors.clone();
         variant.surfaces = None;
-        variant._effects = None;
+        variant.effects = None;
         variant.terminal = super::pack::Terminal {
             background: bg.clone(),
             background_opacity: None,
@@ -163,7 +163,8 @@ fn from_bytes(bytes: &[u8], requested: Instant) -> anyhow::Result<AppliedTheme> 
     })
 }
 
-/// One bounded read every two seconds, off the UI thread and only while selected.
+/// One bounded read every two seconds, off the UI thread while either the
+/// Omarchy theme is active or a custom theme follows `Scheme::System`.
 /// Invalid/half-written files keep the last good palette until a valid update arrives.
 pub fn watch(inbox: Arc<Inbox>, config: Arc<ConfigStore>) {
     if !available() {
@@ -171,28 +172,41 @@ pub fn watch(inbox: Arc<Inbox>, config: Arc<ConfigStore>) {
     }
     std::thread::spawn(move || {
         let mut previous = Vec::new();
+        let mut initialized = false;
         loop {
-            std::thread::sleep(Duration::from_secs(2));
-            if config.theme_id() != ID {
+            let (theme_id, scheme) = config.theme_choice();
+            let follow_palette = theme_id == ID;
+            let follow_mode = scheme == Scheme::System;
+            if !follow_palette && !follow_mode {
                 previous.clear();
+                initialized = false;
+                std::thread::sleep(Duration::from_secs(2));
                 continue;
             }
-            let Ok(bytes) = source() else {
-                continue;
-            };
-            if bytes == previous {
-                continue;
+            if let Ok(bytes) = source() {
+                if bytes != previous {
+                    if let Ok(applied) = from_bytes(&bytes, Instant::now()) {
+                        let was_initialized = initialized;
+                        previous = bytes;
+                        initialized = true;
+                        let (now_id, now_scheme) = config.theme_choice();
+                        if now_id == ID {
+                            if was_initialized {
+                                inbox.push(Update::Theme(Box::new(
+                                    super::service::ThemeUpdate::SystemRefreshed(applied),
+                                )));
+                            }
+                        } else if was_initialized && now_scheme == Scheme::System {
+                            inbox.push(Update::Theme(Box::new(
+                                super::service::ThemeUpdate::SystemModeChanged(
+                                    applied.scheme == Scheme::Dark,
+                                ),
+                            )));
+                        }
+                    }
+                }
             }
-            let Ok(applied) = from_bytes(&bytes, Instant::now()) else {
-                continue;
-            };
-            previous = bytes;
-            // A user choosing another theme while we read wins over the refresh.
-            if config.theme_id() == ID {
-                inbox.push(Update::Theme(Box::new(
-                    super::service::ThemeUpdate::SystemRefreshed(applied),
-                )));
-            }
+            std::thread::sleep(Duration::from_secs(2));
         }
     });
 }

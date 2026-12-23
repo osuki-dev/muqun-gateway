@@ -211,14 +211,13 @@ pub(super) fn sync_composer_images(
     slot: Slot,
     inserted_token: Option<u64>,
 ) -> usize {
-    let unpilled_images = s
-        .staged
+    let unpilled_images = staged_of(s, slot)
         .iter()
         .filter(|f| f.image && f.draft_token.is_none())
         .count();
     let assigned = renumber_image_pills(draft_of_mut(s, slot), unpilled_images, inserted_token);
     let draft_snapshot = draft_of(s, slot).clone();
-    sync_staged_image_order(&draft_snapshot, &mut s.staged);
+    sync_staged_image_order(&draft_snapshot, staged_of_mut(s, slot));
     assigned
 }
 
@@ -253,10 +252,10 @@ pub fn insert_staged_image_pill(s: &mut UiState, token: u64) -> usize {
 
 pub fn stage_png(s: &mut UiState, png: Vec<u8>) {
     let id = s.next_token;
-    let computer = if s.mode == super::Mode::Session {
-        s.active_session_computer()
+    let (computer, target) = if s.mode == super::Mode::Session {
+        (s.active_session_computer(), s.selected.clone())
     } else {
-        s.current_computer().to_owned()
+        (s.current_computer().to_owned(), None)
     };
     if !cfg!(test) {
         let preview = std::env::temp_dir().join(format!(
@@ -267,6 +266,8 @@ pub fn stage_png(s: &mut UiState, png: Vec<u8>) {
             s.pending_image_previews.insert(id, preview);
         }
     }
+    s.pending_file_targets
+        .insert(id, (computer.clone(), target));
     s.pending_image_uploads.insert(id);
     s.next_token += 1;
     s.send(Command::Compose(ComposeCommand::Stage {
@@ -318,21 +319,120 @@ pub fn attach_dropped_files(s: &mut UiState, files: &[PathBuf]) {
     }
 }
 
+/// Parse `file://` URIs from Linux/GTK file-manager clipboard formats such as
+/// `x-special/gnome-copied-files` (`copy\nfile:///path/to/image.png`).
+pub(crate) fn parse_copied_file_uris(raw: &[u8]) -> Vec<PathBuf> {
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') || matches!(line, "copy" | "cut") {
+                return None;
+            }
+            let rest = line.strip_prefix("file://")?;
+            let path_part = rest
+                .strip_prefix("localhost/")
+                .map_or(rest, |_| &rest["localhost".len()..]);
+            let decoded = percent_decode_path(path_part)?;
+            let path = PathBuf::from(decoded);
+            path.is_file().then_some(path)
+        })
+        .collect()
+}
+
+fn percent_decode_path(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// Ctrl/Cmd+V into the draft: stage copied files or a clipboard image; leave
 /// plain text to the editor. Returns true when the paste was consumed.
 pub fn take_paste(s: &mut UiState, content: &rune::ClipboardContent) -> bool {
     let files = content.files();
     if !files.is_empty() {
         attach_dropped_files(s, files);
+        super::fx::trigger_typing_pulse();
         return true;
+    }
+    for mime in [
+        "x-special/gnome-copied-files",
+        "x-special/mate-copied-files",
+        "text/uri-list",
+    ] {
+        if let Some(raw) = content.custom_type(mime) {
+            let extra_files = parse_copied_file_uris(raw);
+            if !extra_files.is_empty() {
+                attach_dropped_files(s, &extra_files);
+                super::fx::trigger_typing_pulse();
+                return true;
+            }
+        }
     }
     if let Some(image) = content.image() {
         let token = s.next_token;
         stage_png(s, image.png().to_vec());
         insert_staged_image_pill(s, token);
+        super::fx::trigger_typing_pulse();
         return true;
     }
     false
+}
+
+/// Root-window paste fallback when neither `"draft"` nor `"start-draft"` holds
+/// keyboard focus (for example right after taking a screenshot, Alt-Tabbing, or
+/// clicking the session timeline or split-pane header).
+pub fn take_window_paste(s: &mut UiState, content: &rune::ClipboardContent, tx: &mut Tx) {
+    if s.gateway_setup.is_some()
+        || s.palette.is_some()
+        || s.keys_sheet.is_some()
+        || s.pairing_target.is_some()
+        || s.zoom.is_some()
+        || s.rename_asid.is_some()
+        || s.active_plugin_modal.is_some()
+        || s.is_terminal_focused()
+        || s.search.focused
+        || s.timeline_search.active
+    {
+        return;
+    }
+    let slot = match s.mode {
+        super::Mode::Session if s.selected.is_some() && s.active_plugin_page.is_none() => {
+            s.draft.focused = true;
+            s.term.sink.focused = false;
+            tx.focus("draft", false);
+            Slot::Session
+        }
+        super::Mode::Home if s.active_plugin_page.is_none() => {
+            s.start_draft.focused = true;
+            s.term.sink.focused = false;
+            tx.focus("start-draft", false);
+            Slot::Start
+        }
+        _ => return,
+    };
+    if take_paste(s, content) {
+        return;
+    }
+    let text = content.text();
+    if !text.is_empty() {
+        draft_of_mut(s, slot).insert(text);
+        on_draft_change(s, slot);
+    }
 }
 
 /// Catalogue for the active composer surface.
@@ -350,26 +450,47 @@ fn draft_of(s: &UiState, slot: Slot) -> &TextEdit {
     }
 }
 
-pub(super) fn ready_to_send(s: &UiState, slot: Slot) -> bool {
+pub(super) fn staged_of(s: &UiState, slot: Slot) -> &[crate::model::compose::StagedFile] {
+    match slot {
+        Slot::Session => &s.staged,
+        Slot::Start => &s.start_staged,
+    }
+}
+
+pub(super) fn staged_of_mut(
+    s: &mut UiState,
+    slot: Slot,
+) -> &mut Vec<crate::model::compose::StagedFile> {
+    match slot {
+        Slot::Session => &mut s.staged,
+        Slot::Start => &mut s.start_staged,
+    }
+}
+
+pub(super) fn has_pending_staging(s: &UiState, slot: Slot) -> bool {
     let draft = draft_of(s, slot);
     let (active_comp, target) = match slot {
         Slot::Start => (s.current_computer().to_owned(), None),
         Slot::Session => (s.active_session_computer(), s.selected.as_ref()),
     };
-    (!draft.text.trim().is_empty() || !s.staged.is_empty())
-        && !draft.pills().any(|(_, id)| {
-            id.strip_prefix("image:")
-                .and_then(|id| id.parse().ok())
-                .is_some_and(|id| s.pending_image_uploads.contains(&id))
+    draft.pills().any(|(_, id)| {
+        id.strip_prefix("image:")
+            .and_then(|id| id.parse().ok())
+            .is_some_and(|id| s.pending_image_uploads.contains(&id))
+    }) || s
+        .pending_file_targets
+        .iter()
+        .any(|(id, (computer, session))| {
+            !s.pending_image_uploads.contains(id)
+                && computer == &active_comp
+                && session.as_ref() == target
         })
-        && !s
-            .pending_file_targets
-            .iter()
-            .any(|(id, (computer, session))| {
-                !s.pending_image_uploads.contains(id)
-                    && computer == &active_comp
-                    && session.as_ref() == target
-            })
+}
+
+pub(super) fn ready_to_send(s: &UiState, slot: Slot) -> bool {
+    let draft = draft_of(s, slot);
+    (!draft.text.trim().is_empty() || !staged_of(s, slot).is_empty())
+        && !has_pending_staging(s, slot)
 }
 
 fn draft_of_mut(s: &mut UiState, slot: Slot) -> &mut TextEdit {
@@ -575,29 +696,45 @@ pub fn composer_card_sized(
             inset: false,
         })
         .motion(look.focus_fade());
-    let gpu_aura = active && look.glass && super::fx::fx_enabled();
-    let card = look.glow(card, c0, if active && !gpu_aura { 0.28 } else { 0.0 });
-    if gpu_aura && busy && look.motion {
-        card.child(
+    let fx_ready = look.effects && super::fx::fx_enabled();
+    let show_border = active && look.focus_border;
+    let gpu_aura = show_border && fx_ready;
+    let card = look.glow(card, c0, if show_border && !gpu_aura { 0.28 } else { 0.0 });
+    // Always wrap `card` in the same unclipped outer shell regardless of focus
+    // so `"draft"` never changes tree depth (preserving native click/paste focus)
+    // while `Electric` / `Plasma` / `Neon` / `Theme` outer rims and full-card
+    // launch bursts are never clipped by `panel`.
+    let mut shell = el().w_full().radius(radius).child(card.w_full());
+    if gpu_aura {
+        let aura = if busy && look.motion {
             el().key("composer-energy")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .radius(radius)
                 .effect(super::fx::COMPOSER_RIM)
+                .effect_bleed(22.0)
                 .effect_data(super::fx::data(c0, 1.0))
-                .a11y_hidden(),
-        )
-    } else if gpu_aura {
-        card.child(
+                .inert()
+                .a11y_hidden()
+        } else {
             el().key("composer-focus-aura")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .radius(radius)
                 .effect(super::fx::FOCUS_AURA)
+                .effect_bleed(20.0)
                 .effect_data(super::fx::data(c0, 1.0))
-                .a11y_hidden(),
-        )
-    } else {
-        card
+                .inert()
+                .a11y_hidden()
+        };
+        shell = shell.child(aura);
     }
+    if active && fx_ready {
+        shell = shell.child(super::fx::composer_launch_slot(
+            "composer-launch",
+            radius,
+            c0,
+        ));
+    }
+    shell
 }
 
 /// A composer card (a [`Look::panel`](crate::theme::look::Look::panel))
@@ -660,8 +797,22 @@ pub fn queue_session(s: &mut UiState) {
 fn send_session(s: &mut UiState, queue: bool) {
     let text = s.draft.text.trim().to_string();
     if !ready_to_send(s, Slot::Session) {
+        if let Some(asid) = s
+            .selected
+            .clone()
+            .filter(|_| has_pending_staging(s, Slot::Session) && s.pending_submit.is_none())
+        {
+            s.pending_staged_send = Some((
+                Slot::Session,
+                s.active_session_computer(),
+                Some(asid),
+                queue,
+            ));
+            s.status = "Uploading…".into();
+        }
         return;
     }
+    s.pending_staged_send = None;
     let Some(asid) = s.selected.clone() else {
         s.status = "Pick a session first".into();
         return;
@@ -673,6 +824,7 @@ fn send_session(s: &mut UiState, queue: bool) {
         return;
     }
     if let Some((bots, text)) = extract_bot_messages(s, Slot::Session) {
+        super::fx::trigger_send_burst();
         send_bot_messages(s, Slot::Session, &bots, text);
         return;
     }
@@ -695,6 +847,7 @@ fn send_session(s: &mut UiState, queue: bool) {
         Vec::new()
     };
     s.record_prompt_history(&text);
+    super::fx::trigger_send_burst();
     let session_agent = s
         .session_by_id(&asid)
         .map(|i| i.agent_id.as_str())
@@ -730,7 +883,11 @@ fn send_session(s: &mut UiState, queue: bool) {
     // one is its inbox item in the queue strip, as before.
     if let Deliver::Prompt(words) = &deliver {
         let staged = std::mem::take(&mut s.staged);
-        s.pending_image_previews.clear();
+        for file in &staged {
+            if let Some(id) = file.draft_token {
+                s.pending_image_previews.remove(&id);
+            }
+        }
         s.echo_sent(&asid, token, words.clone(), &staged, delivery);
         s.draft = fresh("");
         s.mention_file_tokens.clear();
@@ -847,7 +1004,11 @@ fn mention_agents(
                 }
             }
             if let Some(Some(limits)) = s.account_limits.get(&a.id) {
-                if limits.get("status").and_then(serde_json::Value::as_str) == Some("unavailable") {
+                if limits.get("status").and_then(serde_json::Value::as_str) == Some("unavailable")
+                    && limits.get("reason").and_then(serde_json::Value::as_str)
+                        == Some("not_authenticated")
+                    && !matches!(a.id.as_str(), "opencode" | "pi")
+                {
                     return false;
                 }
             }
@@ -961,7 +1122,7 @@ pub(super) fn send_bot_messages(
         );
         return;
     }
-    let attachments: Vec<String> = s.staged.iter().map(|f| f.path.clone()).collect();
+    let attachments: Vec<String> = staged_of(s, slot).iter().map(|f| f.path.clone()).collect();
     let raw_clean_text = text.clone();
     let wire_text = if text.trim().is_empty() && attachments.is_empty() {
         "Continue working from the previous session context.".to_owned()
@@ -995,8 +1156,15 @@ pub(super) fn send_bot_messages(
     } else {
         std::mem::replace(&mut s.draft, fresh(""))
     };
-    let staged = std::mem::take(&mut s.staged);
-    let pending_image_previews = std::mem::take(&mut s.pending_image_previews);
+    let staged = std::mem::take(staged_of_mut(s, slot));
+    let mut pending_image_previews = std::collections::HashMap::new();
+    for file in &staged {
+        if let Some(id) = file.draft_token {
+            if let Some(path) = s.pending_image_previews.remove(&id) {
+                pending_image_previews.insert(id, path);
+            }
+        }
+    }
     let mention_file_tokens = std::mem::take(&mut s.mention_file_tokens);
     let batch_id = super::orchestration::bots::begin_dispatch_batch(
         s,
@@ -1126,10 +1294,9 @@ pub(super) fn extract_handoff_target(
         }
     }
 
-    // Also support submitting right after typing `@<other_agent>` without clicking the popup.
+    // Also support submitting right after typing `@<agent>` without clicking the popup.
     let agent_tokens: Vec<_> = mention_agents(s, current_agent)
         .into_iter()
-        .filter(|a| !a.id.eq_ignore_ascii_case(current_agent))
         .map(|a| crate::model::composer_mentions::MentionToken {
             text: format!("@{}", a.id),
             kind: crate::model::composer_mentions::MentionKind::Agent,
@@ -1176,9 +1343,6 @@ fn mention_tokens(s: &UiState, slot: Slot) -> Vec<crate::model::composer_mention
         let peer_names: std::collections::HashSet<String> =
             tokens.iter().map(|t| t.text.to_ascii_lowercase()).collect();
         for ag in mention_agents(s, current_agent) {
-            if ag.id.eq_ignore_ascii_case(current_agent) {
-                continue;
-            }
             let text = format!("@{}", ag.id);
             if !peer_names.contains(&text.to_ascii_lowercase()) {
                 tokens.push(MentionToken {
@@ -1261,6 +1425,7 @@ pub(super) fn on_draft_change(s: &mut UiState, slot: Slot) {
     if slot == Slot::Session {
         s.shared_draft_edited();
     }
+    s.pending_staged_send = None;
     s.reset_prompt_history_cursor();
     use crate::model::composer_mentions::{delete_mention_atomically, mention_ranges};
 
@@ -1284,12 +1449,18 @@ pub(super) fn on_draft_change(s: &mut UiState, slot: Slot) {
         .pills()
         .map(|(_, id)| id.to_owned())
         .collect();
-    s.staged.retain(|file| {
+    staged_of_mut(s, slot).retain(|file| {
         file.draft_token
             .is_none_or(|id| live.contains(&format!("image:{id}")))
     });
-    s.pending_image_previews
-        .retain(|id, _| live.contains(&format!("image:{id}")));
+    let draft_ref = &s.draft;
+    let start_ref = &s.start_draft;
+    let tiles_ref = &s.tiles;
+    s.pending_image_previews.retain(|&id, _| {
+        has_image_pill(draft_ref, id)
+            || has_image_pill(start_ref, id)
+            || tiles_ref.iter().any(|t| has_image_pill(&t.slot.draft, id))
+    });
     sync_composer_images(s, slot, None);
     if draft_of(s, slot).text.is_empty() {
         s.mention_file_tokens.clear();
@@ -1298,6 +1469,9 @@ pub(super) fn on_draft_change(s: &mut UiState, slot: Slot) {
     s.persist_draft(slot);
 
     let snap_text = draft_of(s, slot).text.clone();
+    if prev != snap_text {
+        super::fx::trigger_typing_pulse();
+    }
     let snap_caret = draft_caret(draft_of(s, slot));
     s.draft_snap = snap_text;
     s.draft_snap_caret = snap_caret;
@@ -1724,13 +1898,13 @@ fn staged_chip(
             if let Some(tile_idx) = parked {
                 s.focus_tile(tile_idx);
             }
-            if i < s.staged.len() {
-                let file = s.staged.remove(i);
-                let slot = if s.mode == super::Mode::Session {
-                    Slot::Session
-                } else {
-                    Slot::Start
-                };
+            let slot = if parked.is_some() || s.mode == super::Mode::Session {
+                Slot::Session
+            } else {
+                Slot::Start
+            };
+            if i < staged_of(s, slot).len() {
+                let file = staged_of_mut(s, slot).remove(i);
                 if let Some(id) = file.draft_token {
                     s.pending_image_previews.remove(&id);
                     remove_image_pill(draft_of_mut(s, slot), id);
@@ -1918,23 +2092,29 @@ fn queued_chip(
     if !item.steer {
         let send_id = id.clone();
         chip_row = chip_row.child(
-            rune_kit::IconButton::new(&SEND)
-                .label(tr_ref(language, "Send now"))
-                .help(tr_ref(language, "Send now"))
-                .variant(rune_kit::IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Large)
-                .on_press(move |s: &mut UiState| {
-                    if let Some(tile_idx) = parked {
-                        s.focus_tile(tile_idx);
-                    }
-                    toggle_queued_steer(s, &send_id, true);
-                })
-                .build(k)
-                .key(format!("queued-send-{id}"))
-                .size(QUEUED_CHIP_H, QUEUED_CHIP_H)
-                .radius(k.radius.lg)
-                .fill(k.c.bg_accent.alpha(0.12))
-                .border(1.0, k.c.border_active.alpha(0.45)),
+            super::art::icon_button(
+                s,
+                k,
+                "chrome.send",
+                &SEND,
+                ControlSize::Large,
+                k.c.icon_muted,
+            )
+            .label(tr_ref(language, "Send now"))
+            .help(tr_ref(language, "Send now"))
+            .variant(rune_kit::IconButtonVariant::GhostMuted)
+            .on_press(move |s: &mut UiState| {
+                if let Some(tile_idx) = parked {
+                    s.focus_tile(tile_idx);
+                }
+                toggle_queued_steer(s, &send_id, true);
+            })
+            .build(k)
+            .key(format!("queued-send-{id}"))
+            .size(QUEUED_CHIP_H, QUEUED_CHIP_H)
+            .radius(k.radius.lg)
+            .fill(k.c.bg_accent.alpha(0.12))
+            .border(1.0, k.c.border_active.alpha(0.45)),
         );
     }
     {
@@ -1987,12 +2167,12 @@ pub(super) fn chips(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
                 .draft_token
                 .is_some_and(|id| has_image_pill(&s.start_draft, id))
         };
-        if !s.staged.iter().any(visible) {
+        if !s.start_staged.iter().any(visible) {
             return None;
         }
         let mut files = row().w_full().gap(6.0).flex_wrap();
         let mut img_idx = 0_usize;
-        for (i, file) in s.staged.iter().enumerate() {
+        for (i, file) in s.start_staged.iter().enumerate() {
             let num = file.image.then(|| {
                 img_idx += 1;
                 img_idx
@@ -2379,10 +2559,6 @@ fn mention_popup_groups(
         let agent_rows: Vec<PopupRow> = mention_agents(s, current_agent)
             .into_iter()
             .filter(|a| {
-                let is_same = a.id.eq_ignore_ascii_case(current_agent);
-                if is_same && term.is_empty() {
-                    return false;
-                }
                 term.is_empty()
                     || a.id.to_lowercase().contains(&term)
                     || a.name.to_lowercase().contains(&term)
@@ -2455,6 +2631,10 @@ fn mention_popup_groups(
         }
 
         let now = super::now_ms();
+        let mention_comp = match slot {
+            Slot::Session => s.active_session_computer(),
+            Slot::Start => s.current_computer().to_owned(),
+        };
         let all_candidate_sessions: Vec<_> = s
             .sessions
             .iter()
@@ -2462,6 +2642,11 @@ fn mention_popup_groups(
                 info.asid.0 != current_asid
                     && !info.asid.0.starts_with("new-")
                     && info.parent_id.is_none()
+                    && !super::orchestration::bots::is_bot_backing_session(
+                        s,
+                        &mention_comp,
+                        &info.asid.0,
+                    )
             })
             .collect();
         let has_any_sessions = !all_candidate_sessions.is_empty();
@@ -2878,7 +3063,7 @@ fn agent_quota_indicator(s: &UiState, k: &Kit, agent_id: &str) -> Option<El> {
         } else if clamped <= 25.0 {
             k.c.warning.fg
         } else {
-            super::agents::color(agent_id, s.dark)
+            super::agents::color(agent_id, k.dark)
         };
         let bar_w = 56.0_f32;
         let inner_w = if clamped <= 0.0 {
@@ -2890,7 +3075,7 @@ fn agent_quota_indicator(s: &UiState, k: &Kit, agent_id: &str) -> Option<El> {
             .w(bar_w)
             .h(5.0)
             .radius(2.5)
-            .fill(k.c.text_base.alpha(if s.dark { 0.14 } else { 0.10 }));
+            .fill(k.c.text_base.alpha(if k.dark { 0.14 } else { 0.10 }));
         if inner_w > 0.0 {
             track = track.child(el().w(inner_w).h(5.0).radius(2.5).fill(fill_color));
         }
@@ -3051,7 +3236,7 @@ fn mount_popup(
                         .center()
                         .radius(k.radius.sm)
                         .fill(if selected {
-                            k.c.bg_accent.alpha(if s.dark { 0.22 } else { 0.14 })
+                            k.c.bg_accent.alpha(if k.dark { 0.22 } else { 0.14 })
                         } else {
                             k.c.text_base.alpha(0.07)
                         })
@@ -3070,7 +3255,7 @@ fn mount_popup(
                     s.popup_active = None;
                 });
             if selected {
-                pill = pill.fill(k.c.bg_accent.alpha(if s.dark { 0.18 } else { 0.11 }));
+                pill = pill.fill(k.c.bg_accent.alpha(if k.dark { 0.18 } else { 0.11 }));
             } else {
                 pill = pill.hover(k.c.hover);
             }
@@ -3353,7 +3538,7 @@ fn mount_popup(
         let lead_icon = if let Some(agent_id) = id.strip_prefix("a:") {
             el().size(16.0, 16.0)
                 .center()
-                .child(super::agents::mark(agent_id, 15.0, s.dark))
+                .child(super::agents::mark(agent_id, 15.0, k.dark))
                 .a11y_hidden()
         } else if let Some(bot_id) = id.strip_prefix("b:") {
             let agent = mention_bots(s, slot)
@@ -3363,7 +3548,7 @@ fn mount_popup(
                 .unwrap_or_else(|| "agent".into());
             el().size(16.0, 16.0)
                 .center()
-                .child(super::agents::mark(&agent, 15.0, s.dark))
+                .child(super::agents::mark(&agent, 15.0, k.dark))
                 .a11y_hidden()
         } else if let Some(rest) = id.strip_prefix("ss:") {
             let (asid, _) = rest.split_once('|').unwrap_or((rest, ""));
@@ -3373,7 +3558,7 @@ fn mount_popup(
                 .unwrap_or("agent");
             el().size(16.0, 16.0)
                 .center()
-                .child(super::agents::mark(session_agent, 15.0, s.dark))
+                .child(super::agents::mark(session_agent, 15.0, k.dark))
                 .a11y_hidden()
         } else {
             let glyph = if id.starts_with("c:") {
@@ -4158,16 +4343,18 @@ pub fn body() -> El {
 }
 
 pub fn attachment_button(
+    s: &UiState,
     k: &Kit,
     language: crate::config::Language,
     start: Option<PathBuf>,
     enabled: bool,
     key: &str,
 ) -> El {
-    attachment_button_sized(k, language, start, enabled, key, false)
+    attachment_button_sized(s, k, language, start, enabled, key, false)
 }
 
 pub fn attachment_button_sized(
+    s: &UiState,
     k: &Kit,
     language: crate::config::Language,
     start: Option<PathBuf>,
@@ -4183,19 +4370,26 @@ pub fn attachment_button_sized(
     let attach_press = move |_: &mut UiState| {
         crate::platform::dialogs::attach_files(start.clone());
     };
-    rune_kit::IconButton::new(&super::parts::glyphs::ATTACH)
-        .control_size(if compact {
-            ControlSize::Large
-        } else {
-            ControlSize::ExtraLarge
-        })
-        .variant(rune_kit::IconButtonVariant::GhostMuted)
-        .label(tr_ref(language, "Attach"))
-        .help(attach_help)
-        .disabled(!enabled)
-        .on_press(attach_press)
-        .build(k)
-        .key(key)
+    let ctrl_size = if compact {
+        ControlSize::Large
+    } else {
+        ControlSize::ExtraLarge
+    };
+    super::art::icon_button(
+        s,
+        k,
+        "chrome.attach",
+        &super::parts::glyphs::ATTACH,
+        ctrl_size,
+        k.c.icon_muted,
+    )
+    .variant(rune_kit::IconButtonVariant::GhostMuted)
+    .label(tr_ref(language, "Attach"))
+    .help(attach_help)
+    .disabled(!enabled)
+    .on_press(attach_press)
+    .build(k)
+    .key(key)
 }
 
 /// One editor, key handling and attachment paste path for both composer contexts.
@@ -4332,7 +4526,7 @@ fn draft_inline_images_sized(
         Slot::Start => s.current_computer().to_owned(),
         Slot::Session => s.active_session_computer(),
     };
-    draft_inline_images_for(s, draft, &s.staged, &comp, compact)
+    draft_inline_images_for(s, draft, staged_of(s, slot), &comp, compact)
 }
 
 pub(super) fn parked_inline_images(
@@ -4431,9 +4625,25 @@ pub fn editor_sized(
                 return true;
             }
             if slot == Slot::Start {
-                if ev.key == rune::Key::Escape && s.error.is_some() {
-                    s.error = None;
-                    return true;
+                if ev.key == rune::Key::Escape
+                    && !(ev.mods.ctrl
+                        || ev.mods.alt
+                        || ev.mods.shift
+                        || ev.mods.cmd
+                        || ev.mods.logo)
+                {
+                    if s.composer_history_open {
+                        s.composer_history_open = false;
+                        return true;
+                    }
+                    let leaving_page =
+                        super::keymap::esc_step(s) == Some(super::keymap::EscStep::Page);
+                    if super::keymap::escape(s) {
+                        if leaving_page {
+                            s.start_draft.focused = false;
+                        }
+                        return true;
+                    }
                 }
                 return newline_key(s, slot, ev) || super::keymap::field_key(s, ev, tx, false);
             }
@@ -4641,7 +4851,7 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     let start = s
         .current()
         .and_then(|i| i.directory.clone().map(PathBuf::from));
-    let has_text = ready_to_send(s, Slot::Session);
+    let has_text = ready_to_send(s, Slot::Session) || has_pending_staging(s, Slot::Session);
     let in_split = s.in_split();
     let compact_tile = is_compact_tile(s);
     let action_sz = if compact_tile {
@@ -4662,7 +4872,8 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
 
     // The row under (or inline beside) the field: the session's tools on the
     // left, dictation / send actions on the right.
-    let attach = attachment_button_sized(k, language, start, has_session, "attach", compact_tile);
+    let attach =
+        attachment_button_sized(s, k, language, start, has_session, "attach", compact_tile);
     // Measure the actual card so controls also fold inside split panes.
     use super::composer_row::{ACTION_GAP, CARD_PAD, COMPACT_ACTION_GAP};
     let action_gap = if compact_tile {
@@ -4704,8 +4915,10 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             .size(action_sz, action_sz)
             .radius(send_radius)
     } else {
+        let send_icon =
+            super::art::icon_or_glyph(s, "chrome.send", &SEND, send_icon_sz, k.c.submit_fg);
         let send = Button::new(tr_ref(language, "Send"))
-            .label_with(move |_, ink| rune::icon(&SEND, send_icon_sz).color(ink))
+            .label_with(move |_, _| send_icon)
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Regular)
             .disabled(!has_session || !has_text || s.pending_submit.is_some())
@@ -4719,11 +4932,16 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             .key("send")
             .size(action_sz, action_sz)
             .radius(send_radius);
-        look.glow(
-            send,
-            k.c.bg_accent,
-            if has_text && has_session { 0.9 } else { 0.0 },
-        )
+        el().key("session-send-burst-anchor")
+            .size(action_sz, action_sz)
+            .children(s.fx_on().then(|| {
+                super::fx::send_burst_slot("session-send-burst", send_radius, k.c.bg_accent).inert()
+            }))
+            .child(look.glow(
+                send,
+                k.c.bg_accent,
+                if has_text && has_session { 0.9 } else { 0.0 },
+            ))
     };
     if s.voice.is_none() {
         actions = actions.child(primary_action);
@@ -5039,12 +5257,19 @@ mod tests {
         s.mode = Mode::Session;
         assert!(chips(&s, &k, &mut layer).is_some());
 
-        // In Home mode, chips NEVER displays queued/steered items from background sessions
+        // In Home mode, chips NEVER displays queued/steered items or staged files from background sessions
+        s.staged.push(StagedFile {
+            draft_token: None,
+            path: "/path/to/session-file.txt".into(),
+            name: "session-file.txt".into(),
+            size: 12,
+            image: false,
+        });
         s.mode = Mode::Home;
         assert!(chips(&s, &k, &mut layer).is_none());
 
-        // Adding staged files in Home mode displays only those staged files
-        s.staged.push(StagedFile {
+        // Adding staged files on Home (`start_staged`) displays only Home's staged files
+        s.start_staged.push(StagedFile {
             draft_token: None,
             path: "/path/to/file.txt".into(),
             name: "file.txt".into(),
@@ -6304,10 +6529,17 @@ mod tests {
         let PopupState::Open { query, rows } = mention_popup(&s, Slot::Session) else {
             panic!("expected mention popup to open");
         };
-        assert!(rows.iter().any(|r| r.id == "a:codex"));
+        let codex_idx = rows
+            .iter()
+            .position(|r| r.id == "a:codex")
+            .expect("other agent listed");
+        let claude_idx = rows
+            .iter()
+            .position(|r| r.id == "a:claude")
+            .expect("current session's own agent also listed for sub-session handoff");
         assert!(
-            !rows.iter().any(|r| r.id == "a:claude"),
-            "current session's own agent stays hidden on empty query"
+            codex_idx < claude_idx,
+            "other usable agents sort ahead of current session's own agent"
         );
         s.mention_tab = MentionTab::Sessions;
         let PopupState::Open {
@@ -6721,23 +6953,24 @@ mod tests {
 
 /// Deliver completed uploads only when their original composer is visible again.
 pub(super) fn restore_attachments(s: &mut UiState) {
-    let (comp, target) = match s.mode {
-        super::Mode::Home => (s.current_computer().to_owned(), None),
-        super::Mode::Session => (s.active_session_computer(), s.selected.clone()),
+    let (slot, comp, target) = match s.mode {
+        super::Mode::Home => (Slot::Start, s.current_computer().to_owned(), None),
+        super::Mode::Session => (
+            Slot::Session,
+            s.active_session_computer(),
+            s.selected.clone(),
+        ),
         _ => return,
     };
     if let Some(files) = s.deferred_attachments.remove(&(comp, target)) {
-        s.staged.extend(files.into_iter().filter(|file| {
-            file.draft_token.is_none_or(|id| match s.mode {
-                super::Mode::Home => has_image_pill(&s.start_draft, id),
-                _ => has_image_pill(&s.draft, id),
+        let valid: Vec<_> = files
+            .into_iter()
+            .filter(|file| {
+                file.draft_token
+                    .is_none_or(|id| has_image_pill(draft_of(s, slot), id))
             })
-        }));
-        let slot = if s.mode == super::Mode::Home {
-            Slot::Start
-        } else {
-            Slot::Session
-        };
+            .collect();
+        staged_of_mut(s, slot).extend(valid);
         sync_composer_images(s, slot, None);
     }
 }
@@ -6771,6 +7004,7 @@ pub(super) fn finish_staging(
     let mut file = match result {
         Ok(file) => file,
         Err(err) => {
+            s.pending_staged_send = None;
             s.pending_image_previews.remove(&id);
             if linked {
                 remove_image_pill(&mut s.draft, id);
@@ -6862,8 +7096,11 @@ pub(super) fn finish_staging(
                     .or_default()
                     .push(file);
             }
+            Some(None) => s.start_staged.push(file),
+            None if s.mode == super::Mode::Home => s.start_staged.push(file),
             _ => s.staged.push(file),
         }
+        flush_pending_staged_send(s);
         return;
     }
     file.draft_token = Some(id);
@@ -6871,7 +7108,7 @@ pub(super) fn finish_staging(
         s.staged.push(file);
         sync_composer_images(s, Slot::Session, None);
     } else if has_image_pill(&s.start_draft, id) {
-        s.staged.push(file);
+        s.start_staged.push(file);
         sync_composer_images(s, Slot::Start, None);
     } else if let Some(tile) = s
         .tiles
@@ -6891,6 +7128,34 @@ pub(super) fn finish_staging(
         s.pending_image_previews.remove(&id);
     }
     // A removed pill cancels staging even if the upload finishes later.
+    flush_pending_staged_send(s);
+}
+
+fn flush_pending_staged_send(s: &mut UiState) {
+    let Some((slot, ref comp, ref target, queue)) = s.pending_staged_send else {
+        return;
+    };
+    let matches_active = match slot {
+        Slot::Session => {
+            s.mode == super::Mode::Session
+                && s.active_session_computer() == *comp
+                && s.selected == *target
+        }
+        Slot::Start => {
+            s.mode == super::Mode::Home && s.current_computer() == comp && target.is_none()
+        }
+    };
+    if !matches_active {
+        s.pending_staged_send = None;
+        return;
+    }
+    if ready_to_send(s, slot) {
+        s.pending_staged_send = None;
+        match slot {
+            Slot::Session => send_session(s, queue),
+            Slot::Start => super::home::submit_start(s),
+        }
+    }
 }
 
 #[cfg(test)]

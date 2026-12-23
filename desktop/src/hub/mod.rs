@@ -970,7 +970,7 @@ pub trait SessionHub: Send + Sync {
         cwd: &'a Path,
         model: Option<&'a ModelRef>,
         mode: Option<&'a str>,
-        auto_approve: bool,
+        _auto_approve: bool,
     ) -> HubFuture<'a, AgentSessionInfo> {
         Box::pin(async move {
             let mut info = self.create(agent, cwd).await?;
@@ -983,9 +983,6 @@ pub trait SessionHub: Send + Sync {
                 if self.switch_mode(&info.asid, m).await.is_ok() {
                     info.mode = Some(m.to_string());
                 }
-            }
-            if auto_approve {
-                let _ = self.set_auto_approve(&info.asid, true).await;
             }
             Ok(info)
         })
@@ -1195,17 +1192,6 @@ pub trait SessionHub: Send + Sync {
         model: &'a ModelRef,
     ) -> HubFuture<'a, ()>;
     fn switch_mode<'a>(&'a self, asid: &'a AgentSessionId, mode: &'a str) -> HubFuture<'a, ()>;
-    /// Whether the session runs in the agent's own bypass mode ("YOLO": the
-    /// agent stops asking). `false` for an agent without such a control.
-    fn auto_approve<'a>(&'a self, asid: &'a AgentSessionId) -> HubFuture<'a, bool>;
-    /// Switch that bypass mode for this session; the answer is what the
-    /// agent reports afterwards. The gateway may refuse
-    /// (`allow_remote_auto_approve` off), which is an error here.
-    fn set_auto_approve<'a>(
-        &'a self,
-        asid: &'a AgentSessionId,
-        enabled: bool,
-    ) -> HubFuture<'a, bool>;
     /// Rename the session in the agent that owns it.
     fn rename<'a>(&'a self, asid: &'a AgentSessionId, title: &'a str) -> HubFuture<'a, ()>;
     /// Move the session to a new working directory.

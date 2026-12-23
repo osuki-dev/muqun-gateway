@@ -306,6 +306,30 @@ pub(crate) async fn retry_at(
     .await
 }
 
+/// Expedite delayed `pick_candidate` actions waiting on quota backoff when the
+/// user edits model pools (`run_id == None` for global settings, `Some(id)` for
+/// a scoped run pool override) so newly added healthy models take over at once.
+pub(crate) async fn expedite_delayed_picks(
+    db: &SqliteStore,
+    run_id: Option<&str>,
+) -> anyhow::Result<usize> {
+    let run_id = run_id.map(str::to_owned);
+    let now = crate::tasks::domain::now_ms().min(i64::MAX as u64) as i64;
+    db.call(move |db| match run_id {
+        Some(id) => Ok(db.execute(
+            "UPDATE run_actions SET not_before_ms=?2
+             WHERE run_id=?1 AND done_ms IS NULL AND kind='pick_candidate' AND not_before_ms>?2",
+            params![id, now],
+        )?),
+        None => Ok(db.execute(
+            "UPDATE run_actions SET not_before_ms=?1
+             WHERE done_ms IS NULL AND kind='pick_candidate' AND not_before_ms>?1",
+            params![now],
+        )?),
+    })
+    .await
+}
+
 /// Record an action's final outcome. Returns whether this call finished it.
 pub(crate) async fn finish(
     db: &SqliteStore,

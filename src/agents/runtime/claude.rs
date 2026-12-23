@@ -281,6 +281,13 @@ impl ClaudeState {
             return false;
         }
         if runtime.manager_for_agent("claude").await.is_some() {
+            if let Some(driver) = self.driver.get() {
+                if !driver.has_muqun_mcp() {
+                    if let Some(servers) = runtime.claude_mcp_servers().await {
+                        driver.set_mcp_servers(servers);
+                    }
+                }
+            }
             return true;
         }
         if self
