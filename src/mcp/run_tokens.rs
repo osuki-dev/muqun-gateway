@@ -738,6 +738,64 @@ pub(crate) async fn revoke_run(state: &AppState, run_id: &str) -> anyhow::Result
         .await
 }
 
+/// Whether session `asid` of `agent_id` is recorded for a run that is now
+/// over (`Liveness::Over`), so a live warm process still holding that run's
+/// revoked credential should reload into the shared runtime credential.
+pub(crate) async fn session_released(db: &SqliteStore, agent_id: &str, asid: &str) -> bool {
+    let (agent, asid) = (agent_id.to_owned(), asid.to_owned());
+    db.call(move |c| {
+        let run: Option<String> = c
+            .query_row(
+                "SELECT run_id FROM run_session_credentials WHERE agent_id = ?1 AND asid = ?2",
+                params![agent, asid],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(run.is_some_and(|run| run_liveness(c, &run) == Liveness::Over))
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Best-effort refresh of idle live sessions recorded under a run that just
+/// ended, so warm Lead or Bot processes rotate back to the ordinary shared
+/// credential instead of sending a revoked run token on their next turn.
+pub(crate) async fn refresh_released_run_sessions(state: &AppState, run_id: &str) {
+    let key = run_id.to_owned();
+    let sessions: Vec<(String, String)> = state
+        .db
+        .call(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT agent_id, asid FROM run_session_credentials \
+                 WHERE run_id = ?1 AND agent_id != ''",
+            )?;
+            let rows = stmt
+                .query_map([key], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+        .unwrap_or_default();
+    for (agent_id, asid) in sessions {
+        let Some(manager) = state.agent_runtime.manager_for_agent(&agent_id).await else {
+            continue;
+        };
+        if !manager.agent().scoped_session_credentials() {
+            continue;
+        }
+        let idle = manager
+            .sessions()
+            .get_session(&asid)
+            .await
+            .is_ok_and(|info| info.status == crate::agents::domain::AgentSessionStatus::Idle);
+        if idle {
+            if let Err(error) = manager.agent().refresh_session_credentials(&asid).await {
+                tracing::debug!(%agent_id, %asid, %error, "released run session refresh deferred");
+            }
+        }
+    }
+}
+
 /// Agent session `asid` of `agent_id` was deleted: revoke its run token and
 /// forget its record, in one transaction.
 pub(crate) async fn session_deleted(state: &AppState, agent_id: &str, asid: &str) {

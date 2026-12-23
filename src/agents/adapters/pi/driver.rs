@@ -52,7 +52,8 @@ const REAP_TICK: Duration = Duration::from_secs(30);
 /// so a crash mid-run does not leave the session Busy forever.
 const ALIVE_TICK: Duration = Duration::from_secs(2);
 /// Overflow stops the children: a snapshot cannot recreate a lost approval.
-const EVENT_CAPACITY: usize = 32;
+/// Memory across all queued records remains strictly bounded by `rpc::EVENT_BYTES`.
+const EVENT_CAPACITY: usize = 4096;
 /// Live rows kept per session for the timeline merge. Rows that reached the
 /// file are dropped at the next read; this only bounds a session whose file
 /// cannot be read.
@@ -1405,6 +1406,36 @@ async fn forward(
                 }
             }
             Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                let has_pending_dialog = live
+                    .with(&asid.0, |s| {
+                        s.generation == generation && !s.pending.is_empty()
+                    })
+                    .unwrap_or(false);
+                if !has_pending_dialog && child.is_alive() {
+                    tracing::debug!(
+                        session = %asid.0,
+                        skipped,
+                        "pi streaming events lagged; resyncing persisted tail"
+                    );
+                    let entries = match live.read_tail(&asid.0, generation).await {
+                        Ok(entries) => entries,
+                        Err(_) => {
+                            child.terminate("pi session tail exceeds byte limit");
+                            break;
+                        }
+                    };
+                    for entry in entries {
+                        let mut record = json!({"type": "entry_appended", "entry": entry});
+                        super::rpc::omit_user_image_echo(&mut record);
+                        let bytes = serde_json::to_vec(&record).map_or(usize::MAX, |b| b.len());
+                        let Some(record) = PiRecord::bounded(record, bytes) else {
+                            child.terminate("pi event byte budget exceeded");
+                            break;
+                        };
+                        live.publish_child(&asid, generation, record);
+                    }
+                    continue;
+                }
                 tracing::warn!(session = %asid.0, skipped, "pi events lagged");
                 child.terminate("pi event backlog overflowed");
                 break;
@@ -1433,11 +1464,18 @@ async fn forward(
         );
     }
     if running {
-        tracing::warn!(session = %asid.0, "pi exited during a run");
+        let reason = child
+            .closed_reason()
+            .unwrap_or_else(|| "The Pi agent process exited unexpectedly during the turn.".into());
+        tracing::warn!(session = %asid.0, %reason, "pi exited during a run");
         live.publish_child(
             &asid,
             generation,
-            PiRecord::cleanup(json!({"type": "agent_settled", "aborted": true})),
+            PiRecord::cleanup(json!({
+                "type": "agent_settled",
+                "aborted": false,
+                "crashReason": reason,
+            })),
         );
     }
 }

@@ -7672,6 +7672,131 @@ for line in sys.stdin:
                 "{changes_manifest}"
             );
         }
+
+        #[tokio::test]
+        async fn reusing_completed_scoped_bot_refreshes_credentials_updates_title_and_explains_cancellation(
+        ) {
+            let state = test_state("admin", Vec::new());
+            let mut bot = FakeAgent::new("pi").with_sessions(&[("pi_new", 1)]);
+            bot.sessions[0].title = "Research only — change no code, commit nothing".into();
+            let scoped_servers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            bot.scoped = Some(scoped_servers);
+            let calls = bot.calls.clone();
+            state.agent_runtime.attach_for_test(bot.manager()).await;
+
+            let lead = pane_task(&state, "%7").await;
+            store_run(
+                &state,
+                Setup {
+                    lead_task: Some(&lead.0),
+                    lead_asid: None,
+                    agent_pool: vec![spec("pi")],
+                    shepherd_pool: Vec::new(),
+                    reviewer: None,
+                    phase: "coding",
+                    frozen: false,
+                },
+            )
+            .await;
+
+            let mcp = MuqunMcp::new(state.clone(), session("%7"));
+            let (error, _, first) = answer(
+                mcp.tasks_delegate(Parameters(goal(
+                    "Research only — change no code, commit nothing",
+                )))
+                .await,
+            );
+            assert!(!error, "{first}");
+            let first_id = TaskId(first["task_id"].as_str().unwrap().to_owned());
+            state
+                .tasks
+                .complete(&first_id, "research findings ready", Outcome::Done)
+                .await
+                .unwrap();
+
+            calls.lock().unwrap().clear();
+            let (error, _, second) = answer(
+                mcp.tasks_delegate(Parameters(DelegateArgs {
+                    reuse_task_id: Some(first_id.0.clone()),
+                    ..goal("Implement COS split-order storage and tests")
+                }))
+                .await,
+            );
+            assert!(!error, "{second}");
+            let second_id = TaskId(second["task_id"].as_str().unwrap().to_owned());
+            assert_ne!(second_id, first_id);
+            assert_eq!(second["binding"]["asid"], "pi_new");
+            assert_eq!(
+                second["title"], "Implement COS split-order storage and tests",
+                "reused task must carry its new goal title, not the previous session title: {second}"
+            );
+            assert!(
+                calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry == "refresh_credentials pi_new"),
+                "reusing a completed scoped session must refresh credentials before prompting"
+            );
+
+            // Simulate the driver reload triggered by `refresh_session_credentials`:
+            // it must mint a live token bound to the NEW task (`second_id`).
+            let crate::mcp::run_tokens::RunSession::Fresh(servers) =
+                crate::mcp::run_tokens::session_servers(&state.db, "pi", "pi_new").await
+            else {
+                panic!("expected a fresh run token for the reused session");
+            };
+            let header = servers[0]["headers"][0]["value"].as_str().unwrap();
+            let raw_token = header.strip_prefix("Bearer ").unwrap();
+            let crate::mcp::tokens::Resolved::Live(bot_session) =
+                state.mcp_tokens.resolve(raw_token).await.unwrap()
+            else {
+                panic!("freshly rotated run token must resolve as live");
+            };
+            assert!(
+                matches!(
+                    &bot_session.binding,
+                    crate::mcp::tokens::TokenBinding::Run { task_id, .. } if task_id == &second_id.0
+                ),
+                "rotated token must bind to the new task: {:?}",
+                bot_session.binding
+            );
+            let bot_mcp = MuqunMcp::new(state.clone(), bot_session);
+            let (bot_err, _, own_task) = answer(
+                bot_mcp
+                    .tasks_read(Parameters(ReadArgs {
+                        task_id: Some(second_id.0.clone()),
+                        ..Default::default()
+                    }))
+                    .await,
+            );
+            assert!(
+                !bot_err,
+                "bot must read its reused task without 403: {own_task}"
+            );
+            assert_eq!(own_task["task_id"], second_id.0);
+
+            // Cancelling via tasks.cancel records explicit actor provenance in notices.
+            let (cancel_err, _, _) = answer(
+                mcp.tasks_cancel(Parameters(CancelArgs {
+                    task_id: second_id.0.clone(),
+                    name: None,
+                }))
+                .await,
+            );
+            assert!(!cancel_err);
+            let cancelled = state.tasks.task(&second_id).await.unwrap().unwrap();
+            assert_eq!(cancelled.state, TaskState::Cancelled);
+            let notice = crate::tasks::notices::message(&state, &cancelled).await;
+            assert!(
+                notice.contains("it was cancelled by the parent assistant (tasks.cancel)."),
+                "cancellation notice must state who cancelled and why: {notice}"
+            );
+            assert!(
+                notice.contains("Implement COS split-order storage and tests"),
+                "cancellation notice must name the new task title: {notice}"
+            );
+        }
     }
 }
 

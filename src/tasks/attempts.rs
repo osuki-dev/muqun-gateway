@@ -1908,11 +1908,13 @@ impl TaskService {
                 )));
             }
         }
-        let initial_session_title = {
-            let trimmed = initial_title.trim();
-            (!trimmed.is_empty() && !untitled_placeholder(&asid.0, trimmed))
-                .then(|| trimmed.to_owned())
-        };
+        let initial_session_title = (!existing)
+            .then(|| {
+                let trimmed = initial_title.trim();
+                (!trimmed.is_empty() && !untitled_placeholder(&asid.0, trimmed))
+                    .then(|| trimmed.to_owned())
+            })
+            .flatten();
         state
             .agent_runtime
             .record_session_route(&asid.0, agent_id)

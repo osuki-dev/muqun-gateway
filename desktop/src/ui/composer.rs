@@ -2498,6 +2498,10 @@ fn mention_popup_groups(
         }
 
         let now = super::now_ms();
+        let mention_comp = match slot {
+            Slot::Session => s.active_session_computer(),
+            Slot::Start => s.current_computer().to_owned(),
+        };
         let all_candidate_sessions: Vec<_> = s
             .sessions
             .iter()
@@ -2505,6 +2509,11 @@ fn mention_popup_groups(
                 info.asid.0 != current_asid
                     && !info.asid.0.starts_with("new-")
                     && info.parent_id.is_none()
+                    && !super::orchestration::bots::is_bot_backing_session(
+                        s,
+                        &mention_comp,
+                        &info.asid.0,
+                    )
             })
             .collect();
         let has_any_sessions = !all_candidate_sessions.is_empty();

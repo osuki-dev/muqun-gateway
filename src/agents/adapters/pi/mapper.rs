@@ -947,12 +947,24 @@ impl LiveFolder {
                     });
                 }
                 // A stop by the user wins over whatever the provider said;
+                // an unexpected process exit fails the run with its cause;
                 // otherwise a run whose last reply was an error failed, and
                 // the App must hear why rather than see a quiet Idle.
-                changes.push(match self.failure.take() {
+                let crash_reason = record
+                    .get("crashReason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                changes.push(match (self.failure.take(), crash_reason) {
                     _ if aborted => LiveChange::Status(AgentSessionStatus::Interrupted),
-                    Some(error) => LiveChange::Failed(error),
-                    None => LiveChange::Status(AgentSessionStatus::Idle),
+                    (_, Some(reason)) => LiveChange::Failed(AgentErrorInfo {
+                        name: "pi_process_exited".into(),
+                        message: reason.to_owned(),
+                        status: None,
+                        retry_after_ms: None,
+                    }),
+                    (Some(error), None) => LiveChange::Failed(error),
+                    (None, None) => LiveChange::Status(AgentSessionStatus::Idle),
                 });
                 changes
             }
@@ -1759,6 +1771,22 @@ mod tests {
             folder.fold(&json!({"type": "agent_settled", "aborted": false})),
             [LiveChange::Status(AgentSessionStatus::Idle)]
         );
+    }
+
+    #[test]
+    fn unexpected_process_exit_settles_failed_instead_of_user_interrupted() {
+        let mut folder = LiveFolder::new("s1".into());
+        folder.fold(&json!({"type": "agent_start"}));
+        let settled = folder.fold(&json!({
+            "type": "agent_settled",
+            "aborted": false,
+            "crashReason": "The Pi agent process exited unexpectedly during the turn.",
+        }));
+        let [LiveChange::Failed(error)] = settled.as_slice() else {
+            panic!("expected process exit failure, got {settled:?}");
+        };
+        assert_eq!(error.name, "pi_process_exited");
+        assert!(error.message.contains("exited unexpectedly"));
     }
 
     #[test]

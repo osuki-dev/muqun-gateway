@@ -855,7 +855,11 @@ pub(crate) async fn end_run(state: &AppState, run_id: &str) -> Result<(), String
         .await
         .map(|_| ())
         .map_err(|error| error.to_string());
-    ended.and(revoked)
+    let out = ended.and(revoked);
+    if out.is_ok() {
+        crate::mcp::run_tokens::refresh_released_run_sessions(state, run_id).await;
+    }
+    out
 }
 
 enum CancelTarget {

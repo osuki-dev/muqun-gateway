@@ -777,6 +777,11 @@ pub(crate) async fn message(state: &AppState, child: &Task) -> String {
                     .map(|e| e.source == super::service::RESTART_INTERRUPTED)
             })
             .unwrap_or(false);
+    let cancel_note = if child.state == TaskState::Cancelled && raw.is_empty() {
+        state.tasks.cancellation_note(child).await
+    } else {
+        None
+    };
     let result = markdown_result_with_hint(&raw, MAX_RESULT_CHARS, Some(&child.id.0));
     let (how, fallback) = match child.state {
         TaskState::Done => ("finished", "it is done."),
@@ -789,7 +794,10 @@ pub(crate) async fn message(state: &AppState, child: &Task) -> String {
             "stopped without saying it is finished",
             "it left no message.",
         ),
-        TaskState::Cancelled => ("could not finish", "it was cancelled."),
+        TaskState::Cancelled => (
+            "could not finish",
+            cancel_note.as_deref().unwrap_or("it was cancelled."),
+        ),
         _ => ("could not finish", "it failed."),
     };
     let result = if result.is_empty() { fallback } else { &result };

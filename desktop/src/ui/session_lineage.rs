@@ -377,6 +377,9 @@ impl<'a> LineageIndex<'a> {
         let mut out = Vec::new();
         for (comp, info) in self.hidden_sessions() {
             let asid = info.asid.0.as_str();
+            if super::orchestration::bots::is_bot_backing_session(self.s, comp, asid) {
+                continue;
+            }
             if self.home(comp, asid).is_some_and(|(c, r)| listed(c, r)) {
                 continue;
             }
@@ -394,6 +397,9 @@ impl<'a> LineageIndex<'a> {
                 continue;
             };
             if !in_scope(lc) || in_scope(cc) || info.deleted {
+                continue;
+            }
+            if super::orchestration::bots::is_bot_backing_session(self.s, cc, child) {
                 continue;
             }
             if !self.home(cc, child).is_some_and(|(c, r)| listed(c, r)) && seen.insert((cc, child))
@@ -1755,5 +1761,44 @@ mod tests {
         let mut listed = sessions::listed(&state);
         listed.sort();
         assert_eq!(listed, vec!["mini-own", "remote-bot"]);
+    }
+
+    #[test]
+    fn named_bot_backing_sessions_never_leak_into_ordinary_sidebar_list() {
+        use crate::ui::orchestration::bots::{Listing, MaoBot, MaoBotSpec};
+
+        let now = super::super::now_ms();
+        let mut state = fresh(vec![
+            at("user-main", now),
+            at("ses_mypi_active", now),
+            at("ses_mypi_retired", now - 10),
+        ]);
+        state.orchestration.bots.by_computer.insert(
+            "local".into(),
+            Listing::Listed(vec![MaoBot {
+                id: "b_mypi".into(),
+                name: "My pi".into(),
+                role: "Mobile research".into(),
+                spec: MaoBotSpec {
+                    agent: "pi".into(),
+                    model: None,
+                    variant: None,
+                    machine: None,
+                },
+                fallback: Vec::new(),
+                rev: 1,
+                updated_ms: now,
+                active_asid: Some("ses_mypi_active".into()),
+                active_agent: Some("pi".into()),
+                backing_asids: vec!["ses_mypi_active".into(), "ses_mypi_retired".into()],
+            }]),
+        );
+
+        for all_mode in [true, false] {
+            state.sidebar_all_sessions = all_mode;
+            let listed = sessions::listed(&state);
+            assert_eq!(listed, vec!["user-main"], "all_mode={all_mode}");
+            assert_eq!(sessions::count(&state), 1, "all_mode={all_mode}");
+        }
     }
 }

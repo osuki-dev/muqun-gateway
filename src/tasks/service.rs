@@ -2437,16 +2437,18 @@ impl TaskService {
                 .await?;
             }
             if existing.is_some() {
-                let closed = self.supersede_older_session_tasks(&asid.0, &task.id).await;
-                // The session was working for an earlier task, maybe as an
-                // earlier run's Lead with that run's credential, which the
-                // seating above revoked. Its live process is given the
-                // credential it is recorded for now before the prompt, in
-                // order: the superseded task's end no longer restarts it
-                // (`driver::drop_task_instruction`).
-                if closed > 0 && seat.is_some() && manager.agent().scoped_session_credentials() {
-                    // Seating can revoke the previous credential. A failed
-                    // refresh must not dispatch work with that stale identity.
+                let _ = self.supersede_older_session_tasks(&asid.0, &task.id).await;
+                // Seating a reused session (even after its previous task is
+                // already Done), or reusing a session whose previous run has
+                // ended, replaces or releases the credential its live child
+                // process was started with. Refresh before sending the prompt
+                // so the turn runs with its current authority, never a
+                // revoked run token.
+                if manager.agent().scoped_session_credentials()
+                    && (seat.is_some()
+                        || crate::mcp::run_tokens::session_released(&state.db, agent_id, &asid.0)
+                            .await)
+                {
                     manager.agent().refresh_session_credentials(&asid.0).await?;
                 }
             }
@@ -2834,7 +2836,12 @@ impl TaskService {
                         super::attempts::SessionEnd::Interrupted { by_follower: false },
                     )
                     .await
-                    .unwrap_or_else(|| change(TaskState::Cancelled)),
+                    .unwrap_or_else(|| {
+                        noted(
+                            TaskState::Cancelled,
+                            "it was cancelled because its agent session was interrupted.",
+                        )
+                    }),
                 Step::Move(to) => *to,
             };
             if to.to == task.state {
@@ -3105,11 +3112,23 @@ impl TaskService {
         }
         // The stored state is the truth: marked first, so an agent that
         // never answers the interrupt cannot keep the task open.
-        let cancelled = match self
-            .store()
-            .transition(&task.id, change(TaskState::Cancelled))
-            .await
-        {
+        let (cancel_source, cancel_note) = match by.kind {
+            PrincipalKind::Assistant => (
+                "assistant_cancel",
+                "it was cancelled by the parent assistant (tasks.cancel).",
+            ),
+            PrincipalKind::Gateway => (
+                "peer_cancel",
+                "it was cancelled by the requesting computer.",
+            ),
+            PrincipalKind::Device => ("user_cancel", "it was cancelled by the user."),
+        };
+        let cancel_change = TaskChange {
+            note: Some(cancel_note.to_owned()),
+            source: cancel_source.to_owned(),
+            ..change(TaskState::Cancelled)
+        };
+        let cancelled = match self.store().transition(&task.id, cancel_change).await {
             Ok(cancelled) => {
                 self.pay_revocations(state).await;
                 cancelled
@@ -4105,7 +4124,10 @@ impl TaskService {
             {
                 Some(to) if to.to != task.state => to,
                 Some(_) => return false,
-                None => change(TaskState::Cancelled),
+                None => noted(
+                    TaskState::Cancelled,
+                    "it was cancelled because its agent session was interrupted.",
+                ),
             },
             Step::Move(to) if to.to != task.state => *to,
             _ => return false,
@@ -4703,6 +4725,39 @@ impl TaskService {
         (!open.is_empty()).then(|| {
             let it = if open.len() == 1 { "it" } else { "them" };
             format!("{}; wait for {it} or cancel {it}.", open.join("; "))
+        })
+    }
+
+    /// Recorded provenance note on the task's latest cancellation transition,
+    /// so parent notices and readers can tell who cancelled a task and why.
+    pub(crate) async fn cancellation_note(&self, task: &Task) -> Option<String> {
+        if task.state != TaskState::Cancelled {
+            return None;
+        }
+        let since = task.reopened_ms.unwrap_or(task.created_ms);
+        let events = self.store.events(&task.id).await.ok()?;
+        events.into_iter().rev().find_map(|event| {
+            if event.at_ms < since || event.to != TaskState::Cancelled {
+                return None;
+            }
+            let note = event.note.as_deref().map(str::trim).unwrap_or_default();
+            if !note.is_empty() {
+                return Some(note.to_owned());
+            }
+            match event.source.as_str() {
+                "assistant_cancel" => {
+                    Some("it was cancelled by the parent assistant (tasks.cancel).".into())
+                }
+                "peer_cancel" => Some("it was cancelled by the requesting computer.".into()),
+                "user_cancel" => Some("it was cancelled by the user.".into()),
+                "superseded" => {
+                    Some("it was cancelled because a newer task took over its session.".into())
+                }
+                FOLLOWER => {
+                    Some("it was cancelled because its agent session was interrupted.".into())
+                }
+                _ => None,
+            }
         })
     }
 
