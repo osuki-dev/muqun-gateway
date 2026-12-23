@@ -584,6 +584,10 @@ pub enum DesktopBorderFx {
     Halftone,
     Electric,
     Plasma,
+    Holo,
+    Starlight,
+    Pulse,
+    Crystal,
     MeshGradient,
 }
 
@@ -597,6 +601,10 @@ impl DesktopBorderFx {
             "halftone" => Some(Self::Halftone),
             "electric" => Some(Self::Electric),
             "plasma" | "fire" => Some(Self::Plasma),
+            "holo" | "hologram" | "prism" => Some(Self::Holo),
+            "starlight" | "stars" | "sparkle" => Some(Self::Starlight),
+            "pulse" | "sonar" | "hud" => Some(Self::Pulse),
+            "crystal" | "voronoi" | "lattice" => Some(Self::Crystal),
             "mesh-gradient" | "mesh_gradient" | "mesh" => Some(Self::MeshGradient),
             _ => None,
         }

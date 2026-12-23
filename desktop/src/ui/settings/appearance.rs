@@ -23,13 +23,13 @@ const AMBIENT_WEATHER_OPTIONS: &[(Option<&str>, &str)] = &[
 
 const BORDER_FX_OPTIONS: &[(Option<&str>, &str)] = &[
     (None, "Theme"),
-    (Some("liquid-metal"), "Metal"),
     (Some("neon"), "Neon"),
     (Some("electric"), "Electric"),
     (Some("plasma"), "Plasma"),
-    (Some("mesh-gradient"), "Mesh"),
-    (Some("halftone"), "Halftone"),
-    (Some("dither"), "Dither"),
+    (Some("holo"), "Holo"),
+    (Some("starlight"), "Starlight"),
+    (Some("pulse"), "Pulse"),
+    (Some("crystal"), "Crystal"),
     (Some("none"), "Off"),
 ];
 
@@ -466,7 +466,10 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
                         "Ambient weather, parallax, shader borders and interactive bursts.",
                     ),
                     flag(k, "theme-effects", theme_effects, effects_title, move |s| {
-                        s.edit(ConfigEdit::ThemeEffects(!theme_effects))
+                        s.edit(ConfigEdit::ThemeEffects(!theme_effects));
+                        if !theme_effects {
+                            crate::ui::fx::trigger_kinetic_wake();
+                        }
                     }),
                 ),
                 row(
@@ -506,7 +509,12 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
                         ap.border_fx.as_deref(),
                         theme_effects,
                         false,
-                        |s, opt| s.edit(ConfigEdit::BorderFx(opt.map(str::to_owned))),
+                        |s, opt| {
+                            s.edit(ConfigEdit::BorderFx(opt.map(str::to_owned)));
+                            if opt != Some("none") {
+                                crate::ui::fx::trigger_kinetic_wake();
+                            }
+                        },
                     ),
                 ),
                 row(
@@ -525,7 +533,12 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
                             "split-focus-border",
                             split_border_on,
                             tr_ref(language, "Split pane inner border"),
-                            move |s| s.edit(ConfigEdit::SplitFocusBorder(!split_border_on)),
+                            move |s| {
+                                s.edit(ConfigEdit::SplitFocusBorder(!split_border_on));
+                                if !split_border_on {
+                                    crate::ui::fx::trigger_kinetic_wake();
+                                }
+                            },
                         );
                         if active_master {
                             toggle
@@ -681,10 +694,13 @@ mod tests {
         click(&mut rt, "pill-ambient-weather-theme");
         assert_eq!(rt.state.cfg.appearance.ambient_fx, None);
 
-        click(&mut rt, "pill-border-fx-liquid-metal");
+        click(&mut rt, "pill-border-fx-holo");
+        assert_eq!(rt.state.cfg.appearance.border_fx.as_deref(), Some("holo"));
+
+        click(&mut rt, "pill-border-fx-starlight");
         assert_eq!(
             rt.state.cfg.appearance.border_fx.as_deref(),
-            Some("liquid-metal")
+            Some("starlight")
         );
 
         click(&mut rt, "pill-border-fx-plasma");

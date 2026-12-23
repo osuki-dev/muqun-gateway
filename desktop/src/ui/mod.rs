@@ -4937,6 +4937,7 @@ impl UiState {
 
     /// Route native keyboard focus after activating a split pane.
     pub(super) fn focus_pane_input(&mut self, tx: &mut rune::Tx) {
+        fx::trigger_kinetic_wake();
         match self.tiles.get(self.focus).map(|tile| &tile.content) {
             Some(TileContent::Session(_)) if !self.timeline_search.active => {
                 tx.focus("draft", false)
@@ -4949,6 +4950,7 @@ impl UiState {
     /// Give tile `i` the keyboard: its session or window becomes active,
     /// and the old focused tile keeps its state in its slot.
     pub fn focus_tile(&mut self, i: usize) {
+        fx::trigger_kinetic_wake();
         self.dock_focused = self
             .tiles
             .get(i)

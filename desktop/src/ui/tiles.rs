@@ -1634,7 +1634,8 @@ fn tile(
                 // Keep decorative borders outside the content clip. Rune clips
                 // bordered containers to their inner edge, which trims the header.
                 outline = Some(
-                    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    el().key("tile-outline")
+                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                         .corners(radii)
                         .border_sides(sides, k.c.border_muted)
                         .a11y_hidden(),
@@ -1799,29 +1800,28 @@ fn tile(
             .opacity_motion(look.focus_fade())
             .a11y_hidden(),
     );
-    body = body.children(outline);
-    // Inset HUD inner chamber rim (`2.5pt` inside the outer 1pt panel frame) so
-    // the 2pt split gap stays crisp while the active split pane gets a sleek
-    // cockpit viewfinder inner border when opted in (`Split pane inner border`).
+    // Single flush inner shader border (`0pt` inside `body.clip_corners(tile_radii)`):
+    // replaces `outline` on the active split pane so there is never a double
+    // outer+inner frame, while `clip_corners` keeps the 2pt split gap razor-clean.
     let tile_gpu_aura = (floating || s.cfg.appearance.split_gap() > 1.0)
         && split_focus
         && look.effects
         && look.split_focus_border
         && super::fx::fx_enabled();
     if tile_gpu_aura {
-        const INSET: f32 = 2.5;
-        let inner_radii = tile_radii.map(|r| if r > 0.0 { (r - INSET).max(2.0) } else { 0.0 });
         let [c0, _, _] = look.highlight_colors(k);
         body = body.child(
             el().key("tile-focus-aura")
-                .pin(Some(INSET), Some(INSET), Some(INSET), Some(INSET))
-                .corners(inner_radii)
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .corners(tile_radii)
                 .effect(super::fx::TILE_AURA)
                 .effect_bleed(14.0)
                 .effect_data(super::fx::data(c0, 1.0))
                 .inert()
                 .a11y_hidden(),
         );
+    } else {
+        body = body.children(outline);
     }
     let body = if floating {
         look.luminous(k, body, split_focus && !tile_gpu_aura)
@@ -4792,6 +4792,7 @@ mod tests {
         // the split-pane inner rim while keeping the composer border and draft focus stable.
         rt.state.cfg.appearance.border_fx = Some("electric".into());
         rt.invalidate();
+        rt.settle_all();
         for _ in 0..15 {
             rt.frame(1.0 / 60.0);
         }
@@ -4810,9 +4811,18 @@ mod tests {
                 .and_then(|(idx, _)| rt.instances.get(idx))
                 .expect("split_focus_border=true must emit inset KIND_EFFECT TILE_AURA");
             assert!(
-                tile_aura_inst.radii.iter().all(|&r| r.abs() >= 7.0),
-                "inset split-pane inner border must follow rounded inner corners, got {:?}",
+                tile_aura_inst.radii.iter().all(|&r| r.abs() >= 10.0),
+                "flush split-pane inner border must match pane corners with no outer moat, got {:?}",
                 tile_aura_inst.radii
+            );
+            let outline_count = rt
+                .elements()
+                .into_iter()
+                .filter(|e| e.key.as_deref() == Some("tile-outline"))
+                .count();
+            assert_eq!(
+                outline_count, 1,
+                "active split pane must suppress its outer tile-outline so no double border renders"
             );
             assert!(
                 rt.marks
@@ -4831,6 +4841,15 @@ mod tests {
         assert!(
             !rt.marks.contains(&crate::ui::fx::TILE_AURA),
             "turning off Split pane inner border must suppress TILE_AURA independently"
+        );
+        let outline_count_when_off = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref() == Some("tile-outline"))
+            .count();
+        assert_eq!(
+            outline_count_when_off, 2,
+            "turning off Split pane inner border restores the standard 1pt pane outline"
         );
         if crate::ui::fx::fx_enabled() {
             assert!(
