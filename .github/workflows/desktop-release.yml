@@ -70,6 +70,7 @@ jobs:
   checks-and-build:
     needs: prepare
     uses: ./.github/workflows/desktop-ci.yml
+    secrets: inherit
 
   sign-macos:
     needs: checks-and-build
