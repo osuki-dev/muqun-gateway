@@ -251,6 +251,9 @@ fn task_error(error: TaskError) -> CallToolResult {
         TaskError::InvalidSummary => invalid("summary must be non-empty and at most 32 KiB"),
         TaskError::InvalidRequest(why) => invalid(&why),
         TaskError::ChildrenOpen(which) => fail("children_open", &which),
+        error @ TaskError::QueuedMessagesPending(_) => {
+            fail("queued_messages_pending", &error.to_string())
+        }
         error @ TaskError::BetweenAttempts => fail("between_attempts", &error.to_string()),
         TaskError::RunClosed => admission_refusal(admission::RUN_CLOSED),
         TaskError::NoTerminal => fail(
@@ -363,10 +366,17 @@ const TASK_SESSION_INSTRUCTIONS: &str = "Muqun Gateway on this computer. This se
 pub(crate) const CHILD_REMINDER: &str =
     "If this result finishes your own task, call tasks.complete with a one-line summary.";
 
+fn is_run_lead(session: &AssistantSession) -> bool {
+    matches!(
+        &session.binding,
+        super::tokens::TokenBinding::Run { role, .. } if role == "lead"
+    )
+}
+
 /// `answer` about `child` (a `tasks.read` or `tasks.wait`) with
 /// [`CHILD_REMINDER`] as `when_finished`, when the child has a result and was
-/// delegated by a task still open. The line typed into a parent's pane stays
-/// plain prose; the reminder rides on what the agent reads.
+/// delegated by a non-Lead task still open. The line typed into a parent's pane
+/// stays plain prose; the reminder rides on what the agent reads.
 pub(crate) async fn with_reminder(state: &AppState, mut answer: Value, child: &TaskId) -> Value {
     let Ok(Some(task)) = state.tasks.task(child).await else {
         return answer;
@@ -2869,7 +2879,13 @@ impl MuqunMcp {
                 if !key_errors.is_empty() {
                     payload["key_errors"] = json!(key_errors);
                 }
-                ok(with_reminder(&self.state, payload, &id).await)
+                let mut payload = with_reminder(&self.state, payload, &id).await;
+                if is_run_lead(&self.session) {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.remove("when_finished");
+                    }
+                }
+                ok(payload)
             }
             Err(error) => task_error(error),
         })
@@ -2925,12 +2941,20 @@ impl MuqunMcp {
             return Ok(match own {
                 Some(id) => match state.tasks.own_view(&id).await {
                     Ok(task) => {
-                        let mut payload = json!({
-                            "your_task": task,
-                            "when_finished": "call tasks.complete with a one-line summary \
-                                              (outcome blocked and the reason if you need the user); \
-                                              pass report or write to report_file for long findings",
-                        });
+                        let mut payload = if is_run_lead(&self.session) {
+                            json!({
+                                "your_task": task,
+                                "when_finished": "reply directly in chat once all delegated sub-tasks have settled; \
+                                                  Shepherd runs final verification and review automatically",
+                            })
+                        } else {
+                            json!({
+                                "your_task": task,
+                                "when_finished": "call tasks.complete with a one-line summary \
+                                                  (outcome blocked and the reason if you need the user); \
+                                                  pass report or write to report_file for long findings",
+                            })
+                        };
                         if let Some(report_file) = crate::tasks::service::staging_report_path(&id) {
                             payload["report_file"] = json!(report_file.to_string_lossy());
                         }
@@ -3155,9 +3179,13 @@ impl MuqunMcp {
                     out["failover"] = failover;
                 }
                 redact_json_strings(&mut out);
-                return Ok(CallToolResult::structured(
-                    with_reminder(state, out, &id).await,
-                ));
+                let mut out = with_reminder(state, out, &id).await;
+                if is_run_lead(&self.session) {
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.remove("when_finished");
+                    }
+                }
+                return Ok(CallToolResult::structured(out));
             }
         }
         match state
@@ -3190,7 +3218,13 @@ impl MuqunMcp {
                     compact_mcp_goal(&mut read);
                 }
                 redact_json_strings(&mut read);
-                return Ok(ok(with_reminder(state, read, &id).await));
+                let mut out = with_reminder(state, read, &id).await;
+                if is_run_lead(&self.session) {
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.remove("when_finished");
+                    }
+                }
+                return Ok(ok(out));
             }
             Err(error) => return reply(Err::<Value, _>(error)),
         }
@@ -3283,6 +3317,10 @@ impl MuqunMcp {
         } else {
             self.state.tasks.ingest_staged_report_if_present(&id).await;
         }
+        self.state
+            .tasks
+            .refresh_queued_sends_before_complete(&self.state, &id)
+            .await;
         reply(
             self.state
                 .tasks

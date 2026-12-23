@@ -1375,3 +1375,194 @@ async fn a_lead_seated_again_before_a_load_keeps_its_work() {
     let again = load(&state, "person-asid").await;
     assert!(reads(&state, &again, &child).await);
 }
+
+#[tokio::test]
+async fn lead_run_token_refuses_tasks_complete_and_omits_completion_reminder() {
+    let state = with_agent().await;
+    let lead = run_task(&state, "lead-asid", TaskState::Working, 0).await;
+    let (lead_token, _) = handed(&state, &lead, 1, Role::Lead, "lead-asid").await;
+
+    // A native subagent sharing Lead's Run token must never prematurely end Lead.
+    let (_, error, body) = call(
+        &state,
+        &lead_token,
+        "tasks.complete",
+        json!({ "summary": "subagent verification done" }),
+    )
+    .await;
+    assert_eq!(error.as_deref(), Some("task_not_found"), "{body}");
+    assert_eq!(
+        state.tasks.get_for_test(&lead).await.state,
+        TaskState::Working
+    );
+
+    // Reading own task as Lead does not instruct calling tasks.complete.
+    let (_, err_read, read_body) = call(&state, &lead_token, "tasks.read", json!({})).await;
+    assert_eq!(err_read, None, "{read_body}");
+    let when_finished = read_body["result"]["structuredContent"]["when_finished"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        !when_finished.contains("tasks.complete"),
+        "Lead tasks.read must not prompt calling tasks.complete: {when_finished}"
+    );
+}
+
+#[tokio::test]
+async fn queued_send_blocks_premature_done_until_follow_up_user_turn_arrives() {
+    let state = with_agent().await;
+    let bot = run_task(&state, "bot-q", TaskState::Working, 0).await;
+    let (bot_token, _) = handed(&state, &bot, 1, Role::Bot, "bot-q").await;
+
+    state.tasks.note_queued_send(&bot);
+    let queued_at = now_ms();
+
+    let (_, error, body) = call(
+        &state,
+        &bot_token,
+        "tasks.complete",
+        json!({
+            "task_id": bot.0,
+            "summary": "turn 1 finished before reading queued follow-up",
+            "result": { "files": ["src/lib.rs"] }
+        }),
+    )
+    .await;
+    assert_eq!(error.as_deref(), Some("queued_messages_pending"), "{body}");
+    assert_eq!(
+        state.tasks.get_for_test(&bot).await.state,
+        TaskState::Working,
+        "task must remain Working so no premature completion notice fires"
+    );
+    assert_eq!(
+        state
+            .tasks
+            .result_of(&bot)
+            .await
+            .unwrap()
+            .expect("partial WorkResult preserved")
+            .files,
+        vec!["src/lib.rs".to_string()]
+    );
+
+    // Once the queued follow-up prompt enters the session timeline as Turn 2,
+    // `tasks.complete` drains `queued_sends` and completes cleanly.
+    let fake_with_turn2 = crate::test_support::FakeAgent::new(AGENT)
+        .with_sessions(&[("bot-q", 1)])
+        .with_timeline(vec![crate::agents::domain::TimelineItem {
+            id: "u-follow".into(),
+            message_id: "m-follow".into(),
+            role: crate::agents::domain::TimelineRole::User,
+            part: crate::agents::domain::AgentPart::Text {
+                text: "Also fix item 2 from review".into(),
+            },
+            seq: 2,
+            updated_ms: queued_at + 5,
+            ordinal: 1,
+            attachments: None,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        }]);
+    state
+        .agent_runtime
+        .attach_for_test(fake_with_turn2.manager())
+        .await;
+
+    let (_, error2, body2) = call(
+        &state,
+        &bot_token,
+        "tasks.complete",
+        json!({
+            "task_id": bot.0,
+            "summary": "completed turn 1 and queued follow-up"
+        }),
+    )
+    .await;
+    assert_eq!(error2, None, "{body2}");
+    assert_eq!(state.tasks.get_for_test(&bot).await.state, TaskState::Done);
+    assert_eq!(state.tasks.pending_queued_sends(&bot), 0);
+}
+
+#[tokio::test]
+async fn warm_idle_unconfirmed_children_do_not_block_parent_completion() {
+    let state = with_agent().await;
+    let parent = run_task(&state, "parent-bot", TaskState::Working, 0).await;
+    let (parent_token, _) = handed(&state, &parent, 1, Role::Bot, "parent-bot").await;
+
+    // Seed a child task under `parent` that is actively Working -> blocks completion.
+    let child_id = state
+        .tasks
+        .insert_for_test(&Task {
+            id: TaskId("t_child_warm".into()),
+            kind: TaskKind::Delegation,
+            goal: "Inspect schema".into(),
+            cwd: None,
+            binding: TaskBinding::AgentSession {
+                agent_id: AGENT.into(),
+                asid: "warm-child-asid".into(),
+            },
+            state: TaskState::Working,
+            summary: None,
+            exit_code: None,
+            created_by: TaskPrincipal {
+                kind: PrincipalKind::Device,
+                id: "phone".into(),
+            },
+            created_ms: 100,
+            updated_ms: 100,
+            seq: 1,
+            parent: Some(parent.clone()),
+            origin: TaskOrigin::Agent,
+            label: Some("Warm helper".into()),
+            requester_name: None,
+            session_title: None,
+            mentions: Vec::new(),
+            client_ref: None,
+            requester_server_id: None,
+            reopened_ms: None,
+            reopen_count: 0,
+        })
+        .await;
+
+    let (_, err_working, body_working) = call(
+        &state,
+        &parent_token,
+        "tasks.complete",
+        json!({ "task_id": parent.0, "summary": "parent done" }),
+    )
+    .await;
+    assert_eq!(
+        err_working.as_deref(),
+        Some("children_open"),
+        "{body_working}"
+    );
+
+    // Once the child finishes its turn naturally (`IdleUnconfirmed`, session kept warm)
+    // and its report has been delivered/read (`told_task`), `children_open` no longer blocks.
+    state
+        .tasks
+        .notify(
+            &child_id,
+            &NoticeTarget::Session {
+                agent_id: AGENT.into(),
+                asid: "parent-bot".into(),
+            },
+        )
+        .await;
+    move_task(&state, &child_id, TaskState::IdleUnconfirmed).await;
+    let settled_child = state.tasks.get_for_test(&child_id).await;
+    state.tasks.told_task(&settled_child).await;
+    let (_, err_idle, body_idle) = call(
+        &state,
+        &parent_token,
+        "tasks.complete",
+        json!({ "task_id": parent.0, "summary": "parent done" }),
+    )
+    .await;
+    assert_eq!(err_idle, None, "{body_idle}");
+    assert_eq!(
+        state.tasks.get_for_test(&parent).await.state,
+        TaskState::Done
+    );
+}

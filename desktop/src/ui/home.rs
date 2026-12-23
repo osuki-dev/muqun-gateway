@@ -1137,25 +1137,7 @@ fn quick_start(s: &UiState, k: &Kit, look: &Look, layer: &mut Vec<El>, size: [f3
                 .child(branch);
         }
     }
-    let guide_btn = Button::new(tr_ref(language, "Guide"))
-        .variant(ButtonVariant::GhostMuted)
-        .control_size(ControlSize::Small)
-        .help(tr(language, "Welcome & quick-start guide"))
-        .on_press(UiState::open_welcome_guide)
-        .build(k)
-        .key("home-guide-button")
-        .h(28.0)
-        .px(10.0)
-        .py(0.0)
-        .radius(k.radius.lg);
-    let context = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .flex_wrap()
-        .child(composer::context_capsule(k, look, context))
-        .child(el().grow(1.0))
-        .child(guide_btn);
+    let context = composer::context_capsule(k, look, context);
     composer::popup(s, k, layer, Slot::Start);
     if s.drop_hover {
         card = card.child(composer::drop_hint(k, look, language));

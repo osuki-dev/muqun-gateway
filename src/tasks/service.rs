@@ -200,8 +200,9 @@ struct Live {
     /// injecting the message into the Bot session a second time.
     send_receipts: VecDeque<SendReceiptEntry>,
     /// Number of `tasks.send(delivery: "queue")` messages accepted while a task
-    /// was actively running that have not yet started a follow-up turn.
-    queued_sends: HashMap<TaskId, u32>,
+    /// was actively running that have not yet started a follow-up turn, paired
+    /// with the timestamp (`ms`) when the earliest pending queued send arrived.
+    queued_sends: HashMap<TaskId, (u32, u64)>,
 }
 
 /// A running sweep of the attempts ledger ([`TaskService::sweep_turn`]).
@@ -465,6 +466,9 @@ pub(crate) enum TaskError {
     /// `tasks.complete` (done) on a task whose sub-tasks are not all over:
     /// a plain sentence naming them.
     ChildrenOpen(String),
+    /// `tasks.complete` (done) called while `tasks.send(delivery: "queue")`
+    /// follow-up messages are still waiting to start the session's next turn.
+    QueuedMessagesPending(u32),
     /// A completion summary that is empty (where one is required) or larger
     /// than [`MAX_SUMMARY_BYTES`].
     InvalidSummary,
@@ -489,6 +493,12 @@ impl std::fmt::Display for TaskError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ChildrenOpen(which) => write!(f, "{which}"),
+            Self::QueuedMessagesPending(count) => write!(
+                f,
+                "{count} queued follow-up message(s) from the caller are waiting for your next turn; \
+                 end this turn now without calling tasks.complete again so the queued message starts \
+                 automatically, then call tasks.complete after handling it."
+            ),
             Self::NotFound => write!(f, "task not found"),
             Self::NotYours => write!(f, "task belongs to someone else"),
             Self::UnknownMachine { wanted, .. } => write!(f, "unknown machine '{wanted}'"),
@@ -1689,8 +1699,13 @@ impl TaskService {
     }
 
     pub(crate) fn note_queued_send(&self, task_id: &TaskId) {
+        let at_ms = now_ms();
         if let Ok(mut live) = self.live.lock() {
-            *live.queued_sends.entry(task_id.clone()).or_insert(0) += 1;
+            let entry = live
+                .queued_sends
+                .entry(task_id.clone())
+                .or_insert((0, at_ms));
+            entry.0 += 1;
         }
     }
 
@@ -1857,7 +1872,7 @@ impl TaskService {
         self.live
             .lock()
             .ok()
-            .and_then(|live| live.queued_sends.get(task_id).copied())
+            .and_then(|live| live.queued_sends.get(task_id).map(|(n, _)| *n))
             .unwrap_or(0)
     }
 
@@ -1865,8 +1880,60 @@ impl TaskService {
         self.live
             .lock()
             .ok()
-            .and_then(|mut live| live.queued_sends.remove(task_id))
+            .and_then(|mut live| live.queued_sends.remove(task_id).map(|(n, _)| n))
             .unwrap_or(0)
+    }
+
+    /// Clear `queued_sends` once the adapter's inbox has drained and the queued
+    /// prompt has already entered the session's timeline as a follow-up user turn.
+    pub(crate) async fn refresh_queued_sends_before_complete(
+        &self,
+        state: &AppState,
+        task_id: &TaskId,
+    ) {
+        let Some((_, first_queued_ms)) = self
+            .live
+            .lock()
+            .ok()
+            .and_then(|live| live.queued_sends.get(task_id).copied())
+            .filter(|(n, _)| *n > 0)
+        else {
+            return;
+        };
+        let Ok(Some(task)) = self.store.get(task_id).await else {
+            return;
+        };
+        let TaskBinding::AgentSession { agent_id, asid } = &task.binding else {
+            return;
+        };
+        let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await else {
+            return;
+        };
+        if manager
+            .agent()
+            .get_inbox(asid)
+            .await
+            .is_ok_and(|items| !items.is_empty())
+        {
+            return;
+        }
+        let items = manager
+            .agent()
+            .get_timeline(asid, SUMMARY_ITEMS)
+            .await
+            .unwrap_or_default();
+        let started_follow_up = items.iter().any(|item| {
+            item.role == TimelineRole::User
+                && item.updated_ms >= first_queued_ms
+                && !matches!(
+                    &item.part,
+                    AgentPart::Text { text }
+                        if crate::agents::ports::agent::task_notice_body(text).is_some()
+                )
+        });
+        if started_follow_up {
+            self.take_queued_sends(task_id);
+        }
     }
 
     pub(crate) fn find_send_receipt(
@@ -4589,6 +4656,12 @@ impl TaskService {
             })
             .await?;
         }
+        if outcome == Outcome::Done {
+            let queued = self.pending_queued_sends(id);
+            if queued > 0 {
+                return Err(TaskError::QueuedMessagesPending(queued));
+            }
+        }
         self.finish(id, to).await
     }
 
@@ -4601,28 +4674,32 @@ impl TaskService {
             limit: 20,
             ..Default::default()
         };
-        let open: Vec<String> = self
-            .store
-            .list(filter)
-            .await
-            .ok()?
-            .into_iter()
-            .filter(|task| task.id != *id)
-            .map(|child| {
-                let who = match &child.binding {
-                    TaskBinding::Peer { peer_name, .. } => peer_name.clone(),
-                    _ => String::from("A sub-task"),
-                };
-                let title = self.title_of(&child).unwrap_or_else(|| {
-                    marker::title(
-                        child.label.as_deref(),
-                        child.session_title.as_deref(),
-                        &child.goal,
-                    )
-                });
-                format!("{who} is still on '{title}'")
-            })
-            .collect();
+        let candidates = self.store.list(filter).await.ok()?;
+        let mut open = Vec::new();
+        for child in candidates {
+            if child.id == *id {
+                continue;
+            }
+            if child.state == TaskState::IdleUnconfirmed
+                && matches!(child.binding, TaskBinding::AgentSession { .. })
+                && self.pending_queued_sends(&child.id) == 0
+                && self.is_told(&child).await
+            {
+                continue;
+            }
+            let who = match &child.binding {
+                TaskBinding::Peer { peer_name, .. } => peer_name.clone(),
+                _ => String::from("A sub-task"),
+            };
+            let title = self.title_of(&child).unwrap_or_else(|| {
+                marker::title(
+                    child.label.as_deref(),
+                    child.session_title.as_deref(),
+                    &child.goal,
+                )
+            });
+            open.push(format!("{who} is still on '{title}'"));
+        }
         (!open.is_empty()).then(|| {
             let it = if open.len() == 1 { "it" } else { "them" };
             format!("{}; wait for {it} or cancel {it}.", open.join("; "))

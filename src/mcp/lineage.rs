@@ -441,13 +441,50 @@ pub(crate) async fn own_task(
 /// The open tasks `binding` could be calling from (see the module docs).
 async fn fitting(state: &AppState, binding: &TokenBinding, call: &Call<'_>) -> Vec<Task> {
     if let TokenBinding::Task { .. } | TokenBinding::Run { .. } = binding {
-        return super::run_tokens::bound_task(state, binding)
+        if call.tool == "tasks.complete"
+            && matches!(binding, TokenBinding::Run { role, .. } if role == "lead")
+        {
+            // A Shepherd Lead finishes by replying in chat so the Verification &
+            // Review gates run; rejecting `tasks.complete` here also ensures a
+            // native subagent sharing the Lead's Run token can never prematurely
+            // mark the Lead task finished.
+            return Vec::new();
+        }
+        let Some(task) = super::run_tokens::bound_task(state, binding)
             .await
             .ok()
             .flatten()
             .filter(|task| OPEN_STATES.contains(&task.state))
-            .into_iter()
-            .collect();
+        else {
+            return Vec::new();
+        };
+        if call.tool == "tasks.complete" {
+            if let (TokenBinding::Run { agent_id, .. }, TaskBinding::AgentSession { asid, .. }) =
+                (binding, &task.binding)
+            {
+                if let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await {
+                    let items = session_items(&manager, asid).await;
+                    let has_running_subagent = items.iter().any(|item| {
+                        matches!(
+                            &item.part,
+                            AgentPart::Tool(part)
+                                if part.state == ToolCallStatus::Running
+                                    && matches!(
+                                        part.name.as_str(),
+                                        "Agent"
+                                            | "Task"
+                                            | "dispatch_agent"
+                                            | "invoke_subagent"
+                                    )
+                        )
+                    });
+                    if has_running_subagent && !items.iter().any(|item| runs(item, call)) {
+                        return Vec::new();
+                    }
+                }
+            }
+        }
+        return vec![task];
     }
     let filter = match binding {
         TokenBinding::Pane {

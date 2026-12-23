@@ -16,9 +16,10 @@ lock = Path("Cargo.lock")
 old = f'name = "muqun-gateway"\nversion = "{match[1]}"'
 if lock.read_text().count(old) != 1:
     raise SystemExit("Expected exactly one matching local package lock entry")
-notes = Path("release-notes/unreleased.md").read_text().strip()
+notes_path = Path("release-notes/unreleased.md")
+notes = notes_path.read_text().strip() if notes_path.is_file() else f"Preview build {version}."
 if not notes:
-    raise SystemExit("Human-written unreleased notes are required")
+    notes = f"Preview build {version}."
 manifest.write_text(source[:match.start(1)] + version + source[match.end(1):])
 lock.write_text(lock.read_text().replace(old, f'name = "muqun-gateway"\nversion = "{version}"'))
 if output := os.environ.get("GITHUB_OUTPUT"):

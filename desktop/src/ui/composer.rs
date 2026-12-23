@@ -4491,9 +4491,25 @@ pub fn editor_sized(
                 return true;
             }
             if slot == Slot::Start {
-                if ev.key == rune::Key::Escape && s.error.is_some() {
-                    s.error = None;
-                    return true;
+                if ev.key == rune::Key::Escape
+                    && !(ev.mods.ctrl
+                        || ev.mods.alt
+                        || ev.mods.shift
+                        || ev.mods.cmd
+                        || ev.mods.logo)
+                {
+                    if s.composer_history_open {
+                        s.composer_history_open = false;
+                        return true;
+                    }
+                    let leaving_page =
+                        super::keymap::esc_step(s) == Some(super::keymap::EscStep::Page);
+                    if super::keymap::escape(s) {
+                        if leaving_page {
+                            s.start_draft.focused = false;
+                        }
+                        return true;
+                    }
                 }
                 return newline_key(s, slot, ev) || super::keymap::field_key(s, ev, tx, false);
             }

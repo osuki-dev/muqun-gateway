@@ -203,8 +203,10 @@ jobs:
           python3 - <<'PY'
           import os
           from pathlib import Path
-          notes = Path('release-notes/unreleased.md').read_text().strip()
-          assert notes
+          notes_path = Path('release-notes/unreleased.md')
+          notes = notes_path.read_text().strip() if notes_path.is_file() else ''
+          if not notes:
+              notes = 'Muqun Gateway preview build.'
           Path('preview-notes.md').write_text(notes + '\n\nPreview build from source commit ' + os.environ['SOURCE_SHA'] + '. CI stamps Cargo.toml and Cargo.lock to version ' + os.environ['PREVIEW_VERSION'] + '; the tag preserves the reviewed source tree.\n')
           PY
           tag="v$PREVIEW_VERSION"

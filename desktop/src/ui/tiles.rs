@@ -4378,10 +4378,11 @@ mod tests {
             .collect();
         cols.sort_by(|a, b| a.rect[0].total_cmp(&b.rect[0]));
         assert!(cols.len() >= 2, "both tiles should render tl-column rows");
+        let expected_col_w = 1222.0 - crate::config::Appearance::DEFAULT_SPLIT_GAP * 0.5;
         for col_node in &cols {
             assert!(
-                (col_node.rect[2] - 1218.0).abs() < 1.0,
-                "multi-tile tl-column should expand to 100% tile width minus 2*24px padding (1218.0), got {:?}",
+                (col_node.rect[2] - expected_col_w).abs() < 1.0,
+                "multi-tile tl-column should expand to 100% tile width minus 2*24px padding ({expected_col_w}), got {:?}",
                 col_node.rect
             );
         }

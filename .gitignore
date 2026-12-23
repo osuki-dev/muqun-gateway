@@ -31,3 +31,7 @@ id_ed25519
 
 # Local documentation and design drafts, kept out of the repository
 /docs/
+
+# Local-only unreleased draft notes (stable releases commit vX.Y.Z.md / desktop-vX.Y.Z.md)
+/release-notes/unreleased.md
+/release-notes/desktop-unreleased.md

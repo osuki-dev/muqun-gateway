@@ -107,8 +107,10 @@ jobs:
           python3 - <<'PY'
           import os
           from pathlib import Path
-          notes = Path('release-notes/desktop-unreleased.md').read_text().strip()
-          assert notes
+          notes_path = Path('release-notes/desktop-unreleased.md')
+          notes = notes_path.read_text().strip() if notes_path.is_file() else ''
+          if not notes:
+              notes = 'Muqun Desktop preview build.'
           Path('desktop-preview-notes.md').write_text(notes + '\n\nSource: ' + os.environ['SOURCE_SHA'] + '\nDesktop version: ' + os.environ['VERSION'] + '\n')
           PY
           gh release create "$tag" artifacts/* --target "$SOURCE_SHA" --title "Muqun Desktop $VERSION" --notes-file desktop-preview-notes.md --prerelease --latest=false

@@ -22,8 +22,9 @@ old = f'name = "muqun-desktop"\nversion = "{match[1]}"'
 contents = lock.read_text()
 if contents.count(old) != 1:
     raise SystemExit('Expected exactly one Desktop lock entry')
-if not Path('release-notes/desktop-unreleased.md').read_text().strip():
-    raise SystemExit('Desktop release notes required')
+notes_path = Path('release-notes/desktop-unreleased.md')
+if notes_path.is_file() and not notes_path.read_text().strip():
+    pass
 manifest.write_text(source[:match.start(1)] + version + source[match.end(1):])
 lock.write_text(contents.replace(old, f'name = "muqun-desktop"\nversion = "{version}"'))
 if output := os.environ.get('GITHUB_OUTPUT'):
