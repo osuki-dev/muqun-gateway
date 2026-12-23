@@ -955,6 +955,57 @@ impl OneShotState {
     }
 }
 
+/// Decomposes a potentially non-uniform four-corner element (`[tl, tr, br, bl]`
+/// in device pixels) into 1..=4 [`Shape`] + [`FxSlot`] slices sharing the exact
+/// same full `(x, y, w, h)` element coordinate frame so fill/border UVs meet
+/// with zero seam while each corner uses its own exact radius.
+fn corner_shape_slices(
+    rect_px: [f32; 4],
+    radii_px: [f32; 4],
+    clip: [f32; 4],
+    fade: [u32; 4],
+    scale: f32,
+) -> ([(Shape, FxSlot); 4], usize) {
+    let [x, y, w, h] = rect_px.map(|v| v / scale);
+    let [tl, tr, br, bl] = radii_px.map(|v| v.abs() / scale);
+    let base = (
+        Shape::rounded(x, y, w, h, tl),
+        FxSlot::default().scale(scale).clip(clip, fade),
+    );
+    let mut out = [base; 4];
+    if (tl - tr).abs() < 0.01 && (tl - br).abs() < 0.01 && (tl - bl).abs() < 0.01 {
+        return (out, 1);
+    }
+
+    let mut len = 0usize;
+    let slice_fade = [fade[0], fade[1], fade[2], 0];
+    let mut push = |r_pt: f32, sub: [f32; 4]| {
+        if sub[2] > sub[0] && sub[3] > sub[1] {
+            out[len] = (
+                Shape::rounded(x, y, w, h, r_pt),
+                FxSlot::default().scale(scale).clip(sub, slice_fade),
+            );
+            len += 1;
+        }
+    };
+
+    let mx = rect_px[0] + rect_px[2] * 0.5;
+    let my = rect_px[1] + rect_px[3] * 0.5;
+    if (tl - bl).abs() < 0.01 && (tr - br).abs() < 0.01 {
+        push(tl, [clip[0], clip[1], clip[2].min(mx), clip[3]]);
+        push(tr, [clip[0].max(mx), clip[1], clip[2], clip[3]]);
+    } else if (tl - tr).abs() < 0.01 && (bl - br).abs() < 0.01 {
+        push(tl, [clip[0], clip[1], clip[2], clip[3].min(my)]);
+        push(bl, [clip[0], clip[1].max(my), clip[2], clip[3]]);
+    } else {
+        push(tl, [clip[0], clip[1], clip[2].min(mx), clip[3].min(my)]);
+        push(tr, [clip[0].max(mx), clip[1], clip[2], clip[3].min(my)]);
+        push(br, [clip[0].max(mx), clip[1].max(my), clip[2], clip[3]]);
+        push(bl, [clip[0], clip[1].max(my), clip[2].min(mx), clip[3]]);
+    }
+    (out, len)
+}
+
 /// The compositor: resources per GPU device, rebuilt when the device changes.
 #[derive(Default)]
 pub struct Fx {
@@ -1086,14 +1137,24 @@ impl Compositor<UiState> for Fx {
                     let layer_reduced =
                         reduced || (matches!(kind, FOCUS_AURA | TILE_AURA) && !rim_active);
                     let active_motion = !layer_reduced && rim_active && theme_effects_on;
-                    let Some(l) =
-                        static_layer(kind, border_override, i.uv, shape, t, active_motion, dark)
-                    else {
-                        continue;
-                    };
-                    at.push(n as u32);
-                    layers.push(l);
-                    slots.push(slot);
+                    let (slices, slice_len) =
+                        corner_shape_slices(i.rect, i.radii, i.clip, i.fade, k);
+                    for &(slice_shape, slice_slot) in &slices[..slice_len] {
+                        let Some(l) = static_layer(
+                            kind,
+                            border_override,
+                            i.uv,
+                            slice_shape,
+                            t,
+                            active_motion,
+                            dark,
+                        ) else {
+                            continue;
+                        };
+                        at.push(n as u32);
+                        layers.push(l);
+                        slots.push(slice_slot);
+                    }
                 }
             }
         }
@@ -1403,5 +1464,35 @@ mod tests {
         assert!(keys.iter().any(|k| k == "theme-reveal"));
         assert!(rt.marks.contains(&SEND_BURST));
         assert!(rt.marks.contains(&THEME_REVEAL));
+    }
+
+    #[test]
+    fn corner_shape_slices_preserves_uniform_and_asymmetric_tile_radii() {
+        let rect = [200.0, 40.0, 800.0, 600.0];
+        let clip = [200.0, 40.0, 1000.0, 640.0];
+        let fade = [0, 0, 0, 0x4140_0000];
+
+        // Uniform 12pt at 2x scale -> 1 slice with radius = 12pt and original rounded fade.
+        let (uniform, len) = corner_shape_slices(rect, [24.0; 4], clip, fade, 2.0);
+        assert_eq!(len, 1);
+        assert_eq!(
+            uniform[0].0,
+            Shape::rounded(100.0, 20.0, 400.0, 300.0, 12.0)
+        );
+
+        // Right docked split pane `[12pt, 0, 0, 12pt]` at 2x scale -> 2 left/right slices
+        // sharing the full `(100, 20, 400, 300)` shape rect with 12pt inner and 0pt outer radii.
+        let (lr, len) = corner_shape_slices(rect, [24.0, 0.0, 0.0, 24.0], clip, fade, 2.0);
+        assert_eq!(len, 2);
+        assert_eq!(lr[0].0, Shape::rounded(100.0, 20.0, 400.0, 300.0, 12.0));
+        assert_eq!(lr[1].0, Shape::rounded(100.0, 20.0, 400.0, 300.0, 0.0));
+
+        // Single asymmetric corner `[12pt, 0, 12pt, 12pt]` -> 4 quadrant slices.
+        let (quads, len) = corner_shape_slices(rect, [24.0, 0.0, 24.0, 24.0], clip, fade, 2.0);
+        assert_eq!(len, 4);
+        assert_eq!(quads[0].0.radius, 12.0);
+        assert_eq!(quads[1].0.radius, 0.0);
+        assert_eq!(quads[2].0.radius, 12.0);
+        assert_eq!(quads[3].0.radius, 12.0);
     }
 }

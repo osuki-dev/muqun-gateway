@@ -89,6 +89,7 @@ pub enum ThemeUpdate {
     Job { id: String, job: Job },
     Applied(AppliedTheme),
     SystemRefreshed(AppliedTheme),
+    SystemModeChanged(bool),
     Notice(Notice),
 }
 
@@ -588,11 +589,18 @@ impl Service {
                 // The write blocks on the disk: keep it off the async threads.
                 let config = config.clone();
                 let saved = tokio::task::spawn_blocking(move || {
+                    let saved_scheme = if id == super::omarchy::ID {
+                        Scheme::System
+                    } else {
+                        scheme
+                    };
                     let current = config.get();
-                    if current.appearance.theme_id != id || current.appearance.scheme != scheme {
+                    if current.appearance.theme_id != id
+                        || current.appearance.scheme != saved_scheme
+                    {
                         config.change_targets(crate::config::SaveTargets::USER_CONFIG, |c| {
                             c.appearance.theme_id = id;
-                            c.appearance.scheme = scheme;
+                            c.appearance.scheme = saved_scheme;
                         });
                         config.flush();
                     }

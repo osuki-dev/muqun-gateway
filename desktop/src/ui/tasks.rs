@@ -988,7 +988,7 @@ fn task_row(s: &UiState, k: &Kit, t: &TaskRow, selected: bool, cols: Cols, now: 
     if cols.agent {
         let mut cell = row().w(AGENT_W).gap(6.0).center_y();
         if let (None, Some(agent)) = (&t.machine, &t.agent_id) {
-            cell = cell.child(super::agents::mark(agent, 12.0, s.dark).a11y_hidden());
+            cell = cell.child(super::agents::mark(agent, 12.0, k.dark).a11y_hidden());
         }
         cell = cell.child(
             text(place(s, t))

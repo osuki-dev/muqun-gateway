@@ -635,6 +635,7 @@ pub struct UiState {
     pub user_config_broken: Option<String>,
     pub dark: bool,
     pub system_dark: std::cell::Cell<Option<bool>>,
+    pub omarchy_dark: std::cell::Cell<Option<bool>>,
     pub system_reduced_motion: std::cell::Cell<bool>,
     pub mode: Mode,
     pub settings_tab: SettingsTab,
@@ -1056,6 +1057,7 @@ impl UiState {
             computer_generations: HashMap::new(),
             dark,
             system_dark: Default::default(),
+            omarchy_dark: Default::default(),
             system_reduced_motion: Default::default(),
             mode: Mode::Home,
             settings_tab: SettingsTab::Agents,
@@ -1501,12 +1503,7 @@ impl UiState {
             let old_disabled = self.cfg.plugins_disabled.clone();
 
             self.cfg.apply_user_config(user_cfg);
-            if self.cfg.appearance.theme_id == crate::theme::omarchy::ID {
-                if let Some((_, scheme)) = crate::theme::apply::current_choice() {
-                    self.cfg.appearance.scheme = scheme;
-                }
-            }
-            self.dark = !matches!(self.cfg.appearance.scheme, Scheme::Light);
+            self.dark = self.effective_dark();
             keymap::sync_active_keymap(&self.cfg.keymap);
             self.sync_tool_grouping();
 
@@ -2777,8 +2774,8 @@ impl UiState {
     }
 
     pub fn set_scheme(&mut self, scheme: Scheme) {
-        self.dark = !matches!(scheme, Scheme::Light);
         self.edit(ConfigEdit::Scheme(scheme));
+        self.dark = self.effective_dark();
     }
 
     /// Waiting prompts across every session: (asid, permission or form count).
@@ -6674,21 +6671,26 @@ impl UiState {
                 }
             }
             ThemeUpdate::SystemRefreshed(applied) => {
-                if self.cfg.appearance.theme_id == crate::theme::omarchy::ID {
-                    let scheme = applied.scheme;
-                    if crate::theme::apply::activate(applied).is_ok() {
-                        self.cfg.appearance.scheme = scheme;
-                        self.dark = scheme == Scheme::Dark;
-                    }
+                self.omarchy_dark.set(Some(applied.scheme == Scheme::Dark));
+                if self.cfg.appearance.theme_id == crate::theme::omarchy::ID
+                    && crate::theme::apply::activate(applied).is_ok()
+                {
+                    self.dark = self.effective_dark();
                 }
+            }
+            ThemeUpdate::SystemModeChanged(dark) => {
+                self.omarchy_dark.set(Some(dark));
+                self.dark = self.effective_dark();
             }
             ThemeUpdate::Applied(applied) => {
                 let (id, scheme) = (applied.manifest.id.clone(), applied.scheme);
                 match crate::theme::apply::activate(applied) {
                     Ok(_) => {
                         self.cfg.appearance.theme_id = id.clone();
-                        self.cfg.appearance.scheme = scheme;
-                        self.dark = !matches!(scheme, Scheme::Light);
+                        if id != crate::theme::omarchy::ID {
+                            self.cfg.appearance.scheme = scheme;
+                        }
+                        self.dark = self.effective_dark();
                         self.status = format!("Theme: {id}");
                         self.arm_splash(splash::SplashKind::Theme);
                         fx::trigger_theme_reveal();
@@ -8325,7 +8327,12 @@ impl UiState {
     /// the scheme follows it (`Scheme::System`), else the configured one.
     /// `dark` alone is the configured preference, not the system appearance.
     pub fn effective_dark(&self) -> bool {
-        self.is_dark(self.system_dark.get().unwrap_or(self.dark))
+        let sys = self
+            .omarchy_dark
+            .get()
+            .or_else(|| self.system_dark.get())
+            .unwrap_or(self.dark);
+        self.is_dark(sys)
     }
 
     pub fn look(&self) -> Look {
@@ -8604,8 +8611,12 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     if FIRST_FRAME.swap(false, std::sync::atomic::Ordering::Relaxed) {
         tracing::debug!("build_ui");
     }
-    let system_dark = cx.system_dark();
-    s.system_dark.set(Some(system_dark));
+    let portal_dark = cx.system_dark();
+    if s.system_dark.get() != Some(portal_dark) {
+        s.system_dark.set(Some(portal_dark));
+        s.omarchy_dark.set(None);
+    }
+    let system_dark = s.omarchy_dark.get().unwrap_or(portal_dark);
     s.system_reduced_motion.set(cx.is_reduced_motion());
     let dark = s.is_dark(system_dark);
     let scheme = if dark {
@@ -9972,5 +9983,92 @@ mod tests {
         rt.frame(0.016);
         assert!(rt.state.toasts.is_empty());
         assert!(rt.stats.commits > commits_after_settle);
+    }
+
+    #[test]
+    fn custom_theme_preserves_system_scheme_after_omarchy_light_and_follows_dark_transition() {
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.splash = None;
+        s.cfg.appearance.scheme = Scheme::System;
+
+        let manifest: Arc<crate::theme::pack::Manifest> = Arc::new(
+            serde_json::from_str(crate::theme::COVER_COURIER_JSON).expect("cover-courier manifest"),
+        );
+
+        // 1. User is on `system-omarchy` during daytime Light mode (`applied.scheme == Light`).
+        let mut omarchy_manifest = (*manifest).clone();
+        omarchy_manifest.id = crate::theme::omarchy::ID.to_string();
+        s.on_theme(ThemeUpdate::Applied(crate::theme::apply::AppliedTheme {
+            manifest: Arc::new(omarchy_manifest),
+            scheme: Scheme::Light,
+            images: Default::default(),
+            sizes: Default::default(),
+            glyphs: Default::default(),
+            requested: std::time::Instant::now(),
+        }));
+        assert_eq!(
+            s.cfg.appearance.scheme,
+            Scheme::System,
+            "applying system-omarchy in Light mode must never overwrite Scheme::System"
+        );
+        assert!(!s.is_dark(false));
+
+        // 2. User switches to a custom theme (`orbital-console`) while system is still Light.
+        let mut custom_manifest = (*manifest).clone();
+        custom_manifest.id = "orbital-console".to_string();
+        let requested_scheme = s.cfg.appearance.scheme;
+        assert_eq!(requested_scheme, Scheme::System);
+        s.on_theme(ThemeUpdate::Applied(crate::theme::apply::AppliedTheme {
+            manifest: Arc::new(custom_manifest),
+            scheme: requested_scheme,
+            images: Default::default(),
+            sizes: Default::default(),
+            glyphs: Default::default(),
+            requested: std::time::Instant::now(),
+        }));
+        assert_eq!(s.cfg.appearance.theme_id, "orbital-console");
+        assert_eq!(s.cfg.appearance.scheme, Scheme::System);
+
+        // 3. System starts in Light mode (`Env::new(false, 1.0)`), then transitions to Dark mode.
+        let mut rt = rune::Runtime::new(s, view, (900.0, 600.0), rune::Env::new(false, 1.0));
+        rt.frame(0.016);
+        assert!(
+            !rt.state.effective_dark(),
+            "custom theme must render Light when OS is Light"
+        );
+
+        // Live Omarchy palette mode change flips Desktop to Dark even before portal event arrives,
+        // and flips back to Light when Omarchy changes back.
+        rt.state.on_theme(ThemeUpdate::SystemModeChanged(true));
+        rt.invalidate();
+        rt.frame(0.016);
+        assert!(
+            rt.state.effective_dark(),
+            "Omarchy SystemModeChanged(true) must flip custom theme to Dark"
+        );
+        rt.state.on_theme(ThemeUpdate::SystemModeChanged(false));
+        rt.invalidate();
+        rt.frame(0.016);
+        assert!(
+            !rt.state.effective_dark(),
+            "Omarchy SystemModeChanged(false) must flip custom theme back to Light"
+        );
+
+        // Portal/OS live dark-mode transition (`set_system_dark`) also drives custom theme cleanly
+        // and clears any earlier Omarchy override when the portal reports a fresh change.
+        rt.state.on_theme(ThemeUpdate::SystemModeChanged(false));
+        rt.set_system_dark(true);
+        rt.frame(0.016);
+        assert!(
+            rt.state.effective_dark(),
+            "OS portal transition to Dark must flip custom theme to Dark without clicking System"
+        );
+        rt.set_system_dark(false);
+        rt.frame(0.016);
+        assert!(
+            !rt.state.effective_dark(),
+            "OS portal transition back to Light must flip custom theme to Light"
+        );
     }
 }

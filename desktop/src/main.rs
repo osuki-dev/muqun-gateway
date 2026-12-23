@@ -123,17 +123,11 @@ fn main() -> anyhow::Result<()> {
     }
     let _ = theme::install(&config_dir, &state_dir, &config.appearance);
 
-    let mut ui_config = config.clone();
-    if config.appearance.theme_id == theme::omarchy::ID {
-        if let Some((_, scheme)) = theme::apply::current_choice() {
-            ui_config.appearance.scheme = scheme;
-        }
-    }
     ui::seed_config_status(
         store.user_config_path().to_path_buf(),
         store.user_config_broken(),
     );
-    ui::seed_config(ui_config);
+    ui::seed_config(config.clone());
     let geometry = config.window.clamped();
 
     rune::set_app_id(branding::APP_ID);

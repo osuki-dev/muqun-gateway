@@ -595,8 +595,8 @@ pub fn composer_card_sized(
         .motion(look.focus_fade());
     let gpu_aura = active && look.effects && super::fx::fx_enabled();
     let card = look.glow(card, c0, if active && !gpu_aura { 0.28 } else { 0.0 });
-    if gpu_aura && busy && look.motion {
-        card.child(
+    if gpu_aura {
+        let aura = if busy && look.motion {
             el().key("composer-energy")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .radius(radius)
@@ -604,10 +604,8 @@ pub fn composer_card_sized(
                 .effect_bleed(28.0)
                 .effect_data(super::fx::data(c0, 1.0))
                 .inert()
-                .a11y_hidden(),
-        )
-    } else if gpu_aura {
-        card.child(
+                .a11y_hidden()
+        } else {
             el().key("composer-focus-aura")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .radius(radius)
@@ -615,8 +613,14 @@ pub fn composer_card_sized(
                 .effect_bleed(26.0)
                 .effect_data(super::fx::data(c0, 1.0))
                 .inert()
-                .a11y_hidden(),
-        )
+                .a11y_hidden()
+        };
+        // Keep the shader rim and its outer glow outside `card`'s rounded content
+        // clip so bleed and rounded border arcs are never shaved off by `panel`.
+        el().w_full()
+            .radius(radius)
+            .child(card.w_full())
+            .child(aura)
     } else {
         card
     }
@@ -2930,7 +2934,7 @@ fn agent_quota_indicator(s: &UiState, k: &Kit, agent_id: &str) -> Option<El> {
         } else if clamped <= 25.0 {
             k.c.warning.fg
         } else {
-            super::agents::color(agent_id, s.dark)
+            super::agents::color(agent_id, k.dark)
         };
         let bar_w = 56.0_f32;
         let inner_w = if clamped <= 0.0 {
@@ -2942,7 +2946,7 @@ fn agent_quota_indicator(s: &UiState, k: &Kit, agent_id: &str) -> Option<El> {
             .w(bar_w)
             .h(5.0)
             .radius(2.5)
-            .fill(k.c.text_base.alpha(if s.dark { 0.14 } else { 0.10 }));
+            .fill(k.c.text_base.alpha(if k.dark { 0.14 } else { 0.10 }));
         if inner_w > 0.0 {
             track = track.child(el().w(inner_w).h(5.0).radius(2.5).fill(fill_color));
         }
@@ -3103,7 +3107,7 @@ fn mount_popup(
                         .center()
                         .radius(k.radius.sm)
                         .fill(if selected {
-                            k.c.bg_accent.alpha(if s.dark { 0.22 } else { 0.14 })
+                            k.c.bg_accent.alpha(if k.dark { 0.22 } else { 0.14 })
                         } else {
                             k.c.text_base.alpha(0.07)
                         })
@@ -3122,7 +3126,7 @@ fn mount_popup(
                     s.popup_active = None;
                 });
             if selected {
-                pill = pill.fill(k.c.bg_accent.alpha(if s.dark { 0.18 } else { 0.11 }));
+                pill = pill.fill(k.c.bg_accent.alpha(if k.dark { 0.18 } else { 0.11 }));
             } else {
                 pill = pill.hover(k.c.hover);
             }
@@ -3405,7 +3409,7 @@ fn mount_popup(
         let lead_icon = if let Some(agent_id) = id.strip_prefix("a:") {
             el().size(16.0, 16.0)
                 .center()
-                .child(super::agents::mark(agent_id, 15.0, s.dark))
+                .child(super::agents::mark(agent_id, 15.0, k.dark))
                 .a11y_hidden()
         } else if let Some(bot_id) = id.strip_prefix("b:") {
             let agent = mention_bots(s, slot)
@@ -3415,7 +3419,7 @@ fn mount_popup(
                 .unwrap_or_else(|| "agent".into());
             el().size(16.0, 16.0)
                 .center()
-                .child(super::agents::mark(&agent, 15.0, s.dark))
+                .child(super::agents::mark(&agent, 15.0, k.dark))
                 .a11y_hidden()
         } else if let Some(rest) = id.strip_prefix("ss:") {
             let (asid, _) = rest.split_once('|').unwrap_or((rest, ""));
@@ -3425,7 +3429,7 @@ fn mount_popup(
                 .unwrap_or("agent");
             el().size(16.0, 16.0)
                 .center()
-                .child(super::agents::mark(session_agent, 15.0, s.dark))
+                .child(super::agents::mark(session_agent, 15.0, k.dark))
                 .a11y_hidden()
         } else {
             let glyph = if id.starts_with("c:") {

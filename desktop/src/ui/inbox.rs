@@ -498,13 +498,13 @@ fn group_head(s: &UiState, k: &Kit, item: &Item<'_>, first: bool) -> El {
     let (mark, title) = match (info, &item.what) {
         (_, What::Remote(p)) => (None, s.computer_name(&p.computer)),
         (Some(info), _) => (
-            Some(super::agents::mark(&info.agent_id, 12.0, s.dark).a11y_hidden()),
+            Some(super::agents::mark(&info.agent_id, 12.0, k.dark).a11y_hidden()),
             title_of(info),
         ),
         (None, What::Task(t)) => (
             t.agent_id
                 .as_deref()
-                .map(|a| super::agents::mark(a, 12.0, s.dark).a11y_hidden()),
+                .map(|a| super::agents::mark(a, 12.0, k.dark).a11y_hidden()),
             t.machine.clone().map_or_else(
                 || tr(language, "Tasks"),
                 |m| format!("{}: {m}", tr(language, "Tasks on")),
@@ -794,7 +794,7 @@ fn session_line(s: &UiState, k: &Kit, info: &muqun_gateway::agents::AgentSession
         .w_full()
         .gap(10.0)
         .center_y()
-        .child(super::agents::mark(&info.agent_id, 16.0, s.dark).a11y_hidden())
+        .child(super::agents::mark(&info.agent_id, 16.0, k.dark).a11y_hidden())
         .child(
             text(title.clone())
                 .font(k.ty.ui)

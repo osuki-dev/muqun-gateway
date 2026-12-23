@@ -399,7 +399,7 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
                     s.agent_name(&info.agent_id)
                 };
                 head = head
-                    .child(super::agents::mark(&info.agent_id, 14.0, s.dark).a11y_hidden())
+                    .child(super::agents::mark(&info.agent_id, 14.0, k.dark).a11y_hidden())
                     .child(
                         text(title_of(info))
                             .key("tile-title")
@@ -1613,6 +1613,7 @@ fn tile(
             }
         });
     body = look.panel(k, body, radius);
+    let mut tile_radii = [radius; 4];
     let mut outline = None;
     if !floating {
         let (radii, sides) = super::shell::docked_panel_corners_with_outer(
@@ -1623,6 +1624,7 @@ fn tile(
         );
         let sides = super::shell::trim_outer_borders(sides, place.inner_edges, look.solid_panels());
         if split_gap > 1.0 {
+            tile_radii = radii;
             body = body.corners(radii).clip_corners(radii);
             if sides.iter().any(|&w| w > 0.0) {
                 // Keep decorative borders outside the content clip. Rune clips
@@ -1635,6 +1637,7 @@ fn tile(
                 );
             }
         } else if radii.iter().any(|&c| c > 0.0) {
+            tile_radii = radii;
             body = body.corners(radii).clip_corners(radii);
         } else {
             body = body.clip_soft(0.0);
@@ -1802,7 +1805,7 @@ fn tile(
         body = body.child(
             el().key("tile-focus-aura")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .radius(radius)
+                .corners(tile_radii)
                 .effect(super::fx::TILE_AURA)
                 .effect_bleed(22.0)
                 .effect_data(super::fx::data(c0, 1.0))
@@ -4742,5 +4745,73 @@ mod tests {
             "zoomed single tile must restore 32pt footer, got {:?}",
             zoomed_footer
         );
+    }
+
+    #[test]
+    fn docked_split_tile_focus_aura_inherits_rounded_panel_corners() {
+        use rune::{Env, Runtime};
+
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        crate::ui::test_state::split(&mut s);
+        s.splash = None;
+        s.cfg.appearance.theme_effects = true;
+        s.cfg.appearance.border_fx = Some("halftone".into());
+        s.cfg.appearance.split_gap = Some(2.0);
+        s.focus_tile(0);
+        s.draft.focused = true;
+
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.track_marks = true;
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        if crate::ui::fx::fx_enabled() {
+            // Left docked split tile borders both the sidebar gap and the split gap,
+            // so all four corners of `TILE_AURA` must carry the panel's rounded radius
+            // instead of `0.0` (which previously clipped off the corner arcs).
+            let tile_aura_inst = rt
+                .marks
+                .iter()
+                .enumerate()
+                .find(|(_, &m)| m == crate::ui::fx::TILE_AURA)
+                .and_then(|(idx, _)| rt.instances.get(idx))
+                .expect("focused split pane must emit TILE_AURA");
+            assert!(
+                tile_aura_inst.radii.iter().all(|&r| r.abs() >= 10.0),
+                "left docked split tile focus aura must match rounded panel corners, got {:?}",
+                tile_aura_inst.radii
+            );
+
+            // Composer focus aura must sit outside `composer-card`'s own rounded clip
+            // so outer shader bleed and corner arcs are not clipped to `card.rect`.
+            let card_rect = rt
+                .elements()
+                .into_iter()
+                .find(|e| {
+                    e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("composer-card-"))
+                })
+                .expect("focused split composer card")
+                .rect;
+            let focus_aura_inst = rt
+                .marks
+                .iter()
+                .enumerate()
+                .find(|(_, &m)| {
+                    matches!(m, crate::ui::fx::FOCUS_AURA | crate::ui::fx::COMPOSER_RIM)
+                })
+                .and_then(|(idx, _)| rt.instances.get(idx))
+                .expect("focused composer must emit FOCUS_AURA or COMPOSER_RIM");
+            assert!(
+                focus_aura_inst.clip[0] < card_rect[0]
+                    || focus_aura_inst.clip[2] > card_rect[0] + card_rect[2],
+                "composer shader rim must not be clipped to composer-card's inner rect: clip={:?}, card_rect={:?}",
+                focus_aura_inst.clip,
+                card_rect
+            );
+        }
     }
 }

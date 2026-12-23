@@ -265,7 +265,6 @@ fn library_tile(s: &UiState, k: &Kit, entry: &ThemeEntry, w: f32) -> El {
     let current = entry.id == s.cfg.appearance.theme_id;
     let mut about = vec![format!("v{}", entry.version)];
     about.extend(entry.author.clone());
-    let scheme = s.cfg.appearance.scheme;
     let (apply_id, remove_id) = (entry.id.clone(), entry.id.clone());
     let remove = entry.origin.removable().then(|| {
         IconButton::new(&crate::ui::icons::DELETE)
@@ -283,6 +282,7 @@ fn library_tile(s: &UiState, k: &Kit, entry: &ThemeEntry, w: f32) -> El {
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
             .on_press(move |s: &mut UiState| {
+                let scheme = s.cfg.appearance.scheme;
                 s.edit(ConfigEdit::ComputerTheme {
                     computer: "local".into(),
                     theme_id: btn_apply_id.clone(),
@@ -319,6 +319,7 @@ fn library_tile(s: &UiState, k: &Kit, entry: &ThemeEntry, w: f32) -> El {
             current,
             apply: (!current).then(|| {
                 Box::new(move |s: &mut UiState| {
+                    let scheme = s.cfg.appearance.scheme;
                     s.edit(ConfigEdit::ComputerTheme {
                         computer: "local".into(),
                         theme_id: apply_id.clone(),
@@ -361,7 +362,6 @@ fn gallery_tile(s: &UiState, k: &Kit, entry: &IndexEntry, w: f32) -> El {
     about.extend(entry.author.clone());
     about.push(format!("{} KB", entry.bytes / 1024));
     let id = entry.id.clone();
-    let scheme = s.cfg.appearance.scheme;
 
     let trailing = if running {
         Some(
@@ -406,6 +406,7 @@ fn gallery_tile(s: &UiState, k: &Kit, entry: &IndexEntry, w: f32) -> El {
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut UiState| {
+                            let scheme = s.cfg.appearance.scheme;
                             s.edit(ConfigEdit::ComputerTheme {
                                 computer: "local".into(),
                                 theme_id: apply_id.clone(),
@@ -440,6 +441,7 @@ fn gallery_tile(s: &UiState, k: &Kit, entry: &IndexEntry, w: f32) -> El {
     let apply: Option<Apply> = (installed && !current).then(|| {
         let apply_id = entry.id.clone();
         Box::new(move |s: &mut UiState| {
+            let scheme = s.cfg.appearance.scheme;
             s.edit(ConfigEdit::ComputerTheme {
                 computer: "local".into(),
                 theme_id: apply_id.clone(),

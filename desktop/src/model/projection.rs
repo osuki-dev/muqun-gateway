@@ -255,15 +255,13 @@ impl ConfigStore {
         self.state.lock().unwrap().config.clone()
     }
 
-    /// Read the active theme id without cloning drafts or full configuration.
-    pub fn theme_id(&self) -> String {
-        self.state
-            .lock()
-            .unwrap()
-            .config
-            .appearance
-            .theme_id
-            .clone()
+    /// Read the active theme id and colour scheme without cloning drafts or full configuration.
+    pub fn theme_choice(&self) -> (String, crate::config::Scheme) {
+        let guard = self.state.lock().unwrap();
+        (
+            guard.config.appearance.theme_id.clone(),
+            guard.config.appearance.scheme,
+        )
     }
 
     /// Background connection maintenance does not need to clone drafts or UI state.
