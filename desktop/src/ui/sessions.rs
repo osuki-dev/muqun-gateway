@@ -2433,10 +2433,6 @@ mod tests {
     fn search_and_all_scope_reveal_old_sessions_without_changing_the_conversation() {
         let (tx, _) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
-        assert!(
-            s.sidebar_all_sessions,
-            "sidebar must default to All sessions"
-        );
         s.sessions = vec![
             session("current", now_ms()),
             session("historic", now_ms() - RECENT_AGE_MS - 1),

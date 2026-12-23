@@ -172,13 +172,6 @@ fn listing_excludes_other_antigravity_apps_and_missing_step_files() {
     let listed = store::list_at(&cli_root, None, &stop).unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0]["sessionId"], "cli-live");
-
-    assert_eq!(
-        super::driver::safe_error_message(
-            &json!({"code": -32002, "message": "Resource not found"})
-        ),
-        Some(super::driver::CONVERSATION_UNAVAILABLE),
-    );
 }
 
 /// A length-delimited protobuf field; keys and lengths here fit two bytes.

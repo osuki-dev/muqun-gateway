@@ -735,7 +735,7 @@ struct Session {
     /// Serializes queueing against a turn's end and a queued delivery, so
     /// a prompt is either queued behind a running turn or sent now.
     turn_gate: Arc<Mutex<()>>,
-    evict_now: tokio::sync::Notify,
+    evict_tx: mpsc::Sender<tokio::sync::oneshot::Sender<bool>>,
 }
 
 impl Session {
@@ -785,6 +785,7 @@ struct ListenerContext {
     idle_timeout_secs: Arc<AtomicU64>,
     binary: String,
     inspection: Arc<Mutex<()>>,
+    evict_rx: mpsc::Receiver<tokio::sync::oneshot::Sender<bool>>,
 }
 
 struct Admission<'a> {
@@ -3290,9 +3291,18 @@ impl<P: AcpProvider> AcpDriver<P> {
             if self.sessions.lock().unwrap().len() < MAX_CONNECTIONS {
                 break;
             }
-            let done = candidate.finished.clone();
-            candidate.evict_now.notify_one();
-            let _ = tokio::time::timeout(RETIREMENT_TIMEOUT, done.cancelled()).await;
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            if candidate.evict_tx.try_send(ack_tx).is_ok() {
+                // `ack_rx` resolves immediately (`Ok(false)`) when `retire_idle`
+                // declines this candidate, avoiding a 15s timeout stall per session.
+                if matches!(
+                    tokio::time::timeout(RETIREMENT_TIMEOUT, ack_rx).await,
+                    Ok(Ok(true))
+                ) && self.sessions.lock().unwrap().len() < MAX_CONNECTIONS
+                {
+                    break;
+                }
+            }
         }
     }
 
@@ -3576,6 +3586,7 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
         state.last_activity = tokio::time::Instant::now();
         let account = P::signed_in_account(&self.stop).await.ok().flatten();
+        let (evict_tx, evict_rx) = mpsc::channel(1);
         let session = Arc::new(Session {
             client,
             mcp_servers: StdMutex::new(servers),
@@ -3607,7 +3618,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             usage_refresh: AtomicBool::new(false),
             inbox: self.inbox.clone(),
             turn_gate: Arc::new(Mutex::new(())),
-            evict_now: tokio::sync::Notify::new(),
+            evict_tx,
         });
         self.sessions
             .lock()
@@ -3629,6 +3640,7 @@ impl<P: AcpProvider> AcpDriver<P> {
                 idle_timeout_secs: self.idle_timeout_secs.clone(),
                 binary: self.binary.clone(),
                 inspection: self.inspection.clone(),
+                evict_rx,
             },
             events,
             completed,
@@ -5314,22 +5326,19 @@ impl<P: AcpProvider> AcpDriver<P> {
         if snapshot.last_user.as_deref() != projection.latest_text(TimelineRole::User) {
             return false;
         }
+        let (turn_assistant_text, turn_had_assistant) = projection.latest_turn_assistant();
         match snapshot.last_assistant.as_deref() {
-            Some(text) if !text.is_empty() => {
-                Some(text) == projection.latest_text(TimelineRole::Assistant)
-            }
+            Some(text) if !text.is_empty() => Some(text) == turn_assistant_text,
             // Tool-only subagent turns (for example finishing via MCP `tasks.complete`
-            // without emitting trailing prose) record `Some("")` once assistant
-            // records land on disk while projection holds assistant tool/thought rows.
-            Some("") => {
-                !snapshot.is_empty()
-                    && projection.latest_text(TimelineRole::Assistant).is_none()
-                    && projection.has_assistant_activity()
-            }
+            // without emitting trailing prose) record `Some("")` for the final turn
+            // once assistant records land on disk while projection holds assistant
+            // tool/thought rows strictly after the final user prompt.
+            Some("") => !snapshot.is_empty() && turn_assistant_text.is_none() && turn_had_assistant,
             _ => false,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn retire_idle(
         session: &Session,
         context: &ListenerContext,
@@ -5546,7 +5555,7 @@ impl<P: AcpProvider> AcpDriver<P> {
 
     fn listen(
         session: Arc<Session>,
-        context: ListenerContext,
+        mut context: ListenerContext,
         mut events: broadcast::Receiver<AcpEvent>,
         mut completed: mpsc::UnboundedReceiver<Result<Value, super::client::Rejected>>,
         mirror: Arc<MemoryMirror>,
@@ -5554,6 +5563,7 @@ impl<P: AcpProvider> AcpDriver<P> {
         stop: CancellationToken,
     ) {
         tokio::spawn(async move {
+            let mut pending_evict_ack: Option<tokio::sync::oneshot::Sender<bool>> = None;
             let mut tick = tokio::time::interval(Duration::from_secs(30));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // Subagents spend while the main agent reports nothing (a turn
@@ -5707,10 +5717,17 @@ impl<P: AcpProvider> AcpDriver<P> {
                             dormant_kind = kind; break;
                         }
                     }
-                    _ = session.evict_now.notified(), if P::IDLE_RETIREMENT => {
-                        if let Some(kind) = Self::retire_idle(&session, &context, &mut events, &mirror, &tx, &stop, true).await {
-                            dormant_kind = kind; break;
+                    Some(ack) = context.evict_rx.recv(), if P::IDLE_RETIREMENT => {
+                        let still_at_capacity = !ack.is_closed()
+                            && context.sessions.lock().unwrap().len() >= MAX_CONNECTIONS;
+                        if still_at_capacity {
+                            if let Some(kind) = Self::retire_idle(&session, &context, &mut events, &mirror, &tx, &stop, true).await {
+                                pending_evict_ack = Some(ack);
+                                dormant_kind = kind;
+                                break;
+                            }
                         }
+                        let _ = ack.send(false);
                     }
                 }
             }
@@ -5776,6 +5793,9 @@ impl<P: AcpProvider> AcpDriver<P> {
                 }
             }
             session.finished.cancel();
+            if let Some(ack) = pending_evict_ack {
+                let _ = ack.send(true);
+            }
         });
     }
 }

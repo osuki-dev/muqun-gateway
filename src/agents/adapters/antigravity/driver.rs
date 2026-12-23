@@ -366,7 +366,11 @@ pub(crate) fn safe_error_message(error: &Value) -> Option<&'static str> {
     ) {
         (Some(-32000), Some("Authentication required"))
         | (Some(-32800), Some("Sign-in was cancelled.")) => Some(NOT_SIGNED_IN),
-        (Some(-32002), _) => Some(CONVERSATION_UNAVAILABLE),
+        (Some(-32002), Some(msg))
+            if msg == "Session not found" || msg.starts_with("Session not found: ") =>
+        {
+            Some(CONVERSATION_UNAVAILABLE)
+        }
         _ => None,
     }
 }

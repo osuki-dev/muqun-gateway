@@ -69,17 +69,23 @@ fn snapshot_file(
     let mut reader = std::io::BufReader::with_capacity(128 * 1024, &file);
     let mut line = String::new();
     let mut native = NativeSnapshot::empty(id);
-    let mut turn: Option<(String, String, bool)> = None;
-    let finish = |native: &mut NativeSnapshot, turn: (String, String, bool)| {
+    // (user_text, assistant_text, saw_assistant_activity, in_unfinished_turn)
+    let mut turn: Option<(String, String, bool, bool)> = None;
+    let finish = |native: &mut NativeSnapshot, turn: (String, String, bool, bool)| {
         native
             .entries
             .push(json!({"user": turn.0, "assistant": turn.1}));
         native.last_user = Some(turn.0);
-        if !turn.1.is_empty() {
-            native.last_assistant = Some(turn.1);
-        } else if turn.2 && native.last_assistant.is_none() {
-            native.last_assistant = Some(String::new());
-        }
+        native.last_assistant = if turn.3 {
+            // `assistant.turn_start` without matching `assistant.turn_end`: unsettled.
+            None
+        } else if !turn.1.is_empty() {
+            Some(turn.1)
+        } else if turn.2 {
+            Some(String::new())
+        } else {
+            None
+        };
     };
     let mut count = 0usize;
     while count < MAX_EVENTS {
@@ -103,11 +109,21 @@ fn snapshot_file(
                     if let Some(done) = turn.take() {
                         finish(&mut native, done);
                     }
-                    turn = Some((content.to_owned(), String::new(), false));
+                    turn = Some((content.to_owned(), String::new(), false, false));
+                }
+            }
+            Some("assistant.turn_start") => {
+                if let Some((_, _, _, in_turn)) = &mut turn {
+                    *in_turn = true;
+                }
+            }
+            Some("assistant.turn_end") => {
+                if let Some((_, _, _, in_turn)) = &mut turn {
+                    *in_turn = false;
                 }
             }
             Some("assistant.message") => {
-                if let Some((_, answer, saw_assistant)) = &mut turn {
+                if let Some((_, answer, saw_assistant, _)) = &mut turn {
                     *saw_assistant = true;
                     if let Some(content) =
                         event["data"]["content"].as_str().filter(|t| !t.is_empty())
@@ -118,7 +134,7 @@ fn snapshot_file(
                 }
             }
             Some("tool.execution_start" | "tool.execution_complete") => {
-                if let Some((_, _, saw_assistant)) = &mut turn {
+                if let Some((_, _, saw_assistant, _)) = &mut turn {
                     *saw_assistant = true;
                 }
             }
@@ -326,6 +342,61 @@ mod tests {
             &item.part,
             AgentPart::Text { text } if text.contains("All done!")
         )));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_file_tracks_final_turn_prose_tool_only_unanswered_and_in_progress() {
+        let dir = crate::test_state_dir().join(format!("copilot-snap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("events.jsonl");
+        let stop = CancellationToken::new();
+        let write_events = |events: &[Value]| {
+            let body = events
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            std::fs::write(&path, body).unwrap();
+        };
+
+        // 1. Multi-turn ending with prose.
+        let mut events = vec![
+            json!({"type":"user.message","data":{"content":"turn one"}}),
+            json!({"type":"assistant.turn_start","data":{"turnId":"t1"}}),
+            json!({"type":"assistant.message","data":{"content":"first reply"}}),
+            json!({"type":"assistant.turn_end","data":{"turnId":"t1"}}),
+        ];
+        write_events(&events);
+        let snap1 = snapshot_file(&path, "c1", &stop).unwrap();
+        assert_eq!(snap1.entries.len(), 1);
+        assert_eq!(snap1.last_user.as_deref(), Some("turn one"));
+        assert_eq!(snap1.last_assistant.as_deref(), Some("first reply"));
+
+        // 2. Second user turn unanswered on disk: must NOT inherit Turn 1's prose.
+        events.push(json!({"type":"user.message","data":{"content":"turn two"}}));
+        write_events(&events);
+        let snap2 = snapshot_file(&path, "c1", &stop).unwrap();
+        assert_eq!(snap2.last_user.as_deref(), Some("turn two"));
+        assert_eq!(snap2.last_assistant, None);
+
+        // 3. Second turn still in flight (`turn_start` without `turn_end`): unsettled (`None`).
+        events.push(json!({"type":"assistant.turn_start","data":{"turnId":"t2"}}));
+        events.push(
+            json!({"type":"tool.execution_complete","data":{"toolCallId":"tc2","success":true}}),
+        );
+        write_events(&events);
+        let snap3 = snapshot_file(&path, "c1", &stop).unwrap();
+        assert_eq!(snap3.last_assistant, None);
+
+        // 4. Second turn ends (`turn_end`) with tool calls only (`""` prose): `Some("")`.
+        events.push(json!({"type":"assistant.turn_end","data":{"turnId":"t2"}}));
+        write_events(&events);
+        let snap4 = snapshot_file(&path, "c1", &stop).unwrap();
+        assert_eq!(snap4.entries.len(), 2);
+        assert_eq!(snap4.last_user.as_deref(), Some("turn two"));
+        assert_eq!(snap4.last_assistant.as_deref(), Some(""));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

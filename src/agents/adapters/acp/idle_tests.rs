@@ -1617,3 +1617,174 @@ threading.Thread(target=late_helper,daemon=True).start()"#,
     released(&driver, &id).await;
     driver.shutdown().await;
 }
+
+#[test]
+fn multi_turn_snapshot_projection_scopes_strictly_to_the_final_turn() {
+    let mut projection = Projection::new(false);
+    projection
+        .update(
+            &json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"q1"}}),
+        )
+        .unwrap();
+    projection
+        .update(
+            &json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"a1"}}),
+        )
+        .unwrap();
+    projection
+        .update(
+            &json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"q2"}}),
+        )
+        .unwrap();
+
+    // Unanswered Turn 2 on disk (`last_assistant == None`) must never match,
+    // even when a stale snapshot copied Turn 1's prose.
+    let unanswered = NativeSnapshot {
+        session_id: "s1".into(),
+        entries: vec![
+            json!({"user":"q1","assistant":"a1"}),
+            json!({"user":"q2","assistant":""}),
+        ],
+        streamed: None,
+        last_user: Some("q2".into()),
+        last_assistant: None,
+    };
+    assert!(
+        !AcpDriver::<RecoverableFixture>::snapshot_matches_projection(&unanswered, &projection,)
+    );
+
+    let leaked_turn1 = NativeSnapshot {
+        session_id: "s1".into(),
+        entries: vec![json!({"user":"q1","assistant":"a1"})],
+        streamed: None,
+        last_user: Some("q2".into()),
+        last_assistant: Some("a1".into()),
+    };
+    assert!(
+        !AcpDriver::<RecoverableFixture>::snapshot_matches_projection(&leaked_turn1, &projection,)
+    );
+
+    // Tool-only Turn 2 on disk (`Some("")`) requires assistant activity AFTER `q2`.
+    let tool_only = NativeSnapshot {
+        session_id: "s1".into(),
+        entries: vec![
+            json!({"user":"q1","assistant":"a1"}),
+            json!({"user":"q2","assistant":""}),
+        ],
+        streamed: None,
+        last_user: Some("q2".into()),
+        last_assistant: Some(String::new()),
+    };
+    assert!(
+        !AcpDriver::<RecoverableFixture>::snapshot_matches_projection(&tool_only, &projection,)
+    );
+
+    projection
+        .update(&json!({
+            "sessionUpdate":"tool_call",
+            "toolCallId":"tc-2",
+            "title":"tasks.complete",
+            "status":"completed"
+        }))
+        .unwrap();
+    assert!(AcpDriver::<RecoverableFixture>::snapshot_matches_projection(&tool_only, &projection,));
+
+    // Once Turn 2 emits new prose in memory that is not on disk yet, `Some("")`
+    // refuses retirement until `a2` lands in the snapshot.
+    projection
+        .update(
+            &json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"a2"}}),
+        )
+        .unwrap();
+    assert!(
+        !AcpDriver::<RecoverableFixture>::snapshot_matches_projection(&tool_only, &projection,)
+    );
+
+    let settled_a2 = NativeSnapshot {
+        session_id: "s1".into(),
+        entries: vec![
+            json!({"user":"q1","assistant":"a1"}),
+            json!({"user":"q2","assistant":"a2"}),
+        ],
+        streamed: None,
+        last_user: Some("q2".into()),
+        last_assistant: Some("a2".into()),
+    };
+    assert!(
+        AcpDriver::<RecoverableFixture>::snapshot_matches_projection(&settled_a2, &projection,)
+    );
+}
+
+#[tokio::test]
+async fn capacity_eviction_parks_oldest_idle_within_warm_window_without_stalling_on_declined() {
+    let fixture = Fixture::new().await;
+    let driver = AcpDriver::<RecoverableFixture>::new(
+        fixture.driver.binary.clone(),
+        fixture.driver.default_directory.clone(),
+        Arc::new(MemoryMirror::for_agent("fx")),
+        broadcast::channel(256).0,
+    );
+    // 1-hour warm window: background timer will never fire during this test.
+    driver.set_idle_timeout(Duration::from_secs(3600));
+
+    // Create 3 blank unsaved sessions first (older `last_activity`, so they rank
+    // ahead of saved sessions and will be DECLINED by `retire_idle`!).
+    let mut blank_ids = Vec::new();
+    for _ in 0..3 {
+        let info = driver.create_session(None, None, None).await.unwrap();
+        driver
+            .retained(&info.asid.0)
+            .unwrap()
+            .state
+            .lock()
+            .await
+            .last_activity = tokio::time::Instant::now() - Duration::from_secs(600);
+        blank_ids.push(info.asid.0);
+    }
+
+    // Fill the remaining slots up to `MAX_CONNECTIONS` with prompted, saved idle sessions.
+    let mut saved_ids = Vec::new();
+    for idx in 3..MAX_CONNECTIONS {
+        let info = driver.create_session(None, None, None).await.unwrap();
+        let id = info.asid.0;
+        driver.send_prompt(&id, "hello", &[], None).await.unwrap();
+        idle(&driver, &id).await.unwrap();
+        let age_secs = (300 - idx * 5) as u64;
+        driver
+            .retained(&id)
+            .unwrap()
+            .state
+            .lock()
+            .await
+            .last_activity = tokio::time::Instant::now() - Duration::from_secs(age_secs);
+        saved_ids.push(id);
+    }
+    assert_eq!(driver.sessions.lock().unwrap().len(), MAX_CONNECTIONS);
+
+    // Creating session `MAX_CONNECTIONS + 1` must skip the 3 declined blank sessions
+    // immediately (well under `RETIREMENT_TIMEOUT` = 15s!) and park the oldest saved one.
+    let started = std::time::Instant::now();
+    let extra = driver
+        .create_session(None, None, None)
+        .await
+        .expect("on-demand capacity eviction must admit the new session");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "declined candidates must not stall for RETIREMENT_TIMEOUT (elapsed {:?})",
+        started.elapsed()
+    );
+    assert_eq!(driver.sessions.lock().unwrap().len(), MAX_CONNECTIONS);
+    for blank in &blank_ids {
+        assert!(
+            driver.retained(blank).is_some(),
+            "unsaved blank session kept"
+        );
+    }
+    assert!(
+        driver.dormant.lock().unwrap().contains_key(&saved_ids[0]),
+        "oldest verified-idle session was parked to free capacity"
+    );
+    assert!(driver.retained(&extra.asid.0).is_some());
+
+    driver.shutdown().await;
+}

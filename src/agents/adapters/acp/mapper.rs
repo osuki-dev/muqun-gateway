@@ -796,10 +796,36 @@ impl Projection {
             .map(|(_, text)| text)
     }
 
-    pub fn has_assistant_activity(&self) -> bool {
-        self.rows
+    /// The latest assistant text and whether any assistant row exists strictly
+    /// after the newest user text row (`ordinal > last_user_ordinal`), scoping
+    /// retirement recovery checks to the final exchange rather than earlier turns.
+    pub fn latest_turn_assistant(&self) -> (Option<&str>, bool) {
+        let last_user_ordinal = self
+            .rows
             .values()
-            .any(|row| row.role == TimelineRole::Assistant)
+            .filter(|row| row.role == TimelineRole::User)
+            .filter(|row| matches!(row.part, AgentPart::Text { .. }))
+            .map(|row| row.ordinal)
+            .max();
+        let mut had_assistant = false;
+        let mut latest_text: Option<(u64, &str)> = None;
+        for row in self.rows.values() {
+            if row.role != TimelineRole::Assistant {
+                continue;
+            }
+            if last_user_ordinal.is_some_and(|u| row.ordinal <= u) {
+                continue;
+            }
+            had_assistant = true;
+            if let AgentPart::Text { text } = &row.part {
+                if !text.is_empty()
+                    && latest_text.is_none_or(|(best_ord, _)| row.ordinal > best_ord)
+                {
+                    latest_text = Some((row.ordinal, text.as_str()));
+                }
+            }
+        }
+        (latest_text.map(|(_, text)| text), had_assistant)
     }
 
     /// Bind host file paths onto the newest user text row (Cursor store photos

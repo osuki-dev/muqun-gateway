@@ -976,13 +976,15 @@ fn snapshot(id: &str, chain: Vec<Node>) -> NativeSnapshot {
             .entries
             .push(json!({"user": turn.0, "assistant": turn.2}));
         native.last_user = Some(turn.0);
-        if !turn.2.is_empty() {
-            native.last_assistant = Some(turn.2);
-        } else if turn.3 && native.last_assistant.is_none() {
-            // Mark completed tool-only turns (`Some("")`) while distinguishing
-            // unanswered turns (`turn.3 == false`, leaving `None`).
-            native.last_assistant = Some(String::new());
-        }
+        // Scope `last_assistant` strictly to this final turn so an unanswered
+        // later prompt (`turn.3 == false`) never inherits an earlier turn's text.
+        native.last_assistant = if !turn.2.is_empty() {
+            Some(turn.2)
+        } else if turn.3 {
+            Some(String::new())
+        } else {
+            None
+        };
     };
     for node in chain {
         match node {
@@ -1088,17 +1090,35 @@ mod tests {
         assert_eq!(snap.last_user.as_deref(), Some("review diff"));
         assert_eq!(snap.last_assistant.as_deref(), Some(""));
 
-        // 2. Unanswered user prompt leaves `last_assistant` as `None`.
+        // 2. Multi-turn session whose earlier turn had prose (`"ok"`) must still
+        //    report `None` when a second human prompt is unanswered on disk, and
+        //    `Some("")` when the second turn completed with tool calls only.
         let (dir2, path2) = write(
             &[
-                json!({"parentUuid":null,"uuid":"u2","type":"user","origin":{"kind":"human"},"message":{"content":[{"type":"text","text":"pending"}]}}),
+                json!({"parentUuid":null,"uuid":"u1","type":"user","origin":{"kind":"human"},"message":{"content":[{"type":"text","text":"first"}]}}),
+                json!({"parentUuid":"u1","uuid":"a1","type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"ok"}]}}),
+                json!({"parentUuid":"a1","uuid":"u2","type":"user","origin":{"kind":"human"},"message":{"content":[{"type":"text","text":"second unanswered"}]}}),
             ],
             "",
         );
         let snap2 = inspect_file(&path2, "s2", &stop).unwrap();
         let _ = std::fs::remove_dir_all(dir2);
-        assert_eq!(snap2.last_user.as_deref(), Some("pending"));
+        assert_eq!(snap2.last_user.as_deref(), Some("second unanswered"));
         assert_eq!(snap2.last_assistant, None);
+
+        let (dir3, path3) = write(
+            &[
+                json!({"parentUuid":null,"uuid":"u1","type":"user","origin":{"kind":"human"},"message":{"content":[{"type":"text","text":"first"}]}}),
+                json!({"parentUuid":"u1","uuid":"a1","type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"ok"}]}}),
+                json!({"parentUuid":"a1","uuid":"u2","type":"user","origin":{"kind":"human"},"message":{"content":[{"type":"text","text":"second tool"}]}}),
+                json!({"parentUuid":"u2","uuid":"a2","type":"assistant","message":{"id":"m2","content":[{"type":"tool_use","id":"t2","name":"tasks.complete","input":{}}]}}),
+            ],
+            "",
+        );
+        let snap3 = inspect_file(&path3, "s3", &stop).unwrap();
+        let _ = std::fs::remove_dir_all(dir3);
+        assert_eq!(snap3.last_user.as_deref(), Some("second tool"));
+        assert_eq!(snap3.last_assistant.as_deref(), Some(""));
     }
 
     #[test]

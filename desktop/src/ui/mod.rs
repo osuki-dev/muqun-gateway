@@ -6785,54 +6785,69 @@ impl UiState {
         self.welcome_open = true;
     }
 
-    /// One-click startup auto-configuration: select the best ready coding agent,
-    /// pre-fill the project folder from discovered local sessions when unset,
-    /// and hide uninstalled agents from the new-session picker when supported.
+    /// One-click startup auto-configuration: select the best ready coding agent
+    /// (preserving an already-usable explicit choice) and pre-fill the project
+    /// folder from discovered local sessions when unset, reporting accurately
+    /// what changed.
     pub fn auto_configure_discovered_agents(&mut self) {
-        self.start_agent_explicit = false;
-        if let Some(best) = self.preferred_visible_start_agent() {
-            if best != self.start_agent {
-                self.start_agent = best;
-                self.start_model = None;
-                self.start_model_explicit = false;
-                self.start_mode = None;
-                self.start_catalog = None;
-                self.start_catalog_request = 0;
-                self.start_catalog_failed = false;
-                self.send(Command::LoadProjects {
-                    agent: self.start_agent.clone(),
-                });
-                self.refresh_start_catalog();
-            }
-        }
-        self.prefill_start_cwd_from_sessions();
-        let can_hide = self
-            .agent_settings
-            .loaded
-            .as_ref()
-            .is_some_and(|s| s.can_set_visibility);
-        if can_hide {
-            let to_hide: Vec<String> = self
-                .agents
-                .iter()
-                .filter(|a| {
-                    agents::Standing::of(a) == agents::Standing::NotInstalled
-                        && !self.is_agent_hidden_in_picker(a)
-                })
-                .map(|a| a.kind.clone())
-                .collect();
-            for kind in to_hide {
-                self.set_agent_visibility(kind, true);
-            }
-        }
         let lang = self.cfg.general.language;
-        self.toast(
-            copy::tr(lang, "Agents auto-configured"),
-            Some(copy::tr(
-                lang,
-                "Ready agents and discovered sessions are set up.",
-            )),
-        );
+        let has_usable = self
+            .agents
+            .iter()
+            .any(|a| agents::Standing::of(a) == agents::Standing::Usable);
+        if !has_usable {
+            self.toast(
+                copy::tr(lang, "No ready coding agent found"),
+                Some(copy::tr(
+                    lang,
+                    "Sign in via terminal or enable an agent in Settings → Agents.",
+                )),
+            );
+            return;
+        }
+        let current_usable = self
+            .agents
+            .iter()
+            .find(|a| a.id == self.start_agent)
+            .is_some_and(|a| {
+                agents::Standing::of(a) == agents::Standing::Usable
+                    && !self.is_agent_hidden_in_picker(a)
+            });
+        let mut changed_agent = false;
+        if !(self.start_agent_explicit && current_usable) {
+            if let Some(best) = self.preferred_visible_start_agent() {
+                if best != self.start_agent {
+                    self.start_agent = best;
+                    self.start_agent_explicit = false;
+                    self.start_model = None;
+                    self.start_model_explicit = false;
+                    self.start_mode = None;
+                    self.start_catalog = None;
+                    self.start_catalog_request = 0;
+                    self.start_catalog_failed = false;
+                    self.send(Command::LoadProjects {
+                        agent: self.start_agent.clone(),
+                    });
+                    self.refresh_start_catalog();
+                    changed_agent = true;
+                }
+            }
+        }
+        let prev_cwd = self.start_cwd.text.clone();
+        self.prefill_start_cwd_from_sessions();
+        let changed_cwd = self.start_cwd.text != prev_cwd;
+        let chosen_name = agents::name(&self.start_agent, &self.agents);
+        if changed_agent || changed_cwd {
+            self.toast(
+                copy::tr(lang, "Agents auto-configured"),
+                Some(format!("{}: {chosen_name}", copy::tr_ref(lang, "Default"))),
+            );
+        } else {
+            self.toast(
+                copy::tr(lang, "Ready to start"),
+                Some(format!("{}: {chosen_name}", copy::tr_ref(lang, "Default"))),
+            );
+        }
     }
 
     fn prefill_start_cwd_from_sessions(&mut self) {
