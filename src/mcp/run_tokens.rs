@@ -1,27 +1,31 @@
 //! Credentials for the agent sessions a run starts: one token per attempt,
 //! bound to the run (`TokenBinding::Run`), and the session each was handed
-//! to (`run_session_credentials`).
+//! to (`run_session_credentials` and `run_token_sessions`).
 //!
 //! What a token may do comes from its role ([`ToolScope::for_role`]): a Lead
 //! calls every tool; a Bot, reviewer or verifier works on its own task and
-//! cannot hand work on ([`BOT_TOOLS`]). It acts while [`bound_task`] holds:
-//! its run is live, its attempt has not ended, and its task exists, is
-//! still filed under the run and has not failed or been cancelled. A task
-//! that is done (a Lead between turns, a Bot awaiting review) keeps its
-//! token: a wake or a rework reopens it in the same attempt.
+//! cannot hand work on ([`BOT_TOOLS`]). It acts as a run credential while
+//! [`bound_task`] holds: its run is live, its attempt has not ended, and its
+//! task exists and is still filed under the run (and, for non-Lead roles, has
+//! not failed or been cancelled; a live run's Lead keeps its authority across
+//! interrupted or errored turns).
 //!
-//! Lifetime: a token ends with its attempt or its run, never with its
-//! task's first end.
-//! - an attempt that ends ([`revoke_attempt`]) or a run that finishes
-//!   ([`revoke_run`]) revokes its tokens, each by its own id; a run that is
-//!   no longer live refuses them even if nobody revoked them;
-//! - the token sweep revokes any whose [`bound_task`] no longer holds;
-//! - a gateway restart revokes only what no longer holds or was never handed
-//!   to a session ([`after_restart`]); a recorded session gets a fresh token
-//!   every time it is loaded ([`session_servers`]), which revokes the one
-//!   before;
-//! - a deleted agent session takes its token and its record with it
-//!   ([`session_deleted`]).
+//! Lifetime:
+//! - For ordinary local sessions (not peer-isolated via `task_scoped_sessions`
+//!   or `runtime_block`), ending an attempt ([`revoke_attempt`]) or finishing a
+//!   run ([`revoke_run`], or dynamic sync on `/mcp` via
+//!   [`sync_session_run_token`]) downgrades any warm session's token in place
+//!   to `TokenBinding::Runtime { agent_id }` (releasing finished Lead tasks
+//!   back to the shared key) instead of revoking it into `403 invalid_token`,
+//!   and reloading the session returns [`RunSession::Released`] so the driver
+//!   hands it the ordinary shared credential rather than `NoTools`;
+//! - Unrecorded tokens and peer-isolated sessions still fail closed and are
+//!   revoked when their authority ends;
+//! - Reassigning a warm session (`record` with `token_id: None`, e.g.
+//!   `reuse_task_id` or `@NamedBot`) updates its live token binding in place so
+//!   calls made before or without a process restart act for the new task;
+//! - A deleted agent session revokes every token ever handed to it and deletes
+//!   its records ([`session_deleted`]).
 //!
 //! Task ownership follows a person's session that a run seats as its Lead
 //! (`owner_key` changes from the shared `runtime:` key to `run:`): the load
@@ -68,11 +72,26 @@ use crate::AppState;
 
 pub(crate) const MIGRATION: Migration = Migration {
     namespace: "run_session_credentials",
-    steps: &["
+    steps: &[
+        "
 CREATE TABLE run_session_credentials(agent_id TEXT NOT NULL, asid TEXT NOT NULL, run_id TEXT NOT NULL,
   task_id TEXT NOT NULL, attempt INTEGER NOT NULL, role TEXT NOT NULL, token_id TEXT,
   created_ms INTEGER NOT NULL, PRIMARY KEY(agent_id, asid));
-"],
+",
+        "
+CREATE TABLE run_token_sessions(
+  token_id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL,
+  asid TEXT NOT NULL,
+  created_ms INTEGER NOT NULL
+);
+CREATE INDEX run_token_sessions_session ON run_token_sessions(agent_id, asid);
+INSERT OR IGNORE INTO run_token_sessions(token_id, agent_id, asid, created_ms)
+  SELECT token_id, agent_id, asid, created_ms
+  FROM run_session_credentials
+  WHERE agent_id != '' AND token_id IS NOT NULL AND token_id NOT IN ('ended', 'released');
+",
+    ],
 };
 
 /// The end of a run token's label: `"<agent> (run session)"`. Distinct from
@@ -262,30 +281,35 @@ fn run_is_live(c: &Connection, run_id: &str) -> anyhow::Result<bool> {
 }
 
 /// Whether the attempt may hold a token now: its run is live, the attempt
-/// has not ended, and its task exists, is filed under the run, and has not
-/// failed or been cancelled. `Err` when the run's state cannot be told.
-fn attempt_may_act(
+/// has not ended, and its task exists and is filed under the run (and, for
+/// non-Lead roles, has not failed or been cancelled; a live run's Lead keeps
+/// its authority across interrupted or errored turns). `Err` when the run's
+/// state cannot be told.
+fn attempt_may_act_for_role(
     c: &Connection,
     run_id: &str,
     task_id: &str,
     attempt: u32,
+    role: Role,
 ) -> anyhow::Result<bool> {
     if !run_is_live(c, run_id)? || attempt_ended(c, task_id, attempt)? {
         return Ok(false);
     }
-    Ok(c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND run_id = ?2 \
-         AND state NOT IN ('failed', 'cancelled'))",
-        params![task_id, run_id],
-        |row| row.get(0),
-    )?)
+    let sql = match role {
+        Role::Lead => "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND run_id = ?2)",
+        Role::Bot | Role::Review | Role::Verify => {
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND run_id = ?2 \
+             AND state NOT IN ('failed', 'cancelled'))"
+        }
+    };
+    Ok(c.query_row(sql, params![task_id, run_id], |row| row.get(0))?)
 }
 
 /// The task a task-bound or run-bound token acts for, while it may: for a
 /// `Task` binding, `issue::task_authority`; for a `Run` binding, see the
-/// module docs. `Ok(None)` is final (the token may be revoked); `Err` proves
-/// nothing (a store failure, or a run whose state cannot be told): the call
-/// is refused and nothing is revoked. Other bindings have no bound task.
+/// module docs. `Ok(None)` is final; `Err` proves nothing (a store failure,
+/// or a run whose state cannot be told): the call is refused and nothing is
+/// revoked or downgraded. Other bindings have no bound task.
 pub(crate) async fn bound_task(
     state: &AppState,
     binding: &TokenBinding,
@@ -299,9 +323,9 @@ pub(crate) async fn bound_task(
             role,
             ..
         } => {
-            if role_of(role).is_none() {
+            let Some(parsed_role) = role_of(role) else {
                 return Ok(None);
-            }
+            };
             let id = TaskId(task_id.clone());
             let Some(task) = state.tasks.task(&id).await? else {
                 return Ok(None);
@@ -311,7 +335,9 @@ pub(crate) async fn bound_task(
                 Ok(_) | Err(TaskError::NotFound) => return Ok(None),
                 Err(error) => return Err(anyhow::anyhow!("{error}")),
             }
-            if matches!(task.state, TaskState::Cancelled | TaskState::Failed) {
+            if parsed_role != Role::Lead
+                && matches!(task.state, TaskState::Cancelled | TaskState::Failed)
+            {
                 return Ok(None);
             }
             let (run, task_key, attempt) = (run_id.clone(), task_id.clone(), *attempt);
@@ -325,6 +351,190 @@ pub(crate) async fn bound_task(
             Ok(None)
         }
     }
+}
+
+/// Whether local session `(agent_id, asid)` may use its agent's ordinary
+/// shared runtime authority when it is not actively executing a run attempt:
+/// never for a session started for another computer's task
+/// (`task_scoped_sessions`) or an agent with a peer/unattributed restriction
+/// (`runtime_block`).
+fn local_session_may_use_runtime(
+    c: &Connection,
+    agent_id: &str,
+    asid: &str,
+) -> anyhow::Result<bool> {
+    if agent_id.is_empty() || asid.is_empty() {
+        return Ok(false);
+    }
+    if super::session_tokens::scoped_session(c, agent_id, asid)? {
+        return Ok(false);
+    }
+    Ok(crate::tasks::store_sqlite::runtime_block(c, agent_id)?.is_none())
+}
+
+fn update_token_binding(
+    c: &Connection,
+    token_id: &str,
+    binding: &TokenBinding,
+) -> anyhow::Result<bool> {
+    let changed = c.execute(
+        "UPDATE assistant_tokens SET binding = ?1, owner_key = ?2 \
+         WHERE id = ?3 AND revoked_ms IS NULL",
+        params![
+            serde_json::to_string(binding)?,
+            binding.owner_key(),
+            token_id
+        ],
+    )?;
+    Ok(changed > 0)
+}
+
+fn downgrade_token_to_runtime(
+    c: &Connection,
+    token_id: &str,
+    agent_id: &str,
+) -> anyhow::Result<bool> {
+    let runtime = TokenBinding::Runtime {
+        agent_id: agent_id.to_owned(),
+    };
+    update_token_binding(c, token_id, &runtime)
+}
+
+fn session_of_token_in(c: &Connection, token_id: &str) -> anyhow::Result<Option<(String, String)>> {
+    if let Some(found) = c
+        .query_row(
+            "SELECT agent_id, asid FROM run_token_sessions WHERE token_id = ?1",
+            [token_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+    {
+        return Ok(Some(found));
+    }
+    Ok(c.query_row(
+        "SELECT agent_id, asid FROM run_session_credentials \
+         WHERE token_id = ?1 AND agent_id != ''",
+        [token_id],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )
+    .optional()?)
+}
+
+/// Synchronise a warm process's `TokenBinding::Run` credential with its
+/// recorded local session's current state:
+/// - if the session was reassigned to a newer active run task (`reuse_task_id`,
+///   `@NamedBot`, or a new run in the same conversation), update the token in
+///   place to that active `TokenBinding::Run`;
+/// - if the run is now `Liveness::Over` or the session's run attempt ended and
+///   the session is an ordinary local session (not peer-isolated), release any
+///   finished Lead tasks back to the shared key and downgrade the token in
+///   place to `TokenBinding::Runtime { agent_id }` so the warm process never
+///   receives `403 invalid_token` or `403 task_not_available`;
+/// - unrecorded tokens, deleted sessions, peer-isolated sessions, unknown roles
+///   and `Liveness::Unknown` runs are left unchanged so `/mcp` refuses them.
+pub(crate) async fn sync_session_run_token(
+    state: &AppState,
+    session: AssistantSession,
+) -> AssistantSession {
+    let TokenBinding::Run {
+        run_id,
+        task_id,
+        attempt,
+        role,
+        ..
+    } = session.binding.clone()
+    else {
+        return session;
+    };
+    let Some(parsed_role) = role_of(&role) else {
+        return session;
+    };
+    let current = session.clone();
+    state
+        .db
+        .call(move |c| {
+            let tx = c.transaction()?;
+            let Some((agent_id, asid)) = session_of_token_in(&tx, &current.token_id)? else {
+                return Ok(current);
+            };
+            let recorded_row = tx
+                .query_row(
+                    "SELECT run_id, task_id, attempt, role FROM run_session_credentials \
+                     WHERE agent_id = ?1 AND asid = ?2",
+                    params![agent_id, asid],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, u32>(2)?,
+                            row.get::<_, String>(3)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            if let Some((cur_run_id, cur_task_id, cur_attempt, cur_role)) = &recorded_row {
+                if run_liveness(&tx, cur_run_id) == Liveness::Unknown {
+                    return Ok(current);
+                }
+                if let Some(cur_parsed_role) = role_of(cur_role) {
+                    if attempt_may_act_for_role(
+                        &tx,
+                        cur_run_id,
+                        cur_task_id,
+                        *cur_attempt,
+                        cur_parsed_role,
+                    )
+                    .unwrap_or(false)
+                    {
+                        let next_binding = TokenBinding::Run {
+                            run_id: cur_run_id.clone(),
+                            task_id: cur_task_id.clone(),
+                            attempt: *cur_attempt,
+                            role: cur_role.clone(),
+                            agent_id: agent_id.clone(),
+                        };
+                        if next_binding != current.binding {
+                            update_token_binding(&tx, &current.token_id, &next_binding)?;
+                            tx.commit()?;
+                            let mut updated = current;
+                            updated.binding = next_binding;
+                            return Ok(updated);
+                        }
+                        return Ok(current);
+                    }
+                }
+            }
+            let liveness = run_liveness(&tx, &run_id);
+            if liveness == Liveness::Unknown {
+                return Ok(current);
+            }
+            if attempt_may_act_for_role(&tx, &run_id, &task_id, attempt, parsed_role)
+                .unwrap_or(false)
+            {
+                return Ok(current);
+            }
+            if !local_session_may_use_runtime(&tx, &agent_id, &asid)? {
+                return Ok(current);
+            }
+            if parsed_role == Role::Lead && liveness == Liveness::Over {
+                release_lead_tasks(&tx, &agent_id, &asid, &run_id)?;
+            }
+            if let Some((cur_run_id, _, _, cur_role)) = &recorded_row {
+                if cur_run_id != &run_id
+                    && cur_role == &role_text(Role::Lead)
+                    && run_liveness(&tx, cur_run_id) == Liveness::Over
+                {
+                    release_lead_tasks(&tx, &agent_id, &asid, cur_run_id)?;
+                }
+            }
+            downgrade_token_to_runtime(&tx, &current.token_id, &agent_id)?;
+            tx.commit()?;
+            let mut updated = current;
+            updated.binding = TokenBinding::Runtime { agent_id };
+            Ok(updated)
+        })
+        .await
+        .unwrap_or(session)
 }
 
 /// The MCP server entry that carries `token` to `url`.
@@ -469,7 +679,7 @@ pub(crate) async fn mint(
                 unreachable!("a run binding was built above");
             };
             anyhow::ensure!(
-                attempt_may_act(&tx, run_id, task_id, *attempt)?,
+                attempt_may_act_for_role(&tx, run_id, task_id, *attempt, role)?,
                 "the run is not live or the attempt has ended"
             );
             let minted = insert_token(&tx, &stored, &agent, now_ms() as i64)?;
@@ -540,10 +750,14 @@ pub(crate) async fn record(
                     .and_then(|stored| serde_json::from_str::<TokenBinding>(&stored).ok())
                     .is_some_and(|stored| stored == expected),
             };
-            if !token_fits
-                || agent_id.is_empty()
-                || !attempt_may_act(&tx, &run_id, &task_id, attempt)?
-            {
+            let parsed_role = role_of(&role);
+            let may_act = match parsed_role {
+                Some(parsed_role) => {
+                    attempt_may_act_for_role(&tx, &run_id, &task_id, attempt, parsed_role)?
+                }
+                None => false,
+            };
+            if !token_fits || agent_id.is_empty() || !may_act {
                 if let Some(token_id) = &token_id {
                     tx.execute(
                         "UPDATE assistant_tokens SET revoked_ms = ?1 WHERE id = ?2 \
@@ -575,40 +789,100 @@ pub(crate) async fn record(
                     release_lead_tasks(&tx, &agent_id, &asid, &before)?;
                 }
             }
+            let effective_token_id = match &token_id {
+                Some(tid) => Some(tid.clone()),
+                None => tx
+                    .query_row(
+                        "SELECT t.id FROM assistant_tokens t \
+                         JOIN run_token_sessions s ON s.token_id = t.id \
+                         WHERE s.agent_id = ?1 AND s.asid = ?2 \
+                           AND t.revoked_ms IS NULL AND t.expires_ms > ?3 \
+                         ORDER BY t.issued_ms DESC LIMIT 1",
+                        params![agent_id, asid, now],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?,
+            };
             let revoked = tx.execute(
                 "UPDATE assistant_tokens SET revoked_ms = ?1 WHERE revoked_ms IS NULL \
-                 AND id IS NOT ?6 AND id IN (SELECT token_id FROM run_session_credentials \
-                   WHERE (agent_id = ?2 AND asid = ?3) OR (task_id = ?4 AND attempt = ?5))",
-                params![now, agent_id, asid, task_id, attempt, token_id],
+                 AND id IS NOT ?6 AND ( \
+                   id IN (SELECT token_id FROM run_session_credentials \
+                          WHERE (agent_id = ?2 AND asid = ?3) OR (task_id = ?4 AND attempt = ?5)) \
+                   OR id IN (SELECT token_id FROM run_token_sessions \
+                             WHERE agent_id = ?2 AND asid = ?3) \
+                 )",
+                params![now, agent_id, asid, task_id, attempt, effective_token_id],
             )?;
+            if let (None, Some(keep_tid)) = (&token_id, &effective_token_id) {
+                update_token_binding(&tx, keep_tid, &expected)?;
+            }
+            if let Some(tid) = &effective_token_id {
+                tx.execute(
+                    "INSERT INTO run_token_sessions(token_id, agent_id, asid, created_ms) \
+                     VALUES(?1, ?2, ?3, ?4) \
+                     ON CONFLICT(token_id) DO UPDATE SET agent_id = excluded.agent_id, \
+                     asid = excluded.asid",
+                    params![tid, agent_id, asid, now],
+                )?;
+            }
             tx.execute(
                 "INSERT INTO run_session_credentials(agent_id, asid, run_id, task_id, attempt, \
                  role, token_id, created_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
                  ON CONFLICT(agent_id, asid) DO UPDATE SET run_id = excluded.run_id, \
                  task_id = excluded.task_id, attempt = excluded.attempt, role = excluded.role, \
                  token_id = excluded.token_id, created_ms = excluded.created_ms",
-                params![agent_id, asid, run_id, task_id, attempt, role, token_id, now],
+                params![
+                    agent_id,
+                    asid,
+                    run_id,
+                    task_id,
+                    attempt,
+                    role,
+                    effective_token_id,
+                    now
+                ],
             )?;
             tx.commit()?;
-            tracing::info!(%agent_id, %asid, %run_id, %task_id, attempt, ?token_id, revoked,
+            tracing::info!(%agent_id, %asid, %run_id, %task_id, attempt, ?effective_token_id, revoked,
                 reason = "record_session", "recorded run credential binding");
             Ok(())
         })
         .await
 }
 
-/// Whether session `asid` of `agent_id` is recorded for a run that is live
-/// or cannot be told. Such a session never gets the agent's shared
-/// credential; a session of a run that is over is ordinary again.
+/// Whether session `asid` of `agent_id` is actively seated in a live run (or
+/// one whose state cannot be told) and must not receive the shared runtime
+/// credential. A local session whose run is over—or whose run attempt has
+/// ended—is ordinary again unless peer isolation applies.
 pub(crate) fn recorded(c: &Connection, agent_id: &str, asid: &str) -> anyhow::Result<bool> {
-    let run: Option<String> = c
+    let row: Option<(String, String, u32, String)> = c
         .query_row(
-            "SELECT run_id FROM run_session_credentials WHERE agent_id = ?1 AND asid = ?2",
+            "SELECT run_id, task_id, attempt, role FROM run_session_credentials \
+             WHERE agent_id = ?1 AND asid = ?2",
             params![agent_id, asid],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
-    Ok(run.is_some_and(|run| run_liveness(c, &run) != Liveness::Over))
+    let Some((run_id, task_id, attempt, role)) = row else {
+        return Ok(false);
+    };
+    match run_liveness(c, &run_id) {
+        Liveness::Over => Ok(false),
+        Liveness::Unknown => Ok(true),
+        Liveness::Live => {
+            let active = match role_of(&role) {
+                Some(parsed_role) => {
+                    attempt_may_act_for_role(c, &run_id, &task_id, attempt, parsed_role)?
+                }
+                None => false,
+            };
+            if active {
+                Ok(true)
+            } else {
+                Ok(!local_session_may_use_runtime(c, agent_id, asid)?)
+            }
+        }
+    }
 }
 
 /// The session `(agent_id, asid)` token `token_id` was handed to.
@@ -619,14 +893,7 @@ async fn session_of_token(
     let token_id = token_id.to_owned();
     state
         .db
-        .call(move |c| {
-            Ok(c.query_row(
-                "SELECT agent_id, asid FROM run_session_credentials WHERE token_id = ?1",
-                [token_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?)
-        })
+        .call(move |c| session_of_token_in(c, &token_id))
         .await
 }
 
@@ -652,14 +919,12 @@ const LIVE_RUN_TOKEN: &str = "revoked_ms IS NULL AND json_extract(binding, '$.ki
 /// it was recorded; no agent has an empty kind.
 const ATTEMPT_MARK_AGENT: &str = "";
 
-/// End `task_id`'s attempt `attempt` for good: revoke every live token of it,
-/// each by its id (never by owner key, which every attempt of a Lead
-/// shares), mark its recorded sessions ended, and leave a mark for the
-/// attempt itself even when no session was recorded yet, all in one
-/// transaction. From then on [`mint`], [`record`] and every load refuse the
-/// attempt, and while the run is live its sessions are given neither a run
-/// token nor the shared credential. End the attempt in the attempts ledger
-/// before, or together with, this call.
+/// End `task_id`'s attempt `attempt` for good: downgrade any live token held
+/// by a non-isolated local session to ordinary `TokenBinding::Runtime`
+/// authority (so warm processes never hit `403 invalid_token`), revoke
+/// unrecorded or peer-isolated tokens, mark its recorded sessions ended, and
+/// leave a mark for the attempt itself even when no session was recorded yet.
+/// From then on [`mint`], [`record`] and every load refuse the ended attempt.
 pub(crate) async fn revoke_attempt(
     state: &AppState,
     task_id: &str,
@@ -671,14 +936,34 @@ pub(crate) async fn revoke_attempt(
         .call(move |c| {
             let tx = c.transaction()?;
             let now = now_ms() as i64;
-            let revoked = tx.execute(
-                &format!(
-                    "UPDATE assistant_tokens SET revoked_ms = ?1 WHERE {LIVE_RUN_TOKEN} \
-                     AND json_extract(binding, '$.task_id') = ?2 \
-                     AND json_extract(binding, '$.attempt') = ?3"
-                ),
-                params![now, task_id, attempt],
-            )?;
+            let token_ids: Vec<String> = {
+                let mut stmt = tx.prepare(&format!(
+                    "SELECT id FROM assistant_tokens WHERE {LIVE_RUN_TOKEN} \
+                     AND json_extract(binding, '$.task_id') = ?1 \
+                     AND json_extract(binding, '$.attempt') = ?2"
+                ))?;
+                let rows = stmt
+                    .query_map(params![task_id, attempt], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
+            };
+            let mut revoked = 0usize;
+            let mut downgraded = 0usize;
+            for tok_id in token_ids {
+                if let Some((agent_id, asid)) = session_of_token_in(&tx, &tok_id)? {
+                    if local_session_may_use_runtime(&tx, &agent_id, &asid)? {
+                        if downgrade_token_to_runtime(&tx, &tok_id, &agent_id)? {
+                            downgraded += 1;
+                        }
+                        continue;
+                    }
+                }
+                revoked += tx.execute(
+                    "UPDATE assistant_tokens SET revoked_ms = ?1 \
+                     WHERE id = ?2 AND revoked_ms IS NULL",
+                    params![now, tok_id],
+                )?;
+            }
             tx.execute(
                 "UPDATE run_session_credentials SET token_id = ?3 \
                  WHERE task_id = ?1 AND attempt = ?2",
@@ -699,62 +984,155 @@ pub(crate) async fn revoke_attempt(
                 ],
             )?;
             tx.commit()?;
-            tracing::info!(%task_id, attempt, revoked, reason = "attempt_ended",
-                "revoked run credentials");
+            tracing::info!(%task_id, attempt, revoked, downgraded, reason = "attempt_ended",
+                "settled run attempt credentials");
             Ok(())
         })
         .await
 }
 
-/// The run has finished: revoke every live token of it, each by its id, in
-/// one transaction, and mark its sessions released. A session of a run that
-/// is over gets the ordinary credential at its next load, whether or not
-/// this was called; the mark only says the run let go of it. If the run
-/// comes back to life, a session whose attempt has not ended is given a
-/// fresh run token at its next load, and the mark is cleared. How many
-/// tokens were revoked.
+/// The run has finished: release Lead-delegated tasks back to the shared
+/// runtime key, downgrade live tokens of non-isolated local sessions to
+/// `TokenBinding::Runtime` (revoking any unrecorded or peer-isolated tokens),
+/// and mark its sessions released. If the run comes back to life via rework,
+/// a session whose attempt has not ended is given a fresh run token at its
+/// next load and the mark is cleared. Returns how many tokens were settled.
 pub(crate) async fn revoke_run(state: &AppState, run_id: &str) -> anyhow::Result<usize> {
     let run_id = run_id.to_owned();
     state
         .db
         .call(move |c| {
             let tx = c.transaction()?;
-            let revoked = tx.execute(
-                &format!(
-                    "UPDATE assistant_tokens SET revoked_ms = ?1 WHERE {LIVE_RUN_TOKEN} \
-                     AND json_extract(binding, '$.run_id') = ?2"
-                ),
-                params![now_ms() as i64, run_id],
-            )?;
+            let now = now_ms() as i64;
+            let lead_sessions: Vec<(String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT agent_id, asid FROM run_session_credentials \
+                     WHERE run_id = ?1 AND role = ?2 AND agent_id != ''",
+                )?;
+                let rows = stmt
+                    .query_map(params![run_id, role_text(Role::Lead)], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
+            };
+            for (agent_id, asid) in lead_sessions {
+                release_lead_tasks(&tx, &agent_id, &asid, &run_id)?;
+            }
+            let token_ids: Vec<String> = {
+                let mut stmt = tx.prepare(&format!(
+                    "SELECT id FROM assistant_tokens WHERE {LIVE_RUN_TOKEN} \
+                     AND json_extract(binding, '$.run_id') = ?1"
+                ))?;
+                let rows = stmt
+                    .query_map([&run_id], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
+            };
+            let mut revoked = 0usize;
+            let mut downgraded = 0usize;
+            for tok_id in token_ids {
+                if let Some((agent_id, asid)) = session_of_token_in(&tx, &tok_id)? {
+                    if local_session_may_use_runtime(&tx, &agent_id, &asid)? {
+                        if downgrade_token_to_runtime(&tx, &tok_id, &agent_id)? {
+                            downgraded += 1;
+                        }
+                        continue;
+                    }
+                }
+                revoked += tx.execute(
+                    "UPDATE assistant_tokens SET revoked_ms = ?1 \
+                     WHERE id = ?2 AND revoked_ms IS NULL",
+                    params![now, tok_id],
+                )?;
+            }
             tx.execute(
                 "UPDATE run_session_credentials SET token_id = ?2 \
                  WHERE run_id = ?1 AND token_id IS NOT ?3",
                 params![run_id, RELEASED, ENDED],
             )?;
             tx.commit()?;
-            tracing::info!(%run_id, revoked, reason = "run_ended", "revoked run credentials");
-            Ok(revoked)
+            tracing::info!(%run_id, revoked, downgraded, reason = "run_ended",
+                "settled run credentials");
+            Ok(revoked + downgraded)
         })
         .await
 }
 
-/// Whether session `asid` of `agent_id` is recorded for a run that is now
-/// over (`Liveness::Over`), so a live warm process still holding that run's
-/// revoked credential should reload into the shared runtime credential.
+/// Whether session `asid` of `agent_id` has a run credential record that is
+/// now inactive (`Liveness::Over` or an ended attempt of a non-isolated local
+/// session), so a warm process can refresh back to the shared runtime entry.
 pub(crate) async fn session_released(db: &SqliteStore, agent_id: &str, asid: &str) -> bool {
     let (agent, asid) = (agent_id.to_owned(), asid.to_owned());
     db.call(move |c| {
-        let run: Option<String> = c
-            .query_row(
-                "SELECT run_id FROM run_session_credentials WHERE agent_id = ?1 AND asid = ?2",
-                params![agent, asid],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(run.is_some_and(|run| run_liveness(c, &run) == Liveness::Over))
+        let has_row: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM run_session_credentials \
+               WHERE agent_id = ?1 AND asid = ?2)",
+            params![agent, asid],
+            |row| row.get(0),
+        )?;
+        Ok(has_row && !recorded(c, &agent, &asid)?)
     })
     .await
     .unwrap_or(false)
+}
+
+/// Release a reused local session from a previous non-Lead or finished-run
+/// seat when it is delegated new work outside any orchestration run
+/// (`seat.is_none()`). An active Lead of a live run keeps its Lead seat.
+pub(crate) async fn release_reused_ordinary_session(state: &AppState, agent_id: &str, asid: &str) {
+    let (agent, asid) = (agent_id.to_owned(), asid.to_owned());
+    let _ = state
+        .db
+        .call(move |c| {
+            let tx = c.transaction()?;
+            let row: Option<(String, String, u32, String)> = tx
+                .query_row(
+                    "SELECT run_id, task_id, attempt, role FROM run_session_credentials \
+                     WHERE agent_id = ?1 AND asid = ?2",
+                    params![agent, asid],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
+            let Some((run_id, task_id, attempt, role)) = row else {
+                return Ok(());
+            };
+            let liveness = run_liveness(&tx, &run_id);
+            if liveness == Liveness::Unknown || !local_session_may_use_runtime(&tx, &agent, &asid)?
+            {
+                return Ok(());
+            }
+            if role == role_text(Role::Lead)
+                && liveness == Liveness::Live
+                && attempt_may_act_for_role(&tx, &run_id, &task_id, attempt, Role::Lead)?
+            {
+                return Ok(());
+            }
+            if role == role_text(Role::Lead) && liveness == Liveness::Over {
+                release_lead_tasks(&tx, &agent, &asid, &run_id)?;
+            }
+            let live_tokens: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT s.token_id FROM run_token_sessions s \
+                     JOIN assistant_tokens t ON t.id = s.token_id \
+                     WHERE s.agent_id = ?1 AND s.asid = ?2 AND t.revoked_ms IS NULL",
+                )?;
+                let rows = stmt
+                    .query_map(params![agent, asid], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
+            };
+            for tok_id in live_tokens {
+                downgrade_token_to_runtime(&tx, &tok_id, &agent)?;
+            }
+            tx.execute(
+                "DELETE FROM run_session_credentials WHERE agent_id = ?1 AND asid = ?2",
+                params![agent, asid],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await;
 }
 
 /// Best-effort refresh of idle live sessions recorded under a run that just
@@ -787,7 +1165,13 @@ pub(crate) async fn refresh_released_run_sessions(state: &AppState, run_id: &str
             .sessions()
             .get_session(&asid)
             .await
-            .is_ok_and(|info| info.status == crate::agents::domain::AgentSessionStatus::Idle);
+            .is_ok_and(|info| {
+                !matches!(
+                    info.status,
+                    crate::agents::domain::AgentSessionStatus::Busy
+                        | crate::agents::domain::AgentSessionStatus::Retry
+                )
+            });
         if idle {
             if let Err(error) = manager.agent().refresh_session_credentials(&asid).await {
                 tracing::debug!(%agent_id, %asid, %error, "released run session refresh deferred");
@@ -796,8 +1180,8 @@ pub(crate) async fn refresh_released_run_sessions(state: &AppState, run_id: &str
     }
 }
 
-/// Agent session `asid` of `agent_id` was deleted: revoke its run token and
-/// forget its record, in one transaction.
+/// Agent session `asid` of `agent_id` was deleted: revoke its run tokens and
+/// forget its records, in one transaction.
 pub(crate) async fn session_deleted(state: &AppState, agent_id: &str, asid: &str) {
     let (agent, asid) = (agent_id.to_owned(), asid.to_owned());
     let done = state
@@ -805,9 +1189,17 @@ pub(crate) async fn session_deleted(state: &AppState, agent_id: &str, asid: &str
         .call(move |c| {
             let tx = c.transaction()?;
             let revoked = tx.execute(
-                "UPDATE assistant_tokens SET revoked_ms = ?3 WHERE revoked_ms IS NULL AND id = \
-                 (SELECT token_id FROM run_session_credentials WHERE agent_id = ?1 AND asid = ?2)",
+                "UPDATE assistant_tokens SET revoked_ms = ?3 WHERE revoked_ms IS NULL AND ( \
+                   id = (SELECT token_id FROM run_session_credentials \
+                         WHERE agent_id = ?1 AND asid = ?2) \
+                   OR id IN (SELECT token_id FROM run_token_sessions \
+                             WHERE agent_id = ?1 AND asid = ?2) \
+                 )",
                 params![agent, asid, now_ms() as i64],
+            )?;
+            tx.execute(
+                "DELETE FROM run_token_sessions WHERE agent_id = ?1 AND asid = ?2",
+                params![agent, asid],
             )?;
             tx.execute(
                 "DELETE FROM run_session_credentials WHERE agent_id = ?1 AND asid = ?2",
@@ -911,7 +1303,10 @@ fn rotate(c: &mut Connection, agent: &str, asid: &str, can_mint: bool) -> anyhow
     let Some((run_id, task_id, attempt, role, previous)) = row else {
         return Ok(Rotated::NotRun);
     };
-    let leads = role == role_text(Role::Lead);
+    let Some(parsed_role) = role_of(&role) else {
+        return Ok(Rotated::NoTools);
+    };
+    let leads = parsed_role == Role::Lead;
     match run_liveness(&tx, &run_id) {
         Liveness::Over => {
             // It calls with the shared credential from this load on.
@@ -924,7 +1319,13 @@ fn rotate(c: &mut Connection, agent: &str, asid: &str, can_mint: bool) -> anyhow
         Liveness::Unknown => return Ok(Rotated::NoTools),
         Liveness::Live => {}
     }
-    if !can_mint || !attempt_may_act(&tx, &run_id, &task_id, attempt)? {
+    if !attempt_may_act_for_role(&tx, &run_id, &task_id, attempt, parsed_role)? {
+        if local_session_may_use_runtime(&tx, agent, asid)? {
+            return Ok(Rotated::Released);
+        }
+        return Ok(Rotated::NoTools);
+    }
+    if !can_mint {
         return Ok(Rotated::NoTools);
     }
     let binding = TokenBinding::Run {
@@ -944,12 +1345,20 @@ fn rotate(c: &mut Connection, agent: &str, asid: &str, can_mint: bool) -> anyhow
         rebind_session_tasks(&tx, agent, asid, &shared_owner(agent), &assistant(&binding))?;
     }
     let (token, token_id) = insert_token(&tx, &binding, agent, now)?;
-    if let Some(previous) = &previous {
-        tx.execute(
-            "UPDATE assistant_tokens SET revoked_ms = ?1 WHERE id = ?2 AND revoked_ms IS NULL",
-            params![now, previous],
-        )?;
-    }
+    tx.execute(
+        "UPDATE assistant_tokens SET revoked_ms = ?1 \
+         WHERE revoked_ms IS NULL AND id != ?5 AND ( \
+           id IS ?2 \
+           OR id IN (SELECT token_id FROM run_token_sessions WHERE agent_id = ?3 AND asid = ?4) \
+         )",
+        params![now, previous, agent, asid, token_id],
+    )?;
+    tx.execute(
+        "INSERT INTO run_token_sessions(token_id, agent_id, asid, created_ms) \
+         VALUES(?1, ?2, ?3, ?4) \
+         ON CONFLICT(token_id) DO UPDATE SET agent_id = excluded.agent_id, asid = excluded.asid",
+        params![token_id, agent, asid, now],
+    )?;
     tx.execute(
         "UPDATE run_session_credentials SET token_id = ?3 WHERE agent_id = ?1 AND asid = ?2",
         params![agent, asid, token_id],
@@ -960,14 +1369,89 @@ fn rotate(c: &mut Connection, agent: &str, asid: &str, can_mint: bool) -> anyhow
     Ok(Rotated::Token(token))
 }
 
+/// Repair any live orchestration run's Lead session whose attempt row was
+/// prematurely settled when a single chat turn was interrupted or failed on an
+/// older gateway build, provided no newer failover attempt replaced it.
+async fn heal_interrupted_live_leads(state: &AppState) {
+    let healed = state
+        .db
+        .call(|c| {
+            let tx = c.transaction()?;
+            let candidates: Vec<(String, String, String, String, u32)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT rsc.agent_id, rsc.asid, rsc.run_id, rsc.task_id, rsc.attempt \
+                     FROM run_session_credentials rsc \
+                     JOIN orchestration_runs r ON r.id = rsc.run_id AND r.task_id = rsc.task_id \
+                     JOIN task_attempts a ON a.task_id = rsc.task_id AND a.n = rsc.attempt \
+                     WHERE rsc.agent_id != '' AND rsc.role = 'lead' \
+                       AND a.ended_ms IS NOT NULL \
+                       AND a.end_reason IN ('interrupted', 'failed') \
+                       AND NOT EXISTS ( \
+                         SELECT 1 FROM task_attempts newer \
+                         WHERE newer.task_id = rsc.task_id AND newer.n > rsc.attempt \
+                       )",
+                )?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, u32>(4)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
+            };
+            let mut healed = 0usize;
+            for (agent_id, asid, run_id, task_id, attempt) in candidates {
+                if run_liveness(&tx, &run_id) != Liveness::Live {
+                    continue;
+                }
+                tx.execute(
+                    "UPDATE task_attempts SET ended_ms = NULL, end_reason = NULL, \
+                     end_requested = NULL WHERE task_id = ?1 AND n = ?2",
+                    params![task_id, attempt],
+                )?;
+                tx.execute(
+                    "DELETE FROM run_session_credentials \
+                     WHERE agent_id = '' AND task_id = ?1 AND attempt = ?2",
+                    params![task_id, attempt],
+                )?;
+                tx.execute(
+                    "UPDATE run_session_credentials SET token_id = NULL \
+                     WHERE agent_id = ?1 AND asid = ?2 AND token_id = ?3",
+                    params![agent_id, asid, ENDED],
+                )?;
+                healed += 1;
+            }
+            tx.commit()?;
+            Ok(healed)
+        })
+        .await;
+    match healed {
+        Ok(0) => {}
+        Ok(healed) => {
+            tracing::info!(
+                healed,
+                "restored live Shepherd Lead credentials after turn interruption"
+            );
+        }
+        Err(error) => tracing::warn!(%error, "could not inspect live Shepherd Lead credentials"),
+    }
+}
+
 /// At startup, before `/mcp` serves: remember the gateway's address for
-/// [`servers_for_session`], and revoke every run token whose [`bound_task`]
-/// no longer holds or that was never handed to a session (minted by a
-/// gateway that stopped before it recorded the session). Tokens of
-/// recorded, live attempts stay: their sessions keep their right across the
-/// restart and get a fresh token when they are loaded again.
+/// [`servers_for_session`], repair any live Shepherd Lead session whose single
+/// turn was previously settled as an ended attempt, and revoke every run token
+/// from the previous gateway process whose [`bound_task`] no longer holds or
+/// that was never handed to a session. Tokens of recorded, live attempts stay:
+/// their sessions keep their right across the restart and get a fresh token
+/// when they are loaded again.
 pub(crate) async fn after_restart(state: &AppState) {
     remember_endpoint(state);
+    heal_interrupted_live_leads(state).await;
     let rows = match state.mcp_tokens.list().await {
         Ok(rows) => rows,
         Err(error) => {

@@ -2283,7 +2283,7 @@ async fn issue_agent_env_for(
         .list()
         .await?
         .into_iter()
-        .filter(|row| row.binding == binding)
+        .filter(|row| row.binding == binding && !row.label.ends_with(" (run session)"))
         .map(|row| row.id)
         .collect();
     let issued = tokens.issue(binding, label.into(), NO_EXPIRY).await?;

@@ -1169,6 +1169,7 @@ mod tests {
             None,
             &[
                 MIGRATION,
+                crate::tasks::attempts::MIGRATION,
                 crate::mcp::session_tokens::MIGRATION,
                 crate::mcp::run_tokens::MIGRATION,
                 crate::orchestration::MIGRATION,

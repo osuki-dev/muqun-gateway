@@ -2438,12 +2438,18 @@ impl TaskService {
             }
             if existing.is_some() {
                 let _ = self.supersede_older_session_tasks(&asid.0, &task.id).await;
+                if seat.is_none() {
+                    crate::mcp::run_tokens::release_reused_ordinary_session(
+                        state, agent_id, &asid.0,
+                    )
+                    .await;
+                }
                 // Seating a reused session (even after its previous task is
-                // already Done), or reusing a session whose previous run has
-                // ended, replaces or releases the credential its live child
-                // process was started with. Refresh before sending the prompt
-                // so the turn runs with its current authority, never a
-                // revoked run token.
+                // already Done), or reusing a session whose previous run or
+                // attempt has ended, updates or releases the credential its
+                // live child process was started with. Refresh before sending
+                // the prompt so an idle live child reloads cleanly; a failed
+                // refresh aborts before sending the takeover prompt.
                 if manager.agent().scoped_session_credentials()
                     && (seat.is_some()
                         || crate::mcp::run_tokens::session_released(&state.db, agent_id, &asid.0)
