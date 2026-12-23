@@ -4,7 +4,7 @@ members = [".", "desktop"]
 
 [package]
 name = "muqun-gateway"
-version = "0.14.2"
+version = "0.14.3"
 edition = "2021"
 license = "Apache-2.0"
 description = "Token-protected mobile gateway for terminal workspaces and agent sessions."
