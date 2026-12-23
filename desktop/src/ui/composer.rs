@@ -1165,10 +1165,9 @@ pub(super) fn extract_handoff_target(
         }
     }
 
-    // Also support submitting right after typing `@<other_agent>` without clicking the popup.
+    // Also support submitting right after typing `@<agent>` without clicking the popup.
     let agent_tokens: Vec<_> = mention_agents(s, current_agent)
         .into_iter()
-        .filter(|a| !a.id.eq_ignore_ascii_case(current_agent))
         .map(|a| crate::model::composer_mentions::MentionToken {
             text: format!("@{}", a.id),
             kind: crate::model::composer_mentions::MentionKind::Agent,
@@ -1215,9 +1214,6 @@ fn mention_tokens(s: &UiState, slot: Slot) -> Vec<crate::model::composer_mention
         let peer_names: std::collections::HashSet<String> =
             tokens.iter().map(|t| t.text.to_ascii_lowercase()).collect();
         for ag in mention_agents(s, current_agent) {
-            if ag.id.eq_ignore_ascii_case(current_agent) {
-                continue;
-            }
             let text = format!("@{}", ag.id);
             if !peer_names.contains(&text.to_ascii_lowercase()) {
                 tokens.push(MentionToken {
@@ -2430,10 +2426,6 @@ fn mention_popup_groups(
         let agent_rows: Vec<PopupRow> = mention_agents(s, current_agent)
             .into_iter()
             .filter(|a| {
-                let is_same = a.id.eq_ignore_ascii_case(current_agent);
-                if is_same && term.is_empty() {
-                    return false;
-                }
                 term.is_empty()
                     || a.id.to_lowercase().contains(&term)
                     || a.name.to_lowercase().contains(&term)
@@ -6395,10 +6387,17 @@ mod tests {
         let PopupState::Open { query, rows } = mention_popup(&s, Slot::Session) else {
             panic!("expected mention popup to open");
         };
-        assert!(rows.iter().any(|r| r.id == "a:codex"));
+        let codex_idx = rows
+            .iter()
+            .position(|r| r.id == "a:codex")
+            .expect("other agent listed");
+        let claude_idx = rows
+            .iter()
+            .position(|r| r.id == "a:claude")
+            .expect("current session's own agent also listed for sub-session handoff");
         assert!(
-            !rows.iter().any(|r| r.id == "a:claude"),
-            "current session's own agent stays hidden on empty query"
+            codex_idx < claude_idx,
+            "other usable agents sort ahead of current session's own agent"
         );
         s.mention_tab = MentionTab::Sessions;
         let PopupState::Open {
