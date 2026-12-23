@@ -41,7 +41,13 @@ impl Picture {
         }
     }
 
-    pub(super) fn rgba(px_w: u32, px_h: u32, rgba: Arc<[u8]>, width: u32, height: u32) -> Self {
+    pub(super) fn from_pixels(
+        px_w: u32,
+        px_h: u32,
+        rgba: Arc<[u8]>,
+        width: u32,
+        height: u32,
+    ) -> Self {
         let byte_len = rgba.len() as u64;
         Self {
             payload: Arc::new(std::sync::Mutex::new(Some(PicturePayload::Rgba {
@@ -64,8 +70,10 @@ impl Picture {
             .take()
         {
             Some(PicturePayload::Encoded(bytes)) => cache.load(bytes),
-            Some(PicturePayload::Rgba { px_w, px_h, rgba }) => cache.rgba(px_w, px_h, rgba),
-            None => cache.rgba(1, 1, vec![0u8; 4]),
+            Some(PicturePayload::Rgba { px_w, px_h, rgba }) => {
+                (rune::ImageCache::rgba)(cache, px_w, px_h, rgba)
+            }
+            None => (rune::ImageCache::rgba)(cache, 1, 1, vec![0u8; 4]),
         }
     }
 }

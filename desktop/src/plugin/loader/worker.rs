@@ -72,7 +72,7 @@ impl WorkerPool {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn is_alive(&self) -> bool {
         self.inner
             .lock()

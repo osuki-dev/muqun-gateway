@@ -377,7 +377,13 @@ pub(super) fn rasterize_svg_to_picture(raw_svg: &str) -> Result<Picture, String>
         rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
     }
 
-    Ok(Picture::rgba(px_w, px_h, rgba.into(), logical_w, logical_h))
+    Ok(Picture::from_pixels(
+        px_w,
+        px_h,
+        rgba.into(),
+        logical_w,
+        logical_h,
+    ))
 }
 
 #[cfg(test)]
@@ -386,7 +392,7 @@ mod tests {
 
     #[test]
     fn normalizes_and_rasterizes_pele_css_variable_svg_at_hidpi() {
-        let pele_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" class="pele pele-flowchart" viewBox="0 0 629 121" width="629" height="121" style="--pele-bg:transparent;--pele-fg:#e5e7eb;--pele-surface:#1e293b;--pele-border:#38bdf8;--pele-line:#94a3b8;--pele-radius:6px;max-width:100%;height:auto;--_bg:var(--pele-bg,#fff);--_fg:var(--pele-fg,#1f1f1f);--_l:var(--pele-line,#1f1f1f);--_s:var(--pele-surface,#f3f3f3);--_b:var(--pele-border,#8a8a8a);color:var(--_fg);--_r:var(--pele-radius,4px);font:16px sans-serif;font-family:var(--pele-font,sans-serif)" fill="var(--_fg)"><g class="pele-edges" fill="none" stroke="var(--_l)" stroke-linecap="round"><path d="M133.79,60.4L174.79,60.4"/></g><g class="pele-nodes"><g transform="translate(70.9,60.4)"><rect x="-62.9" y="-24" width="125.79" height="48" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text x="0" y="5.6" text-anchor="middle">User Prompt</text></g></g></svg>"##;
+        let pele_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" class="pele pele-flowchart" viewBox="0 0 629 121" width="629" height="121" style="--pele-bg:transparent;--pele-fg:#eee;--pele-surface:#234;--pele-border:#3bf;--pele-line:#9ab;--pele-radius:6px;max-width:100%;height:auto;--_bg:var(--pele-bg,#fff);--_fg:var(--pele-fg,#222);--_l:var(--pele-line,#222);--_s:var(--pele-surface,#eee);--_b:var(--pele-border,#888);color:var(--_fg);--_r:var(--pele-radius,4px);font:16px sans-serif;font-family:var(--pele-font,sans-serif)" fill="var(--_fg)"><g class="pele-edges" fill="none" stroke="var(--_l)" stroke-linecap="round"><path d="M133.79,60.4L174.79,60.4"/></g><g class="pele-nodes"><g transform="translate(70.9,60.4)"><rect x="-62.9" y="-24" width="125.79" height="48" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text x="0" y="5.6" text-anchor="middle">User Prompt</text></g></g></svg>"##;
 
         let normalized = normalize_svg_for_usvg(pele_svg);
         assert!(
