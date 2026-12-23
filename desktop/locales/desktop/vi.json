@@ -1713,6 +1713,7 @@
   "Metal": "Kim loại",
   "Neon": "Neon",
   "Electric": "Tia điện",
+  "Plasma": "Plasma",
   "Mesh": "Cực quang",
   "Halftone": "Chấm truyện",
   "Dither": "Điểm ảnh",
@@ -1764,5 +1765,7 @@
   "Link another Mac, Linux, or Windows computer": "Link another Mac, Linux, or Windows computer",
   "Switch workspaces or mention @computer from one Desktop window.": "Switch workspaces or mention @computer from one Desktop window.",
   "Computers settings": "Computers settings",
-  "Skip guide": "Skip guide"
+  "Skip guide": "Skip guide",
+  "Split pane inner border": "Viền trong khung chia",
+  "Inset HUD shader rim inside the active split pane.": "Viền shader HUD nằm lùi bên trong khung chia đang chọn."
 }

@@ -22,14 +22,15 @@ const AMBIENT_WEATHER_OPTIONS: &[(Option<&str>, &str)] = &[
 ];
 
 const BORDER_FX_OPTIONS: &[(Option<&str>, &str)] = &[
-    (None, "Off"),
-    (Some("theme"), "Theme"),
+    (None, "Theme"),
     (Some("liquid-metal"), "Metal"),
     (Some("neon"), "Neon"),
     (Some("electric"), "Electric"),
+    (Some("plasma"), "Plasma"),
     (Some("mesh-gradient"), "Mesh"),
     (Some("halftone"), "Halftone"),
     (Some("dither"), "Dither"),
+    (Some("none"), "Off"),
 ];
 
 const SEND_BURST_OPTIONS: &[(Option<&str>, &str)] = &[
@@ -56,12 +57,15 @@ fn fx_pills(
     let total = options.len();
     let mut wrap = hrow()
         .key(format!("pills-{group_key}"))
-        .max_w(super::control_w())
+        .max_w(super::fx_pills_w())
         .gap(4.0)
         .flex_wrap()
         .role("radiogroup")
         .focus_group()
         .label(aria_label.to_string());
+    if !super::is_stacked() {
+        wrap = wrap.justify_end();
+    }
     if !master_on {
         wrap = wrap.opacity(0.55);
     }
@@ -499,13 +503,36 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
                         "border-fx",
                         tr_ref(language, "Focus border"),
                         BORDER_FX_OPTIONS,
-                        ap.border_fx
-                            .as_deref()
-                            .filter(|v| !v.trim().is_empty() && !v.eq_ignore_ascii_case("none")),
+                        ap.border_fx.as_deref(),
                         theme_effects,
                         false,
                         |s, opt| s.edit(ConfigEdit::BorderFx(opt.map(str::to_owned))),
                     ),
+                ),
+                row(
+                    k,
+                    "split-focus-border",
+                    tr_ref(language, "Split pane inner border"),
+                    tr_ref(
+                        language,
+                        "Inset HUD shader rim inside the active split pane.",
+                    ),
+                    {
+                        let split_border_on = ap.split_focus_border;
+                        let active_master = theme_effects && ap.focus_border_enabled();
+                        let toggle = flag(
+                            k,
+                            "split-focus-border",
+                            split_border_on,
+                            tr_ref(language, "Split pane inner border"),
+                            move |s| s.edit(ConfigEdit::SplitFocusBorder(!split_border_on)),
+                        );
+                        if active_master {
+                            toggle
+                        } else {
+                            toggle.opacity(0.55)
+                        }
+                    },
                 ),
                 row(
                     k,
@@ -659,6 +686,12 @@ mod tests {
             rt.state.cfg.appearance.border_fx.as_deref(),
             Some("liquid-metal")
         );
+
+        click(&mut rt, "pill-border-fx-plasma");
+        assert_eq!(rt.state.cfg.appearance.border_fx.as_deref(), Some("plasma"));
+
+        click(&mut rt, "pill-border-fx-none");
+        assert_eq!(rt.state.cfg.appearance.border_fx.as_deref(), Some("none"));
 
         click(&mut rt, "pill-send-burst-shockwave");
         assert_eq!(

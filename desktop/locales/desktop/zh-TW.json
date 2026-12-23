@@ -1713,6 +1713,7 @@
   "Metal": "液態金屬",
   "Neon": "霓虹",
   "Electric": "電弧",
+  "Plasma": "等離子",
   "Mesh": "極光網格",
   "Halftone": "漫畫網點",
   "Dither": "像素抖動",
@@ -1764,5 +1765,7 @@
   "Link another Mac, Linux, or Windows computer": "連線其他 Mac、Linux 或 Windows 電腦",
   "Switch workspaces or mention @computer from one Desktop window.": "在同一個桌面視窗內切換不同電腦工作區，或通過 @電腦名 跨機協同。",
   "Computers settings": "電腦連線設定",
-  "Skip guide": "跳過引導"
+  "Skip guide": "跳過引導",
+  "Split pane inner border": "分割聚焦內邊框",
+  "Inset HUD shader rim inside the active split pane.": "在目前作用中的分割面板內側繪製內嵌式 HUD 流光內邊框。"
 }

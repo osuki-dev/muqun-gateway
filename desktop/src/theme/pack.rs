@@ -583,6 +583,7 @@ pub enum DesktopBorderFx {
     Dither,
     Halftone,
     Electric,
+    Plasma,
     MeshGradient,
 }
 
@@ -595,6 +596,7 @@ impl DesktopBorderFx {
             "dither" => Some(Self::Dither),
             "halftone" => Some(Self::Halftone),
             "electric" => Some(Self::Electric),
+            "plasma" | "fire" => Some(Self::Plasma),
             "mesh-gradient" | "mesh_gradient" | "mesh" => Some(Self::MeshGradient),
             _ => None,
         }

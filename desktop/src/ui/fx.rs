@@ -40,17 +40,21 @@ pub const COMPOSER_RIM: u32 = 4;
 pub const FOCUS_AURA: u32 = 5;
 /// A calmer theme-configured border/aura shader hugging a focused split pane.
 pub const TILE_AURA: u32 = 6;
-/// Interactive one-shot burst around the send button / composer on submit.
+/// Interactive one-shot burst around the send button on submit.
 pub const SEND_BURST: u32 = 7;
 /// One-shot shimmer reveal across the workspace when switching themes.
 pub const THEME_REVEAL: u32 = 8;
+/// Full-card interactive GPU launch sweep across the active composer on submit.
+pub const COMPOSER_LAUNCH: u32 = 9;
 
 const SEND_BURST_LIFE: f32 = 0.85;
 const THEME_REVEAL_LIFE: f32 = 1.10;
+const TYPING_ENERGY_LIFE: f32 = 0.36;
 const MAX_CONCURRENT_SHOTS: usize = 3;
 
 static SEND_BURST_SEQ: AtomicU32 = AtomicU32::new(0);
 static THEME_REVEAL_SEQ: AtomicU32 = AtomicU32::new(0);
+static TYPING_PULSE_SEQ: AtomicU32 = AtomicU32::new(0);
 
 /// Trigger a one-shot prompt-send burst on the next composited frame.
 pub fn trigger_send_burst() {
@@ -62,6 +66,12 @@ pub fn trigger_theme_reveal() {
     THEME_REVEAL_SEQ.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Trigger a short (`0.36s`), zero-lock energy surge on the focused composer
+/// rim in response to typing or pasting, decaying back to 0 FPS on pause.
+pub fn trigger_typing_pulse() {
+    TYPING_PULSE_SEQ.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Pinned effect overlay slot for [`SEND_BURST`].
 pub fn send_burst_slot(key: &str, radius: f32, color: rune::Color) -> El {
     rune::el()
@@ -71,6 +81,20 @@ pub fn send_burst_slot(key: &str, radius: f32, color: rune::Color) -> El {
         .effect(SEND_BURST)
         .effect_bleed(42.0)
         .effect_data(data(color, 1.0))
+        .a11y_hidden()
+}
+
+/// Pinned full-card effect overlay slot for [`COMPOSER_LAUNCH`].
+/// Emits zero GPU layers while idle so mounting it costs 0 FPS and 0 passes.
+pub fn composer_launch_slot(key: &str, radius: f32, color: rune::Color) -> El {
+    rune::el()
+        .key(key.to_string())
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .radius(radius)
+        .effect(COMPOSER_LAUNCH)
+        .effect_bleed(28.0)
+        .effect_data(data(color, 1.0))
+        .inert()
         .a11y_hidden()
 }
 
@@ -185,6 +209,54 @@ fn aura_triad(d: [f32; 4], dark: bool) -> [Rgb; 3] {
     [color_to_rgb(c0), color_to_rgb(c1), color_to_rgb(c2)]
 }
 
+/// Derives high-dynamic-range material stops from `d[0..3]` so structured border
+/// shaders (`Metal`, `Neon`, `Mesh`, `Halftone`, `Dither`, `Aura`) each have true
+/// dark-to-incandescent contrast and distinct analogous spectrum stops while
+/// preserving monochrome neutrality when the theme accent is achromatic.
+fn border_material_palette(d: [f32; 4], dark: bool) -> (Rgb, Rgb, Rgb, Rgb, Rgb) {
+    let [c0, _, _] = aura_triad(d, dark);
+    let base_col = rune::Color {
+        r: c0.0[0],
+        g: c0.0[1],
+        b: c0.0[2],
+        a: 1.0,
+    };
+    let [l, a, b, _] = base_col.to_oklab();
+    let rotate = |dl: f32, rad: f32, chroma_boost: f32| -> Rgb {
+        let (s, c) = rad.sin_cos();
+        let ra = (a * c - b * s) * chroma_boost;
+        let rb = (a * s + b * c) * chroma_boost;
+        color_to_rgb(rune::Color::from_oklab([
+            (l + dl).clamp(0.24, 0.90),
+            ra,
+            rb,
+            1.0,
+        ]))
+    };
+    let hot_core = Rgb([
+        (0.84 + 0.16 * c0.0[0]).clamp(0.0, 1.0),
+        (0.84 + 0.16 * c0.0[1]).clamp(0.0, 1.0),
+        (0.84 + 0.16 * c0.0[2]).clamp(0.0, 1.0),
+    ]);
+    let deep_void = if dark {
+        Rgb([
+            0.012 + 0.045 * c0.0[0],
+            0.015 + 0.045 * c0.0[1],
+            0.022 + 0.045 * c0.0[2],
+        ])
+    } else {
+        Rgb([
+            0.10 + 0.16 * c0.0[0],
+            0.11 + 0.16 * c0.0[1],
+            0.14 + 0.16 * c0.0[2],
+        ])
+    };
+    let warm_analog = rotate(0.07, 0.72, 1.15);
+    let cool_analog = rotate(-0.08, -0.92, 1.18);
+    (c0, hot_core, deep_void, warm_analog, cool_analog)
+}
+
+#[cfg(test)]
 pub(crate) fn border_layer(
     kind: u32,
     style: DesktopBorderFx,
@@ -194,11 +266,11 @@ pub(crate) fn border_layer(
     active_motion: bool,
     dark: bool,
 ) -> FxLayer {
-    border_layer_with_busy(kind, style, d, shape, t, active_motion, dark, false)
+    border_layer_with_energy(kind, style, d, shape, t, active_motion, dark, false, 0.0)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn border_layer_with_busy(
+pub(crate) fn border_layer_with_energy(
     kind: u32,
     style: DesktopBorderFx,
     d: [f32; 4],
@@ -207,25 +279,31 @@ pub(crate) fn border_layer_with_busy(
     active_motion: bool,
     dark: bool,
     busy: bool,
+    typing_boost: f32,
 ) -> FxLayer {
-    let [c0, c1, c2] = aura_triad(d, dark);
+    let (c0, hot_core, deep_void, warm_analog, cool_analog) = border_material_palette(d, dark);
     let is_tile = kind == TILE_AURA;
+    let boost = if !is_tile && active_motion && typing_boost.is_finite() {
+        typing_boost.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let strength = d[3].clamp(0.0, if is_tile { 1.0 } else { 1.2 });
-    let border_w = if is_tile { 1.6 } else { 2.2 };
+    let border_w = if is_tile { 1.15 } else { 2.0 };
     let busy_motion = busy && active_motion;
-    let busy_boost = if busy { 1.15 } else { 1.0 };
+    let busy_boost = (if busy { 1.15 } else { 1.0 }) * (1.0 + 0.24 * boost);
     let alpha = (strength
         * busy_boost
         * if is_tile {
             if dark {
-                0.56
+                0.62
             } else {
-                0.46
+                0.52
             }
         } else if dark {
-            0.82
+            0.94
         } else {
-            0.70
+            0.86
         })
     .clamp(0.0, 1.0);
 
@@ -233,86 +311,90 @@ pub(crate) fn border_layer_with_busy(
         DesktopBorderFx::Aura => {
             // Keep resting focus aura static (`breathe: 0.0`, `aura_speed: 0.0`)
             // so `Fx::animating()` stays false at rest and never spins 60/120 Hz
-            // full-window redraws on 4K displays; while an agent turn is busy,
-            // energize the user's chosen Aura smoothly.
-            if is_tile {
-                (
-                    rune_fx::Fx::glow(GlowParams {
-                        style: GlowStyle::Aura,
-                        color: c0,
-                        core: c1,
-                        third: c2,
-                        radius: 7.5,
-                        rim_width: 0.72,
-                        intensity: strength * if dark { 0.34 } else { 0.24 },
-                        inner: 0.03,
-                        occlusion: 0.14,
-                        breathe: 0.0,
-                        aura_speed: 0.0,
-                        hot: 0.45,
-                        reach: 1.9,
-                        ..Default::default()
-                    }),
-                    false,
-                )
-            } else {
-                (
-                    rune_fx::Fx::glow(GlowParams {
-                        style: GlowStyle::Aura,
-                        color: c0,
-                        core: c1,
-                        third: c2,
-                        radius: if busy { 13.5 } else { 12.0 },
-                        rim_width: if busy { 1.12 } else { 1.0 },
-                        intensity: strength * busy_boost * if dark { 0.62 } else { 0.46 },
-                        inner: 0.04,
-                        occlusion: 0.14,
-                        breathe: if busy_motion { 0.25 } else { 0.0 },
-                        breathe_period: 2.3,
-                        aura_speed: if busy_motion { 0.34 } else { 0.0 },
-                        hot: if busy { 0.74 } else { 0.55 },
-                        reach: 2.25,
-                        ..Default::default()
-                    }),
-                    false,
-                )
-            }
+            // full-window redraws on 4K displays; while typing or during a busy
+            // agent turn, energize the 3-hue aurora rim smoothly.
+            (
+                rune_fx::Fx::glow(GlowParams {
+                    style: GlowStyle::Aura,
+                    color: c0,
+                    core: warm_analog,
+                    third: cool_analog,
+                    radius: if is_tile {
+                        4.2
+                    } else {
+                        (if busy { 5.8 } else { 4.8 }) + 1.2 * boost
+                    },
+                    rim_width: if is_tile {
+                        0.58
+                    } else {
+                        (if busy { 0.92 } else { 0.80 }) + 0.16 * boost
+                    },
+                    intensity: strength
+                        * busy_boost
+                        * if is_tile {
+                            if dark {
+                                0.50
+                            } else {
+                                0.38
+                            }
+                        } else if dark {
+                            0.78
+                        } else {
+                            0.62
+                        },
+                    inner: if is_tile { 0.72 } else { 0.24 + 0.12 * boost },
+                    occlusion: 0.14,
+                    breathe: if !is_tile && busy_motion { 0.24 } else { 0.0 },
+                    breathe_period: 2.3,
+                    aura_speed: if !is_tile && (busy_motion || boost > 0.0) {
+                        if busy_motion {
+                            0.38 + 0.36 * boost
+                        } else {
+                            0.54 * boost
+                        }
+                    } else {
+                        0.0
+                    },
+                    hot: ((if busy { 0.80 } else { 0.68 }) + 0.16 * boost).min(1.0),
+                    reach: 2.05,
+                    ..Default::default()
+                }),
+                true,
+            )
         }
         DesktopBorderFx::LiquidMetal => {
+            // High-contrast specular liquid chrome subtly anodized with the theme hue:
+            // tight bevel matched to the tube width + crisp studio reflections + thin-film sheen.
             let tint = Rgb([
-                0.45 + 0.55 * c0.0[0],
-                0.45 + 0.55 * c0.0[1],
-                0.45 + 0.55 * c0.0[2],
+                0.64 + 0.26 * c0.0[0],
+                0.65 + 0.25 * c0.0[1],
+                0.68 + 0.22 * c0.0[2],
             ]);
-            let light = Rgb([
-                0.55 + 0.45 * c1.0[0],
-                0.55 + 0.45 * c1.0[1],
-                0.55 + 0.45 * c1.0[2],
-            ]);
+            let light = Rgb([0.97, 0.98, 1.0]);
             (
                 rune_fx::Fx::fill(
                     LiquidMetalParams {
                         tint,
                         light,
                         flow: if busy_motion {
-                            0.78
+                            0.95 + 0.30 * boost
                         } else if active_motion {
-                            0.55
+                            0.68 + 0.42 * boost
                         } else {
                             0.0
                         },
                         speed: if busy_motion {
-                            0.46
+                            0.54 + 0.36 * boost
                         } else if active_motion {
-                            0.32
+                            0.36 + 0.46 * boost
                         } else {
                             0.0
                         },
-                        scale: 52.0,
-                        bevel: 6.5,
-                        dome: 0.55,
-                        iridescence: if busy { 0.44 } else { 0.36 },
-                        contrast: 1.22,
+                        scale: 34.0,
+                        bevel: border_w * 0.95,
+                        dome: 0.86,
+                        iridescence: ((if busy { 0.56 } else { 0.44 }) + 0.26 * boost).min(1.0),
+                        contrast: 1.68,
                         ..LiquidMetalParams::chrome()
                     }
                     .anchor(FillAnchor::Element)
@@ -323,121 +405,203 @@ pub(crate) fn border_layer_with_busy(
             )
         }
         DesktopBorderFx::Neon => (
+            // Razor-sharp white-hot glass laser filament directly on the rim (`.over()`)
+            // with a concentrated, tight dual-sided neon glow (zero 26pt foggy spill).
             rune_fx::Fx::glow(GlowParams {
                 style: GlowStyle::Neon,
                 color: c0,
-                core: c1,
-                third: c2,
+                core: hot_core,
+                third: warm_analog,
                 radius: if is_tile {
-                    8.0
-                } else if busy {
-                    14.5
+                    3.2
                 } else {
-                    13.0
+                    (if busy { 4.6 } else { 3.6 }) + 1.3 * boost
                 },
                 rim_width: if is_tile {
-                    0.78
-                } else if busy {
-                    1.10
+                    0.46
                 } else {
-                    0.98
+                    (if busy { 0.62 } else { 0.54 }) + 0.18 * boost
                 },
                 intensity: strength
                     * busy_boost
                     * if is_tile {
                         if dark {
-                            0.48
+                            0.56
                         } else {
-                            0.36
+                            0.44
                         }
                     } else if dark {
-                        0.82
+                        0.98
                     } else {
-                        0.64
+                        0.78
                     },
-                inner: 0.04,
-                occlusion: 0.15,
-                hot: if busy { 0.92 } else { 0.85 },
-                breathe: if busy_motion { 0.22 } else { 0.0 },
-                breathe_period: 2.1,
-                aura_speed: if busy_motion { 0.30 } else { 0.0 },
+                inner: if is_tile { 0.74 } else { 0.34 + 0.14 * boost },
+                occlusion: 0.12,
+                hot: 0.96,
+                reach: 2.05,
+                breathe: if busy_motion { 0.20 } else { 0.0 },
+                breathe_period: 2.0,
+                aura_speed: if busy_motion { 0.28 } else { 0.0 },
                 ..Default::default()
             }),
-            false,
-        ),
-        DesktopBorderFx::Dither => (
-            rune_fx::Fx::fill(
-                DitherParams {
-                    pattern: DitherPattern::Bayer8,
-                    input: if busy_motion {
-                        FillInput::Noise
-                    } else {
-                        FillInput::Linear
-                    },
-                    pixel: 2.0,
-                    colors: Stops::new(&[c0, c1, c2]),
-                    speed: if busy_motion { 0.35 } else { 0.0 },
-                    ..Default::default()
-                }
-                .border(border_w + 0.8)
-                .intensity(alpha),
-            ),
             true,
         ),
-        DesktopBorderFx::Halftone => (
-            rune_fx::Fx::fill(
-                HalftoneParams {
-                    input: if busy_motion {
-                        FillInput::Noise
-                    } else {
-                        FillInput::Linear
-                    },
-                    ink: c0,
-                    base: c1,
-                    cell: 4.0,
-                    speed: if busy_motion { 0.35 } else { 0.0 },
-                    ..Default::default()
-                }
-                .border(border_w + 1.2)
-                .intensity(alpha),
-            ),
-            true,
-        ),
+        DesktopBorderFx::Dither => {
+            // Ordered Bayer 4x4 pixel-art stipple across a 4-stop dark-to-incandescent ramp.
+            let mid_dark = Rgb([
+                deep_void.0[0] * 0.55 + cool_analog.0[0] * 0.45,
+                deep_void.0[1] * 0.55 + cool_analog.0[1] * 0.45,
+                deep_void.0[2] * 0.55 + cool_analog.0[2] * 0.45,
+            ]);
+            (
+                rune_fx::Fx::fill(
+                    DitherParams {
+                        pattern: DitherPattern::Bayer4,
+                        input: if busy_motion {
+                            FillInput::Noise
+                        } else {
+                            FillInput::Linear
+                        },
+                        pixel: if is_tile { 1.25 } else { 1.5 },
+                        angle: -0.55 + 0.42 * boost,
+                        scale: 44.0,
+                        bias: 0.16 * boost,
+                        contrast: 1.60,
+                        colors: Stops::new(&[deep_void, mid_dark, c0, hot_core]),
+                        speed: if busy_motion { 0.38 } else { 0.0 },
+                    }
+                    .border(if is_tile { 1.65 } else { border_w + 0.6 })
+                    .intensity(alpha),
+                ),
+                true,
+            )
+        }
+        DesktopBorderFx::Halftone => {
+            // Perforated 45-degree micro-dot matrix: luminous accent dots popping cleanly
+            // against a deep obsidian base instead of low-contrast orange-on-orange.
+            let dot_ink = Rgb([
+                c0.0[0] * 0.58 + hot_core.0[0] * 0.42,
+                c0.0[1] * 0.58 + hot_core.0[1] * 0.42,
+                c0.0[2] * 0.58 + hot_core.0[2] * 0.42,
+            ]);
+            (
+                rune_fx::Fx::fill(
+                    HalftoneParams {
+                        input: if busy_motion {
+                            FillInput::Noise
+                        } else {
+                            FillInput::Linear
+                        },
+                        ink: dot_ink,
+                        base: deep_void,
+                        cell: if is_tile { 2.0 } else { 2.5 },
+                        angle: 0.785,
+                        ramp_angle: 0.45 + 0.45 * boost,
+                        scale: 48.0,
+                        contrast: 1.75,
+                        bias: 0.08 + 0.15 * boost,
+                        speed: if busy_motion { 0.38 } else { 0.0 },
+                    }
+                    .border(if is_tile { 1.75 } else { border_w + 0.8 })
+                    .intensity(alpha),
+                ),
+                true,
+            )
+        }
         DesktopBorderFx::Electric => {
-            let tile_scale = if is_tile { 0.55 } else { 1.0 };
+            let base_charged = ElectricParams::charged();
+            let (amplitude, core_width, glow, forks, fork_len, gap, tile_scale) = if is_tile {
+                (0.68, 0.38, 2.5, 0.16, 10.0, 0.2, 0.62)
+            } else {
+                (
+                    base_charged.amplitude * (1.0 + 0.42 * boost),
+                    base_charged.core_width + 0.12 * boost,
+                    base_charged.glow + 1.4 * boost,
+                    (base_charged.forks + 0.30 * boost).min(0.85),
+                    base_charged.fork_len + 4.0 * boost,
+                    base_charged.gap,
+                    1.0,
+                )
+            };
             (
                 rune_fx::Fx::electric(ElectricParams {
                     color: c0,
-                    core: c1,
-                    cool: c2,
+                    core: hot_core,
+                    cool: cool_analog,
+                    amplitude,
+                    core_width,
+                    glow,
+                    forks,
+                    fork_len,
+                    gap,
                     speed: if busy_motion {
-                        2.5
+                        2.5 + 1.5 * boost
                     } else if active_motion {
-                        1.8
+                        1.8 + 1.6 * boost
                     } else {
                         0.0
                     },
                     occlusion: 0.14,
                     intensity: strength * busy_boost * tile_scale * if dark { 0.78 } else { 0.60 },
-                    ..ElectricParams::charged()
+                    ..base_charged
+                }),
+                true,
+            )
+        }
+        DesktopBorderFx::Plasma => {
+            // Contained ridged plasma energy filaments swirling tightly around the rim
+            // (`embers: 0` avoids particle-loop quad expansion so 4K frames stay ultra-fast).
+            let (height, scale, sides, tile_scale) = if is_tile {
+                (8.5, 14.0, 0.44, 0.56)
+            } else {
+                (14.5 + 4.5 * boost, 12.5, 0.58, 1.0)
+            };
+            (
+                rune_fx::Fx::fire(FireParams {
+                    style: FireStyle::Border,
+                    low: cool_analog,
+                    mid: c0,
+                    hot: hot_core,
+                    height,
+                    scale,
+                    speed: if busy_motion {
+                        1.65 + 0.85 * boost
+                    } else if active_motion {
+                        1.15 + 1.05 * boost
+                    } else {
+                        0.0
+                    },
+                    embers: 0,
+                    warp: 1.05 + 0.35 * boost,
+                    sides,
+                    base_glow: 0.54 + 0.20 * boost,
+                    swirl: 1.05 + 0.45 * boost,
+                    occlusion: 0.14,
+                    intensity: strength * busy_boost * tile_scale * if dark { 0.92 } else { 0.74 },
+                    ..FireParams::plasma()
                 }),
                 true,
             )
         }
         DesktopBorderFx::MeshGradient => (
+            // 5-stop high-contrast OKLab silk ribbon: distinct pools of deep shadow,
+            // primary accent, incandescent core, cool complement, and warm gold drifting smoothly.
             rune_fx::Fx::fill(
                 MeshGradientParams {
-                    colors: Stops::new(&[c0, c1, c2]),
+                    colors: Stops::new(&[deep_void, c0, hot_core, cool_analog, warm_analog]),
+                    drift: 0.24,
+                    sharpness: 2.6,
+                    warp: (0.65 + 0.20 * boost).min(1.0),
                     speed: if busy_motion {
-                        0.44
+                        0.56 + 0.40 * boost
                     } else if active_motion {
-                        0.26
+                        0.34 + 0.46 * boost
                     } else {
                         0.0
                     },
                     ..Default::default()
                 }
-                .border(border_w + 0.4)
+                .border(border_w + 0.2)
                 .intensity(alpha),
             ),
             true,
@@ -579,6 +743,7 @@ pub(crate) fn busy_layer(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn static_layer(
     kind: u32,
     border_override: Option<DesktopBorderFx>,
@@ -587,6 +752,7 @@ fn static_layer(
     t: f32,
     active_motion: bool,
     dark: bool,
+    typing_boost: f32,
 ) -> Option<FxLayer> {
     match kind {
         GLOW => Some(
@@ -607,9 +773,9 @@ fn static_layer(
         COMPOSER_RIM => {
             // Honor an explicit user `Focus border` (`border_override`) during busy
             // turns as well — energized with subtle live motion while working — so
-            // picking Neon / Liquid Metal / Electric never reverts to Aurora mid-turn.
+            // picking Neon / Liquid Metal / Electric / Plasma never reverts mid-turn.
             if let Some(style) = border_override {
-                return Some(border_layer_with_busy(
+                return Some(border_layer_with_energy(
                     FOCUS_AURA,
                     style,
                     d,
@@ -618,6 +784,7 @@ fn static_layer(
                     active_motion,
                     dark,
                     true,
+                    typing_boost,
                 ));
             }
             let theme_block = crate::theme::apply::desktop();
@@ -625,7 +792,7 @@ fn static_layer(
                 return Some(busy_layer(busy_style, d, shape, t, active_motion, dark));
             }
             if let Some(border_style) = theme_block.as_ref().and_then(|b| b.border_fx) {
-                return Some(border_layer_with_busy(
+                return Some(border_layer_with_energy(
                     FOCUS_AURA,
                     border_style,
                     d,
@@ -634,6 +801,7 @@ fn static_layer(
                     active_motion,
                     dark,
                     true,
+                    typing_boost,
                 ));
             }
             let style = if active_motion {
@@ -647,7 +815,17 @@ fn static_layer(
             let style = border_override
                 .or_else(|| crate::theme::apply::desktop().and_then(|b| b.border_fx))
                 .unwrap_or(DesktopBorderFx::Aura);
-            Some(border_layer(kind, style, d, shape, t, active_motion, dark))
+            Some(border_layer_with_energy(
+                kind,
+                style,
+                d,
+                shape,
+                t,
+                active_motion,
+                dark,
+                false,
+                typing_boost,
+            ))
         }
         METAL => {
             let tint = to_rgb(d);
@@ -686,14 +864,16 @@ fn static_layer(
     }
 }
 
-/// Bounded one-shot effect pools for interactive prompt-send bursts and
-/// theme-switch shimmer reveals.
+/// Bounded one-shot effect pools for interactive prompt-send bursts,
+/// keystroke-reactive composer energy, and theme-switch shimmer reveals.
 #[derive(Debug)]
 pub(crate) struct OneShotState {
     send_bursts: OneShots<()>,
     theme_reveals: OneShots<()>,
     seen_send_burst: u32,
     seen_theme_reveal: u32,
+    seen_typing_pulse: u32,
+    last_typing_t: Option<f32>,
 }
 
 impl Default for OneShotState {
@@ -709,6 +889,8 @@ impl OneShotState {
             theme_reveals: OneShots::new(MAX_CONCURRENT_SHOTS),
             seen_send_burst: SEND_BURST_SEQ.load(Ordering::Relaxed),
             seen_theme_reveal: THEME_REVEAL_SEQ.load(Ordering::Relaxed),
+            seen_typing_pulse: TYPING_PULSE_SEQ.load(Ordering::Relaxed),
+            last_typing_t: None,
         }
     }
 
@@ -719,11 +901,14 @@ impl OneShotState {
     pub(crate) fn sync(&mut self, t: f32, can_spawn: bool) {
         let cur_send = SEND_BURST_SEQ.load(Ordering::Relaxed);
         let cur_reveal = THEME_REVEAL_SEQ.load(Ordering::Relaxed);
+        let cur_typing = TYPING_PULSE_SEQ.load(Ordering::Relaxed);
         if !can_spawn {
             self.seen_send_burst = cur_send;
             self.seen_theme_reveal = cur_reveal;
+            self.seen_typing_pulse = cur_typing;
             self.send_bursts.clear();
             self.theme_reveals.clear();
+            self.last_typing_t = None;
             return;
         }
         if cur_send != self.seen_send_burst {
@@ -734,12 +919,42 @@ impl OneShotState {
             self.seen_theme_reveal = cur_reveal;
             self.theme_reveals.trigger(t, ());
         }
+        if cur_typing != self.seen_typing_pulse {
+            self.seen_typing_pulse = cur_typing;
+            self.last_typing_t = Some(t);
+        }
         self.prune(t);
     }
 
     pub(crate) fn prune(&mut self, t: f32) {
         self.send_bursts.prune(t, SEND_BURST_LIFE);
         self.theme_reveals.prune(t, THEME_REVEAL_LIFE);
+        if self
+            .last_typing_t
+            .is_some_and(|t0| !t.is_finite() || t < t0 || t - t0 >= TYPING_ENERGY_LIFE)
+        {
+            self.last_typing_t = None;
+        }
+    }
+
+    /// Quadratic ease-out typing surge (`1.0 -> 0.0` over `0.36s`), or `0.0` at rest.
+    pub(crate) fn typing_boost(&self, t: f32) -> f32 {
+        let Some(t0) = self.last_typing_t else {
+            return 0.0;
+        };
+        if !t.is_finite() || t < t0 {
+            return 0.0;
+        }
+        let age = t - t0;
+        if age >= TYPING_ENERGY_LIFE {
+            return 0.0;
+        }
+        let u = 1.0 - age / TYPING_ENERGY_LIFE;
+        u * u
+    }
+
+    pub(crate) fn typing_active(&self, t: f32) -> bool {
+        self.typing_boost(t) > 0.0
     }
 
     pub(crate) fn emit_send_burst(
@@ -891,6 +1106,201 @@ impl OneShotState {
         }
     }
 
+    /// Emits ultra-lightweight (`samples: 0, alu: 0` analytic shaders or perimeter-only
+    /// zap) full-composer launch layers across the active `Message…` card on submit.
+    pub(crate) fn emit_composer_launch(
+        &self,
+        style: DesktopBurstFx,
+        d: [f32; 4],
+        shape: Shape,
+        t: f32,
+        dark: bool,
+        out: &mut Vec<FxLayer>,
+    ) {
+        if style == DesktopBurstFx::None {
+            return;
+        }
+        let (c0, hot_core, _, warm_analog, cool_analog) = border_material_palette(d, dark);
+        let strength = d[3].clamp(0.0, 1.5);
+        let band = (shape.rect.w * 0.16).clamp(36.0, 128.0);
+        for (shot, fade) in self.send_bursts.live(t, SEND_BURST_LIFE) {
+            if t < shot.t0 {
+                continue;
+            }
+            let age = t - shot.t0;
+            match style {
+                DesktopBurstFx::None => continue,
+                DesktopBurstFx::Sparkles => {
+                    // 1) Incandescent energy comet shooting across the composer into the Send button.
+                    let from_x = shape.rect.x + 24.0_f32.min(shape.rect.w * 0.25);
+                    let to_x = (shape.rect.x + shape.rect.w - 22.0).max(from_x + 12.0);
+                    let cy = shape.rect.y + shape.rect.h * 0.5;
+                    let comet = rune_fx::Fx::pulse(PulseParams {
+                        style: PulseStyle::Ping {
+                            from: [from_x, cy],
+                            dir: [1.0, 0.0],
+                            travel: to_x - from_x,
+                        },
+                        color: c0,
+                        core: hot_core,
+                        intensity: strength * if dark { 0.85 } else { 0.68 },
+                        t0: shot.t0,
+                        duration: 0.32,
+                        lag: 0.18,
+                        head_radius: 3.2,
+                        occlusion: 0.10,
+                        ..Default::default()
+                    })
+                    .on(shape)
+                    .over()
+                    .at(t)
+                    .seed(shot.seed)
+                    .opacity(fade);
+                    if comet.is_animating() {
+                        out.push(comet);
+                    }
+
+                    // 2) Diagonal specular light-blade sweep across the composer glass.
+                    let sweep_life = 0.54;
+                    if age < sweep_life {
+                        let env = (std::f32::consts::PI * (age / sweep_life)).sin().max(0.0);
+                        if env > 1e-3 {
+                            let sweep = rune_fx::Fx::shimmer(ShimmerParams {
+                                color: hot_core,
+                                base: warm_analog,
+                                base_alpha: 0.0,
+                                period: sweep_life,
+                                band,
+                                angle: 0.42,
+                                intensity: strength * if dark { 0.28 } else { 0.20 },
+                                pause: 0.0,
+                                feather: 18.0,
+                                ..Default::default()
+                            })
+                            .on(shape)
+                            .over()
+                            .at(age)
+                            .seed(shot.seed ^ 0x517C)
+                            .opacity(fade * env);
+                            if sweep.is_animating() {
+                                out.push(sweep);
+                            }
+                        }
+                    }
+                }
+                DesktopBurstFx::Ripple => {
+                    // Hydro-energy wave originating at the Send button and sweeping across the card.
+                    let origin = [
+                        shape.rect.x + (shape.rect.w - 22.0).max(shape.rect.w * 0.5),
+                        shape.rect.y + shape.rect.h * 0.5,
+                    ];
+                    let reach = (shape.rect.w + 16.0).max(60.0);
+                    let wave = rune_fx::Fx::pulse(PulseParams {
+                        style: PulseStyle::Ripple { at: origin },
+                        color: c0,
+                        core: hot_core,
+                        reach,
+                        width: 2.8,
+                        intensity: strength * if dark { 1.15 } else { 0.92 },
+                        t0: shot.t0,
+                        duration: SEND_BURST_LIFE,
+                        occlusion: 0.12,
+                        ..Default::default()
+                    })
+                    .on(shape)
+                    .over()
+                    .at(t)
+                    .seed(shot.seed)
+                    .opacity(fade);
+                    if wave.is_animating() {
+                        out.push(wave);
+                    }
+                }
+                DesktopBurstFx::Zap => {
+                    // Full-composer perimeter dual-strand high-voltage lightning discharge.
+                    if age < ElectricParams::ZAP_LIFE {
+                        let zap = rune_fx::Fx::electric(ElectricParams {
+                            color: c0,
+                            core: hot_core,
+                            cool: cool_analog,
+                            amplitude: 2.4,
+                            glow: 6.5,
+                            forks: 0.65,
+                            fork_len: 18.0,
+                            strands: 2,
+                            intensity: strength * if dark { 1.10 } else { 0.85 },
+                            zap: Some(shot.t0),
+                            ..ElectricParams::charged()
+                        })
+                        .on(shape)
+                        .at(t)
+                        .seed(shot.seed)
+                        .opacity(fade);
+                        if zap.is_animating() {
+                            out.push(zap);
+                        }
+                    }
+                }
+                DesktopBurstFx::Shockwave => {
+                    // Full-composer dual expanding rounded-rect radar rings + crisp glass flash.
+                    let u = (age / SEND_BURST_LIFE).clamp(0.0, 1.0);
+                    let env = (1.0 - u).sqrt();
+                    for (idx, (reach, width, col)) in [(24.0, 2.0, c0), (13.0, 1.3, cool_analog)]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let ring = rune_fx::Fx::pulse(PulseParams {
+                            style: PulseStyle::Radar,
+                            color: col,
+                            core: hot_core,
+                            count: 1,
+                            period: SEND_BURST_LIFE,
+                            reach,
+                            width,
+                            intensity: (0.95 - 0.22 * idx as f32) * strength,
+                            t0: shot.t0,
+                            duration: SEND_BURST_LIFE,
+                            ..Default::default()
+                        })
+                        .on(shape)
+                        .at(age)
+                        .seed(shot.seed.wrapping_add(idx as u32 * 97))
+                        .opacity(fade * env);
+                        if ring.is_animating() {
+                            out.push(ring);
+                        }
+                    }
+                    let flash_life = 0.44;
+                    if age < flash_life {
+                        let flash_env = (std::f32::consts::PI * (age / flash_life)).sin().max(0.0);
+                        if flash_env > 1e-3 {
+                            let flash = rune_fx::Fx::shimmer(ShimmerParams {
+                                color: hot_core,
+                                base: c0,
+                                base_alpha: 0.0,
+                                period: flash_life,
+                                band: band * 1.15,
+                                angle: 0.36,
+                                intensity: strength * if dark { 0.24 } else { 0.17 },
+                                pause: 0.0,
+                                feather: 22.0,
+                                ..Default::default()
+                            })
+                            .on(shape)
+                            .over()
+                            .at(age)
+                            .seed(shot.seed ^ 0x3C6E)
+                            .opacity(fade * flash_env);
+                            if flash.is_animating() {
+                                out.push(flash);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn emit_theme_reveal(
         &self,
         d: [f32; 4],
@@ -955,8 +1365,10 @@ impl OneShotState {
     }
 }
 
+type CornerShapeSlice = (Shape, [f32; 4], [u32; 4]);
+
 /// Decomposes a potentially non-uniform four-corner element (`[tl, tr, br, bl]`
-/// in device pixels) into 1..=4 [`Shape`] + [`FxSlot`] slices sharing the exact
+/// in device pixels) into 1..=4 `(Shape, clip, fade)` slices sharing the exact
 /// same full `(x, y, w, h)` element coordinate frame so fill/border UVs meet
 /// with zero seam while each corner uses its own exact radius.
 fn corner_shape_slices(
@@ -965,13 +1377,10 @@ fn corner_shape_slices(
     clip: [f32; 4],
     fade: [u32; 4],
     scale: f32,
-) -> ([(Shape, FxSlot); 4], usize) {
+) -> ([CornerShapeSlice; 4], usize) {
     let [x, y, w, h] = rect_px.map(|v| v / scale);
     let [tl, tr, br, bl] = radii_px.map(|v| v.abs() / scale);
-    let base = (
-        Shape::rounded(x, y, w, h, tl),
-        FxSlot::default().scale(scale).clip(clip, fade),
-    );
+    let base = (Shape::rounded(x, y, w, h, tl), clip, fade);
     let mut out = [base; 4];
     if (tl - tr).abs() < 0.01 && (tl - br).abs() < 0.01 && (tl - bl).abs() < 0.01 {
         return (out, 1);
@@ -981,10 +1390,7 @@ fn corner_shape_slices(
     let slice_fade = [fade[0], fade[1], fade[2], 0];
     let mut push = |r_pt: f32, sub: [f32; 4]| {
         if sub[2] > sub[0] && sub[3] > sub[1] {
-            out[len] = (
-                Shape::rounded(x, y, w, h, r_pt),
-                FxSlot::default().scale(scale).clip(sub, slice_fade),
-            );
+            out[len] = (Shape::rounded(x, y, w, h, r_pt), sub, slice_fade);
             len += 1;
         }
     };
@@ -1004,6 +1410,63 @@ fn corner_shape_slices(
         push(bl, [clip[0], clip[1].max(my), clip[2].min(mx), clip[3]]);
     }
     (out, len)
+}
+
+/// Splits a large un-faded perimeter-only clip (such as a `1000×1200pt`
+/// split pane's [`TILE_AURA`]) into up to 4 non-overlapping integer-aligned
+/// edge-band scissor rects (`top`, `bottom`, `left`, `right`), skipping
+/// millions of transparent interior pixels on 4K/HiDPI displays while keeping
+/// compact composer rects as a single slot.
+fn hollow_perimeter_clips(
+    rect_px: [f32; 4],
+    radius_pt: f32,
+    clip: [f32; 4],
+    fade: [u32; 4],
+    scale: f32,
+) -> ([[f32; 4]; 4], usize) {
+    let mut out = [clip; 4];
+    if fade != [0; 4] {
+        return (out, 1);
+    }
+    let in_x = (22.0 * scale).ceil();
+    let in_y = ((radius_pt.max(0.0) + 22.0) * scale).ceil();
+    let hollow_w = rect_px[2] - 2.0 * in_x;
+    let hollow_h = rect_px[3] - 2.0 * in_y;
+    if hollow_w <= 120.0 || hollow_h <= 120.0 || hollow_w * hollow_h <= 80_000.0 {
+        return (out, 1);
+    }
+    let x_left = (rect_px[0] + in_x).floor();
+    let x_right = (rect_px[0] + rect_px[2] - in_x).ceil();
+    let y_top = (rect_px[1] + in_y).floor();
+    let y_bot = (rect_px[1] + rect_px[3] - in_y).ceil();
+    let bands = [
+        [clip[0], clip[1], clip[2], clip[3].min(y_top)],
+        [clip[0], clip[1].max(y_bot), clip[2], clip[3]],
+        [
+            clip[0],
+            clip[1].max(y_top),
+            clip[2].min(x_left),
+            clip[3].min(y_bot),
+        ],
+        [
+            clip[0].max(x_right),
+            clip[1].max(y_top),
+            clip[2],
+            clip[3].min(y_bot),
+        ],
+    ];
+    let mut len = 0usize;
+    for b in bands {
+        if b[2] > b[0] && b[3] > b[1] {
+            out[len] = b;
+            len += 1;
+        }
+    }
+    if len == 0 {
+        (out, 1)
+    } else {
+        (out, len)
+    }
 }
 
 /// The compositor: resources per GPU device, rebuilt when the device changes.
@@ -1062,6 +1525,7 @@ impl Compositor<UiState> for Fx {
 
         let can_animate_fx = !reduced && rim_active && look.effects;
         self.shots.sync(t, can_animate_fx);
+        let typing_boost = self.shots.typing_boost(t);
 
         let border_override =
             f.rt.state
@@ -1084,6 +1548,7 @@ impl Compositor<UiState> for Fx {
         let mut layers: Vec<FxLayer> = Vec::new();
         let mut slots: Vec<FxSlot> = Vec::new();
         let mut scratch: Vec<FxLayer> = Vec::new();
+        let mut drew_composer_rim = false;
 
         for (n, i) in f.rt.instances.iter().enumerate() {
             if i.params[1] != KIND_EFFECT {
@@ -1092,7 +1557,7 @@ impl Compositor<UiState> for Fx {
             let kind = f.rt.marks.get(n).copied().unwrap_or(0);
             if matches!(
                 kind,
-                COMPOSER_RIM | FOCUS_AURA | TILE_AURA | SEND_BURST | THEME_REVEAL
+                COMPOSER_RIM | FOCUS_AURA | TILE_AURA | SEND_BURST | THEME_REVEAL | COMPOSER_LAUNCH
             ) && !theme_effects_on
             {
                 continue;
@@ -1120,6 +1585,25 @@ impl Compositor<UiState> for Fx {
                         slots.push(slot);
                     }
                 }
+                COMPOSER_LAUNCH => {
+                    if !can_animate_fx {
+                        continue;
+                    }
+                    scratch.clear();
+                    self.shots.emit_composer_launch(
+                        burst_style,
+                        i.uv,
+                        shape,
+                        t,
+                        dark,
+                        &mut scratch,
+                    );
+                    for l in scratch.drain(..) {
+                        at.push(n as u32);
+                        layers.push(l);
+                        slots.push(slot);
+                    }
+                }
                 THEME_REVEAL => {
                     if !can_animate_fx {
                         continue;
@@ -1134,12 +1618,15 @@ impl Compositor<UiState> for Fx {
                     }
                 }
                 _ => {
+                    // Keep `TILE_AURA` calm (`layer_reduced = true`) so tall split-pane
+                    // inner HUD frames never spin continuous 120 Hz redraws on their own,
+                    // concentrating live shader motion on the focused composer.
                     let layer_reduced =
-                        reduced || (matches!(kind, FOCUS_AURA | TILE_AURA) && !rim_active);
+                        reduced || kind == TILE_AURA || (kind == FOCUS_AURA && !rim_active);
                     let active_motion = !layer_reduced && rim_active && theme_effects_on;
                     let (slices, slice_len) =
                         corner_shape_slices(i.rect, i.radii, i.clip, i.fade, k);
-                    for &(slice_shape, slice_slot) in &slices[..slice_len] {
+                    for &(slice_shape, slice_clip, slice_fade) in &slices[..slice_len] {
                         let Some(l) = static_layer(
                             kind,
                             border_override,
@@ -1148,18 +1635,38 @@ impl Compositor<UiState> for Fx {
                             t,
                             active_motion,
                             dark,
+                            typing_boost,
                         ) else {
                             continue;
                         };
-                        at.push(n as u32);
-                        layers.push(l);
-                        slots.push(slice_slot);
+                        if matches!(kind, FOCUS_AURA | COMPOSER_RIM) {
+                            drew_composer_rim = true;
+                        }
+                        if matches!(kind, TILE_AURA | FOCUS_AURA | COMPOSER_RIM) {
+                            let (rim_clips, rim_len) = hollow_perimeter_clips(
+                                i.rect,
+                                slice_shape.radius,
+                                slice_clip,
+                                slice_fade,
+                                k,
+                            );
+                            for &rim_clip in &rim_clips[..rim_len] {
+                                at.push(n as u32);
+                                layers.push(l.clone());
+                                slots.push(FxSlot::default().scale(k).clip(rim_clip, slice_fade));
+                            }
+                        } else {
+                            at.push(n as u32);
+                            layers.push(l);
+                            slots.push(FxSlot::default().scale(k).clip(slice_clip, slice_fade));
+                        }
                     }
                 }
             }
         }
 
-        self.animating = layers.iter().any(FxLayer::is_animating);
+        self.animating = layers.iter().any(FxLayer::is_animating)
+            || (drew_composer_rim && can_animate_fx && self.shots.typing_active(t));
         if layers.is_empty() {
             f.draw_ui();
             return;
@@ -1228,6 +1735,7 @@ mod tests {
             DesktopBorderFx::Dither,
             DesktopBorderFx::Halftone,
             DesktopBorderFx::Electric,
+            DesktopBorderFx::Plasma,
             DesktopBorderFx::MeshGradient,
         ];
         for style in styles {
@@ -1269,6 +1777,7 @@ mod tests {
                         }
                         DesktopBorderFx::LiquidMetal
                         | DesktopBorderFx::Electric
+                        | DesktopBorderFx::Plasma
                         | DesktopBorderFx::MeshGradient => {
                             assert!(
                                 live.is_animating(),
@@ -1383,7 +1892,65 @@ mod tests {
                 out.is_empty(),
                 "{variant:?} must prune back to 0 layers after lifetime"
             );
+
+            // Full-composer launch (`COMPOSER_LAUNCH`) also animates mid-flight and prunes to 0 FPS.
+            trigger_send_burst();
+            pool.sync(20.0, true);
+            out.clear();
+            pool.emit_composer_launch(
+                DesktopBurstFx::None,
+                sample_payload(),
+                sample_shape(),
+                20.12,
+                true,
+                &mut out,
+            );
+            assert!(out.is_empty(), "composer launch None must emit 0 layers");
+            pool.emit_composer_launch(
+                variant,
+                sample_payload(),
+                sample_shape(),
+                20.12,
+                true,
+                &mut out,
+            );
+            assert!(
+                !out.is_empty(),
+                "composer launch {variant:?} should emit active layer(s) mid-burst"
+            );
+            assert!(out.iter().all(FxLayer::is_animating));
+
+            let after_launch = 20.0 + SEND_BURST_LIFE + 0.05;
+            pool.sync(after_launch, true);
+            out.clear();
+            pool.emit_composer_launch(
+                variant,
+                sample_payload(),
+                sample_shape(),
+                after_launch,
+                true,
+                &mut out,
+            );
+            assert!(
+                out.is_empty(),
+                "composer launch {variant:?} must prune back to 0 layers after lifetime"
+            );
         }
+
+        // Typing reactive pulse surges immediately and decays back to 0 FPS after 0.36s.
+        let mut typing_pool = OneShotState::new();
+        typing_pool.sync(30.0, true);
+        assert!(!typing_pool.typing_active(30.0));
+        trigger_typing_pulse();
+        typing_pool.sync(30.0, true);
+        assert!(typing_pool.typing_active(30.05));
+        assert!(typing_pool.typing_boost(30.05) > 0.5);
+        typing_pool.sync(30.0 + TYPING_ENERGY_LIFE + 0.02, true);
+        assert!(!typing_pool.typing_active(30.0 + TYPING_ENERGY_LIFE + 0.02));
+        assert_eq!(
+            typing_pool.typing_boost(30.0 + TYPING_ENERGY_LIFE + 0.02),
+            0.0
+        );
 
         // Theme reveal lifecycle: prism sweep + aurora wash, then prunes back to 0 layers.
         let mut pool = OneShotState::new();
@@ -1494,5 +2061,70 @@ mod tests {
         assert_eq!(quads[1].0.radius, 0.0);
         assert_eq!(quads[2].0.radius, 12.0);
         assert_eq!(quads[3].0.radius, 12.0);
+    }
+
+    #[test]
+    fn border_material_palette_provides_high_contrast_and_keeps_neutral_themes_neutral() {
+        let lum = |c: Rgb| 0.2126 * c.0[0] + 0.7152 * c.0[1] + 0.0722 * c.0[2];
+        let (c0, hot, deep, warm, cool) = border_material_palette([0.92, 0.45, 0.14, 1.0], true);
+        assert!(
+            lum(hot) - lum(deep) > 0.70,
+            "structured border shaders need strong hot-to-deep luminance contrast: hot={}, deep={}",
+            lum(hot),
+            lum(deep)
+        );
+        // Warm and cool analogous stops must diverge noticeably from c0 so Mesh / Aura are not monochrome.
+        let dist = |a: Rgb, b: Rgb| {
+            ((a.0[0] - b.0[0]).powi(2) + (a.0[1] - b.0[1]).powi(2) + (a.0[2] - b.0[2]).powi(2))
+                .sqrt()
+        };
+        assert!(dist(c0, warm) > 0.12, "warm analogous stop too close to c0");
+        assert!(dist(c0, cool) > 0.12, "cool analogous stop too close to c0");
+
+        // Achromatic gray theme must keep warm and cool stops purely neutral (R == G == B).
+        let (_, _, _, n_warm, n_cool) = border_material_palette([0.5, 0.5, 0.5, 1.0], true);
+        for c in [n_warm, n_cool] {
+            assert!(
+                (c.0[0] - c.0[1]).abs() < 1e-3 && (c.0[1] - c.0[2]).abs() < 1e-3,
+                "neutral theme must not invent rainbow chroma: {c:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hollow_perimeter_clips_culls_large_tile_interiors_without_splitting_compact_composers() {
+        let (_, compact_len) = hollow_perimeter_clips(
+            [40.0, 40.0, 1200.0, 108.0],
+            14.0,
+            [0.0, 0.0, 1400.0, 200.0],
+            [0; 4],
+            2.0,
+        );
+        assert_eq!(compact_len, 1, "compact composer keeps a single draw slot");
+
+        let tile_rect = [100.0, 60.0, 1600.0, 2000.0];
+        let tile_clip = [0.0, 0.0, 2000.0, 2200.0];
+        let (bands, band_len) = hollow_perimeter_clips(tile_rect, 12.0, tile_clip, [0; 4], 2.0);
+        assert_eq!(
+            band_len, 4,
+            "tall split pane splits into 4 hollow perimeter bands"
+        );
+
+        // Verify the 4 bands cover < 18% of the split pane's interior pixels.
+        let full_area = tile_rect[2] * tile_rect[3];
+        let band_area: f32 = bands[..band_len]
+            .iter()
+            .map(|c| {
+                let x0 = c[0].max(tile_rect[0]);
+                let y0 = c[1].max(tile_rect[1]);
+                let x1 = c[2].min(tile_rect[0] + tile_rect[2]);
+                let y1 = c[3].min(tile_rect[1] + tile_rect[3]);
+                (x1 - x0).max(0.0) * (y1 - y0).max(0.0)
+            })
+            .sum();
+        assert!(
+            band_area < full_area * 0.18,
+            "hollow perimeter bands ({band_area}) should cull >82% of split-pane area ({full_area})"
+        );
     }
 }

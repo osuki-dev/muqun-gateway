@@ -1713,6 +1713,7 @@
   "Metal": "Métal",
   "Neon": "Néon",
   "Electric": "Électrique",
+  "Plasma": "Plasma",
   "Mesh": "Aurore",
   "Halftone": "Trame",
   "Dither": "Tramage",
@@ -1764,5 +1765,7 @@
   "Link another Mac, Linux, or Windows computer": "Link another Mac, Linux, or Windows computer",
   "Switch workspaces or mention @computer from one Desktop window.": "Switch workspaces or mention @computer from one Desktop window.",
   "Computers settings": "Computers settings",
-  "Skip guide": "Skip guide"
+  "Skip guide": "Skip guide",
+  "Split pane inner border": "Bordure interne du panneau divisé",
+  "Inset HUD shader rim inside the active split pane.": "Contour interne HUD en shader à l’intérieur du panneau divisé actif."
 }

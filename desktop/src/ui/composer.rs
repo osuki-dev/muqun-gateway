@@ -325,12 +325,14 @@ pub fn take_paste(s: &mut UiState, content: &rune::ClipboardContent) -> bool {
     let files = content.files();
     if !files.is_empty() {
         attach_dropped_files(s, files);
+        super::fx::trigger_typing_pulse();
         return true;
     }
     if let Some(image) = content.image() {
         let token = s.next_token;
         stage_png(s, image.png().to_vec());
         insert_staged_image_pill(s, token);
+        super::fx::trigger_typing_pulse();
         return true;
     }
     false
@@ -593,16 +595,22 @@ pub fn composer_card_sized(
             inset: false,
         })
         .motion(look.focus_fade());
+    let fx_ready = look.effects && super::fx::fx_enabled();
     let show_border = active && look.focus_border;
-    let gpu_aura = show_border && look.effects && super::fx::fx_enabled();
+    let gpu_aura = show_border && fx_ready;
     let card = look.glow(card, c0, if show_border && !gpu_aura { 0.28 } else { 0.0 });
+    // Always wrap `card` in the same unclipped outer shell regardless of focus
+    // so `"draft"` never changes tree depth (preserving native click/paste focus)
+    // while `Electric` / `Plasma` / `Neon` / `Theme` outer rims and full-card
+    // launch bursts are never clipped by `panel`.
+    let mut shell = el().w_full().radius(radius).child(card.w_full());
     if gpu_aura {
         let aura = if busy && look.motion {
             el().key("composer-energy")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .radius(radius)
                 .effect(super::fx::COMPOSER_RIM)
-                .effect_bleed(28.0)
+                .effect_bleed(22.0)
                 .effect_data(super::fx::data(c0, 1.0))
                 .inert()
                 .a11y_hidden()
@@ -611,17 +619,21 @@ pub fn composer_card_sized(
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .radius(radius)
                 .effect(super::fx::FOCUS_AURA)
-                .effect_bleed(26.0)
+                .effect_bleed(20.0)
                 .effect_data(super::fx::data(c0, 1.0))
                 .inert()
                 .a11y_hidden()
         };
-        // Keep `card` as the invariant root element across unfocused/focused
-        // transitions so `"draft"` never remounts or loses clipboard/keyboard focus.
-        card.child(aura)
-    } else {
-        card
+        shell = shell.child(aura);
     }
+    if active && fx_ready {
+        shell = shell.child(super::fx::composer_launch_slot(
+            "composer-launch",
+            radius,
+            c0,
+        ));
+    }
+    shell
 }
 
 /// A composer card (a [`Look::panel`](crate::theme::look::Look::panel))
@@ -1341,6 +1353,9 @@ pub(super) fn on_draft_change(s: &mut UiState, slot: Slot) {
     s.persist_draft(slot);
 
     let snap_text = draft_of(s, slot).text.clone();
+    if prev != snap_text {
+        super::fx::trigger_typing_pulse();
+    }
     let snap_caret = draft_caret(draft_of(s, slot));
     s.draft_snap = snap_text;
     s.draft_snap_caret = snap_caret;

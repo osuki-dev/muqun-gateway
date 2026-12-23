@@ -1800,18 +1800,24 @@ fn tile(
             .a11y_hidden(),
     );
     body = body.children(outline);
-    // Docked split panes indicate focus via `tile-scrim` contrast and header tone
-    // without an outer focus border; floating cards only draw one when opted in.
-    let tile_gpu_aura =
-        floating && split_focus && look.effects && look.focus_border && super::fx::fx_enabled();
+    // Inset HUD inner chamber rim (`2.5pt` inside the outer 1pt panel frame) so
+    // the 2pt split gap stays crisp while the active split pane gets a sleek
+    // cockpit viewfinder inner border when opted in (`Split pane inner border`).
+    let tile_gpu_aura = (floating || s.cfg.appearance.split_gap() > 1.0)
+        && split_focus
+        && look.effects
+        && look.split_focus_border
+        && super::fx::fx_enabled();
     if tile_gpu_aura {
+        const INSET: f32 = 2.5;
+        let inner_radii = tile_radii.map(|r| if r > 0.0 { (r - INSET).max(2.0) } else { 0.0 });
         let [c0, _, _] = look.highlight_colors(k);
         body = body.child(
             el().key("tile-focus-aura")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .corners(tile_radii)
+                .pin(Some(INSET), Some(INSET), Some(INSET), Some(INSET))
+                .corners(inner_radii)
                 .effect(super::fx::TILE_AURA)
-                .effect_bleed(22.0)
+                .effect_bleed(14.0)
                 .effect_data(super::fx::data(c0, 1.0))
                 .inert()
                 .a11y_hidden(),
@@ -4752,7 +4758,7 @@ mod tests {
     }
 
     #[test]
-    fn split_panes_and_composers_default_to_no_focus_border_and_keep_draft_focus_on_click() {
+    fn split_panes_and_composers_support_off_inset_inner_border_and_keep_draft_focus_on_click() {
         use rune::{Env, Runtime};
 
         let (tx, _rx) = crate::model::commands::channel();
@@ -4760,46 +4766,78 @@ mod tests {
         crate::ui::test_state::split(&mut s);
         s.splash = None;
         s.cfg.appearance.theme_effects = true;
+        s.cfg.appearance.border_fx = Some("none".into());
         s.cfg.appearance.split_gap = Some(2.0);
         s.focus_tile(0);
         s.draft.focused = true;
 
         let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
         rt.track_marks = true;
-        for _ in 0..10 {
+        for _ in 0..15 {
             rt.frame(1.0 / 60.0);
         }
 
-        // 1. Default (`border_fx = None`): neither the split pane nor the composer draws a focus border.
+        // 1. `border_fx = Some("none")` (`Off` at the end of Focus border): zero border shaders.
         assert!(
             !rt.marks.iter().any(|&m| matches!(
                 m,
-                crate::ui::fx::TILE_AURA
-                    | crate::ui::fx::FOCUS_AURA
-                    | crate::ui::fx::COMPOSER_RIM
+                crate::ui::fx::TILE_AURA | crate::ui::fx::FOCUS_AURA | crate::ui::fx::COMPOSER_RIM
             )),
-            "default Focus border (Off) must emit no split-pane or composer border shader, got {:?}",
+            "Focus border = Off must emit no split-pane or composer border shader, got {:?}",
             rt.marks
         );
 
-        // 2. Explicit `border_fx = Some("halftone")`: docked split pane still stays borderless,
-        // while the focused composer emits its border without changing tree depth, and clicking
-        // the parked second pane immediately gives `"draft"` native Rune keyboard/paste focus.
-        rt.state.cfg.appearance.border_fx = Some("halftone".into());
+        // 2. Explicit `border_fx = Some("electric")`: both the composer and the 2.5pt-inset
+        // split-pane HUD inner rim light up, and `split_focus_border = false` turns off ONLY
+        // the split-pane inner rim while keeping the composer border and draft focus stable.
+        rt.state.cfg.appearance.border_fx = Some("electric".into());
         rt.invalidate();
-        for _ in 0..5 {
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+        if crate::ui::fx::fx_enabled() {
+            let tile_aura_inst = rt
+                .marks
+                .iter()
+                .enumerate()
+                .find(|(idx, &m)| {
+                    m == crate::ui::fx::TILE_AURA
+                        && rt
+                            .instances
+                            .get(*idx)
+                            .is_some_and(|i| i.params[1] == rune::render::KIND_EFFECT)
+                })
+                .and_then(|(idx, _)| rt.instances.get(idx))
+                .expect("split_focus_border=true must emit inset KIND_EFFECT TILE_AURA");
+            assert!(
+                tile_aura_inst.radii.iter().all(|&r| r.abs() >= 7.0),
+                "inset split-pane inner border must follow rounded inner corners, got {:?}",
+                tile_aura_inst.radii
+            );
+            assert!(
+                rt.marks
+                    .iter()
+                    .any(|&m| matches!(m, crate::ui::fx::FOCUS_AURA | crate::ui::fx::COMPOSER_RIM)),
+                "explicit Focus border must light the focused composer"
+            );
+        }
+
+        rt.state.cfg.appearance.split_focus_border = false;
+        rt.invalidate();
+        rt.settle_all();
+        for _ in 0..20 {
             rt.frame(1.0 / 60.0);
         }
         assert!(
             !rt.marks.contains(&crate::ui::fx::TILE_AURA),
-            "docked split panes must never draw outer TILE_AURA box-in-a-box border"
+            "turning off Split pane inner border must suppress TILE_AURA independently"
         );
         if crate::ui::fx::fx_enabled() {
             assert!(
                 rt.marks
                     .iter()
                     .any(|&m| matches!(m, crate::ui::fx::FOCUS_AURA | crate::ui::fx::COMPOSER_RIM)),
-                "explicit Focus border must still light the focused composer"
+                "turning off Split pane inner border must preserve composer Focus border"
             );
         }
 

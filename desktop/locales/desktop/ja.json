@@ -1713,6 +1713,7 @@
   "Metal": "液体金属",
   "Neon": "ネオン",
   "Electric": "電撃",
+  "Plasma": "プラズマ",
   "Mesh": "オーロラ",
   "Halftone": "網点",
   "Dither": "ディザ",
@@ -1764,5 +1765,7 @@
   "Link another Mac, Linux, or Windows computer": "Link another Mac, Linux, or Windows computer",
   "Switch workspaces or mention @computer from one Desktop window.": "Switch workspaces or mention @computer from one Desktop window.",
   "Computers settings": "Computers settings",
-  "Skip guide": "Skip guide"
+  "Skip guide": "Skip guide",
+  "Split pane inner border": "分割ペインの内側フレーム",
+  "Inset HUD shader rim inside the active split pane.": "アクティブな分割ペインの内側に HUD シェーダー内枠を描画します。"
 }

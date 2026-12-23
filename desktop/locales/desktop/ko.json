@@ -1713,6 +1713,7 @@
   "Metal": "리퀴드 메탈",
   "Neon": "네온",
   "Electric": "전류",
+  "Plasma": "플라즈마",
   "Mesh": "오로라",
   "Halftone": "하프톤",
   "Dither": "디더링",
@@ -1764,5 +1765,7 @@
   "Link another Mac, Linux, or Windows computer": "Link another Mac, Linux, or Windows computer",
   "Switch workspaces or mention @computer from one Desktop window.": "Switch workspaces or mention @computer from one Desktop window.",
   "Computers settings": "Computers settings",
-  "Skip guide": "Skip guide"
+  "Skip guide": "Skip guide",
+  "Split pane inner border": "분할 패널 내부 테두리",
+  "Inset HUD shader rim inside the active split pane.": "활성 분할 패널 안쪽에 내장형 HUD 셰이더 내부 테두리를 표시합니다."
 }

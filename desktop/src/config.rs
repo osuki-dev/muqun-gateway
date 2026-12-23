@@ -552,10 +552,14 @@ pub struct Appearance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ambient_fx: Option<String>,
     /// Optional user override for focused composer / split-pane shader border
-    /// (`None` follows the active theme; `"liquid-metal"`, `"neon"`, `"electric"`,
-    /// `"halftone"`, `"dither"`, `"aura"`).
+    /// (`None` / `"none"` = off; `"theme"` follows active theme; `"liquid-metal"`,
+    /// `"neon"`, `"electric"`, `"mesh-gradient"`, `"halftone"`, `"dither"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub border_fx: Option<String>,
+    /// Draw an inset HUD inner shader rim inside the active split pane when
+    /// `border_fx` is enabled.
+    #[serde(default = "default_true")]
+    pub split_focus_border: bool,
     /// Optional user override for prompt-submit one-shot GPU burst
     /// (`None` follows the active theme; `"sparkles"`, `"shockwave"`, `"ripple"`,
     /// `"zap"`, `"none"`).
@@ -635,12 +639,13 @@ impl Appearance {
         self.custom_split_gap().unwrap_or(Self::DEFAULT_SPLIT_GAP)
     }
 
-    /// Whether an explicit focus border style is enabled (`None` or `"none"` keeps focus borders off).
+    /// Whether focus border shaders are enabled (`Some("none")` turns focus borders off).
     pub fn focus_border_enabled(&self) -> bool {
-        self.border_fx
+        !self
+            .border_fx
             .as_deref()
             .map(str::trim)
-            .is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("none"))
+            .is_some_and(|v| v.eq_ignore_ascii_case("none"))
     }
 }
 
@@ -654,6 +659,7 @@ impl Default for Appearance {
             theme_effects: true,
             ambient_fx: None,
             border_fx: None,
+            split_focus_border: true,
             send_burst: None,
             density: Density::Comfortable,
             text_scale: 1.0,
@@ -1033,6 +1039,7 @@ pub enum ConfigEdit {
     ThemeEffects(bool),
     AmbientFx(Option<String>),
     BorderFx(Option<String>),
+    SplitFocusBorder(bool),
     SendBurst(Option<String>),
     WindowOpacity(Option<f32>),
     SplitGap(Option<f32>),
@@ -1206,6 +1213,7 @@ impl ConfigEdit {
             | Self::ThemeEffects(_)
             | Self::AmbientFx(_)
             | Self::BorderFx(_)
+            | Self::SplitFocusBorder(_)
             | Self::SendBurst(_)
             | Self::WindowOpacity(_)
             | Self::SplitGap(_)
@@ -1281,8 +1289,14 @@ impl DesktopConfig {
                 });
             }
             ConfigEdit::BorderFx(fx) => {
-                self.appearance.border_fx = fx
-                    .filter(|s| crate::theme::pack::DesktopBorderFx::from_word(s.trim()).is_some());
+                self.appearance.border_fx = fx.and_then(|s| {
+                    let w = s.trim().to_ascii_lowercase();
+                    (w == "none" || crate::theme::pack::DesktopBorderFx::from_word(&w).is_some())
+                        .then_some(w)
+                });
+            }
+            ConfigEdit::SplitFocusBorder(on) => {
+                self.appearance.split_focus_border = on;
             }
             ConfigEdit::SendBurst(fx) => {
                 self.appearance.send_burst = fx
@@ -2878,6 +2892,10 @@ mod tests {
         );
         assert_eq!(
             ConfigEdit::SplitGap(Some(1.0)).save_targets(),
+            SaveTargets::USER_CONFIG
+        );
+        assert_eq!(
+            ConfigEdit::SplitFocusBorder(false).save_targets(),
             SaveTargets::USER_CONFIG
         );
         assert_eq!(

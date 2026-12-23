@@ -29,8 +29,10 @@ pub struct Look {
     /// (`!reduced_motion && theme_effects && !gpu_lost()`).
     pub effects: bool,
     /// Explicit focus border shader opted in (`Settings → Appearance → Focus border`).
-    /// Off by default so composers and split panes stay clean and borderless.
+    /// Off by default so composers stay clean and borderless unless chosen.
     pub focus_border: bool,
+    /// Inset HUD inner shader rim inside the focused split pane (`Split pane inner border`).
+    pub split_focus_border: bool,
     pub dark: bool,
     /// User's custom global desktop opacity (`0.35..=1.0`), when configured
     /// and transparency is not reduced.
@@ -185,6 +187,7 @@ impl Look {
             motion: !appearance.reduced_motion,
             effects: !appearance.reduced_motion && appearance.theme_effects && !lost,
             focus_border: appearance.focus_border_enabled(),
+            split_focus_border: appearance.focus_border_enabled() && appearance.split_focus_border,
             dark,
             opacity,
         }
