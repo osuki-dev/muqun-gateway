@@ -93,6 +93,8 @@ export type WebViewThemeSnapshot = Readonly<{
   reducedMotion: boolean;
   reducedTransparency: boolean;
   textScale: number;
+  /** Custom global window opacity (`0..=1`) when configured by the user. */
+  windowOpacity?: number;
   colors: WebViewThemeColors;
 }>;
 

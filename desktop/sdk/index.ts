@@ -392,6 +392,8 @@ export type PluginThemeContext = Readonly<{
   reducedMotion: boolean;
   reducedTransparency: boolean;
   textScale: number;
+  /** Custom global window opacity (`0..=1`) when configured by the user. */
+  windowOpacity?: number;
 }>;
 
 export type PluginCapabilities = Readonly<{
@@ -1408,6 +1410,12 @@ function snapshot(value: unknown, fallbackLocale = "en"): PluginContext {
         theme.textScale > 0
           ? theme.textScale
           : 1,
+      ...(typeof theme.windowOpacity === "number" &&
+      Number.isFinite(theme.windowOpacity) &&
+      theme.windowOpacity >= 0 &&
+      theme.windowOpacity <= 1
+        ? { windowOpacity: theme.windowOpacity }
+        : {}),
     }),
     platform:
       context.platform === "linux" ||
