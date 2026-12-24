@@ -1,7 +1,6 @@
 {
   "name": "@muqun/desktop",
-  "version": "0.1.0-dev",
-  "private": true,
+  "version": "0.1.0",
   "description": "Type-safe plugin, inline fence renderer, lifecycle sync, and WebView SDK for Muqun Desktop.",
   "license": "Apache-2.0",
   "type": "module",

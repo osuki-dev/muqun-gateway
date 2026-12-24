@@ -104,10 +104,10 @@ jobs:
           echo "provenance: $NPM_CONFIG_PROVENANCE"
           npm publish --dry-run --access public
           npm publish --access public
-          echo "published: $(bun pm view "${{ needs.decide.outputs.pkg_name }}@${{ needs.decide.outputs.version }}" version)"
+          echo "published ${{ needs.decide.outputs.pkg_name }}@${{ needs.decide.outputs.version }} (npm registry replication may take a minute)"
 
       - name: Tag sdk-v${{ needs.decide.outputs.version }}
         run: |
           TAG="sdk-v${{ needs.decide.outputs.version }}"
-          git tag "$TAG"
-          git push origin "$TAG"
+          git tag -f "$TAG"
+          git push origin "$TAG" --force
