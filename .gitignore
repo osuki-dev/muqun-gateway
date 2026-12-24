@@ -36,3 +36,5 @@ id_ed25519
 /release-notes/unreleased.md
 /release-notes/desktop-unreleased.md
 /desktop/sdk/dist
+/desktop/plugins/node_modules/
+/desktop/plugins/*/node_modules/

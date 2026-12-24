@@ -12,7 +12,11 @@ export type PluginCategory = "core" | "tools" | "diagnostics" | "extensions";
  * Read-only workspace/Git/session context, plugin-owned persistent storage (`MUQUN_PLUGIN_DATA_DIR`),
  * and local UI navigation effects are available out of the box without permissions.
  */
-export type PluginPermission = "composer.draft.append" | "gateway.bridge" | "config.sync";
+export type PluginPermission =
+  | "composer.draft.append"
+  | "gateway.bridge"
+  | "config.sync"
+  | "mcp.provider";
 
 export type PluginCapabilityRequirement =
   | "native-view"
@@ -21,7 +25,8 @@ export type PluginCapabilityRequirement =
   | "webview-entry"
   | "markdown-fences"
   | "lifecycle"
-  | "worker";
+  | "worker"
+  | "mcp-provider";
 
 export type PluginBuiltinIcon =
   | "terminal"
@@ -105,6 +110,22 @@ export interface PluginLifecycleContribution {
   readonly intervalSeconds?: number;
 }
 
+/** Caller scope ceiling in Gateway's MCP Hub. Remote peer (`all`) scope is disallowed for Desktop plugins. */
+export type PluginMcpScope = "local_only" | "tasks";
+
+export interface PluginMcpContribution {
+  /** Upstream server ID registered in Gateway's MCP Hub (`1..48` lowercase `[a-z0-9_-]`, never `"muqun"`). */
+  readonly id: string;
+  /** Human-readable label shown in Gateway, Desktop, and Mobile App MCP Hub listings. */
+  readonly label?: string;
+  /** Package-relative Bun MCP stdio entrypoint script (e.g. `"mcp.ts"`). */
+  readonly entry: string;
+  /** Allowed caller scope (`"tasks"` by default: local owner + local sub-tasks; never remote peers). */
+  readonly scope?: PluginMcpScope;
+  /** Per-call timeout in seconds (`1..=120`, default `45`). */
+  readonly timeoutSeconds?: number;
+}
+
 export interface PluginContributes {
   /** Buttons added to the Home / Session composer toolbar. */
   readonly composerTools?: readonly PluginActionHookContribution[];
@@ -116,8 +137,10 @@ export interface PluginContributes {
   readonly statusBadge?: PluginStatusBadgeContribution;
   /** Inline Markdown fenced code-block renderers inside the chat timeline. */
   readonly markdownFences?: readonly PluginMarkdownFenceContribution[];
-  /** Independent background lifecycle hooks (startup, config sync, periodic timer). */
+  /** Independent background lifecycle hooks (startup, config sync, periodic timer, disable). */
   readonly lifecycle?: PluginLifecycleContribution;
+  /** Local MCP server capability (tools + SEP-2640 skills) auto-registered into Gateway's MCP Hub while enabled. */
+  readonly mcp?: PluginMcpContribution;
 }
 
 export interface MuqunPackageConfig<
@@ -184,6 +207,7 @@ const VALID_PERMISSIONS = new Set<string>([
   "composer.draft.append",
   "gateway.bridge",
   "config.sync",
+  "mcp.provider",
 ]);
 const VALID_REQUIRES = new Set<string>([
   "native-view",
@@ -193,7 +217,49 @@ const VALID_REQUIRES = new Set<string>([
   "markdown-fences",
   "lifecycle",
   "worker",
+  "mcp-provider",
 ]);
+const VALID_MCP_SCOPES = new Set<string>(["local_only", "tasks"]);
+
+function validateMcpContribution(
+  mcp: PluginMcpContribution | undefined,
+  permissions: readonly string[],
+): void {
+  if (!mcp) return;
+  if (!permissions.includes("mcp.provider")) {
+    throw new Error('`contributes.mcp` requires `"mcp.provider"` in `permissions`.');
+  }
+  if (
+    !mcp.id ||
+    mcp.id === "muqun" ||
+    mcp.id.length > 48 ||
+    !/^[a-z0-9][a-z0-9_-]{0,47}$/.test(mcp.id)
+  ) {
+    throw new Error(
+      `Invalid \`contributes.mcp.id\` "${String(mcp.id)}": expected 1..48 lowercase [a-z0-9_-] characters and not "muqun".`,
+    );
+  }
+  if (!isRelativePackagePath(mcp.entry)) {
+    throw new Error("`contributes.mcp.entry` must be a package-relative file path.");
+  }
+  if (mcp.scope !== undefined && !VALID_MCP_SCOPES.has(mcp.scope)) {
+    throw new Error(
+      `Invalid \`contributes.mcp.scope\` "${String(mcp.scope)}": expected "local_only" or "tasks".`,
+    );
+  }
+  if (
+    mcp.label !== undefined &&
+    (!mcp.label.trim() || mcp.label.length > 120 || /[\x00-\x1f\x7f]/.test(mcp.label))
+  ) {
+    throw new Error("`contributes.mcp.label` must be 1..120 printable characters.");
+  }
+  if (
+    mcp.timeoutSeconds !== undefined &&
+    (!Number.isInteger(mcp.timeoutSeconds) || mcp.timeoutSeconds < 1 || mcp.timeoutSeconds > 120)
+  ) {
+    throw new Error("`contributes.mcp.timeoutSeconds` must be an integer between 1 and 120.");
+  }
+}
 
 function isRelativePackagePath(path: string): boolean {
   if (!path || path.startsWith("/") || path.startsWith("\\") || path.includes("\0")) {
@@ -281,6 +347,7 @@ export function definePackageManifest<
       throw new Error(`Unsupported plugin capability requirement: ${String(req)}`);
     }
   }
+  validateMcpContribution(muqun.contributes?.mcp, muqun.permissions ?? []);
   const commandIds = new Set<string>();
   for (const cmd of muqun.commands ?? []) {
     if (!cmd.id.trim() || !cmd.title.trim()) {
@@ -309,6 +376,7 @@ export function definePluginManifest(
       throw new Error(`Unsupported plugin permission: ${String(permission)}`);
     }
   }
+  validateMcpContribution(manifest.contributes?.mcp, manifest.permissions ?? []);
   return Object.freeze(manifest);
 }
 

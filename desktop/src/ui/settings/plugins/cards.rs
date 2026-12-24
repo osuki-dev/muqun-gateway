@@ -76,6 +76,9 @@ fn card(s: &UiState, k: &Kit, plugin: &dyn DesktopPlugin, width: f32) -> El {
     if !fences.is_empty() {
         sub_parts.push(format!("```{}", fences.join(", ")));
     }
+    if let Some(mcp_id) = plugin.mcp_upstream_id() {
+        sub_parts.push(format!("mcp:{mcp_id}"));
+    }
     let subtitle_line = sub_parts.join(" · ");
 
     let icon_badge = el()
@@ -220,6 +223,8 @@ fn card(s: &UiState, k: &Kit, plugin: &dyn DesktopPlugin, width: f32) -> El {
         let perm_label = match perm {
             "composer.draft.append" => tr_ref(language, "Draft access"),
             "gateway.bridge" => tr_ref(language, "Gateway bridge"),
+            "config.sync" => tr_ref(language, "Config sync"),
+            "mcp.provider" => tr_ref(language, "MCP capability"),
             _ => perm,
         };
         tags = tags.child(

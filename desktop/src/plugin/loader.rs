@@ -345,6 +345,157 @@ impl ExternalPlugin {
         res
     }
 
+    /// Headless MCP stdio handshake + `tools/list` + `skills/list` smoke verification
+    /// used by `muqun-desktop --verify-plugin <dir>`.
+    pub fn smoke_test_mcp(&self, entry_rel: &str) -> Result<serde_json::Value, String> {
+        use std::io::{BufRead, BufReader, Write};
+        let Some(bun) = self.resolve_bun_binary() else {
+            return Err("Bun runtime is unavailable".into());
+        };
+        let (_, entry_path) =
+            crate::plugin::mcp_capability::resolve_confined_entry(&self.dir, entry_rel)?;
+        let mut cmd = ProcessCommand::new(bun);
+        cmd.arg("run")
+            .arg(&entry_path)
+            .current_dir(&self.dir)
+            .env("MUQUN_PLUGIN_ID", self.id)
+            .env("MUQUN_PLUGIN_DIR", self.dir.as_os_str())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Some(data_dir) = crate::plugin::packages::plugin_data_dir(self.id) {
+            cmd.env("MUQUN_PLUGIN_DATA_DIR", data_dir);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn MCP entry: {e}"))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| String::from("MCP stdin unavailable"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| String::from("MCP stdout unavailable"))?;
+        let mut reader = BufReader::new(stdout);
+
+        let rpc = |stdin: &mut std::process::ChildStdin,
+                   reader: &mut BufReader<std::process::ChildStdout>,
+                   id: u64,
+                   method: &str,
+                   params: serde_json::Value|
+         -> Result<serde_json::Value, String> {
+            let mut req = serde_json::to_vec(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }))
+            .map_err(|e| e.to_string())?;
+            req.push(b'\n');
+            stdin
+                .write_all(&req)
+                .and_then(|_| stdin.flush())
+                .map_err(|e| format!("MCP stdin write failed ({method}): {e}"))?;
+            let mut line = String::new();
+            for _ in 0..32 {
+                line.clear();
+                let n = reader
+                    .read_line(&mut line)
+                    .map_err(|e| format!("MCP stdout read failed ({method}): {e}"))?;
+                if n == 0 {
+                    return Err(format!("MCP server closed stdout during `{method}`"));
+                }
+                let val: serde_json::Value = serde_json::from_str(line.trim())
+                    .map_err(|e| format!("Invalid JSON-RPC line on MCP stdout: {e}"))?;
+                if val.get("id").and_then(serde_json::Value::as_u64) == Some(id) {
+                    if let Some(err) = val.get("error") {
+                        return Err(format!("MCP `{method}` returned error: {err}"));
+                    }
+                    return Ok(val
+                        .get("result")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null));
+                }
+            }
+            Err(format!("MCP `{method}` exceeded frame limit without reply"))
+        };
+
+        let result = (|| -> Result<serde_json::Value, String> {
+            let init = rpc(
+                &mut stdin,
+                &mut reader,
+                1,
+                "initialize",
+                serde_json::json!({
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": { "name": "muqun-verify-plugin", "version": "1.0" }
+                }),
+            )?;
+            stdin
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+                .and_then(|_| stdin.flush())
+                .map_err(|e| format!("Failed to write initialized notification: {e}"))?;
+            let tools_res = rpc(
+                &mut stdin,
+                &mut reader,
+                2,
+                "tools/list",
+                serde_json::json!({}),
+            )?;
+            let tools: Vec<String> = tools_res
+                .get("tools")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|t| {
+                            t.get("name")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if tools.is_empty() {
+                return Err("MCP server returned zero tools from `tools/list`".into());
+            }
+            let skills: Vec<String> = rpc(
+                &mut stdin,
+                &mut reader,
+                3,
+                "skills/list",
+                serde_json::json!({}),
+            )
+            .ok()
+            .and_then(|res| {
+                res.get("skills")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|s| {
+                                s.get("frontmatter")
+                                    .and_then(|f| f.get("name"))
+                                    .and_then(serde_json::Value::as_str)
+                                    .or_else(|| s.get("name").and_then(serde_json::Value::as_str))
+                                    .map(str::to_owned)
+                            })
+                            .collect()
+                    })
+            })
+            .unwrap_or_default();
+            Ok(serde_json::json!({
+                "protocolVersion": init.get("protocolVersion").cloned().unwrap_or(serde_json::Value::Null),
+                "tools": tools,
+                "skills": skills,
+            }))
+        })();
+
+        drop(stdin);
+        crate::platform::plugin_webview::stop(child);
+        result
+    }
+
     fn resolve_script_path(&self, raw: &str) -> PathBuf {
         let trimmed = raw.strip_prefix("bun:").unwrap_or(raw).trim();
         let p = Path::new(trimmed);
@@ -1021,6 +1172,12 @@ impl DesktopPlugin for ExternalPlugin {
         if self.manifest.gateway_bridge {
             perms.push("gateway.bridge");
         }
+        if self.manifest.config_sync {
+            perms.push("config.sync");
+        }
+        if self.manifest.mcp_provider {
+            perms.push("mcp.provider");
+        }
         perms
     }
 
@@ -1602,12 +1759,78 @@ impl DesktopPlugin for ExternalPlugin {
             self.view_errors.lock().unwrap().clear();
             self.tui_launched.lock().unwrap().clear();
             self.web_surfaces.lock().unwrap().clear();
+            *self.status_badge.lock().unwrap() = None;
             self.worker.shutdown();
             self.lifecycle.lock().unwrap().reset();
             self.fence_cache.lock().unwrap().clear();
+            #[cfg(not(test))]
+            if self.manifest.contributes.lifecycle.is_some()
+                || self.manifest.contributes.mcp.is_some()
+            {
+                if let (Some(worker_rel), Some(bun)) = (
+                    self.manifest.worker_entry.clone(),
+                    self.resolve_bun_binary(),
+                ) {
+                    let entry_path = self.resolve_script_path(&worker_rel);
+                    if entry_path.is_file() {
+                        let plugin_id = self.id;
+                        let plugin_dir = self.dir.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("muqun-plugin-disable".into())
+                            .spawn(move || {
+                                let pool = worker::WorkerPool::new(Duration::from_secs(1));
+                                let _ = pool.call_blocking(
+                                    || {
+                                        let mut cmd = ProcessCommand::new(&bun);
+                                        cmd.arg("run")
+                                            .arg(&entry_path)
+                                            .current_dir(&plugin_dir)
+                                            .env("MUQUN_PLUGIN_ID", plugin_id)
+                                            .env("MUQUN_PLUGIN_DIR", plugin_dir.as_os_str());
+                                        if let Some(data_dir) =
+                                            crate::plugin::packages::plugin_data_dir(plugin_id)
+                                        {
+                                            cmd.env("MUQUN_PLUGIN_DATA_DIR", data_dir);
+                                        }
+                                        Ok(cmd)
+                                    },
+                                    "lifecycle",
+                                    serde_json::json!({
+                                        "event": "disable",
+                                        "context": {},
+                                    }),
+                                    Duration::from_secs(3),
+                                );
+                                pool.shutdown();
+                            });
+                    }
+                }
+            }
         } else if self.manifest.notification_entry.is_some() {
             self.notifications.lock().unwrap().armed = true;
         }
+    }
+
+    fn mcp_registration(&self) -> Option<super::mcp_capability::PluginMcpRegistration> {
+        let spec = self.manifest.contributes.mcp.as_ref()?;
+        if !self.manifest.mcp_provider || spec.validate(true).is_err() {
+            return None;
+        }
+        Some(super::mcp_capability::PluginMcpRegistration {
+            plugin_id: self.id.to_owned(),
+            plugin_name: self.manifest.name.clone(),
+            plugin_dir: self.dir.clone(),
+            spec: spec.clone(),
+        })
+    }
+
+    fn mcp_upstream_id(&self) -> Option<&str> {
+        self.manifest
+            .contributes
+            .mcp
+            .as_ref()
+            .filter(|_| self.manifest.mcp_provider)
+            .map(|m| m.id.as_str())
     }
 
     fn is_external(&self) -> bool {
@@ -2281,6 +2504,14 @@ pub fn default_plugin_dirs() -> Vec<PathBuf> {
     }
     dirs.extend(crate::platform::bundled_plugin_dirs());
 
+    let local_plugins = PathBuf::from("desktop/plugins");
+    if local_plugins.is_dir() && !dirs.contains(&local_plugins) {
+        dirs.push(local_plugins);
+    }
+    let crate_plugins = PathBuf::from("plugins");
+    if crate_plugins.is_dir() && !dirs.contains(&crate_plugins) {
+        dirs.push(crate_plugins);
+    }
     let local_assets = PathBuf::from("desktop/assets/plugins");
     if local_assets.is_dir() {
         dirs.push(local_assets);

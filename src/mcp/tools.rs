@@ -9,8 +9,8 @@ use std::time::Duration;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, CancelTaskParams, DetailedTask, GetSkillRequestParams, GetSkillResult,
-    GetTaskParams, GetTaskResult, Implementation, JsonObject, ListResourcesResult,
+    CallToolResult, CancelTaskParams, ContentBlock, DetailedTask, GetSkillRequestParams,
+    GetSkillResult, GetTaskParams, GetTaskResult, Implementation, JsonObject, ListResourcesResult,
     ListSkillsResult, PaginatedRequestParams, ReadResourceDirectoryRequestParams,
     ReadResourceDirectoryResult, ReadResourceRequestParams, ReadResourceResponse,
     ServerCapabilities, ServerConfig, Task as McpTask, TaskPayload, TaskStatus,
@@ -62,6 +62,68 @@ pub(crate) fn ok(mut value: Value) -> CallToolResult {
         return fail("internal", "The call failed.");
     }
     CallToolResult::structured(value)
+}
+
+/// Format an upstream `hub.call_tool` payload while forwarding native MCP
+/// `ImageContent` blocks outside the 16 KiB JSON text budget so screenshots
+/// from browser/computer-use tools arrive intact instead of truncated base64 text.
+pub(crate) fn ok_hub_call(mut flat: Value) -> CallToolResult {
+    const MAX_HUB_IMAGES: usize = 4;
+    const MAX_HUB_IMAGE_BASE64_BYTES: usize = 4 * 1024 * 1024;
+
+    let mut extracted_images: Vec<(String, String)> = Vec::new();
+    let mut total_image_bytes = 0usize;
+
+    if let Some(obj) = flat.as_object_mut() {
+        if let Some(Value::Array(blocks)) = obj.remove("content") {
+            let mut remaining = Vec::new();
+            let mut summaries = Vec::new();
+            for block in blocks {
+                let maybe_img = block.as_object().and_then(|b| {
+                    if b.get("type").and_then(Value::as_str) != Some("image") {
+                        return None;
+                    }
+                    let data = b.get("data").and_then(Value::as_str)?.trim();
+                    let mime = b
+                        .get("mimeType")
+                        .or_else(|| b.get("mime_type"))
+                        .and_then(Value::as_str)?
+                        .trim();
+                    if data.is_empty() || !mime.starts_with("image/") {
+                        return None;
+                    }
+                    Some((data.to_owned(), mime.to_owned()))
+                });
+                if let Some((data, mime)) = maybe_img {
+                    if extracted_images.len() < MAX_HUB_IMAGES
+                        && total_image_bytes.saturating_add(data.len())
+                            <= MAX_HUB_IMAGE_BASE64_BYTES
+                    {
+                        total_image_bytes += data.len();
+                        summaries.push(json!({
+                            "mimeType": mime,
+                            "base64Bytes": data.len(),
+                        }));
+                        extracted_images.push((data, mime));
+                        continue;
+                    }
+                }
+                remaining.push(block);
+            }
+            if !remaining.is_empty() {
+                obj.insert("content".into(), Value::Array(remaining));
+            }
+            if !summaries.is_empty() {
+                obj.insert("images".into(), Value::Array(summaries));
+            }
+        }
+    }
+
+    let mut res = ok(flat);
+    for (data, mime) in extracted_images {
+        res.content.push(ContentBlock::image(data, mime));
+    }
+    res
 }
 
 /// An error result: `{error: <code>, message}`, also as structured content.
@@ -3501,7 +3563,7 @@ impl MuqunMcp {
             .call_tool(caller, server, tool, args.arguments.unwrap_or_else(|| json!({})))
             .await
         {
-            Ok(result) => Ok(ok(super::hub::present_call_result(&result))),
+            Ok(result) => Ok(ok_hub_call(super::hub::present_call_result(&result))),
             Err(super::hub::HubCallError::NotFound(id)) => Ok(fail(
                 "upstream_not_found",
                 &format!("No upstream MCP server '{id}' is registered. Call hub.search_tools to list available servers."),
@@ -3518,6 +3580,7 @@ impl MuqunMcp {
                 "tool_denied",
                 &format!("Tool '{tool}' on upstream MCP server '{server}' is blocked by tool ACL policy."),
             )),
+            Err(super::hub::HubCallError::InvalidArguments(msg)) => Ok(invalid(&msg)),
             Err(super::hub::HubCallError::UpstreamFailed(msg)) => {
                 Ok(fail("upstream_failed", &msg))
             }
@@ -7868,4 +7931,50 @@ for line in sys.stdin:
         }
     }
 
+    #[test]
+    fn ok_hub_call_attaches_native_image_content_without_truncating_base64() {
+        let big_jpeg_b64 = "A".repeat(180_000);
+        let upstream = json!({
+            "server": "freefall",
+            "tool": "freefall_observe",
+            "isError": false,
+            "result": {
+                "content": [
+                    { "type": "text", "text": "{\"seq\":1,\"width\":1280,\"height\":720}" },
+                    { "type": "image", "data": big_jpeg_b64, "mimeType": "image/jpeg" }
+                ],
+                "structuredContent": { "seq": 1, "width": 1280, "height": 720 }
+            }
+        });
+        let flat = crate::mcp::hub::present_call_result(&upstream);
+        let res = ok_hub_call(flat);
+        assert_ne!(res.is_error, Some(true));
+        let structured = res.structured_content.expect("structured summary");
+        assert!(
+            structured.get("truncated").is_none(),
+            "metadata summary must not be marked truncated: {structured}"
+        );
+        assert_eq!(structured["images"][0]["mimeType"], "image/jpeg");
+        assert_eq!(structured["images"][0]["base64Bytes"], 180_000);
+        assert_eq!(
+            res.content.len(),
+            2,
+            "expected 1 JSON text block + 1 native ImageContent"
+        );
+        match &res.content[1] {
+            ContentBlock::Image(img) => {
+                assert_eq!(img.mime_type, "image/jpeg");
+                assert_eq!(img.data.len(), 180_000);
+            }
+            other => panic!("expected ContentBlock::Image, got {other:?}"),
+        }
+    }
+}
+
+/// The seat of a Bot a run's session delegates: in that run, as a Bot.
+fn bot_seat(run_id: Option<&str>) -> Option<crate::tasks::attempts::RunSeat> {
+    run_id.map(|run_id| crate::tasks::attempts::RunSeat {
+        run_id: run_id.to_owned(),
+        role: crate::orchestration::kernel::types::Role::Bot,
+    })
 }

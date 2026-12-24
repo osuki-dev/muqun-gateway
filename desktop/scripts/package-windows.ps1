@@ -43,6 +43,18 @@ try {
     Copy-Item -LiteralPath (Join-Path $Root "desktop\assets\plugins\review-center\$pluginFile") `
       -Destination (Join-Path $Pkg "share\muqun-desktop\bundled-plugins\review-center\$pluginFile") -Force
   }
+  $FirstPartyRoot = Join-Path $Root "desktop\plugins"
+  if (Test-Path -LiteralPath $FirstPartyRoot -PathType Container) {
+    Get-ChildItem -LiteralPath $FirstPartyRoot -Directory | Where-Object {
+      $_.Name -ne "node_modules" -and (Test-Path -LiteralPath (Join-Path $_.FullName "package.json") -PathType Leaf)
+    } | ForEach-Object {
+      $DestPlugin = Join-Path $Pkg ("share\muqun-desktop\bundled-plugins\" + $_.Name)
+      New-Item -ItemType Directory -Path $DestPlugin -Force | Out-Null
+      Get-ChildItem -LiteralPath $_.FullName | Where-Object { $_.Name -ne "node_modules" } | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $DestPlugin $_.Name) -Recurse -Force
+      }
+    }
+  }
   Copy-Item -LiteralPath (Join-Path $Root "desktop\README.md") -Destination (Join-Path $Pkg "README.md") -Force
   Copy-Item -LiteralPath (Join-Path $Root "LICENSE") -Destination (Join-Path $Pkg "LICENSE") -Force
   Copy-Item -LiteralPath (Join-Path $Root "LICENSE-MIT") -Destination (Join-Path $Pkg "LICENSE-MIT") -Force

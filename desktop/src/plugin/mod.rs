@@ -29,6 +29,7 @@ pub(crate) mod draft;
 pub(crate) mod gateway_bridge;
 pub mod loader;
 pub mod manifest;
+pub mod mcp_capability;
 pub mod packages;
 pub mod watch;
 pub(crate) mod webview_preview;
@@ -39,8 +40,8 @@ pub use loader::{discover_plugins, BunScriptResponse, BunToastResponse, External
 pub use manifest::{
     PluginActionHook, PluginCategory, PluginCommandManifest, PluginCommandTarget,
     PluginContributes, PluginLifecycleManifest, PluginManifest, PluginMarkdownFence,
-    PluginRenderKind, PluginRepository, PluginSlot, PluginStatusBadge, PluginSurface,
-    PluginTileManifest,
+    PluginMcpManifest, PluginMcpScope, PluginRenderKind, PluginRepository, PluginSlot,
+    PluginStatusBadge, PluginSurface, PluginTileManifest,
 };
 
 /// Built-in plugins that stay on; their Settings toggle is disabled.
@@ -48,8 +49,8 @@ pub fn is_always_on(id: &str) -> bool {
     matches!(id, "terminal" | "settings")
 }
 
-/// Beta built-in plugins that start disabled until the owner explicitly opts in.
-pub const DEFAULT_OFF_PLUGINS: &[&str] = &["mao"];
+/// Beta or opt-in capability plugins that start disabled until the owner explicitly turns them on.
+pub const DEFAULT_OFF_PLUGINS: &[&str] = &["mao", "@muqun/plugin-freefall"];
 
 pub fn is_default_off(id: &str) -> bool {
     DEFAULT_OFF_PLUGINS.contains(&id)
@@ -463,6 +464,16 @@ pub trait DesktopPlugin: Send + Sync {
 
     /// Clean up plugin-owned host state when the plugin is closed or disabled.
     fn on_close_windows(&self, _s: &mut UiState) {}
+
+    /// Declared Gateway MCP Hub capability registration, when this plugin provides one.
+    fn mcp_registration(&self) -> Option<mcp_capability::PluginMcpRegistration> {
+        None
+    }
+
+    /// Declared Gateway MCP Hub upstream server ID, for UI presentation in Settings.
+    fn mcp_upstream_id(&self) -> Option<&str> {
+        None
+    }
 
     /// Whether this plugin is currently in Beta preview.
     fn is_beta(&self) -> bool {

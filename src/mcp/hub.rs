@@ -351,6 +351,7 @@ pub(crate) enum HubCallError {
         server: String,
         tool: String,
     },
+    InvalidArguments(String),
     UpstreamFailed(String),
 }
 
@@ -910,11 +911,8 @@ impl McpHub {
                 tool: tool.to_owned(),
             });
         }
-        let args_obj = if arguments.is_object() {
-            arguments
-        } else {
-            json!({})
-        };
+        let args_obj =
+            normalize_tool_arguments(arguments).map_err(HubCallError::InvalidArguments)?;
         let worker = self.worker_for(&cfg.id);
         let timeout = upstream_timeout(&cfg, None);
         let mut raw = self
@@ -2139,6 +2137,30 @@ pub(crate) fn present_call_result(out: &Value) -> Value {
     flat
 }
 
+fn is_binary_mcp_content_block(map: &serde_json::Map<String, Value>) -> bool {
+    let Some(kind) = map.get("type").and_then(Value::as_str) else {
+        return false;
+    };
+    if !matches!(kind, "image" | "audio") {
+        return false;
+    }
+    let Some(mime) = map
+        .get("mimeType")
+        .or_else(|| map.get("mime_type"))
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    if !(mime.starts_with("image/") || mime.starts_with("audio/")) {
+        return false;
+    }
+    map.get("data").and_then(Value::as_str).is_some_and(|d| {
+        !d.is_empty()
+            && d.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    })
+}
+
 fn redact_value_in_place(value: &mut Value) -> bool {
     match value {
         Value::String(text) => {
@@ -2156,8 +2178,12 @@ fn redact_value_in_place(value: &mut Value) -> bool {
             any
         }
         Value::Object(map) => {
+            let skip_binary_data = is_binary_mcp_content_block(map);
             let mut any = false;
-            for (_, v) in map.iter_mut() {
+            for (k, v) in map.iter_mut() {
+                if skip_binary_data && k == "data" {
+                    continue;
+                }
                 any |= redact_value_in_place(v);
             }
             any
@@ -2405,6 +2431,11 @@ async fn call_upstream_tool(
             "tool_denied",
             &format!("Tool '{tool}' is blocked by ACL policy on upstream '{server}'"),
         )),
+        Err(HubCallError::InvalidArguments(msg)) => Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_arguments",
+            &msg,
+        )),
         Err(HubCallError::UpstreamFailed(msg)) => {
             let lc = msg.to_ascii_lowercase();
             let (status, code) = if lc.contains("timed out") || lc.contains("timeout") {
@@ -2549,6 +2580,29 @@ async fn sign_out(
     state.mcp_hub.sign_out(&id, false).await;
     let view = view_of(&state, &id).ok_or_else(upstream_not_found)?;
     Ok(Json(json!({ "upstream": view })))
+}
+
+pub(crate) fn normalize_tool_arguments(arguments: Value) -> Result<Value, String> {
+    match arguments {
+        Value::Null => Ok(json!({})),
+        Value::Object(_) => Ok(arguments),
+        Value::String(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(json!({}));
+            }
+            match serde_json::from_str::<Value>(trimmed) {
+                Ok(Value::Null) => Ok(json!({})),
+                Ok(obj @ Value::Object(_)) => Ok(obj),
+                Ok(_) => Err(
+                    "arguments string must decode to a JSON object (e.g. {\"key\": \"value\"})"
+                        .into(),
+                ),
+                Err(err) => Err(format!("arguments string is not valid JSON: {err}")),
+            }
+        }
+        _ => Err("arguments must be a JSON object".into()),
+    }
 }
 
 #[cfg(test)]
@@ -3752,5 +3806,47 @@ done
             .as_str()
             .unwrap()
             .contains("ghp_1234567890"));
+    }
+
+    #[test]
+    fn normalize_tool_arguments_accepts_objects_and_stringified_json_from_models() {
+        assert_eq!(normalize_tool_arguments(Value::Null).unwrap(), json!({}));
+        assert_eq!(
+            normalize_tool_arguments(json!({"mode": "guide"})).unwrap(),
+            json!({"mode": "guide"})
+        );
+        assert_eq!(
+            normalize_tool_arguments(json!("{\"mode\": \"guide\", \"lines\": [\"wait 1\"]}"))
+                .unwrap(),
+            json!({"mode": "guide", "lines": ["wait 1"]})
+        );
+        assert_eq!(
+            normalize_tool_arguments(json!("  {}  ")).unwrap(),
+            json!({})
+        );
+        assert_eq!(normalize_tool_arguments(json!("")).unwrap(), json!({}));
+        assert!(normalize_tool_arguments(json!("[1, 2]")).is_err());
+        assert!(normalize_tool_arguments(json!("not-json")).is_err());
+        assert!(normalize_tool_arguments(json!([1, 2])).is_err());
+    }
+
+    #[test]
+    fn binary_image_blocks_preserve_base64_bytes_while_text_secrets_redact() {
+        // Base64 containing `/AIzaSy...` and `+AKIA...` must stay byte-identical inside ImageContent,
+        // while surrounding text/metadata secrets are still redacted.
+        let fake_b64 = "/9j/4AAQSkZJRgABAQ+AIzaSyDummyBase64Bytes1234567890/AKIAIOSFODNN7EXAMPLE==";
+        let mut raw = json!({
+            "content": [
+                {"type": "text", "text": "token=ghp_1234567890abcdef1234567890abcdef1234"},
+                {"type": "image", "mimeType": "image/jpeg", "data": fake_b64}
+            ]
+        });
+        let changed = redact_value_in_place(&mut raw);
+        assert!(changed);
+        assert!(!raw["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("ghp_1234567890"));
+        assert_eq!(raw["content"][1]["data"].as_str(), Some(fake_b64));
     }
 }

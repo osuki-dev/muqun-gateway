@@ -1,0 +1,101 @@
+{
+  "name": "@muqun/plugin-freefall",
+  "version": "0.1.0",
+  "description": "Computer-use capability powered by Freefall: lets any Muqun agent on Desktop or Mobile App observe the screen and control desktop applications through Freefall's safety gate.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "index.ts",
+  "keywords": [
+    "computer-use",
+    "freefall",
+    "mcp",
+    "automation"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/osuki-dev/muqun-desktop.git",
+    "directory": "desktop/plugins/freefall"
+  },
+  "files": [
+    "index.ts",
+    "worker.ts",
+    "mcp.ts",
+    "stop.ts",
+    "runtime.ts",
+    "linux_wayland.ts",
+    "SKILL.md",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "peerDependencies": {
+    "@muqun/desktop": ">=0.1.1"
+  },
+  "scripts": {
+    "test": "bun test tests"
+  },
+  "muqun": {
+    "displayName": "Freefall Computer Use",
+    "icon": "play",
+    "category": "tools",
+    "surfaces": [
+      "drawer",
+      "tile",
+      "modal"
+    ],
+    "requires": [
+      "native-view",
+      "forms",
+      "lifecycle",
+      "worker",
+      "mcp-provider"
+    ],
+    "permissions": [
+      "mcp.provider",
+      "gateway.bridge"
+    ],
+    "workerEntry": "worker.ts",
+    "commands": [
+      {
+        "id": "freefall.open",
+        "title": "Freefall: Open Computer Use Panel",
+        "target": {
+          "surface": "drawer",
+          "action": "open"
+        }
+      },
+      {
+        "id": "freefall.stop",
+        "title": "Freefall: Emergency Stop",
+        "script": "stop.ts"
+      }
+    ],
+    "contributes": {
+      "statusBadge": {
+        "surface": "drawer",
+        "action": "open"
+      },
+      "sessionActions": [
+        {
+          "id": "freefall-panel",
+          "label": "Computer Use",
+          "tooltip": "Configure or stop Freefall computer control",
+          "surface": "drawer",
+          "action": "open"
+        }
+      ],
+      "lifecycle": {
+        "onStartup": true,
+        "intervalSeconds": 30
+      },
+      "mcp": {
+        "id": "freefall",
+        "label": "Freefall Computer Use",
+        "entry": "mcp.ts",
+        "scope": "tasks",
+        "timeoutSeconds": 60
+      }
+    }
+  }
+}

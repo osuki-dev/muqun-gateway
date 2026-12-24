@@ -1018,6 +1018,7 @@ pub struct UiState {
     /// Canonical SHA-256 digest of the last `config.json` applied by a `"config.sync"` plugin
     /// (suppresses re-emitting `onConfigChanged` echo loops for that write).
     pub last_plugin_synced_digest: Option<String>,
+    mcp_capabilities_boot_synced: bool,
     /// Agents whose session list has arrived (split restore waits for them).
     listed_agents: HashSet<String>,
 }
@@ -1310,6 +1311,7 @@ impl UiState {
             runtime_installing: HashSet::new(),
             fence_source_open: HashSet::new(),
             last_plugin_synced_digest: None,
+            mcp_capabilities_boot_synced: false,
             user_config_path,
             user_config_broken,
             cfg,
@@ -1372,6 +1374,13 @@ impl UiState {
         if std::mem::take(&mut self.restart_on_frame) {
             tx.quit();
             return true;
+        }
+        if !self.mcp_capabilities_boot_synced {
+            self.mcp_capabilities_boot_synced = true;
+            crate::plugin::mcp_capability::schedule_reconcile(
+                &self.plugins,
+                &self.cfg.plugins_disabled,
+            );
         }
         let mut plugins = false;
         for plugin in self.plugins.all() {
@@ -1447,6 +1456,10 @@ impl UiState {
                 self.menu = None;
                 self.close_plugin_windows(plugin);
             }
+            crate::plugin::mcp_capability::schedule_reconcile(
+                &self.plugins,
+                &self.cfg.plugins_disabled,
+            );
         }
         keymap::sync_active_keymap(&self.cfg.keymap);
         if matches!(edit, ConfigEdit::FlatToolCalls(_)) {
@@ -1553,6 +1566,10 @@ impl UiState {
                         }
                     }
                 }
+                crate::plugin::mcp_capability::schedule_reconcile(
+                    &self.plugins,
+                    &self.cfg.plugins_disabled,
+                );
             }
             let new_theme = self.cfg.appearance.theme_id.clone();
             if old_theme != new_theme || old_scheme != self.cfg.appearance.scheme {
@@ -7917,6 +7934,10 @@ impl UiState {
             }
             UiAction::LocalGatewayStatus(status) => self.receive_gateway_setup(status),
             UiAction::LocalGatewayReady => {
+                crate::plugin::mcp_capability::schedule_reconcile(
+                    &self.plugins,
+                    &self.cfg.plugins_disabled,
+                );
                 // Never displace a remote computer, open session, terminal or
                 // pending/unfinished work when background setup completes.
                 if self.can_connect_new_local_gateway() {
@@ -8026,6 +8047,10 @@ impl UiState {
                 Some(updated.join(", ")),
             );
         }
+        crate::plugin::mcp_capability::schedule_reconcile(
+            &self.plugins,
+            &self.cfg.plugins_disabled,
+        );
     }
 
     fn on_composer(&mut self, update: ComposerUpdate) {

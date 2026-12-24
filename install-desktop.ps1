@@ -433,6 +433,18 @@ try {
       Copy-Item -LiteralPath $src -Destination $dst -Force
     }
   }
+  $StagedBundledPlugins = Join-Path $PkgRoot "share\muqun-desktop\bundled-plugins"
+  if (Test-Path -LiteralPath $StagedBundledPlugins -PathType Container) {
+    Get-ChildItem -LiteralPath $StagedBundledPlugins -Directory | Where-Object {
+      $_.Name -ne "review-center" -and $_.Name -ne "node_modules"
+    } | ForEach-Object {
+      $DstPluginDir = Join-Path $Dest ("share\muqun-desktop\bundled-plugins\" + $_.Name)
+      if (Test-Path -LiteralPath $DstPluginDir) {
+        Remove-Item -LiteralPath $DstPluginDir -Recurse -Force
+      }
+      Copy-Item -LiteralPath $_.FullName -Destination $DstPluginDir -Recurse -Force
+    }
+  }
 
   $BinDir = Join-Path $Dest "bin"
   if (-not $NoPathUpdate -and -not $env:MUQUN_DESKTOP_REPLACE_VERSION) {

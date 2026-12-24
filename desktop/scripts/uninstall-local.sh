@@ -33,6 +33,14 @@ remove "$PLUGIN_DIR/README.md"
 if [[ -d "$PLUGIN_DIR" ]]; then
   rmdir "$PLUGIN_DIR" 2>/dev/null || true
 fi
+if [[ -d "$PREFIX/share/$APP_ID/bundled-plugins/freefall" ]]; then
+  rm -rf "$PREFIX/share/$APP_ID/bundled-plugins/freefall"
+  echo "removed: $PREFIX/share/$APP_ID/bundled-plugins/freefall"
+  removed=$((removed + 1))
+fi
+if [[ -d "$PREFIX/share/$APP_ID/bundled-plugins/node_modules" ]]; then
+  rm -rf "$PREFIX/share/$APP_ID/bundled-plugins/node_modules"
+fi
 
 remove "$BIN_DIR/$APP_ID"
 remove "$BIN_DIR/muqun-wry-embedded"
