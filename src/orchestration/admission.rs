@@ -263,7 +263,7 @@ pub(crate) async fn continuation_pool(
                 .iter()
                 .any(|item| item.task_id == task.0 && item.role == Role::Review)
         });
-    let pool = if review || spec.tier == Some(Tier::Strong) {
+    let pool = if review {
         &current.shepherd_pool
     } else {
         &current.agent_pool
@@ -277,13 +277,9 @@ pub(crate) async fn continuation_pool(
         .cloned()
         .collect();
     if available.is_empty() && !review {
-        let secondary = if spec.tier == Some(Tier::Strong) {
-            &current.agent_pool
-        } else {
-            &current.shepherd_pool
-        };
         available.extend(
-            secondary
+            current
+                .shepherd_pool
                 .iter()
                 .filter(|entry| {
                     entry.agent.eq_ignore_ascii_case(agent) && here.bound(entry).allows(false, None)
@@ -398,11 +394,7 @@ pub(crate) async fn admit(
             })?;
         if current.rev > 0 {
             let here = Here::of(state);
-            let pool = if spec.tier == Some(Tier::Strong) {
-                &current.shepherd_pool
-            } else {
-                &current.agent_pool
-            };
+            let pool = &current.agent_pool;
             if let Some(selected) = pool.iter().find(|entry| {
                 request
                     .agent_id
@@ -511,7 +503,7 @@ pub(crate) async fn admit(
     let tier = if spec.purpose == WorkPurpose::Review {
         Tier::Strong
     } else {
-        spec.tier.unwrap_or_default()
+        Tier::Fast
     };
     apply_pool_defaults_for_tier(run, &here, request, remote, tier);
     pool_rule(run, &here, request, remote).map_err(Refusal::Pool)?;

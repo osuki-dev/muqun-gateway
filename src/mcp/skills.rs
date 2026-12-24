@@ -289,8 +289,11 @@ if (import.meta.main) {
 }
 ```
 
-## 5. Always verify before finishing
-Run headless validation against the plugin directory so manifest schema, relative paths, and the Bun worker handshake are verified before reporting back:
+## 5. Gateway MCP capabilities (`contributes.mcp` + `defineMcpServer`)
+Plugins declaring `\"permissions\": [\"mcp.provider\"]`, `\"requires\": [\"mcp-provider\"]`, and `contributes.mcp` (`{ id, label?, entry: \"mcp.ts\", scope?: \"tasks\" | \"local_only\", timeoutSeconds? }`) automatically register a local stdio MCP server (tools + SEP-2640 skills) into the local Gateway's Unified MCP Hub while enabled—making the capability available to both Desktop and Mobile App agent sessions—and unregister it when toggled off. Build `mcp.ts` with `defineMcpServer` and `runMcpServer` from `@muqun/desktop` (zero external dependencies).
+
+## 6. Always verify before finishing
+Run headless validation against the plugin directory so manifest schema, relative paths, the Bun worker handshake, and any `contributes.mcp` server are verified before reporting back:
 
 ```bash
 muqun-desktop --verify-plugin ~/.config/muqun-desktop/plugins/<plugin-id>

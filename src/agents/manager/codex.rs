@@ -848,6 +848,7 @@ impl Context {
                             {
                                 if let AgentPart::Tool(old) = old.part {
                                     call.output = old.output;
+                                    call.truncated |= old.truncated;
                                 }
                             }
                         }
@@ -897,22 +898,47 @@ impl Context {
                     return;
                 };
                 let order_group = mapper::order_group(thread, turn, position);
-                let old_len = self
+                const STREAM_TRUNCATION_MARKER: &str = "\n… output truncated by the gateway …";
+                let (old_len, already_truncated) = self
                     .mirror
                     .get_timeline_item(&asid, &id)
                     .await
                     .map(|i| match i.part {
-                        AgentPart::Text { text } | AgentPart::Reasoning { text, .. } => text.len(),
-                        _ => 0,
+                        AgentPart::Text { text } | AgentPart::Reasoning { text, .. } => {
+                            (text.len(), text.ends_with(STREAM_TRUNCATION_MARKER))
+                        }
+                        _ => (0, false),
                     })
-                    .unwrap_or(0);
-                if old_len + delta.len() > super::super::adapters::codex::client::MAX_FRAME_BYTES {
-                    self.driver.client().stop();
+                    .unwrap_or((0, false));
+                let max_bytes = super::super::adapters::codex::client::MAX_FRAME_BYTES;
+                if already_truncated || delta.is_empty() {
+                    if !reasoning && !delta.is_empty() {
+                        self.driver.observe_text_delta(thread, turn, item);
+                    }
                     return;
                 }
+                let capped_owned;
+                let delta_to_record = if old_len + delta.len() > max_bytes {
+                    let room = max_bytes.saturating_sub(old_len);
+                    let mut end = room.min(delta.len());
+                    while end > 0 && !delta.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    capped_owned = format!("{}{STREAM_TRUNCATION_MARKER}", &delta[..end]);
+                    capped_owned.as_str()
+                } else {
+                    delta
+                };
                 if let Some(event) = self
                     .mirror
-                    .record_text_delta(&asid, &id, &order_group, ordinal, delta, reasoning)
+                    .record_text_delta(
+                        &asid,
+                        &id,
+                        &order_group,
+                        ordinal,
+                        delta_to_record,
+                        reasoning,
+                    )
                     .await
                 {
                     if !reasoning {
@@ -932,14 +958,22 @@ impl Context {
                 let id = tool_item_id(&mapper::message_id(thread, turn, item), item);
                 if let Some(mut row) = self.mirror.get_timeline_item(&asid, &id).await {
                     if let AgentPart::Tool(call) = &mut row.part {
-                        let old = call.output.as_ref().and_then(Value::as_str).unwrap_or("");
-                        if old.len() + delta.len()
-                            > crate::agents::adapters::codex::client::MAX_FRAME_BYTES
-                        {
-                            self.driver.client().stop();
+                        if call.truncated {
                             return;
                         }
-                        call.output = Some(Value::String(format!("{old}{delta}")));
+                        let old = call.output.as_ref().and_then(Value::as_str).unwrap_or("");
+                        let max_bytes = crate::agents::adapters::codex::client::MAX_FRAME_BYTES;
+                        let slice = if old.len() + delta.len() > max_bytes {
+                            let room = max_bytes.saturating_sub(old.len());
+                            let mut end = room.min(delta.len());
+                            while end > 0 && !delta.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            &delta[..end]
+                        } else {
+                            delta
+                        };
+                        call.output = Some(Value::String(format!("{old}{slice}")));
                         self.upsert(&asid, vec![row]).await;
                     }
                 }
@@ -3581,5 +3615,146 @@ mod tests {
         }
         sampler.stop();
         sampler_server.abort();
+    }
+
+    #[tokio::test]
+    async fn oversized_streaming_deltas_truncate_without_stopping_shared_codex_client() {
+        let mut primary = Fixture::new(|request| match request["method"].as_str() {
+            Some("initialize") => json!({ "userAgent": "codex/test" }),
+            Some("thread/read") => json!({
+                "thread": {
+                    "id": request["params"]["threadId"],
+                    "name": "Heavy Codex Stream",
+                    "cwd": "/tmp",
+                    "status": { "type": "active" },
+                    "updatedAt": 1
+                }
+            }),
+            _ => json!({}),
+        })
+        .await;
+        primary.client.initialize().await.unwrap();
+        let driver = Arc::new(CodexDriver::new(primary.client.clone()));
+        let mirror = Arc::new(MemoryMirror::for_agent("codex"));
+        let (tx, _rx) = broadcast::channel(64);
+        let context = Context {
+            driver: driver.clone(),
+            mirror: mirror.clone(),
+            tx,
+            stopped: Arc::new(Mutex::new(false)),
+            threads: tokio::sync::Mutex::new(HashSet::new()),
+        };
+
+        let asid = AgentSessionId("thread-heavy".into());
+        let mut initial = mapper::session(&json!({
+            "id": "thread-heavy",
+            "name": "Heavy Codex Stream",
+            "cwd": "/tmp",
+            "status": { "type": "active" },
+            "updatedAt": 1
+        }))
+        .unwrap();
+        initial.agent_id = "codex".into();
+        mirror.update_session(initial).await;
+
+        let _events = primary.events.take();
+        context
+            .event(CodexEvent::Notification {
+                method: "turn/started".into(),
+                params: json!({
+                    "threadId": "thread-heavy",
+                    "turn": { "id": "turn-1", "status": "inProgress" }
+                }),
+            })
+            .await;
+        context
+            .event(CodexEvent::Notification {
+                method: "item/started".into(),
+                params: json!({
+                    "threadId": "thread-heavy",
+                    "turnId": "turn-1",
+                    "item": {
+                        "id": "cmd-1",
+                        "type": "commandExecution",
+                        "command": "cargo test",
+                        "status": "inProgress"
+                    }
+                }),
+            })
+            .await;
+        context
+            .event(CodexEvent::Notification {
+                method: "item/started".into(),
+                params: json!({
+                    "threadId": "thread-heavy",
+                    "turnId": "turn-1",
+                    "item": {
+                        "id": "msg-1",
+                        "type": "agentMessage",
+                        "text": ""
+                    }
+                }),
+            })
+            .await;
+
+        // Stream > 5 MiB (> MAX_FRAME_BYTES) of command output and agent text deltas;
+        // both must cap cleanly in MemoryMirror without stopping the shared CodexClient.
+        let chunk = "a".repeat(512 * 1024);
+        for _ in 0..11 {
+            context
+                .event(CodexEvent::Notification {
+                    method: "item/commandExecution/outputDelta".into(),
+                    params: json!({
+                        "threadId": "thread-heavy",
+                        "turnId": "turn-1",
+                        "itemId": "cmd-1",
+                        "delta": chunk
+                    }),
+                })
+                .await;
+            context
+                .event(CodexEvent::Notification {
+                    method: "item/agentMessage/delta".into(),
+                    params: json!({
+                        "threadId": "thread-heavy",
+                        "turnId": "turn-1",
+                        "itemId": "msg-1",
+                        "delta": chunk
+                    }),
+                })
+                .await;
+        }
+
+        assert!(
+            driver.client().is_ready(),
+            "oversized streaming deltas must not stop the shared Codex client"
+        );
+        let tool_id = tool_item_id(
+            &mapper::message_id("thread-heavy", "turn-1", "cmd-1"),
+            "cmd-1",
+        );
+        let tool_row = mirror.get_timeline_item(&asid, &tool_id).await.unwrap();
+        match tool_row.part {
+            AgentPart::Tool(call) => {
+                assert!(
+                    call.truncated,
+                    "oversized command output must mark call.truncated"
+                );
+                assert!(
+                    call.output.unwrap().as_str().unwrap().len() < 80 * 1024,
+                    "truncated command output must not keep appending past MemoryMirror's 64 KiB cap"
+                );
+            }
+            other => panic!("expected tool row, got {other:?}"),
+        }
+        let msg_id = text_item_id(&mapper::message_id("thread-heavy", "turn-1", "msg-1"), 0);
+        let msg_row = mirror.get_timeline_item(&asid, &msg_id).await.unwrap();
+        match msg_row.part {
+            AgentPart::Text { text } => {
+                assert!(text.ends_with("… output truncated by the gateway …"));
+            }
+            other => panic!("expected text row, got {other:?}"),
+        }
+        primary.client.stop();
     }
 }

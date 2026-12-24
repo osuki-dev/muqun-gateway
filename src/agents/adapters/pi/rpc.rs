@@ -44,9 +44,10 @@ const DRAIN_GRACE: Duration = Duration::from_secs(2);
 /// the reader (which would stall Pi through stdout backpressure). Memory across
 /// all queued records remains strictly bounded by `EVENT_BYTES`.
 const EVENT_CAPACITY: usize = 2048;
-/// One budget shared across every child's reader and the driver's queue.
+/// One budget shared across every child's reader and the driver's queue
+/// (`8 MiB` per concurrent Pi child across `MAX_CHILDREN = 8`).
 /// Arc clones retain the reservation until both queues release a record.
-const EVENT_BYTES: usize = 16 * 1024 * 1024;
+const EVENT_BYTES: usize = 64 * 1024 * 1024;
 static EVENT_BUDGET: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
 #[derive(Debug)]

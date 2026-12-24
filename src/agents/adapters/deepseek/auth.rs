@@ -1,18 +1,38 @@
 use base64::prelude::*;
 use hmac::{Hmac, KeyInit as _, Mac};
 use sha2::{Digest, Sha256};
+use std::io::{BufRead, BufReader};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// Bucket `issuedAt` to 6-hour UTC windows with a 24-hour lifetime so repeated
+/// Gateway health probes and RPC requests reuse the exact same deterministic
+/// cookie fingerprint instead of appending a new 30-day device-binding record
+/// into `$DSH_HOME/.credentials.yaml` on every request.
+const DSH_COOKIE_BUCKET_MS: u64 = 6 * 3600 * 1000;
+const DSH_COOKIE_LIFETIME_MS: u64 = 24 * 3600 * 1000;
+
 /// Generate an authority-bound signed session cookie for DeepSeek Harness / dsh-client-connection.
 ///
 /// Cookie name: `dsh-auth-` + base64url(sha256(authority))
-/// Payload: `{ "version": 1, "authority": authority, "issuedAt": now, "expiresAt": now + 30d }`
+/// Payload: `{ "version": 1, "authority": authority, "issuedAt": bucket, "expiresAt": bucket + 24h }`
 /// Cookie value: `v1.` + base64url(payload) + `.` + base64url(hmac_sha256(secret_bytes, body))
 pub fn generate_dsh_cookie(
     authority: &str,
     secret_b64url: &str,
+) -> Result<(String, String), String> {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_millis() as u64;
+    generate_dsh_cookie_at(authority, secret_b64url, now_ms)
+}
+
+pub fn generate_dsh_cookie_at(
+    authority: &str,
+    secret_b64url: &str,
+    now_ms: u64,
 ) -> Result<(String, String), String> {
     let secret_bytes = BASE64_URL_SAFE_NO_PAD
         .decode(secret_b64url.trim())
@@ -23,16 +43,13 @@ pub fn generate_dsh_cookie(
     let authority_hash = hasher.finalize();
     let cookie_name = format!("dsh-auth-{}", BASE64_URL_SAFE_NO_PAD.encode(authority_hash));
 
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_millis() as u64;
-    let expires_ms = now_ms + 30 * 86400 * 1000;
+    let issued_ms = (now_ms / DSH_COOKIE_BUCKET_MS) * DSH_COOKIE_BUCKET_MS;
+    let expires_ms = issued_ms + DSH_COOKIE_LIFETIME_MS;
 
     let payload = serde_json::json!({
         "version": 1,
         "authority": authority,
-        "issuedAt": now_ms,
+        "issuedAt": issued_ms,
         "expiresAt": expires_ms
     });
 
@@ -55,10 +72,12 @@ pub fn load_local_secret() -> Option<String> {
         .or_else(|_| std::env::var("HOME").map(|h| format!("{h}/.dsh")))
         .ok()?;
     let path = std::path::Path::new(&home).join(".credentials.yaml");
-    let content = std::fs::read_to_string(path).ok()?;
+    let file = std::fs::File::open(path).ok()?;
+    let reader = BufReader::new(file);
 
     let mut in_browser_session = false;
-    for line in content.lines() {
+    for line in reader.lines() {
+        let Ok(line) = line else { break };
         let trimmed = line.trim();
         if trimmed.starts_with("client-connection/browser-session:") {
             in_browser_session = true;
@@ -85,10 +104,20 @@ pub fn load_local_secret() -> Option<String> {
 /// Extract `DEEPSEEK_API_KEY` from a DeepSeek Harness `.credentials.yaml` file.
 /// Supports both the v1 nested `refs:` layout and the pre-release flat layout.
 pub fn parse_deepseek_api_key_from_yaml(content: &str) -> Option<String> {
+    parse_deepseek_api_key_from_lines(content.lines().map(Ok::<_, std::io::Error>))
+}
+
+fn parse_deepseek_api_key_from_lines<I, S, E>(lines: I) -> Option<String>
+where
+    I: IntoIterator<Item = Result<S, E>>,
+    S: AsRef<str>,
+{
     let mut in_refs = false;
     let mut flat_hit: Option<String> = None;
 
-    for line in content.lines() {
+    for line in lines {
+        let Ok(line) = line else { break };
+        let line = line.as_ref();
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -138,8 +167,8 @@ pub fn load_deepseek_api_key() -> Option<String> {
         std::env::var("DSH_HOME").or_else(|_| std::env::var("HOME").map(|h| format!("{h}/.dsh")))
     {
         let path = std::path::Path::new(&home).join(".credentials.yaml");
-        if let Ok(content) = std::fs::read_to_string(path) {
-            if let Some(key) = parse_deepseek_api_key_from_yaml(&content) {
+        if let Ok(file) = std::fs::File::open(path) {
+            if let Some(key) = parse_deepseek_api_key_from_lines(BufReader::new(file).lines()) {
                 return Some(key);
             }
         }
@@ -232,7 +261,23 @@ mod tests {
         let payload: serde_json::Value = serde_json::from_slice(&payload_bytes).unwrap();
         assert_eq!(payload["version"], 1);
         assert_eq!(payload["authority"], "127.0.0.1:3080");
-        assert!(payload["issuedAt"].as_u64().unwrap() > 0);
-        assert!(payload["expiresAt"].as_u64().unwrap() > payload["issuedAt"].as_u64().unwrap());
+        let issued = payload["issuedAt"].as_u64().unwrap();
+        let expires = payload["expiresAt"].as_u64().unwrap();
+        assert!(issued > 0);
+        assert_eq!(expires - issued, DSH_COOKIE_LIFETIME_MS);
+    }
+
+    #[test]
+    fn reuses_cookie_within_bucket_and_rotates_across_buckets() {
+        let secret = "Qz1iQUfg3Hve5G6HgLLfie-xeSvi016I1X24SBL-WC8";
+        let authority = "127.0.0.1:3080";
+        let base = DSH_COOKIE_BUCKET_MS * 100;
+        let first = generate_dsh_cookie_at(authority, secret, base + 25_000).unwrap();
+        let second =
+            generate_dsh_cookie_at(authority, secret, base + DSH_COOKIE_BUCKET_MS - 1).unwrap();
+        let next_bucket =
+            generate_dsh_cookie_at(authority, secret, base + DSH_COOKIE_BUCKET_MS).unwrap();
+        assert_eq!(first, second);
+        assert_ne!(first.1, next_bucket.1);
     }
 }

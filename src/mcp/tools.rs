@@ -642,8 +642,9 @@ pub(crate) struct DelegateArgs {
     /// Shell command(s) that verify this work when it is done: one string or a list (up to 8, each at most 4 KiB).
     #[serde(default)]
     pub verify: Option<OneOrMany>,
-    /// "fast" (default) or "strong": in an orchestration run with no agent_id given, a strong piece of work goes to a Bot from the strong pool.
+    /// Legacy wire tolerance only (hidden from schema): `purpose` ("work" vs "review") alone selects Bot pool vs Shepherd pool.
     #[serde(default)]
+    #[schemars(skip)]
     pub tier: Option<TierArg>,
     /// What "done" means for this work, for handover and review (at most 8 KiB).
     #[serde(default)]
@@ -791,19 +792,16 @@ impl DelegateArgs {
                 "depends_on and isolation \"worktree\" are not available yet; delegate without them (for an isolated checkout, create a git worktree yourself and pass its directory via cwd)",
             ));
         }
+        // Legacy callers may still pass `tier` on the wire; consume and ignore
+        // it so `purpose` alone governs Bot pool vs Shepherd review pool.
+        let _ = self.tier.take();
         Ok(WorkSpec {
             purpose: self.purpose,
             depends_on,
             scope,
             verify,
-            tier: if self.purpose == crate::orchestration::kernel::types::WorkPurpose::Review {
-                Some(Tier::Strong)
-            } else {
-                self.tier.map(|tier| match tier {
-                    TierArg::Fast => Tier::Fast,
-                    TierArg::Strong => Tier::Strong,
-                })
-            },
+            tier: (self.purpose == crate::orchestration::kernel::types::WorkPurpose::Review)
+                .then_some(Tier::Strong),
             acceptance,
             isolation,
             allow_escalation: self.allow_escalation,
@@ -1774,7 +1772,7 @@ impl MuqunMcp {
 
     #[tool(
         name = "exec.run",
-        description = "Run a shell command in a Terminal on this computer or a linked one. Returns its exit code and output within timeout_s (<=45s), else a task_id while it keeps running. Use it, with name and ready, for anything that must keep running (dev server, watcher, daemon, long build): a Terminal survives a Muqun Gateway restart, while what you start in the background with your own shell tool is stopped then. Prefer this over SSH or tasks.delegate for commands and scripts.",
+        description = "Run a shell command in a Terminal on this computer or a linked one. Returns its exit code and output within timeout_s (<=45s), else a task_id while it keeps running. Output keeps only the last 8 KiB in Gateway memory (stdout_tail) and writes no task_id log file on disk; redirect verbose commands to your own file when full output is needed. Use it, with name and ready, for anything that must keep running (dev server, watcher, daemon, long build): a Terminal survives a Muqun Gateway restart, while what you start in the background with your own shell tool is stopped then. Prefer this over SSH or tasks.delegate for commands and scripts.",
         annotations(
             title = "Run command",
             read_only_hint = false,
@@ -3866,11 +3864,19 @@ impl ServerHandler for MuqunMcp {
                     text
                 }
             } else {
-                let mut text = instructions_for(
-                    self.in_task,
-                    self.fleet.as_deref(),
-                    self.underscore_tool_names,
+                let is_shepherd_lead = matches!(
+                    &self.session.binding,
+                    crate::mcp::tokens::TokenBinding::Run { role, .. } if role == "lead"
                 );
+                let mut text = if is_shepherd_lead {
+                    lead_instructions_for(self.fleet.as_deref(), self.underscore_tool_names)
+                } else {
+                    instructions_for(
+                        self.in_task,
+                        self.fleet.as_deref(),
+                        self.underscore_tool_names,
+                    )
+                };
                 if let Some(hint) = &self.discovery {
                     text.push_str("\n\n");
                     text.push_str(&if self.underscore_tool_names {
@@ -4112,6 +4118,29 @@ pub(crate) fn instructions_for(
              an ordinary unassigned conversation can ignore the task protocol."
         )
     };
+    if underscore_tool_names {
+        rewrite_tool_names_to_underscore(&text)
+    } else {
+        text
+    }
+}
+
+/// MCP server instructions for a Shepherd Lead (`TokenBinding::Run { role: "lead", .. }`):
+/// orients the Lead as an orchestrator that dispatches research and coding to the
+/// configured Bot pool early and replies directly in chat once sub-tasks settle.
+pub(crate) fn lead_instructions_for(fleet: Option<&str>, underscore_tool_names: bool) -> String {
+    let fleet = fleet.map(|fleet| format!(" {fleet}")).unwrap_or_default();
+    let text = format!(
+        "IMPORTANT: You are the Shepherd Lead orchestrator for this conversation. \
+         Handle pure questions, discussions, screenshot inspection, or tiny single-spot edits (<~30 lines) directly when the user did not ask to use Bots. \
+         For multi-file/multi-module/multi-repo work -- or whenever the user asks to use or arrange Bots -- act as an orchestrator, never a solo researcher or coder: \
+         do at most a brief orientation pass (2-5 quick checks of top-level docs, git/worktree status, and disjoint file scopes), then immediately dispatch BOTH detailed doc/API/code investigation AND implementation/testing to Bots via tasks.delegate (keep purpose=\"work\", omit agent_id, model, and variant so Gateway selects from the user's configured Bot pool in priority order, or pass bot=<name> for a Named Bot; use barrier_group for parallel pieces) and end your turn promptly so you stay responsive to user messages and Bot completions. \
+         Never spend dozens of tool calls reading every source file or running web searches yourself while zero Bots are working. \
+         Use exec.run (with name and ready for long-running servers/watchers) for shell commands, tasks.read(task_id, what=\"changes\") to review each settled Bot's diff, and tasks.send to steer or request rework. \
+         Use hub.search_tools and hub.call_tool to discover and invoke external MCP servers configured in Muqun's unified MCP Hub, and skills.read for playbooks. \
+         Do not call tasks.complete to close your own Lead session; once all delegated sub-tasks have settled and you have reviewed them, reply directly in chat (Shepherd runs final verification and independent review automatically when your turn ends). \
+         Never guess API routes, read credential files, print tokens, or restate the completion protocol in a delegated goal.{fleet}"
+    );
     if underscore_tool_names {
         rewrite_tool_names_to_underscore(&text)
     } else {
@@ -6401,13 +6430,53 @@ for line in sys.stdin:
             .await;
             let mcp = MuqunMcp::new(state.clone(), session("%7"));
 
-            let strong = DelegateArgs {
-                tier: Some(TierArg::Strong),
-                ..goal("the hard part")
+            // `tasks.delegate` JSON schema must not advertise `tier` to LLMs,
+            // and a Shepherd Lead run token receives Lead-specific MCP instructions.
+            let schema = schemars::schema_for!(DelegateArgs);
+            let schema_json = serde_json::to_value(&schema).unwrap();
+            assert!(
+                schema_json["properties"].get("tier").is_none(),
+                "tier must stay hidden from tasks.delegate schema: {schema_json}"
+            );
+            let lead_mcp = MuqunMcp::new(
+                state.clone(),
+                AssistantSession {
+                    token_id: "tok-lead".into(),
+                    binding: crate::mcp::tokens::TokenBinding::Run {
+                        run_id: run.clone(),
+                        task_id: lead.0.clone(),
+                        attempt: 1,
+                        role: "lead".into(),
+                        agent_id: "antigravity".into(),
+                    },
+                    label: "lead".into(),
+                    expires_ms: None,
+                },
+            );
+            let lead_instructions = lead_mcp.get_info().instructions.unwrap_or_default();
+            assert!(
+                lead_instructions.contains("Shepherd Lead orchestrator")
+                    && !lead_instructions.contains("Muqun started you to work on one task"),
+                "unexpected Lead MCP instructions: {lead_instructions}"
+            );
+
+            let review = DelegateArgs {
+                purpose: crate::orchestration::kernel::types::WorkPurpose::Review,
+                ..goal("review the hard part")
             };
-            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(strong)).await);
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(review)).await);
             assert!(!error, "{body}");
             assert_eq!(agent_of(&body), "codex", "{body}");
+
+            // Legacy `tier: "strong"` on `purpose: "work"` must never bypass the
+            // user's configured coding Bot pool (`agent_pool`).
+            let strong_work = DelegateArgs {
+                tier: Some(TierArg::Strong),
+                ..goal("the hard coding part")
+            };
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(strong_work)).await);
+            assert!(!error, "{body}");
+            assert_eq!(agent_of(&body), "opencode", "{body}");
 
             let (error, _, body) =
                 answer(mcp.tasks_delegate(Parameters(goal("the easy part"))).await);
@@ -6425,7 +6494,7 @@ for line in sys.stdin:
                 body["message"].as_str().unwrap().contains("`claude`"),
                 "{body}"
             );
-            assert_eq!(run_task_ids(&state, &run).await.len(), 3);
+            assert_eq!(run_task_ids(&state, &run).await.len(), 4);
         }
 
         /// The pool rule binds a run's Lead by agent (whatever its case),
@@ -7798,12 +7867,5 @@ for line in sys.stdin:
             );
         }
     }
-}
 
-/// The seat of a Bot a run's session delegates: in that run, as a Bot.
-fn bot_seat(run_id: Option<&str>) -> Option<crate::tasks::attempts::RunSeat> {
-    run_id.map(|run_id| crate::tasks::attempts::RunSeat {
-        run_id: run_id.to_owned(),
-        role: crate::orchestration::kernel::types::Role::Bot,
-    })
 }

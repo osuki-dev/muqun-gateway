@@ -3751,10 +3751,33 @@ impl<P: AcpProvider> AcpDriver<P> {
         )
     }
 
+    /// True when a session-level update unconditionally supersedes an earlier
+    /// update of the same `sessionUpdate` kind during `session/load` replay.
+    fn coalesces_in_replay(update: &Value) -> bool {
+        match update["sessionUpdate"].as_str() {
+            Some("available_commands_update" | "current_mode_update" | "config_option_update") => {
+                true
+            }
+            Some("usage_update") => update["used"].as_u64().is_some(),
+            Some("prompt_suggestions_update") => update["suggestions"].as_array().is_some(),
+            Some("session_info_update") => {
+                update
+                    .pointer("/_meta/promptSuggestions/suggestions")
+                    .is_none()
+                    && update["title"]
+                        .as_str()
+                        .is_some_and(|t| !t.trim().is_empty() && !is_orchestration_title_noise(t))
+            }
+            _ => false,
+        }
+    }
+
     /// A replayed `session/load` update. Timeline rows go straight into the
     /// projection, which keeps the newest window of them, so a transcript of
     /// any length loads; only session-level updates wait for the response
-    /// they amend. A `session/new` has no identity yet: everything waits.
+    /// they amend, coalescing pure latest-wins metadata updates in place so
+    /// thousand-turn transcripts never trip [`MAX_DEFERRED_REPLAY_BYTES`].
+    /// A `session/new` has no identity yet: everything waits.
     fn absorb_replay(
         id: Option<&str>,
         params: Value,
@@ -3770,8 +3793,27 @@ impl<P: AcpProvider> AcpDriver<P> {
                 return Self::project(projection, false, &params["update"]).map(drop);
             }
         }
-        *deferred_bytes = deferred_bytes
-            .saturating_add(serde_json::to_vec(&params).map_or(usize::MAX, |bytes| bytes.len()));
+        let entry_bytes = serde_json::to_vec(&params).map_or(usize::MAX, |bytes| bytes.len());
+        if entry_bytes > MAX_DEFERRED_REPLAY_BYTES {
+            return Err(AgentError::NotAvailable("ACP session metadata replay exceeds the Gateway budget; open this session in the agent's terminal".into()));
+        }
+        if Self::coalesces_in_replay(&params["update"]) {
+            let sid = params["sessionId"].as_str();
+            let kind = params["update"]["sessionUpdate"].as_str();
+            if let Some(slot) = deferred.iter_mut().find(|existing| {
+                existing["sessionId"].as_str() == sid
+                    && existing["update"]["sessionUpdate"].as_str() == kind
+                    && Self::coalesces_in_replay(&existing["update"])
+            }) {
+                let old_bytes = serde_json::to_vec(slot).map_or(0, |b| b.len());
+                *slot = params;
+                *deferred_bytes = deferred_bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(entry_bytes);
+                return Ok(());
+            }
+        }
+        *deferred_bytes = deferred_bytes.saturating_add(entry_bytes);
         if *deferred_bytes > MAX_DEFERRED_REPLAY_BYTES
             || deferred.len() >= MAX_DEFERRED_REPLAY_UPDATES
         {
@@ -9003,5 +9045,56 @@ for line in sys.stdin:
         assert_eq!(info.title, "Native ACP Title");
         driver.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn absorb_replay_coalesces_latest_wins_metadata_across_long_sessions() {
+        type ClaudeTestDriver = AcpDriver<crate::agents::adapters::claude::driver::ClaudeProvider>;
+        let mut projection = Projection::default();
+        let mut deferred = Vec::new();
+        let mut deferred_bytes = 0usize;
+        let big_catalog = "x".repeat(64 * 1024);
+
+        // Replay > 24 MiB (3x MAX_DEFERRED_REPLAY_BYTES) of repeated session
+        // metadata updates across 400 turns; latest-wins coalescing keeps
+        // deferred memory tiny while retaining the final turn's metadata.
+        for turn in 0..400u64 {
+            for update in [
+                json!({
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [{"name": format!("cmd-{turn}"), "description": big_catalog}]
+                }),
+                json!({
+                    "sessionUpdate": "usage_update",
+                    "used": turn * 1000,
+                    "size": 200_000
+                }),
+                json!({
+                    "sessionUpdate": "current_mode_update",
+                    "currentModeId": if turn % 2 == 0 { "code" } else { "plan" }
+                }),
+            ] {
+                ClaudeTestDriver::absorb_replay(
+                    Some("ses-long"),
+                    json!({"sessionId": "ses-long", "update": update}),
+                    &mut projection,
+                    &mut deferred,
+                    &mut deferred_bytes,
+                )
+                .expect("coalesced session metadata replay must not overflow budget");
+            }
+        }
+
+        assert_eq!(deferred.len(), 3);
+        assert!(deferred_bytes < 256 * 1024);
+        assert_eq!(
+            deferred[0]["update"]["availableCommands"][0]["name"].as_str(),
+            Some("cmd-399")
+        );
+        assert_eq!(deferred[1]["update"]["used"].as_u64(), Some(399_000));
+        assert_eq!(
+            deferred[2]["update"]["currentModeId"].as_str(),
+            Some("plan")
+        );
     }
 }

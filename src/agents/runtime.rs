@@ -124,6 +124,9 @@ const DISCOVERY_TTL: Duration = Duration::from_secs(10);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 /// The longest one agent may take to say whether it owns a session.
 const SESSION_LOOKUP_TIMEOUT: Duration = Duration::from_secs(60);
+/// Cooldown before re-querying SQLite when an ACP native agent's runtime MCP
+/// credential cannot be minted (e.g. retained delegated sessions conflict).
+const ACP_MCP_MINT_RETRY_BACKOFF: Duration = Duration::from_secs(300);
 
 /// Why [`AgentRuntime::request_manager_for_session`] found no owner.
 #[derive(Debug, PartialEq)]
@@ -404,6 +407,9 @@ pub struct AgentRuntime {
     /// wired but its token could not be issued or the adopted service points
     /// elsewhere. Discovery shows it; `None` when nothing is known missing.
     opencode_mcp_missing: RwLock<Option<String>>,
+    /// Per-agent backoff and last warning text when `acp_muqun_mcp_servers`
+    /// cannot mint a runtime token, avoiding 25-second SQLite & log churn.
+    acp_mcp_mint_failures: Mutex<BTreeMap<String, (tokio::time::Instant, String)>>,
     /// Set once the server observes its sessions: Codex managers then watch
     /// each session's runtime and rollout for changes.
     observing: std::sync::OnceLock<()>,
@@ -473,9 +479,20 @@ impl AgentRuntime {
         display_name: &str,
     ) -> Option<serde_json::Value> {
         let wiring = self.mcp.get()?;
+        let now = tokio::time::Instant::now();
+        {
+            let failures = self.acp_mcp_mint_failures.lock().await;
+            if failures
+                .get(agent_id)
+                .is_some_and(|(retry_at, _)| now < *retry_at)
+            {
+                return None;
+            }
+        }
         let label = format!("{agent_id} (native sessions)");
         match issue_agent_env_for(wiring.tokens.as_ref(), &wiring.url, agent_id, &label).await {
             Ok((env, previous)) => {
+                self.acp_mcp_mint_failures.lock().await.remove(agent_id);
                 settle_agent_tokens(wiring.tokens.as_ref(), &env, &previous, true).await;
                 Some(serde_json::json!([{
                     "type": "http",
@@ -485,7 +502,18 @@ impl AgentRuntime {
                 }]))
             }
             Err(error) => {
-                tracing::warn!("could not mint {display_name}'s MCP token: {error}");
+                let message = error.to_string();
+                let mut failures = self.acp_mcp_mint_failures.lock().await;
+                let unchanged = failures
+                    .get(agent_id)
+                    .is_some_and(|(_, prior)| prior == &message);
+                if !unchanged {
+                    tracing::warn!("could not mint {display_name}'s MCP token: {message}");
+                }
+                failures.insert(
+                    agent_id.to_owned(),
+                    (now + ACP_MCP_MINT_RETRY_BACKOFF, message),
+                );
                 None
             }
         }
@@ -715,6 +743,7 @@ impl AgentRuntime {
             native_codex_sessions: std::sync::OnceLock::new(),
             route_store: std::sync::OnceLock::new(),
             opencode_mcp_missing: RwLock::new(None),
+            acp_mcp_mint_failures: Mutex::new(BTreeMap::new()),
         })
     }
 
