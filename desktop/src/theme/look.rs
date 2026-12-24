@@ -10,7 +10,7 @@
 use rune::{el, El, Shadow, Spring, Transition};
 use rune_kit::Kit;
 
-use crate::config::Appearance;
+use crate::config::{Appearance, TextContrast};
 
 /// What the materials may do this frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -34,9 +34,18 @@ pub struct Look {
     /// Inset HUD inner shader rim inside the focused split pane (`Split pane inner border`).
     pub split_focus_border: bool,
     pub dark: bool,
-    /// User's custom global desktop opacity (`0.35..=1.0`), when configured
+    /// User's custom global desktop opacity (`0.0..=1.0`), when configured
     /// and transparency is not reduced.
     pub opacity: Option<f32>,
+    /// Effective low-opacity text legibility strength (`0.0..=1.0`): drives
+    /// ink contrast polarity pull, subtle optical stroke thickening, and
+    /// GPU glyph/icon contrast cushions.
+    pub text_contrast: f32,
+    /// Progressive micro-stroke ramp (`0.0..=1.0`) engaging automatically below
+    /// `38%` window opacity so dark and light text stay legible simultaneously
+    /// over both bright highlights and pure-black shadows of moving wallpapers.
+    pub ultra_sheer: f32,
+    pub text_style: TextContrast,
 }
 
 /// The most device pixels a window may have before frosted panels fall back
@@ -124,6 +133,135 @@ pub fn tune_kit(k: &mut Kit, appearance: &Appearance) {
     r.xl = 16.0 * f;
 }
 
+/// Harmonize every in-page surface token with the active glass opacity while
+/// keeping transient popup menus opaque enough to obscure underlying text, and
+/// boost ink contrast + optical font weight when window opacity is low.
+pub fn tune_kit_for_look(k: &mut Kit, _appearance: &Appearance, look: &Look) {
+    let raw_layer_01 = k.c.layer_01.alpha(1.0);
+    let raw_layer_02 = k.c.layer_02.alpha(1.0);
+    let raw_raised = k.c.surface_raised_base.alpha(1.0);
+
+    if look.glass && !look.solid_panels() {
+        // Keep transient anchored dropdown menus, selects, and popovers
+        // comfortably translucent (never 100% brick-opaque and never unreadably
+        // sheer), tracking window opacity within a readable glass band.
+        let popup_alpha = look.popup_alpha();
+        let sigma = if look.blur { 20.0 } else { 0.0 };
+        k.metrics.popup_backdrop = Some(rune_kit::PopupBackdrop::tinted(
+            sigma,
+            raw_raised.alpha(popup_alpha),
+        ));
+        if look.see_through {
+            k.blend_over = None;
+        }
+
+        // Unify in-page nested cards, user bubbles, code blocks, neutral
+        // buttons, and callouts so none paint solid alpha=1.0 slabs on glass.
+        let a1 = look.nested_alpha(if look.dark { 0.62 } else { 0.68 });
+        let a2 = look.nested_alpha(if look.dark { 0.68 } else { 0.74 });
+        k.c.layer_01 = raw_layer_01.alpha(a1);
+        k.c.layer_02 = raw_layer_02.alpha(a2);
+        k.c.bg_button_neutral = raw_layer_01.alpha(a2);
+        k.c.surface_weak = raw_layer_01.alpha((a1 * 0.88).clamp(0.0, 1.0));
+        k.c.surface_base = raw_layer_02.alpha(a1);
+        k.c.surface_raised = raw_raised.alpha(a2);
+        k.c.surface_raised_base = raw_raised.alpha(a2);
+    }
+
+    let t = look.text_contrast;
+    if t <= 0.01 {
+        return;
+    }
+
+    // Subtle optical weight thickening prevents 1px glyph stems from breaking
+    // over high-frequency wallpaper edges at ultra-low window opacity.
+    let boost_weight = |s: &mut rune::TextStyle| {
+        if s.weight < 620.0 {
+            s.weight = (s.weight + 55.0 * t).min(640.0);
+        }
+    };
+    let ty = &mut k.ty;
+    for style in [
+        &mut ty.ui,
+        &mut ty.ui_medium,
+        &mut ty.ui_compact,
+        &mut ty.small,
+        &mut ty.small_medium,
+        &mut ty.body,
+        &mut ty.body_medium,
+        &mut ty.text_small,
+        &mut ty.text_small_medium,
+        &mut ty.text_xsmall,
+        &mut ty.text_xsmall_medium,
+    ] {
+        boost_weight(style);
+    }
+
+    // Pull primary, muted, faint, icon, and status inks out of the mid-gray
+    // washout zone in OKLab while preserving the active theme's hue tint across
+    // both custom packs and system Omarchy palettes.
+    let pull_ink = |ink: rune::Color, min_l: f32, max_l: f32, strength: f32| -> rune::Color {
+        let [l, a, b, _] = ink.to_oklab();
+        let target_l = l.clamp(min_l, max_l);
+        let next_l = l + (target_l - l) * strength;
+        rune::Color::from_oklab([next_l, a, b, 1.0])
+    };
+    if look.dark {
+        k.c.text_base = pull_ink(k.c.text_base, 0.96, 1.0, 0.80 * t);
+        k.c.text_strong = pull_ink(k.c.text_strong, 0.97, 1.0, 0.80 * t);
+        k.c.std_text = k.c.text_base;
+        k.c.icon_base = k.c.text_base;
+        k.c.text_muted = pull_ink(k.c.text_muted, 0.86, 0.95, 0.84 * t);
+        k.c.text_weak = k.c.text_muted;
+        k.c.icon_muted = pull_ink(k.c.icon_muted, 0.88, 0.96, 0.86 * t);
+        k.c.std_icon = k.c.icon_muted;
+        k.c.text_faint = pull_ink(k.c.text_faint, 0.76, 0.89, 0.82 * t);
+        k.c.icon_faint = pull_ink(k.c.icon_faint, 0.80, 0.92, 0.85 * t);
+        k.c.icon_weaker = k.c.icon_faint;
+        k.c.success.fg = pull_ink(k.c.success.fg, 0.78, 0.92, 0.85 * t);
+        k.c.warning.fg = pull_ink(k.c.warning.fg, 0.80, 0.93, 0.85 * t);
+        k.c.danger.fg = pull_ink(k.c.danger.fg, 0.76, 0.90, 0.85 * t);
+        k.c.info.fg = pull_ink(k.c.info.fg, 0.78, 0.92, 0.85 * t);
+        k.c.hover = k.c.white.alpha(0.08 + 0.08 * t);
+        k.c.pressed = k.c.white.alpha(0.12 + 0.10 * t);
+        let b_scale = (0.30 + 0.70 * (1.0 - t)).clamp(0.30, 1.0);
+        k.c.border_weak = k.c.border_weak.alpha(k.c.border_weak.a * b_scale);
+        // Keep top-level panel rims (`border_muted` on `tile-outline`, `sidebar-panel`,
+        // `card-floor`) as a smooth anti-aliased glass specular edge so Wayland's
+        // integer-pixel `wl_region` blur steps never show jagged corner teeth.
+        k.c.border_muted = k.c.border_muted.mix(k.c.white.alpha(0.22), 0.55 * t);
+    } else {
+        k.c.text_base = pull_ink(k.c.text_base, 0.0, 0.13, 0.82 * t);
+        k.c.text_strong = pull_ink(k.c.text_strong, 0.0, 0.11, 0.82 * t);
+        k.c.std_text = k.c.text_base;
+        k.c.icon_base = k.c.text_base;
+        k.c.text_muted = pull_ink(k.c.text_muted, 0.0, 0.22, 0.85 * t);
+        k.c.text_weak = k.c.text_muted;
+        k.c.icon_muted = pull_ink(k.c.icon_muted, 0.0, 0.19, 0.88 * t);
+        k.c.std_icon = k.c.icon_muted;
+        k.c.text_faint = pull_ink(k.c.text_faint, 0.0, 0.31, 0.82 * t);
+        k.c.icon_faint = pull_ink(k.c.icon_faint, 0.0, 0.25, 0.86 * t);
+        k.c.icon_weaker = k.c.icon_faint;
+        k.c.success.fg = pull_ink(k.c.success.fg, 0.18, 0.34, 0.86 * t);
+        k.c.warning.fg = pull_ink(k.c.warning.fg, 0.20, 0.36, 0.86 * t);
+        k.c.danger.fg = pull_ink(k.c.danger.fg, 0.20, 0.38, 0.86 * t);
+        k.c.info.fg = pull_ink(k.c.info.fg, 0.18, 0.36, 0.86 * t);
+        k.c.hover = k.c.white.alpha(0.28 * t).mix(k.c.hover, 1.0 - 0.5 * t);
+        k.c.pressed = k.c.white.alpha(0.38 * t).mix(k.c.pressed, 1.0 - 0.6 * t);
+        let b_scale = (0.30 + 0.70 * (1.0 - t)).clamp(0.30, 1.0);
+        k.c.border_weak = k.c.border_weak.alpha(k.c.border_weak.a * b_scale);
+        let glass_rim =
+            k.c.surface_raised_base
+                .alpha(1.0)
+                .mix(k.c.white, 0.55)
+                .alpha(0.38);
+        k.c.border_muted = k.c.border_muted.mix(glass_rim, 0.65 * t);
+    }
+    let accent_ink = look.accent_ink(k);
+    k.c.text_accent = accent_ink;
+    k.c.icon_accent = accent_ink;
+}
+
 /// The most opacity a picture of unknown content may have over `base` while
 /// every `(ink, minimum ratio)` keeps its contrast (the App's
 /// `safeArtworkOpacity`): composited art lies anywhere between `base` dimmed
@@ -180,6 +318,28 @@ impl Look {
         } else {
             None
         };
+        let solid_panels = see_through && !crate::platform::compositor_blur();
+        let effective_alpha = if !glass || solid_panels {
+            1.0
+        } else {
+            opacity.unwrap_or(if dark { 0.82 } else { 0.86 })
+        };
+        let auto_exposure = ((0.80 - effective_alpha) / 0.72).clamp(0.0, 1.0);
+        let ultra_sheer = if !glass || solid_panels {
+            0.0
+        } else {
+            ((0.38 - effective_alpha) / 0.38).clamp(0.0, 1.0)
+        };
+        let text_contrast = if !glass || solid_panels {
+            0.0
+        } else {
+            match appearance.text_contrast {
+                TextContrast::Auto => auto_exposure,
+                TextContrast::Halo => auto_exposure.max(0.85),
+                TextContrast::Outline => auto_exposure.max(0.90),
+                TextContrast::Off => 0.0,
+            }
+        };
         Self {
             glass,
             see_through,
@@ -190,6 +350,9 @@ impl Look {
             split_focus_border: appearance.focus_border_enabled() && appearance.split_focus_border,
             dark,
             opacity,
+            text_contrast,
+            ultra_sheer,
+            text_style: appearance.text_contrast,
         }
     }
 
@@ -214,16 +377,244 @@ impl Look {
         }
     }
 
-    /// Sidebar and secondary chrome alpha: tracks custom desktop opacity while
-    /// preserving a touch more translucency than the main card (solid at 100%).
+    /// Sidebar and secondary chrome alpha: tracks custom desktop opacity all the
+    /// way down to `0%` glass while preserving a touch more translucency than
+    /// the main card (solid at `100%`).
     pub fn sidebar_alpha(&self, default_alpha: f32) -> f32 {
         if !self.glass {
             return 1.0;
         }
         match self.opacity {
             Some(custom) if custom >= 0.995 => 1.0,
-            Some(custom) => (custom * 0.92).clamp(0.30, 1.0),
+            Some(custom) => (custom * 0.92).clamp(0.0, 1.0),
             None => default_alpha,
+        }
+    }
+
+    /// Proportional alpha for nested cards, bubbles, code blocks, and pills
+    /// sitting inside an already-tinted panel floor: smoothly scales from
+    /// `default_alpha` at `DEFAULT_OPACITY` (`86%`) down to `0.0` crystal glass
+    /// at `0%`, and turns `1.0` solid at `100%` or under Reduce Transparency.
+    pub fn nested_alpha(&self, default_alpha: f32) -> f32 {
+        if !self.glass {
+            return 1.0;
+        }
+        match self.opacity {
+            Some(custom) if custom >= 0.995 => 1.0,
+            Some(custom) => {
+                (custom * (default_alpha / Appearance::DEFAULT_OPACITY)).clamp(0.0, 0.98)
+            }
+            None => default_alpha,
+        }
+    }
+
+    /// Tints an in-page surface colour according to [`Self::nested_alpha`].
+    pub fn tint(&self, color: rune::Color, default_alpha: f32) -> rune::Color {
+        let opaque = color.alpha(1.0);
+        if !self.glass || self.solid_panels() {
+            return opaque;
+        }
+        opaque.alpha(self.nested_alpha(default_alpha))
+    }
+
+    /// Balanced frosted-glass opacity for transient popups, `@` / `/` menus,
+    /// model pickers, dropdowns, and modals: visibly translucent so popups
+    /// never feel like opaque bricks over low-opacity windows, while keeping a
+    /// comfortable legibility floor (`~0.72..0.75`) over underlying text.
+    pub fn popup_alpha(&self) -> f32 {
+        if !self.glass {
+            return 1.0;
+        }
+        match self.opacity {
+            Some(custom) if custom >= 0.995 => 1.0,
+            _ => {
+                let w = self
+                    .opacity
+                    .unwrap_or(if self.dark { 0.82 } else { 0.86 })
+                    .clamp(0.0, 1.0);
+                let floor = match (self.blur, self.dark) {
+                    (true, true) => 0.66,
+                    (true, false) => 0.70,
+                    (false, true) => 0.72,
+                    (false, false) => 0.75,
+                };
+                let ceil = if self.dark { 0.88 } else { 0.90 };
+                (floor + (ceil - floor) * w).clamp(floor, ceil)
+            }
+        }
+    }
+
+    /// Frosted glass fill for small pills floating directly over scrolling
+    /// timeline content (`↓ Latest`, message action chips, in-session search):
+    /// tracks `window_opacity` while maintaining enough body over text below.
+    pub fn floating_pill_fill(&self, k: &Kit) -> rune::Color {
+        let base = k.c.surface_raised_base.alpha(1.0);
+        if !self.glass {
+            return base;
+        }
+        let alpha = match self.opacity {
+            Some(custom) if custom >= 0.995 => 1.0,
+            Some(custom) => (custom + 0.38).clamp(0.62, 0.95),
+            None => {
+                if self.dark {
+                    0.86
+                } else {
+                    0.90
+                }
+            }
+        };
+        if self.solid_panels() {
+            k.c.bg_deep.alpha(1.0).mix(base, alpha)
+        } else {
+            base.alpha(alpha)
+        }
+    }
+
+    /// Contrast-safe foreground accent ink derived from the theme's accent hue
+    /// (deep jewel-tone in Light mode, luminous pastel in Dark mode), distinct
+    /// from [`Self::highlight_colors`] shader glow stops.
+    pub fn accent_ink(&self, k: &Kit) -> rune::Color {
+        let [glow, _, _] = self.highlight_colors(k);
+        let [l, a, b, _] = glow.to_oklab();
+        let t = self.text_contrast;
+        let target_l = if self.dark {
+            l.clamp(0.75 + 0.08 * t, 0.93)
+        } else {
+            l.clamp(0.22, 0.44 - 0.10 * t)
+        };
+        rune::Color::from_oklab([target_l, a, b, 1.0])
+    }
+
+    /// Compact memo key capturing all active glyph legibility parameters so
+    /// virtualized timeline rows and memoized code/terminal views invalidate
+    /// live as the user adjusts opacity or text contrast mode.
+    pub fn legibility_memo_key(&self) -> (u8, u8, bool, TextContrast) {
+        (
+            (self.text_contrast * 100.0).round() as u8,
+            (self.ultra_sheer * 100.0).round() as u8,
+            self.dark,
+            self.text_style,
+        )
+    }
+
+    fn halo_color(&self, k: &Kit) -> rune::Color {
+        if self.dark {
+            k.c.bg_deep.alpha(1.0).mix(k.c.black, 0.82)
+        } else {
+            k.c.surface_raised_base.alpha(1.0).mix(k.c.white, 0.78)
+        }
+    }
+
+    fn apply_text_effect(&self, el: &mut El, halo: rune::Color) {
+        let t = self.text_contrast;
+        el.clear_text_shadows();
+        el.set_text_stroke(0.0, rune::Color::TRANSPARENT);
+        match self.text_style {
+            TextContrast::Off => {}
+            TextContrast::Auto | TextContrast::Halo => {
+                // Pure multi-scale Gaussian glyph shadows avoid hard sub-pixel stroke
+                // stair-stepping on small diagonal stems (`4`, `%`, `x`) while lifting
+                // glyphs cleanly off both dark and bright moving wallpapers.
+                let boost = if matches!(self.text_style, TextContrast::Auto) {
+                    0.06 * self.ultra_sheer
+                } else {
+                    0.0
+                };
+                if self.dark {
+                    el.add_text_shadow(rune::el::TextShadow::new(
+                        0.0,
+                        0.5,
+                        2.2,
+                        halo.alpha((0.88 + boost).min(0.96) * t),
+                    ));
+                    el.add_text_shadow(rune::el::TextShadow::new(
+                        0.0,
+                        1.0,
+                        7.0,
+                        halo.alpha((0.62 + boost).min(0.76) * t),
+                    ));
+                } else {
+                    el.add_text_shadow(rune::el::TextShadow::new(
+                        0.0,
+                        0.0,
+                        2.4,
+                        halo.alpha((0.90 + boost).min(0.97) * t),
+                    ));
+                    el.add_text_shadow(rune::el::TextShadow::new(
+                        0.0,
+                        0.0,
+                        7.5,
+                        halo.alpha((0.64 + boost).min(0.78) * t),
+                    ));
+                }
+            }
+            TextContrast::Outline => {
+                el.set_text_stroke(1.0 * t, halo.alpha(0.92 * t));
+                el.add_text_shadow(rune::el::TextShadow::new(
+                    0.0,
+                    0.0,
+                    4.5,
+                    halo.alpha(0.54 * t),
+                ));
+            }
+        }
+    }
+
+    fn apply_icon_effect(&self, el: &mut El, halo: rune::Color) {
+        if !el.vis.cold.shadows.is_empty() {
+            return;
+        }
+        let t = self.text_contrast;
+        let (blur, alpha) = match self.text_style {
+            TextContrast::Off => return,
+            TextContrast::Outline => (1.8, 0.90 * t),
+            TextContrast::Auto | TextContrast::Halo => (2.4, 0.84 * t),
+        };
+        // Alpha-cast drop shadow hugs the icon's actual SVG vector strokes
+        // seamlessly like `text_shadow` rather than painting a round spotlight orb.
+        let taken = std::mem::replace(el, rune::el());
+        *el = taken.drop_shadow(0.0, 0.0, blur, halo.alpha(alpha));
+    }
+
+    /// Applies the active glyph contrast style (`Halo`, `Outline`, `Shadow`, or
+    /// `Auto`) to a standalone text element.
+    pub fn legible_text(&self, k: &Kit, mut e: El) -> El {
+        if self.text_contrast <= 0.02 || matches!(self.text_style, TextContrast::Off) {
+            return e;
+        }
+        let halo = self.halo_color(k);
+        self.apply_text_effect(&mut e, halo);
+        e
+    }
+
+    /// Centralized tree pass: walks a built UI subtree and applies the active
+    /// polarity-matched contrast cushion / stroke to every text and icon node
+    /// sitting on translucent glass, automatically expanding anonymous
+    /// `Markdown` cache placeholders while skipping interiors of dense opaque
+    /// containers (`fill.a * opacity >= 0.72`, such as Primary buttons,
+    /// dropdown popups, and floating windows).
+    pub fn stylize_tree(&self, k: &Kit, el: &mut El) {
+        if self.text_contrast <= 0.02 || matches!(self.text_style, TextContrast::Off) {
+            return;
+        }
+        let halo = self.halo_color(k);
+        self.stylize_node(el, halo);
+    }
+
+    fn stylize_node(&self, el: &mut El, halo: rune::Color) {
+        if el.vis.fill.a * el.vis.opacity >= 0.72 {
+            return;
+        }
+        if el.memo_built().is_some_and(|b| b.identity.is_none()) {
+            el.expand_memo();
+        }
+        if el.text.is_some() {
+            self.apply_text_effect(el, halo);
+        } else if el.role == rune::el::RoleTag::ICON && el.vis.fill.a < 0.25 {
+            self.apply_icon_effect(el, halo);
+        }
+        for child in &mut el.children {
+            self.stylize_node(child, halo);
         }
     }
 
@@ -267,24 +658,60 @@ impl Look {
         }
     }
 
+    /// Dense frosted card surface for floating windows (`lazygit`, popped-out
+    /// panes, floating tile layout) hovering directly over other in-app text
+    /// panes: maintains >= 88-95% opacity (plus wgpu `backdrop_blur` when
+    /// within budget) even when the workspace floor is set to `0%` glass, so
+    /// underlying chat text never bleeds through a floating window.
+    pub fn floating_window(&self, k: &Kit, e: El, radius: f32) -> El {
+        let raw_raised = k.c.surface_raised_base.alpha(1.0);
+        let fill = if !self.glass {
+            raw_raised
+        } else {
+            let min_alpha = match (self.blur, self.dark) {
+                (true, true) => 0.86,
+                (true, false) => 0.90,
+                (false, true) => 0.90,
+                (false, false) => 0.92,
+            };
+            let alpha = match self.opacity {
+                Some(custom) if custom >= 0.995 => 1.0,
+                Some(custom) => custom.clamp(min_alpha, 0.98),
+                None => min_alpha,
+            };
+            if self.solid_panels() {
+                k.c.bg_deep.alpha(1.0).mix(raw_raised, alpha)
+            } else {
+                raw_raised.alpha(alpha)
+            }
+        };
+        let e = e
+            .radius(radius)
+            .clip_rounded(radius)
+            .fill(fill)
+            .border(1.0, k.c.border_muted);
+        if self.glass && self.blur {
+            e.backdrop_blur(20.0)
+        } else {
+            e
+        }
+    }
+
     /// Unified floating surface for dropdown popups, anchored pickers, modals,
     /// and overlays: a denser raised fill (so underlying text never bleeds
     /// through in Light or Dark mode), rounded clip, hairline border, and
     /// standard overlay elevation shadow layers.
     pub fn floating_surface(&self, k: &Kit, e: El, radius: f32) -> El {
+        let raw_raised = k.c.surface_raised_base.alpha(1.0);
         let fill = if self.glass {
-            let alpha = match (self.blur, self.dark) {
-                (true, true) => 0.94,
-                (true, false) => 0.96,
-                (false, _) => 0.99,
-            };
+            let alpha = self.popup_alpha();
             if self.solid_panels() {
-                k.c.bg_deep.mix(k.c.surface_raised_base, alpha)
+                k.c.bg_deep.alpha(1.0).mix(raw_raised, alpha)
             } else {
-                k.c.surface_raised_base.alpha(alpha)
+                raw_raised.alpha(alpha)
             }
         } else {
-            k.c.surface_raised_base
+            raw_raised
         };
         let mut e = e
             .radius(radius)
@@ -313,8 +740,9 @@ impl Look {
     /// A [`Look::panel`]'s fill: the raised surface, translucent on glass
     /// (denser without the blur, which then carries the frost).
     pub fn panel_fill(&self, k: &Kit) -> rune::Color {
+        let raw_raised = k.c.surface_raised_base.alpha(1.0);
         if !self.glass {
-            return k.c.surface_raised_base;
+            return raw_raised;
         }
         let default_tint = match (self.blur, self.dark) {
             (true, true) => 0.62,
@@ -324,29 +752,26 @@ impl Look {
         };
         let alpha = self.surface_alpha(default_tint);
         if self.solid_panels() {
-            return k.c.bg_deep.mix(k.c.surface_raised_base, alpha);
+            return k.c.bg_deep.alpha(1.0).mix(raw_raised, alpha);
         }
-        k.c.surface_raised_base.alpha(alpha)
+        raw_raised.alpha(alpha)
     }
 
-    /// A quieter card for list items: the layer colour, hairline border.
+    /// A quieter card for list items: borderless layer fill.
     pub fn row_card(&self, k: &Kit, e: El, radius: f32) -> El {
+        let raw_layer = k.c.layer_01.alpha(1.0);
         let fill = if self.glass {
             let default_alpha = if self.dark { 0.55 } else { 0.65 };
-            let alpha = match self.opacity {
-                Some(custom) if custom >= 0.995 => 1.0,
-                Some(custom) => (custom * 0.84).clamp(0.25, 1.0),
-                None => default_alpha,
-            };
+            let alpha = self.nested_alpha(default_alpha);
             if self.solid_panels() {
-                k.c.bg_deep.mix(k.c.layer_01, alpha)
+                k.c.bg_deep.alpha(1.0).mix(raw_layer, alpha)
             } else {
-                k.c.layer_01.alpha(alpha)
+                raw_layer.alpha(alpha)
             }
         } else {
-            k.c.layer_01
+            raw_layer
         };
-        e.radius(radius).fill(fill).border(1.0, k.c.border_muted)
+        e.radius(radius).fill(fill)
     }
 
     /// Light coming through from behind `e`: two soft shadow layers in
@@ -689,13 +1114,80 @@ mod tests {
         assert!((custom_look.panel_fill(&Kit::neutral(true)).a - 0.60).abs() < 1e-4);
         assert!(custom_look.sidebar_alpha(0.50) < 0.60);
 
-        // Extreme values clamp to readable bounds.
-        ap.window_opacity = Some(0.05);
-        assert_eq!(ap.custom_opacity(), Some(Appearance::MIN_OPACITY));
+        // Values down to 0% glass work seamlessly; negative values clamp to 0%.
+        ap.window_opacity = Some(0.0);
+        assert_eq!(ap.custom_opacity(), Some(0.0));
+        let zero = Look::of(&ap, false);
+        assert_eq!(zero.surface_alpha(0.86), 0.0);
+        assert_eq!(zero.sidebar_alpha(0.50), 0.0);
+        assert_eq!(zero.nested_alpha(0.68), 0.0);
+        assert!(zero.text_contrast > 0.99, "auto legibility maximizes at 0%");
+        // Floating windows over active panes keep an opaque frosted floor even at 0% workspace opacity.
+        let float_el = zero.floating_window(&Kit::neutral(false), rune::el(), 12.0);
+        assert!(
+            float_el.vis.fill.a >= 0.86,
+            "floating windows must mask underlying pane text even at 0% window opacity"
+        );
+        let popup_el = zero.floating_surface(&Kit::neutral(false), rune::el(), 12.0);
+        assert!(
+            (0.66..=0.82).contains(&popup_el.vis.fill.a),
+            "popups stay visibly translucent without turning unreadably sheer"
+        );
+
+        let mut low_kit = Kit::neutral(false);
+        let orig_muted_l = low_kit.c.text_muted.to_oklab()[0];
+        tune_kit_for_look(&mut low_kit, &ap, &zero);
+        assert_eq!(
+            low_kit.c.layer_02.a, 0.0,
+            "nested user bubbles/cards reach 0% fill at 0% window opacity"
+        );
+        assert!(
+            low_kit.c.text_muted.to_oklab()[0] < orig_muted_l,
+            "light-theme muted text darkens for legibility at low opacity"
+        );
+
+        // Centralized tree pass styles translucent text & icons automatically (including
+        // progressive micro-stroke at ultra-sheer 0%..38% opacity) while skipping opaque surfaces.
+        let mut root = rune::col()
+            .child(rune::text("glass prose"))
+            .child(rune::icon(&CHEVRON_RIGHT, 14.0))
+            .child(
+                rune::el()
+                    .fill(Color::BLACK.alpha(0.95))
+                    .child(rune::text("opaque button")),
+            );
+        zero.stylize_tree(&low_kit, &mut root);
+        assert!(
+            root.children[0]
+                .text
+                .as_ref()
+                .is_some_and(|t| !t.cold.text_shadows.is_empty() && t.cold.text_stroke.is_none()),
+            "Auto mode uses smooth anti-aliased Gaussian glyph shadows without jagged sub-pixel stroke"
+        );
+        assert!(
+            root.children[1].vis.cold.shadow_is_alpha_cast(0),
+            "Centralized tree pass attaches stroke-hugging alpha-cast drop_shadow to icons"
+        );
+        assert!(
+            root.children[2].children[0]
+                .text
+                .as_ref()
+                .is_some_and(|t| t.cold.text_shadows.is_empty()),
+            "Opaque surfaces (>= 0.72 alpha) skip wallpaper-rescue glyph shadows"
+        );
+
+        ap.text_contrast = TextContrast::Off;
+        assert_eq!(Look::of(&ap, false).text_contrast, 0.0);
+        ap.text_contrast = TextContrast::Halo;
+        ap.window_opacity = Some(0.90);
+        assert!(Look::of(&ap, true).text_contrast >= 0.85);
+
         ap.window_opacity = Some(1.0);
+        ap.text_contrast = TextContrast::Auto;
         let solid_custom = Look::of(&ap, true);
         assert_eq!(solid_custom.surface_alpha(0.82), 1.0);
         assert_eq!(solid_custom.sidebar_alpha(0.50), 1.0);
+        assert_eq!(solid_custom.text_contrast, 0.0);
 
         // Reduce transparency overrides custom opacity back to solid 1.0.
         ap.window_opacity = Some(0.50);

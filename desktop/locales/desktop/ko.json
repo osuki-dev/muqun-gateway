@@ -1779,5 +1779,12 @@
   "Interactive": "Interactive",
   "Rendering…": "Rendering…",
   "Loaded plugin": "Loaded plugin",
-  "Reloaded plugin": "Reloaded plugin"
+  "Reloaded plugin": "Reloaded plugin",
+  "Text contrast": "텍스트 선명도",
+  "Keep text crisp over wallpapers at low window opacity.": "낮은 창 투명도에서도 배경화면 위의 텍스트 가독성을 선명하게 유지합니다.",
+  "Crisp": "선명하게",
+  "Halo": "후광",
+  "Outline": "윤곽선",
+  "Config sync": "설정 동기화",
+  "MCP capability": "MCP 기능"
 }

@@ -1775,5 +1775,12 @@
   "Interactive": "交互查看",
   "Rendering…": "渲染中…",
   "Loaded plugin": "已加载插件",
-  "Reloaded plugin": "已热更新插件"
+  "Reloaded plugin": "已热更新插件",
+  "Text contrast": "文字清晰度",
+  "Keep text crisp over wallpapers at low window opacity.": "低窗口透明度下自动增强文字对比度与字形柔光衬底，兼顾透视壁纸与可读性。",
+  "Crisp": "清晰增强",
+  "Halo": "柔光",
+  "Outline": "描边",
+  "Config sync": "配置同步",
+  "MCP capability": "MCP 能力"
 }

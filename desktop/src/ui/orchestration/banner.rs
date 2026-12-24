@@ -197,7 +197,7 @@ pub fn session_banner_for(s: &UiState, k: &Kit, asid: &str, compact: bool) -> Op
                     .fill(if w_working {
                         k.c.bg_accent.alpha(if s.dark { 0.18 } else { 0.10 })
                     } else {
-                        k.c.layer_02.alpha(0.65)
+                        k.c.layer_02
                     })
                     .cursor(rune::Cursor::Pointer)
                     .help(clean_one_line(&sub.goal))
@@ -247,7 +247,7 @@ pub fn session_banner_for(s: &UiState, k: &Kit, asid: &str, compact: bool) -> Op
                 .gap(4.0)
                 .center_y()
                 .radius(k.radius.md)
-                .fill(k.c.layer_02.alpha(0.65))
+                .fill(k.c.layer_02)
                 .cursor(rune::Cursor::Pointer)
                 .on_press(move |s: &mut UiState| open_run_diff(s, &diff_target))
                 .child(

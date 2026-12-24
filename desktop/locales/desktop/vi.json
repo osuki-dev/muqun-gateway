@@ -1779,5 +1779,12 @@
   "Interactive": "Interactive",
   "Rendering…": "Rendering…",
   "Loaded plugin": "Loaded plugin",
-  "Reloaded plugin": "Reloaded plugin"
+  "Reloaded plugin": "Reloaded plugin",
+  "Text contrast": "Text contrast",
+  "Keep text crisp over wallpapers at low window opacity.": "Keep text crisp over wallpapers at low window opacity.",
+  "Crisp": "Crisp",
+  "Halo": "Hào quang",
+  "Outline": "Viền chữ",
+  "Config sync": "Đồng bộ cấu hình",
+  "MCP capability": "Năng lực MCP"
 }

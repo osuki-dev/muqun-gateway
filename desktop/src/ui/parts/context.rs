@@ -694,8 +694,7 @@ fn plan_badge(k: &Kit, plan: &str) -> El {
         .px(8.0)
         .py(3.0)
         .radius(k.radius.sm)
-        .fill(k.c.layer_02.alpha(0.7))
-        .border(1.0, k.c.border_weak.alpha(0.5))
+        .fill(k.c.layer_02)
         .center_y()
         .child(
             text(plan.to_string())
@@ -1118,8 +1117,7 @@ pub fn limits_section(s: &UiState, k: &Kit, agent: &str) -> Option<El> {
                 .px(14.0)
                 .py(12.0)
                 .radius(k.radius.lg)
-                .fill(k.c.layer_02.alpha(if k.dark { 0.45 } else { 0.55 }))
-                .border(1.0, k.c.border_weak.alpha(0.4))
+                .fill(k.c.layer_02)
                 .child(
                     row()
                         .w_full()
@@ -1155,8 +1153,7 @@ pub fn limits_section(s: &UiState, k: &Kit, agent: &str) -> Option<El> {
                 .px(14.0)
                 .py(12.0)
                 .radius(k.radius.lg)
-                .fill(k.c.layer_02.alpha(if k.dark { 0.35 } else { 0.45 }))
-                .border(1.0, k.c.border_weak.alpha(0.35));
+                .fill(k.c.layer_01);
             if let Some(c) = credits {
                 summary = summary.child(fact(
                     k,
@@ -1220,8 +1217,7 @@ pub fn limits_section(s: &UiState, k: &Kit, agent: &str) -> Option<El> {
                 .px(14.0)
                 .py(12.0)
                 .radius(k.radius.lg)
-                .fill(k.c.layer_02.alpha(if k.dark { 0.45 } else { 0.55 }))
-                .border(1.0, k.c.border_weak.alpha(0.4))
+                .fill(k.c.layer_02)
                 .child(fact(
                     k,
                     t("Monthly credit limit"),
@@ -1367,8 +1363,7 @@ fn token_tile(k: &Kit, key: String, label: &str, value: String) -> El {
         .px(10.0)
         .py(8.0)
         .radius(k.radius.md)
-        .fill(k.c.layer_02.alpha(if k.dark { 0.45 } else { 0.55 }))
-        .border(1.0, k.c.border_weak.alpha(0.4))
+        .fill(k.c.layer_02)
         .child(
             text(label.to_string())
                 .font(k.ty.caption())
@@ -1495,8 +1490,7 @@ fn content(s: &UiState, k: &Kit, asid: &str) -> Option<El> {
                     .px(8.0)
                     .py(3.0)
                     .radius(k.radius.sm)
-                    .fill(k.c.layer_02.alpha(if k.dark { 0.5 } else { 0.6 }))
-                    .border(1.0, k.c.border_weak.alpha(0.4))
+                    .fill(k.c.layer_02)
                     .child(
                         text(match language {
                             Language::En if messages == 1 => "1 message in context".to_string(),

@@ -296,16 +296,8 @@ fn card(s: &UiState, k: &Kit, plugin: &dyn DesktopPlugin, width: f32) -> El {
         .fill(if enabled {
             k.c.layer_01
         } else {
-            k.c.layer_01.alpha(0.55)
+            k.c.layer_01.alpha(k.c.layer_01.a * 0.65)
         })
-        .border(
-            1.0,
-            if enabled {
-                k.c.border_weak
-            } else {
-                k.c.border_weak.alpha(0.6)
-            },
-        )
         .child(header);
 
     if !desc_text.is_empty() {

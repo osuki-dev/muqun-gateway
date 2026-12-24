@@ -132,7 +132,7 @@ fn pipeline_rail(
         .gap(10.0)
         .center_y()
         .radius(k.radius.lg)
-        .fill(k.c.layer_01.alpha(0.55))
+        .fill(k.c.layer_01)
         .child(el().size(8.0, 8.0).radius(4.0).fill(lead_dot))
         .child(agents::mark(&run.coder.agent, 14.0, s.dark))
         .child(
@@ -217,7 +217,7 @@ fn pipeline_rail(
                 .gap(8.0)
                 .center_y()
                 .radius(k.radius.md)
-                .fill(k.c.layer_01.alpha(0.42))
+                .fill(k.c.surface_weak)
                 .child(el().size(6.0, 6.0).radius(3.0).fill(sub_dot))
                 .child(agents::mark(agent_id, 12.0, s.dark))
                 .child(
@@ -349,7 +349,7 @@ fn pipeline_rail(
             .gap(10.0)
             .center_y()
             .radius(k.radius.lg)
-            .fill(k.c.layer_01.alpha(0.55))
+            .fill(k.c.layer_01)
             .child(el().size(8.0, 8.0).radius(4.0).fill(rev_dot))
             .child(agents::mark(&run.reviewer.agent, 14.0, s.dark))
             .child(
@@ -523,7 +523,7 @@ pub(super) fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -
             .padding(8.0)
             .gap(4.0)
             .radius(k.radius.lg)
-            .fill(k.c.layer_01.alpha(0.65));
+            .fill(k.c.layer_01);
         for (idx, item) in session_turns.iter().take(10).enumerate() {
             let active = item.id == run.id;
             let id = item.id.clone();
@@ -541,7 +541,7 @@ pub(super) fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -
                     .fill(if active {
                         k.c.bg_accent.alpha(0.14)
                     } else {
-                        k.c.layer_02.alpha(0.45)
+                        k.c.surface_weak
                     })
                     .on_press(move |s: &mut UiState| {
                         s.orchestration.selected_run = Some(id.clone());
@@ -618,24 +618,25 @@ pub(super) fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -
         .children(turn_drawer);
 
     // Layer 1: Clean borderless Status & Decision Hero Card (goal shown ONCE here).
+    let look = s.look();
     let (hero_wash, hero_ink) = match &run.phase {
         MaoPhase::Approved { .. } => (
-            k.c.layer_01.mix(k.c.success.icon, 0.08).alpha(0.75),
+            look.tint(k.c.layer_01.mix(k.c.success.icon, 0.08), 0.72),
             k.c.success.fg,
         ),
         MaoPhase::Coding { .. } | MaoPhase::Reviewing { .. } => (
-            k.c.layer_01.mix(k.c.bg_accent, 0.08).alpha(0.75),
+            look.tint(k.c.layer_01.mix(k.c.bg_accent, 0.08), 0.72),
             k.c.text_base,
         ),
         MaoPhase::ChangesRequested { .. } => (
-            k.c.layer_01.mix(k.c.warning.icon, 0.10).alpha(0.80),
+            look.tint(k.c.layer_01.mix(k.c.warning.icon, 0.10), 0.76),
             k.c.warning.fg,
         ),
         MaoPhase::Failed { .. } => (
-            k.c.layer_01.mix(k.c.danger.icon, 0.09).alpha(0.80),
+            look.tint(k.c.layer_01.mix(k.c.danger.icon, 0.09), 0.76),
             k.c.danger.fg,
         ),
-        MaoPhase::Cancelled => (k.c.layer_01.alpha(0.55), k.c.text_muted),
+        MaoPhase::Cancelled => (k.c.layer_01, k.c.text_muted),
     };
     let excluded = s.orchestration.excluded_findings.get(&run.id);
 
@@ -1310,7 +1311,7 @@ pub(super) fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -
         .key("mao-trace-box")
         .w_full()
         .radius(k.radius.lg)
-        .fill(k.c.layer_01.alpha(0.45))
+        .fill(k.c.layer_01)
         .child(trace_header);
 
     if trace_open {
@@ -1324,7 +1325,7 @@ pub(super) fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -
                 .padding(10.0)
                 .gap(6.0)
                 .radius(k.radius.md)
-                .fill(k.c.layer_02.alpha(0.50));
+                .fill(k.c.layer_02);
             if !rd.reason.is_empty() {
                 box_col = box_col.child(
                     row()
@@ -1372,7 +1373,7 @@ pub(super) fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -
                     .py(8.0)
                     .gap(3.0)
                     .radius(k.radius.md)
-                    .fill(k.c.layer_02.alpha(0.60))
+                    .fill(k.c.layer_02)
                     .child(
                         text(tr_ref(language, "Technical detail"))
                             .font(k.ty.small_medium)

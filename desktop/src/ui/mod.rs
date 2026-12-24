@@ -8674,7 +8674,9 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     };
     let mut k =
         crate::theme::apply::palette(scheme).map_or_else(|| Kit::neutral(dark), |p| p.kit());
+    let look = s.look();
     crate::theme::look::tune_kit(&mut k, &s.cfg.appearance);
+    crate::theme::look::tune_kit_for_look(&mut k, &s.cfg.appearance, &look);
     let [ring, _, _] = crate::theme::look::highlight_colors_for(&k, dark);
     cx.focus_ring(2.0, 1.5, ring.alpha(0.65));
     if s.cfg.appearance.reduced_motion {
@@ -8693,7 +8695,8 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         );
         return rune_kit::root(background, layer);
     }
-    let body = shell::view(s, cx, &k, &mut layer);
+    let mut body = shell::view(s, cx, &k, &mut layer);
+    look.stylize_tree(&k, &mut body);
     viewer::image_overlay(s, &k, cx.env().scale, &mut layer);
     if let Some(selection) = s.row_menu.as_ref().and_then(|m| m.selection.as_ref()) {
         cx.mark_texts(

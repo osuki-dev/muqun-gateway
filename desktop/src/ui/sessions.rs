@@ -347,7 +347,7 @@ fn scope<'a>(s: &'a UiState, pass: &SidebarPass<'a>, k: &Kit, layer: &mut Vec<El
             icon_color,
         ));
     if open {
-        trigger = trigger.fill(k.c.layer_01.alpha(0.55));
+        trigger = trigger.fill(s.look().tint(k.c.layer_01, 0.55));
     } else {
         trigger = trigger.fill(rune::Color::TRANSPARENT).hover(k.c.hover);
     }
@@ -1151,7 +1151,7 @@ fn session_children_block(
 ) -> El {
     let language = s.cfg.general.language;
     let look = s.look();
-    let [accent, _, _] = look.highlight_colors(k);
+    let accent = look.accent_ink(k);
     let all_scope = s.sidebar_computer() == "all";
     let mut list = rune::col()
         .key(format!("session-children-list-{key}"))
@@ -1200,23 +1200,29 @@ fn session_children_block(
             ))
             .child(avatar_with_state(s, k, &look, child, activity))
             .child(
-                rune::text(title_of(child))
-                    .font(k.ty.small)
-                    .color(if selected { accent } else { k.c.text_muted })
-                    .truncate()
-                    .grow(1.0)
-                    .min_w(0.0),
+                look.legible_text(
+                    k,
+                    rune::text(title_of(child))
+                        .font(k.ty.small)
+                        .color(if selected { accent } else { k.c.text_muted })
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
             );
         if !right_meta.is_empty() {
             item = item.child(
-                rune::text(right_meta)
-                    .font(k.ty.caption())
-                    .color(if matches!(activity, Activity::Working) {
-                        k.c.text_accent
-                    } else {
-                        k.c.text_faint
-                    })
-                    .truncate(),
+                look.legible_text(
+                    k,
+                    rune::text(right_meta)
+                        .font(k.ty.caption())
+                        .color(if matches!(activity, Activity::Working) {
+                            k.c.text_accent
+                        } else {
+                            k.c.text_faint
+                        })
+                        .truncate(),
+                ),
             );
         }
         let item = k.interactive(item).control_click_presses();
@@ -1239,11 +1245,15 @@ fn session_children_block(
             .center_y()
             .radius(k.radius.md)
             .child(
-                rune::text(
-                    super::copy::tr_ref(language, "More ({n})").replace("{n}", &hidden.to_string()),
-                )
-                .font(k.ty.caption())
-                .color(k.c.text_muted),
+                look.legible_text(
+                    k,
+                    rune::text(
+                        super::copy::tr_ref(language, "More ({n})")
+                            .replace("{n}", &hidden.to_string()),
+                    )
+                    .font(k.ty.caption())
+                    .color(k.c.text_muted),
+                ),
             );
         // Past the full view's bound the line only counts what is left.
         list = list.child(if all_shown {
@@ -1337,17 +1347,19 @@ fn session_row(
         (is_focused_computer && super::search::row_selected_with_root(s, asid, pass.selected_root))
             || (group.viewing && super::search::row_selected_with_root(s, asid, Some(asid)))
     };
-    let mut row = SidebarRow::new(format!(
-        "{}{}",
-        if pinned { "★ " } else { "" },
-        title_of(info)
-    ))
-    .depth(if flat { 0 } else { 1 })
-    .height(if flat { 52.0 } else { 48.0 })
-    .avatar(avatar_with_state(s, k, &look, info, activity))
-    .subtitle(subtitle)
-    .subtitle_color(k.c.text_muted.alpha(0.72))
-    .selected(row_is_selected);
+    let row_title = format!("{}{}", if pinned { "★ " } else { "" }, title_of(info));
+    let sub_ink =
+        k.c.text_muted
+            .alpha(0.74 + 0.26 * look.text_contrast.clamp(0.0, 1.0));
+    let row_h = if flat { 52.0 } else { 48.0 };
+    let avatar_el = avatar_with_state(s, k, &look, info, activity);
+    let mut row = SidebarRow::new(row_title.clone())
+        .depth(if flat { 0 } else { 1 })
+        .height(row_h)
+        .avatar(avatar_with_state(s, k, &look, info, activity))
+        .subtitle(subtitle.clone())
+        .subtitle_color(sub_ink)
+        .selected(row_is_selected);
     let id = asid.to_string();
     let comp = computer.to_string();
     let renaming = s.rename_asid.as_deref() == Some(asid)
@@ -1447,7 +1459,182 @@ fn session_row(
             }
         }
     }
-    let [accent, _, _] = look.highlight_colors(k);
+    let accent = look.accent_ink(k);
+    if !renaming && look.text_contrast > 0.02 {
+        // Build the two-line row directly so both title and subtitle carry
+        // polarity-matched GPU glyph contrast halos (`Look::legible_text`)
+        // over sheer low-opacity glass wallpapers.
+        let mut trailing_el: Option<El> = None;
+        if child_count > 0 {
+            let toggle_comp = comp.clone();
+            let toggle_id = id.clone();
+            let needs = group.needs.clone();
+            let (fill, ink, label) = if child_needs_you {
+                (k.c.warning.icon.alpha(0.16), k.c.warning.fg, "Needs you")
+            } else if working_child_count > 0 {
+                (
+                    k.c.bg_accent.alpha(if s.dark { 0.20 } else { 0.12 }),
+                    k.c.text_accent,
+                    "Sub-sessions",
+                )
+            } else {
+                (k.c.text_base.alpha(0.08), k.c.text_muted, "Sub-sessions")
+            };
+            let label = super::copy::tr_ref(s.cfg.general.language, label);
+            let group_pill = k
+                .interactive(
+                    rune::row()
+                        .key(format!("sgrp-toggle-{computer}-{asid}"))
+                        .h(20.0)
+                        .px(6.0)
+                        .gap(3.5)
+                        .center_y()
+                        .radius(k.radius.md)
+                        .fill(fill)
+                        .role("button")
+                        .label(label)
+                        .help(label)
+                        .child(
+                            look.legible_text(
+                                k,
+                                rune::text(child_count.to_string())
+                                    .font(k.ty.caption())
+                                    .color(ink),
+                            ),
+                        )
+                        .child(super::art::directional_arrow(
+                            s,
+                            k,
+                            9.0,
+                            if expanded {
+                                std::f32::consts::FRAC_PI_2
+                            } else {
+                                0.0
+                            },
+                            if child_needs_you || working_child_count > 0 {
+                                ink
+                            } else {
+                                k.c.text_faint
+                            },
+                        )),
+                )
+                .on_press(move |s: &mut UiState| {
+                    s.toggle_session_group(&toggle_comp, &toggle_id, expanded, &needs);
+                });
+            trailing_el = Some(match sidebar_pr_badge(s, k, computer, asid, git.as_ref()) {
+                Some(pr_pill) => rune::row()
+                    .gap(4.0)
+                    .center_y()
+                    .child(pr_pill)
+                    .child(group_pill),
+                None => group_pill,
+            });
+        } else if let Some(pr_pill) = sidebar_pr_badge(s, k, computer, asid, git.as_ref()) {
+            trailing_el = Some(pr_pill);
+        }
+
+        let title_ink = if row_is_selected {
+            accent
+        } else {
+            k.c.text_muted
+        };
+        let title_font = rune::TextStyle {
+            weight: (520.0 + 60.0 * look.text_contrast).min(640.0),
+            ..k.ty.ui_compact
+        };
+        let a11y_label = if subtitle.is_empty() {
+            row_title.clone()
+        } else {
+            format!("{row_title}, {subtitle}")
+        };
+        let pl = 8.0 + if flat { 0.0 } else { 14.0 };
+        let line1 = rune::row()
+            .key("line1")
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(
+                rune::row()
+                    .key("avatar")
+                    .size(16.0, 16.0)
+                    .center()
+                    .child(avatar_el)
+                    .a11y_hidden(),
+            )
+            .child(
+                look.legible_text(
+                    k,
+                    rune::text(row_title)
+                        .key("label")
+                        .font(title_font)
+                        .color(title_ink)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .a11y_hidden(),
+                ),
+            );
+        let line2 = rune::row().key("line2").w_full().pl(22.0).child(
+            look.legible_text(
+                k,
+                rune::text(subtitle)
+                    .key("subtitle")
+                    .font(k.ty.caption())
+                    .color(sub_ink)
+                    .truncate()
+                    .w_full()
+                    .a11y_hidden(),
+            ),
+        );
+        let mut custom_row = rune::row()
+            .label(a11y_label)
+            .w_full()
+            .h(row_h)
+            .pl(pl)
+            .pr(8.0)
+            .gap(6.0)
+            .center_y()
+            .radius(k.radius.lg)
+            .cursor(rune::Cursor::Pointer)
+            .hover_group()
+            .focusable(true)
+            .focus_selected(row_is_selected)
+            .child(
+                rune::col()
+                    .key("lines")
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .child(line1)
+                    .child(line2),
+            )
+            .children(trailing_el);
+        custom_row = k.interactive(custom_row);
+        return custom_row
+            .on_press(move |s: &mut UiState, tx: &mut Tx| {
+                let mods = tx.mods();
+                if mods.ctrl || mods.cmd || mods.alt || mods.shift {
+                    s.open_in_tile_on(&comp, &id);
+                } else {
+                    s.open_session_on(&comp, &id);
+                }
+                tx.focus("draft", false);
+            })
+            .on_double_press(move |s: &mut UiState, _: &mut Tx| {
+                start_rename(s, &rename_comp, &rename_id)
+            })
+            .role("listitem")
+            .control_click_presses()
+            .key(row_key)
+            .help(info.directory.clone().unwrap_or_default())
+            .mb(if expanded { 2.0 } else { 4.0 })
+            .on_secondary_press(move |s: &mut UiState, at, _: &mut Tx| {
+                s.menu = Some(OpenMenu::Session {
+                    key: menu_key.clone(),
+                    at: Some(at.into()),
+                });
+            });
+    }
     let mut row_k = k.clone();
     if row_is_selected && !renaming {
         row_k.c.text_base = accent;
@@ -1586,12 +1773,15 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         .label(super::copy::tr_ref(language, "Switch computer"))
         .child(rune::icon(glyph, 15.0).color(icon_ink))
         .child(
-            rune::text(s.computer_short_name(scope))
-                .font(k.ty.ui)
-                .color(text_ink)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
+            s.look().legible_text(
+                k,
+                rune::text(s.computer_short_name(scope))
+                    .font(k.ty.ui)
+                    .color(text_ink)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            ),
         )
         .child(super::art::directional_arrow(
             s,
@@ -1609,7 +1799,7 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             s.menu = (!open).then_some(OpenMenu::ComputerPicker);
         });
     if open {
-        trigger = trigger.fill(k.c.layer_01.alpha(0.55));
+        trigger = trigger.fill(s.look().tint(k.c.layer_01, 0.55));
     } else {
         trigger = trigger.fill(rune::Color::TRANSPARENT).hover(k.c.hover);
     }

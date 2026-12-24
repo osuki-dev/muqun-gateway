@@ -606,15 +606,15 @@ fn sidebar_panel(s: &UiState, k: &Kit, wash: f32, window: Option<[f32; 2]>, oute
     // Composite the theme surface in the same layer as the workspace so the
     // sidebar also picks up palette changes when the OS appearance stays put.
     let sidebar_alpha = look.sidebar_alpha(SIDEBAR_TINT[usize::from(look.dark)]);
+    let raw_layer = k.c.layer_01.alpha(1.0);
     let sidebar_fill = if !look.glass {
-        k.c.layer_01
+        raw_layer
     } else if look.solid_panels() {
-        k.c.bg_deep.mix(k.c.layer_01, sidebar_alpha)
+        k.c.bg_deep.alpha(1.0).mix(raw_layer, sidebar_alpha)
     } else if look.see_through {
-        k.c.layer_01.alpha(sidebar_alpha)
+        raw_layer.alpha(sidebar_alpha)
     } else {
-        k.c.layer_01
-            .alpha((wash + (1.0 - wash) * sidebar_alpha).min(1.0))
+        raw_layer.alpha((wash + (1.0 - wash) * sidebar_alpha).min(1.0))
     };
     let mut panel = col().key("sidebar-panel").fill(sidebar_fill);
     if pane_gap > 1.0 {
@@ -778,10 +778,14 @@ pub(super) fn panel_backdrop(s: &UiState, k: &Kit, panel_key: &str) -> Option<El
     let panel = rune::memo::layout_with(panel_key, |r| r)?;
     let [x, y, w, h] = rune::memo::layout_with("window-stage", |r| r).unwrap_or(panel);
     let inks = [(k.c.text_base, 4.5), (k.c.text_muted, 4.5)];
-    let opacity = [k.c.bg_base, k.c.layer_01, k.c.surface_raised_base]
-        .into_iter()
-        .map(|base| crate::theme::look::safe_art_opacity(base, &inks, art.look.opacity))
-        .fold(art.look.opacity, f32::min);
+    let opacity = [
+        k.c.bg_base.alpha(1.0),
+        k.c.layer_01.alpha(1.0),
+        k.c.surface_raised_base.alpha(1.0),
+    ]
+    .into_iter()
+    .map(|base| crate::theme::look::safe_art_opacity(base, &inks, art.look.opacity))
+    .fold(art.look.opacity, f32::min);
     if opacity <= 0.01 {
         return None;
     }
@@ -999,14 +1003,17 @@ fn home_brand(s: &UiState, k: &Kit, look: &Look, lights: f32) -> El {
         .label(tr_ref(language, "Home"))
         .child(mark)
         .children(show_name.then(|| {
-            text(APP_NAME)
-                .key("home-name")
-                .font(k.ty.ui_medium.lh(MARK))
-                .color(if s.mode == Mode::Home {
-                    k.c.text_base
-                } else {
-                    k.c.text_muted
-                })
+            look.legible_text(
+                k,
+                text(APP_NAME)
+                    .key("home-name")
+                    .font(k.ty.ui_medium.lh(MARK))
+                    .color(if s.mode == Mode::Home {
+                        k.c.text_base
+                    } else {
+                        k.c.text_muted
+                    }),
+            )
         }))
         .on_press(|s: &mut UiState| s.go(Mode::Home))
 }
@@ -1092,20 +1099,26 @@ fn session_identity(s: &UiState, k: &Kit, look: &Look) -> El {
                 .shrink()
                 .min_w(0.0)
                 .child(
-                    text(title_of(info))
-                        .key("session-title")
-                        .font(k.ty.ui_medium.lh(17.0))
-                        .color(k.c.text_base)
-                        .truncate(),
+                    look.legible_text(
+                        k,
+                        text(title_of(info))
+                            .key("session-title")
+                            .font(k.ty.ui_medium.lh(17.0))
+                            .color(k.c.text_base)
+                            .truncate(),
+                    ),
                 )
                 .child({
                     let mut meta_row = row().gap(6.0).center_y();
                     meta_row = meta_row.child(
-                        text(meta.join(" · "))
-                            .key("session-meta")
-                            .font(k.ty.caption().lh(14.0))
-                            .color(k.c.text_faint)
-                            .truncate(),
+                        look.legible_text(
+                            k,
+                            text(meta.join(" · "))
+                                .key("session-meta")
+                                .font(k.ty.caption().lh(14.0))
+                                .color(k.c.text_faint)
+                                .truncate(),
+                        ),
                     );
                     meta_row
                 }),

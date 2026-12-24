@@ -379,7 +379,7 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
     // One weight either way, so focus moving never reflows a title; only
     // its ink changes, cross-fading with the pane's scrim.
     let title_font = k.ty.ui_medium;
-    let [accent, _, _] = look.highlight_colors(k);
+    let accent = look.accent_ink(k);
     let title_color = if focused { accent } else { k.c.text_muted };
     match content {
         super::TileContent::Session(asid) => {
@@ -401,24 +401,30 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
                 head = head
                     .child(super::agents::mark(&info.agent_id, 14.0, k.dark).a11y_hidden())
                     .child(
-                        text(title_of(info))
-                            .key("tile-title")
-                            .font(title_font)
-                            .color(title_color)
-                            .motion(look.focus_fade())
-                            .truncate()
-                            .shrink()
-                            // The agent's name gives way first in a narrow pane.
-                            .min_w(48.0),
+                        look.legible_text(
+                            k,
+                            text(title_of(info))
+                                .key("tile-title")
+                                .font(title_font)
+                                .color(title_color)
+                                .motion(look.focus_fade())
+                                .truncate()
+                                .shrink()
+                                // The agent's name gives way first in a narrow pane.
+                                .min_w(48.0),
+                        ),
                     )
                     .child(
-                        text(agent_label)
-                            .key("tile-agent")
-                            .font(k.ty.small)
-                            .color(k.c.text_faint)
-                            .truncate()
-                            .shrink()
-                            .min_w(0.0),
+                        look.legible_text(
+                            k,
+                            text(agent_label)
+                                .key("tile-agent")
+                                .font(k.ty.small)
+                                .color(k.c.text_faint)
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0),
+                        ),
                     );
                 if let Some(mark) = status_mark(k, look, activity, language) {
                     head = head.child(mark);
@@ -1316,7 +1322,7 @@ fn picker(s: &UiState, k: &Kit, look: &Look, i: usize) -> El {
                 .center()
                 .radius(k.radius.lg)
                 .border(1.0, k.c.border_weak)
-                .fill(k.c.layer_01.alpha(if s.dark { 0.25 } else { 0.55 }))
+                .fill(look.tint(k.c.layer_01, if s.dark { 0.25 } else { 0.55 }))
                 .child(text(msg).font(k.ty.small).color(k.c.text_faint)),
         );
     } else {
@@ -1449,7 +1455,7 @@ fn picker(s: &UiState, k: &Kit, look: &Look, i: usize) -> El {
                     .center_y()
                     .radius(k.radius.md)
                     .border(1.0, k.c.border_weak)
-                    .fill(k.c.layer_01.alpha(if s.dark { 0.42 } else { 0.78 }))
+                    .fill(look.tint(k.c.layer_01, if s.dark { 0.42 } else { 0.78 }))
                     .role("button")
                     .label(plugin_title.clone())
                     .help(plugin_title)
@@ -1580,12 +1586,11 @@ fn tile(
         super::TileContent::Custom { id, .. } => format!("tile-custom-{id}"),
         super::TileContent::Empty => format!("tile-empty-{i}"),
     };
-    let floating = t.dock_key.is_none()
-        && (t.popped
-            || matches!(
-                s.tile_layout_mode(),
-                crate::config::TileLayoutMode::Floating | crate::config::TileLayoutMode::Scrolling
-            ));
+    let overlaps_panes = t.dock_key.is_none()
+        && (t.popped || s.tile_layout_mode() == crate::config::TileLayoutMode::Floating);
+    let floating = overlaps_panes
+        || (t.dock_key.is_none()
+            && s.tile_layout_mode() == crate::config::TileLayoutMode::Scrolling);
     let split_gap = s.cfg.appearance.split_gap();
     let radius = if floating { k.radius.lg } else { 0.0 };
     let split_focus = focused && s.tiles.len() > 1;
@@ -1615,7 +1620,11 @@ fn tile(
                 s.focus_pane_input(tx);
             }
         });
-    body = look.panel(k, body, radius);
+    body = if overlaps_panes {
+        look.floating_window(k, body, radius)
+    } else {
+        look.panel(k, body, radius)
+    };
     let mut tile_radii = [radius; 4];
     let mut outline = None;
     if !floating {
@@ -1647,7 +1656,9 @@ fn tile(
             body = body.clip_soft(0.0);
         }
     }
-    body = look.window_panel_material(body);
+    if !overlaps_panes {
+        body = look.window_panel_material(body);
+    }
     body = body.children(super::shell::panel_backdrop(s, k, &id));
     let rule = if !floating && split_focus {
         let [c0, _, _] = look.highlight_colors(k);
@@ -1822,7 +1833,18 @@ fn tile(
     } else {
         body = body.children(outline);
     }
-    let body = if floating {
+    let body = if overlaps_panes {
+        let [accent, _, _] = look.highlight_colors(k);
+        look.glow(
+            body,
+            accent,
+            if split_focus && !tile_gpu_aura {
+                0.42
+            } else {
+                0.0
+            },
+        )
+    } else if floating {
         look.luminous(k, body, split_focus && !tile_gpu_aura)
     } else {
         body
@@ -2459,8 +2481,19 @@ pub fn view(
         }
     }
 
-    // Popped tiles float above the tiled/scrolling body.
+    // Popped tiles float above the tiled/scrolling body with a non-blocking
+    // visual depth scrim so underlying panes gently step back.
     if s.zoomed_tile.is_none() {
+        let has_popped = s.tiles.iter().any(|t| t.popped && t.dock_key.is_none());
+        if has_popped {
+            stage = stage.child(
+                el().key("tile-popped-scrim")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .fill(k.c.black.alpha(if look.dark { 0.28 } else { 0.16 }))
+                    .inert()
+                    .a11y_hidden(),
+            );
+        }
         for i in 0..s.tiles.len() {
             if s.tiles[i].popped && s.tiles[i].dock_key.is_none() {
                 stage = stage.child(floating_card(s, k, &look, i, scale, layer));

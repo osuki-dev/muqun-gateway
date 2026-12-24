@@ -570,10 +570,14 @@ pub struct Appearance {
     pub text_scale: f32,
     /// Corner profile of panels, cards and controls.
     pub shape: Shape,
-    /// Custom global opacity across the entire desktop (`0.35..=1.0`).
+    /// Custom global opacity across the entire desktop (`0.0..=1.0`).
     /// `None` uses the theme / platform default translucency.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_opacity: Option<f32>,
+    /// Automatic glyph legibility mode over translucent glass windows
+    /// (`auto`, `halo`, `outline`, `off`).
+    #[serde(default, skip_serializing_if = "TextContrast::is_auto")]
+    pub text_contrast: TextContrast,
     /// Space between tiled split panes in points (`1.0..=16.0`).
     /// `None` uses [`Appearance::DEFAULT_SPLIT_GAP`] (`2.0`); `1.0` draws a 1pt hairline divider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -601,9 +605,27 @@ impl Shape {
     }
 }
 
+/// Adaptive glyph legibility style over translucent glass surfaces.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TextContrast {
+    #[default]
+    Auto,
+    #[serde(alias = "high")]
+    Halo,
+    Outline,
+    Off,
+}
+
+impl TextContrast {
+    pub fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+}
+
 impl Appearance {
     pub const TEXT_SCALES: [f32; 4] = [0.9, 1.0, 1.1, 1.2];
-    pub const MIN_OPACITY: f32 = 0.35;
+    pub const MIN_OPACITY: f32 = 0.0;
     pub const DEFAULT_OPACITY: f32 = 0.86;
     pub const MIN_SPLIT_GAP: f32 = 1.0;
     pub const DEFAULT_SPLIT_GAP: f32 = 2.0;
@@ -671,6 +693,7 @@ impl Default for Appearance {
             text_scale: 1.0,
             shape: Shape::Soft,
             window_opacity: None,
+            text_contrast: TextContrast::Auto,
             split_gap: None,
         }
     }
@@ -1048,6 +1071,7 @@ pub enum ConfigEdit {
     SplitFocusBorder(bool),
     SendBurst(Option<String>),
     WindowOpacity(Option<f32>),
+    TextContrast(TextContrast),
     SplitGap(Option<f32>),
     Notifications(bool),
     CloseToTray(bool),
@@ -1222,6 +1246,7 @@ impl ConfigEdit {
             | Self::SplitFocusBorder(_)
             | Self::SendBurst(_)
             | Self::WindowOpacity(_)
+            | Self::TextContrast(_)
             | Self::SplitGap(_)
             | Self::Notifications(_)
             | Self::CloseToTray(_)
@@ -1312,6 +1337,9 @@ impl DesktopConfig {
                 self.appearance.window_opacity = opacity
                     .filter(|v| v.is_finite())
                     .map(|v| v.clamp(Appearance::MIN_OPACITY, 1.0));
+            }
+            ConfigEdit::TextContrast(mode) => {
+                self.appearance.text_contrast = mode;
             }
             ConfigEdit::SplitGap(gap) => {
                 self.appearance.split_gap = gap

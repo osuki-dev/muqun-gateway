@@ -424,7 +424,7 @@ fn agents(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             [(0.0, c0.alpha(0.20)), (1.0, c1.alpha(0.14))],
         )
     } else {
-        trigger.fill(k.c.layer_01.alpha(0.55))
+        trigger.fill(s.look().tint(k.c.layer_01, 0.55))
     };
     let mut menu = rune_kit::Menu::new("start-agents")
         .placement(rune_kit::Placement::TopStart)
@@ -882,7 +882,7 @@ fn start_pills(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
                 .px(12.0)
                 .py(0.0)
                 .radius(k.radius.lg)
-                .fill(k.c.layer_01.alpha(0.55))
+                .fill(s.look().tint(k.c.layer_01, 0.55))
                 .border(0.0, k.c.bg_accent.alpha(0.0)),
         );
         any = true;

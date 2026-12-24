@@ -201,7 +201,7 @@ fn render_code_card(cx: &Tcx, id: &str, i: usize, lang: &str, code_str: &str, cl
         .key(format!("{id}-code-div-{i}"))
         .w_full()
         .h(1.0)
-        .fill(cx.k.c.border_weak);
+        .fill(cx.k.c.border_weak.alpha(cx.k.c.border_weak.a * 0.45));
 
     let plain_text_fence = matches!(
         lang.to_ascii_lowercase().as_str(),
@@ -232,8 +232,8 @@ fn render_code_card(cx: &Tcx, id: &str, i: usize, lang: &str, code_str: &str, cl
         .w_full()
         .min_w(0.0)
         .radius(cx.k.radius.lg)
-        .fill(cx.k.c.layer_01.alpha(0.6))
-        .border(1.0, cx.k.c.border_weak)
+        .clip_rounded(cx.k.radius.lg)
+        .fill(cx.s.look().tint(cx.k.c.layer_01, 0.60))
         .mt(4.0)
         .mb(4.0)
         .child(header)
@@ -916,12 +916,13 @@ pub fn task_notice(cx: &Tcx, id: &str, body: &str) -> El {
             .color(k.c.text_muted),
     );
     if !parsed.status_label.is_empty() {
-        let (pill_bg, pill_fg) = match parsed.status_tone {
-            "completed" => (k.c.success.bg, k.c.success.fg),
-            "warning" => (k.c.warning.bg, k.c.warning.fg),
-            "failed" => (k.c.danger.bg, k.c.danger.fg),
-            _ => (k.c.layer_02, k.c.text_muted),
+        let pill_fg = match parsed.status_tone {
+            "completed" => k.c.success.fg,
+            "warning" => k.c.warning.fg,
+            "failed" => k.c.danger.fg,
+            _ => k.c.text_muted,
         };
+        let pill_bg = pill_fg.alpha(if k.dark { 0.18 } else { 0.13 });
         header = header.child(
             row()
                 .h(18.0)
@@ -978,9 +979,9 @@ pub fn task_notice(cx: &Tcx, id: &str, body: &str) -> El {
             .center()
             .child(icon(&glyphs::WORKFLOW, 13.0).color(k.c.icon_muted))
     };
-    let mut card = plate(k, format!("task-notice-{id}")).gap(6.0).child(
+    let mut card = plate(k, format!("task-notice-{id}")).gap(0.0).child(
         row().w_full().center_y().child(badge).child(
-            k.interactive(header)
+            k.interactive(header.radius(k.radius.sm))
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
@@ -994,7 +995,13 @@ pub fn task_notice(cx: &Tcx, id: &str, body: &str) -> El {
         ),
     );
     if open {
-        let mut inner = col().w_full().px(12.0).pb(12.0).gap(6.0);
+        card = card.child(
+            el().w_full()
+                .h(1.0)
+                .fill(k.c.border_weak.alpha(k.c.border_weak.a * 0.45))
+                .a11y_hidden(),
+        );
+        let mut inner = col().w_full().px(12.0).pt(10.0).pb(12.0).gap(6.0);
         if parsed.status_label == "Interrupted" {
             inner = inner.child(
                 text(cx.t("Interrupted by a gateway restart before finishing"))

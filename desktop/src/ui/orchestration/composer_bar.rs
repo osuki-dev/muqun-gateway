@@ -68,7 +68,7 @@ pub fn composer_bar(s: &UiState, k: &Kit, _layer: &mut Vec<El>, slot: Slot) -> E
             [(0.0, c0.alpha(0.20)), (1.0, c1.alpha(0.14))],
         )
     } else {
-        toggle.fill(k.c.layer_02.alpha(0.65))
+        toggle.fill(k.c.layer_02)
     };
 
     row()

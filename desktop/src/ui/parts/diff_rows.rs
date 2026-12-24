@@ -243,7 +243,6 @@ pub fn rows(cx: &Tcx, id: &str, files: &[FileDiff]) -> El {
         .w_full()
         .radius(k.radius.sm)
         .clip_rounded(k.radius.sm)
-        .border(1.0, k.c.border_weak)
         .fill(k.c.surface_raised_base);
 
     'files: for (fi, file) in files.iter().enumerate() {

@@ -215,7 +215,7 @@ fn build_stepper(s: &UiState, k: &Kit, language: Language) -> El {
         .px(4.0)
         .py(4.0)
         .radius(k.radius.lg)
-        .fill(k.c.layer_01.alpha(0.65));
+        .fill(k.c.layer_01);
 
     for step in WelcomeStep::ALL {
         let active = s.welcome_step == step;
@@ -293,8 +293,7 @@ fn build_agents_step(s: &UiState, k: &Kit, language: Language) -> El {
         .center_y()
         .flex_wrap()
         .radius(k.radius.md)
-        .fill(k.c.layer_02.alpha(0.72))
-        .border(1.0, k.c.border_weak.alpha(0.6))
+        .fill(k.c.layer_02)
         .child(
             el().size(8.0, 8.0)
                 .radius(4.0)
@@ -419,17 +418,13 @@ fn build_agents_step(s: &UiState, k: &Kit, language: Language) -> El {
                 .center_y()
                 .radius(k.radius.md)
                 .fill(if is_selected {
-                    k.c.layer_02.alpha(0.88)
+                    k.c.layer_02
                 } else {
-                    k.c.layer_01.alpha(0.56)
+                    k.c.layer_01
                 })
                 .border(
-                    1.0,
-                    if is_selected {
-                        k.c.bg_accent.alpha(0.55)
-                    } else {
-                        k.c.border_weak.alpha(0.35)
-                    },
+                    if is_selected { 1.0 } else { 0.0 },
+                    k.c.bg_accent.alpha(0.55),
                 )
                 .child(super::agents::mark(&a.id, 18.0, s.dark).a11y_hidden())
                 .child(
@@ -532,8 +527,7 @@ fn build_workflow_step(k: &Kit, language: Language) -> El {
                 .gap(12.0)
                 .items_start()
                 .radius(k.radius.md)
-                .fill(k.c.layer_01.alpha(0.62))
-                .border(1.0, k.c.border_weak.alpha(0.45))
+                .fill(k.c.layer_01)
                 .child(
                     el().size(32.0, 32.0)
                         .radius(k.radius.md)
@@ -629,8 +623,7 @@ fn build_connect_step(s: &UiState, k: &Kit, language: Language) -> El {
                 .py(14.0)
                 .gap(8.0)
                 .radius(k.radius.md)
-                .fill(k.c.layer_01.alpha(0.62))
-                .border(1.0, k.c.border_weak.alpha(0.45))
+                .fill(k.c.layer_01)
                 .child(
                     text(tr(language, "Pair Muqun Mobile App"))
                         .font(k.ty.ui_medium)
@@ -655,8 +648,7 @@ fn build_connect_step(s: &UiState, k: &Kit, language: Language) -> El {
                 .gap(12.0)
                 .center_y()
                 .radius(k.radius.md)
-                .fill(k.c.layer_01.alpha(0.62))
-                .border(1.0, k.c.border_weak.alpha(0.45))
+                .fill(k.c.layer_01)
                 .child(
                     col()
                         .grow(1.0)

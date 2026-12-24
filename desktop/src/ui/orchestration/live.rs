@@ -269,7 +269,7 @@ pub(super) fn candidate_health_strip(
                 .gap(5.0)
                 .center_y()
                 .radius(k.radius.md)
-                .fill(k.c.layer_02.alpha(0.65))
+                .fill(k.c.layer_02)
                 .child(el().size(6.0, 6.0).radius(3.0).fill(dot))
                 .child(agents::mark(&c.agent, 11.0, s.dark))
                 .child(
@@ -1184,7 +1184,10 @@ pub(super) fn quota_exhausted_banner_for(
             .px(if compact { 10.0 } else { 14.0 })
             .gap(8.0)
             .center_y()
-            .fill(k.c.layer_01.mix(k.c.warning.icon, 0.08).alpha(0.80))
+            .fill(
+                s.look()
+                    .tint(k.c.layer_01.mix(k.c.warning.icon, 0.08), 0.76),
+            )
             .child(pill)
             .child(
                 text(detail)

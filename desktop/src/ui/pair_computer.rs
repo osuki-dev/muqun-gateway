@@ -703,8 +703,7 @@ fn busy_strip(k: &Kit, accent: Color, label: &str) -> El {
         .px(12.0)
         .py(9.0)
         .radius(k.radius.md)
-        .fill(k.c.layer_01.alpha(0.75))
-        .border(1.0, k.c.border_weak)
+        .fill(k.c.layer_01)
         .child(Loader::new().size(14.0).color(accent).build(k))
         .child(text(label).font(k.ty.small).color(k.c.text_muted))
 }

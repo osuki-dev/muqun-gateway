@@ -168,9 +168,7 @@ fn option_pill(k: &Kit, key: String, label: &str, description: Option<&str>, cho
             )
             .child(mark);
     } else {
-        pill = pill
-            .border(1.0, k.c.border_weak)
-            .fill(k.c.layer_01.alpha(if k.dark { 0.55 } else { 0.92 }));
+        pill = pill.fill(k.c.layer_01);
     }
     pill.child(copy)
 }
@@ -779,7 +777,6 @@ pub fn form_card(s: &UiState, k: &Kit, form: &FormRequest) -> El {
         .py(12.0)
         .radius(k.radius.lg)
         .clip_rounded(k.radius.lg)
-        .border(1.0, k.c.border_weak)
         // Waiting on the owner: the surface a faint step toward its tone.
         .fill(if pending {
             s.look().emphasis(k.c.surface_raised_base, k.c.info.icon)

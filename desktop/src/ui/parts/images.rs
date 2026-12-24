@@ -288,8 +288,7 @@ pub(crate) fn inline_thumbnail_box(
                 .h(height)
                 .shrink()
                 .radius(k.radius.sm)
-                .clip_rounded(k.radius.sm)
-                .border(1.0, k.c.border_weak.alpha(0.45)),
+                .clip_rounded(k.radius.sm),
         )
         .cursor(Cursor::Pointer)
         .label(label)
@@ -751,8 +750,7 @@ pub fn file_chips(cx: &Tcx, item: &TimelineItem) -> Option<El> {
             .gap(6.0)
             .center_y()
             .radius(k.radius.sm)
-            .fill(k.c.layer_01.alpha(0.72))
-            .border(1.0, k.c.border_weak)
+            .fill(k.c.layer_01)
             .child(
                 icon(&glyphs::DOCUMENT, 12.5)
                     .color(k.c.icon_accent)
@@ -975,7 +973,6 @@ pub fn tool_media_preview(
                     .py(8.0)
                     .center_y()
                     .radius(k.radius.md)
-                    .border(1.0, k.c.border_weak)
                     .fill(k.c.surface_base)
                     .child(
                         row()

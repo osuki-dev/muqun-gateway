@@ -978,44 +978,23 @@ pub enum MentionTab {
     Files,
 }
 
-/// Usable agents offered for `@agent` handoff in an open session, excluding
-/// hidden, unauthenticated, or quota-exhausted agents, ranked with the user's
-/// most-used other agents first.
+/// Configured and enabled agents offered for `@agent` handoff, including
+/// agents whose quota is currently at `0%` (their quota indicator is shown
+/// inline so the user can see why or switch models), excluding only uninstalled,
+/// disabled, or explicitly picker-hidden agents.
 fn mention_agents(
     s: &UiState,
     current_agent: &str,
 ) -> Vec<muqun_gateway::platform::discovery::AgentDiscoveryInfo> {
-    let settings = s.agent_settings.loaded.as_ref();
     let mut usable: Vec<_> = super::agents::by_standing(&s.agents)
         .into_iter()
         .filter(|(a, st)| {
-            if *st != super::agents::Standing::Usable || s.is_agent_hidden_in_picker(a) {
-                return false;
-            }
-            if let Some(loaded) = settings {
-                if let Some(entry) = loaded
-                    .agents
-                    .iter()
-                    .find(|e| e.id == a.id || e.kind == a.kind)
-                {
-                    if entry.sign_in_failed {
-                        return false;
-                    }
-                }
-            }
-            if let Some(Some(limits)) = s.account_limits.get(&a.id) {
-                if limits.get("status").and_then(serde_json::Value::as_str) == Some("unavailable")
-                    && limits.get("reason").and_then(serde_json::Value::as_str)
-                        == Some("not_authenticated")
-                    && !matches!(a.id.as_str(), "opencode" | "pi")
-                {
-                    return false;
-                }
-            }
-            if super::orchestration::agent_limits_exhausted(s, &a.id, None).is_some() {
-                return false;
-            }
-            true
+            a.enabled
+                && !matches!(
+                    *st,
+                    super::agents::Standing::Disabled | super::agents::Standing::NotInstalled
+                )
+                && !s.is_agent_hidden_in_picker(a)
         })
         .map(|(a, _)| a)
         .collect();
@@ -1023,6 +1002,7 @@ fn mention_agents(
     usable.sort_by_key(|a| {
         (
             usize::from(a.id.eq_ignore_ascii_case(current_agent)),
+            usize::from(super::agents::Standing::of(a) != super::agents::Standing::Usable),
             std::cmp::Reverse(used(&a.id)),
         )
     });
@@ -3118,15 +3098,19 @@ fn agent_quota_indicator(s: &UiState, k: &Kit, agent_id: &str) -> Option<El> {
                 );
             }
             if let Some(balance) = credits.get("balance").and_then(serde_json::Value::as_str) {
+                let formatted = match balance.trim().parse::<f64>() {
+                    Ok(v) if v.is_finite() => format!("{v:.2}"),
+                    _ => balance.trim().to_string(),
+                };
                 let unit = credits
                     .get("unit")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
                 let label = match unit {
-                    "CNY" => format!("¥{balance}"),
-                    "USD" => format!("${balance}"),
-                    "" => balance.to_string(),
-                    other => format!("{balance} {other}"),
+                    "CNY" => format!("¥{formatted}"),
+                    "USD" => format!("${formatted}"),
+                    "" => formatted,
+                    other => format!("{formatted} {other}"),
                 };
                 return Some(
                     text(label)
@@ -6540,6 +6524,26 @@ mod tests {
         assert!(
             codex_idx < claude_idx,
             "other usable agents sort ahead of current session's own agent"
+        );
+
+        // Quota-exhausted (`0%`) configured agents must remain visible in `@` Agents.
+        s.account_limits.insert(
+            "codex".into(),
+            Some(serde_json::json!({
+                "status": "available",
+                "limits": [{ "remaining_pct": 0.0 }]
+            })),
+        );
+        let PopupState::Open {
+            rows: exhausted_rows,
+            ..
+        } = mention_popup(&s, Slot::Session)
+        else {
+            panic!("expected mention popup with exhausted agent");
+        };
+        assert!(
+            exhausted_rows.iter().any(|r| r.id == "a:codex"),
+            "configured enabled agent with 0% quota must still appear in @ Agents"
         );
         s.mention_tab = MentionTab::Sessions;
         let PopupState::Open {

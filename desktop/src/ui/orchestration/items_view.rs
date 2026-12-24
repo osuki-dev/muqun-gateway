@@ -78,7 +78,7 @@ pub(super) fn panel(s: &UiState, k: &Kit, run: &MaoRun) -> El {
         .key(format!("mao-items-{}", run.id))
         .w_full()
         .radius(k.radius.lg)
-        .fill(k.c.layer_01.alpha(0.45))
+        .fill(k.c.layer_01)
         .child(header);
     if open {
         let mut body = col().w_full().px(12.0).pb(12.0).pt(2.0).gap(10.0);
@@ -543,7 +543,7 @@ fn item_row(
         .py(7.0)
         .gap(8.0)
         .radius(k.radius.md)
-        .fill(k.c.layer_01.alpha(0.42))
+        .fill(k.c.surface_weak)
         .child(
             el().size(6.0, 6.0)
                 .mt(5.0)
