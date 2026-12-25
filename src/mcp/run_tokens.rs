@@ -353,11 +353,44 @@ pub(crate) async fn bound_task(
     }
 }
 
+/// Whether session `(agent_id, asid)` was isolated for another computer's
+/// peer task and therefore must never fall back to the agent's shared local
+/// runtime authority.
+fn is_session_peer_isolated(c: &Connection, agent_id: &str, asid: &str) -> anyhow::Result<bool> {
+    if super::session_tokens::scoped_session(c, agent_id, asid)? {
+        return Ok(true);
+    }
+    let restricted_remote: bool = c.query_row(
+        "SELECT EXISTS( \
+           SELECT 1 FROM task_restricted_sessions \
+           WHERE agent_id = ?1 AND asid = ?2 AND cleared_ms IS NULL AND reason = 'remote' \
+         )",
+        params![agent_id, asid],
+        |row| row.get(0),
+    )?;
+    if restricted_remote {
+        return Ok(true);
+    }
+    let peer_task: bool = c.query_row(
+        "SELECT EXISTS( \
+           SELECT 1 FROM tasks \
+           WHERE json_extract(binding, '$.kind') = 'agent_session' \
+             AND json_extract(binding, '$.agent_id') = ?1 \
+             AND json_extract(binding, '$.asid') = ?2 \
+             AND (origin = 'peer' OR json_extract(created_by, '$.kind') = 'gateway') \
+         )",
+        params![agent_id, asid],
+        |row| row.get(0),
+    )?;
+    Ok(peer_task)
+}
+
 /// Whether local session `(agent_id, asid)` may use its agent's ordinary
 /// shared runtime authority when it is not actively executing a run attempt:
-/// never for a session started for another computer's task
-/// (`task_scoped_sessions`) or an agent with a peer/unattributed restriction
-/// (`runtime_block`).
+/// true for every local session except one isolated for a peer computer's
+/// task. An unrelated `unattributed` or peer session on the same agent must
+/// never cause another local Lead or Bot session's warm credential to be
+/// hard-revoked into `403 invalid_token`.
 fn local_session_may_use_runtime(
     c: &Connection,
     agent_id: &str,
@@ -366,10 +399,71 @@ fn local_session_may_use_runtime(
     if agent_id.is_empty() || asid.is_empty() {
         return Ok(false);
     }
-    if super::session_tokens::scoped_session(c, agent_id, asid)? {
+    Ok(!is_session_peer_isolated(c, agent_id, asid)?)
+}
+
+/// Re-open a live Shepherd run's Lead attempt when that turn previously ended
+/// with `interrupted`, `failed`, or `quota` and no newer open or session-bound
+/// attempt has taken over.
+fn try_heal_live_lead_attempt_in(
+    c: &Connection,
+    agent_id: &str,
+    asid: &str,
+    run_id: &str,
+    task_id: &str,
+    attempt: u32,
+    token_id: Option<&str>,
+) -> anyhow::Result<bool> {
+    if run_liveness(c, run_id) != Liveness::Live {
         return Ok(false);
     }
-    Ok(crate::tasks::store_sqlite::runtime_block(c, agent_id)?.is_none())
+    let eligible: bool = c.query_row(
+        "SELECT EXISTS( \
+           SELECT 1 FROM orchestration_runs r \
+           JOIN task_attempts a ON a.task_id = r.task_id AND a.n = ?3 \
+           WHERE r.id = ?1 AND r.task_id = ?2 \
+             AND a.ended_ms IS NOT NULL \
+             AND a.end_reason IN ('interrupted', 'failed', 'quota') \
+             AND NOT EXISTS ( \
+               SELECT 1 FROM task_attempts newer \
+               WHERE newer.task_id = r.task_id \
+                 AND newer.n > ?3 \
+                 AND (newer.asid IS NOT NULL OR newer.ended_ms IS NULL) \
+             ) \
+         )",
+        params![run_id, task_id, attempt],
+        |row| row.get(0),
+    )?;
+    if !eligible {
+        return Ok(false);
+    }
+    c.execute(
+        "UPDATE task_attempts SET ended_ms = NULL, end_reason = NULL, \
+         end_requested = NULL WHERE task_id = ?1 AND n = ?2",
+        params![task_id, attempt],
+    )?;
+    c.execute(
+        "DELETE FROM run_session_credentials \
+         WHERE agent_id = '' AND task_id = ?1 AND attempt = ?2",
+        params![task_id, attempt],
+    )?;
+    match token_id {
+        Some(tid) => {
+            c.execute(
+                "UPDATE run_session_credentials SET token_id = ?3 \
+                 WHERE agent_id = ?1 AND asid = ?2",
+                params![agent_id, asid, tid],
+            )?;
+        }
+        None => {
+            c.execute(
+                "UPDATE run_session_credentials SET token_id = NULL \
+                 WHERE agent_id = ?1 AND asid = ?2 AND token_id = ?3",
+                params![agent_id, asid, ENDED],
+            )?;
+        }
+    }
+    Ok(true)
 }
 
 fn update_token_binding(
@@ -436,27 +530,58 @@ pub(crate) async fn sync_session_run_token(
     state: &AppState,
     session: AssistantSession,
 ) -> AssistantSession {
-    let TokenBinding::Run {
-        run_id,
-        task_id,
-        attempt,
-        role,
-        ..
-    } = session.binding.clone()
-    else {
-        return session;
-    };
-    let Some(parsed_role) = role_of(&role) else {
-        return session;
+    sync_session_token_inner(state, session, false).await
+}
+
+/// Synchronise an incoming `/mcp` request's credential with its recorded local
+/// session, also healing a live Shepherd Lead session whose attempt ended on
+/// `interrupted`, `failed`, or `quota` without any newer replacement session
+/// taking over when the user continues conversing in that Lead session.
+pub(crate) async fn sync_session_token_for_call(
+    state: &AppState,
+    session: AssistantSession,
+) -> AssistantSession {
+    sync_session_token_inner(state, session, true).await
+}
+
+async fn sync_session_token_inner(
+    state: &AppState,
+    session: AssistantSession,
+    heal_live_lead: bool,
+) -> AssistantSession {
+    let run_fields = match &session.binding {
+        TokenBinding::Run {
+            run_id,
+            task_id,
+            attempt,
+            role,
+            ..
+        } => {
+            let Some(parsed_role) = role_of(role) else {
+                return session;
+            };
+            Some((run_id.clone(), task_id.clone(), *attempt, parsed_role))
+        }
+        TokenBinding::Runtime { .. } if heal_live_lead => None,
+        _ => return session,
     };
     let current = session.clone();
     state
         .db
         .call(move |c| {
-            let tx = c.transaction()?;
-            let Some((agent_id, asid)) = session_of_token_in(&tx, &current.token_id)? else {
+            let Some((agent_id, asid)) = (match &run_fields {
+                Some(_) => session_of_token_in(c, &current.token_id)?,
+                None => c
+                    .query_row(
+                        "SELECT agent_id, asid FROM run_token_sessions WHERE token_id = ?1",
+                        [&current.token_id],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    )
+                    .optional()?,
+            }) else {
                 return Ok(current);
             };
+            let tx = c.transaction()?;
             let recorded_row = tx
                 .query_row(
                     "SELECT run_id, task_id, attempt, role FROM run_session_credentials \
@@ -477,15 +602,38 @@ pub(crate) async fn sync_session_run_token(
                     return Ok(current);
                 }
                 if let Some(cur_parsed_role) = role_of(cur_role) {
-                    if attempt_may_act_for_role(
+                    let mut may_act = attempt_may_act_for_role(
                         &tx,
                         cur_run_id,
                         cur_task_id,
                         *cur_attempt,
                         cur_parsed_role,
                     )
-                    .unwrap_or(false)
+                    .unwrap_or(false);
+                    if !may_act
+                        && heal_live_lead
+                        && cur_parsed_role == Role::Lead
+                        && local_session_may_use_runtime(&tx, &agent_id, &asid)?
+                        && try_heal_live_lead_attempt_in(
+                            &tx,
+                            &agent_id,
+                            &asid,
+                            cur_run_id,
+                            cur_task_id,
+                            *cur_attempt,
+                            Some(&current.token_id),
+                        )?
                     {
+                        may_act = attempt_may_act_for_role(
+                            &tx,
+                            cur_run_id,
+                            cur_task_id,
+                            *cur_attempt,
+                            cur_parsed_role,
+                        )
+                        .unwrap_or(false);
+                    }
+                    if may_act {
                         let next_binding = TokenBinding::Run {
                             run_id: cur_run_id.clone(),
                             task_id: cur_task_id.clone(),
@@ -493,6 +641,17 @@ pub(crate) async fn sync_session_run_token(
                             role: cur_role.clone(),
                             agent_id: agent_id.clone(),
                         };
+                        if cur_parsed_role == Role::Lead
+                            && matches!(current.binding, TokenBinding::Runtime { .. })
+                        {
+                            rebind_session_tasks(
+                                &tx,
+                                &agent_id,
+                                &asid,
+                                &shared_owner(&agent_id),
+                                &assistant(&next_binding),
+                            )?;
+                        }
                         if next_binding != current.binding {
                             update_token_binding(&tx, &current.token_id, &next_binding)?;
                             tx.commit()?;
@@ -500,10 +659,14 @@ pub(crate) async fn sync_session_run_token(
                             updated.binding = next_binding;
                             return Ok(updated);
                         }
+                        tx.commit()?;
                         return Ok(current);
                     }
                 }
             }
+            let Some((run_id, task_id, attempt, parsed_role)) = run_fields else {
+                return Ok(current);
+            };
             let liveness = run_liveness(&tx, &run_id);
             if liveness == Liveness::Unknown {
                 return Ok(current);
@@ -1370,8 +1533,8 @@ fn rotate(c: &mut Connection, agent: &str, asid: &str, can_mint: bool) -> anyhow
 }
 
 /// Repair any live orchestration run's Lead session whose attempt row was
-/// prematurely settled when a single chat turn was interrupted or failed on an
-/// older gateway build, provided no newer failover attempt replaced it.
+/// prematurely settled when a single chat turn was interrupted, failed, or hit
+/// quota without any newer replacement session taking over.
 async fn heal_interrupted_live_leads(state: &AppState) {
     let healed = state
         .db
@@ -1385,10 +1548,12 @@ async fn heal_interrupted_live_leads(state: &AppState) {
                      JOIN task_attempts a ON a.task_id = rsc.task_id AND a.n = rsc.attempt \
                      WHERE rsc.agent_id != '' AND rsc.role = 'lead' \
                        AND a.ended_ms IS NOT NULL \
-                       AND a.end_reason IN ('interrupted', 'failed') \
+                       AND a.end_reason IN ('interrupted', 'failed', 'quota') \
                        AND NOT EXISTS ( \
                          SELECT 1 FROM task_attempts newer \
-                         WHERE newer.task_id = rsc.task_id AND newer.n > rsc.attempt \
+                         WHERE newer.task_id = rsc.task_id \
+                           AND newer.n > rsc.attempt \
+                           AND (newer.asid IS NOT NULL OR newer.ended_ms IS NULL) \
                        )",
                 )?;
                 let rows = stmt
@@ -1406,25 +1571,11 @@ async fn heal_interrupted_live_leads(state: &AppState) {
             };
             let mut healed = 0usize;
             for (agent_id, asid, run_id, task_id, attempt) in candidates {
-                if run_liveness(&tx, &run_id) != Liveness::Live {
-                    continue;
+                if try_heal_live_lead_attempt_in(
+                    &tx, &agent_id, &asid, &run_id, &task_id, attempt, None,
+                )? {
+                    healed += 1;
                 }
-                tx.execute(
-                    "UPDATE task_attempts SET ended_ms = NULL, end_reason = NULL, \
-                     end_requested = NULL WHERE task_id = ?1 AND n = ?2",
-                    params![task_id, attempt],
-                )?;
-                tx.execute(
-                    "DELETE FROM run_session_credentials \
-                     WHERE agent_id = '' AND task_id = ?1 AND attempt = ?2",
-                    params![task_id, attempt],
-                )?;
-                tx.execute(
-                    "UPDATE run_session_credentials SET token_id = NULL \
-                     WHERE agent_id = ?1 AND asid = ?2 AND token_id = ?3",
-                    params![agent_id, asid, ENDED],
-                )?;
-                healed += 1;
             }
             tx.commit()?;
             Ok(healed)

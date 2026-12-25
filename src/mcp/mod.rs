@@ -396,8 +396,11 @@ async fn serve(
             Ok(session) => session,
             Err(refusal) => return refusal.into_response(),
         };
-    if matches!(session.binding, tokens::TokenBinding::Run { .. }) {
-        session = run_tokens::sync_session_run_token(&state, session).await;
+    if matches!(
+        session.binding,
+        tokens::TokenBinding::Run { .. } | tokens::TokenBinding::Runtime { .. }
+    ) {
+        session = run_tokens::sync_session_token_for_call(&state, session).await;
     }
     // Every token kind gets its scope from `scope_for`; a task-bound or
     // run-bound one only while its bound task holds.
