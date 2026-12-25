@@ -598,12 +598,13 @@ pub(super) fn image_overlay(s: &UiState, k: &Kit, scale: f32, layer: &mut Vec<El
         s.zoom = None;
         s.menu = None;
     };
-    let panel = col()
+    let mut panel = col()
         .w_full()
         .h_full()
         .min_h(0.0)
         .on_press(|_: &mut UiState| {})
         .child(viewer_content(s, v, k, scale, &mut menus));
+    look.stylize_tree(k, &mut panel);
     let scrim_alpha = (if s.dark { 0.40 } else { 0.18 }) * (0.35 + 0.65 * look.surface_alpha(0.85));
     let dialog = col()
         .key("plugin-image-dialog")
@@ -816,6 +817,16 @@ fn header(s: &UiState, v: &Viewer, k: &Kit, fit_zoom: f32, layer: &mut Vec<El>) 
                 .selectable(true),
         );
     }
+    let is_overlay_image = matches!(v.body, Body::Image(Some(_)));
+    let mut kind_badge = el()
+        .key("viewer-kind")
+        .size(36.0, 36.0)
+        .radius(k.radius.lg)
+        .center()
+        .child(rune::icon(kind_glyph(v.kind), 18.0).color(k.c.text_muted));
+    if !is_overlay_image {
+        kind_badge = kind_badge.fill(k.c.layer_02);
+    }
     let mut bar = row()
         .key("viewer-header")
         .flex_wrap()
@@ -824,14 +835,7 @@ fn header(s: &UiState, v: &Viewer, k: &Kit, fit_zoom: f32, layer: &mut Vec<El>) 
         .center_y()
         .px(18.0)
         .py(14.0)
-        .child(
-            el().key("viewer-kind")
-                .size(36.0, 36.0)
-                .radius(k.radius.lg)
-                .fill(k.c.layer_02)
-                .center()
-                .child(rune::icon(kind_glyph(v.kind), 18.0).color(k.c.text_muted)),
-        )
+        .child(kind_badge)
         .child(title);
 
     if v.kind == FileKind::Markdown && matches!(v.body, Body::Text { .. }) {
@@ -852,11 +856,10 @@ fn header(s: &UiState, v: &Viewer, k: &Kit, fit_zoom: f32, layer: &mut Vec<El>) 
     }
     if matches!(v.body, Body::Image(_)) {
         bar = bar.child(image_actions(s, v, k, fit_zoom, layer));
-        if matches!(v.body, Body::Image(Some(_))) {
+        if is_overlay_image {
             let close = tr_ref(language, "Close");
             bar = bar
                 .radius(k.radius.lg)
-                .fill(s.look().floating_pill_fill(k))
                 .on_press(|_: &mut UiState| {})
                 .child(
                     super::icons::header_button(k.glyph.close, close)
