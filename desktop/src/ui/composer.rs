@@ -4061,15 +4061,12 @@ fn apply_session_model(s: &mut UiState, asid: String, model: ModelRef) {
     let comp = s
         .computer_of_session(&asid)
         .unwrap_or_else(|| s.current_computer().to_string());
-    let mut is_codex = false;
     if let Some(info) = s.session_mut_by_id(&asid) {
-        is_codex = info.agent_id == "codex";
         info.model = Some(model.clone());
     }
-    if is_codex {
-        s.staged_session_models
-            .insert((comp.clone(), asid.clone()), model.clone());
-    }
+    let key = (comp.clone(), asid.clone());
+    s.deferred_model_switches.remove(&key);
+    s.staged_session_models.insert(key, model.clone());
     s.sync_session_computer(&comp, &asid);
     s.send(Command::Compose(ComposeCommand::SwitchModel {
         asid: AgentSessionId(asid),

@@ -769,10 +769,13 @@ pub struct UiState {
     /// read, and how far that read got: rows that streamed in newer than it
     /// survive it (`on_snapshot_on`).
     pub adoption_reads: HashMap<String, AdoptionRead>,
-    /// Staged Codex `(computer, asid) -> ModelRef` overrides awaiting the next
-    /// `turn/start` acceptance, so background metadata/runtime updates do not
-    /// snap the composer pill back to the previous turn's model.
+    /// Staged `(computer, asid) -> ModelRef` overrides awaiting Gateway
+    /// confirmation, so background metadata/runtime updates do not snap the
+    /// composer pill back to the previous model while a switch is in flight.
     pub staged_session_models: HashMap<(String, String), ModelRef>,
+    /// Model switches deferred because a legacy Gateway refused switching on a
+    /// busy ACP turn; automatically re-dispatched as soon as the turn finishes.
+    pub deferred_model_switches: HashMap<(String, String), ModelRef>,
     /// Optimistically deleted `(computer, asid)` entries held for a short grace
     /// window so in-flight list polls do not flash a deleted row back into the
     /// sidebar before `hub.delete` finishes; cleared on error so failed deletes
@@ -1154,6 +1157,7 @@ impl UiState {
             echo_tokens: HashSet::new(),
             adoption_reads: HashMap::new(),
             staged_session_models: HashMap::new(),
+            deferred_model_switches: HashMap::new(),
             pending_deletes: HashMap::new(),
             diff_stat: DiffStat::default(),
             diff: None,
@@ -2187,6 +2191,29 @@ impl UiState {
                 asid: AgentSessionId(asid.to_owned()),
             });
         }
+    }
+
+    pub(crate) fn flush_deferred_model_switch(
+        &mut self,
+        computer: &str,
+        asid: &str,
+        status: AgentSessionStatus,
+    ) {
+        if matches!(status, AgentSessionStatus::Busy | AgentSessionStatus::Retry) {
+            return;
+        }
+        let key = (computer.to_owned(), asid.to_owned());
+        let Some(model) = self.deferred_model_switches.remove(&key) else {
+            return;
+        };
+        self.staged_session_models.insert(key, model.clone());
+        self.sync_session_computer(computer, asid);
+        self.send(Command::Compose(
+            crate::model::compose::ComposeCommand::SwitchModel {
+                asid: AgentSessionId(asid.to_owned()),
+                model,
+            },
+        ));
     }
 
     pub(crate) fn send_open_tile(&self, computer: Option<&str>, asid: &str) {
@@ -7080,12 +7107,15 @@ impl UiState {
             }
             let model_key = (computer.clone(), info.asid.0.clone());
             if let Some(staged) = self.staged_session_models.get(&model_key).cloned() {
-                if info.model.as_ref() == Some(&staged) {
+                if info.model.as_ref() == Some(&staged)
+                    && !self.deferred_model_switches.contains_key(&model_key)
+                {
                     self.staged_session_models.remove(&model_key);
                 } else {
                     info.model = Some(staged);
                 }
             }
+            self.flush_deferred_model_switch(&computer, &info.asid.0, info.status);
             self.remember_session_lineage_on(&computer, &info);
             if !self.has_open_session_on_other_computer(&info.asid.0, &computer) {
                 self.session_computers
@@ -7414,8 +7444,11 @@ impl UiState {
                 }
                 if started_new_turn {
                     let key = (computer.clone(), asid.0.clone());
-                    self.staged_session_models.remove(&key);
+                    if !self.deferred_model_switches.contains_key(&key) {
+                        self.staged_session_models.remove(&key);
+                    }
                 }
+                self.flush_deferred_model_switch(&computer, &asid.0, status);
                 orchestration::on_session_status(self, &asid.0, status);
                 if let Some(err) = error {
                     if computer == self.current_computer()
@@ -8080,9 +8113,22 @@ impl UiState {
                     }
                 }
             }
+            ComposerUpdate::ModelSwitchDeferred { asid, model } => {
+                let key = (computer.clone(), asid.0.clone());
+                self.staged_session_models
+                    .insert(key.clone(), model.clone());
+                self.deferred_model_switches.insert(key, model);
+                if let Some(status) = self
+                    .session_on_computer(&computer, &asid.0)
+                    .map(|s| s.status)
+                {
+                    self.flush_deferred_model_switch(&computer, &asid.0, status);
+                }
+            }
             ComposerUpdate::ModelSwitchFailed(asid) => {
                 let key = (computer, asid.0);
                 self.staged_session_models.remove(&key);
+                self.deferred_model_switches.remove(&key);
             }
             ComposerUpdate::Catalog {
                 request,

@@ -743,6 +743,12 @@ struct Session {
     /// Serializes queueing against a turn's end and a queued delivery, so
     /// a prompt is either queued behind a running turn or sent now.
     turn_gate: Arc<Mutex<()>>,
+    /// Serializes `session/set_config_option` mutations without holding
+    /// `state` across RPC awaits while a turn streams updates.
+    config_mutation: Mutex<()>,
+    /// Model switch deferred when an ACP child refuses `set_config_option`
+    /// during an active turn; flushed automatically when the turn finishes.
+    pending_model: StdMutex<Option<ModelRef>>,
     evict_tx: mpsc::Sender<tokio::sync::oneshot::Sender<bool>>,
 }
 
@@ -2106,78 +2112,113 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
     }
 
-    async fn select_config(
-        &self,
+    async fn select_config_locked(
         session: &Session,
+        mirror: &MemoryMirror,
+        tx: &broadcast::Sender<AgentDomainEvent>,
         config_id: &str,
         value: &str,
-    ) -> Result<(), AgentError> {
-        let mut state = session.state.lock().await;
-        state.last_activity = tokio::time::Instant::now();
-        let option = mapper::config_option(&state.config, config_id)
-            .ok_or_else(|| AgentError::Unsupported(format!("ACP {config_id} selection")))?;
-        if option["currentValue"].as_str() == Some(value) {
-            return Ok(());
-        }
-        if !mapper::offers_config_value(&state.config, config_id, value) {
-            return Err(AgentError::InvalidRequest(format!(
-                "ACP {config_id} choice is not offered by this session"
-            )));
-        }
-        let previous_provider = state
-            .info
-            .model
-            .as_ref()
-            .map(|model| model.provider_id.clone());
+    ) -> Result<bool, AgentError> {
+        let (acp_id, previous_provider) = {
+            let mut state = session.state.lock().await;
+            state.last_activity = tokio::time::Instant::now();
+            let option = mapper::config_option(&state.config, config_id)
+                .ok_or_else(|| AgentError::Unsupported(format!("ACP {config_id} selection")))?;
+            if option["currentValue"].as_str() == Some(value) {
+                return Ok(false);
+            }
+            if !mapper::offers_config_value(&state.config, config_id, value) {
+                return Err(AgentError::InvalidRequest(format!(
+                    "ACP {config_id} choice is not offered by this session"
+                )));
+            }
+            (
+                state.acp_id().to_owned(),
+                state
+                    .info
+                    .model
+                    .as_ref()
+                    .map(|model| model.provider_id.clone()),
+            )
+        };
         let response = session
             .client
             .request_with_timeout(
                 "session/set_config_option",
                 json!({
-                    "sessionId": state.acp_id(), "configId": config_id, "value": value
+                    "sessionId": acp_id, "configId": config_id, "value": value
                 }),
                 RPC_TIMEOUT,
             )
-            .await;
-        self.invalidate_session_lists().await;
-        let response = response.map_err(AgentError::RequestFailed)?;
+            .await
+            .map_err(AgentError::RequestFailed)?;
         if !response["configOptions"].is_array() {
             return Err(protocol(
                 "ACP config selection returned no configOptions; refresh before retrying",
             ));
         }
         let update = json!({"sessionUpdate":"config_option_update","configOptions":response["configOptions"]});
-        Self::reduce(&mut state, &update)?;
-        let info = state.info.clone();
-        let seq = self.mirror.update_session(info.clone()).await;
+        let (info, provider_after, confirmed_value) = {
+            let mut state = session.state.lock().await;
+            state.last_activity = tokio::time::Instant::now();
+            Self::reduce(&mut state, &update)?;
+            let info = state.info.clone();
+            let provider_after = state
+                .info
+                .model
+                .as_ref()
+                .map(|model| model.provider_id.clone());
+            let confirmed_value = mapper::config_option(&state.config, config_id)
+                .and_then(|option| option["currentValue"].as_str())
+                .map(str::to_owned);
+            (info, provider_after, confirmed_value)
+        };
+        let seq = mirror.update_session(info.clone()).await;
         Self::emit(
-            &self.mirror,
-            &self.tx,
+            mirror,
+            tx,
             AgentDomainEvent::SessionUpdated {
                 asid: info.asid.clone(),
                 info: Box::new(info),
                 seq,
             },
         );
-        if config_id != "provider"
-            && state
-                .info
-                .model
-                .as_ref()
-                .map(|model| model.provider_id.clone())
-                != previous_provider
-        {
+        if config_id != "provider" && provider_after != previous_provider {
             return Err(protocol("ACP changed the provider during model or effort selection; native state was retained, refresh before retrying"));
         }
-        if mapper::config_option(&state.config, config_id)
-            .and_then(|option| option["currentValue"].as_str())
-            != Some(value)
-        {
+        if confirmed_value.as_deref() != Some(value) {
             return Err(protocol(
                 "ACP did not confirm the requested config value; refresh before retrying",
             ));
         }
-        Ok(())
+        Ok(true)
+    }
+
+    async fn select_config(
+        &self,
+        session: &Session,
+        config_id: &str,
+        value: &str,
+    ) -> Result<(), AgentError> {
+        let _config_guard = session.config_mutation.lock().await;
+        let result =
+            Self::select_config_locked(session, &self.mirror, &self.tx, config_id, value).await;
+        match result {
+            Ok(true) => {
+                self.invalidate_session_lists().await;
+                Ok(())
+            }
+            Ok(false) => Ok(()),
+            Err(error) => {
+                if matches!(
+                    error,
+                    AgentError::RequestFailed(_) | AgentError::Protocol(_)
+                ) {
+                    self.invalidate_session_lists().await;
+                }
+                Err(error)
+            }
+        }
     }
 
     /// `session/set_mode` to a mode the live session offers (its catalog's,
@@ -2235,51 +2276,154 @@ impl<P: AcpProvider> AcpDriver<P> {
         Ok(())
     }
 
-    async fn select_model(&self, session: &Session, model: &ModelRef) -> Result<(), AgentError> {
+    async fn apply_model_on(
+        session: &Session,
+        mirror: &MemoryMirror,
+        tx: &broadcast::Sender<AgentDomainEvent>,
+        model: &ModelRef,
+        allow_busy_defer: bool,
+    ) -> Result<bool, AgentError> {
         if !P::MODEL_SELECTION {
             return Err(AgentError::Unsupported("ACP model selection".into()));
         }
         if !session.connected.load(Ordering::Acquire) {
             return Err(AgentError::NotAvailable("ACP connection ended".into()));
         }
-        if session
-            .busy
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(AgentError::NotAvailable(
-                "ACP session is busy; model changes require an idle session".into(),
-            ));
-        }
-        let _admission = Admission {
-            busy: &session.busy,
-            handed_off: false,
-        };
-        if P::PROVIDER_CONFIG {
-            self.select_config(session, "provider", &model.provider_id)
-                .await?;
-        } else if model.provider_id != P::KIND {
+        if !P::PROVIDER_CONFIG && model.provider_id != P::KIND {
             return Err(AgentError::InvalidRequest(
                 "model belongs to another ACP provider".into(),
             ));
         }
-        let native_model = {
+        let _config_guard = session.config_mutation.lock().await;
+        *session
+            .pending_model
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+
+        // Validate against the session's currently offered options up front
+        // whenever no provider switch is needed, so invalid model/effort ids
+        // still fail immediately even while a turn is busy.
+        {
             let state = session.state.lock().await;
-            mapper::resolve_model_value(&state.config, &model.model_id)?
-        };
-        self.select_config(session, "model", &native_model).await?;
-        if let Some(effort) = &model.variant {
-            self.select_config(session, P::EFFORT_CONFIG, effort)
-                .await?;
+            let same_provider = !P::PROVIDER_CONFIG
+                || state
+                    .info
+                    .model
+                    .as_ref()
+                    .is_some_and(|m| m.provider_id == model.provider_id);
+            if same_provider {
+                let _ = mapper::resolve_model_value(&state.config, &model.model_id)?;
+                if let Some(effort) = &model.variant {
+                    if mapper::config_option(&state.config, P::EFFORT_CONFIG).is_none() {
+                        return Err(AgentError::Unsupported(format!(
+                            "ACP {} selection",
+                            P::EFFORT_CONFIG
+                        )));
+                    }
+                    if !mapper::offers_config_value(&state.config, P::EFFORT_CONFIG, effort) {
+                        return Err(AgentError::InvalidRequest(format!(
+                            "ACP {} choice is not offered by this session",
+                            P::EFFORT_CONFIG
+                        )));
+                    }
+                }
+            }
         }
-        let (asid, selected) = {
-            let state = session.state.lock().await;
-            (state.info.asid.0.clone(), state.info.model.clone())
-        };
-        if let (Some(db), Some(selected)) = (&session.store, selected) {
-            session_models::save(db, P::KIND, &asid, &selected).await;
+
+        let busy_turn = allow_busy_defer
+            && (session.busy.load(Ordering::Acquire)
+                || session.in_flight_prompts.load(Ordering::Acquire) > 0);
+        let mut changed = false;
+        let rpc_outcome: Result<(), AgentError> = async {
+            if P::PROVIDER_CONFIG
+                && Self::select_config_locked(session, mirror, tx, "provider", &model.provider_id)
+                    .await?
+            {
+                changed = true;
+            }
+            let native_model = {
+                let state = session.state.lock().await;
+                mapper::resolve_model_value(&state.config, &model.model_id)?
+            };
+            if Self::select_config_locked(session, mirror, tx, "model", &native_model).await? {
+                changed = true;
+            }
+            if let Some(effort) = &model.variant {
+                if Self::select_config_locked(session, mirror, tx, P::EFFORT_CONFIG, effort).await?
+                {
+                    changed = true;
+                }
+            }
+            Ok(())
         }
-        Ok(())
+        .await;
+
+        match rpc_outcome {
+            Ok(()) => {
+                let (asid, selected) = {
+                    let state = session.state.lock().await;
+                    (state.info.asid.0.clone(), state.info.model.clone())
+                };
+                if let (Some(db), Some(selected)) = (&session.store, selected) {
+                    session_models::save(db, P::KIND, &asid, &selected).await;
+                }
+                Ok(changed)
+            }
+            Err(AgentError::RequestFailed(reason))
+                if busy_turn && session.connected.load(Ordering::Acquire) =>
+            {
+                tracing::debug!(
+                    provider = P::KIND,
+                    %reason,
+                    "ACP provider rejected mid-turn config update; staged model switch for turn completion"
+                );
+                *session
+                    .pending_model
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some(model.clone());
+                let info = {
+                    let mut state = session.state.lock().await;
+                    state.info.model = Some(model.clone());
+                    state.info.clone()
+                };
+                let asid_str = info.asid.0.clone();
+                let seq = mirror.update_session(info.clone()).await;
+                Self::emit(
+                    mirror,
+                    tx,
+                    AgentDomainEvent::SessionUpdated {
+                        asid: info.asid.clone(),
+                        info: Box::new(info),
+                        seq,
+                    },
+                );
+                if let Some(db) = &session.store {
+                    session_models::save(db, P::KIND, &asid_str, model).await;
+                }
+                Ok(changed)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn select_model(&self, session: &Session, model: &ModelRef) -> Result<(), AgentError> {
+        let result = Self::apply_model_on(session, &self.mirror, &self.tx, model, true).await;
+        match result {
+            Ok(true) => {
+                self.invalidate_session_lists().await;
+                Ok(())
+            }
+            Ok(false) => Ok(()),
+            Err(error) => {
+                if matches!(
+                    error,
+                    AgentError::RequestFailed(_) | AgentError::Protocol(_)
+                ) {
+                    self.invalidate_session_lists().await;
+                }
+                Err(error)
+            }
+        }
     }
 
     async fn initialized(
@@ -3675,6 +3819,8 @@ impl<P: AcpProvider> AcpDriver<P> {
             usage_refresh: AtomicBool::new(false),
             inbox: self.inbox.clone(),
             turn_gate: Arc::new(Mutex::new(())),
+            config_mutation: Mutex::new(()),
+            pending_model: StdMutex::new(None),
             evict_tx,
         });
         self.sessions
@@ -5794,6 +5940,29 @@ impl<P: AcpProvider> AcpDriver<P> {
                             Err(rejected) => (AgentSessionStatus::Failed, Some(prompt_failed::<P>(&rejected))),
                         };
                         Self::clear_permissions(&session, &mirror, &tx).await;
+                        if session.connected.load(Ordering::Acquire) {
+                            let deferred = session
+                                .pending_model
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .take();
+                            if let Some(deferred_model) = deferred {
+                                if let Err(err) = Self::apply_model_on(
+                                    &session,
+                                    &mirror,
+                                    &tx,
+                                    &deferred_model,
+                                    false,
+                                )
+                                .await
+                                {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "could not apply deferred ACP model switch after turn"
+                                    );
+                                }
+                            }
+                        }
                         Self::status(&session, &mirror, &tx, status, error).await;
                         {
                             let mut state = session.state.lock().await;

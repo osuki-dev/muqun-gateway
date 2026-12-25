@@ -706,7 +706,7 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
-    async fn model_and_effort_selection_use_native_options_and_reject_busy_changes() {
+    async fn model_and_effort_selection_use_native_options_including_while_busy() {
         use crate::agents::domain::ModelRef;
         let fixture = Fixture::new().await;
         assert!(fixture.driver.observed_catalog().await.models.is_empty());
@@ -750,13 +750,13 @@ for line in sys.stdin:
             model_id: "mock-model".into(),
             variant: Some("low".into()),
         };
-        assert!(matches!(
-            fixture.driver.switch_model(id, &original).await,
-            Err(AgentError::NotAvailable(_))
-        ));
+        fixture.driver.switch_model(id, &original).await.unwrap();
+        assert_eq!(
+            fixture.driver.get_session(id).await.unwrap().model.as_ref(),
+            Some(&original)
+        );
         fixture.driver.interrupt(id).await.unwrap();
         fixture.status(id, AgentSessionStatus::Interrupted).await;
-        fixture.driver.switch_model(id, &original).await.unwrap();
         assert_eq!(
             fixture.driver.get_session(id).await.unwrap().model.as_ref(),
             Some(&original)
