@@ -610,6 +610,7 @@ fn inspect_reader(
         streamed: Some(entries.finish()),
         last_user,
         last_assistant,
+        compact_replay: None,
     })
 }
 

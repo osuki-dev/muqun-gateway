@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
@@ -412,10 +412,13 @@ const RETIREMENT_TIMEOUT: Duration = Duration::from_secs(15);
 /// A prompt reservation met a turn already running in the session. Not an
 /// agent failure: the prompt belongs to that running turn.
 const SESSION_BUSY: &str = "ACP session is already processing a turn";
-// At most 8 MiB of serialized dormant info, plus bounded map/index overhead.
-const MAX_DORMANT_SESSIONS: usize = 512;
+// Bounded dormant metadata cache (matches Codex & session_models 4,096 ceiling);
+// active ACP sessions have no hardcoded Gateway cap by default (`0` = unlimited,
+// governed by the agent's own config/limits and automatic idle retirement).
+const MAX_DORMANT_SESSIONS: usize = 4096;
 const MAX_DORMANT_INFO_BYTES: usize = 16 * 1024;
-const MAX_CONNECTIONS: usize = 16;
+const MAX_TERMINAL_HISTORY_CACHE: usize = 64;
+pub(crate) const DEFAULT_MAX_CONNECTIONS: usize = 0;
 const MAX_LIST_PAGES: usize = 64;
 /// Session-level updates (title, usage, catalog, mode, config) replayed by
 /// `session/load` wait for its response; the timeline streams past them.
@@ -787,6 +790,7 @@ type DormantSessions = Arc<StdMutex<HashMap<String, DormantSession>>>;
 struct ListenerContext {
     sessions: LiveSessions,
     dormant: DormantSessions,
+    max_connections: Arc<AtomicUsize>,
     idle_timeout_secs: Arc<AtomicU64>,
     binary: String,
     inspection: Arc<Mutex<()>>,
@@ -905,6 +909,7 @@ pub struct AcpDriver<P: AcpProvider> {
     tx: broadcast::Sender<AgentDomainEvent>,
     sessions: LiveSessions,
     dormant: DormantSessions,
+    max_connections: Arc<AtomicUsize>,
     idle_timeout_secs: Arc<AtomicU64>,
     inspection: Arc<Mutex<()>>,
     connections: StdMutex<Vec<Weak<AcpClient>>>,
@@ -1097,6 +1102,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             tx,
             sessions: Arc::new(StdMutex::new(HashMap::new())),
             dormant: Arc::new(StdMutex::new(HashMap::new())),
+            max_connections: Arc::new(AtomicUsize::new(DEFAULT_MAX_CONNECTIONS)),
             idle_timeout_secs: Arc::new(AtomicU64::new(P::IDLE_TIMEOUT.as_secs())),
             inspection: Arc::new(Mutex::new(())),
             connections: StdMutex::new(Vec::new()),
@@ -1143,6 +1149,20 @@ impl<P: AcpProvider> AcpDriver<P> {
     #[cfg(test)]
     pub(crate) fn set_session_store(&self, probe: fn() -> Option<u64>) {
         *self.session_store.lock().unwrap() = probe;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_max_connections(&self, max: usize) {
+        self.max_connections.store(max, Ordering::Release);
+    }
+
+    /// Optional active-session cap (`None` by default so Gateway never imposes
+    /// an arbitrary ceiling stricter than the agent's own config/limits).
+    fn connection_cap(&self) -> Option<usize> {
+        match self.max_connections.load(Ordering::Acquire) {
+            0 => None,
+            cap => Some(cap),
+        }
     }
 
     /// Keep the ids of Gateway-created sessions in `path` across restarts.
@@ -1682,7 +1702,7 @@ impl<P: AcpProvider> AcpDriver<P> {
         result?;
         let timeline = projection.timeline();
         let mut history = self.terminal_history.lock().unwrap();
-        if history.len() >= MAX_CONNECTIONS {
+        if history.len() >= MAX_TERMINAL_HISTORY_CACHE {
             history.clear();
         }
         history.insert(id.to_owned(), (modified, timeline.clone()));
@@ -2333,14 +2353,17 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
         // Reserve two short-lived listing connections beyond the session cap.
         // Serialize spawn admission only; prompts and initialization stay concurrent.
+        let cap = self.connection_cap();
         let admission = self.connection_admission.lock().await;
         {
             let mut connections = self.connections.lock().unwrap();
             connections.retain(|client| client.upgrade().is_some_and(|client| client.is_running()));
-            if connections.len() >= MAX_CONNECTIONS + 2 {
-                return Err(AgentError::NotAvailable(
-                    "ACP connection capacity exhausted".into(),
-                ));
+            if let Some(cap) = cap {
+                if connections.len() >= cap + 2 {
+                    return Err(AgentError::NotAvailable(
+                        "ACP connection capacity exhausted".into(),
+                    ));
+                }
             }
         }
         let mut launch = self.launch.lock().unwrap().clone().unwrap_or_default();
@@ -2520,10 +2543,12 @@ impl<P: AcpProvider> AcpDriver<P> {
             if let Some(gate) = gates.get(&scope).and_then(Weak::upgrade) {
                 gate
             } else {
-                if gates.len() >= MAX_CONNECTIONS + 2 {
-                    return Err(AgentError::NotAvailable(
-                        "ACP metadata request capacity exhausted".into(),
-                    ));
+                if let Some(cap) = self.connection_cap() {
+                    if gates.len() >= cap + 2 {
+                        return Err(AgentError::NotAvailable(
+                            "ACP metadata request capacity exhausted".into(),
+                        ));
+                    }
                 }
                 let gate = Arc::new(Mutex::new(()));
                 gates.insert(scope, Arc::downgrade(&gate));
@@ -3276,13 +3301,13 @@ impl<P: AcpProvider> AcpDriver<P> {
     /// for an empty launch-bypass rebind that must `session/new` under the
     /// flag (there is no existing native id to load). `servers`: the
     /// `mcpServers` to start it with instead of [`AcpDriver::start_servers`].
-    async fn evict_idle_for_capacity(&self) {
+    async fn evict_idle_for_capacity(&self, cap: usize) {
         if !P::IDLE_RETIREMENT {
             return;
         }
         let candidates: Vec<Arc<Session>> = {
             let sessions = self.sessions.lock().unwrap();
-            if sessions.len() < MAX_CONNECTIONS {
+            if sessions.len() < cap {
                 return;
             }
             sessions
@@ -3307,7 +3332,7 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
         idle_ranked.sort_by_key(|(idle_for, _)| std::cmp::Reverse(*idle_for));
         for (_, candidate) in idle_ranked {
-            if self.sessions.lock().unwrap().len() < MAX_CONNECTIONS {
+            if self.sessions.lock().unwrap().len() < cap {
                 break;
             }
             let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
@@ -3317,7 +3342,7 @@ impl<P: AcpProvider> AcpDriver<P> {
                 if matches!(
                     tokio::time::timeout(RETIREMENT_TIMEOUT, ack_rx).await,
                     Ok(Ok(true))
-                ) && self.sessions.lock().unwrap().len() < MAX_CONNECTIONS
+                ) && self.sessions.lock().unwrap().len() < cap
                 {
                     break;
                 }
@@ -3332,25 +3357,38 @@ impl<P: AcpProvider> AcpDriver<P> {
         bypass: bool,
         servers: Option<Value>,
     ) -> Result<Arc<Session>, AgentError> {
-        if P::IDLE_RETIREMENT && self.sessions.lock().unwrap().len() >= MAX_CONNECTIONS {
-            self.evict_idle_for_capacity().await;
+        let cap = self.connection_cap();
+        if let Some(cap) = cap {
+            if P::IDLE_RETIREMENT && self.sessions.lock().unwrap().len() >= cap {
+                self.evict_idle_for_capacity(cap).await;
+            }
         }
         {
             let sessions = self.sessions.lock().unwrap();
-            let dormant = self.dormant.lock().unwrap();
+            let mut dormant = self.dormant.lock().unwrap();
             if dormant.len() + sessions.len() >= MAX_DORMANT_SESSIONS
                 && existing
                     .as_ref()
                     .is_none_or(|info| !dormant.contains_key(&info.asid.0))
             {
-                return Err(AgentError::NotAvailable(
-                    "ACP recovery metadata capacity exhausted".into(),
-                ));
+                if let Some(oldest_key) = dormant
+                    .iter()
+                    .min_by_key(|(_, d)| d.info.updated_ms)
+                    .map(|(k, _)| k.clone())
+                {
+                    dormant.remove(&oldest_key);
+                } else {
+                    return Err(AgentError::NotAvailable(
+                        "ACP recovery metadata capacity exhausted".into(),
+                    ));
+                }
             }
-            if sessions.len() >= MAX_CONNECTIONS {
-                return Err(AgentError::NotAvailable(
-                    "ACP active-session capacity exhausted".into(),
-                ));
+            if let Some(cap) = cap {
+                if sessions.len() >= cap {
+                    return Err(AgentError::NotAvailable(
+                        "ACP active-session capacity exhausted".into(),
+                    ));
+                }
             }
         }
         let new_session = existing.is_none();
@@ -3656,6 +3694,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             ListenerContext {
                 sessions: self.sessions.clone(),
                 dormant: self.dormant.clone(),
+                max_connections: self.max_connections.clone(),
                 idle_timeout_secs: self.idle_timeout_secs.clone(),
                 binary: self.binary.clone(),
                 inspection: self.inspection.clone(),
@@ -5384,19 +5423,38 @@ impl<P: AcpProvider> AcpDriver<P> {
         if projection.is_empty() {
             return snapshot.is_empty();
         }
-        if snapshot.last_user.as_deref() != projection.latest_text(TimelineRole::User) {
-            return false;
-        }
+        let proj_user = projection.latest_text(TimelineRole::User);
         let (turn_assistant_text, turn_had_assistant) = projection.latest_turn_assistant();
-        match snapshot.last_assistant.as_deref() {
-            Some(text) if !text.is_empty() => Some(text) == turn_assistant_text,
-            // Tool-only subagent turns (for example finishing via MCP `tasks.complete`
-            // without emitting trailing prose) record `Some("")` for the final turn
-            // once assistant records land on disk while projection holds assistant
-            // tool/thought rows strictly after the final user prompt.
-            Some("") => !snapshot.is_empty() && turn_assistant_text.is_none() && turn_had_assistant,
-            _ => false,
+
+        let primary_matches = snapshot.last_user.as_deref() == proj_user
+            && match snapshot.last_assistant.as_deref() {
+                Some(text) if !text.is_empty() => Some(text) == turn_assistant_text,
+                // Tool-only subagent turns (for example finishing via MCP `tasks.complete`
+                // without emitting trailing prose) record `Some("")` for the final turn
+                // once assistant records land on disk while projection holds assistant
+                // tool/thought rows strictly after the final user prompt.
+                Some("") => {
+                    !snapshot.is_empty() && turn_assistant_text.is_none() && turn_had_assistant
+                }
+                _ => false,
+            };
+        if primary_matches {
+            return true;
         }
+
+        // Cold `session/load` of an already-compacted transcript replays the
+        // post-compaction `isCompactSummary` prompt as the latest user message
+        // (and when `/compact` was the final action, has no subsequent assistant turn).
+        if let Some((summary_user, summary_assistant)) = &snapshot.compact_replay {
+            if proj_user == Some(summary_user.as_str()) {
+                return match summary_assistant.as_deref() {
+                    Some("") => turn_assistant_text.is_none() && turn_had_assistant,
+                    Some(text) => Some(text) == turn_assistant_text,
+                    None => turn_assistant_text.is_none() && !turn_had_assistant,
+                };
+            }
+        }
+        false
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5793,8 +5851,10 @@ impl<P: AcpProvider> AcpDriver<P> {
                         }
                     }
                     Some(ack) = context.evict_rx.recv(), if P::IDLE_RETIREMENT => {
+                        let cap = context.max_connections.load(Ordering::Acquire);
                         let still_at_capacity = !ack.is_closed()
-                            && context.sessions.lock().unwrap().len() >= MAX_CONNECTIONS;
+                            && cap > 0
+                            && context.sessions.lock().unwrap().len() >= cap;
                         if still_at_capacity {
                             if let Some(kind) = Self::retire_idle(&session, &context, &mut events, &mirror, &tx, &stop, true).await {
                                 pending_evict_ack = Some(ack);

@@ -45,7 +45,7 @@ const DRAIN_GRACE: Duration = Duration::from_secs(2);
 /// all queued records remains strictly bounded by `EVENT_BYTES`.
 const EVENT_CAPACITY: usize = 2048;
 /// One budget shared across every child's reader and the driver's queue
-/// (`8 MiB` per concurrent Pi child across `MAX_CHILDREN = 8`).
+/// (`64 MiB` total across all concurrent Pi children).
 /// Arc clones retain the reservation until both queues release a record.
 const EVENT_BYTES: usize = 64 * 1024 * 1024;
 static EVENT_BUDGET: OnceLock<Arc<Semaphore>> = OnceLock::new();
@@ -1108,6 +1108,7 @@ impl PiHost {
             .is_ok_and(|children| children.values().any(|child| child.is_alive()))
     }
 
+    #[cfg(test)]
     pub(super) fn alive_count(&self) -> usize {
         let children = self
             .children

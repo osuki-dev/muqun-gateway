@@ -61,8 +61,8 @@ const MAX_LIVE_ROWS: usize = 512;
 const SOFT_LIVE_FOLDER_BYTES: usize = 4 * 1024 * 1024;
 const SOFT_LIVE_ROW_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LIVE_BYTES: usize = 24 * 1024 * 1024;
-const MAX_TRACKED_SESSIONS: usize = 64;
-const MAX_CHILDREN: usize = 8;
+const MAX_TRACKED_SESSIONS: usize = 4096;
+const MAX_COMMAND_CACHE_DIRS: usize = 64;
 /// A synthetic record the driver publishes when a child replaces a dead one:
 /// it names the dead child's open approvals and provisional rows so the
 /// mirror drops them. The new child's folder never saw them, so this cannot
@@ -868,13 +868,11 @@ impl PiDriver {
     }
 
     /// Eviction drops only cached state whose child is gone. Session files
-    /// and their workspace data remain authoritative and untouched.
+    /// and their workspace data remain authoritative and untouched; active
+    /// Pi child count is not artificially capped by Gateway (memory across all
+    /// children is globally bounded by `rpc::EVENT_BYTES`, and idle children
+    /// are reaped after `idle_timeout`).
     fn reserve_slot(&self, existing: Option<&str>) -> Result<(), AgentError> {
-        if self.host.alive_count() >= MAX_CHILDREN {
-            return Err(AgentError::NotAvailable(
-                "pi live child limit reached".into(),
-            ));
-        }
         let mut sessions = self
             .live
             .sessions
@@ -892,11 +890,6 @@ impl PiDriver {
             if let Some(id) = evict {
                 sessions.remove(&id);
             }
-        }
-        if sessions.len() >= MAX_TRACKED_SESSIONS {
-            return Err(AgentError::NotAvailable(
-                "pi live session limit reached".into(),
-            ));
         }
         Ok(())
     }
@@ -1158,7 +1151,7 @@ impl PiDriver {
         owned.finish();
         let commands = self.listed(&result?);
         if let Ok(mut cache) = self.command_cache.lock() {
-            if cache.len() >= MAX_TRACKED_SESSIONS && !cache.contains_key(&cwd) {
+            if cache.len() >= MAX_COMMAND_CACHE_DIRS && !cache.contains_key(&cwd) {
                 if let Some(directory) = cache.keys().next().cloned() {
                     cache.remove(&directory);
                 }

@@ -164,6 +164,7 @@ fn recovery_snapshot_value(
         streamed: None,
         last_user,
         last_assistant,
+        compact_replay: None,
     })
 }
 

@@ -124,6 +124,7 @@ fn next_line(
 struct Record {
     #[serde(rename = "type")]
     kind: Option<String>,
+    subtype: Option<String>,
     uuid: Option<String>,
     parent_uuid: Option<String>,
     logical_parent_uuid: Option<String>,
@@ -135,6 +136,7 @@ struct Record {
     #[serde(default)]
     is_compact_summary: bool,
     origin: Option<Value>,
+    attachment: Option<Value>,
     message: Option<Message>,
 }
 
@@ -146,6 +148,7 @@ struct Message {
 
 enum Node {
     Human(String),
+    CompactSummary(String),
     Assistant {
         message: Option<String>,
         text: String,
@@ -167,24 +170,93 @@ fn content_text(content: &Value) -> Option<String> {
     }
 }
 
+/// Strip inline `<system-reminder>...</system-reminder>` blocks injected into
+/// Claude Code `isCompactSummary` prompts so recovery snapshots match what
+/// `claude-agent-acp` replays on cold `session/load`.
+fn strip_system_reminders(input: &str) -> String {
+    const OPEN: &str = "<system-reminder>";
+    const CLOSE: &str = "</system-reminder>";
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find(OPEN) {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + OPEN.len()..];
+        if let Some(end) = after_open.find(CLOSE) {
+            rest = &after_open[end + CLOSE.len()..];
+        } else {
+            out.push_str(&rest[start..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Extract the human prompt text from a mid-turn steered/queued message record
+/// (`type: "attachment", attachment.type: "queued_command"`).
+fn queued_command_text(attachment: &Value) -> Option<String> {
+    if attachment["type"].as_str() != Some("queued_command") {
+        return None;
+    }
+    let is_human = attachment["humanTurn"].as_bool() == Some(true)
+        || attachment
+            .get("origin")
+            .is_some_and(|origin| origin["kind"].as_str() == Some("human"));
+    if !is_human {
+        return None;
+    }
+    let prompt = attachment.get("prompt")?;
+    let text = match prompt {
+        Value::String(raw) if raw.trim_start().starts_with('[') => {
+            serde_json::from_str::<Value>(raw)
+                .ok()
+                .and_then(|parsed| content_text(&parsed))
+                .unwrap_or_else(|| raw.clone())
+        }
+        other => content_text(other)?,
+    };
+    (!text.is_empty()).then_some(text)
+}
+
+fn is_non_chain_metadata(line: &[u8]) -> bool {
+    metadata_type(line)
+        .is_some_and(|kind| !matches!(kind, "user" | "assistant" | "system" | "attachment"))
+}
+
 fn node(record: &Record) -> Node {
     let content = record.message.as_ref().and_then(|m| m.content.as_ref());
     match record.kind.as_deref() {
         Some("user")
             if !record.is_meta
-                && !record.is_compact_summary
-                // Interrupt markers and command output carry no human origin.
-                && record
-                    .origin
-                    .as_ref()
-                    .is_some_and(|origin| origin["kind"] == "human")
                 && !content.and_then(Value::as_array).is_some_and(|parts| {
                     parts.iter().any(|part| part["type"] == "tool_result")
                 }) =>
         {
-            match content.and_then(content_text) {
-                Some(text) if !text.is_empty() => Node::Human(text),
-                _ => Node::Other,
+            if record.is_compact_summary {
+                match content
+                    .and_then(content_text)
+                    .map(|t| strip_system_reminders(&t))
+                {
+                    Some(text) if !text.is_empty() => Node::CompactSummary(text),
+                    _ => Node::Other,
+                }
+            } else if record
+                .origin
+                .as_ref()
+                .is_some_and(|origin| origin["kind"] == "human")
+            {
+                match content.and_then(content_text) {
+                    Some(text) if !text.is_empty() => Node::Human(text),
+                    _ => Node::Other,
+                }
+            } else {
+                Node::Other
+            }
+        }
+        Some("attachment") if !record.is_meta => {
+            match record.attachment.as_ref().and_then(queued_command_text) {
+                Some(text) => Node::Human(text),
+                None => Node::Other,
             }
         }
         Some("assistant") => Node::Assistant {
@@ -249,7 +321,7 @@ fn main_chain(
             continue;
         }
         // Metadata (titles, request blobs, cost, queue) is not part of the chain.
-        if metadata_type(&buffer).is_some() {
+        if is_non_chain_metadata(&buffer) {
             continue;
         }
         if matches!(line, Line::Oversized) {
@@ -274,6 +346,8 @@ fn main_chain(
             continue;
         }
         let node = node(&record);
+        let is_compact_boundary = record.kind.as_deref() == Some("system")
+            && record.subtype.as_deref() == Some("compact_boundary");
         let chained = Chained {
             uuid: uuid.clone(),
             node,
@@ -285,7 +359,17 @@ fn main_chain(
                 record.message.and_then(|m| m.content)
             },
         };
-        let parent = record.parent_uuid.or(record.logical_parent_uuid);
+        let parent = if record.parent_uuid.is_none() && is_compact_boundary {
+            match record.logical_parent_uuid {
+                Some(lp) if nodes.contains_key(&lp) => Some(lp),
+                // Claude Code 2.1+ may point `compact_boundary.logicalParentUuid` at an
+                // in-memory progress/hook UUID that was never persisted to `.jsonl`;
+                // bridge across to the preceding persisted main-chain `leaf`.
+                _ => leaf.clone(),
+            }
+        } else {
+            record.parent_uuid.or(record.logical_parent_uuid)
+        };
         if nodes.insert(uuid.clone(), (parent, chained)).is_some() {
             return Err(unavailable());
         }
@@ -337,17 +421,22 @@ fn inspect_file(
 fn replay_updates(chain: &[Chained]) -> Vec<Value> {
     let mut updates = Vec::new();
     for record in chain {
+        if let Node::Human(text) | Node::CompactSummary(text) = &record.node {
+            if matches!(record.kind.as_deref(), Some("user" | "attachment")) {
+                updates.push(json!({
+                    "sessionUpdate": "user_message_chunk",
+                    "messageId": record.uuid,
+                    "content": {"type": "text", "text": text},
+                }));
+                continue;
+            }
+        }
         let parts = match &record.content {
             Some(Value::String(text)) => vec![json!({"type": "text", "text": text})],
             Some(Value::Array(parts)) => parts.clone(),
             _ => continue,
         };
         match (record.kind.as_deref(), &record.node) {
-            (Some("user"), Node::Human(text)) => updates.push(json!({
-                "sessionUpdate": "user_message_chunk",
-                "messageId": record.uuid,
-                "content": {"type": "text", "text": text},
-            })),
             (Some("user"), _) => {
                 for part in parts.iter().filter(|p| p["type"] == "tool_result") {
                     let mut content_blocks = Vec::new();
@@ -479,8 +568,7 @@ fn tail_chain_from(
             Ok(Some(line)) => line,
             Ok(None) | Err(_) => break,
         };
-        if buffer.is_empty() || metadata_type(&buffer).is_some() || matches!(line, Line::Oversized)
-        {
+        if buffer.is_empty() || is_non_chain_metadata(&buffer) || matches!(line, Line::Oversized) {
             continue;
         }
         records += 1;
@@ -504,6 +592,8 @@ fn tail_chain_from(
             continue;
         }
         let node = node(&record);
+        let is_compact_boundary = record.kind.as_deref() == Some("system")
+            && record.subtype.as_deref() == Some("compact_boundary");
         let chained = Chained {
             uuid: uuid.clone(),
             node,
@@ -511,7 +601,14 @@ fn tail_chain_from(
             message_id: record.message.as_ref().and_then(|m| m.id.clone()),
             content: record.message.and_then(|m| m.content),
         };
-        let parent = record.parent_uuid.or(record.logical_parent_uuid);
+        let parent = if record.parent_uuid.is_none() && is_compact_boundary {
+            match record.logical_parent_uuid {
+                Some(lp) if nodes.contains_key(&lp) => Some(lp),
+                _ => leaf.clone(),
+            }
+        } else {
+            record.parent_uuid.or(record.logical_parent_uuid)
+        };
         nodes.insert(uuid.clone(), (parent, chained));
         leaf = Some(uuid);
     }
@@ -971,6 +1068,16 @@ fn snapshot(id: &str, chain: Vec<Node>) -> NativeSnapshot {
     let mut native = NativeSnapshot::empty(id);
     // (prompt, final assistant message id, its text, saw_assistant_record)
     let mut turn: Option<(String, Option<String>, String, bool)> = None;
+    let mut compact_turn: Option<(String, Option<String>, String, bool)> = None;
+    let finish_assistant = |text: String, saw_assistant: bool| -> Option<String> {
+        if !text.is_empty() {
+            Some(text)
+        } else if saw_assistant {
+            Some(String::new())
+        } else {
+            None
+        }
+    };
     let finish = |native: &mut NativeSnapshot, turn: (String, Option<String>, String, bool)| {
         native
             .entries
@@ -978,13 +1085,7 @@ fn snapshot(id: &str, chain: Vec<Node>) -> NativeSnapshot {
         native.last_user = Some(turn.0);
         // Scope `last_assistant` strictly to this final turn so an unanswered
         // later prompt (`turn.3 == false`) never inherits an earlier turn's text.
-        native.last_assistant = if !turn.2.is_empty() {
-            Some(turn.2)
-        } else if turn.3 {
-            Some(String::new())
-        } else {
-            None
-        };
+        native.last_assistant = finish_assistant(turn.2, turn.3);
     };
     for node in chain {
         match node {
@@ -993,15 +1094,21 @@ fn snapshot(id: &str, chain: Vec<Node>) -> NativeSnapshot {
                     finish(&mut native, done);
                 }
                 turn = Some((text, None, String::new(), false));
+                compact_turn = None;
+            }
+            Node::CompactSummary(summary) => {
+                compact_turn = Some((summary, None, String::new(), false));
             }
             Node::Assistant { message, text } => {
-                if let Some((_, current, answer, saw_assistant)) = &mut turn {
+                for (_, current, answer, saw_assistant) in
+                    [&mut turn, &mut compact_turn].into_iter().flatten()
+                {
                     *saw_assistant = true;
                     if !text.is_empty() {
                         // Claude Code writes one record per content block.
                         if message.is_none() || *current != message {
                             answer.clear();
-                            *current = message;
+                            *current = message.clone();
                         }
                         answer.push_str(&text);
                     }
@@ -1012,6 +1119,9 @@ fn snapshot(id: &str, chain: Vec<Node>) -> NativeSnapshot {
     }
     if let Some(done) = turn {
         finish(&mut native, done);
+    }
+    if let Some(ct) = compact_turn {
+        native.compact_replay = Some((ct.0, finish_assistant(ct.2, ct.3)));
     }
     native
 }
@@ -1119,6 +1229,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir3);
         assert_eq!(snap3.last_user.as_deref(), Some("second tool"));
         assert_eq!(snap3.last_assistant.as_deref(), Some(""));
+
+        // 3. Claude Code 2.1+ real-world transcript patterns:
+        //    (a) `compact_boundary` whose `logicalParentUuid` points at an unpersisted
+        //        in-memory progress UUID, followed by `isCompactSummary` containing a
+        //        `<system-reminder>` block (cold `session/load` strips it and replays
+        //        the summary as the latest user message).
+        //    (b) `type: "attachment", attachment.type: "queued_command"` mid-turn
+        //        steered prompt whose `prompt` is a JSON-encoded content-block array.
+        let (dir4, path4) = write(
+            &[
+                json!({"parentUuid":null,"uuid":"u1","type":"user","origin":{"kind":"human"},"message":{"content":"initial prompt"}}),
+                json!({"parentUuid":"u1","uuid":"a1","type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"initial reply"}]}}),
+                json!({"parentUuid":null,"logicalParentUuid":"unpersisted-progress-uuid","uuid":"c1","type":"system","subtype":"compact_boundary"}),
+                json!({"parentUuid":"c1","uuid":"c2","type":"user","isCompactSummary":true,"message":{"content":"Continued session.<system-reminder>\n<tools-used-before-summary>Bash</tools-used-before-summary>\n</system-reminder>\nSummary:\nDone."}}),
+            ],
+            "",
+        );
+        let snap4 = inspect_file(&path4, "s4", &stop).unwrap();
+        let _ = std::fs::remove_dir_all(dir4);
+        assert_eq!(snap4.last_user.as_deref(), Some("initial prompt"));
+        assert_eq!(snap4.last_assistant.as_deref(), Some("initial reply"));
+        assert_eq!(
+            snap4.compact_replay,
+            Some(("Continued session.\nSummary:\nDone.".into(), None))
+        );
+
+        let (dir5, path5) = write(
+            &[
+                json!({"parentUuid":null,"uuid":"u1","type":"user","origin":{"kind":"human"},"message":{"content":"audit"}}),
+                json!({"parentUuid":"u1","uuid":"a1","type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"t1","name":"Agent","input":{}}]}}),
+                json!({"parentUuid":"a1","uuid":"q1","type":"attachment","attachment":{"type":"queued_command","humanTurn":true,"origin":{"kind":"human"},"prompt":"[{\"type\":\"text\",\"text\":\"Continue and write final report.\"}]"}}),
+                json!({"parentUuid":"q1","uuid":"a2","type":"assistant","message":{"id":"m2","content":[{"type":"text","text":"Report written."}]}}),
+            ],
+            "",
+        );
+        let snap5 = inspect_file(&path5, "s5", &stop).unwrap();
+        let _ = std::fs::remove_dir_all(dir5);
+        assert_eq!(
+            snap5.last_user.as_deref(),
+            Some("Continue and write final report.")
+        );
+        assert_eq!(snap5.last_assistant.as_deref(), Some("Report written."));
+        assert_eq!(snap5.compact_replay, None);
     }
 
     #[test]
