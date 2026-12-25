@@ -536,6 +536,21 @@ fn can_mention_files(s: &UiState, slot: Slot) -> bool {
     })
 }
 
+fn agent_supports_scoped_computer_tools(
+    a: &muqun_gateway::platform::discovery::AgentDiscoveryInfo,
+) -> bool {
+    matches!(
+        a.status,
+        muqun_gateway::platform::discovery::AgentAvailability::Connected
+            | muqun_gateway::platform::discovery::AgentAvailability::Reachable
+    ) && a
+        .features
+        .extra
+        .get("scopedSessionCredentials")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
 fn can_mention_computers(s: &UiState, slot: Slot) -> bool {
     match slot {
         Slot::Start => agent_descriptor(s, slot).is_none_or(|a| {
@@ -544,6 +559,7 @@ fn can_mention_computers(s: &UiState, slot: Slot) -> bool {
                 .get("computerTools")
                 .and_then(serde_json::Value::as_bool)
                 == Some(true)
+                || agent_supports_scoped_computer_tools(a)
         }),
         Slot::Session => agent_descriptor(s, slot).is_none_or(|a| {
             a.features
@@ -551,7 +567,34 @@ fn can_mention_computers(s: &UiState, slot: Slot) -> bool {
                 .get("computerTools")
                 .and_then(serde_json::Value::as_bool)
                 != Some(false)
+                || agent_supports_scoped_computer_tools(a)
         }),
+    }
+}
+
+/// Filter `computer_ids` for direct `/prompt` submission when talking to an
+/// older Gateway that still reports `computerTools: false` while withholding a
+/// shared runtime token on a `scopedSessionCredentials: true` provider.
+pub(super) fn prompt_wire_computer_ids(
+    s: &UiState,
+    slot: Slot,
+    computer_ids: Vec<String>,
+) -> Vec<String> {
+    if computer_ids.is_empty() {
+        return computer_ids;
+    }
+    let withheld_legacy = agent_descriptor(s, slot).is_some_and(|a| {
+        a.features
+            .extra
+            .get("computerTools")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
+            && agent_supports_scoped_computer_tools(a)
+    });
+    if withheld_legacy {
+        Vec::new()
+    } else {
+        computer_ids
     }
 }
 
@@ -923,6 +966,7 @@ fn send_session(s: &mut UiState, queue: bool) {
             busy,
         );
     if !gateway_mao {
+        let computer_ids = prompt_wire_computer_ids(s, Slot::Session, computer_ids);
         s.send(Command::Compose(ComposeCommand::Submit {
             token,
             target: Target::Session(AgentSessionId(asid)),
@@ -6088,6 +6132,84 @@ mod tests {
         assert_eq!(s.draft.text, "check @revoked");
 
         // Reachable linked peer resolves into `computer_ids`.
+        s.draft = fresh("check @mini");
+        submit_session(&mut s);
+        let cmd = std::iter::from_fn(|| rx.try_recv().ok())
+            .find(|c| matches!(c, Command::Compose(ComposeCommand::Submit { .. })))
+            .expect("submit command");
+        assert!(matches!(
+            cmd,
+            Command::Compose(ComposeCommand::Submit {
+                ref computer_ids,
+                ..
+            }) if computer_ids == &vec!["srv-mini".to_string()]
+        ));
+    }
+
+    #[test]
+    fn scoped_credential_agents_keep_computer_mentions_when_shared_runtime_withheld() {
+        let (tx, mut rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.selected = Some("ses-claude".into());
+        s.mode = crate::ui::Mode::Session;
+        s.sessions.push(
+            serde_json::from_value(serde_json::json!({
+                "asid": "ses-claude",
+                "agent_id": "claude",
+                "title": "Shepherd Lead",
+                "status": "idle",
+                "updated_ms": 1,
+            }))
+            .unwrap(),
+        );
+        let mut claude = test_agent("claude", true, true, true, false);
+        claude.status = muqun_gateway::platform::discovery::AgentAvailability::Reachable;
+        claude
+            .features
+            .extra
+            .insert("scopedSessionCredentials".into(), serde_json::json!(true));
+        let mut unconfigured = test_agent("copilot", false, false, false, false);
+        unconfigured.status = muqun_gateway::platform::discovery::AgentAvailability::Unconfigured;
+        unconfigured
+            .features
+            .extra
+            .insert("scopedSessionCredentials".into(), serde_json::json!(true));
+        s.agents = vec![claude, unconfigured];
+        s.peers = vec![
+            test_peer("self", "osk", true, false, true),
+            test_peer("srv-mini", "mini", true, false, false),
+        ];
+
+        // 1. Reachable scoped agent still offers `@mini` in `@` mentions even when
+        //    an older Gateway reports `computerTools: false`.
+        let offered = mention_computers(&s, Slot::Session);
+        assert_eq!(offered.len(), 1);
+        assert_eq!(offered[0].name, "mini");
+
+        // 2. Unconfigured agent does NOT offer computer mentions on Home.
+        s.start_agent = "copilot".into();
+        assert!(mention_computers(&s, Slot::Start).is_empty());
+
+        // 3. Direct `/prompt` submission suppresses legacy `computer_ids` only while
+        //    `computerTools: false`, then passes `computer_ids` once `computerTools: true`.
+        while rx.try_recv().is_ok() {}
+        s.draft = fresh("check @mini");
+        submit_session(&mut s);
+        let cmd = std::iter::from_fn(|| rx.try_recv().ok())
+            .find(|c| matches!(c, Command::Compose(ComposeCommand::Submit { .. })))
+            .expect("submit command");
+        assert!(matches!(
+            cmd,
+            Command::Compose(ComposeCommand::Submit {
+                ref computer_ids,
+                ..
+            }) if computer_ids.is_empty()
+        ));
+
+        s.agents[0]
+            .features
+            .extra
+            .insert("computerTools".into(), serde_json::json!(true));
         s.draft = fresh("check @mini");
         submit_session(&mut s);
         let cmd = std::iter::from_fn(|| rx.try_recv().ok())

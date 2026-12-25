@@ -102,17 +102,21 @@ pub(crate) async fn prepare(
     asid: &str,
     directory: Option<&str>,
 ) -> Result<(), ComputerContextError> {
-    if !crate::mcp::inject::enabled(&state.config) || !agent.adds_mcp_servers() {
+    if !crate::mcp::inject::enabled(&state.config)
+        || (!agent.adds_mcp_servers() && !agent.supports_run_mcp_servers())
+    {
         return Err(ComputerContextError::Unavailable);
     }
-    crate::mcp::inject::prepare_session_agent(
-        &state.config,
-        state.mcp_tokens.as_ref(),
-        agent,
-        directory,
-    )
-    .await
-    .map_err(|_| ComputerContextError::NotReady)?;
+    if agent.adds_mcp_servers() {
+        crate::mcp::inject::prepare_session_agent(
+            &state.config,
+            state.mcp_tokens.as_ref(),
+            agent,
+            directory,
+        )
+        .await
+        .map_err(|_| ComputerContextError::NotReady)?;
+    }
     if agent.kind() == "codex"
         && !has_codex_runtime(state.mcp_tokens.as_ref()).await?
         && (!agent
@@ -329,5 +333,23 @@ mod tests {
                 "{kind} must fail closed when muqun MCP is not loaded"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn scoped_credential_agent_with_withheld_shared_runtime_checks_session_readiness() {
+        let state = test_state("synthetic-admin", Vec::new());
+        let mut agent = FakeAgent::new("claude");
+        agent.mcp = None;
+        agent.scoped = Some(Arc::default());
+        agent.session_mcp_asids = vec!["run-lead-session".into()];
+        prepare(&state, &agent, "run-lead-session", Some("/synthetic"))
+            .await
+            .expect("scoped run session with Muqun MCP connected must allow @computer mentions");
+        assert_eq!(
+            prepare(&state, &agent, "isolated-session", Some("/synthetic"))
+                .await
+                .unwrap_err(),
+            ComputerContextError::NotReady
+        );
     }
 }

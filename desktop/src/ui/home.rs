@@ -281,6 +281,7 @@ pub fn submit_start(s: &mut UiState) {
         .earlier_exhausted = true;
 
     if !gateway_mao {
+        let computer_ids = composer::prompt_wire_computer_ids(s, Slot::Start, computer_ids);
         s.send(Command::Compose(ComposeCommand::Submit {
             token,
             target: Target::New {

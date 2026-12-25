@@ -1396,9 +1396,9 @@ impl AgentRuntime {
     ) -> crate::discovery::AgentPlaneDiscovery {
         for agent in &mut found.agents {
             let manager = self.manager_for_agent(&agent.id).await;
-            let supported = manager
-                .as_ref()
-                .is_some_and(|manager| manager.agent().adds_mcp_servers());
+            let supported = manager.as_ref().is_some_and(|manager| {
+                manager.agent().adds_mcp_servers() || manager.agent().supports_run_mcp_servers()
+            });
             if let Some(manager) = manager {
                 agent.features.extra.insert(
                     "scopedSessionCredentials".into(),
