@@ -375,6 +375,14 @@ fn item_row(
     if item.role != "lead" && !task_title.trim().is_empty() {
         title = format!("{title} · {}", label(task_title, SHORT));
     }
+    let machine_badge = item
+        .machine
+        .as_deref()
+        .or_else(|| item.agent.as_ref().and_then(|a| a.machine.as_deref()))
+        .or_else(|| sub.and_then(|sub| sub.machine.as_deref()))
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("self"))
+        .map(|m| label(&s.computer_short_name(m), SHORT));
     let detailed = details_expanded(s, run);
 
     // A settled item shows the task's end state, which may be a failure.
@@ -395,13 +403,16 @@ fn item_row(
         }
         _ => word(language, status),
     }];
-    if let Some(verdict) = item.result.as_ref().and_then(|r| r.review.as_ref()) {
+    let has_verdict = if let Some(verdict) = item.result.as_ref().and_then(|r| r.review.as_ref()) {
         facts.push(format!(
             "{} · {}",
             word(language, &verdict.outcome),
             label(&verdict.summary, LONG)
         ));
-    }
+        true
+    } else {
+        false
+    };
     if item.attempt > 1 {
         facts.push(format!("{} {}", tr_ref(language, "Attempt"), item.attempt));
     }
@@ -430,24 +441,72 @@ fn item_row(
         });
     }
 
-    let mut lines = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(2.0)
+    let live_progress = item
+        .progress
+        .as_deref()
+        .or_else(|| sub.and_then(|sub| sub.progress.as_deref()))
+        .map(|line| label(line, LONG))
+        .filter(|line| !line.is_empty());
+    let settled_summary = item
+        .summary
+        .as_deref()
+        .or_else(|| sub.and_then(|sub| sub.summary.as_deref()))
+        .map(|line| label(line, LONG))
+        .filter(|line| !line.is_empty());
+    let activity_detail = match status {
+        "running" | "working" | "dispatching" | "held" => live_progress,
+        "waiting" | "idle_unconfirmed" | "done" | "settled" if !has_verdict => {
+            live_progress.or(settled_summary)
+        }
+        "failed" if item.status.reason.as_deref().unwrap_or("").is_empty() => settled_summary,
+        _ => None,
+    };
+
+    let title_row = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .children(machine_badge.map(|comp| {
+            el().px(5.0)
+                .py(1.0)
+                .radius(k.radius.sm)
+                .fill(k.c.text_base.alpha(0.08))
+                .child(
+                    text(comp)
+                        .font(k.ty.caption())
+                        .color(k.c.text_muted)
+                        .single_line(),
+                )
+        }))
         .child(
             text(title)
                 .font(k.ty.small_medium)
                 .color(k.c.text_base)
                 .single_line()
-                .truncate(),
-        )
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
+
+    let mut lines = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(title_row)
         .child(
             text(facts.join(" · "))
                 .font(k.ty.caption())
                 .color(k.c.text_muted)
                 .single_line()
                 .truncate(),
-        );
+        )
+        .children(activity_detail.map(|line| {
+            text(line)
+                .font(k.ty.caption())
+                .color(k.c.text_faint)
+                .single_line()
+                .truncate()
+        }));
 
     // Takeover history: when there was more than one attempt, every attempt
     // with its agent and how it ended (the live one reads "Current").

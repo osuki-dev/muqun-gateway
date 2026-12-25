@@ -632,16 +632,16 @@ pub(crate) async fn run_overview_json(
             view.updated_ms
         };
         let elapsed_ms = end_ms.saturating_sub(start_ms);
-        let (agent_id, asid) = match &view.binding {
+        let (agent_id, asid, machine) = match &view.binding {
             crate::tasks::domain::TaskBinding::AgentSession { agent_id, asid } => {
-                (Some(agent_id.as_str()), Some(asid.as_str()))
+                (Some(agent_id.as_str()), Some(asid.as_str()), None)
             }
             crate::tasks::domain::TaskBinding::Peer {
                 agent_id,
                 peer_name,
                 ..
-            } => (agent_id.as_deref(), Some(peer_name.as_str())),
-            _ => (None, None),
+            } => (agent_id.as_deref(), None, Some(peer_name.as_str())),
+            _ => (None, None, None),
         };
         let usage = crate::tasks::service::session_usage_json(state, &view.binding).await;
         if let (Some(asid_key), Some(ref u)) = (asid, &usage) {
@@ -683,11 +683,18 @@ pub(crate) async fn run_overview_json(
         if let Some(s) = asid {
             entry["asid"] = json!(s);
         }
+        if let Some(peer_name) = machine {
+            entry["machine"] = json!(peer_name);
+            if let Some(reachable) = view.peer_reachable {
+                entry["peer_reachable"] = json!(reachable);
+            }
+        }
         if let Some(ref summary) = view.summary {
             entry["summary"] = json!(summary);
         }
         if let Some(ref progress) = view.progress {
             entry["progress"] = json!(progress);
+            entry["progress_updated_ms"] = json!(view.progress_updated_ms);
         }
         let queued = state
             .tasks

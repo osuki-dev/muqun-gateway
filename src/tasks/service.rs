@@ -2998,13 +2998,25 @@ impl TaskService {
     async fn read_task(
         &self,
         state: &AppState,
-        task: Task,
+        mut task: Task,
         what: ReadWhat,
         cursor: Option<u64>,
         limit: Option<usize>,
     ) -> Result<Value, TaskError> {
         if what == ReadWhat::Summary {
             use sha2::{Digest, Sha256};
+            if !task.state.is_terminal() && matches!(task.binding, TaskBinding::Peer { .. }) {
+                if crate::fleet::mirror::converge(state, &task).await {
+                    if let Ok(Some(fresh)) = self.store.get(&task.id).await {
+                        task = fresh;
+                    }
+                } else if self.progress_of(&task).is_none() {
+                    crate::fleet::mirror::refresh_progress_if_missing(state, &task).await;
+                    if let Ok(Some(fresh)) = self.store.get(&task.id).await {
+                        task = fresh;
+                    }
+                }
+            }
             let mut view = json!(self.present(&task).await);
             if let Some(usage) = session_usage_json(state, &task.binding).await {
                 view["usage"] = usage;
@@ -3066,6 +3078,9 @@ impl TaskService {
             view["elapsed_ms"] = json!(end_ms.saturating_sub(start_ms));
             view["cursor"] = json!(revision);
             return Ok(view);
+        }
+        if matches!(task.binding, TaskBinding::Peer { .. }) {
+            return crate::fleet::mirror::forward_read_timeline(state, &task, cursor, limit).await;
         }
         let TaskBinding::AgentSession { agent_id, asid } = &task.binding else {
             return Err(TaskError::NoTimeline);
@@ -3566,8 +3581,9 @@ impl TaskService {
                     Ok((self.present(&updated).await, delivery_state))
                 } else {
                     // The session keeps the permission it was started with.
+                    let was_terminal = task.state.is_terminal();
                     let sent_at_ms = now_ms();
-                    let reopened = if task.state.is_terminal() {
+                    let reopened = if was_terminal {
                         self.reopen_clearing_round(
                             &task,
                             Some("resumed via tasks.send".into()),
@@ -3585,9 +3601,57 @@ impl TaskService {
                         self.store().transition(&task.id, fresh).await?
                     };
                     self.bind_session(asid, &reopened.id);
+                    // Re-install the `muqun-task` session instruction that
+                    // `drop_task_instruction` removed when the task first settled,
+                    // so OpenCode/ACP Bots do not see a stale "disregard muqun-task"
+                    // notice on reopened follow-up rounds and skip `tasks.complete`.
+                    let mut append_reopen_notice = false;
+                    if was_terminal && crate::mcp::inject::enabled(&state.config) {
+                        if manager.agent().takes_session_instructions() {
+                            let fleet = fleet_line(state, &reopened).await;
+                            let mut instruction =
+                                crate::mcp::inject::task_sentence(fleet.as_deref());
+                            let scope = if reopened.origin == TaskOrigin::Peer
+                                || reopened.requester_server_id.is_some()
+                            {
+                                crate::mcp::hub::CallerScope::RemoteOrRestricted
+                            } else {
+                                crate::mcp::hub::CallerScope::LocalTask
+                            };
+                            if let Some(hint) = state.mcp_hub.discovery_hint(scope) {
+                                instruction.push_str("\n\n");
+                                instruction.push_str(&hint);
+                            }
+                            match manager
+                                .agent()
+                                .set_session_instruction(
+                                    asid,
+                                    crate::mcp::inject::SESSION_INSTRUCTION_KEY,
+                                    &instruction,
+                                )
+                                .await
+                            {
+                                Ok(true) => {}
+                                Ok(false) => append_reopen_notice = true,
+                                Err(error) => {
+                                    tracing::debug!(%error, "could not restore task session instruction on reopen");
+                                    append_reopen_notice = true;
+                                }
+                            }
+                        } else if manager.agent().task_sentence_in_prompt() {
+                            append_reopen_notice = true;
+                        }
+                    }
+                    let wire_prompt = if append_reopen_notice {
+                        format!(
+                            "{clean}\n\n[Muqun task reopened: call tasks.complete again when this follow-up round is finished.]"
+                        )
+                    } else {
+                        clean.to_owned()
+                    };
                     manager
                         .prompts()
-                        .send_prompt_with_display(&session_id, clean, clean, &[], None)
+                        .send_prompt_with_display(&session_id, &wire_prompt, clean, &[], None)
                         .await
                         .map_err(TaskError::from)?;
                     self.refuse_if_ended(state, attempt.as_ref()).await?;

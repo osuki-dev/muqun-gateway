@@ -59,6 +59,7 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     "agent_session_drafts_v1",
     "agent_session_draft_attachments_v1",
     "task_send_v1",
+    "task_timeline_v1",
     "agent_catalog",
     // `visibility`/`picker` on discovery agents and
     // `PUT /api/agents/{kind}/visibility`.

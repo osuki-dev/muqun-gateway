@@ -619,6 +619,30 @@ impl PeerClient {
         Ok((task, stdout_tail))
     }
 
+    /// `GET /api/tasks/{id}/timeline`: recent timeline items of a task this
+    /// gateway opened on the peer.
+    pub(crate) async fn read_task_timeline(
+        &self,
+        id: &str,
+        cursor: Option<u64>,
+        limit: Option<usize>,
+    ) -> Result<Value, PeerError> {
+        let seg = path_segment(id)?;
+        let mut query = Vec::new();
+        if let Some(after) = cursor {
+            query.push(format!("cursor={after}"));
+        }
+        if let Some(n) = limit {
+            query.push(format!("limit={}", n.clamp(1, 50)));
+        }
+        let path = if query.is_empty() {
+            format!("/api/tasks/{seg}/timeline")
+        } else {
+            format!("/api/tasks/{seg}/timeline?{}", query.join("&"))
+        };
+        self.json(Method::GET, &path, None).await
+    }
+
     /// `POST /api/tasks/{id}/cancel`: the task as the cancel left it.
     pub(crate) async fn cancel_task(&self, id: &str) -> Result<RemoteTask, PeerError> {
         let path = format!("/api/tasks/{}/cancel", path_segment(id)?);

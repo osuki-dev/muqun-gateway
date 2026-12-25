@@ -305,15 +305,41 @@ async fn present_item(
     attempts: &[crate::tasks::attempts::AttemptRow],
 ) -> Value {
     let id = TaskId(item.task_id.clone());
-    let task_state = match tasks.iter().find(|task| task.task_id == item.task_id) {
-        Some(task) => Some(task.state),
-        None => state
-            .tasks
-            .task(&id)
-            .await
-            .ok()
-            .flatten()
-            .map(|task| task.state),
+    let owned_fallback = match tasks.iter().find(|task| task.task_id == item.task_id) {
+        Some(_) => None,
+        None => state.tasks.own_view(&id).await.ok(),
+    };
+    let task_view = tasks
+        .iter()
+        .find(|task| task.task_id == item.task_id)
+        .or(owned_fallback.as_ref());
+    let task_state = task_view.map(|task| task.state);
+    let machine = item
+        .agent
+        .as_ref()
+        .and_then(|a| a.machine.clone())
+        .or_else(|| match task_view.map(|t| &t.binding) {
+            Some(TaskBinding::Peer { peer_name, .. }) => Some(peer_name.clone()),
+            _ => None,
+        });
+    let agent = match (&item.agent, task_view.map(|t| &t.binding)) {
+        (
+            None,
+            Some(TaskBinding::Peer {
+                agent_id: Some(agent_id),
+                model,
+                peer_name,
+                ..
+            }),
+        ) => Some(crate::orchestration::ReviewerSpec {
+            agent: agent_id.clone(),
+            model: model
+                .clone()
+                .or_else(|| task_view.and_then(|t| t.model.clone())),
+            variant: task_view.and_then(|t| t.variant.clone()),
+            machine: Some(peer_name.clone()),
+        }),
+        (other, _) => other.clone(),
     };
     let asid = attempts
         .iter()
@@ -328,7 +354,11 @@ async fn present_item(
         "state": task_state,
         "status": item.status,
         "asid": asid,
-        "agent": item.agent,
+        "agent": agent,
+        "machine": machine,
+        "progress": task_view.and_then(|t| t.progress.clone()),
+        "progress_updated_ms": task_view.and_then(|t| t.progress_updated_ms),
+        "summary": task_view.and_then(|t| t.summary.clone()),
         "attempt": item.attempt,
         "attempts": attempts.iter().map(|row| json!({
             "n": row.n,

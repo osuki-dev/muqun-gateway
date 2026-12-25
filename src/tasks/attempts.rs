@@ -2107,7 +2107,10 @@ impl TaskService {
     /// Lead starts the next), or one that waits for its next attempt
     /// ([`Self::awaits_next_attempt`]).
     pub(crate) async fn refuses_sends(&self, task: &Task, attempt: Option<&AttemptRow>) -> bool {
-        if attempt.is_none() && matches!(self.run_of(&task.id).await, Ok(Some(_))) {
+        if !matches!(task.binding, TaskBinding::Peer { .. })
+            && attempt.is_none()
+            && matches!(self.run_of(&task.id).await, Ok(Some(_)))
+        {
             return true;
         }
         self.awaits_next_attempt(&task.id).await

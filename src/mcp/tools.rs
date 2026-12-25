@@ -3082,7 +3082,19 @@ impl MuqunMcp {
             }
         }
         if matches!(args.what, What::Status) {
-            if let Ok(observed) = state.tasks.owned(&self.by(), &id).await {
+            if let Ok(mut observed) = state.tasks.owned(&self.by(), &id).await {
+                if !observed.state.is_terminal()
+                    && matches!(
+                        observed.binding,
+                        crate::tasks::domain::TaskBinding::Peer { .. }
+                    )
+                    && state.tasks.present(&observed).await.progress.is_none()
+                {
+                    crate::fleet::mirror::refresh_progress_if_missing(state, &observed).await;
+                    if let Ok(Some(fresh)) = state.tasks.task(&id).await {
+                        observed = fresh;
+                    }
+                }
                 if crate::tasks::domain::REPORTED_STATES.contains(&observed.state) {
                     if let Some(target) = state.tasks.notice_of(&id).await {
                         let call = lineage::Call {
@@ -3098,6 +3110,7 @@ impl MuqunMcp {
                         }
                     }
                 }
+                let view = state.tasks.present(&observed).await;
                 let start_ms = observed.reopened_ms.unwrap_or(observed.created_ms);
                 let end_ms = if crate::tasks::service::OPEN_STATES.contains(&observed.state) {
                     crate::tasks::domain::now_ms()
@@ -3106,24 +3119,47 @@ impl MuqunMcp {
                 };
                 let mut out = json!({
                     "task_id": observed.id.0,
-                    "state": observed.state,
-                    "summary": observed.summary,
+                    "state": view.state,
+                    "summary": view.summary,
                     "has_report": state.tasks.has_report(&id).await,
                     "elapsed_ms": end_ms.saturating_sub(start_ms),
                 });
-                if let crate::tasks::domain::TaskBinding::AgentSession {
-                    ref agent_id,
-                    ref asid,
-                } = observed.binding
-                {
-                    out["agent_id"] = json!(agent_id);
-                    out["asid"] = json!(asid);
-                    let current = state
-                        .tasks
-                        .latest_task_id_for_session(asid)
-                        .await
-                        .is_none_or(|latest| latest == observed.id);
-                    out["current_for_session"] = json!(current);
+                if let Some(progress) = view.progress {
+                    out["progress"] = json!(progress);
+                    out["progress_updated_ms"] = json!(view.progress_updated_ms);
+                }
+                match &observed.binding {
+                    crate::tasks::domain::TaskBinding::AgentSession { agent_id, asid } => {
+                        out["agent_id"] = json!(agent_id);
+                        out["asid"] = json!(asid);
+                        let current = state
+                            .tasks
+                            .latest_task_id_for_session(asid)
+                            .await
+                            .is_none_or(|latest| latest == observed.id);
+                        out["current_for_session"] = json!(current);
+                    }
+                    crate::tasks::domain::TaskBinding::Peer {
+                        peer_name,
+                        remote_task_id,
+                        agent_id,
+                        ..
+                    } => {
+                        out["machine"] = json!(peer_name);
+                        if !remote_task_id.is_empty() {
+                            out["remote_task_id"] = json!(remote_task_id);
+                        }
+                        if let Some(reachable) = view.peer_reachable {
+                            out["peer_reachable"] = json!(reachable);
+                        }
+                        if let Some(agent_id) = agent_id {
+                            out["agent_id"] = json!(agent_id);
+                        }
+                        if let Some(model) = view.model {
+                            out["model"] = json!(model);
+                        }
+                    }
+                    _ => {}
                 }
                 let queued = state.tasks.pending_queued_sends(&id);
                 if queued > 0 {
@@ -3203,6 +3239,7 @@ impl MuqunMcp {
                         .is_some_and(|s| {
                             s.purpose == crate::orchestration::kernel::types::WorkPurpose::Review
                         });
+                let view = state.tasks.present(&observed).await;
                 let start_ms = observed.reopened_ms.unwrap_or(observed.created_ms);
                 let end_ms = if crate::tasks::service::OPEN_STATES.contains(&observed.state) {
                     crate::tasks::domain::now_ms()
@@ -3211,14 +3248,26 @@ impl MuqunMcp {
                 };
                 let mut out = json!({
                     "task_id": observed.id.0,
-                    "state": observed.state,
-                    "summary": observed.summary,
+                    "state": view.state,
+                    "summary": view.summary,
                     "answer": answer,
                     "result": work_result,
                     "has_report": state.tasks.has_report(&id).await,
                     "elapsed_ms": end_ms.saturating_sub(start_ms),
                     "truncated": false,
                 });
+                if let Some(progress) = view.progress {
+                    out["progress"] = json!(progress);
+                    out["progress_updated_ms"] = json!(view.progress_updated_ms);
+                }
+                if let crate::tasks::domain::TaskBinding::Peer { ref peer_name, .. } =
+                    observed.binding
+                {
+                    out["machine"] = json!(peer_name);
+                    if let Some(reachable) = view.peer_reachable {
+                        out["peer_reachable"] = json!(reachable);
+                    }
+                }
                 if work_result.as_ref().is_some_and(|res| res.review.is_some()) {
                     out["review_source"] = json!(if is_review_task {
                         "independent_review_task"
@@ -3803,7 +3852,7 @@ async fn wait_for_reusable_session_idle(
     }
 }
 
-fn redact_json_strings(value: &mut Value) {
+pub(crate) fn redact_json_strings(value: &mut Value) {
     match value {
         Value::String(text) => {
             let (clean, redacted) = super::reducer::redact_secrets(text);
