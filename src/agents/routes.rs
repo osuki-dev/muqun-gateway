@@ -2101,22 +2101,37 @@ async fn do_send_agent_prompt(
         body.text.clone()
     };
     let text = if crate::mcp::inject::enabled(&state.config) && manager.agent().adds_mcp_servers() {
-        if body.computer_ids.is_empty() {
+        let ready = if body.computer_ids.is_empty() {
             let info = manager
                 .sessions()
                 .get_session(asid)
                 .await
                 .map_err(agent_error)?;
-            super::computer_context::prepare(
+            match super::computer_context::prepare(
                 state,
                 manager.agent().as_ref(),
                 asid,
                 info.directory.as_deref(),
             )
             .await
-            .map_err(super::computer_context::ComputerContextError::before_dispatch)?;
+            {
+                Ok(()) => true,
+                Err(err)
+                    if manager.agent().mcp_registration()
+                        == crate::agents::ports::agent::McpRegistration::RuntimeToken =>
+                {
+                    return Err(err.before_dispatch());
+                }
+                Err(_) => false,
+            }
+        } else {
+            true
+        };
+        if ready {
+            crate::mcp::inject::brief_session(manager.agent().as_ref(), asid, &text).await
+        } else {
+            text
         }
-        crate::mcp::inject::brief_session(manager.agent().as_ref(), asid, &text).await
     } else {
         text
     };
@@ -2332,9 +2347,9 @@ async fn do_handoff_agent_session(
     let comp_context = super::computer_context::context(state, &body.computer_ids)
         .await
         .map_err(super::computer_context::ComputerContextError::before_dispatch)?;
-    let discover_tools =
+    let mut discover_tools =
         crate::mcp::inject::enabled(&state.config) && target_manager.agent().adds_mcp_servers();
-    if comp_context.is_some() || discover_tools {
+    if comp_context.is_some() {
         super::computer_context::prepare(
             state,
             target_manager.agent().as_ref(),
@@ -2343,6 +2358,22 @@ async fn do_handoff_agent_session(
         )
         .await
         .map_err(super::computer_context::ComputerContextError::before_dispatch)?;
+    } else if discover_tools {
+        if let Err(err) = super::computer_context::prepare(
+            state,
+            target_manager.agent().as_ref(),
+            &target_info.asid.0,
+            target_info.directory.as_deref(),
+        )
+        .await
+        {
+            if target_manager.agent().mcp_registration()
+                == crate::agents::ports::agent::McpRegistration::RuntimeToken
+            {
+                return Err(err.before_dispatch());
+            }
+            discover_tools = false;
+        }
     }
 
     let wire_text = super::handoff::format_handoff_wire_prompt(
@@ -5926,6 +5957,48 @@ mod tests {
         let sent = prompts.lock().unwrap();
         assert_eq!(sent.len(), 1);
         assert_eq!(crate::agents::ports::prompt_display_body(&sent[0]), "hello");
+    }
+
+    #[tokio::test]
+    async fn startup_mcp_agent_delivers_plain_prompt_when_session_has_no_mcp_tools() {
+        use crate::agents::ports::agent::McpRegistration;
+        use crate::test_support::FakeMcp;
+
+        let mut agent = FakeAgent::new("claude").with_sessions(&[("isolated-session", 1)]);
+        agent.mcp_registration = McpRegistration::Startup;
+        // Driver has Muqun MCP configured (`adds_mcp_servers() == true`),
+        // while this specific session is not connected (`connected: false`).
+        agent.mcp = Some(std::sync::Arc::new(std::sync::Mutex::new(FakeMcp {
+            connected: false,
+            ..Default::default()
+        })));
+        let prompts = agent.prompts.clone();
+        let state = state_with(vec![agent]).await;
+
+        // 1. Explicit `@computer` reference still fails closed before dispatch.
+        let with_computer = serde_json::from_value(json!({
+            "text": "Check @mini",
+            "computer_ids": [state.config.server_id]
+        }))
+        .unwrap();
+        let (status, Json(refusal)) =
+            do_send_agent_prompt(&state, "isolated-session", with_computer, &device_headers())
+                .await
+                .unwrap_err();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refusal["error"]["code"], "computer_tools_not_ready");
+        assert!(prompts.lock().unwrap().is_empty());
+
+        // 2. Plain chat without `@computer` references delivers cleanly instead of 503.
+        let plain = serde_json::from_value(json!({ "text": "Summarize progress" })).unwrap();
+        let Json(accepted) =
+            do_send_agent_prompt(&state, "isolated-session", plain, &device_headers())
+                .await
+                .unwrap();
+        assert_eq!(accepted["data"]["submitted"], true);
+        let sent = prompts.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0], "Summarize progress");
     }
 
     #[tokio::test]

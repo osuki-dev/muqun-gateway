@@ -1814,10 +1814,97 @@ impl SessionHub for RemoteHub {
                 }
                 body["computer_ids"] = json!(computer_ids);
             }
-            Self::unit(
+            let primary = Self::unit(
                 self.session_call(Method::POST, asid, &["prompt"], &[], Some(body))
                     .await,
-            )
+            );
+            // Older Gateways returned 503 `computer_tools_not_ready` (`delivery: "not_sent"`)
+            // on plain chat prompts when an ACP/Pi session child had been spawned earlier
+            // without Muqun MCP servers. Fall back to `POST /api/tasks/{id}/send` when a
+            // task is bound to `asid` and no `@computer` reference requires `/prompt`, so
+            // plain follow-ups (including staged local upload paths) still deliver and
+            // rebuild idle task credentials.
+            if let Err(ref err) = primary {
+                if computer_ids.is_empty()
+                    && err
+                        .to_string()
+                        .contains("Computer tools are not ready in this conversation")
+                {
+                    let mut matched_task_id = self
+                        .call(Method::GET, &["api", "tasks"], &[("limit", "200")], None)
+                        .await
+                        .ok()
+                        .and_then(|json| task_rows(&json).ok())
+                        .and_then(|tasks| {
+                            tasks
+                                .into_iter()
+                                .filter(|t| {
+                                    !t.id.is_empty() && t.asid.as_deref() == Some(asid.0.as_str())
+                                })
+                                .max_by_key(|t| t.updated_ms)
+                                .map(|t| t.id)
+                        });
+                    if matched_task_id.is_none() {
+                        if let Ok(orch) = self
+                            .call(Method::GET, &["api", "orchestrations"], &[], None)
+                            .await
+                        {
+                            let runs = orch
+                                .get("runs")
+                                .or_else(|| orch.get("data"))
+                                .and_then(Value::as_array);
+                            if let Some(runs) = runs {
+                                matched_task_id = runs.iter().find_map(|run| {
+                                    let req_asid =
+                                        run.pointer("/request/asid").and_then(Value::as_str);
+                                    let coder_asid =
+                                        run.pointer("/state/coder_asid").and_then(Value::as_str);
+                                    if req_asid == Some(asid.0.as_str())
+                                        || coder_asid == Some(asid.0.as_str())
+                                    {
+                                        run.pointer("/state/lead_task_id")
+                                            .or_else(|| run.get("task_id"))
+                                            .and_then(Value::as_str)
+                                            .filter(|id| !id.is_empty())
+                                            .map(str::to_owned)
+                                    } else {
+                                        None
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    if let Some(task_id) = matched_task_id {
+                        let wire_message = if attachments.is_empty() {
+                            text.to_owned()
+                        } else {
+                            let files = attachments
+                                .iter()
+                                .map(|p| format!("- {p}"))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            format!("{text}\n\nAttached files (on this host):\n{files}")
+                        };
+                        let mut task_body = json!({ "message": wire_message });
+                        if let Some(delivery) = delivery {
+                            task_body["delivery"] = json!(delivery);
+                        }
+                        if self
+                            .call(
+                                Method::POST,
+                                &["api", "tasks", &task_id, "send"],
+                                &[],
+                                Some(task_body),
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            primary
         })
     }
 

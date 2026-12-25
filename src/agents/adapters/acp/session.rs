@@ -6610,6 +6610,15 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
     fn refresh_session_mcp<'a>(&'a self, id: &'a str) -> AgentFuture<'a, bool> {
         Box::pin(async move {
             self.prepare_selected_session(id).await?;
+            if !self.session_mcp_connected(id, None).await?
+                && self
+                    .start_servers(Some(id))
+                    .await
+                    .as_array()
+                    .is_some_and(|servers| !servers.is_empty())
+            {
+                let _ = self.restart_with_instructions(id).await;
+            }
             self.session_mcp_connected(id, None).await
         })
     }

@@ -937,6 +937,7 @@ fn send_session(s: &mut UiState, queue: bool) {
         // Keep the recoverable shared draft until this submission is accepted.
         // Subsequent edits, including deliberate deletion, persist normally.
     }
+    let computer_ids = prompt_wire_computer_ids(s, Slot::Session, computer_ids);
     if let Some((target, handoff_text)) = handoff {
         s.send(Command::Compose(ComposeCommand::Handoff {
             token,
@@ -966,7 +967,6 @@ fn send_session(s: &mut UiState, queue: bool) {
             busy,
         );
     if !gateway_mao {
-        let computer_ids = prompt_wire_computer_ids(s, Slot::Session, computer_ids);
         s.send(Command::Compose(ComposeCommand::Submit {
             token,
             target: Target::Session(AgentSessionId(asid)),
