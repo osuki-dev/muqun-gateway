@@ -1213,7 +1213,12 @@ fn format_review_brief_markdown(body: &str) -> (String, String) {
 /// they render as compact, folded inter-turn cards instead of full-width user
 /// chat bubbles.
 pub fn parse_orchestration_notice(raw: &str) -> Option<(&'static str, String, String)> {
-    let body = prompt_display_body(raw).trim();
+    let raw_body = prompt_display_body(raw).trim();
+    let (explicit_notice, body) =
+        match muqun_gateway::agents::ports::agent::orchestration_notice_body(raw_body) {
+            Some(stripped) => (true, stripped.trim()),
+            None => (false, raw_body),
+        };
     if body.starts_with(REVIEW_BRIEF_PREFIX) {
         let (preview, md) = format_review_brief_markdown(body);
         return Some(("Review brief", preview, md));
@@ -1232,21 +1237,40 @@ pub fn parse_orchestration_notice(raw: &str) -> Option<(&'static str, String, St
             .to_owned();
         return Some(("Orchestration update", preview, body.to_owned()));
     }
-    if (body.ends_with("Fix it; the gate runs again when you finish.")
-        || body.ends_with("Fix it and finish again."))
+    let first_line = body.lines().next().unwrap_or(body).trim();
+    if (body.contains("Fix it; the gate runs again when you finish.")
+        || body.contains("Fix it and finish again.")
+        || (first_line.starts_with("Item \"") && first_line.contains("\" failed verification.")))
         && (body.starts_with("Verification ")
             || body.starts_with("Command ")
+            || body.starts_with("Item \"")
             || body.starts_with('`'))
     {
-        let preview = body.lines().next().unwrap_or(body).trim().to_owned();
-        return Some(("Verification check", preview, body.to_owned()));
+        return Some(("Verification check", first_line.to_owned(), body.to_owned()));
     }
-    if (body.starts_with("The person skipped \"") && body.ends_with("\". Continue without it."))
+    if body.starts_with("Bot results you have not read yet:") {
+        return Some((
+            "Orchestration update",
+            first_line.to_owned(),
+            body.to_owned(),
+        ));
+    }
+    if (body.starts_with("The person skipped \"") && body.contains("\". Continue without it."))
         || (body.starts_with("The person dismissed failed sub-task ")
-            && body.ends_with("and continue)."))
+            && body.contains("and continue)."))
     {
-        let preview = body.lines().next().unwrap_or(body).trim().to_owned();
-        return Some(("Orchestration update", preview, body.to_owned()));
+        return Some((
+            "Orchestration update",
+            first_line.to_owned(),
+            body.to_owned(),
+        ));
+    }
+    if explicit_notice && !body.is_empty() {
+        return Some((
+            "Orchestration update",
+            first_line.to_owned(),
+            body.to_owned(),
+        ));
     }
     None
 }

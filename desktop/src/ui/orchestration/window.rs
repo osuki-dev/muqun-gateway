@@ -15,16 +15,39 @@ pub fn window_view(
     }
 }
 
+/// Session the Shepherd window is pinned to: the last session tile explicitly
+/// clicked or opened by the user (while still open in split view), falling
+/// back to `s.selected` when none is pinned yet.
+pub(crate) fn shepherd_pinned_session(s: &UiState) -> Option<&str> {
+    if let Some(pinned) = s.orchestration.pinned_session.as_deref() {
+        let valid = if s.in_split() {
+            s.tiles
+                .iter()
+                .any(|tile| tile.asid.as_deref() == Some(pinned))
+        } else {
+            s.selected.as_deref() == Some(pinned)
+        };
+        if valid {
+            return Some(pinned);
+        }
+    }
+    s.selected.as_deref()
+}
+
 /// Compact enable toggle rendered inside the unified Desktop Window header
 /// (`MaoPlugin::window_actions`) so MAO windows share the same header bar as every other window.
 pub fn window_header_actions(s: &UiState, k: &Kit) -> El {
     let language = s.cfg.general.language;
-    let toggle_slot = if s.selected.is_some() {
+    let target_session = shepherd_pinned_session(s).map(str::to_owned);
+    let toggle_slot = if target_session.is_some() {
         Slot::Session
     } else {
         Slot::Start
     };
-    let enabled = is_slot_enabled(s, toggle_slot);
+    let enabled = match &target_session {
+        Some(asid) => is_session_mao_enabled(s, asid),
+        None => is_slot_enabled(s, Slot::Start),
+    };
     let label = match (toggle_slot, enabled) {
         (Slot::Session, true) => tr_ref(language, "On for session"),
         (Slot::Session, false) => tr_ref(language, "Enable for session"),
@@ -38,14 +61,17 @@ pub fn window_header_actions(s: &UiState, k: &Kit) -> El {
             ButtonVariant::Neutral
         })
         .control_size(ControlSize::Small)
-        .on_press(move |s: &mut UiState| toggle_enabled(s, toggle_slot))
+        .on_press(move |s: &mut UiState| match &target_session {
+            Some(asid) => toggle_session_enabled(s, asid),
+            None => toggle_enabled(s, Slot::Start),
+        })
         .build(k)
         .key("mao-window-toggle")
 }
 
 fn inspected_run(s: &UiState) -> Option<&MaoRun> {
     let active_session_run = (s.mode == Mode::Session && s.active_plugin_page.is_none())
-        .then_some(s.selected.as_deref())
+        .then(|| shepherd_pinned_session(s))
         .flatten()
         .and_then(|asid| s.orchestration.run_for_session(asid));
     let selected_run = s
@@ -125,5 +151,43 @@ mod tests {
         assert_eq!(s.selected.as_deref(), Some("chat-a"));
         s.go(Mode::Session);
         assert_eq!(inspected_run(&s).unwrap().id, "a");
+    }
+
+    #[test]
+    fn shepherd_window_stays_pinned_across_hover_focus_until_tile_is_clicked() {
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        crate::ui::test_state::split(&mut s);
+        let first_asid = s.tiles[0].asid.clone().expect("tile 0 session");
+        let second_asid = s.tiles[1].asid.clone().expect("tile 1 session");
+        s.orchestration.runs = vec![
+            MaoRun {
+                id: "run-first".into(),
+                coder_asid: first_asid.clone(),
+                ..Default::default()
+            },
+            MaoRun {
+                id: "run-second".into(),
+                coder_asid: second_asid.clone(),
+                ..Default::default()
+            },
+        ];
+
+        // Explicit focus on tile 0 pins Shepherd to tile 0's session.
+        s.focus_tile(0);
+        assert_eq!(shepherd_pinned_session(&s), Some(first_asid.as_str()));
+        assert_eq!(inspected_run(&s).map(|r| r.id.as_str()), Some("run-first"));
+
+        // Hovering over tile 1 moves composer focus for hover-paste without
+        // switching Shepherd's pinned session.
+        s.focus_tile_from_hover(1);
+        assert_eq!(s.focus, 1);
+        assert_eq!(shepherd_pinned_session(&s), Some(first_asid.as_str()));
+        assert_eq!(inspected_run(&s).map(|r| r.id.as_str()), Some("run-first"));
+
+        // Clicking inside tile 1 explicitly pins Shepherd to tile 1's session.
+        s.pin_tile_session(1);
+        assert_eq!(shepherd_pinned_session(&s), Some(second_asid.as_str()));
+        assert_eq!(inspected_run(&s).map(|r| r.id.as_str()), Some("run-second"));
     }
 }

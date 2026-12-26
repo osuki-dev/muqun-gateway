@@ -2255,61 +2255,72 @@ impl DesktopPlugin for ExternalPlugin {
 
     fn render_session_header_action(
         &self,
-        s: &UiState,
-        k: &rune_kit::Kit,
-        tile_index: Option<usize>,
+        _s: &UiState,
+        _k: &rune_kit::Kit,
+        _tile_index: Option<usize>,
     ) -> Option<El> {
+        // External plugins fold their session actions into the `...` overflow
+        // menu (`append_session_menu_items`) so installing multiple plugins
+        // never crowds or overlaps session and split-tile headers.
+        None
+    }
+
+    fn append_session_menu_items(
+        &self,
+        mut menu: rune_kit::Menu,
+        s: &UiState,
+        tile_index: Option<usize>,
+        _include_core_panels: bool,
+    ) -> (rune_kit::Menu, bool) {
         let session_id = tile_index
             .and_then(|idx| s.tiles.get(idx))
             .and_then(|t| t.asid.clone())
             .or_else(|| s.selected.clone());
-        let badge_el = self
-            .status_badge
-            .lock()
-            .unwrap()
-            .clone()
-            .map(|(label, tone)| {
-                let color = native_view::tone_color(k, tone);
-                let cfg = self.manifest.contributes.status_badge.clone();
-                let pid = self.id.to_owned();
-                let sid = session_id.clone();
-                let pill = rune_kit::Badge::new(label)
-                    .variant(rune_kit::BadgeVariant::Subtle)
-                    .build(k)
-                    .fill(k.alpha(color, 0.14));
-                k.interactive(pill.px(6.0).py(2.0).radius(k.radius.sm))
-                    .role("button")
-                    .focusable(true)
-                    .on_press(move |s: &mut UiState| {
-                        let slot = cfg.as_ref().and_then(|c| c.surface);
-                        let action = cfg
-                            .as_ref()
-                            .and_then(|c| c.action.as_deref())
-                            .unwrap_or("open");
-                        let target = serde_json::json!({
-                            "source": "status-badge",
-                            "sessionId": sid.clone().or_else(|| s.selected.clone()),
-                        });
-                        if let Some(plugin) = s.plugins.get_enabled(&pid, &s.cfg.plugins_disabled) {
-                            plugin.on_hook_action(s, slot, action, target);
-                        }
-                    })
-                    .key(format!("plugin-status-badge-{}-{tile_index:?}", self.id))
-            });
-        let hooks_el = self.render_hook_buttons(
-            &self.manifest.contributes.session_actions,
-            k,
-            &format!("plugin-session-actions-{tile_index:?}"),
-            "session",
-            session_id,
-            None,
-        );
-        match (badge_el, hooks_el) {
-            (None, None) => None,
-            (Some(b), None) => Some(b),
-            (None, Some(h)) => Some(h),
-            (Some(b), Some(h)) => Some(row().gap(4.0).center_y().child(b).child(h)),
+        let mut added = false;
+        if let Some((label, _tone)) = self.status_badge.lock().unwrap().clone() {
+            let cfg = self.manifest.contributes.status_badge.clone();
+            let pid = self.id.to_owned();
+            let sid = session_id.clone();
+            menu = menu.item(
+                rune_kit::MenuItem::new(label).on_select(move |s: &mut UiState| {
+                    s.menu = None;
+                    let slot = cfg.as_ref().and_then(|c| c.surface);
+                    let action = cfg
+                        .as_ref()
+                        .and_then(|c| c.action.as_deref())
+                        .unwrap_or("open");
+                    let target = serde_json::json!({
+                        "source": "status-badge",
+                        "sessionId": sid.clone().or_else(|| s.selected.clone()),
+                    });
+                    if let Some(plugin) = s.plugins.get_enabled(&pid, &s.cfg.plugins_disabled) {
+                        plugin.on_hook_action(s, slot, action, target);
+                    }
+                }),
+            );
+            added = true;
         }
+        for hook in &self.manifest.contributes.session_actions {
+            let pid = self.id.to_owned();
+            let slot = hook.surface;
+            let action = hook.action.clone().unwrap_or_else(|| hook.id.clone());
+            let sid = session_id.clone();
+            let label = hook.label.clone();
+            menu = menu.item(
+                rune_kit::MenuItem::new(label).on_select(move |s: &mut UiState| {
+                    s.menu = None;
+                    let target = serde_json::json!({
+                        "source": "session",
+                        "sessionId": sid.clone().or_else(|| s.selected.clone()),
+                    });
+                    if let Some(plugin) = s.plugins.get_enabled(&pid, &s.cfg.plugins_disabled) {
+                        plugin.on_hook_action(s, slot, &action, target);
+                    }
+                }),
+            );
+            added = true;
+        }
+        (menu, added)
     }
 
     fn render_tool_card_action(

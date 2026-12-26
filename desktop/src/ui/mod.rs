@@ -2883,6 +2883,7 @@ impl UiState {
             self.open_pairing(computer);
             return;
         }
+        self.orchestration.pinned_session = Some(asid.to_string());
         if self.in_split() {
             self.session_open_errors.remove(asid);
             if !self.has_open_session_on_other_computer(asid, &computer) {
@@ -5002,10 +5003,32 @@ impl UiState {
         }
     }
 
+    /// Pin the Shepherd window to tile `i`'s session on explicit click/open.
+    pub fn pin_tile_session(&mut self, i: usize) {
+        if let Some(TileContent::Session(asid)) = self.tiles.get(i).map(|tile| &tile.content) {
+            self.orchestration.pinned_session = Some(asid.clone());
+        }
+    }
+
+    /// Focus tile `i` from pointer hover so hover-paste works without switching
+    /// the session pinned in the Shepherd orchestration window.
+    pub fn focus_tile_from_hover(&mut self, i: usize) {
+        let keep = self
+            .orchestration
+            .pinned_session
+            .clone()
+            .or_else(|| self.selected.clone());
+        self.focus_tile(i);
+        if keep.is_some() {
+            self.orchestration.pinned_session = keep;
+        }
+    }
+
     /// Give tile `i` the keyboard: its session or window becomes active,
     /// and the old focused tile keeps its state in its slot.
     pub fn focus_tile(&mut self, i: usize) {
         fx::trigger_kinetic_wake();
+        self.pin_tile_session(i);
         self.dock_focused = self
             .tiles
             .get(i)
@@ -7451,8 +7474,13 @@ impl UiState {
                 self.flush_deferred_model_switch(&computer, &asid.0, status);
                 orchestration::on_session_status(self, &asid.0, status);
                 if let Some(err) = error {
-                    if computer == self.current_computer()
-                        || self.session_open_on_computer(&computer, &asid.0)
+                    // Only surface a global toast when the user's currently
+                    // focused session permanently fails; background Bot sessions
+                    // and transient `Retry` upstream hiccups render inline on
+                    // their own session card without interrupting other chats.
+                    if status == AgentSessionStatus::Failed
+                        && self.selected.as_deref() == Some(asid.0.as_str())
+                        && computer == self.active_session_computer()
                     {
                         let message = crate::model::inbox::clean_error_message(&err.message);
                         self.error_at = Some(std::time::Instant::now());

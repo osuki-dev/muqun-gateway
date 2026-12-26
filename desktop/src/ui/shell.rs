@@ -1144,7 +1144,7 @@ fn session_more(s: &UiState, k: &Kit, layer: &mut Vec<El>, asid: &str, busy: boo
         .shared_drafts
         .get(&draft_key)
         .is_some_and(|memory| memory.recovery.is_some());
-    Menu::new("session-more")
+    let mut menu = Menu::new("session-more")
         .trigger(
             super::icons::header_button(&super::icons::MORE, tr_ref(language, "More"))
                 .expanded(open)
@@ -1155,69 +1155,77 @@ fn session_more(s: &UiState, k: &Kit, layer: &mut Vec<El>, asid: &str, busy: boo
                 .key("session-more-btn"),
         )
         .open(open)
-        .on_close(|s: &mut UiState| s.menu = None)
-        .item(
-            MenuItem::new(tr(language, "Fork session")).on_select(move |s: &mut UiState| {
-                s.menu = None;
-                s.send(Command::ForkSession {
-                    asid: muqun_gateway::agents::AgentSessionId(fork_id.clone()),
-                    message_id: None,
-                });
-            }),
-        )
-        .item(
-            MenuItem::new(tr(language, "Compact history"))
-                .disabled(busy)
-                .on_select(move |s: &mut UiState| {
-                    s.menu = None;
-                    s.send(Command::CompactSession {
-                        asid: muqun_gateway::agents::AgentSessionId(compact_id.clone()),
-                    });
-                }),
-        )
-        .separator()
-        .item(
-            MenuItem::new(tr(language, "Rename…")).on_select(move |s: &mut UiState| {
-                s.menu = None;
-                let title = s
-                    .session_by_id(&rename_id)
-                    .map(title_of)
-                    .unwrap_or_default();
-                s.rename_asid = Some(rename_id.clone());
-                s.rename_edit = rune::TextEdit::new(title);
-                s.rename_edit.focused = true;
-            }),
-        )
-        .item(
-            MenuItem::new(if pinned {
-                tr(language, "Unpin")
-            } else {
-                tr(language, "Pin")
-            })
+        .on_close(|s: &mut UiState| s.menu = None);
+    let (with_plugins, added_plugins) = s
+        .plugins
+        .append_session_menu_items(menu, s, None, true, false);
+    menu = with_plugins;
+    if added_plugins {
+        menu = menu.separator();
+    }
+    menu = menu.group_label(tr(language, "Session"));
+    menu.item(
+        MenuItem::new(tr(language, "Fork session")).on_select(move |s: &mut UiState| {
+            s.menu = None;
+            s.send(Command::ForkSession {
+                asid: muqun_gateway::agents::AgentSessionId(fork_id.clone()),
+                message_id: None,
+            });
+        }),
+    )
+    .item(
+        MenuItem::new(tr(language, "Compact history"))
+            .disabled(busy)
             .on_select(move |s: &mut UiState| {
                 s.menu = None;
-                s.edit(crate::config::ConfigEdit::TogglePin(pin_id.clone()));
+                s.send(Command::CompactSession {
+                    asid: muqun_gateway::agents::AgentSessionId(compact_id.clone()),
+                });
             }),
-        )
-        .separator()
-        .item(
-            MenuItem::new(tr(language, "Restore previous draft"))
-                .disabled(!has_recovery)
-                .on_select(move |s: &mut UiState| {
-                    s.menu = None;
-                    s.restore_shared_draft(&draft_key);
-                }),
-        )
-        .item(
-            MenuItem::new(tr(language, "Delete session"))
-                .danger(true)
-                .on_select(move |s: &mut UiState| {
-                    s.menu = None;
-                    let comp = s.active_session_computer();
-                    s.delete_session_on(&comp, &delete_id);
-                }),
-        )
-        .build(k, layer)
+    )
+    .separator()
+    .item(
+        MenuItem::new(tr(language, "Rename…")).on_select(move |s: &mut UiState| {
+            s.menu = None;
+            let title = s
+                .session_by_id(&rename_id)
+                .map(title_of)
+                .unwrap_or_default();
+            s.rename_asid = Some(rename_id.clone());
+            s.rename_edit = rune::TextEdit::new(title);
+            s.rename_edit.focused = true;
+        }),
+    )
+    .item(
+        MenuItem::new(if pinned {
+            tr(language, "Unpin")
+        } else {
+            tr(language, "Pin")
+        })
+        .on_select(move |s: &mut UiState| {
+            s.menu = None;
+            s.edit(crate::config::ConfigEdit::TogglePin(pin_id.clone()));
+        }),
+    )
+    .separator()
+    .item(
+        MenuItem::new(tr(language, "Restore previous draft"))
+            .disabled(!has_recovery)
+            .on_select(move |s: &mut UiState| {
+                s.menu = None;
+                s.restore_shared_draft(&draft_key);
+            }),
+    )
+    .item(
+        MenuItem::new(tr(language, "Delete session"))
+            .danger(true)
+            .on_select(move |s: &mut UiState| {
+                s.menu = None;
+                let comp = s.active_session_computer();
+                s.delete_session_on(&comp, &delete_id);
+            }),
+    )
+    .build(k, layer)
 }
 
 fn toolbar(s: &UiState, k: &Kit, look: &Look, layer: &mut Vec<El>) -> Toolbar {
@@ -1249,9 +1257,6 @@ fn toolbar(s: &UiState, k: &Kit, look: &Look, layer: &mut Vec<El>) -> Toolbar {
                 );
             }
             if !asid.is_empty() {
-                for btn in s.plugins.render_session_header_actions(s, k, None) {
-                    bar = bar.trailing(btn);
-                }
                 bar = bar.trailing(session_more(s, k, layer, &asid, busy));
             }
         }

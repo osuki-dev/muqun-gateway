@@ -158,7 +158,7 @@ impl UiState {
             kind,
             meta,
             body,
-            zoom: None,
+            zoom: (kind == FileKind::Image).then_some(1.0),
             image_viewport: [0.0; 2],
             image_pan_start: None,
             source: false,
@@ -206,7 +206,7 @@ impl UiState {
                 kind,
                 meta: Meta::default(),
                 body: Body::Missing,
-                zoom: None,
+                zoom: (kind == FileKind::Image).then_some(1.0),
                 image_viewport: [0.0; 2],
                 image_pan_start: None,
                 source: false,
@@ -250,7 +250,7 @@ impl UiState {
             kind,
             meta,
             body,
-            zoom: None,
+            zoom: (kind == FileKind::Image).then_some(1.0),
             image_viewport: [0.0; 2],
             image_pan_start: None,
             source: false,
@@ -299,7 +299,7 @@ impl UiState {
             kind: FileKind::Image,
             meta,
             body: Body::Image(Some(image)),
-            zoom: None,
+            zoom: Some(1.0),
             image_viewport: [0.0; 2],
             image_pan_start: None,
             source: false,
@@ -495,6 +495,9 @@ impl UiState {
                     return;
                 }
                 if v.kind == FileKind::Image {
+                    if v.zoom.is_none() {
+                        v.zoom = Some(1.0);
+                    }
                     v.body = if v.path.is_some() {
                         Body::Image(None)
                     } else {
@@ -1626,7 +1629,8 @@ mod tests {
         let cache = rune::ImageCache::new(Arc::new(|| {}));
         let png = include_bytes!("../../assets/icons/app-icon.png");
         s.open_plugin_image("Cover".into(), cache.load(&png[..]), png.len() as u64);
-        assert!(s.zoom.is_some());
+        assert_eq!(s.zoom.as_ref().and_then(|v| v.zoom), Some(1.0));
+        assert_eq!(s.viewer.as_ref().and_then(|v| v.zoom), Some(1.0));
         assert!(crate::ui::keymap::escape(&mut s));
         assert!(s.zoom.is_none());
         assert_eq!(s.active_plugin_page.as_deref(), Some("fizzy-sdk-preview"));

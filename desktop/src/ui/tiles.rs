@@ -410,8 +410,7 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
                                 .motion(look.focus_fade())
                                 .truncate()
                                 .shrink()
-                                // The agent's name gives way first in a narrow pane.
-                                .min_w(48.0),
+                                .min_w(0.0),
                         ),
                     )
                     .child(
@@ -547,7 +546,9 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
         .key(format!("tile-drag-region-{i}"))
         .w(0.0)
         .grow(1.0)
-        .min_w(0.0);
+        .shrink()
+        .min_w(0.0)
+        .clip_soft(0.0);
     let drag_area = if s.in_split() {
         drag_area.cursor(Cursor::Grab).on_drag(
             move |s: &mut UiState, d: &mut rune::Drag, _: &mut Tx| header_tile_drag(s, i, d),
@@ -644,9 +645,14 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
 
     match content {
         super::TileContent::Session(a) => {
-            if has_section {
+            let (with_plugins, added_plugins) =
+                s.plugins
+                    .append_session_menu_items(menu, s, Some(i), true, has_section);
+            menu = with_plugins;
+            if has_section || added_plugins {
                 menu = menu.separator();
             }
+            menu = menu.group_label(tr(language, "Session"));
             let tile_comp = s.tile_computer(i);
             let a = a.clone();
             let fork_id = a.clone();
@@ -791,6 +797,7 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
     if has_section {
         menu = menu.separator();
     }
+    menu = menu.group_label(tr(language, "Pane"));
     menu = menu.item(
         MenuItem::new(tr(
             language,
@@ -839,10 +846,8 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
         );
     let menu = menu.build(k, layer);
     // Unified window header trailing order across Tile, Float, Dock, and Page:
-    // [contextual window actions] -> [... always-visible menu] -> [close].
-    if matches!(content, super::TileContent::Session(_)) {
-        head = head.children(s.plugins.render_session_header_actions(s, k, Some(i)));
-    }
+    // session panel & plugin actions live grouped inside the `...` menu so headers
+    // stay uncluttered across single and multi-tile views.
     if let Some(plugin_id) = plugin_id {
         if let Some(actions) = s
             .plugins
@@ -1549,7 +1554,7 @@ fn focus_hovered_tile(s: &mut UiState, i: usize, tx: &mut rune::Tx) -> bool {
     {
         return false;
     }
-    s.focus_tile(i);
+    s.focus_tile_from_hover(i);
     s.focus_pane_input(tx);
     true
 }
@@ -1614,7 +1619,13 @@ fn tile(
                 tx.live_only();
             }
         })
+        .on_any_press(move |s: &mut UiState, _, p, _| {
+            if p.x >= 0.0 && p.y >= 0.0 && p.x < p.w && p.y < p.h {
+                s.pin_tile_session(i);
+            }
+        })
         .on_background_press(move |s: &mut UiState, tx: &mut rune::Tx| {
+            s.pin_tile_session(i);
             if s.focus != i {
                 s.focus_tile(i);
                 s.focus_pane_input(tx);
