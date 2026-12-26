@@ -34,13 +34,15 @@ import type {
   SimfarmHealthSummary,
   SimfarmHostState,
   SimfarmSettings,
+  SimfarmTargetOs,
+  SimfarmTransportTier,
 } from "./rpc.ts";
 
 export const DEFAULT_SETTINGS: SimfarmSettings = Object.freeze({
   machine: "local",
   port: 8801,
   providers: "auto",
-  includeMock: true,
+  includeMock: false,
   autoStart: true,
   syncAppearance: true,
   androidMaxSize: "1024",
@@ -229,15 +231,278 @@ function createLocalPidStore(directory?: string) {
   });
 }
 
+export function localPlatformOs(): SimfarmTargetOs {
+  return process.platform === "darwin"
+    ? "macos"
+    : process.platform === "win32"
+      ? "windows"
+      : "linux";
+}
+
+export function normalizeTargetOs(raw: unknown): SimfarmTargetOs | null {
+  if (typeof raw !== "string") return null;
+  const lower = raw.trim().toLowerCase();
+  if (!lower) return null;
+  if (lower.includes("macos") || lower.includes("darwin")) return "macos";
+  if (
+    lower.includes("windows") ||
+    lower === "win32" ||
+    lower.includes("mingw") ||
+    lower.includes("msys") ||
+    lower.includes("cygwin")
+  ) {
+    return "windows";
+  }
+  if (lower.includes("linux")) return "linux";
+  return null;
+}
+
+export function isPrivateOrTailscaleIpLiteral(rawHost: string): boolean {
+  const host = rawHost.trim().replace(/^\[|\]$/g, "").toLowerCase();
+  if (!host) return false;
+  if (host === "::1") return true;
+  if (host.startsWith("::ffff:")) {
+    return isPrivateOrTailscaleIpLiteral(host.slice(7));
+  }
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (v4) {
+    const a = Number(v4[1]);
+    const b = Number(v4[2]);
+    const c = Number(v4[3]);
+    const d = Number(v4[4]);
+    if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+    return (
+      a === 127 ||
+      a === 10 ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && (b & 0xc0) === 64)
+    );
+  }
+  if (host.includes(":")) {
+    const firstGroup = host.split(":")[0] ?? "";
+    if (/^[0-9a-f]{1,4}$/.test(firstGroup)) {
+      const val = Number.parseInt(firstGroup, 16);
+      return (val & 0xfe00) === 0xfc00;
+    }
+  }
+  return false;
+}
+
+export function looksLikeOpaqueComputerId(raw: string): boolean {
+  const trimmed = raw.trim();
+  const core = trimmed.replace(/^(?:srv-|p-)/i, "");
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(core)) {
+    return true;
+  }
+  return /^[0-9a-f]{24,}$/i.test(core);
+}
+
+function parseHostFromUrl(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const h = parsed.hostname.replace(/^\[|\]$/g, "").trim();
+    return h || null;
+  } catch {
+    return null;
+  }
+}
+
+function extractExplicitFriendlyName(candidates: ReadonlyArray<unknown>): string | null {
+  for (const item of candidates) {
+    if (typeof item !== "string") continue;
+    const cleaned = item.trim().replace(/\.local$/i, "").trim();
+    if (!cleaned) continue;
+    const lower = cleaned.toLowerCase();
+    if (lower === "local" || lower === "self" || lower === "all") continue;
+    if (looksLikeOpaqueComputerId(cleaned)) continue;
+    if (/^Paired Computer \(.+\)$/i.test(cleaned)) continue;
+    return cleaned;
+  }
+  return null;
+}
+
+function resolveFriendlyComputerName(
+  candidates: ReadonlyArray<unknown>,
+  host: string | null,
+  fallbackId: string,
+): { name: string; explicit: boolean } {
+  const explicit = extractExplicitFriendlyName(candidates);
+  if (explicit) {
+    return { name: explicit, explicit: true };
+  }
+  if (host) {
+    if (
+      !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) &&
+      !host.includes(":") &&
+      host.toLowerCase() !== "localhost"
+    ) {
+      const firstLabel = host.split(".")[0]?.trim() ?? "";
+      if (firstLabel && !looksLikeOpaqueComputerId(firstLabel)) {
+        return { name: firstLabel, explicit: true };
+      }
+    }
+    return { name: `Paired Computer (${host})`, explicit: false };
+  }
+  return { name: fallbackId, explicit: false };
+}
+
+export function normalizeComputerList(rawItems: ReadonlyArray<unknown>): PairedComputerInfo[] {
+  const localOs = localPlatformOs();
+  const localEntry: PairedComputerInfo = {
+    id: "local",
+    name: "This Computer",
+    isLocal: true,
+    online: true,
+    reachable: true,
+    os: localOs,
+    host: "127.0.0.1",
+    capabilities: ["simfarm_loopback_v1"],
+    privateNetwork: true,
+    source: "local",
+  };
+
+  const merged: Array<{
+    id: string;
+    serverId?: string;
+    name: string;
+    hasExplicitName: boolean;
+    online: boolean;
+    os: SimfarmTargetOs | null;
+    host: string | null;
+    capabilities: string[];
+    privateNetwork: boolean;
+    source?: string;
+  }> = [];
+
+  for (const raw of rawItems) {
+    if (!raw || typeof raw !== "object") continue;
+    const rec = raw as Record<string, unknown>;
+    if (rec.isLocal === true) continue;
+    const id =
+      (typeof rec.id === "string" && rec.id.trim()) ||
+      (typeof rec.server_id === "string" && rec.server_id.trim()) ||
+      (typeof rec.peer_id === "string" && rec.peer_id.trim()) ||
+      "";
+    if (!id || isLocalMachineId(id) || id.toLowerCase() === "all") continue;
+    const serverId =
+      typeof rec.server_id === "string" && rec.server_id.trim()
+        ? rec.server_id.trim()
+        : typeof rec.serverId === "string" && rec.serverId.trim()
+          ? rec.serverId.trim()
+          : undefined;
+    const host =
+      typeof rec.host === "string" && rec.host.trim()
+        ? rec.host.trim().replace(/^\[|\]$/g, "")
+        : parseHostFromUrl(rec.url);
+    const online =
+      typeof rec.online === "boolean"
+        ? rec.online
+        : typeof rec.reachable === "boolean"
+          ? rec.reachable
+          : false;
+    const os = normalizeTargetOs(rec.os ?? rec.platform);
+    const capabilities = Array.isArray(rec.capabilities)
+      ? rec.capabilities.filter((c): c is string => typeof c === "string" && c.length > 0)
+      : [];
+    const { name, explicit: hasExplicitName } = resolveFriendlyComputerName(
+      [rec.name, rec.label, rec.hostname],
+      host,
+      id,
+    );
+    const privateNetwork =
+      typeof rec.privateNetwork === "boolean"
+        ? rec.privateNetwork
+        : host !== null && isPrivateOrTailscaleIpLiteral(host);
+    const source = typeof rec.source === "string" ? rec.source : undefined;
+
+    // Filter stale nameless offline loopback orphan artifacts
+    const nonOpaqueId = !looksLikeOpaqueComputerId(id) && !/^[0-9a-f]{1,2}$/i.test(id);
+    if (
+      !online &&
+      !hasExplicitName &&
+      !nonOpaqueId &&
+      (!host || host === "127.0.0.1" || host === "localhost" || host === "::1")
+    ) {
+      continue;
+    }
+
+    const existing = merged.find(
+      (m) =>
+        m.id === id ||
+        (serverId && (m.id === serverId || m.serverId === serverId)) ||
+        (m.serverId && m.serverId === id) ||
+        (host &&
+          m.host === host &&
+          host !== "127.0.0.1" &&
+          host !== "localhost" &&
+          (m.name.toLowerCase() === name.toLowerCase() || !m.hasExplicitName || !hasExplicitName)),
+    );
+    if (existing) {
+      existing.online = existing.online || online;
+      if (!existing.os && os) existing.os = os;
+      if (!existing.host && host) existing.host = host;
+      if (!existing.hasExplicitName && hasExplicitName) {
+        existing.name = name;
+        existing.hasExplicitName = true;
+      } else if (looksLikeOpaqueComputerId(existing.name) && !looksLikeOpaqueComputerId(name)) {
+        existing.name = name;
+      }
+      for (const cap of capabilities) {
+        if (!existing.capabilities.includes(cap)) existing.capabilities.push(cap);
+      }
+      existing.privateNetwork = existing.privateNetwork || privateNetwork;
+      continue;
+    }
+
+    merged.push({
+      id,
+      ...(serverId ? { serverId } : {}),
+      name,
+      hasExplicitName,
+      online,
+      os,
+      host,
+      capabilities,
+      privateNetwork,
+      ...(source ? { source } : {}),
+    });
+  }
+
+  merged.sort((a, b) => {
+    if (a.online !== b.online) return a.online ? -1 : 1;
+    return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+  });
+
+  return [
+    localEntry,
+    ...merged.map((m) => ({
+      id: m.id,
+      ...(m.serverId ? { serverId: m.serverId } : {}),
+      name: m.name,
+      isLocal: false,
+      online: m.online,
+      reachable: m.online,
+      os: m.os,
+      host: m.host,
+      capabilities: m.capabilities,
+      privateNetwork: m.privateNetwork,
+      ...(m.source ? { source: m.source } : {}),
+    })),
+  ];
+}
+
 export function resolveProvidersForPlatform(
   rawProviders: string,
   includeMock: boolean,
-  targetOs = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux",
+  targetOs: string | null | undefined = localPlatformOs(),
 ): string[] {
+  const normalizedOs = normalizeTargetOs(targetOs) ?? "linux";
   const supported =
-    targetOs === "macos" || targetOs === "darwin"
+    normalizedOs === "macos"
       ? ["ios", "android", "wechat", "mock"]
-      : targetOs === "windows" || targetOs === "win32"
+      : normalizedOs === "windows"
         ? ["android", "wechat", "mock"]
         : ["android", "mock"];
   const tokens = rawProviders
@@ -259,24 +524,49 @@ export function resolveProvidersForPlatform(
 
 export function formatStartCommandPreview(
   settings: SimfarmSettings,
-  targetOs?: string,
+  targetOs?: string | null,
+  options?: { bindHost?: string; isLocal?: boolean },
 ): string {
+  const bindHost = options?.bindHost?.trim() || "127.0.0.1";
+  const isLocal = options?.isLocal ?? true;
+  const knownOs = normalizeTargetOs(targetOs) ?? (isLocal ? localPlatformOs() : null);
+  const base = settings.commandPath ? settings.commandPath : "npx simfarm";
+
+  if (!knownOs) {
+    const rawTokens = settings.providers
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    const previewProviders =
+      rawTokens.length === 0 || rawTokens.includes("auto") ? ["auto"] : rawTokens;
+    if (settings.includeMock && !previewProviders.includes("mock")) {
+      previewProviders.push("mock");
+    }
+    return `${base} --host ${bindHost} --port ${settings.port} --providers ${previewProviders.join(",")}`;
+  }
+
   const providers = resolveProvidersForPlatform(
     settings.providers,
     settings.includeMock,
-    targetOs,
+    knownOs,
   );
-  const base = settings.commandPath ? settings.commandPath : "npx simfarm";
   const maxFlag =
     providers.includes("android") && settings.androidMaxSize !== "1024"
       ? ` --android-max-size ${settings.androidMaxSize}`
       : "";
-  return `${base} --host 127.0.0.1 --port ${settings.port} --providers ${providers.join(",")}${maxFlag}`;
+  return `${base} --host ${bindHost} --port ${settings.port} --providers ${providers.join(",")}${maxFlag}`;
 }
 
 export function isLocalMachineId(machine: string | undefined): boolean {
   const m = (machine ?? "").trim().toLowerCase();
   return !m || m === "local" || m === "self";
+}
+
+export interface SshExecResult {
+  readonly ok: boolean;
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
 }
 
 export interface SimfarmRuntimeOptions {
@@ -285,6 +575,7 @@ export interface SimfarmRuntimeOptions {
   readonly bridgeUrl?: string;
   readonly bridgeToken?: string;
   readonly fetch?: typeof globalThis.fetch;
+  readonly sshExec?: (sshHost: string, remoteCommand: string, timeoutMs?: number) => Promise<SshExecResult>;
 }
 
 function isValidHealthPayload(raw: unknown): raw is SimfarmHealthSummary {
@@ -435,13 +726,171 @@ function buildSanitizedChildEnv(homeOverride?: string): NodeJS.ProcessEnv {
   }
   const home = homeOverride ?? homedir();
   const extraPaths = [
+    join(home, ".local", "share", "mise", "shims"),
+    join(home, ".volta", "bin"),
+    join(home, ".asdf", "shims"),
     join(home, ".bun", "bin"),
     join(home, ".local", "bin"),
     "/opt/homebrew/bin",
     "/usr/local/bin",
+    join(home, "Library", "Android", "sdk", "platform-tools"),
+    join(home, "Android", "Sdk", "platform-tools"),
   ];
   clean.PATH = [...extraPaths, clean.PATH ?? ""].filter(Boolean).join(":");
   return clean;
+}
+
+function posixQuote(raw: string): string {
+  return `'${raw.replace(/'/g, "'\"'\"'")}'`;
+}
+
+function buildSshDetachedStopScript(port: number): string {
+  return `CACHE_DIR="$HOME/.cache/muqun-simfarm"
+PIDFILE="$CACHE_DIR/simfarm-${port}.pid"
+if [ -f "$PIDFILE" ]; then
+  OLD_PID=$(tr -d '[:space:]' < "$PIDFILE" 2>/dev/null || true)
+  case "$OLD_PID" in ''|*[!0-9]*) OLD_PID="" ;; esac
+  if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+    OLD_CMD=$(ps -p "$OLD_PID" -o command= 2>/dev/null || ps -p "$OLD_PID" -o args= 2>/dev/null || true)
+    case "$OLD_CMD" in
+      *simfarm*|*main.ts*|*main.js*|*node*|*bun*)
+        kill -TERM -"$OLD_PID" 2>/dev/null || kill -TERM "$OLD_PID" 2>/dev/null || true
+        i=0
+        while [ "$i" -lt 15 ] && kill -0 "$OLD_PID" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
+        if kill -0 "$OLD_PID" 2>/dev/null; then
+          kill -KILL -"$OLD_PID" 2>/dev/null || kill -KILL "$OLD_PID" 2>/dev/null || true
+        fi
+        ;;
+    esac
+  fi
+  rm -f "$PIDFILE"
+fi`;
+}
+
+function buildSshDetachedStartScript(
+  settings: SimfarmSettings,
+  targetOs: SimfarmTargetOs,
+): string {
+  const providers = resolveProvidersForPlatform(
+    settings.providers,
+    settings.includeMock,
+    targetOs,
+  );
+  let flagArgs = `--host '127.0.0.1' --port ${settings.port} --providers ${posixQuote(providers.join(","))}`;
+  if (providers.includes("android") && settings.androidMaxSize !== "1024") {
+    flagArgs += ` --android-max-size ${settings.androidMaxSize}`;
+  }
+  const stopOld = buildSshDetachedStopScript(settings.port);
+  const customTrim = settings.commandPath.trim();
+  const resolveCmd = customTrim
+    ? `CUSTOM_PATH=${customTrim.startsWith("~/") ? `"$HOME"/${posixQuote(customTrim.slice(2))}` : posixQuote(customTrim)}
+if [ -d "$CUSTOM_PATH" ]; then
+  if [ -f "$CUSTOM_PATH/src/main.ts" ] && command -v node >/dev/null 2>&1; then
+    LAUNCH_CWD="$CUSTOM_PATH"; CMD_BIN=$(command -v node); set -- src/main.ts ${flagArgs}
+  elif [ -f "$CUSTOM_PATH/dist/main.js" ] && command -v node >/dev/null 2>&1; then
+    LAUNCH_CWD="$CUSTOM_PATH"; CMD_BIN=$(command -v node); set -- dist/main.js ${flagArgs}
+  else
+    echo "Custom Simfarm directory lacks src/main.ts or dist/main.js" >&2; exit 2
+  fi
+else
+  CMD_BIN="$CUSTOM_PATH"; set -- ${flagArgs}
+fi`
+    : `if command -v simfarm >/dev/null 2>&1; then
+  CMD_BIN=$(command -v simfarm); set -- ${flagArgs}
+elif [ -f "$HOME/Work/simfarm/src/main.ts" ] && command -v node >/dev/null 2>&1; then
+  LAUNCH_CWD="$HOME/Work/simfarm"; CMD_BIN=$(command -v node); set -- src/main.ts ${flagArgs}
+elif [ -f "$HOME/simfarm/src/main.ts" ] && command -v node >/dev/null 2>&1; then
+  LAUNCH_CWD="$HOME/simfarm"; CMD_BIN=$(command -v node); set -- src/main.ts ${flagArgs}
+elif command -v bunx >/dev/null 2>&1; then
+  CMD_BIN=$(command -v bunx); set -- simfarm ${flagArgs}
+elif command -v npx >/dev/null 2>&1; then
+  CMD_BIN=$(command -v npx); set -- --yes simfarm ${flagArgs}
+else
+  echo "Simfarm requires simfarm, Node.js (npx), or Bun (bunx)." >&2; exit 127
+fi`;
+
+  return `export PATH="$HOME/.local/share/mise/shims:$HOME/.volta/bin:$HOME/.asdf/shims:$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$HOME/Library/Android/sdk/platform-tools:$HOME/Android/Sdk/platform-tools:$PATH"
+if ! command -v node >/dev/null 2>&1 && [ -d "$HOME/.nvm/versions/node" ]; then
+  NVM_BIN=$(ls -1d "$HOME/.nvm/versions/node"/*/bin 2>/dev/null | tail -n 1)
+  [ -n "$NVM_BIN" ] && export PATH="$NVM_BIN:$PATH"
+fi
+CACHE_DIR="$HOME/.cache/muqun-simfarm"
+mkdir -p "$CACHE_DIR"
+PIDFILE="$CACHE_DIR/simfarm-${settings.port}.pid"
+LOGFILE="$CACHE_DIR/simfarm-${settings.port}.log"
+if command -v curl >/dev/null 2>&1 && curl -fsS --max-time 2 'http://127.0.0.1:${settings.port}/healthz' 2>/dev/null | grep -q '"booted"'; then
+  echo "MGSIMFARM_ALREADY_RUNNING"
+  exit 0
+fi
+${stopOld}
+: > "$LOGFILE"
+LAUNCH_CWD="$HOME"
+${resolveCmd}
+SPAWNER=""
+if command -v node >/dev/null 2>&1; then SPAWNER=$(command -v node);
+elif command -v bun >/dev/null 2>&1; then SPAWNER=$(command -v bun); fi
+if [ -n "$SPAWNER" ]; then
+  "$SPAWNER" -e 'const fs=require("node:fs"),{spawn}=require("node:child_process"),[pf,lf,cwd,bin,...args]=process.argv.slice(1),out=fs.openSync(lf,"a"),c=spawn(bin,args,{cwd,detached:true,stdio:["ignore",out,out]});c.unref();fs.writeFileSync(pf,String(c.pid)+"\\n");' "$PIDFILE" "$LOGFILE" "$LAUNCH_CWD" "$CMD_BIN" "$@"
+else
+  ( cd "$LAUNCH_CWD" && trap "" HUP && nohup "$CMD_BIN" "$@" </dev/null >>"$LOGFILE" 2>&1 & echo $! >"$PIDFILE" )
+fi
+exit 0`;
+}
+
+async function runBatchSshCommand(
+  rawSshHost: string,
+  remoteCommand: string,
+  timeoutMs = 3500,
+): Promise<SshExecResult> {
+  const sshHost = validateSshHost(rawSshHost);
+  if (!sshHost) {
+    return { ok: false, exitCode: -1, stdout: "", stderr: "empty sshHost" };
+  }
+  return new Promise<SshExecResult>((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const child = spawn(
+      "ssh",
+      [
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=3",
+        "--",
+        sshHost,
+        remoteCommand,
+      ],
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    const finish = (res: SshExecResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(res);
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+      finish({ ok: false, exitCode: -1, stdout, stderr: "ssh timed out" });
+    }, timeoutMs);
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout = (stdout + chunk.toString("utf8")).slice(-4096);
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr = (stderr + chunk.toString("utf8")).slice(-4096);
+    });
+    child.once("error", (err) => {
+      finish({ ok: false, exitCode: -1, stdout, stderr: err.message });
+    });
+    child.once("close", (code) => {
+      const exitCode = code ?? -1;
+      finish({ ok: exitCode === 0, exitCode, stdout, stderr });
+    });
+  });
 }
 
 async function resolveLocalSimfarmSpawn(
@@ -503,12 +952,25 @@ export interface UpstreamConnectionSpec {
   readonly cleanup?: () => void;
 }
 
+interface Tier3UpstreamRecord {
+  readonly httpOrigin: string;
+  readonly wsUrl: string;
+  readonly bindHost: string;
+  readonly port: number;
+  readonly os?: SimfarmTargetOs;
+}
+
 export class SimfarmController {
   private readonly store;
   private readonly obsStore;
   private readonly localPidStore;
   private readonly opts: SimfarmRuntimeOptions;
   private activeSshTunnel: ManagedSshTunnel | null = null;
+  private readonly sshProbeCache = new Map<
+    string,
+    { ok: boolean; os: SimfarmTargetOs | null; checkedAtMs: number }
+  >();
+  private readonly tier3Upstreams = new Map<string, Tier3UpstreamRecord>();
 
   constructor(opts: SimfarmRuntimeOptions = {}) {
     this.opts = opts;
@@ -591,69 +1053,164 @@ export class SimfarmController {
   }
 
   async listComputers(): Promise<PairedComputerInfo[]> {
-    const localDefault: PairedComputerInfo = {
-      id: "local",
-      name: "This Computer",
-      isLocal: true,
-      reachable: true,
-      os:
-        process.platform === "darwin"
-          ? "macos"
-          : process.platform === "win32"
-            ? "windows"
-            : "linux",
-    };
+    const localDefault = normalizeComputerList([])[0]!;
     const cred = this.bridgeCredentials();
     if (!cred) return [localDefault];
 
     try {
-      const res = await this.bridgeJson<{ computers?: PairedComputerInfo[] }>(
+      const res = await this.bridgeJson<{ computers?: unknown[] }>(
         "/api/simfarm/computers",
       );
       if (Array.isArray(res.computers) && res.computers.length > 0) {
-        return res.computers;
+        return normalizeComputerList(res.computers);
       }
     } catch {
-      // Fallback to /api/peers on older Desktop builds
       try {
-        const raw = await this.bridgeJson<{ peers?: Array<Record<string, unknown>> }>("/api/peers");
-        const out: PairedComputerInfo[] = [localDefault];
-        for (const p of raw.peers ?? []) {
-          const id =
-            typeof p.server_id === "string"
-              ? p.server_id
-              : typeof p.peer_id === "string"
-                ? p.peer_id
-                : "";
-          const name = typeof p.name === "string" && p.name ? p.name : id;
-          if (id) {
-            out.push({
-              id,
-              name,
-              isLocal: false,
-              reachable: p.reachable === true,
-              source: "gateway",
-            });
-          }
+        const raw = await this.bridgeJson<{ peers?: unknown[] }>("/api/peers");
+        if (Array.isArray(raw.peers)) {
+          return normalizeComputerList(raw.peers);
         }
-        return out;
       } catch {}
     }
     return [localDefault];
   }
 
-  private async ensureSshTunnel(settings: SimfarmSettings): Promise<ManagedSshTunnel> {
+  private async ensureSshTunnelForHost(
+    sshHost: string,
+    remotePort: number,
+  ): Promise<ManagedSshTunnel> {
     if (
       this.activeSshTunnel &&
-      this.activeSshTunnel.sshHost === settings.sshHost &&
-      this.activeSshTunnel.remotePort === settings.port
+      this.activeSshTunnel.sshHost === sshHost &&
+      this.activeSshTunnel.remotePort === remotePort
     ) {
       const alive = await waitForLoopbackTcp(this.activeSshTunnel.localPort, 500);
       if (alive) return this.activeSshTunnel;
       this.closeTunnel();
     }
-    this.activeSshTunnel = await openManagedSshTunnel(settings.sshHost, settings.port);
+    this.closeTunnel();
+    this.activeSshTunnel = await openManagedSshTunnel(sshHost, remotePort);
     return this.activeSshTunnel;
+  }
+
+  private resolveAutoSshCandidate(
+    settings: SimfarmSettings,
+    comp: PairedComputerInfo,
+  ): string | null {
+    if (comp.isLocal) return null;
+    if (settings.sshHost.trim()) {
+      try {
+        return validateSshHost(settings.sshHost);
+      } catch {
+        return null;
+      }
+    }
+    const host = comp.host?.trim() ?? "";
+    if (!host || host === "127.0.0.1" || host === "::1" || host.toLowerCase() === "localhost") {
+      return null;
+    }
+    try {
+      return validateSshHost(host);
+    } catch {
+      return null;
+    }
+  }
+
+  private async execSsh(
+    sshHost: string,
+    remoteCommand: string,
+    timeoutMs = 3500,
+  ): Promise<SshExecResult> {
+    if (this.opts.sshExec) {
+      return this.opts.sshExec(sshHost, remoteCommand, timeoutMs);
+    }
+    return runBatchSshCommand(sshHost, remoteCommand, timeoutMs);
+  }
+
+  private async probeTier2Ssh(
+    sshHost: string,
+  ): Promise<{ ok: boolean; os: SimfarmTargetOs | null }> {
+    const cached = this.sshProbeCache.get(sshHost);
+    if (cached && Date.now() - cached.checkedAtMs < 60_000) {
+      return { ok: cached.ok, os: cached.os };
+    }
+    const res = await this.execSsh(sshHost, "uname -s", 3500);
+    const os = res.ok ? normalizeTargetOs(res.stdout) : null;
+    const entry = { ok: res.ok, os, checkedAtMs: Date.now() };
+    this.sshProbeCache.set(sshHost, entry);
+    return { ok: entry.ok, os: entry.os };
+  }
+
+  private recordTier3Upstream(
+    compId: string,
+    port: number,
+    payload: Record<string, unknown>,
+  ): Tier3UpstreamRecord | null {
+    const rawHttp = typeof payload.upstream_http === "string" ? payload.upstream_http.trim() : "";
+    const rawWs = typeof payload.upstream_ws === "string" ? payload.upstream_ws.trim() : "";
+    const bindHost = typeof payload.bind_host === "string" ? payload.bind_host.trim() : "";
+    if (!rawHttp || !rawWs || !bindHost) return null;
+    try {
+      const parsedHttp = new URL(rawHttp);
+      const parsedWs = new URL(rawWs);
+      const httpHost = parsedHttp.hostname.replace(/^\[|\]$/g, "");
+      const wsHost = parsedWs.hostname.replace(/^\[|\]$/g, "");
+      if (
+        parsedHttp.protocol !== "http:" ||
+        parsedWs.protocol !== "ws:" ||
+        !isPrivateOrTailscaleIpLiteral(httpHost) ||
+        !isPrivateOrTailscaleIpLiteral(wsHost)
+      ) {
+        return null;
+      }
+      const os = normalizeTargetOs(payload.os) ?? undefined;
+      const rec: Tier3UpstreamRecord = {
+        httpOrigin: parsedHttp.origin,
+        wsUrl: parsedWs.href,
+        bindHost,
+        port,
+        ...(os ? { os } : {}),
+      };
+      this.tier3Upstreams.set(compId, rec);
+      return rec;
+    } catch {
+      return null;
+    }
+  }
+
+  private selectTargetComputer(
+    computers: readonly PairedComputerInfo[],
+    savedMachine: string,
+    overrideMachine?: string,
+  ): PairedComputerInfo {
+    const localComp = computers.find((c) => c.isLocal) ?? computers[0]!;
+    const wanted = (overrideMachine ?? savedMachine).trim();
+    if (isLocalMachineId(wanted)) {
+      return localComp;
+    }
+    const matched = computers.find(
+      (c) =>
+        c.id === wanted ||
+        c.serverId === wanted ||
+        c.name.toLowerCase() === wanted.toLowerCase(),
+    );
+    // Smart default on initial load (`overrideMachine === undefined`):
+    // never strand the user on a missing or offline UUID; fall back to `This Computer`.
+    if (overrideMachine === undefined) {
+      if (!matched || !matched.online) {
+        return localComp;
+      }
+      return matched;
+    }
+    return (
+      matched ?? {
+        id: wanted,
+        name: looksLikeOpaqueComputerId(wanted) ? "Offline Paired Computer" : wanted,
+        isLocal: false,
+        online: false,
+        reachable: false,
+      }
+    );
   }
 
   async inspectState(
@@ -661,23 +1218,30 @@ export class SimfarmController {
     localViewerUrl = "",
   ): Promise<SimfarmHostState> {
     const settings = await this.getSettings();
-    const effectiveMachine = overrideMachine ?? settings.machine;
     const computers = await this.listComputers();
-    const selectedComputer: PairedComputerInfo =
-      computers.find(
-        (c) =>
-          c.id === effectiveMachine ||
-          c.name.toLowerCase() === effectiveMachine.toLowerCase() ||
-          (isLocalMachineId(effectiveMachine) && c.isLocal),
-      ) ??
-      (isLocalMachineId(effectiveMachine)
-        ? computers[0]!
-        : {
-            id: effectiveMachine,
-            name: effectiveMachine,
-            isLocal: false,
-            reachable: false,
-          });
+    const selectedComputer = this.selectTargetComputer(
+      computers,
+      settings.machine,
+      overrideMachine,
+    );
+    const knownCompOs = normalizeTargetOs(selectedComputer.os);
+
+    if (!selectedComputer.isLocal && !selectedComputer.online && settings.connectionMode === "gateway") {
+      return {
+        settings,
+        computers,
+        selectedComputer,
+        running: false,
+        ...(knownCompOs ? { os: knownCompOs } : {}),
+        health: null,
+        canStart: false,
+        message: `${selectedComputer.name} is currently offline.`,
+        startCommandPreview: formatStartCommandPreview(settings, knownCompOs, {
+          isLocal: false,
+        }),
+        localViewerUrl,
+      };
+    }
 
     if (settings.connectionMode === "direct" && settings.directUrl) {
       const health = await probeDirectHttpHealth(settings.directUrl, this.fetchImpl);
@@ -686,15 +1250,23 @@ export class SimfarmController {
         computers,
         selectedComputer,
         running: health !== null,
+        ...(knownCompOs ? { os: knownCompOs } : {}),
         health,
-        startCommandPreview: formatStartCommandPreview(settings, selectedComputer.os),
+        transportTier: "direct",
+        canStart: selectedComputer.isLocal,
+        startCommandPreview: formatStartCommandPreview(settings, knownCompOs, {
+          isLocal: selectedComputer.isLocal,
+        }),
         localViewerUrl,
       };
     }
 
     if (settings.connectionMode === "ssh" && settings.sshHost) {
+      const sshHost = settings.sshHost;
+      const sshProbe = await this.probeTier2Ssh(sshHost).catch(() => ({ ok: false, os: null }));
+      const effectiveOs = sshProbe.os ?? knownCompOs;
       try {
-        const tunnel = await this.ensureSshTunnel(settings);
+        const tunnel = await this.ensureSshTunnelForHost(sshHost, settings.port);
         const health = await probeDirectHttpHealth(
           `http://127.0.0.1:${tunnel.localPort}`,
           this.fetchImpl,
@@ -704,8 +1276,15 @@ export class SimfarmController {
           computers,
           selectedComputer,
           running: health !== null,
+          ...(effectiveOs ? { os: effectiveOs } : {}),
           health,
-          startCommandPreview: formatStartCommandPreview(settings, selectedComputer.os),
+          transportTier: "ssh",
+          bindHost: "127.0.0.1",
+          canStart: true,
+          startCommandPreview: formatStartCommandPreview(settings, effectiveOs, {
+            bindHost: "127.0.0.1",
+            isLocal: selectedComputer.isLocal,
+          }),
           localViewerUrl,
         };
       } catch (err) {
@@ -714,11 +1293,59 @@ export class SimfarmController {
           computers,
           selectedComputer,
           running: false,
+          ...(effectiveOs ? { os: effectiveOs } : {}),
           health: null,
+          transportTier: "ssh",
+          canStart: sshProbe.ok,
           message: err instanceof Error ? err.message : String(err),
-          startCommandPreview: formatStartCommandPreview(settings, selectedComputer.os),
+          startCommandPreview: formatStartCommandPreview(settings, effectiveOs, {
+            bindHost: "127.0.0.1",
+            isLocal: selectedComputer.isLocal,
+          }),
           localViewerUrl,
         };
+      }
+    }
+
+    // Tier 2 automatic SSH loopback tunnel when remote peer lacks `simfarm_loopback_v1`
+    // and non-interactive BatchMode SSH to configured `sshHost` or `<peer_ip>` succeeds.
+    const hasNativeLoopback =
+      selectedComputer.isLocal ||
+      (selectedComputer.capabilities?.includes("simfarm_loopback_v1") ?? false);
+    if (!hasNativeLoopback && settings.connectionMode === "gateway") {
+      const sshCandidate = this.resolveAutoSshCandidate(settings, selectedComputer);
+      if (sshCandidate) {
+        const sshProbe = await this.probeTier2Ssh(sshCandidate);
+        if (sshProbe.ok) {
+          const effectiveOs = sshProbe.os ?? knownCompOs ?? "macos";
+          let health: SimfarmHealthSummary | null = null;
+          try {
+            const tunnel = await this.ensureSshTunnelForHost(sshCandidate, settings.port);
+            health = await probeDirectHttpHealth(
+              `http://127.0.0.1:${tunnel.localPort}`,
+              this.fetchImpl,
+            );
+          } catch {
+            health = null;
+          }
+          return {
+            settings,
+            computers,
+            selectedComputer,
+            running: health !== null,
+            os: effectiveOs,
+            supportedProviders: resolveProvidersForPlatform("auto", true, effectiveOs),
+            health,
+            transportTier: "ssh",
+            bindHost: "127.0.0.1",
+            canStart: true,
+            startCommandPreview: formatStartCommandPreview(settings, effectiveOs, {
+              bindHost: "127.0.0.1",
+              isLocal: false,
+            }),
+            localViewerUrl,
+          };
+        }
       }
     }
 
@@ -728,15 +1355,22 @@ export class SimfarmController {
         `http://127.0.0.1:${settings.port}`,
         this.fetchImpl,
       );
+      const localOs = localPlatformOs();
       return {
         settings,
         computers,
         selectedComputer,
         running: health !== null,
-        os: selectedComputer.os,
-        supportedProviders: resolveProvidersForPlatform("auto", true, selectedComputer.os),
+        os: localOs,
+        supportedProviders: resolveProvidersForPlatform("auto", true, localOs),
         health,
-        startCommandPreview: formatStartCommandPreview(settings, selectedComputer.os),
+        transportTier: "local",
+        bindHost: "127.0.0.1",
+        canStart: true,
+        startCommandPreview: formatStartCommandPreview(settings, localOs, {
+          bindHost: "127.0.0.1",
+          isLocal: true,
+        }),
         localViewerUrl,
       };
     }
@@ -748,8 +1382,23 @@ export class SimfarmController {
       const status = await this.bridgeJson<Record<string, unknown>>(
         `/api/simfarm/${settings.port}/status${qs}`,
       );
-      const os = typeof status.os === "string" ? status.os : selectedComputer.os;
+      const os = normalizeTargetOs(status.os) ?? knownCompOs;
       const health = isValidHealthPayload(status.health) ? status.health : null;
+      const tier3 = !selectedComputer.isLocal
+        ? this.recordTier3Upstream(selectedComputer.id, settings.port, status)
+        : null;
+      const rawTier = typeof status.transport_tier === "string" ? status.transport_tier : "";
+      const transportTier: SimfarmTransportTier = selectedComputer.isLocal
+        ? "local"
+        : rawTier === "peer_exec_lan" || tier3 !== null
+          ? "peer_exec_lan"
+          : "gateway_e2ee";
+      const bindHost =
+        tier3?.bindHost ??
+        (typeof status.bind_host === "string" && status.bind_host
+          ? status.bind_host
+          : "127.0.0.1");
+      const upgradeRequired = status.upgrade_required === true;
       const managedTask =
         status.managed_task && typeof status.managed_task === "object"
           ? (status.managed_task as Record<string, unknown>)
@@ -762,14 +1411,22 @@ export class SimfarmController {
         ...(os ? { os } : {}),
         ...(Array.isArray(status.supported_providers)
           ? { supportedProviders: status.supported_providers as string[] }
-          : {}),
+          : os
+            ? { supportedProviders: resolveProvidersForPlatform("auto", true, os) }
+            : {}),
         health,
-        ...(status.upgrade_required === true ? { upgradeRequired: true } : {}),
+        transportTier,
+        bindHost,
+        canStart: !upgradeRequired,
+        ...(upgradeRequired ? { upgradeRequired: true } : {}),
         ...(typeof status.message === "string" ? { message: status.message } : {}),
         ...(typeof managedTask?.stdout_tail === "string"
           ? { stdoutTail: managedTask.stdout_tail }
           : {}),
-        startCommandPreview: formatStartCommandPreview(settings, os),
+        startCommandPreview: formatStartCommandPreview(settings, os, {
+          bindHost,
+          isLocal: selectedComputer.isLocal,
+        }),
         localViewerUrl,
       };
     } catch (err) {
@@ -778,15 +1435,22 @@ export class SimfarmController {
           `http://127.0.0.1:${settings.port}`,
           this.fetchImpl,
         );
+        const localOs = localPlatformOs();
         if (health) {
           return {
             settings,
             computers,
             selectedComputer,
             running: true,
-            os: selectedComputer.os,
+            os: localOs,
             health,
-            startCommandPreview: formatStartCommandPreview(settings, selectedComputer.os),
+            transportTier: "local",
+            bindHost: "127.0.0.1",
+            canStart: true,
+            startCommandPreview: formatStartCommandPreview(settings, localOs, {
+              bindHost: "127.0.0.1",
+              isLocal: true,
+            }),
             localViewerUrl,
           };
         }
@@ -796,9 +1460,13 @@ export class SimfarmController {
         computers,
         selectedComputer,
         running: false,
+        ...(knownCompOs ? { os: knownCompOs } : {}),
         health: null,
+        canStart: selectedComputer.isLocal || selectedComputer.online,
         message: err instanceof Error ? err.message : String(err),
-        startCommandPreview: formatStartCommandPreview(settings, selectedComputer.os),
+        startCommandPreview: formatStartCommandPreview(settings, knownCompOs, {
+          isLocal: selectedComputer.isLocal,
+        }),
         localViewerUrl,
       };
     }
@@ -817,7 +1485,53 @@ export class SimfarmController {
         ...(options.includeMock !== undefined ? { includeMock: options.includeMock } : {}),
       });
     }
-    const targetMachine = options?.machine ?? settings.machine;
+    const computers = await this.listComputers();
+    const selectedComputer = this.selectTargetComputer(
+      computers,
+      settings.machine,
+      options?.machine,
+    );
+    const targetMachine = selectedComputer.isLocal ? "local" : selectedComputer.id;
+
+    // Explicit SSH mode OR automatic Tier 2 SSH fallback when remote Gateway lacks `simfarm_loopback_v1`
+    const hasNativeLoopback =
+      selectedComputer.isLocal ||
+      (selectedComputer.capabilities?.includes("simfarm_loopback_v1") ?? false);
+    const explicitSsh = settings.connectionMode === "ssh" && Boolean(settings.sshHost.trim());
+    const autoSshHost =
+      !selectedComputer.isLocal && !hasNativeLoopback && settings.connectionMode === "gateway"
+        ? this.resolveAutoSshCandidate(settings, selectedComputer)
+        : null;
+    const activeSshHost = explicitSsh ? settings.sshHost.trim() : autoSshHost;
+
+    if (activeSshHost) {
+      const sshProbe = await this.probeTier2Ssh(activeSshHost);
+      if (sshProbe.ok || explicitSsh) {
+        const targetOs =
+          sshProbe.os ?? normalizeTargetOs(selectedComputer.os) ?? "macos";
+        const startScript = buildSshDetachedStartScript(settings, targetOs);
+        const execRes = await this.execSsh(activeSshHost, startScript, 15_000);
+        if (!execRes.ok && explicitSsh) {
+          throw new Error(
+            `SSH Simfarm launch failed on ${activeSshHost}: ${execRes.stderr.trim() || execRes.stdout.trim() || `exit ${execRes.exitCode}`}`,
+          );
+        }
+        if (execRes.ok) {
+          const tunnel = await this.ensureSshTunnelForHost(activeSshHost, settings.port);
+          const deadline = Date.now() + 12_000;
+          while (Date.now() < deadline) {
+            const h = await probeDirectHttpHealth(
+              `http://127.0.0.1:${tunnel.localPort}`,
+              this.fetchImpl,
+              1200,
+            );
+            if (h) break;
+            await new Promise((r) => setTimeout(r, 250));
+          }
+          return this.inspectState(targetMachine, options?.localViewerUrl ?? "");
+        }
+      }
+    }
 
     if (this.bridgeCredentials() && settings.connectionMode === "gateway") {
       const providerTokens =
@@ -827,22 +1541,28 @@ export class SimfarmController {
               .split(",")
               .map((s) => s.trim())
               .filter(Boolean);
-      await this.bridgeJson(`/api/simfarm/${settings.port}/start`, {
-        method: "POST",
-        body: JSON.stringify({
-          ...(isLocalMachineId(targetMachine) ? {} : { machine: targetMachine }),
-          providers: providerTokens,
-          no_mock: !settings.includeMock,
-          android_max_size: Number(settings.androidMaxSize),
-          ...(settings.commandPath ? { command_path: settings.commandPath } : {}),
-        }),
-      });
+      const startRes = await this.bridgeJson<Record<string, unknown>>(
+        `/api/simfarm/${settings.port}/start`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            ...(isLocalMachineId(targetMachine) ? {} : { machine: targetMachine }),
+            providers: providerTokens,
+            no_mock: !settings.includeMock,
+            android_max_size: Number(settings.androidMaxSize),
+            ...(settings.commandPath ? { command_path: settings.commandPath } : {}),
+          }),
+        },
+      );
+      if (!selectedComputer.isLocal) {
+        this.recordTier3Upstream(selectedComputer.id, settings.port, startRes);
+      }
       return this.inspectState(targetMachine, options?.localViewerUrl ?? "");
     }
 
     if (!isLocalMachineId(targetMachine)) {
       throw new Error(
-        `Cannot start Simfarm remotely on "${targetMachine}" without Muqun Gateway bridge.`,
+        `Cannot start Simfarm remotely on "${targetMachine}" without Muqun Gateway bridge or SSH.`,
       );
     }
 
@@ -873,7 +1593,7 @@ export class SimfarmController {
         .catch(() => {});
     }
 
-    const deadline = Date.now() + 12_000;
+    const deadline = Date.now() + 14_000;
     while (Date.now() < deadline) {
       const health = await probeDirectHttpHealth(
         `http://127.0.0.1:${settings.port}`,
@@ -891,7 +1611,32 @@ export class SimfarmController {
     localViewerUrl?: string;
   }): Promise<SimfarmHostState> {
     const settings = await this.getSettings();
-    const targetMachine = options?.machine ?? settings.machine;
+    const computers = await this.listComputers();
+    const selectedComputer = this.selectTargetComputer(
+      computers,
+      settings.machine,
+      options?.machine,
+    );
+    const targetMachine = selectedComputer.isLocal ? "local" : selectedComputer.id;
+
+    const hasNativeLoopback =
+      selectedComputer.isLocal ||
+      (selectedComputer.capabilities?.includes("simfarm_loopback_v1") ?? false);
+    const explicitSsh = settings.connectionMode === "ssh" && Boolean(settings.sshHost.trim());
+    const autoSshHost =
+      !selectedComputer.isLocal && !hasNativeLoopback && settings.connectionMode === "gateway"
+        ? this.resolveAutoSshCandidate(settings, selectedComputer)
+        : null;
+    const activeSshHost = explicitSsh ? settings.sshHost.trim() : autoSshHost;
+
+    if (activeSshHost) {
+      const sshProbe = await this.probeTier2Ssh(activeSshHost);
+      if (sshProbe.ok) {
+        await this.execSsh(activeSshHost, buildSshDetachedStopScript(settings.port), 8000).catch(
+          () => {},
+        );
+      }
+    }
 
     if (this.bridgeCredentials() && settings.connectionMode === "gateway") {
       await this.bridgeJson(`/api/simfarm/${settings.port}/stop`, {
@@ -899,17 +1644,46 @@ export class SimfarmController {
         body: JSON.stringify(
           isLocalMachineId(targetMachine) ? {} : { machine: targetMachine },
         ),
-      });
+      }).catch(() => {});
     } else if (isLocalMachineId(targetMachine)) {
       const rec = await this.localPidStore.read().catch(() => null);
       if (rec && rec.pid > 0 && rec.port === settings.port) {
         try {
-          process.kill(rec.pid, "SIGTERM");
-        } catch {}
+          process.kill(-rec.pid, "SIGTERM");
+        } catch {
+          try {
+            process.kill(rec.pid, "SIGTERM");
+          } catch {}
+        }
+        const deadline = Date.now() + 3500;
+        while (Date.now() < deadline) {
+          const alive = await probeDirectHttpHealth(
+            `http://127.0.0.1:${settings.port}`,
+            this.fetchImpl,
+            600,
+          );
+          if (!alive) break;
+          await new Promise((r) => setTimeout(r, 150));
+        }
+        const stillUp = await probeDirectHttpHealth(
+          `http://127.0.0.1:${settings.port}`,
+          this.fetchImpl,
+          500,
+        );
+        if (stillUp) {
+          try {
+            process.kill(-rec.pid, "SIGKILL");
+          } catch {
+            try {
+              process.kill(rec.pid, "SIGKILL");
+            } catch {}
+          }
+        }
         await this.localPidStore.write(null).catch(() => {});
       }
     }
 
+    this.tier3Upstreams.delete(selectedComputer.id);
     this.closeTunnel();
     return this.inspectState(targetMachine, options?.localViewerUrl ?? "");
   }
@@ -930,7 +1704,7 @@ export class SimfarmController {
 
     let state = await this.inspectState(targetMachine);
     if (!state.running && shouldAutoStart) {
-      state = await this.startDaemon({ machine: targetMachine });
+      state = await this.startDaemon({ machine: state.selectedComputer.id });
     }
     if (!state.running) {
       throw new Error(
@@ -946,15 +1720,23 @@ export class SimfarmController {
       return data.devices ?? [];
     }
 
-    if (settings.connectionMode === "ssh" && settings.sshHost) {
-      const tunnel = await this.ensureSshTunnel(settings);
+    if (
+      (settings.connectionMode === "ssh" && settings.sshHost) ||
+      (state.transportTier === "ssh" && this.activeSshTunnel)
+    ) {
+      const sshHost =
+        settings.sshHost.trim() ||
+        this.activeSshTunnel?.sshHost ||
+        this.resolveAutoSshCandidate(settings, state.selectedComputer) ||
+        "";
+      const tunnel = await this.ensureSshTunnelForHost(sshHost, settings.port);
       const qs = options?.bootedOnly ? "?booted=1" : "";
       const resp = await this.fetchImpl(`http://127.0.0.1:${tunnel.localPort}/devices${qs}`);
       const data = (await resp.json()) as { devices?: SimfarmDevice[] };
       return data.devices ?? [];
     }
 
-    if (isLocalMachineId(targetMachine)) {
+    if (state.selectedComputer.isLocal) {
       const directHealth = await probeDirectHttpHealth(
         `http://127.0.0.1:${settings.port}`,
         this.fetchImpl,
@@ -967,9 +1749,21 @@ export class SimfarmController {
       }
     }
 
+    const tier3 = this.tier3Upstreams.get(state.selectedComputer.id);
+    if (tier3 && tier3.port === settings.port) {
+      try {
+        const qs = options?.bootedOnly ? "?booted=1" : "";
+        const resp = await this.fetchImpl(`${tier3.httpOrigin}/devices${qs}`);
+        if (resp.ok) {
+          const data = (await resp.json()) as { devices?: SimfarmDevice[] };
+          return data.devices ?? [];
+        }
+      } catch {}
+    }
+
     const params = new URLSearchParams();
     if (options?.bootedOnly) params.set("booted", "1");
-    if (!isLocalMachineId(targetMachine)) params.set("machine", targetMachine);
+    if (!state.selectedComputer.isLocal) params.set("machine", state.selectedComputer.id);
     const suffix = params.toString();
     const data = await this.bridgeJson<{ devices?: SimfarmDevice[] }>(
       `/api/simfarm/${settings.port}/devices${suffix ? `?${suffix}` : ""}`,
@@ -979,7 +1773,12 @@ export class SimfarmController {
 
   async resolveUpstreamWebSocket(overrideMachine?: string): Promise<UpstreamConnectionSpec> {
     const settings = await this.getSettings();
-    const machine = overrideMachine ?? settings.machine;
+    const computers = await this.listComputers();
+    const selectedComputer = this.selectTargetComputer(
+      computers,
+      settings.machine,
+      overrideMachine,
+    );
 
     if (settings.connectionMode === "direct" && settings.directUrl) {
       const valid = validateDirectUrl(settings.directUrl);
@@ -988,14 +1787,14 @@ export class SimfarmController {
     }
 
     if (settings.connectionMode === "ssh" && settings.sshHost) {
-      const tunnel = await this.ensureSshTunnel(settings);
+      const tunnel = await this.ensureSshTunnelForHost(settings.sshHost, settings.port);
       return {
         wsUrl: `ws://127.0.0.1:${tunnel.localPort}/v1`,
         headers: {},
       };
     }
 
-    if (isLocalMachineId(machine)) {
+    if (selectedComputer.isLocal) {
       const direct = await probeDirectHttpHealth(
         `http://127.0.0.1:${settings.port}`,
         this.fetchImpl,
@@ -1006,18 +1805,45 @@ export class SimfarmController {
           headers: {},
         };
       }
+    } else {
+      const hasNativeLoopback =
+        selectedComputer.capabilities?.includes("simfarm_loopback_v1") ?? false;
+      if (!hasNativeLoopback && settings.connectionMode === "gateway") {
+        const autoSsh = this.resolveAutoSshCandidate(settings, selectedComputer);
+        if (autoSsh) {
+          const sshProbe = await this.probeTier2Ssh(autoSsh);
+          if (sshProbe.ok) {
+            const tunnel = await this.ensureSshTunnelForHost(autoSsh, settings.port);
+            return {
+              wsUrl: `ws://127.0.0.1:${tunnel.localPort}/v1`,
+              headers: {},
+            };
+          }
+        }
+        let tier3 = this.tier3Upstreams.get(selectedComputer.id);
+        if (!tier3 || tier3.port !== settings.port) {
+          await this.inspectState(selectedComputer.id).catch(() => {});
+          tier3 = this.tier3Upstreams.get(selectedComputer.id);
+        }
+        if (tier3 && tier3.port === settings.port) {
+          return {
+            wsUrl: tier3.wsUrl,
+            headers: {},
+          };
+        }
+      }
     }
 
     const cred = this.bridgeCredentials();
     if (!cred) {
       throw new Error(
-        `Cannot open Simfarm WebSocket for "${machine}": local Simfarm is offline and Muqun Gateway bridge is unavailable.`,
+        `Cannot open Simfarm WebSocket for "${selectedComputer.name}": local Simfarm is offline and Muqun Gateway bridge is unavailable.`,
       );
     }
     const wsBase = cred.baseUrl.replace(/^https:/, "wss:").replace(/^http:/, "ws:");
-    const qs = isLocalMachineId(machine)
+    const qs = selectedComputer.isLocal
       ? ""
-      : `?machine=${encodeURIComponent(machine)}`;
+      : `?machine=${encodeURIComponent(selectedComputer.id)}`;
     return {
       wsUrl: `${wsBase}/api/simfarm/${settings.port}/ws${qs}`,
       headers: {

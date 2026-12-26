@@ -38,16 +38,29 @@
   --rail-handle: 14px;
   --slide: 200ms;
 
-  --bezel: #35353a;
-  --bezel-edge: #4a4a52;
+  --bezel: #2b2b30;
+  --bezel-edge: #464650;
+
+  --glass-pill-alpha: 78%;
+  --glass-menu-alpha: 86%;
+  --glass-empty-alpha: 74%;
+  --glass-border: color-mix(in srgb, var(--hairline) 78%, transparent);
+  --glass-shadow: 0 14px 36px rgb(0 0 0 / 36%);
 }
 
 :root[data-mode="light"] {
   color-scheme: light;
+  --glass-shadow: 0 12px 30px rgb(0 0 0 / 16%);
 }
 
 :root[data-mode="dark"] {
   color-scheme: dark;
+}
+
+:root[data-reduced-transparency="true"] {
+  --glass-pill-alpha: 94%;
+  --glass-menu-alpha: 96%;
+  --glass-empty-alpha: 92%;
 }
 
 * {
@@ -61,12 +74,17 @@
 html,
 body {
   height: 100%;
+  background: transparent !important;
+}
+
+html[data-standalone="true"],
+html[data-standalone="true"] body {
+  background: var(--void) !important;
 }
 
 body {
   margin: 0;
   overflow: hidden;
-  background: var(--void);
   color: var(--text);
   font: 12px/1.4 var(--font-mono);
   font-variant-numeric: tabular-nums;
@@ -81,6 +99,7 @@ body {
   align-items: center;
   justify-content: center;
   gap: 24px;
+  background: transparent !important;
 }
 
 .stream {
@@ -101,6 +120,7 @@ body.rail-open .stream {
   border: 1px solid var(--bezel-edge);
   border-radius: var(--bezel-radius, 28px);
   background: var(--bezel);
+  box-shadow: 0 20px 52px rgb(0 0 0 / 38%);
 }
 
 .bezel canvas.screen {
@@ -252,8 +272,15 @@ canvas.screen.dragging {
   flex-direction: column;
   align-items: center;
   gap: 8px;
-  max-width: 360px;
-  padding: 0 16px;
+  max-width: 400px;
+  margin: 0 16px;
+  padding: 18px 22px;
+  border: 1px solid var(--glass-border);
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--float) var(--glass-empty-alpha), transparent);
+  -webkit-backdrop-filter: blur(18px) saturate(135%);
+  backdrop-filter: blur(18px) saturate(135%);
+  box-shadow: var(--glass-shadow);
   color: var(--text);
   font-family: var(--font-ui);
   line-height: 1.45;
@@ -279,30 +306,45 @@ canvas.screen.dragging {
 
 .empty-cmd {
   max-width: 100%;
-  padding: 4px 8px;
-  border: 1px solid var(--hairline);
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--float) 80%, transparent);
+  padding: 5px 9px;
+  border: 1px solid var(--glass-border);
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--void) 42%, transparent);
   color: var(--text);
   font-family: var(--font-mono);
   font-size: 10px;
   overflow-wrap: anywhere;
 }
 
-.stage .empty .start {
+.empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
   margin-top: 4px;
-  padding: 5px 16px;
-  border: 1px solid var(--hairline);
+}
+
+.stage .empty .start {
+  padding: 5px 15px;
+  border: 1px solid var(--glass-border);
   border-radius: 999px;
-  background: var(--float);
+  background: color-mix(in srgb, var(--float) 88%, transparent);
   color: var(--text-bright);
   font: inherit;
   font-family: var(--font-ui);
+  font-size: 12px;
   cursor: pointer;
+}
+
+.stage .empty .start.secondary {
+  background: transparent;
+  color: var(--text);
 }
 
 .stage .empty .start:hover:not(:disabled) {
   border-color: var(--text);
+  color: var(--text-bright);
 }
 
 .stage .empty .start:disabled {
@@ -376,11 +418,12 @@ body.rail-open .cluster-right {
   width: var(--rail-handle);
   height: 56px;
   padding: 0;
-  border: 1px solid var(--hairline);
+  border: 1px solid var(--glass-border);
   border-right: 0;
   border-radius: 7px 0 0 7px;
-  background: color-mix(in srgb, var(--float) 86%, transparent);
-  backdrop-filter: blur(12px);
+  background: color-mix(in srgb, var(--float) var(--glass-pill-alpha), transparent);
+  -webkit-backdrop-filter: blur(16px) saturate(135%);
+  backdrop-filter: blur(16px) saturate(135%);
   color: var(--text);
   cursor: pointer;
 }
@@ -409,10 +452,12 @@ body.rail-open .cluster-right {
   align-items: center;
   gap: 7px;
   padding: 5px 10px;
-  border: 1px solid var(--hairline);
+  border: 1px solid var(--glass-border);
   border-radius: 999px;
-  background: color-mix(in srgb, var(--float) 88%, transparent);
-  backdrop-filter: blur(12px);
+  background: color-mix(in srgb, var(--float) var(--glass-pill-alpha), transparent);
+  -webkit-backdrop-filter: blur(18px) saturate(135%);
+  backdrop-filter: blur(18px) saturate(135%);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 12%);
   color: var(--text);
   font: inherit;
 }
@@ -502,11 +547,12 @@ body.rail-open .cluster-right {
   max-height: 72vh;
   overflow: auto;
   padding: 6px;
-  border: 1px solid var(--hairline);
+  border: 1px solid var(--glass-border);
   border-radius: 12px;
-  background: color-mix(in srgb, var(--float) 95%, transparent);
-  backdrop-filter: blur(14px);
-  box-shadow: 0 12px 32px rgb(0 0 0 / 35%);
+  background: color-mix(in srgb, var(--float) var(--glass-menu-alpha), transparent);
+  -webkit-backdrop-filter: blur(20px) saturate(140%);
+  backdrop-filter: blur(20px) saturate(140%);
+  box-shadow: var(--glass-shadow);
 }
 
 .host-menu {
@@ -549,6 +595,7 @@ body.rail-open .cluster-right {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   padding: 7px 9px;
   border: 0;
   border-radius: 8px;
@@ -559,6 +606,12 @@ body.rail-open .cluster-right {
   text-align: left;
   cursor: pointer;
   white-space: nowrap;
+}
+
+.menu-row-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .menu-row:hover,

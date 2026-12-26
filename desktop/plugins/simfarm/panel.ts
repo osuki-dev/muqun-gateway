@@ -88,10 +88,27 @@ export async function startSimfarmPanelServer(
     simfarmPanelRpc,
     {
       async getState() {
-        const current = await controller.inspectState(undefined, viewerUrlStr);
-        if (!current.running && current.settings.autoStart && !current.upgradeRequired) {
+        const saved = await controller.getSettings();
+        let current = await controller.inspectState(undefined, viewerUrlStr);
+        if (
+          saved.machine !== "local" &&
+          saved.machine !== "self" &&
+          current.selectedComputer.isLocal
+        ) {
+          await controller.updateSettings({ machine: "local" });
+          current = await controller.inspectState("local", viewerUrlStr);
+        }
+        if (
+          !current.running &&
+          current.settings.autoStart &&
+          current.canStart !== false &&
+          !current.upgradeRequired
+        ) {
           try {
-            return await controller.startDaemon({ localViewerUrl: viewerUrlStr });
+            return await controller.startDaemon({
+              machine: current.selectedComputer.id,
+              localViewerUrl: viewerUrlStr,
+            });
           } catch {
             return current;
           }
@@ -105,6 +122,7 @@ export async function startSimfarmPanelServer(
         if (
           !next.running &&
           (autoStart ?? next.settings.autoStart) &&
+          next.canStart !== false &&
           !next.upgradeRequired
         ) {
           try {

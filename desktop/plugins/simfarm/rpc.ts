@@ -1,11 +1,24 @@
 import { defineWebViewRpc } from "@muqun/desktop/webview";
 
+export type SimfarmTargetOs = "macos" | "linux" | "windows";
+export type SimfarmTransportTier =
+  | "local"
+  | "gateway_e2ee"
+  | "ssh"
+  | "peer_exec_lan"
+  | "direct";
+
 export interface PairedComputerInfo {
   readonly id: string;
+  readonly serverId?: string;
   readonly name: string;
   readonly isLocal: boolean;
+  readonly online: boolean;
   readonly reachable: boolean;
-  readonly os?: string;
+  readonly os?: SimfarmTargetOs | string | null;
+  readonly host?: string | null;
+  readonly capabilities?: readonly string[];
+  readonly privateNetwork?: boolean;
   readonly source?: string;
 }
 
@@ -39,9 +52,12 @@ export interface SimfarmHostState {
   readonly computers: readonly PairedComputerInfo[];
   readonly selectedComputer: PairedComputerInfo;
   readonly running: boolean;
-  readonly os?: string;
+  readonly os?: SimfarmTargetOs | string | null;
   readonly supportedProviders?: readonly string[];
   readonly health?: SimfarmHealthSummary | null;
+  readonly transportTier?: SimfarmTransportTier;
+  readonly bindHost?: string;
+  readonly canStart?: boolean;
   readonly upgradeRequired?: boolean;
   readonly message?: string;
   readonly stdoutTail?: string;

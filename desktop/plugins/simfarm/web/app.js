@@ -239,7 +239,7 @@ const jpegFallbackDevices = new Set();
 // ---------------------------------------------------------------------------
 
 const THEME_KEYS = ["bg", "bgAlt", "fg", "fgDim", "line", "accent", "ok", "warn", "bad"];
-const HEX = /^#(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+const SAFE_COLOR = /^(?:#(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})|rgba?\([0-9.,\s%/]+\))$/i;
 
 let desktopMode = null;
 
@@ -255,7 +255,7 @@ function applyTheme(theme) {
   let applied = 0;
   for (const key of THEME_KEYS) {
     const value = theme[key];
-    if (typeof value !== "string" || !HEX.test(value.trim())) continue;
+    if (typeof value !== "string" || !SAFE_COLOR.test(value.trim())) continue;
     root.style.setProperty(`--${key}`, value.trim());
     applied++;
   }
@@ -273,7 +273,21 @@ function getMuqunDesktopContext() {
 }
 
 function syncFromMuqunContext(ctx) {
+  const root = document.documentElement;
+  delete root.dataset.standalone;
+  root.dataset.muqunHost = "desktop";
   if (!ctx?.theme) return;
+  root.dataset.reducedTransparency = ctx.theme.reducedTransparency ? "true" : "false";
+  if (!ctx.theme.reducedTransparency && typeof ctx.theme.windowOpacity === "number") {
+    const op = Math.max(0.35, Math.min(1, ctx.theme.windowOpacity));
+    root.style.setProperty("--glass-pill-alpha", `${Math.round(58 + op * 24)}%`);
+    root.style.setProperty("--glass-menu-alpha", `${Math.round(68 + op * 22)}%`);
+    root.style.setProperty("--glass-empty-alpha", `${Math.round(54 + op * 24)}%`);
+  } else {
+    root.style.removeProperty("--glass-pill-alpha");
+    root.style.removeProperty("--glass-menu-alpha");
+    root.style.removeProperty("--glass-empty-alpha");
+  }
   const c = ctx.theme.colors ?? {};
   applyTheme({
     bg: c.background,
@@ -314,6 +328,8 @@ applyTheme(themeFromUrl());
 const initialMuqunCtx = getMuqunDesktopContext();
 if (initialMuqunCtx) {
   syncFromMuqunContext(initialMuqunCtx);
+} else {
+  document.documentElement.dataset.standalone = "true";
 }
 window.addEventListener("muqun:contextchange", () => {
   const ctx = getMuqunDesktopContext();
@@ -324,25 +340,66 @@ window.addEventListener("muqun:contextchange", () => {
 // Paired Computer & Daemon Management (`/__muqun_rpc`)
 // ---------------------------------------------------------------------------
 
+function formatOsBadge(os) {
+  if (!os || typeof os !== "string") return "";
+  const lower = os.toLowerCase();
+  if (lower.includes("macos") || lower.includes("darwin")) return "macOS";
+  if (lower.includes("windows") || lower === "win32") return "Windows";
+  if (lower.includes("linux")) return "Linux";
+  return os;
+}
+
+function autoProvidersDescription(os) {
+  const lower = typeof os === "string" ? os.toLowerCase() : "";
+  if (lower.includes("macos") || lower.includes("darwin")) {
+    return "Auto (macOS: ios, android, wechat)";
+  }
+  if (lower.includes("windows") || lower === "win32") {
+    return "Auto (Windows: android, wechat)";
+  }
+  if (lower.includes("linux")) {
+    return "Auto (Linux: android)";
+  }
+  return "Auto (OS supported)";
+}
+
 function applyHostState(state) {
   hostState = state;
   const comp = state?.selectedComputer;
   els.hostName.textContent = comp?.name ?? "This Computer";
+  const compOnline = comp ? (comp.isLocal || comp.online !== false) : true;
   els.hostButton.title = comp
-    ? `${comp.name} (${state.running ? "simfarm running" : "simfarm stopped"})`
+    ? `${comp.name} (${!compOnline ? "offline" : state.running ? "simfarm running" : "simfarm stopped"})`
     : "Select paired computer";
 
   const hostDotState = hostBusy
     ? "idle"
-    : state?.upgradeRequired
-      ? "stalled"
-      : state?.running
-        ? "live"
-        : "off";
+    : !compOnline
+      ? "off"
+      : state?.upgradeRequired
+        ? "stalled"
+        : state?.running
+          ? "live"
+          : "off";
   els.hostDot.className = `dot dot-${hostDotState}`;
 
+  syncProviderOptionsForTargetOs();
   renderHostMenu();
   renderChrome();
+}
+
+function syncProviderOptionsForTargetOs() {
+  const targetOs = hostState?.os ?? hostState?.selectedComputer?.os ?? null;
+  const autoOpt = els.cfgProviders.querySelector('option[value="auto"]');
+  if (autoOpt) {
+    autoOpt.textContent = autoProvidersDescription(targetOs);
+  }
+  const iosOpt = els.cfgProviders.querySelector('option[value="ios"]');
+  const lowerOs = typeof targetOs === "string" ? targetOs.toLowerCase() : "";
+  const notMac = Boolean(lowerOs && !lowerOs.includes("macos") && !lowerOs.includes("darwin"));
+  if (iosOpt) {
+    iosOpt.disabled = notMac && els.cfgProviders.value !== "ios";
+  }
 }
 
 function updateTransportFieldVisibility() {
@@ -356,6 +413,7 @@ els.cfgTransport.onchange = updateTransportFieldVisibility;
 function syncHostConfigForm() {
   if (!hostState?.settings) return;
   const s = hostState.settings;
+  syncProviderOptionsForTargetOs();
   const hasProviderPreset = [...els.cfgProviders.options].some((o) => o.value === s.providers);
   if (!hasProviderPreset) {
     const customOpt = document.createElement("option");
@@ -367,7 +425,7 @@ function syncHostConfigForm() {
   els.cfgTransport.value = s.connectionMode;
   els.cfgSsh.value = s.sshHost ?? "";
   els.cfgUrl.value = s.directUrl ?? "";
-  els.cfgMock.checked = s.includeMock !== false;
+  els.cfgMock.checked = Boolean(s.includeMock);
   updateTransportFieldVisibility();
 }
 
@@ -377,26 +435,40 @@ function renderHostMenu() {
   els.hostList.replaceChildren();
 
   const computers = state?.computers ?? [
-    { id: "local", name: "This Computer", isLocal: true, reachable: true },
+    { id: "local", name: "This Computer", isLocal: true, online: true, reachable: true },
   ];
   for (const comp of computers) {
     const row = document.createElement("button");
     row.type = "button";
     row.className = "menu-row";
+    const isOnline = comp.isLocal || (comp.online ?? comp.reachable) === true;
     const isCurrent =
       state?.selectedComputer?.id === comp.id ||
       (!state?.selectedComputer && comp.isLocal);
     if (isCurrent) row.classList.add("current");
-    if (!comp.reachable && !comp.isLocal) row.classList.add("dim");
+    if (!isOnline) row.classList.add("dim");
     row.disabled = hostBusy;
 
+    const statusDot = document.createElement("span");
+    statusDot.className = `dot ${isOnline ? "dot-live" : "dot-off"}`;
+    statusDot.title = isOnline ? "online" : "offline";
+    row.append(statusDot);
+
     const label = document.createElement("span");
+    label.className = "menu-row-title";
     label.textContent = comp.name;
     row.append(label);
 
+    const osLabel = formatOsBadge(comp.os);
     const tag = document.createElement("span");
     tag.className = "menu-row-tag";
-    tag.textContent = comp.isLocal ? "local" : comp.reachable ? "paired" : "offline";
+    tag.textContent = comp.isLocal
+      ? osLabel
+        ? `local · ${osLabel}`
+        : "local"
+      : isOnline
+        ? osLabel || "online"
+        : "offline";
     row.append(tag);
 
     row.onclick = () => {
@@ -413,12 +485,19 @@ function renderHostMenu() {
       : "Direct standalone simfarm session";
   } else if (state.upgradeRequired) {
     els.hostStatusLine.textContent =
-      state.message ?? "Remote Muqun Gateway needs an upgrade for native Simfarm streaming.";
+      state.message ?? "Remote Muqun Gateway needs an upgrade or SSH tunnel over public networks.";
   } else if (state.running) {
     const h = state.health;
+    const bindAddr = `${state.bindHost ?? "127.0.0.1"}:${state.settings.port}`;
+    const tierNote =
+      state.transportTier === "peer_exec_lan"
+        ? " · LAN 60fps"
+        : state.transportTier === "ssh"
+          ? " · SSH tunnel"
+          : "";
     const summary = h
-      ? `Running on 127.0.0.1:${state.settings.port} · ${h.devices} devices (${h.booted} booted)`
-      : `Running on 127.0.0.1:${state.settings.port}`;
+      ? `Running on ${bindAddr}${tierNote} · ${h.devices} devices (${h.booted} booted)`
+      : `Running on ${bindAddr}${tierNote}`;
     els.hostStatusLine.textContent = summary;
   } else {
     els.hostStatusLine.textContent =
@@ -427,12 +506,13 @@ function renderHostMenu() {
 
   els.hostActions.replaceChildren();
   if (INSTANCE_TOKEN) {
+    const canStart = state ? state.canStart !== false && !state.upgradeRequired : true;
     if (!state?.running) {
       const startBtn = document.createElement("button");
       startBtn.type = "button";
       startBtn.className = "mini-btn";
       startBtn.textContent = hostBusy ? "Starting…" : "Start simfarm";
-      startBtn.disabled = hostBusy || Boolean(state?.upgradeRequired);
+      startBtn.disabled = hostBusy || !canStart;
       startBtn.onclick = () => void runHostAction("startDaemon");
       els.hostActions.append(startBtn);
     } else {
@@ -866,6 +946,16 @@ function renderChrome() {
   }
 }
 
+async function enableMockDemoDevice() {
+  if (!INSTANCE_TOKEN || hostBusy) return;
+  await runHostAction("updateSettings", { includeMock: true });
+  if (hostState?.running) {
+    await runHostAction("restartDaemon");
+  } else {
+    await runHostAction("startDaemon", { includeMock: true });
+  }
+}
+
 function emptyNote() {
   const box = document.createElement("div");
   box.className = "empty";
@@ -885,7 +975,7 @@ function emptyNote() {
       const hint = document.createElement("div");
       hint.className = "empty-why";
       hint.textContent =
-        "Start the remote loopback simfarm daemon to stream iOS, Android, or WeChat simulators at 1:1 60fps.";
+        "Start the simfarm daemon on the selected computer to stream iOS, Android, or WeChat simulators at 1:1 60fps.";
       box.append(hint);
     }
 
@@ -896,14 +986,29 @@ function emptyNote() {
       box.append(cmd);
     }
 
-    if (INSTANCE_TOKEN && !hostState.upgradeRequired) {
+    const canStart = hostState.canStart !== false && !hostState.upgradeRequired;
+    if (INSTANCE_TOKEN && canStart) {
+      const actions = document.createElement("div");
+      actions.className = "empty-actions";
+
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "start";
-      btn.textContent = hostBusy ? "starting…" : "start simfarm";
+      btn.textContent = hostBusy ? "starting…" : "Start simfarm";
       btn.disabled = hostBusy;
       btn.onclick = () => void runHostAction("startDaemon");
-      box.append(btn);
+      actions.append(btn);
+
+      if (!hostState.settings?.includeMock) {
+        const mockBtn = document.createElement("button");
+        mockBtn.type = "button";
+        mockBtn.className = "start secondary";
+        mockBtn.textContent = "Start with mock device";
+        mockBtn.disabled = hostBusy;
+        mockBtn.onclick = () => void runHostAction("startDaemon", { includeMock: true });
+        actions.append(mockBtn);
+      }
+      box.append(actions);
     }
     return box;
   }
@@ -920,7 +1025,7 @@ function emptyNote() {
       const start = document.createElement("button");
       start.type = "button";
       start.className = "start";
-      start.textContent = starting ? "starting…" : "start simulator";
+      start.textContent = starting ? "starting…" : "Boot simulator";
       start.disabled = starting;
       start.onclick = startOffered;
       box.append(start);
@@ -940,14 +1045,91 @@ function emptyNote() {
     return box;
   }
 
+  if (!connected()) {
+    const text = document.createElement("div");
+    text.textContent = hostBusy ? "starting simfarm…" : "connecting to simfarm…";
+    box.append(text);
+    return box;
+  }
+
+  const booted = devices.filter((d) => d.state === "booted");
+  const bootable = devices.filter((d) => d.state !== "booted" && d.capabilities?.boot);
+  const compTitle = hostState?.selectedComputer?.name ?? "Simfarm";
+
+  if (devices.length === 0) {
+    const title = document.createElement("div");
+    title.className = "empty-name";
+    title.textContent = `${compTitle} · no simulators detected`;
+    const why = document.createElement("div");
+    why.className = "empty-why";
+    why.textContent =
+      "Boot an iOS Simulator, Android Emulator/adb device, or WeChat DevTools project on the target computer — or try the built-in 60fps mock device.";
+    box.append(title, why);
+
+    if (INSTANCE_TOKEN && !hostState?.settings?.includeMock) {
+      const actions = document.createElement("div");
+      actions.className = "empty-actions";
+      const mockBtn = document.createElement("button");
+      mockBtn.type = "button";
+      mockBtn.className = "start";
+      mockBtn.textContent = hostBusy ? "starting…" : "Try mock device";
+      mockBtn.disabled = hostBusy;
+      mockBtn.onclick = () => void enableMockDemoDevice();
+      actions.append(mockBtn);
+      box.append(actions);
+    }
+    return box;
+  }
+
+  if (booted.length === 0) {
+    const title = document.createElement("div");
+    title.className = "empty-name";
+    title.textContent = `${compTitle} · no booted simulators`;
+    const why = document.createElement("div");
+    why.className = "empty-why";
+    why.textContent = `${devices.length} simulator${devices.length === 1 ? "" : "s"} discovered in shut-down state.`;
+    box.append(title, why);
+
+    const actions = document.createElement("div");
+    actions.className = "empty-actions";
+    if (bootable.length > 0) {
+      const first = bootable[0];
+      const bootBtn = document.createElement("button");
+      bootBtn.type = "button";
+      bootBtn.className = "start";
+      bootBtn.textContent = `Boot ${first.name}`;
+      bootBtn.onclick = async () => {
+        offered = first;
+        await startOffered();
+      };
+      actions.append(bootBtn);
+    }
+    const browseBtn = document.createElement("button");
+    browseBtn.type = "button";
+    browseBtn.className = "start secondary";
+    browseBtn.textContent = `Browse simulators (${devices.length})`;
+    browseBtn.onclick = () => {
+      openMenu();
+      showAll = true;
+      renderMenu();
+    };
+    actions.append(browseBtn);
+
+    if (INSTANCE_TOKEN && !hostState?.settings?.includeMock) {
+      const mockBtn = document.createElement("button");
+      mockBtn.type = "button";
+      mockBtn.className = "start secondary";
+      mockBtn.textContent = "Try mock device";
+      mockBtn.disabled = hostBusy;
+      mockBtn.onclick = () => void enableMockDemoDevice();
+      actions.append(mockBtn);
+    }
+    box.append(actions);
+    return box;
+  }
+
   const text = document.createElement("div");
-  text.textContent = connected()
-    ? devices.length === 0
-      ? "no simulators detected — boot an iOS/Android/WeChat simulator or enable mock"
-      : "pick a simulator above"
-    : hostBusy
-      ? "starting simfarm…"
-      : "connecting to simfarm…";
+  text.textContent = "Pick a simulator from the selector above";
   box.append(text);
   return box;
 }

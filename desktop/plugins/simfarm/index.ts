@@ -81,7 +81,7 @@ const settingsForm = defineForm("save", {
   }),
   includeMock: field.checkbox({
     label: "Include synthetic mock simulator alongside real providers",
-    default: true,
+    default: false,
     description: "Useful for verifying 60fps streaming and touch latency before booting an emulator.",
   }),
   autoStart: field.checkbox({
@@ -365,7 +365,7 @@ export function createSimfarmPlugin(envOpts: SimfarmRuntimeOptions = {}) {
                 key: "paired-computer-select",
                 label: zh ? "选择运行模拟器的电脑" : "Target Computer",
                 options: state.computers.map((c) => ({
-                  label: `${c.name}${c.isLocal ? (zh ? "（本机）" : " (Local)") : c.reachable ? "" : zh ? "（离线）" : " (Offline)"}`,
+                  label: `${c.name}${c.isLocal ? (zh ? "（本机）" : " (Local)") : c.online ? (c.os ? ` (${c.os})` : "") : zh ? "（离线）" : " (Offline)"}`,
                   action: simfarmActions.selectComputer({ machine: c.id }),
                   selected: c.id === state.selectedComputer.id,
                 })),
@@ -374,23 +374,25 @@ export function createSimfarmPlugin(envOpts: SimfarmRuntimeOptions = {}) {
                 items: [
                   {
                     label: zh ? "当前目标电脑" : "Selected Computer",
-                    value: `${state.selectedComputer.name} (${state.selectedComputer.id})`,
-                    tone: state.selectedComputer.reachable ? "accent" : "warning",
+                    value: `${state.selectedComputer.name}${state.os ? ` · ${state.os}` : ""}`,
+                    tone: state.selectedComputer.online ? "accent" : "warning",
                     mono: true,
                   },
                   {
-                    label: zh ? "远端回环监听" : "Remote Loopback Bind",
-                    value: `127.0.0.1:${state.settings.port} (private loopback only)`,
+                    label: zh ? "远端监听绑定" : "Daemon Bind",
+                    value: `${state.bindHost ?? "127.0.0.1"}:${state.settings.port}`,
                     mono: true,
                   },
                   {
                     label: zh ? "传输通道" : "Transport",
                     value:
-                      state.settings.connectionMode === "gateway"
-                        ? "Muqun Gateway E2EE Binary WS"
-                        : state.settings.connectionMode === "ssh"
-                          ? `SSH Forward (${state.settings.sshHost || "unset"})`
-                          : `Direct (${state.settings.directUrl || "unset"})`,
+                      state.transportTier === "peer_exec_lan"
+                        ? "Paired Gateway Exec + Private LAN 60fps Stream"
+                        : state.transportTier === "ssh" || state.settings.connectionMode === "ssh"
+                          ? `SSH Loopback Tunnel (${state.settings.sshHost || state.selectedComputer.host || "auto"})`
+                          : state.settings.connectionMode === "direct"
+                            ? `Direct (${state.settings.directUrl || "unset"})`
+                            : "Muqun Gateway E2EE Loopback Stream",
                     mono: true,
                   },
                   ...(state.health

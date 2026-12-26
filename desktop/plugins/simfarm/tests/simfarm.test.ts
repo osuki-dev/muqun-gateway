@@ -29,6 +29,11 @@ import {
 } from "../protocol.ts";
 import { simfarmPanelRpc } from "../rpc.ts";
 import {
+  DEFAULT_SETTINGS,
+  SimfarmController,
+  formatStartCommandPreview,
+  isPrivateOrTailscaleIpLiteral,
+  normalizeComputerList,
   resolveProvidersForPlatform,
   validateDirectUrl,
   validateSshHost,
@@ -805,6 +810,308 @@ test("Simfarm MCP server & Desktop plugin views drive paired-computer simulators
     });
   } finally {
     await mockEnv.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Computer normalization deduplicates raw UUIDs, smart-defaults offline UUIDs to local, and computes target-OS providers without mock by default", async () => {
+  expect(DEFAULT_SETTINGS.includeMock).toBe(false);
+
+  expect(isPrivateOrTailscaleIpLiteral("127.0.0.1")).toBe(true);
+  expect(isPrivateOrTailscaleIpLiteral("10.0.0.25")).toBe(true);
+  expect(isPrivateOrTailscaleIpLiteral("172.20.1.5")).toBe(true);
+  expect(isPrivateOrTailscaleIpLiteral("192.168.1.8")).toBe(true);
+  expect(isPrivateOrTailscaleIpLiteral("100.84.12.9")).toBe(true);
+  expect(isPrivateOrTailscaleIpLiteral("fd7a:115c:a1e0::1")).toBe(true);
+  expect(isPrivateOrTailscaleIpLiteral("8.8.8.8")).toBe(false);
+  expect(isPrivateOrTailscaleIpLiteral("100.128.0.1")).toBe(false);
+
+  const normalized = normalizeComputerList([
+    {
+      id: "8a91ab04-10a5-48df-944c-b2ca15ee2442",
+      name: "8a91ab04-10a5-48df-944c-b2ca15ee2442",
+      online: false,
+      url: "http://10.0.0.25:23847",
+    },
+    {
+      server_id: "8a91ab04-10a5-48df-944c-b2ca15ee2442",
+      name: "mini",
+      reachable: true,
+      os: "darwin",
+      url: "http://10.0.0.25:23847",
+    },
+    // Dead nameless loopback orphan -> filtered out
+    {
+      id: "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+      name: "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+      online: false,
+      url: "http://127.0.0.1:59999",
+    },
+    // Offline named computer -> sorted below online peers
+    {
+      id: "srv-studio",
+      name: "Mac Studio",
+      online: false,
+      os: "macos",
+      url: "http://10.0.0.99:23847",
+    },
+  ]);
+
+  expect(normalized.map((c) => c.name)).toEqual(["This Computer", "mini", "Mac Studio"]);
+  expect(normalized[1]?.online).toBe(true);
+  expect(normalized[1]?.os).toBe("macos");
+  expect(normalized[1]?.host).toBe("10.0.0.25");
+  expect(normalized[2]?.online).toBe(false);
+
+  // Target-OS CLI preview never leaks local Linux `android,mock` onto a macOS peer
+  const macPreview = formatStartCommandPreview(DEFAULT_SETTINGS, "macos", {
+    bindHost: "10.0.0.25",
+    isLocal: false,
+  });
+  expect(macPreview).toBe(
+    "npx simfarm --host 10.0.0.25 --port 8801 --providers ios,android,wechat",
+  );
+
+  // Smart default: when persisted `machine` is an offline UUID, initial inspectState() & panel getState() fall back to `This Computer` (`local`)
+  const root = await mkdtemp(join(tmpdir(), "muqun-simfarm-smart-default-"));
+  const bridgeToken = "tok-smart";
+  const bridgeSrv = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      const url = new URL(req.url);
+      if (url.pathname === "/api/simfarm/computers") {
+        return Response.json({
+          computers: [
+            { id: "local", name: "This Computer", isLocal: true, online: true, os: "linux" },
+            {
+              id: "8a91ab04-10a5-48df-944c-b2ca15ee2442",
+              name: "Mac Studio",
+              isLocal: false,
+              online: false,
+              os: "macos",
+              host: "10.0.0.99",
+            },
+          ],
+        });
+      }
+      return Response.json({
+        ok: true,
+        machine: "local",
+        os: "linux",
+        port: 8801,
+        running: false,
+        health: null,
+      });
+    },
+  });
+
+  try {
+    const ctrl = new SimfarmController({
+      dataDir: root,
+      bridgeUrl: `http://127.0.0.1:${bridgeSrv.port}`,
+      bridgeToken,
+    });
+    await ctrl.updateSettings({
+      machine: "8a91ab04-10a5-48df-944c-b2ca15ee2442",
+      autoStart: false,
+    });
+    const state = await ctrl.inspectState();
+    expect(state.selectedComputer.isLocal).toBe(true);
+    expect(state.selectedComputer.id).toBe("local");
+    expect(state.selectedComputer.name).toBe("This Computer");
+  } finally {
+    await bridgeSrv.stop(true);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Tier 3 zero-upgrade fallback streams directly from private-network simfarm to 127.0.0.1 Secure Context panel", async () => {
+  const root = await mkdtemp(join(tmpdir(), "muqun-simfarm-tier3-"));
+  const sampleJpeg = makeSyntheticJpeg(390, 844);
+
+  // Simulated remote `simfarm --host 127.0.0.1 --port <ephemeral>` started via Tier 3 peer command
+  const remoteSim = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req, srv) {
+      const u = new URL(req.url);
+      if (u.pathname === "/healthz") {
+        return Response.json({ ok: true, uptime: 3, devices: 1, booted: 1, sessions: 0 });
+      }
+      if (u.pathname === "/devices") {
+        return Response.json({
+          devices: [
+            {
+              id: "ios:mini-direct",
+              kind: "ios",
+              name: "iPhone 17 Pro (mini)",
+              state: "booted",
+              capabilities: {
+                video: ["h264", "jpeg"],
+                touch: true,
+                multitouch: true,
+                keyboard: true,
+                text: true,
+                scroll: true,
+                buttons: ["home"],
+                rotate: true,
+                edgeGesture: true,
+                clipboard: false,
+                ax: false,
+                deeplink: true,
+                mediaDrop: false,
+                appearance: true,
+                boot: true,
+              },
+            },
+          ],
+        });
+      }
+      if (u.pathname === "/v1") {
+        if (srv.upgrade(req)) return undefined;
+      }
+      return new Response("Not Found", { status: 404 });
+    },
+    websocket: {
+      open(ws) {
+        ws.sendBinary(
+          encodeEvent({
+            ev: "devices",
+            devices: [{ id: "ios:mini-direct", kind: "ios", name: "iPhone 17 Pro (mini)", state: "booted" }],
+          }),
+        );
+      },
+      message(ws, msg) {
+        if (typeof msg === "string") return;
+        const frame = decodeFrame(new Uint8Array(msg));
+        if (frame.channel === "control" && frame.json.op === "attach") {
+          ws.sendBinary(
+            encodeControl({
+              id: frame.json.id,
+              ok: true,
+              streamId: 0,
+              codec: "h264",
+              device: { id: "ios:mini-direct", kind: "ios", name: "iPhone 17 Pro (mini)", state: "booted" },
+            }),
+          );
+          ws.sendBinary(encodeVideoFrame(0, VIDEO_TAG.SEED, sampleJpeg));
+        }
+      },
+    },
+  });
+
+  const bridgeToken = "tier3-bridge-token";
+  let startedOnMini = false;
+  const bridge = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const u = new URL(req.url);
+      if (u.pathname === "/api/simfarm/computers") {
+        return Response.json({
+          computers: [
+            { id: "local", name: "This Computer", isLocal: true, online: true, os: "linux" },
+            {
+              id: "8a91ab04-10a5-48df-944c-b2ca15ee2442",
+              name: "mini",
+              isLocal: false,
+              online: true,
+              os: "macos",
+              host: "127.0.0.1",
+              capabilities: [], // Legacy Gateway without simfarm_loopback_v1!
+              privateNetwork: true,
+            },
+          ],
+        });
+      }
+      if (u.pathname.endsWith("/status")) {
+        return Response.json({
+          ok: true,
+          machine: "mini",
+          os: "macos",
+          port: remoteSim.port,
+          running: startedOnMini,
+          transport_tier: "peer_exec_lan",
+          bind_host: "127.0.0.1",
+          upstream_http: `http://127.0.0.1:${remoteSim.port}`,
+          upstream_ws: `ws://127.0.0.1:${remoteSim.port}/v1`,
+          health: startedOnMini
+            ? { ok: true, uptime: 3, devices: 1, booted: 1, sessions: 0 }
+            : null,
+        });
+      }
+      if (u.pathname.endsWith("/start")) {
+        startedOnMini = true;
+        return Response.json({
+          ok: true,
+          machine: "mini",
+          os: "macos",
+          port: remoteSim.port,
+          providers: ["ios", "android", "wechat"],
+          transport_tier: "peer_exec_lan",
+          bind_host: "127.0.0.1",
+          upstream_http: `http://127.0.0.1:${remoteSim.port}`,
+          upstream_ws: `ws://127.0.0.1:${remoteSim.port}/v1`,
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    },
+  });
+
+  const panel = await startSimfarmPanelServer({
+    dataDir: root,
+    bridgeUrl: `http://127.0.0.1:${bridge.port}`,
+    bridgeToken,
+  });
+
+  try {
+    await panel.controller.updateSettings({ port: remoteSim.port });
+
+    // Verify stylesheet keeps html/body/stage transparent for Muqun Desktop glass
+    const cssText = await (await fetch(`http://127.0.0.1:${panel.port}/style.css`)).text();
+    expect(cssText).toContain("background: transparent !important;");
+
+    const rpcClient = createWebViewRpcClient(simfarmPanelRpc, {
+      baseUrl: `http://127.0.0.1:${panel.port}`,
+      token: panel.token,
+    });
+    const state = await rpcClient.call("selectComputer", {
+      machine: "8a91ab04-10a5-48df-944c-b2ca15ee2442",
+      autoStart: true,
+    });
+    expect(state.selectedComputer.name).toBe("mini");
+    expect(state.upgradeRequired).toBeUndefined();
+    expect(state.canStart).toBe(true);
+    expect(state.transportTier).toBe("peer_exec_lan");
+    expect(state.running).toBe(true);
+
+    // Panel's `ws://127.0.0.1:<panel.port>/v1` connects directly upstream to `ws://127.0.0.1:<remoteSim.port>/v1`
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${panel.port}/v1?token=${encodeURIComponent(panel.token)}`,
+    );
+    ws.binaryType = "arraybuffer";
+    const gotSeed = new Promise<Uint8Array>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("timeout waiting for Tier 3 SEED")), 5000);
+      ws.addEventListener("open", () => {
+        ws.send(encodeControl({ id: 1, op: "attach", deviceId: "ios:mini-direct" }));
+      });
+      ws.addEventListener("message", (ev) => {
+        if (!(ev.data instanceof ArrayBuffer)) return;
+        const decoded = decodeFrame(new Uint8Array(ev.data));
+        if (decoded.channel === "video" && decoded.tag === VIDEO_TAG.SEED) {
+          clearTimeout(t);
+          resolve(decoded.data);
+        }
+      });
+    });
+    const seed = await gotSeed;
+    expect(parseJpegDimensions(seed)).toEqual({ width: 390, height: 844 });
+    ws.close();
+  } finally {
+    await panel.stop();
+    await bridge.stop(true);
+    await remoteSim.stop(true);
     await rm(root, { recursive: true, force: true });
   }
 });
