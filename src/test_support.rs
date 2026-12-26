@@ -1331,6 +1331,9 @@ pub(crate) struct FakeAgent {
     pub interrupts_hang: Arc<std::sync::atomic::AtomicBool>,
     /// Takes MCP servers but keeps no per-session instruction.
     pub no_session_instructions: bool,
+    /// Specific session ids for which `session_mcp_connected` reports `true`
+    /// even when the shared runtime `mcp` is `None`.
+    pub session_mcp_asids: Vec<String>,
 }
 
 /// How a [`FakeAgent`] refuses a prompt.
@@ -1457,6 +1460,7 @@ impl FakeAgent {
             sessions_asked: Arc::default(),
             interrupts_hang: Arc::default(),
             no_session_instructions: false,
+            session_mcp_asids: Vec::new(),
         }
     }
 
@@ -1612,6 +1616,17 @@ impl agents::ports::agent::AgentPort for FakeAgent {
             scoped.lock().unwrap().push(mcp_servers.clone());
             self.create_session(directory, model, mode).await
         })
+    }
+
+    fn session_mcp_connected<'a>(
+        &'a self,
+        asid: &'a str,
+        directory: Option<&'a str>,
+    ) -> agents::ports::agent::AgentFuture<'a, bool> {
+        if self.session_mcp_asids.iter().any(|known| known == asid) {
+            return Box::pin(async { Ok(true) });
+        }
+        self.mcp_server_connected("muqun", directory)
     }
 
     fn mcp_server_connected<'a>(

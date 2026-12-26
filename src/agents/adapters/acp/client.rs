@@ -307,7 +307,7 @@ impl AcpClient {
         command.process_group(0);
         let mut child = command
             .spawn()
-            .map_err(|_| format!("Could not start {provider} ACP"))?;
+            .map_err(|err| format!("Could not start {provider} ACP: {err}"))?;
         #[cfg(unix)]
         let process_group = child.id().and_then(|pid| i32::try_from(pid).ok());
         let recorded = crate::platform::helpers::Recorded::new(child.id());

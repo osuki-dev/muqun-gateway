@@ -356,7 +356,15 @@ pub(crate) async fn settle_unreported(
         note: Some(why.to_owned()),
         ..change(TaskState::Failed)
     };
-    state.tasks.move_to(&task.id, failed).await.is_ok()
+    let moved = state.tasks.move_to(&task.id, failed).await.is_ok();
+    if moved && task.label.is_none() {
+        if let Ok((backend, _, Some(tab_id))) = pane_of(state, task).await {
+            if let Err(error) = backend.close_tab(&tab_id).await {
+                tracing::warn!("exec.run: could not close the settled tab: {error}");
+            }
+        }
+    }
+    moved
 }
 
 /// Close a tab nothing was typed into, so a failed start leaves none behind.
@@ -367,8 +375,10 @@ async fn close_unused(backend: &dyn TerminalBackend, tab_id: &TabId) {
 }
 
 /// Read the task's pane until its exit marker shows or `deadline` passes.
-/// On exit the task moves to Done (0) or Failed (anything else) and an exit-0
-/// tab is closed. Past the deadline the task is left Working.
+/// On exit the task moves to Done (0) or Failed (anything else); exit-0 tabs
+/// and unnamed ephemeral tabs are closed once `summary` is persisted, while
+/// named services (`task.label.is_some()`) keep their tab on non-zero exit.
+/// Past the deadline the task is left Working.
 pub(crate) async fn poll(
     state: &AppState,
     store: &dyn TaskStore,
@@ -467,7 +477,7 @@ async fn observe(
                 // Cancelled meanwhile: that is the answer.
                 Err(error) => store.get(&task.id).await?.ok_or(error)?,
             };
-            if code == 0 {
+            if code == 0 || task.label.is_none() {
                 if let Some(tab_id) = &tab_id {
                     if let Err(error) = backend.close_tab(tab_id).await {
                         tracing::warn!("exec.run: could not close the finished tab: {error}");
@@ -714,8 +724,19 @@ mod tests {
         );
         assert_eq!(failing.task.state, TaskState::Failed);
         assert!(
-            live(pane_of(&failing.task)).await,
-            "a failure keeps its terminal"
+            !live(pane_of(&failing.task)).await,
+            "an unnamed failure closes its ephemeral terminal"
+        );
+
+        let mut named_req = request("echo named-hc-out; exit 3", Duration::from_secs(30));
+        named_req.name = Some("dev".into());
+        let named_failing = launch(&state, &store, principal(), named_req, TaskId::new())
+            .await
+            .unwrap();
+        assert_eq!(named_failing.exit_code, Some(3));
+        assert!(
+            live(pane_of(&named_failing.task)).await,
+            "a named failure keeps its terminal for inspection"
         );
 
         let passing = launch(
@@ -787,10 +808,14 @@ mod tests {
         assert!(settle_unreported(&state, &long.task, Some(true)).await);
         let ended = store.get(&long.task.id).await.unwrap().unwrap();
         assert_eq!(ended.state, TaskState::Failed);
+        assert!(
+            !live(pane_of(&long.task)).await,
+            "an interrupted unnamed command closes its ephemeral terminal"
+        );
     }
 
     #[tokio::test]
-    async fn a_failing_command_reports_its_exit_code_and_keeps_its_pane() {
+    async fn a_failing_command_reports_its_exit_code_and_closes_ephemeral_tab() {
         let command = "echo hi; exit 3";
         let (herdr, store, handle) = run(
             screens(command, "hi\n", 3),
@@ -807,9 +832,10 @@ mod tests {
         assert_eq!(task.kind, TaskKind::Command);
         assert_eq!(task.goal, command);
         assert_eq!(handle.task, task);
-        assert!(
-            methods(&herdr, "tab.close").is_empty(),
-            "a failure keeps its pane"
+        assert_eq!(
+            methods(&herdr, "tab.close").len(),
+            1,
+            "an unnamed failure closes its ephemeral tab after persisting stdout_tail"
         );
 
         let create = &methods(&herdr, "tab.create")[0]["params"];
@@ -853,6 +879,26 @@ mod tests {
         let closed = methods(&herdr, "tab.close");
         assert_eq!(closed.len(), 1);
         assert_eq!(closed[0]["params"]["tab_id"], "w1:t9");
+    }
+
+    #[tokio::test]
+    async fn a_named_failing_command_keeps_its_pane() {
+        let command = "echo crashed; exit 3";
+        let screens = screens(command, "crashed\n", 3);
+        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect());
+        let state = output_state(&herdr);
+        let store = SqliteTaskStore::new(state.db.clone());
+        let mut req = request(command, Duration::from_secs(10));
+        req.name = Some("web".into());
+        let handle = launch(&state, &store, principal(), req, TaskId(ID.into()))
+            .await
+            .unwrap();
+        assert_eq!(handle.exit_code, Some(3));
+        assert_eq!(handle.task.state, TaskState::Failed);
+        assert!(
+            methods(&herdr, "tab.close").is_empty(),
+            "a named service failure keeps its pane for operator inspection"
+        );
     }
 
     #[cfg(unix)]
@@ -1181,7 +1227,7 @@ mod tests {
         let task = store.get(&TaskId(ID.into())).await.unwrap().unwrap();
         assert_eq!(task.state, TaskState::Failed);
         assert_eq!(task.exit_code, Some(2));
-        assert!(methods(&herdr, "tab.close").is_empty());
+        assert_eq!(methods(&herdr, "tab.close").len(), 1);
     }
 
     fn new_pane(shell_pid: u32) -> Value {

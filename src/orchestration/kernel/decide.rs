@@ -562,8 +562,9 @@ impl Step {
             .filter_map(|claim| {
                 let item = self.item(&claim.task_id)?;
                 Some(format!(
-                    "Verification failed: {} reported that `{}` did not pass.",
+                    "Verification failed: {} reported that `{}` did not pass (if it passes on the integrated branch, record `{}` with `passed: true` in `tasks.complete`).",
                     item.title.trim(),
+                    claim.command.trim(),
                     claim.command.trim()
                 ))
             })
@@ -571,11 +572,13 @@ impl Step {
         (!quoted.is_empty()).then(|| quoted.join(" "))
     }
 
-    /// Whether `claim` counts: its item works on (is not skipped or failed).
+    /// Whether `claim` counts: it has not been answered yet, and its item
+    /// works on (is not skipped or failed).
     fn claim_counts(&self, claim: &FailingClaim) -> bool {
-        self.item(&claim.task_id).is_some_and(|item| {
-            !matches!(item.status, ItemStatus::Skipped | ItemStatus::Failed { .. })
-        })
+        !claim.answered
+            && self.item(&claim.task_id).is_some_and(|item| {
+                !matches!(item.status, ItemStatus::Skipped | ItemStatus::Failed { .. })
+            })
     }
 
     /// Whether `task_id` waits frozen for its "continue".
@@ -612,11 +615,14 @@ impl Step {
     }
 
     /// Keep the checks result of `task_id` reports, bounded: claims, never
-    /// run. A new result replaces the task's failing claims.
+    /// run. A new result replaces the task's failing claims; a passing claim
+    /// reported by the Lead on the integrated branch supersedes older Bot
+    /// failing claims for the same command.
     fn record_reported(&mut self, task_id: &str, result: Option<&WorkResult>) {
         let Some(result) = result else {
             return;
         };
+        let is_lead = self.lead_id().as_deref() == Some(task_id);
         let gates = &mut self.state.gates;
         gates
             .failing_claims
@@ -626,12 +632,14 @@ impl Step {
             if command.is_empty() {
                 continue;
             }
+            if is_lead && claim.passed == Some(true) {
+                gates
+                    .failing_claims
+                    .retain(|existing| !claim_command_matches(&existing.command, command));
+            }
             // A failure counts whatever its length: it is kept shortened.
             if claim.passed == Some(false) && gates.failing_claims.len() < MAX_REPORTED {
-                let shown = match command.char_indices().nth(MAX_REPORTED_CHARS) {
-                    Some((at, _)) => format!("{}...", &command[..at]),
-                    None => command.to_owned(),
-                };
+                let shown = shortened_claim_command(command);
                 gates.failing_claims.push(FailingClaim {
                     task_id: task_id.into(),
                     command: shown,
@@ -2966,6 +2974,17 @@ impl Step {
             (None, GateStatus::Passed) => GateStatus::Passed,
             _ => GateStatus::Unverified,
         };
+        if let Some(curr) = current {
+            self.state.gates.failing_claims.retain(|claim| {
+                let Some(last_run) = final_runs
+                    .iter()
+                    .rfind(|run| claim_command_matches(&claim.command, &run.command))
+                else {
+                    return true;
+                };
+                !(last_run.exit_code == Some(0) && last_run.fingerprint.as_deref() == Some(curr))
+            });
+        }
         let claimed = self.claimed_failure();
         if status != GateStatus::Failed && claimed.is_none() {
             self.state.gates.verified = (status == GateStatus::Passed)
@@ -3026,6 +3045,19 @@ impl Step {
 /// of reviews started, which only grows (a given-back round is not reused).
 fn review_tag(gates: &super::types::Gates) -> String {
     format!("{}.{}", gates.generation, gates.reviews)
+}
+
+fn shortened_claim_command(command: &str) -> String {
+    match command.char_indices().nth(MAX_REPORTED_CHARS) {
+        Some((at, _)) => format!("{}...", &command[..at]),
+        None => command.to_owned(),
+    }
+}
+
+fn claim_command_matches(stored: &str, command: &str) -> bool {
+    let command = command.trim();
+    let stored = stored.trim();
+    stored == command || stored == shortened_claim_command(command)
 }
 
 fn requirement_text(text: &str) -> String {

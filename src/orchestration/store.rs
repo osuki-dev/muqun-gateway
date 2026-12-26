@@ -57,7 +57,7 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
 
 /// Reserve before launching anything. Only the caller that inserted may dispatch.
 /// Repeated requests return the same run, even after a crash during dispatch.
-pub(super) async fn reserve(
+pub(crate) async fn reserve(
     db: &SqliteStore,
     owner: String,
     request: Start,
@@ -191,7 +191,7 @@ pub(super) async fn file_root(db: &SqliteStore, id: String, task_id: String) -> 
 }
 
 /// Bind the run to its root task. Returns the revision this assigned.
-pub(super) async fn set_task_id(
+pub(crate) async fn set_task_id(
     db: &SqliteStore,
     id: String,
     task_id: String,
@@ -210,7 +210,7 @@ pub(super) async fn set_task_id(
     .await
 }
 
-pub(super) async fn read(db: &SqliteStore, id: String) -> anyhow::Result<Option<Run>> {
+pub(crate) async fn read(db: &SqliteStore, id: String) -> anyhow::Result<Option<Run>> {
     db.call(move |db| {
         Ok(db
             .query_row(

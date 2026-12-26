@@ -986,6 +986,37 @@ impl SessionHub for DynamicHub {
         Box::pin(async move { active.read_file(asid, path).await })
     }
 
+    fn present_peer_file<'a>(
+        &'a self,
+        peer_id: &'a str,
+        path: &'a str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<super::PresentedAsset, super::FileProbe>>
+                + Send
+                + 'a,
+        >,
+    > {
+        let active = self.active();
+        Box::pin(async move { active.present_peer_file(peer_id, path).await })
+    }
+
+    fn peer_asset_bytes_within<'a>(
+        &'a self,
+        peer_id: &'a str,
+        asset_id: &'a str,
+        limit: Option<u64>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<u8>, super::FileProbe>> + Send + 'a>,
+    > {
+        let active = self.active();
+        Box::pin(async move {
+            active
+                .peer_asset_bytes_within(peer_id, asset_id, limit)
+                .await
+        })
+    }
+
     fn list_mcp_upstreams(&self) -> HubFuture<'_, super::McpHubSnapshot> {
         let active = self.active();
         Box::pin(async move { active.list_mcp_upstreams().await })

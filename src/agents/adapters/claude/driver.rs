@@ -10,6 +10,7 @@ use crate::agents::ports::agent::AgentFuture;
 pub struct ClaudeProvider;
 impl AcpProvider for ClaudeProvider {
     const USES_LIVE_LIMITS_EPOCH: bool = true;
+    const SUPPORTS_BACKGROUND_SESSION: bool = true;
     fn observe_usage_update(store: &ObservedLimitsStore, update: &Value) {
         super::account_limits::observe_usage_update(store, update);
     }
@@ -150,6 +151,12 @@ impl AcpProvider for ClaudeProvider {
             directory.map(str::to_owned),
             owned,
             stop.clone(),
+        )))
+    }
+    fn move_native_session<'a>(id: &'a str, new_directory: &'a str) -> Option<AgentFuture<'a, ()>> {
+        Some(Box::pin(super::native_sessions::move_transcript(
+            id.to_owned(),
+            new_directory.to_owned(),
         )))
     }
     fn safe_error_message(error: &Value) -> Option<&'static str> {

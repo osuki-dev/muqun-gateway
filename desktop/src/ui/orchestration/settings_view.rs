@@ -692,7 +692,7 @@ fn build_pool_tier_rows(
                     .fill(if row_picker_open {
                         k.c.bg_accent.alpha(0.12)
                     } else {
-                        k.c.layer_02.alpha(0.55)
+                        k.c.surface_weak
                     })
                     .focusable(true)
                     .role("button")
@@ -792,8 +792,7 @@ fn build_pool_tier_rows(
             .gap(8.0)
             .center_y()
             .radius(k.radius.md)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_weak)
+            .fill(k.c.layer_02)
             .child(
                 Badge::new(format!("#{}", idx + 1))
                     .variant(BadgeVariant::Subtle)
@@ -907,8 +906,7 @@ pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             .px(18.0)
             .py(15.0)
             .radius(k.radius.lg)
-            .fill(k.c.layer_01.alpha(0.65))
-            .border(1.0, k.c.border_weak.alpha(0.55))
+            .fill(k.c.layer_01)
             .child(
                 row()
                     .w_full()
@@ -1020,8 +1018,7 @@ pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         .px(18.0)
         .py(16.0)
         .radius(k.radius.lg)
-        .fill(k.c.layer_01.alpha(0.65))
-        .border(1.0, k.c.border_weak.alpha(0.55))
+        .fill(k.c.layer_01)
         .child(
             row()
                 .w_full()
@@ -1216,7 +1213,7 @@ fn source_note(s: &UiState, k: &Kit) -> El {
         .center_y()
         .flex_wrap()
         .radius(k.radius.md)
-        .fill(k.c.layer_02.alpha(0.6))
+        .fill(k.c.layer_02)
         .child(icon(&glyphs::COMPUTER, 14.0).color(k.c.icon_muted))
         .child(
             text(message)
@@ -1256,7 +1253,11 @@ pub(super) fn scoped_pool_rows(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El 
                     .gap(8.0)
                     .center_y()
                     .flex_wrap()
-                    .child(text(tr_ref(s.cfg.general.language, title)).font(k.ty.small_medium))
+                    .child(
+                        text(tr_ref(s.cfg.general.language, title))
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base),
+                    )
                     .child(el().grow(1.0))
                     .child(tier_pool_add_menu(s, PoolScope::Run, k, layer, tier, add)),
             )

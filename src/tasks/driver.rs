@@ -218,12 +218,14 @@ pub(crate) fn spawn_follower(state: AppState) {
 
 /// One pass over the open tasks. Returns how many moved.
 pub(crate) async fn reconcile(state: &AppState) -> usize {
-    let moved = pass(state).await;
+    let mut moved = pass(state).await;
     // After the pass: the sweep's agent calls never hold it up. A stop that
     // failed is asked again (a cancelled mirror whose task there is still
-    // open is cancelled there).
+    // open is cancelled there), and `restart_on_boot` named resident commands
+    // whose pane closed across a host restart are re-launched.
     state.tasks.sweep_attempts(state).await;
     state.tasks.retry_owed_stops(state, |_| true).await;
+    moved += state.tasks.recover_resident_commands(state).await;
     moved
 }
 
@@ -425,6 +427,15 @@ async fn poll_command(state: &AppState, task: &Task) -> bool {
 }
 
 async fn settle_delegation(state: &AppState, task: &Task, agent_id: &str, asid: &str) -> bool {
+    if state.tasks.is_session_detached(asid)
+        && state.tasks.pending_queued_sends(&task.id) == 0
+        && !matches!(
+            task.state,
+            TaskState::Queued | TaskState::Dispatching | TaskState::Working
+        )
+    {
+        return false;
+    }
     // By the agent the task names: right after a start, before that agent is
     // attached, there is nobody to ask and nothing is concluded.
     let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await else {
@@ -478,7 +489,10 @@ async fn settle_delegation(state: &AppState, task: &Task, agent_id: &str, asid: 
         // working task whose session sits idle that long is not working. A
         // session not loaded since the restart says `unknown` rather than
         // idle (a native listing proves no idle state): it runs no turn either.
-        let ended_unseen = task.state == TaskState::Working
+        let waiting_on_lost_prompt = task.state == TaskState::Waiting
+            && !blocked
+            && no_pending_interactions(&manager, asid).await;
+        let ended_unseen = (task.state == TaskState::Working || waiting_on_lost_prompt)
             && matches!(
                 session.status,
                 AgentSessionStatus::Idle | AgentSessionStatus::Unknown
@@ -517,6 +531,22 @@ async fn settle_delegation(state: &AppState, task: &Task, agent_id: &str, asid: 
         SOURCE
     };
     settled(state, task, sourced(ended, source)).await
+}
+
+async fn no_pending_interactions(manager: &AgentManager, asid: &str) -> bool {
+    let perms_empty = manager
+        .agent()
+        .get_pending_permissions(asid)
+        .await
+        .map(|p| p.is_empty())
+        .unwrap_or(true);
+    let forms_empty = manager
+        .agent()
+        .get_pending_forms(asid)
+        .await
+        .map(|f| f.is_empty())
+        .unwrap_or(true);
+    perms_empty && forms_empty
 }
 
 /// A reopened task whose session shows no prompt after the agent's own

@@ -80,6 +80,8 @@ struct Theme {
     reduced_motion: bool,
     reduced_transparency: bool,
     text_scale: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window_opacity: Option<f32>,
     #[serde(serialize_with = "serialize_colors")]
     colors: [Color; 9],
 }
@@ -292,6 +294,11 @@ pub(crate) fn web_context(s: &UiState, include_workspace: bool) -> WebContext {
             reduced_motion: appearance.reduced_motion || s.system_reduced_motion.get(),
             reduced_transparency: appearance.reduced_transparency,
             text_scale: appearance.text_scale(),
+            window_opacity: if appearance.reduced_transparency {
+                None
+            } else {
+                appearance.custom_opacity()
+            },
             colors: colors(dark),
         },
         workspace,

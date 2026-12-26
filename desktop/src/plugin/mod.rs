@@ -29,6 +29,7 @@ pub(crate) mod draft;
 pub(crate) mod gateway_bridge;
 pub mod loader;
 pub mod manifest;
+pub mod mcp_capability;
 pub mod packages;
 pub mod watch;
 pub(crate) mod webview_preview;
@@ -39,8 +40,8 @@ pub use loader::{discover_plugins, BunScriptResponse, BunToastResponse, External
 pub use manifest::{
     PluginActionHook, PluginCategory, PluginCommandManifest, PluginCommandTarget,
     PluginContributes, PluginLifecycleManifest, PluginManifest, PluginMarkdownFence,
-    PluginRenderKind, PluginRepository, PluginSlot, PluginStatusBadge, PluginSurface,
-    PluginTileManifest,
+    PluginMcpManifest, PluginMcpScope, PluginRenderKind, PluginRepository, PluginSlot,
+    PluginStatusBadge, PluginSurface, PluginTileManifest,
 };
 
 /// Built-in plugins that stay on; their Settings toggle is disabled.
@@ -48,8 +49,8 @@ pub fn is_always_on(id: &str) -> bool {
     matches!(id, "terminal" | "settings")
 }
 
-/// Beta built-in plugins that start disabled until the owner explicitly opts in.
-pub const DEFAULT_OFF_PLUGINS: &[&str] = &["mao"];
+/// Beta or opt-in capability plugins that start disabled until the owner explicitly turns them on.
+pub const DEFAULT_OFF_PLUGINS: &[&str] = &["mao", "@muqun/plugin-freefall"];
 
 pub fn is_default_off(id: &str) -> bool {
     DEFAULT_OFF_PLUGINS.contains(&id)
@@ -417,6 +418,8 @@ pub trait DesktopPlugin: Send + Sync {
 
     /// Optional action button contributed to the session header (`tile_index = None`
     /// for single-session toolbar, `Some(i)` for split tile `i`).
+    /// Only built-in single-pane icons use this; external plugins and multi-tile
+    /// views contribute menu items via [`Self::append_session_menu_items`].
     fn render_session_header_action(
         &self,
         _s: &UiState,
@@ -424,6 +427,20 @@ pub trait DesktopPlugin: Send + Sync {
         _tile_index: Option<usize>,
     ) -> Option<El> {
         None
+    }
+
+    /// Optional items contributed to the session `...` overflow menu
+    /// (`tile_index = None` for single-session `session-more`, `Some(i)` for
+    /// split tile `i`). `include_core_panels` folds built-in Git/Activity
+    /// toggles into the menu when multiple split tiles are open.
+    fn append_session_menu_items(
+        &self,
+        menu: rune_kit::Menu,
+        _s: &UiState,
+        _tile_index: Option<usize>,
+        _include_core_panels: bool,
+    ) -> (rune_kit::Menu, bool) {
+        (menu, false)
     }
 
     /// Optional action button contributed to an edited-file tool card.
@@ -463,6 +480,16 @@ pub trait DesktopPlugin: Send + Sync {
 
     /// Clean up plugin-owned host state when the plugin is closed or disabled.
     fn on_close_windows(&self, _s: &mut UiState) {}
+
+    /// Declared Gateway MCP Hub capability registration, when this plugin provides one.
+    fn mcp_registration(&self) -> Option<mcp_capability::PluginMcpRegistration> {
+        None
+    }
+
+    /// Declared Gateway MCP Hub upstream server ID, for UI presentation in Settings.
+    fn mcp_upstream_id(&self) -> Option<&str> {
+        None
+    }
 
     /// Whether this plugin is currently in Beta preview.
     fn is_beta(&self) -> bool {
@@ -760,17 +787,98 @@ impl PluginRegistry {
             .collect()
     }
 
-    /// Session / split-tile header action buttons contributed by all enabled plugins.
+    /// Session / split-tile header action buttons contributed by enabled core
+    /// plugins. When multiple split tiles are open (`s.tiles.len() > 1`),
+    /// header actions collapse into the `...` overflow menu so narrow tiles
+    /// never crowd or overlap the session title.
     pub fn render_session_header_actions(
         &self,
         s: &UiState,
         k: &Kit,
         tile_index: Option<usize>,
     ) -> Vec<El> {
+        if tile_index.is_some() && s.tiles.len() > 1 {
+            return Vec::new();
+        }
         self.all_enabled(&s.cfg.plugins_disabled)
             .into_iter()
             .filter_map(|p| p.render_session_header_action(s, k, tile_index))
             .collect()
+    }
+
+    /// Append core panel toggles (`Panels` group: Git, Activity) and external
+    /// plugin session actions (`Plugins` group: e.g. Computer Use) into a
+    /// session's `...` overflow menu with clean section labels and separators.
+    pub fn append_session_menu_items(
+        &self,
+        mut menu: rune_kit::Menu,
+        s: &UiState,
+        tile_index: Option<usize>,
+        include_core_panels: bool,
+        had_prior_items: bool,
+    ) -> (rune_kit::Menu, bool) {
+        let language = s.cfg.general.language;
+        let enabled = self.all_enabled(&s.cfg.plugins_disabled);
+        let mut added_any = false;
+        let mut need_sep = had_prior_items;
+
+        if include_core_panels {
+            let mut core_menu = rune_kit::Menu::new("tmp-core");
+            let mut has_core = false;
+            for plugin in enabled
+                .iter()
+                .filter(|p| p.category() == PluginCategory::Core)
+            {
+                let (next_m, added) =
+                    plugin.append_session_menu_items(core_menu, s, tile_index, true);
+                core_menu = next_m;
+                has_core |= added;
+            }
+            let _ = core_menu;
+            if has_core {
+                if need_sep {
+                    menu = menu.separator();
+                }
+                menu = menu.group_label(tr_ref(language, "Panels"));
+                for plugin in enabled
+                    .iter()
+                    .filter(|p| p.category() == PluginCategory::Core)
+                {
+                    let (next_m, _) = plugin.append_session_menu_items(menu, s, tile_index, true);
+                    menu = next_m;
+                }
+                added_any = true;
+                need_sep = true;
+            }
+        }
+
+        let mut ext_probe = rune_kit::Menu::new("tmp-ext");
+        let mut has_ext = false;
+        for plugin in enabled
+            .iter()
+            .filter(|p| p.category() != PluginCategory::Core)
+        {
+            let (next_m, added) = plugin.append_session_menu_items(ext_probe, s, tile_index, false);
+            ext_probe = next_m;
+            has_ext |= added;
+        }
+        let _ = ext_probe;
+        if has_ext {
+            if need_sep {
+                menu = menu.separator();
+            }
+            menu = menu.group_label(tr_ref(language, "Plugins"));
+            for plugin in enabled
+                .iter()
+                .filter(|p| p.category() != PluginCategory::Core)
+            {
+                let (next_m, _) = plugin.append_session_menu_items(menu, s, tile_index, false);
+                menu = next_m;
+            }
+            added_any = true;
+        }
+
+        (menu, added_any)
     }
 
     /// Edited-file tool card actions contributed by all enabled plugins.
@@ -1882,6 +1990,45 @@ impl DesktopPlugin for GitPlugin {
         )
     }
 
+    fn append_session_menu_items(
+        &self,
+        menu: rune_kit::Menu,
+        s: &UiState,
+        tile_index: Option<usize>,
+        include_core_panels: bool,
+    ) -> (rune_kit::Menu, bool) {
+        if !include_core_panels {
+            return (menu, false);
+        }
+        let Some(target_asid) = (match tile_index {
+            Some(i) => s.tiles.get(i).and_then(|t| t.asid.as_deref()),
+            None => s.selected.as_deref(),
+        }) else {
+            return (menu, false);
+        };
+        if !s.is_session_git_repo(target_asid) {
+            return (menu, false);
+        }
+        let target_owned = target_asid.to_owned();
+        let language = s.cfg.general.language;
+        let active = s.is_git_window_open_for(Some(target_asid))
+            || match tile_index {
+                Some(i) => {
+                    s.tiles.get(i).and_then(|t| t.inline_panel)
+                        == Some(crate::ui::TileInlinePanel::Git)
+                }
+                None => s.active_tile_inline_panel() == Some(crate::ui::TileInlinePanel::Git),
+            };
+        let item = rune_kit::MenuItem::new(tr_ref(language, "Git"))
+            .icon(&icons::BRANCH)
+            .checked(active)
+            .on_select_tx(move |s: &mut UiState, tx: &mut rune::Tx| {
+                s.menu = None;
+                s.open_git_window_for_tx(Some(&target_owned), tx);
+            });
+        (menu.item(item), true)
+    }
+
     fn on_close_windows(&self, s: &mut UiState) {
         for tile in &mut s.tiles {
             if tile.inline_panel == Some(crate::ui::TileInlinePanel::Git) {
@@ -1983,6 +2130,37 @@ impl DesktopPlugin for ActivityPlugin {
                 .build(k)
                 .key(key),
         )
+    }
+
+    fn append_session_menu_items(
+        &self,
+        menu: rune_kit::Menu,
+        s: &UiState,
+        tile_index: Option<usize>,
+        include_core_panels: bool,
+    ) -> (rune_kit::Menu, bool) {
+        if !include_core_panels {
+            return (menu, false);
+        }
+        let language = s.cfg.general.language;
+        let active = match tile_index {
+            Some(i) => {
+                s.tiles.get(i).and_then(|t| t.inline_panel)
+                    == Some(crate::ui::TileInlinePanel::Activity)
+            }
+            None => s.active_tile_inline_panel() == Some(crate::ui::TileInlinePanel::Activity),
+        };
+        let item = rune_kit::MenuItem::new(tr_ref(language, "Activity"))
+            .icon(&icons::catalog::STACK)
+            .checked(active)
+            .on_select(move |s: &mut UiState| {
+                s.menu = None;
+                match tile_index {
+                    Some(i) => s.toggle_tile_inline_panel(i, crate::ui::TileInlinePanel::Activity),
+                    None => s.toggle_activity_panel(),
+                }
+            });
+        (menu.item(item), true)
     }
 
     fn on_close_windows(&self, s: &mut UiState) {

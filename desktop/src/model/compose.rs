@@ -556,6 +556,10 @@ pub enum ComposerUpdate {
         hits: Vec<FileHit>,
     },
     SessionCatalogChanged(AgentSessionId),
+    ModelSwitchDeferred {
+        asid: AgentSessionId,
+        model: ModelRef,
+    },
     ModelSwitchFailed(AgentSessionId),
     Catalog {
         request: u64,
@@ -600,6 +604,13 @@ static LATEST_FILES: AtomicU64 = AtomicU64::new(0);
 
 fn push(inbox: &Inbox, update: ComposerUpdate) {
     inbox.push(Update::Composer(Box::new(update)));
+}
+
+/// Legacy Gateways returned this error when switching models on an active ACP
+/// turn before mid-turn `session/set_config_option` support was enabled.
+pub fn is_busy_model_switch_refusal(err: &HubError) -> bool {
+    err.to_string()
+        .contains("model changes require an idle session")
 }
 
 /// Inspect a `POST .../command` response for a structured command error
@@ -745,6 +756,10 @@ pub async fn run(
             match hub.switch_model(&asid, &model).await {
                 Ok(()) => {
                     push(&inbox, ComposerUpdate::SessionCatalogChanged(asid));
+                    None
+                }
+                Err(err) if is_busy_model_switch_refusal(&err) => {
+                    push(&inbox, ComposerUpdate::ModelSwitchDeferred { asid, model });
                     None
                 }
                 Err(err) => {
@@ -1604,5 +1619,18 @@ mod tests {
         }))
         .unwrap_err();
         assert!(err.to_string().contains("unknown slash command"), "{err}");
+    }
+
+    #[test]
+    fn busy_acp_model_switch_refusal_is_detected_for_idle_deferral() {
+        let legacy_busy = HubError::Agent(muqun_gateway::agents::ports::AgentError::NotAvailable(
+            "ACP session is busy; model changes require an idle session".into(),
+        ));
+        assert!(is_busy_model_switch_refusal(&legacy_busy));
+
+        let invalid = HubError::Agent(muqun_gateway::agents::ports::AgentError::InvalidRequest(
+            "ACP model choice is not offered by this session".into(),
+        ));
+        assert!(!is_busy_model_switch_refusal(&invalid));
     }
 }

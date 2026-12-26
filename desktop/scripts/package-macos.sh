@@ -24,6 +24,18 @@ cp "$ROOT/LICENSE" "$ROOT/LICENSE-MIT" "$ROOT/desktop/assets/glyphs/LICENSE-octi
 for file in plugin.json review.ts README.md; do
   cp "$ROOT/desktop/assets/plugins/review-center/$file" "$RES/bundled-plugins/review-center/"
 done
+if [[ -d "$ROOT/desktop/plugins" ]]; then
+  for pkg_dir in "$ROOT"/desktop/plugins/*; do
+    [[ -d "$pkg_dir" && -f "$pkg_dir/package.json" ]] || continue
+    pkg_name="$(basename "$pkg_dir")"
+    [[ "$pkg_name" == "node_modules" ]] && continue
+    mkdir -p "$RES/bundled-plugins/$pkg_name"
+    for item in "$pkg_dir"/*; do
+      [[ "$(basename "$item")" == "node_modules" ]] && continue
+      cp -R "$item" "$RES/bundled-plugins/$pkg_name/"
+    done
+  done
+fi
 for size in 16 32 128 256 512; do
   sips -z "$size" "$size" "$ROOT/desktop/assets/icons/app-icon.png" --out "$STAGE/AppIcon.iconset/icon_${size}x${size}.png" >/dev/null
   double=$((size * 2))

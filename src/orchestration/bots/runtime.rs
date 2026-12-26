@@ -265,7 +265,6 @@ async fn lookup_home_locked(
                     if explicit_cwd {
                         if let Some(ref dir) = target_cwd {
                             if info.directory.as_deref() != Some(dir.as_str())
-                                && matches!(agent_kind.as_str(), "opencode" | "pi")
                                 && manager
                                     .agent()
                                     .move_session(&info.asid.0, dir)

@@ -154,6 +154,11 @@ async fn deliver_one(state: &AppState, child: Task, target: &NoticeTarget) -> us
     if state.tasks.is_told(&child).await {
         return 0;
     }
+    if let Some(why) = stale_pre_restart_notice(state, &child, target).await {
+        tracing::info!(task = %child.id.0, why, "notices: suppressing stale pre-restart notice");
+        state.tasks.told_task(&child).await;
+        return 0;
+    }
     let readiness = match parent_ended(state, &child).await {
         Some(why) => Ready::Never(why),
         None => ready(state, target).await,
@@ -209,6 +214,59 @@ async fn deliver_one(state: &AppState, child: Task, target: &NoticeTarget) -> us
     }
 }
 
+/// Whether `child` settled before this Gateway process booted and its parent
+/// run or session had already finished, heard, or progressed past that state
+/// before the restart (preventing day-old pre-restart tasks from waking Lead
+/// on reboot while still delivering fresh post-boot `RESTART_INTERRUPTED` moves).
+async fn stale_pre_restart_notice(
+    state: &AppState,
+    child: &Task,
+    target: &NoticeTarget,
+) -> Option<&'static str> {
+    let boot_ms = state.tasks.started_ms();
+    if child.updated_ms >= boot_ms {
+        return None;
+    }
+    if let Some(run_id) = state.tasks.run_of(&child.id).await.ok().flatten() {
+        if let Ok(Some(run)) = crate::orchestration::store::read(&state.db, run_id).await {
+            if crate::orchestration::attention::finished(&run) {
+                return Some("orchestration run already finished before restart");
+            }
+            let gates = &run.state.gates;
+            if let Some(note) = gates.notes.iter().rev().find(|n| n.task_id == child.id.0) {
+                if note.read || note.seq <= gates.heard {
+                    return Some("result already heard by run Lead before restart");
+                }
+            } else if gates.heard > 0 && gates.unheard() == 0 {
+                return Some("all pre-restart Bot settles already heard by Lead");
+            }
+        }
+    }
+    if matches!(child.state, TaskState::IdleUnconfirmed | TaskState::Waiting)
+        && state.tasks.pending_queued_sends(&child.id) == 0
+    {
+        if boot_ms.saturating_sub(child.updated_ms) > 6 * 60 * 60 * 1000
+            && child.state == TaskState::IdleUnconfirmed
+        {
+            return Some("stale pre-restart idle_unconfirmed task");
+        }
+        if let NoticeTarget::Session { agent_id, asid } = target {
+            if let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await {
+                if let Ok(parent_session) = manager.sessions().get_session(asid).await {
+                    if parent_session.updated_ms < boot_ms
+                        && parent_session.updated_ms > child.updated_ms.saturating_add(5_000)
+                    {
+                        return Some(
+                            "parent session already progressed after child settled before restart",
+                        );
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 async fn deliver_barrier_group(
     state: &AppState,
     target: &NoticeTarget,
@@ -227,6 +285,11 @@ async fn deliver_barrier_group(
         match state.tasks.task(&child.id).await {
             Ok(Some(now)) if now.seq == child.seq && REPORTED_STATES.contains(&now.state) => {}
             _ => continue,
+        }
+        if let Some(why) = stale_pre_restart_notice(state, &child, target).await {
+            tracing::info!(task = %child.id.0, barrier_group = %group, why, "notices: suppressing stale pre-restart notice");
+            state.tasks.told_task(&child).await;
+            continue;
         }
         if let Some(why) = parent_ended(state, &child).await {
             tracing::info!(task = %child.id.0, barrier_group = %group, why, "notices: the parent is not told");
@@ -690,17 +753,126 @@ pub(crate) async fn task_report_body(state: &AppState, child: &Task) -> Option<S
         .filter(|p| !p.is_empty() && !raw.contains(*p))
         .collect();
     if !missing_observed.is_empty() {
-        if !raw.is_empty() {
-            raw.push_str("\n\n");
+        let (still_modified, reverted_touches) =
+            partition_observed_files(child.cwd.as_deref(), child.created_ms, &missing_observed)
+                .await;
+        if !still_modified.is_empty() {
+            if !raw.is_empty() {
+                raw.push_str("\n\n");
+            }
+            raw.push_str(&format_compact_file_list(
+                "Observed modified files (session timeline)",
+                &still_modified,
+            ));
         }
-        raw.push_str(&format_compact_file_list(
-            "Observed modified files (session timeline)",
-            &missing_observed,
-        ));
+        if !reverted_touches.is_empty() {
+            if !raw.is_empty() {
+                raw.push_str("\n\n");
+            }
+            raw.push_str(&format_compact_file_list(
+                "Touched during turn, clean at finish (session timeline)",
+                &reverted_touches,
+            ));
+        }
     }
     let (redacted, _) = crate::mcp::reducer::redact_secrets(&raw);
     let trimmed = redacted.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Partition timeline-observed files in a git worktree into files still dirty
+/// or committed during the task versus files touched mid-turn and reverted
+async fn git_stdout_in(dir: &std::path::Path, args: &[&str]) -> Option<String> {
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Partition timeline-observed files in a git worktree into files still dirty
+/// or committed during the task versus files touched mid-turn and reverted
+/// clean before completion. Non-git workspaces keep all paths in the first set.
+async fn partition_observed_files<'a>(
+    cwd: Option<&str>,
+    created_ms: u64,
+    paths: &[&'a str],
+) -> (Vec<&'a str>, Vec<&'a str>) {
+    use std::collections::HashSet;
+    use std::path::Path;
+
+    let Some(cwd_str) = cwd.filter(|s| !s.trim().is_empty()) else {
+        return (paths.to_vec(), Vec::new());
+    };
+    let dir = Path::new(cwd_str);
+    if !dir.is_dir() {
+        return (paths.to_vec(), Vec::new());
+    }
+    let Some(toplevel_raw) = git_stdout_in(dir, &["rev-parse", "--show-toplevel"]).await else {
+        return (paths.to_vec(), Vec::new());
+    };
+    let toplevel = Path::new(toplevel_raw.trim());
+    if !toplevel.is_dir() {
+        return (paths.to_vec(), Vec::new());
+    }
+
+    let mut active: HashSet<String> = HashSet::new();
+    let mut record_repo_rel = |rel: &str| {
+        let trimmed = rel.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            return;
+        }
+        let abs = toplevel.join(trimmed);
+        let norm = crate::orchestration::normalize_changed_path(cwd_str, &abs.to_string_lossy());
+        if !norm.is_empty() {
+            active.insert(norm);
+        }
+    };
+
+    if let Some(status_out) = git_stdout_in(dir, &["status", "--porcelain=v1", "-uall"]).await {
+        for line in status_out.lines() {
+            if line.len() > 3 {
+                let entry = &line[3..];
+                if let Some((old_p, new_p)) = entry.split_once(" -> ") {
+                    record_repo_rel(old_p);
+                    record_repo_rel(new_p);
+                } else {
+                    record_repo_rel(entry);
+                }
+            }
+        }
+    } else {
+        return (paths.to_vec(), Vec::new());
+    }
+
+    let since_arg = format!("--since=@{}", created_ms / 1000);
+    if let Some(log_out) =
+        git_stdout_in(dir, &["log", &since_arg, "--name-only", "--pretty=format:"]).await
+    {
+        for line in log_out.lines() {
+            record_repo_rel(line);
+        }
+    }
+
+    let mut modified = Vec::new();
+    let mut reverted = Vec::new();
+    for &path in paths {
+        let norm = crate::orchestration::normalize_changed_path(cwd_str, path);
+        if active.contains(path) || (!norm.is_empty() && active.contains(&norm)) {
+            modified.push(path);
+        } else {
+            reverted.push(path);
+        }
+    }
+    (modified, reverted)
 }
 
 /// The line a parent is told: who, how it ended, and what it said.
@@ -783,15 +955,44 @@ pub(crate) async fn message(state: &AppState, child: &Task) -> String {
         None
     };
     let result = markdown_result_with_hint(&raw, MAX_RESULT_CHARS, Some(&child.id.0));
+    let waiting_how = if child.state == TaskState::Waiting {
+        match state
+            .tasks
+            .waiting_state_json(state, &child.id, child.state, &child.binding)
+            .await
+            .as_ref()
+            .and_then(|v| v.get("kind").and_then(serde_json::Value::as_str))
+        {
+            Some("tool_permission") => {
+                "needs an answer (waiting for tool permission approval; send instructions via tasks.send to interrupt and redirect, or approve in Desktop)"
+            }
+            Some("question_form") => {
+                "needs an answer (waiting for question form reply via tasks.send)"
+            }
+            Some("caller_reply") => {
+                "needs an answer (blocked via tasks.complete; reply via tasks.send)"
+            }
+            Some("quota_hold") => {
+                "needs an answer (waiting for model quota reset or pool failover)"
+            }
+            _ => "needs an answer",
+        }
+    } else {
+        "needs an answer"
+    };
     let (how, fallback) = match child.state {
         TaskState::Done => ("finished", "it is done."),
-        TaskState::Waiting => ("needs an answer", "it is waiting for you."),
+        TaskState::Waiting => (waiting_how, "it is waiting for you."),
         TaskState::IdleUnconfirmed if restart_interrupted => (
             "was interrupted by a gateway restart before calling tasks.complete (its session is preserved; resume via tasks.send or reuse_task_id)",
             "its turn was interrupted by a gateway restart.",
         ),
+        TaskState::IdleUnconfirmed if !result.is_empty() => (
+            "finished its turn with a reply (without calling tasks.complete)",
+            "it left no message.",
+        ),
         TaskState::IdleUnconfirmed => (
-            "stopped without saying it is finished",
+            "stopped without leaving a reply or calling tasks.complete",
             "it left no message.",
         ),
         TaskState::Cancelled => (
@@ -1625,5 +1826,49 @@ mod tests {
         );
         let review_body = append_work_result("Reviewed diff.".into(), &res, true);
         assert!(review_body.contains("**Review (pass):**"), "{review_body}");
+    }
+
+    #[cfg_attr(windows, ignore = "git test helper assumes POSIX env")]
+    #[tokio::test]
+    async fn partition_observed_files_separates_reverted_mid_turn_touches_from_real_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let git = |args: &[&str], date: Option<&str>| {
+            let mut cmd = std::process::Command::new("git");
+            cmd.args(args)
+                .current_dir(root)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com");
+            if let Some(d) = date {
+                cmd.env("GIT_AUTHOR_DATE", d).env("GIT_COMMITTER_DATE", d);
+            }
+            assert!(cmd.output().unwrap().status.success());
+        };
+        git(&["init"], None);
+        std::fs::write(root.join("reverted.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(root.join("committed.ts"), "export const b = 1;\n").unwrap();
+        std::fs::write(root.join("dirty.ts"), "export const c = 1;\n").unwrap();
+        git(&["add", "."], None);
+        git(&["commit", "-m", "baseline"], Some("2026-01-01T00:00:00Z"));
+
+        let task_created_ms = crate::tasks::domain::now_ms();
+
+        // Simulate Bot committing `committed.ts`, modifying `dirty.ts`, and touching then reverting `reverted.ts`.
+        std::fs::write(root.join("committed.ts"), "export const b = 2;\n").unwrap();
+        git(&["add", "committed.ts"], None);
+        git(&["commit", "-m", "bot change"], None);
+
+        std::fs::write(root.join("dirty.ts"), "export const c = 2;\n").unwrap();
+        std::fs::write(root.join("reverted.ts"), "export const a = 999;\n").unwrap();
+        std::fs::write(root.join("reverted.ts"), "export const a = 1;\n").unwrap();
+
+        let observed = ["committed.ts", "dirty.ts", "reverted.ts"];
+        let (modified, reverted) =
+            partition_observed_files(Some(&root.to_string_lossy()), task_created_ms, &observed)
+                .await;
+        assert_eq!(modified, vec!["committed.ts", "dirty.ts"]);
+        assert_eq!(reverted, vec!["reverted.ts"]);
     }
 }

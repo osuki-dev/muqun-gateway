@@ -128,7 +128,7 @@ fn pill(k: &Kit, key: String, label: String, open: bool, faint: bool) -> El {
         .fill(if open {
             k.c.bg_accent.alpha(0.12)
         } else {
-            k.c.layer_02.alpha(0.55)
+            k.c.surface_weak
         })
         .focusable(true)
         .role("button")
@@ -232,8 +232,7 @@ fn bot_row(s: &UiState, k: &Kit, bot: &MaoBot, busy: bool) -> El {
         .gap(8.0)
         .center_y()
         .radius(k.radius.md)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_weak)
+        .fill(k.c.layer_02)
         .child(agents::mark(&bot.spec.agent, 14.0, s.dark))
         .child(
             text(clean_line(&bot.name, SHOWN_NAME))
@@ -325,7 +324,7 @@ fn editor(s: &UiState, k: &Kit, layer: &mut Vec<El>, draft: &Draft) -> El {
                 .gap(2.0)
                 .center_y()
                 .radius(k.radius.md)
-                .fill(k.c.layer_02.alpha(0.55))
+                .fill(k.c.surface_weak)
                 .child(
                     text(spec_label(s, spec))
                         .font(k.ty.small)

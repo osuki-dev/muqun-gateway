@@ -52,6 +52,7 @@ impl AcpProvider for RecoverableFixture {
                 streamed: None,
                 last_user,
                 last_assistant,
+                compact_replay: None,
             })
         })
     }
@@ -1648,6 +1649,7 @@ fn multi_turn_snapshot_projection_scopes_strictly_to_the_final_turn() {
         streamed: None,
         last_user: Some("q2".into()),
         last_assistant: None,
+        compact_replay: None,
     };
     assert!(
         !AcpDriver::<RecoverableFixture>::snapshot_matches_projection(&unanswered, &projection,)
@@ -1659,6 +1661,7 @@ fn multi_turn_snapshot_projection_scopes_strictly_to_the_final_turn() {
         streamed: None,
         last_user: Some("q2".into()),
         last_assistant: Some("a1".into()),
+        compact_replay: None,
     };
     assert!(
         !AcpDriver::<RecoverableFixture>::snapshot_matches_projection(&leaked_turn1, &projection,)
@@ -1674,6 +1677,7 @@ fn multi_turn_snapshot_projection_scopes_strictly_to_the_final_turn() {
         streamed: None,
         last_user: Some("q2".into()),
         last_assistant: Some(String::new()),
+        compact_replay: None,
     };
     assert!(
         !AcpDriver::<RecoverableFixture>::snapshot_matches_projection(&tool_only, &projection,)
@@ -1709,9 +1713,35 @@ fn multi_turn_snapshot_projection_scopes_strictly_to_the_final_turn() {
         streamed: None,
         last_user: Some("q2".into()),
         last_assistant: Some("a2".into()),
+        compact_replay: None,
     };
     assert!(
         AcpDriver::<RecoverableFixture>::snapshot_matches_projection(&settled_a2, &projection,)
+    );
+
+    // Cold `session/load` of a compacted session replays the post-compaction
+    // summary prompt (with or without a subsequent assistant turn).
+    let mut compact_proj = Projection::new(false);
+    compact_proj
+        .update(&json!({
+            "sessionUpdate":"user_message_chunk",
+            "messageId":"c2",
+            "content":{"type":"text","text":"Continued session.\nSummary:\nDone."}
+        }))
+        .unwrap();
+    let compacted_snap = NativeSnapshot {
+        session_id: "s1".into(),
+        entries: vec![json!({"user":"q1","assistant":"a1"})],
+        streamed: None,
+        last_user: Some("q1".into()),
+        last_assistant: Some("a1".into()),
+        compact_replay: Some(("Continued session.\nSummary:\nDone.".into(), None)),
+    };
+    assert!(
+        AcpDriver::<RecoverableFixture>::snapshot_matches_projection(
+            &compacted_snap,
+            &compact_proj,
+        )
     );
 }
 
@@ -1726,6 +1756,12 @@ async fn capacity_eviction_parks_oldest_idle_within_warm_window_without_stalling
     );
     // 1-hour warm window: background timer will never fire during this test.
     driver.set_idle_timeout(Duration::from_secs(3600));
+    assert_eq!(
+        DEFAULT_MAX_CONNECTIONS, 0,
+        "production ACP sessions must not enforce a hardcoded Gateway cap"
+    );
+    const TEST_CAP: usize = 16;
+    driver.set_max_connections(TEST_CAP);
 
     // Create 3 blank unsaved sessions first (older `last_activity`, so they rank
     // ahead of saved sessions and will be DECLINED by `retire_idle`!).
@@ -1742,9 +1778,9 @@ async fn capacity_eviction_parks_oldest_idle_within_warm_window_without_stalling
         blank_ids.push(info.asid.0);
     }
 
-    // Fill the remaining slots up to `MAX_CONNECTIONS` with prompted, saved idle sessions.
+    // Fill the remaining slots up to `TEST_CAP` with prompted, saved idle sessions.
     let mut saved_ids = Vec::new();
-    for idx in 3..MAX_CONNECTIONS {
+    for idx in 3..TEST_CAP {
         let info = driver.create_session(None, None, None).await.unwrap();
         let id = info.asid.0;
         driver.send_prompt(&id, "hello", &[], None).await.unwrap();
@@ -1759,9 +1795,9 @@ async fn capacity_eviction_parks_oldest_idle_within_warm_window_without_stalling
             .last_activity = tokio::time::Instant::now() - Duration::from_secs(age_secs);
         saved_ids.push(id);
     }
-    assert_eq!(driver.sessions.lock().unwrap().len(), MAX_CONNECTIONS);
+    assert_eq!(driver.sessions.lock().unwrap().len(), TEST_CAP);
 
-    // Creating session `MAX_CONNECTIONS + 1` must skip the 3 declined blank sessions
+    // Creating session `TEST_CAP + 1` must skip the 3 declined blank sessions
     // immediately (well under `RETIREMENT_TIMEOUT` = 15s!) and park the oldest saved one.
     let started = std::time::Instant::now();
     let extra = driver
@@ -1773,7 +1809,7 @@ async fn capacity_eviction_parks_oldest_idle_within_warm_window_without_stalling
         "declined candidates must not stall for RETIREMENT_TIMEOUT (elapsed {:?})",
         started.elapsed()
     );
-    assert_eq!(driver.sessions.lock().unwrap().len(), MAX_CONNECTIONS);
+    assert_eq!(driver.sessions.lock().unwrap().len(), TEST_CAP);
     for blank in &blank_ids {
         assert!(
             driver.retained(blank).is_some(),

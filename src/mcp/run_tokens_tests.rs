@@ -1845,3 +1845,110 @@ async fn warm_lead_token_keeps_reading_run_children_after_run_approves() {
     assert_eq!(status, StatusCode::OK);
     assert!(reads(&state, &warm_lead_token, &child).await);
 }
+
+#[tokio::test]
+async fn unattributed_session_restriction_never_revokes_other_local_bot_or_lead_tokens() {
+    let state = with_agent().await;
+    // Simulate an older pruned parent task leaving an uncleared `unattributed`
+    // row in `task_restricted_sessions` for this agent, which sets
+    // `runtime_block(c, AGENT) == Some(...)`.
+    state
+        .db
+        .call(|c| {
+            c.execute(
+                "INSERT INTO task_restricted_sessions(agent_id, asid, title, cwd, since_ms, \
+                 reason) VALUES(?1, 'pruned-old-session', 'Old session', '/tmp', 50, \
+                 'unattributed')",
+                [AGENT],
+            )?;
+            assert!(crate::tasks::store_sqlite::runtime_block(c, AGENT)?.is_some());
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let bot = run_task(&state, "local-bot-quota", TaskState::Working, 0).await;
+    let (bot_token, _) = handed(&state, &bot, 1, Role::Bot, "local-bot-quota").await;
+
+    // Ending the Bot's attempt (e.g. on quota exhaustion) and running the
+    // background token sweeper must downgrade the warm local token to
+    // `TokenBinding::Runtime` (`200 OK`), never hard-revoking it into `403`.
+    revoke_attempt(&state, &bot.0, 1).await.unwrap();
+    crate::mcp::issue::sweep_task_tokens(&state).await;
+
+    let (status, names) = tools(&state, &bot_token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(names.iter().any(|n| n == "tasks.read"));
+    assert_eq!(
+        state
+            .mcp_tokens
+            .resolve(&bot_token)
+            .await
+            .unwrap()
+            .live()
+            .map(|s| s.binding),
+        Some(TokenBinding::Runtime {
+            agent_id: AGENT.into(),
+        })
+    );
+}
+
+#[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
+#[tokio::test]
+async fn live_lead_quota_attempt_with_failed_failover_heals_on_mcp_call() {
+    let state = with_agent().await;
+    let lead = run_task(&state, "quota-lead-asid", TaskState::Working, 0).await;
+    let lead_id = lead.0.clone();
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "UPDATE orchestration_runs SET task_id = ?1, request = ?3 WHERE id = ?2",
+                rusqlite::params![
+                    lead_id,
+                    RUN,
+                    r#"{"client_ref":"c","goal":"g","cwd":"/tmp","coordinator":"claude","model":null,"variant":null}"#
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let (lead_token, _) = handed(&state, &lead, 1, Role::Lead, "quota-lead-asid").await;
+    let first_child = delegate(&state, &lead_token).await;
+
+    // Simulate attempt 1 ending on `quota`, `revoke_attempt` downgrading the
+    // warm token, and failover attempt 2 failing to start (`asid IS NULL`).
+    let quota_task = lead.0.clone();
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "UPDATE task_attempts SET ended_ms = 100, end_reason = 'quota', \
+                 end_requested = 'settled' WHERE task_id = ?1 AND n = 1",
+                [&quota_task],
+            )?;
+            c.execute(
+                "INSERT INTO task_attempts(task_id, n, agent, asid, started_ms, ended_ms, \
+                 end_reason, end_requested) VALUES(?1, 2, ?2, NULL, 110, 120, 'start_failed', \
+                 'settled')",
+                rusqlite::params![quota_task, AGENT],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    revoke_attempt(&state, &lead.0, 1).await.unwrap();
+
+    // When the user continues conversing in `quota-lead-asid` (e.g. after
+    // switching model or quota reset), its warm token auto-heals back to the
+    // live run's Lead credential on `/mcp`, reads existing Bots, and delegates
+    // new Bots under `RUN`.
+    assert!(reads(&state, &lead_token, &first_child).await);
+    let second_child = delegate(&state, &lead_token).await;
+    assert_eq!(
+        state.tasks.run_of(&second_child).await.unwrap().as_deref(),
+        Some(RUN)
+    );
+}

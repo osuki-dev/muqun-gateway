@@ -31,14 +31,12 @@ fn matches_search(plugin: &dyn DesktopPlugin, language: Language, query: &str) -
 }
 
 fn default_surface(plugin: &dyn DesktopPlugin) -> Option<PluginSlot> {
-    [
-        PluginSlot::Page,
-        PluginSlot::Drawer,
-        PluginSlot::Tile,
-        PluginSlot::Modal,
-    ]
-    .into_iter()
-    .find(|slot| plugin.supports_surface(*slot))
+    plugin.surfaces().into_iter().find(|slot| {
+        matches!(
+            slot,
+            PluginSlot::Page | PluginSlot::Drawer | PluginSlot::Tile | PluginSlot::Modal
+        )
+    })
 }
 
 fn surface_label(slot: PluginSlot, language: Language) -> &'static str {
@@ -75,6 +73,9 @@ fn card(s: &UiState, k: &Kit, plugin: &dyn DesktopPlugin, width: f32) -> El {
     let fences = plugin.markdown_fence_languages();
     if !fences.is_empty() {
         sub_parts.push(format!("```{}", fences.join(", ")));
+    }
+    if let Some(mcp_id) = plugin.mcp_upstream_id() {
+        sub_parts.push(format!("mcp:{mcp_id}"));
     }
     let subtitle_line = sub_parts.join(" · ");
 
@@ -220,6 +221,8 @@ fn card(s: &UiState, k: &Kit, plugin: &dyn DesktopPlugin, width: f32) -> El {
         let perm_label = match perm {
             "composer.draft.append" => tr_ref(language, "Draft access"),
             "gateway.bridge" => tr_ref(language, "Gateway bridge"),
+            "config.sync" => tr_ref(language, "Config sync"),
+            "mcp.provider" => tr_ref(language, "MCP capability"),
             _ => perm,
         };
         tags = tags.child(
@@ -279,7 +282,16 @@ fn card(s: &UiState, k: &Kit, plugin: &dyn DesktopPlugin, width: f32) -> El {
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
                 .disabled(!enabled)
-                .on_press(move |s: &mut UiState| s.switch_plugin_surface(&open_id, slot))
+                .on_press(move |s: &mut UiState| {
+                    if slot == PluginSlot::Drawer && s.mode == crate::ui::Mode::Settings {
+                        s.mode = if s.selected.is_some() || s.in_split() {
+                            crate::ui::Mode::Session
+                        } else {
+                            crate::ui::Mode::Home
+                        };
+                    }
+                    s.switch_plugin_surface(&open_id, slot);
+                })
                 .build(k)
                 .key(format!("plugin-open-{id}")),
         );
@@ -296,16 +308,8 @@ fn card(s: &UiState, k: &Kit, plugin: &dyn DesktopPlugin, width: f32) -> El {
         .fill(if enabled {
             k.c.layer_01
         } else {
-            k.c.layer_01.alpha(0.55)
+            k.c.layer_01.alpha(k.c.layer_01.a * 0.65)
         })
-        .border(
-            1.0,
-            if enabled {
-                k.c.border_weak
-            } else {
-                k.c.border_weak.alpha(0.6)
-            },
-        )
         .child(header);
 
     if !desc_text.is_empty() {
@@ -629,5 +633,48 @@ mod tests {
         }
         assert!(!matches_search(&plugin, Language::En, "unrelated"));
         assert!(!matches_search(&plugin, Language::En, "requests unrelated"));
+    }
+
+    struct OrderedSurfacePlugin {
+        surfaces: Vec<PluginSlot>,
+    }
+    impl DesktopPlugin for OrderedSurfacePlugin {
+        fn id(&self) -> &'static str {
+            "ordered-surface"
+        }
+        fn title(&self, _: Language) -> String {
+            "Ordered Surface".into()
+        }
+        fn icon(&self) -> &'static rune::Icon {
+            &crate::ui::icons::GRID
+        }
+        fn surfaces(&self) -> Vec<PluginSlot> {
+            self.surfaces.clone()
+        }
+        fn render_tile(
+            &self,
+            _: &crate::plugin::PluginViewContext<'_>,
+            _: &mut Vec<El>,
+        ) -> Option<El> {
+            None
+        }
+    }
+
+    #[test]
+    fn default_surface_respects_plugin_declared_preference_order() {
+        let dock_first = OrderedSurfacePlugin {
+            surfaces: vec![PluginSlot::Drawer, PluginSlot::Tile, PluginSlot::Page],
+        };
+        assert_eq!(default_surface(&dock_first), Some(PluginSlot::Drawer));
+
+        let tile_first = OrderedSurfacePlugin {
+            surfaces: vec![PluginSlot::Tile, PluginSlot::Page, PluginSlot::Drawer],
+        };
+        assert_eq!(default_surface(&tile_first), Some(PluginSlot::Tile));
+
+        let page_first = OrderedSurfacePlugin {
+            surfaces: vec![PluginSlot::Page, PluginSlot::Tile, PluginSlot::Drawer],
+        };
+        assert_eq!(default_surface(&page_first), Some(PluginSlot::Page));
     }
 }

@@ -219,8 +219,8 @@ fn agent_header(
         _ => (
             k.c.text_faint,
             k.c.text_muted,
-            k.c.layer_02.alpha(0.75),
-            k.c.border_weak.alpha(0.45),
+            k.c.layer_02,
+            rune::Color::TRANSPARENT,
         ),
     };
     let standing_pill = hrow()
@@ -277,7 +277,10 @@ fn agent_header(
         .key("chevron")
         .size(22.0, 22.0)
         .radius(k.radius.sm)
-        .fill(k.c.layer_02.alpha(if expanded { 0.85 } else { 0.45 }))
+        .fill(
+            s.look()
+                .tint(k.c.layer_02, if expanded { 0.85 } else { 0.45 }),
+        )
         .center()
         .child(crate::ui::art::directional_arrow(
             s,
@@ -498,14 +501,9 @@ pub(super) fn page(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
             .w_full()
             .gap(0.0)
             .radius(k.radius.lg)
-            .fill(k.c.layer_01.alpha(if expanded { 0.80 } else { 0.58 }))
-            .border(
-                1.0,
-                if expanded {
-                    k.c.border_base.alpha(0.62)
-                } else {
-                    k.c.border_weak.alpha(0.52)
-                },
+            .fill(
+                s.look()
+                    .tint(k.c.layer_01, if expanded { 0.80 } else { 0.58 }),
             )
             .child(agent_header(s, k, &a, standing, expanded));
 
@@ -599,8 +597,7 @@ pub(super) fn page(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
                 .px(18.0)
                 .py(16.0)
                 .radius(k.radius.lg)
-                .fill(k.c.layer_01.alpha(0.65))
-                .border(1.0, k.c.border_weak.alpha(0.6))
+                .fill(s.look().tint(k.c.layer_01, 0.65))
                 .child(text(kind.clone()).font(k.ty.ui_medium).color(k.c.text_base))
                 .children(super::agent_config::rows(s, k, layer, &kind)),
         );

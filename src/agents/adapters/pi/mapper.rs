@@ -916,6 +916,33 @@ impl LiveFolder {
         bytes
     }
 
+    fn retain_active_outcomes(&mut self) {
+        self.outcomes.retain(|id, _| {
+            self.messages.iter().any(|m| {
+                m.items
+                    .iter()
+                    .any(|row| matches!(&row.part, AgentPart::Tool(call) if &call.id == id))
+            })
+        });
+    }
+
+    /// FIFO-evict finished non-current messages and their cached tool payloads
+    /// so long multi-step Pi runs stay within `max_bytes` without terminating
+    /// the live child process.
+    pub(super) fn trim_to_bytes(&mut self, max_bytes: usize) {
+        while self.retained_bytes() > max_bytes {
+            let Some(idx) = self
+                .messages
+                .iter()
+                .position(|m| Some(m.key.as_str()) != self.current.as_deref())
+            else {
+                break;
+            };
+            self.messages.remove(idx);
+            self.retain_active_outcomes();
+        }
+    }
+
     pub fn fold(&mut self, record: &Value) -> Vec<LiveChange> {
         match text(record, "type").unwrap_or_default() {
             "agent_start" => {
@@ -1064,13 +1091,7 @@ impl LiveFolder {
         let key = format!("{PROVISIONAL_PREFIX}{}", self.minted);
         if self.messages.len() >= MAX_LIVE_MESSAGES {
             self.messages.remove(0);
-            self.outcomes.retain(|id, _| {
-                self.messages.iter().any(|m| {
-                    m.items
-                        .iter()
-                        .any(|row| matches!(&row.part, AgentPart::Tool(call) if &call.id == id))
-                })
-            });
+            self.retain_active_outcomes();
         }
         self.messages.push(LiveMessage {
             key: key.clone(),
@@ -1324,6 +1345,7 @@ impl LiveFolder {
             None => {
                 if self.messages.len() >= MAX_LIVE_MESSAGES {
                     self.messages.remove(0);
+                    self.retain_active_outcomes();
                 }
                 self.messages.push(LiveMessage {
                     key: entry_id.to_string(),

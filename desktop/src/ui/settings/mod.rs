@@ -320,8 +320,7 @@ pub(super) fn group_with(k: &Kit, key: &str, head: El, rows: Vec<El>) -> El {
         .px(18.0)
         .py(16.0)
         .radius(k.radius.lg)
-        .fill(k.c.layer_01.alpha(0.65))
-        .border(1.0, k.c.border_weak.alpha(0.5))
+        .fill(k.c.layer_01)
         .child(head.pb(8.0))
         .child(hairline(k, 0))
         .child(body)
@@ -331,7 +330,7 @@ fn hairline(k: &Kit, i: usize) -> El {
     el().key(format!("rule-{i}"))
         .w_full()
         .h(1.0)
-        .fill(k.c.border_weak.alpha(0.35))
+        .fill(k.c.border_weak.alpha(k.c.border_weak.a * 0.45))
         .a11y_hidden()
 }
 
@@ -391,8 +390,7 @@ pub(crate) fn segmented<S: AsRef<str>>(
         .gap(2.0)
         .center_y()
         .radius(k.radius.lg)
-        .fill(k.c.layer_02)
-        .border(1.0, k.c.border_weak.alpha(0.6));
+        .fill(k.c.layer_02);
     if equal_width {
         track = track.equal_columns(n);
     }
@@ -445,9 +443,7 @@ pub(crate) fn segmented<S: AsRef<str>>(
             seg = seg.grid_cell(i).grow(1.0).shrink().min_w(0.0);
         }
         if is_active {
-            seg = seg
-                .fill(k.c.surface_raised)
-                .border(1.0, k.c.border_weak.alpha(0.5));
+            seg = seg.fill(k.c.surface_raised);
         } else {
             seg = k.interactive(seg);
         }
@@ -669,8 +665,7 @@ pub(super) fn empty(k: &Kit, key: &str, title: &str, detail: &str) -> El {
         .gap(6.0)
         .items_center()
         .radius(k.radius.lg)
-        .fill(k.c.layer_01.alpha(0.45))
-        .border(1.0, k.c.border_weak.alpha(0.4))
+        .fill(k.c.layer_01.alpha(k.c.layer_01.a * 0.72))
         .child(
             text(title.to_string())
                 .font(k.ty.ui_medium)

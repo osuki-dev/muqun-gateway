@@ -258,12 +258,17 @@ pub fn open_markdown_link(s: &mut UiState, url: &str, tx: &mut rune::Tx) {
 
 /// Theme roles keep rich text readable in both palette variants.
 pub(crate) fn message_style(k: &Kit) -> MarkdownStyle {
+    let inline_bg =
+        k.c.surface_raised_base
+            .alpha(1.0)
+            .mix(k.c.bg_accent, 0.14)
+            .alpha((k.c.layer_02.a * 0.65).clamp(0.0, 0.42));
     MarkdownStyle::from_kit(k)
         .body_font(k.ty.body.lh(k.ty.body.size * 1.65))
         .strong_weight(650.0)
         .link(k.c.text_accent)
         .link_underline(k.c.bg_accent.alpha(0.35))
-        .inline_code_bg(k.c.bg_accent.alpha(0.10))
+        .inline_code_bg(inline_bg)
         .quote(k.c.bg_accent.alpha(0.55), 2.0, 14.0, k.c.text_muted)
         .rule(k.c.border_muted.alpha(0.6))
         .list(24.0, 8.0)
@@ -286,7 +291,7 @@ pub(crate) fn message_style(k: &Kit) -> MarkdownStyle {
         .table_header_rule(k.c.bg_accent.alpha(0.25))
         .table_cell_padding(12.0, 9.0)
         .table_margin(14.0, 18.0)
-        .code_block(k.c.layer_01, k.c.border_muted.alpha(0.45))
+        .code_block(k.c.layer_01, rune::Color::TRANSPARENT)
         .code_block_padding(14.0, 12.0)
         .code_margin(12.0, 12.0)
 }
@@ -1002,17 +1007,12 @@ impl<'a> ToolCard<'a> {
             .key(format!("card-{}", self.id))
             .w_full()
             .radius(k.radius.md)
-            .border(
-                1.0,
-                if self.attention {
-                    k.alpha(k.c.icon_accent, 0.5)
-                } else {
-                    k.c.border_weak
-                },
-            )
             .fill(k.c.surface_raised_base)
             .clip_rounded(k.radius.md)
             .child(header);
+        if self.attention {
+            card = card.border(1.0, k.alpha(k.c.icon_accent, 0.5));
+        }
         if let Some(preview) = self.preview {
             card = card.child(
                 col()
@@ -1119,7 +1119,7 @@ pub fn plate(k: &Kit, key: String) -> El {
         .key(key)
         .w_full()
         .radius(k.radius.md)
-        .border(1.0, k.c.border_weak)
+        .clip_rounded(k.radius.md)
         .fill(k.c.surface_raised_base)
 }
 

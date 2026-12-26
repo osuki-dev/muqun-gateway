@@ -178,6 +178,195 @@ pub fn open_stream_event(
         .map_err(|_| anyhow!("stream authentication failed"))
 }
 
+/// Binary counterpart of [`seal_stream_event`] for high-throughput binary WebSocket
+/// streams (such as 60fps H.264 video frames). Prepends the 8-byte big-endian
+/// sequence number directly to the AES-256-GCM ciphertext (`24` bytes overhead,
+/// zero base64 or JSON allocation).
+pub fn seal_stream_bytes(
+    key: &[u8; 32],
+    seq: u64,
+    aad: &[u8],
+    plaintext: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    let cipher = Aes256Gcm::new_from_slice(key).expect("AES-256 key has fixed length");
+    let nonce = stream_nonce(seq);
+    let ciphertext = cipher
+        .encrypt(
+            &Nonce::try_from(nonce.as_slice())?,
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| anyhow!("binary stream encryption failed"))?;
+    let mut out = Vec::with_capacity(8 + ciphertext.len());
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+/// Inverse of [`seal_stream_bytes`]. Enforces exact monotonic sequence matching
+/// before attempting AES-256-GCM decryption.
+pub fn open_stream_bytes(
+    key: &[u8; 32],
+    expected_seq: u64,
+    aad: &[u8],
+    wire: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(wire.len() >= 8 + 16, "sealed binary frame too short");
+    let seq = u64::from_be_bytes(wire[..8].try_into().expect("8-byte prefix"));
+    anyhow::ensure!(seq == expected_seq, "binary stream frame out of order");
+    let cipher = Aes256Gcm::new_from_slice(key).expect("AES-256 key has fixed length");
+    let nonce = stream_nonce(seq);
+    cipher
+        .decrypt(
+            &Nonce::try_from(nonce.as_slice())?,
+            Payload {
+                msg: &wire[8..],
+                aad,
+            },
+        )
+        .map_err(|_| anyhow!("binary stream authentication failed"))
+}
+
+/// Server-side E2EE frame codec for raw binary WebSocket relays.
+///
+/// Sends one initial JSON text handshake (`seq = 0`) carrying `cid` so the
+/// client can derive per-connection keys, then seals every binary payload with
+/// [`seal_stream_bytes`].
+pub struct BinaryStreamServerCodec {
+    server_key: [u8; 32],
+    client_key: [u8; 32],
+    connection_id: String,
+    request_aad: String,
+    send_seq: u64,
+    recv_seq: u64,
+}
+
+impl BinaryStreamServerCodec {
+    pub fn new(
+        material: &[u8],
+        request_aad: &str,
+        request_nonce: &str,
+        connection_id: &str,
+    ) -> anyhow::Result<(Self, String)> {
+        let mut codec = Self {
+            server_key: derive_ws_server_key(material, connection_id, request_nonce)?,
+            client_key: derive_ws_client_key(material, connection_id, request_nonce)?,
+            connection_id: connection_id.to_owned(),
+            request_aad: request_aad.to_owned(),
+            send_seq: 0,
+            recv_seq: 0,
+        };
+        let aad0 = codec.aad(0);
+        let c0 = seal_stream_event(
+            &codec.server_key,
+            0,
+            aad0.as_bytes(),
+            br#"{"t":"simfarm_ready"}"#,
+        )?;
+        codec.send_seq = 1;
+        let handshake = serde_json::json!({
+            "seq": 0,
+            "cid": codec.connection_id,
+            "c": c0,
+        })
+        .to_string();
+        Ok((codec, handshake))
+    }
+
+    fn aad(&self, seq: u64) -> String {
+        format!("{}\n{}\n{}", self.request_aad, self.connection_id, seq)
+    }
+
+    pub fn seal_binary(&mut self, plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let seq = self.send_seq;
+        let aad = self.aad(seq);
+        let out = seal_stream_bytes(&self.server_key, seq, aad.as_bytes(), plaintext)?;
+        self.send_seq += 1;
+        Ok(out)
+    }
+
+    pub fn open_binary(&mut self, wire: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let seq = self.recv_seq;
+        let aad = self.aad(seq);
+        let out = open_stream_bytes(&self.client_key, seq, aad.as_bytes(), wire)?;
+        self.recv_seq += 1;
+        Ok(out)
+    }
+}
+
+/// Client-side counterpart to [`BinaryStreamServerCodec`].
+pub struct BinaryStreamClientCodec {
+    server_key: [u8; 32],
+    client_key: [u8; 32],
+    connection_id: String,
+    request_aad: String,
+    send_seq: u64,
+    recv_seq: u64,
+}
+
+impl BinaryStreamClientCodec {
+    pub fn open_handshake(
+        handshake_json: &str,
+        material: &[u8],
+        request_aad: &str,
+        request_nonce: &str,
+    ) -> anyhow::Result<Self> {
+        let first: serde_json::Value = serde_json::from_str(handshake_json)?;
+        anyhow::ensure!(
+            first.get("seq").and_then(serde_json::Value::as_u64) == Some(0),
+            "expected seq 0 binary stream handshake"
+        );
+        let cid = first
+            .get("cid")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow!("missing binary stream connection id"))?
+            .to_owned();
+        let ciphertext = first
+            .get("c")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow!("missing binary stream handshake ciphertext"))?;
+        let server_key = derive_ws_server_key(material, &cid, request_nonce)?;
+        let client_key = derive_ws_client_key(material, &cid, request_nonce)?;
+        let aad0 = format!("{request_aad}\n{cid}\n0");
+        let opened = open_stream_event(&server_key, 0, aad0.as_bytes(), ciphertext)?;
+        let hello: serde_json::Value = serde_json::from_slice(&opened)?;
+        anyhow::ensure!(
+            hello.get("t").and_then(serde_json::Value::as_str) == Some("simfarm_ready"),
+            "unexpected binary stream handshake marker"
+        );
+        Ok(Self {
+            server_key,
+            client_key,
+            connection_id: cid,
+            request_aad: request_aad.to_owned(),
+            send_seq: 0,
+            recv_seq: 1,
+        })
+    }
+
+    fn aad(&self, seq: u64) -> String {
+        format!("{}\n{}\n{}", self.request_aad, self.connection_id, seq)
+    }
+
+    pub fn seal_binary(&mut self, plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let seq = self.send_seq;
+        let aad = self.aad(seq);
+        let out = seal_stream_bytes(&self.client_key, seq, aad.as_bytes(), plaintext)?;
+        self.send_seq += 1;
+        Ok(out)
+    }
+
+    pub fn open_binary(&mut self, wire: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let seq = self.recv_seq;
+        let aad = self.aad(seq);
+        let out = open_stream_bytes(&self.server_key, seq, aad.as_bytes(), wire)?;
+        self.recv_seq += 1;
+        Ok(out)
+    }
+}
+
 pub fn seal(
     material: &[u8],
     direction: Direction,
@@ -553,5 +742,30 @@ mod v2_tests {
         let standard = base64::engine::general_purpose::STANDARD.encode(nonce);
         assert_ne!(url, standard);
         assert_eq!(nonce_bytes(&url).unwrap(), nonce_bytes(&standard).unwrap());
+    }
+
+    #[test]
+    fn binary_stream_codec_seals_and_authenticates_ordered_frames() {
+        let material = [42_u8; 32];
+        let aad = "GET /api/simfarm/8801/ws";
+        let nonce = "req-nonce-simfarm";
+        let (mut server, handshake) =
+            BinaryStreamServerCodec::new(&material, aad, nonce, "cid-simfarm-1").unwrap();
+        let mut client =
+            BinaryStreamClientCodec::open_handshake(&handshake, &material, aad, nonce).unwrap();
+
+        let video_frame = vec![0x01, 0x00, 0x02, 0xff, 0xd8, 0xff, 0xd9];
+        let sealed_video = server.seal_binary(&video_frame).unwrap();
+        assert_eq!(sealed_video.len(), video_frame.len() + 24);
+        assert_eq!(client.open_binary(&sealed_video).unwrap(), video_frame);
+        // Replay of the same frame fails strict sequence check.
+        assert!(client.open_binary(&sealed_video).is_err());
+
+        let touch_frame = vec![0x02, 0x00, 0x10, 0x00, 0x3f, 0x00, 0x00, 0x00];
+        let sealed_touch = client.seal_binary(&touch_frame).unwrap();
+        let mut tampered = sealed_touch.clone();
+        *tampered.last_mut().unwrap() ^= 0x01;
+        assert!(server.open_binary(&tampered).is_err());
+        assert_eq!(server.open_binary(&sealed_touch).unwrap(), touch_frame);
     }
 }

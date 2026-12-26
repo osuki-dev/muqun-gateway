@@ -606,15 +606,15 @@ fn sidebar_panel(s: &UiState, k: &Kit, wash: f32, window: Option<[f32; 2]>, oute
     // Composite the theme surface in the same layer as the workspace so the
     // sidebar also picks up palette changes when the OS appearance stays put.
     let sidebar_alpha = look.sidebar_alpha(SIDEBAR_TINT[usize::from(look.dark)]);
+    let raw_layer = k.c.layer_01.alpha(1.0);
     let sidebar_fill = if !look.glass {
-        k.c.layer_01
+        raw_layer
     } else if look.solid_panels() {
-        k.c.bg_deep.mix(k.c.layer_01, sidebar_alpha)
+        k.c.bg_deep.alpha(1.0).mix(raw_layer, sidebar_alpha)
     } else if look.see_through {
-        k.c.layer_01.alpha(sidebar_alpha)
+        raw_layer.alpha(sidebar_alpha)
     } else {
-        k.c.layer_01
-            .alpha((wash + (1.0 - wash) * sidebar_alpha).min(1.0))
+        raw_layer.alpha((wash + (1.0 - wash) * sidebar_alpha).min(1.0))
     };
     let mut panel = col().key("sidebar-panel").fill(sidebar_fill);
     if pane_gap > 1.0 {
@@ -778,10 +778,14 @@ pub(super) fn panel_backdrop(s: &UiState, k: &Kit, panel_key: &str) -> Option<El
     let panel = rune::memo::layout_with(panel_key, |r| r)?;
     let [x, y, w, h] = rune::memo::layout_with("window-stage", |r| r).unwrap_or(panel);
     let inks = [(k.c.text_base, 4.5), (k.c.text_muted, 4.5)];
-    let opacity = [k.c.bg_base, k.c.layer_01, k.c.surface_raised_base]
-        .into_iter()
-        .map(|base| crate::theme::look::safe_art_opacity(base, &inks, art.look.opacity))
-        .fold(art.look.opacity, f32::min);
+    let opacity = [
+        k.c.bg_base.alpha(1.0),
+        k.c.layer_01.alpha(1.0),
+        k.c.surface_raised_base.alpha(1.0),
+    ]
+    .into_iter()
+    .map(|base| crate::theme::look::safe_art_opacity(base, &inks, art.look.opacity))
+    .fold(art.look.opacity, f32::min);
     if opacity <= 0.01 {
         return None;
     }
@@ -999,14 +1003,17 @@ fn home_brand(s: &UiState, k: &Kit, look: &Look, lights: f32) -> El {
         .label(tr_ref(language, "Home"))
         .child(mark)
         .children(show_name.then(|| {
-            text(APP_NAME)
-                .key("home-name")
-                .font(k.ty.ui_medium.lh(MARK))
-                .color(if s.mode == Mode::Home {
-                    k.c.text_base
-                } else {
-                    k.c.text_muted
-                })
+            look.legible_text(
+                k,
+                text(APP_NAME)
+                    .key("home-name")
+                    .font(k.ty.ui_medium.lh(MARK))
+                    .color(if s.mode == Mode::Home {
+                        k.c.text_base
+                    } else {
+                        k.c.text_muted
+                    }),
+            )
         }))
         .on_press(|s: &mut UiState| s.go(Mode::Home))
 }
@@ -1092,20 +1099,26 @@ fn session_identity(s: &UiState, k: &Kit, look: &Look) -> El {
                 .shrink()
                 .min_w(0.0)
                 .child(
-                    text(title_of(info))
-                        .key("session-title")
-                        .font(k.ty.ui_medium.lh(17.0))
-                        .color(k.c.text_base)
-                        .truncate(),
+                    look.legible_text(
+                        k,
+                        text(title_of(info))
+                            .key("session-title")
+                            .font(k.ty.ui_medium.lh(17.0))
+                            .color(k.c.text_base)
+                            .truncate(),
+                    ),
                 )
                 .child({
                     let mut meta_row = row().gap(6.0).center_y();
                     meta_row = meta_row.child(
-                        text(meta.join(" · "))
-                            .key("session-meta")
-                            .font(k.ty.caption().lh(14.0))
-                            .color(k.c.text_faint)
-                            .truncate(),
+                        look.legible_text(
+                            k,
+                            text(meta.join(" · "))
+                                .key("session-meta")
+                                .font(k.ty.caption().lh(14.0))
+                                .color(k.c.text_faint)
+                                .truncate(),
+                        ),
                     );
                     meta_row
                 }),
@@ -1122,7 +1135,11 @@ fn session_more(s: &UiState, k: &Kit, layer: &mut Vec<El>, asid: &str, busy: boo
     let language = s.cfg.general.language;
     let open = s.menu == Some(OpenMenu::SessionMore);
     let (rename_id, delete_id, pin_id) = (asid.to_string(), asid.to_string(), asid.to_string());
-    let (fork_id, compact_id) = (asid.to_string(), asid.to_string());
+    let (fork_id, compact_id, move_id) = (asid.to_string(), asid.to_string(), asid.to_string());
+    let session_comp = s
+        .computer_of_session(asid)
+        .unwrap_or_else(|| s.current_computer().to_string());
+    let can_move = s.can_move_session(&session_comp, asid);
     let pinned = s.cfg.general.pinned.iter().any(|p| p == asid);
     let draft_key = s.session_draft_key(asid);
     let has_recovery = s
@@ -1131,7 +1148,7 @@ fn session_more(s: &UiState, k: &Kit, layer: &mut Vec<El>, asid: &str, busy: boo
         .shared_drafts
         .get(&draft_key)
         .is_some_and(|memory| memory.recovery.is_some());
-    Menu::new("session-more")
+    let mut menu = Menu::new("session-more")
         .trigger(
             super::icons::header_button(&super::icons::MORE, tr_ref(language, "More"))
                 .expanded(open)
@@ -1142,7 +1159,16 @@ fn session_more(s: &UiState, k: &Kit, layer: &mut Vec<El>, asid: &str, busy: boo
                 .key("session-more-btn"),
         )
         .open(open)
-        .on_close(|s: &mut UiState| s.menu = None)
+        .on_close(|s: &mut UiState| s.menu = None);
+    let (with_plugins, added_plugins) = s
+        .plugins
+        .append_session_menu_items(menu, s, None, true, false);
+    menu = with_plugins;
+    if added_plugins {
+        menu = menu.separator();
+    }
+    menu = menu
+        .group_label(tr(language, "Session"))
         .item(
             MenuItem::new(tr(language, "Fork session")).on_select(move |s: &mut UiState| {
                 s.menu = None;
@@ -1161,8 +1187,18 @@ fn session_more(s: &UiState, k: &Kit, layer: &mut Vec<El>, asid: &str, busy: boo
                         asid: muqun_gateway::agents::AgentSessionId(compact_id.clone()),
                     });
                 }),
-        )
-        .separator()
+        );
+    if can_move {
+        let move_comp = s.active_session_computer();
+        menu = menu.item(
+            MenuItem::new(tr(language, "Change working directory…"))
+                .disabled(busy)
+                .on_select(move |s: &mut UiState| {
+                    super::sessions::pick_session_working_directory(s, &move_comp, &move_id);
+                }),
+        );
+    }
+    menu.separator()
         .item(
             MenuItem::new(tr(language, "Rename…")).on_select(move |s: &mut UiState| {
                 s.menu = None;
@@ -1236,9 +1272,6 @@ fn toolbar(s: &UiState, k: &Kit, look: &Look, layer: &mut Vec<El>) -> Toolbar {
                 );
             }
             if !asid.is_empty() {
-                for btn in s.plugins.render_session_header_actions(s, k, None) {
-                    bar = bar.trailing(btn);
-                }
                 bar = bar.trailing(session_more(s, k, layer, &asid, busy));
             }
         }

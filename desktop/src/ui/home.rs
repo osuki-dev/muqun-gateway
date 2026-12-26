@@ -231,6 +231,7 @@ pub fn submit_start(s: &mut UiState) {
     }
 
     let staged_files = if is_prompt {
+        s.record_slot_prompt_history(Slot::Start, Some(&pending_asid));
         let taken = std::mem::take(&mut s.start_staged);
         for file in &taken {
             if let Some(id) = file.draft_token {
@@ -281,6 +282,7 @@ pub fn submit_start(s: &mut UiState) {
         .earlier_exhausted = true;
 
     if !gateway_mao {
+        let computer_ids = composer::prompt_wire_computer_ids(s, Slot::Start, computer_ids);
         s.send(Command::Compose(ComposeCommand::Submit {
             token,
             target: Target::New {
@@ -424,7 +426,7 @@ fn agents(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             [(0.0, c0.alpha(0.20)), (1.0, c1.alpha(0.14))],
         )
     } else {
-        trigger.fill(k.c.layer_01.alpha(0.55))
+        trigger.fill(s.look().tint(k.c.layer_01, 0.55))
     };
     let mut menu = rune_kit::Menu::new("start-agents")
         .placement(rune_kit::Placement::TopStart)
@@ -882,7 +884,7 @@ fn start_pills(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
                 .px(12.0)
                 .py(0.0)
                 .radius(k.radius.lg)
-                .fill(k.c.layer_01.alpha(0.55))
+                .fill(s.look().tint(k.c.layer_01, 0.55))
                 .border(0.0, k.c.bg_accent.alpha(0.0)),
         );
         any = true;

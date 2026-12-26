@@ -1,0 +1,20 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "target": "ESNext",
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "types": ["bun"],
+    "typeRoots": ["../../sdk/node_modules/@types"],
+    "paths": {
+      "@muqun/desktop": ["../../sdk/index.ts"],
+      "@muqun/desktop/testing": ["../../sdk/testing.ts"],
+      "@muqun/desktop/manifest": ["../../sdk/manifest.ts"],
+      "@muqun/desktop/webview": ["../../sdk/webview-context.ts"]
+    }
+  },
+  "include": ["*.ts", "tests/*.ts"]
+}

@@ -4,7 +4,7 @@ use rune::{col, el, row as hrow, text, El};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Slider};
 
 use super::{choice, flag, group, row, SettingsTab};
-use crate::config::{Appearance, ConfigEdit, Density, Language, Scheme, Shape};
+use crate::config::{Appearance, ConfigEdit, Density, Language, Scheme, Shape, TextContrast};
 use crate::ui::copy::{tr, tr_ref};
 use crate::ui::UiState;
 
@@ -121,10 +121,7 @@ fn fx_pills(
                 .border(1.0, k.c.bg_accent.alpha(if k.dark { 0.62 } else { 0.48 }));
         } else {
             pill = k
-                .interactive(
-                    pill.fill(k.c.layer_02.alpha(0.75))
-                        .border(1.0, k.c.border_weak.alpha(0.55)),
-                )
+                .interactive(pill.fill(k.c.layer_02))
                 .cursor(rune::Cursor::Pointer);
         }
         wrap = wrap.child(pill);
@@ -179,8 +176,8 @@ fn banner(s: &UiState, k: &Kit) -> El {
         .linear_gradient(
             std::f32::consts::FRAC_PI_2,
             [
-                (0.0, k.c.bg_base.alpha(0.92)),
-                (0.45, k.c.bg_base.alpha(0.7)),
+                (0.0, look.tint(k.c.bg_base, 0.92)),
+                (0.45, look.tint(k.c.bg_base, 0.70)),
                 (0.7, k.c.bg_base.alpha(0.0)),
             ],
         )
@@ -394,6 +391,43 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
                                     })
                                     .build(k),
                             )
+                    },
+                ),
+                row(
+                    k,
+                    "text-contrast",
+                    tr_ref(language, "Text contrast"),
+                    tr_ref(
+                        language,
+                        "Keep text crisp over wallpapers at low window opacity.",
+                    ),
+                    {
+                        const MODES: [TextContrast; 4] = [
+                            TextContrast::Auto,
+                            TextContrast::Halo,
+                            TextContrast::Outline,
+                            TextContrast::Off,
+                        ];
+                        let picker = choice(
+                            k,
+                            "text-contrast",
+                            &[
+                                tr_ref(language, "Auto"),
+                                tr_ref(language, "Halo"),
+                                tr_ref(language, "Outline"),
+                                tr_ref(language, "Off"),
+                            ],
+                            MODES
+                                .iter()
+                                .position(|v| *v == ap.text_contrast)
+                                .unwrap_or(0),
+                            |s, i| s.edit(ConfigEdit::TextContrast(MODES[i])),
+                        );
+                        if glass {
+                            picker.opacity(0.55)
+                        } else {
+                            picker
+                        }
                     },
                 ),
                 row(

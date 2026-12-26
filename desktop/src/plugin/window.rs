@@ -125,6 +125,17 @@ pub(crate) fn dock_tabs(s: &crate::ui::UiState, k: &rune_kit::Kit) -> Option<El>
                     s.drag_docked_session(&drag_id, drag)
                 },
             );
+        } else if s
+            .plugins
+            .get_enabled(id, &s.cfg.plugins_disabled)
+            .is_some_and(|p| p.supports_surface(PluginSlot::Tile))
+        {
+            let drag_id = id.clone();
+            select = select.cursor(rune::Cursor::Grab).on_drag(
+                move |s: &mut crate::ui::UiState, drag: &mut rune::Drag, _: &mut rune::Tx| {
+                    s.drag_docked_plugin(&drag_id, drag)
+                },
+            );
         }
         let dismiss = IconButton::new(k.glyph.close)
             .label(format!("{close} · {title}"))

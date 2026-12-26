@@ -158,7 +158,7 @@ impl UiState {
             kind,
             meta,
             body,
-            zoom: None,
+            zoom: (kind == FileKind::Image).then_some(1.0),
             image_viewport: [0.0; 2],
             image_pan_start: None,
             source: false,
@@ -206,7 +206,7 @@ impl UiState {
                 kind,
                 meta: Meta::default(),
                 body: Body::Missing,
-                zoom: None,
+                zoom: (kind == FileKind::Image).then_some(1.0),
                 image_viewport: [0.0; 2],
                 image_pan_start: None,
                 source: false,
@@ -250,7 +250,7 @@ impl UiState {
             kind,
             meta,
             body,
-            zoom: None,
+            zoom: (kind == FileKind::Image).then_some(1.0),
             image_viewport: [0.0; 2],
             image_pan_start: None,
             source: false,
@@ -299,7 +299,7 @@ impl UiState {
             kind: FileKind::Image,
             meta,
             body: Body::Image(Some(image)),
-            zoom: None,
+            zoom: Some(1.0),
             image_viewport: [0.0; 2],
             image_pan_start: None,
             source: false,
@@ -495,6 +495,9 @@ impl UiState {
                     return;
                 }
                 if v.kind == FileKind::Image {
+                    if v.zoom.is_none() {
+                        v.zoom = Some(1.0);
+                    }
                     v.body = if v.path.is_some() {
                         Body::Image(None)
                     } else {
@@ -598,23 +601,21 @@ pub(super) fn image_overlay(s: &UiState, k: &Kit, scale: f32, layer: &mut Vec<El
         s.zoom = None;
         s.menu = None;
     };
-    let card = col()
+    let mut panel = col()
         .w_full()
         .h_full()
         .min_h(0.0)
         .on_press(|_: &mut UiState| {})
         .child(viewer_content(s, v, k, scale, &mut menus));
-    let mut panel = look.panel(k, card, k.radius.xl);
-    for shadow in k.shadow_layers(&k.elevation.overlay) {
-        panel = panel.box_shadow(shadow);
-    }
+    look.stylize_tree(k, &mut panel);
+    let scrim_alpha = (if s.dark { 0.40 } else { 0.18 }) * (0.35 + 0.65 * look.surface_alpha(0.85));
     let dialog = col()
         .key("plugin-image-dialog")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .padding(20.0)
-        .fill(k.alpha(k.c.black, if s.dark { 0.65 } else { 0.45 }))
+        .padding(16.0)
+        .fill(k.alpha(k.c.black, scrim_alpha))
         .token_motion(k.motion.overlay)
         .on_press(close)
         .modal(true, close)
@@ -638,13 +639,14 @@ fn viewer_content(s: &UiState, v: &Viewer, k: &Kit, scale: f32, layer: &mut Vec<
     let fit_zoom = dimensions.map_or(1.0, |[w, h]| {
         ((v.image_viewport[0] - 48.0).max(1.0) / w).min((v.image_viewport[1] - 48.0).max(1.0) / h)
     });
+    let look = s.look();
     col()
         .key("viewer-panel")
         .w_full()
         .h_full()
         .min_h(0.0)
         .child(header(s, v, k, fit_zoom, layer))
-        .child(body(v, k, s.cfg.general.language, || {
+        .child(body(v, k, &look, s.cfg.general.language, || {
             image(v, k, picture, dimensions, fit_zoom, s.cfg.general.language)
         }))
 }
@@ -818,6 +820,16 @@ fn header(s: &UiState, v: &Viewer, k: &Kit, fit_zoom: f32, layer: &mut Vec<El>) 
                 .selectable(true),
         );
     }
+    let is_overlay_image = matches!(v.body, Body::Image(Some(_)));
+    let mut kind_badge = el()
+        .key("viewer-kind")
+        .size(36.0, 36.0)
+        .radius(k.radius.lg)
+        .center()
+        .child(rune::icon(kind_glyph(v.kind), 18.0).color(k.c.text_muted));
+    if !is_overlay_image {
+        kind_badge = kind_badge.fill(k.c.layer_02);
+    }
     let mut bar = row()
         .key("viewer-header")
         .flex_wrap()
@@ -826,14 +838,7 @@ fn header(s: &UiState, v: &Viewer, k: &Kit, fit_zoom: f32, layer: &mut Vec<El>) 
         .center_y()
         .px(18.0)
         .py(14.0)
-        .child(
-            el().key("viewer-kind")
-                .size(36.0, 36.0)
-                .radius(k.radius.lg)
-                .fill(k.c.layer_02)
-                .center()
-                .child(rune::icon(kind_glyph(v.kind), 18.0).color(k.c.text_muted)),
-        )
+        .child(kind_badge)
         .child(title);
 
     if v.kind == FileKind::Markdown && matches!(v.body, Body::Text { .. }) {
@@ -854,18 +859,21 @@ fn header(s: &UiState, v: &Viewer, k: &Kit, fit_zoom: f32, layer: &mut Vec<El>) 
     }
     if matches!(v.body, Body::Image(_)) {
         bar = bar.child(image_actions(s, v, k, fit_zoom, layer));
-        if matches!(v.body, Body::Image(Some(_))) {
+        if is_overlay_image {
             let close = tr_ref(language, "Close");
-            bar = bar.child(
-                super::icons::header_button(k.glyph.close, close)
-                    .shortcut("Esc")
-                    .on_press(|s: &mut UiState| {
-                        s.zoom = None;
-                        s.menu = None;
-                    })
-                    .build(k)
-                    .key("plugin-image-close"),
-            );
+            bar = bar
+                .radius(k.radius.lg)
+                .on_press(|_: &mut UiState| {})
+                .child(
+                    super::icons::header_button(k.glyph.close, close)
+                        .shortcut("Esc")
+                        .on_press(|s: &mut UiState| {
+                            s.zoom = None;
+                            s.menu = None;
+                        })
+                        .build(k)
+                        .key("plugin-image-close"),
+                );
         }
         return bar;
     }
@@ -1059,7 +1067,13 @@ fn home_relative(path: &Path) -> String {
     }
 }
 
-fn body(v: &Viewer, k: &Kit, language: Language, image_view: impl FnOnce() -> El) -> El {
+fn body(
+    v: &Viewer,
+    k: &Kit,
+    look: &crate::theme::look::Look,
+    language: Language,
+    image_view: impl FnOnce() -> El,
+) -> El {
     let frame = col().key("viewer-body").w_full().grow(1.0).min_h(0.0);
     match &v.body {
         Body::Loading => frame.center().child(
@@ -1074,13 +1088,13 @@ fn body(v: &Viewer, k: &Kit, language: Language, image_view: impl FnOnce() -> El
             truncated,
         } => {
             let content = if v.kind == FileKind::Markdown && !v.source {
-                markdown(k, source)
+                markdown(k, look, source)
             } else {
                 let lang = match v.kind {
                     FileKind::Text(lang) => lang,
                     _ => Some("markdown"),
                 };
-                code(k, source, gutter, *lines, lang)
+                code(k, look, source, gutter, *lines, lang)
             };
             let mut frame = frame.child(content);
             if *truncated {
@@ -1139,8 +1153,16 @@ fn kit_memo_key(k: &Kit) -> impl std::hash::Hash {
     )
 }
 
-fn code(k: &Kit, source: &Arc<str>, gutter: &Arc<str>, lines: usize, lang: Option<&str>) -> El {
+fn code(
+    k: &Kit,
+    look: &crate::theme::look::Look,
+    source: &Arc<str>,
+    gutter: &Arc<str>,
+    lines: usize,
+    lang: Option<&str>,
+) -> El {
     let lang = lang.filter(|l| syntax::known(l));
+    let look_copy = *look;
     let version = (
         source.as_ptr() as usize,
         source.len(),
@@ -1149,6 +1171,7 @@ fn code(k: &Kit, source: &Arc<str>, gutter: &Arc<str>, lines: usize, lang: Optio
         lines,
         lang,
         kit_memo_key(k),
+        look.legibility_memo_key(),
     );
     rune::memo("viewer-code-memo", version, || {
         let spans = match lang {
@@ -1162,7 +1185,7 @@ fn code(k: &Kit, source: &Arc<str>, gutter: &Arc<str>, lines: usize, lang: Optio
                 .collect(),
             None => Vec::new(),
         };
-        row()
+        let mut out = row()
             .key("viewer-code")
             .items_start()
             .child(
@@ -1187,7 +1210,9 @@ fn code(k: &Kit, source: &Arc<str>, gutter: &Arc<str>, lines: usize, lang: Optio
                     .selection_color(k.selection())
                     .pr(24.0)
                     .py(14.0),
-            )
+            );
+        look_copy.stylize_tree(k, &mut out);
+        out
     })
     .wrap_in_scroll()
 }
@@ -1213,15 +1238,21 @@ impl ScrollBoth for El {
     }
 }
 
-fn markdown(k: &Kit, source: &Arc<str>) -> El {
-    let version = (source.as_ptr() as usize, source.len(), kit_memo_key(k));
+fn markdown(k: &Kit, look: &crate::theme::look::Look, source: &Arc<str>) -> El {
+    let look_copy = *look;
+    let version = (
+        source.as_ptr() as usize,
+        source.len(),
+        kit_memo_key(k),
+        look.legibility_memo_key(),
+    );
     col()
         .key("viewer-md")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .child(rune::memo("viewer-md-memo", version, || {
-            col().key("viewer-md-col").w_full().items_center().child(
+            let mut out = col().key("viewer-md-col").w_full().items_center().child(
                 col()
                     .key("viewer-md-page")
                     .w_full()
@@ -1236,7 +1267,9 @@ fn markdown(k: &Kit, source: &Arc<str>) -> El {
                             })
                             .build(k),
                     ),
-            )
+            );
+            look_copy.stylize_tree(k, &mut out);
+            out
         }))
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
@@ -1295,7 +1328,7 @@ fn image(
                     .color(k.c.text_muted),
             );
     }
-    // A checkerboard-free, theme-coloured stage so transparent pictures read.
+    // Transparent stage so zoomed images float cleanly without an opaque backdrop block.
     let overlay_image = matches!(v.body, Body::Image(Some(_)));
     let stage_key = if overlay_image {
         "viewer-plugin-image"
@@ -1307,7 +1340,6 @@ fn image(
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .fill(k.c.bg_deep)
         .on_layout(move |s: &mut UiState, [_, _, w, h]| {
             if let Some(v) = image_viewer_mut(s, overlay_image) {
                 v.image_viewport = [w, h];
@@ -1597,7 +1629,8 @@ mod tests {
         let cache = rune::ImageCache::new(Arc::new(|| {}));
         let png = include_bytes!("../../assets/icons/app-icon.png");
         s.open_plugin_image("Cover".into(), cache.load(&png[..]), png.len() as u64);
-        assert!(s.zoom.is_some());
+        assert_eq!(s.zoom.as_ref().and_then(|v| v.zoom), Some(1.0));
+        assert_eq!(s.viewer.as_ref().and_then(|v| v.zoom), Some(1.0));
         assert!(crate::ui::keymap::escape(&mut s));
         assert!(s.zoom.is_none());
         assert_eq!(s.active_plugin_page.as_deref(), Some("fizzy-sdk-preview"));

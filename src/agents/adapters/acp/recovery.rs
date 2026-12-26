@@ -21,6 +21,12 @@ pub struct NativeSnapshot {
     pub streamed: Option<(Checkpoint, Checkpoint)>,
     pub last_user: Option<String>,
     pub last_assistant: Option<String>,
+    /// Post-compaction `(compact_summary_user, assistant_after_summary)` when no
+    /// human prompt occurred after the latest `isCompactSummary` record. Cold
+    /// `session/load` replays that summary as the latest user message (with
+    /// `<system-reminder>` blocks stripped), whereas a live turn that compacted
+    /// mid-session keeps the pre-compaction human prompt in `Projection`.
+    pub compact_replay: Option<(String, Option<String>)>,
 }
 
 pub fn text_digest(text: &str) -> String {
@@ -81,6 +87,7 @@ impl NativeSnapshot {
             streamed: None,
             last_user: None,
             last_assistant: None,
+            compact_replay: None,
         }
     }
 

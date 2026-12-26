@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Simfarm</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <!-- 1:1 simulator viewport centered on the stage. -->
+    <main id="stage" class="stage" aria-label="device screen"></main>
+
+    <!-- Top cluster: paired computer selector + active simulator selector. -->
+    <div id="top-cluster" class="cluster cluster-top">
+      <div class="top-pills">
+        <button
+          id="host-button"
+          class="pill host-pill"
+          type="button"
+          aria-haspopup="dialog"
+          aria-expanded="false"
+          title="Select paired computer and manage simfarm daemon"
+        >
+          <span id="host-dot" class="dot dot-off" title="daemon status"></span>
+          <span id="host-name" class="host-name">This Computer</span>
+          <span class="caret" aria-hidden="true">⌄</span>
+        </button>
+
+        <button
+          id="device-button"
+          class="pill device-pill"
+          type="button"
+          aria-haspopup="listbox"
+          aria-expanded="false"
+        >
+          <span id="dot" class="dot dot-off" title="disconnected"></span>
+          <span id="device-name" class="device-name">connecting…</span>
+          <span class="caret" aria-hidden="true">⌄</span>
+        </button>
+      </div>
+
+      <!-- Paired computer & remote daemon popover -->
+      <div id="host-menu" class="menu host-menu" role="dialog" aria-label="Paired computer and daemon controls" hidden>
+        <div class="menu-section-title">Paired Computer</div>
+        <div id="host-list" class="menu-list"></div>
+        <div class="menu-sep"></div>
+        <div class="menu-section-title">Simfarm Daemon</div>
+        <div id="host-status-line" class="host-status-line">Checking status…</div>
+        <div id="host-actions" class="host-actions"></div>
+        <div class="menu-sep"></div>
+        <div class="host-config">
+          <label class="host-field">
+            <span>Providers</span>
+            <select id="cfg-providers" class="host-select">
+              <option value="auto">Auto (OS supported)</option>
+              <option value="ios,android,wechat">iOS + Android + WeChat</option>
+              <option value="ios">iOS Simulator only</option>
+              <option value="android">Android (adb) only</option>
+              <option value="wechat">WeChat DevTools only</option>
+              <option value="mock">Mock device only</option>
+            </select>
+          </label>
+          <label class="host-field">
+            <span>Transport</span>
+            <select id="cfg-transport" class="host-select">
+              <option value="gateway">Muqun Gateway (E2EE Loopback)</option>
+              <option value="ssh">SSH Local Forward (-L)</option>
+              <option value="direct">Direct HTTPS / Loopback URL</option>
+            </select>
+          </label>
+          <label id="cfg-ssh-wrap" class="host-field" hidden>
+            <span>SSH Host</span>
+            <input id="cfg-ssh" class="host-input" type="text" placeholder="mini or user@mini" spellcheck="false" />
+          </label>
+          <label id="cfg-url-wrap" class="host-field" hidden>
+            <span>Direct URL</span>
+            <input id="cfg-url" class="host-input" type="text" placeholder="https://mini.tailnet.ts.net:8801" spellcheck="false" />
+          </label>
+          <label class="host-check">
+            <input id="cfg-mock" type="checkbox" />
+            <span>Include mock test device</span>
+          </label>
+          <div class="host-footer-actions">
+            <button id="cfg-apply" type="button" class="mini-btn">Apply</button>
+            <button id="open-browser-btn" type="button" class="mini-btn">Open in Browser ↗</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Device dropdown -->
+      <div id="menu" class="menu" role="listbox" hidden>
+        <input
+          id="menu-search"
+          class="menu-search"
+          type="text"
+          placeholder="search simulators…"
+          autocomplete="off"
+          spellcheck="false"
+          hidden
+        />
+        <div id="menu-list" class="menu-list"></div>
+      </div>
+    </div>
+
+    <!-- Right rail: hardware buttons + rotate/text/zoom/info/browser tools -->
+    <button
+      id="rail-handle"
+      class="rail-handle"
+      type="button"
+      aria-controls="rail"
+      aria-expanded="false"
+      aria-label="tools"
+      hidden
+    ></button>
+    <div id="rail" class="cluster cluster-right pill rail" hidden></div>
+
+    <!-- Bottom cluster: text injection bar -->
+    <div id="bottom-cluster" class="cluster cluster-bottom" hidden>
+      <div id="text-row" class="pill text-row" hidden>
+        <input
+          class="text-input"
+          type="text"
+          placeholder="text to inject"
+          autocomplete="off"
+        />
+        <button class="send-text" type="button">send</button>
+      </div>
+    </div>
+
+    <!-- Telemetry & error readout -->
+    <div id="readout" class="readout stats" hidden></div>
+
+    <template id="stream-template">
+      <div class="stream" tabindex="0">
+        <div class="bezel">
+          <canvas class="screen"></canvas>
+          <div class="sheet" hidden></div>
+          <div class="loading">
+            <span class="spinner" aria-hidden="true"></span>
+            <span class="loading-text"></span>
+          </div>
+        </div>
+      </div>
+    </template>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

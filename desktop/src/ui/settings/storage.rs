@@ -183,7 +183,7 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
         .px(20.0)
         .py(18.0)
         .radius(k.radius.lg)
-        .fill(k.c.layer_01.alpha(0.65))
+        .fill(k.c.layer_01)
         .border(1.0, k.c.border_weak.alpha(0.5))
         .child(
             hrow()

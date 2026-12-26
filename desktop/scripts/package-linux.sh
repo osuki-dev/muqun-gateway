@@ -23,6 +23,18 @@ cp "$(dirname "$BIN")/muqun-wry-embedded" "$PKG/bin/"
 cp "$ROOT/desktop/scripts/install-local.sh" "$ROOT/desktop/scripts/uninstall-local.sh" "$PKG/desktop/scripts/"
 cp -R "$ROOT/desktop/packaging/linux" "$PKG/desktop/packaging/"
 cp "$ROOT/desktop/assets/plugins/review-center/plugin.json" "$ROOT/desktop/assets/plugins/review-center/review.ts" "$ROOT/desktop/assets/plugins/review-center/README.md" "$PKG/desktop/assets/plugins/review-center/"
+if [[ -d "$ROOT/desktop/plugins" ]]; then
+  for pkg_dir in "$ROOT"/desktop/plugins/*; do
+    [[ -d "$pkg_dir" && -f "$pkg_dir/package.json" ]] || continue
+    pkg_name="$(basename "$pkg_dir")"
+    [[ "$pkg_name" == "node_modules" ]] && continue
+    mkdir -p "$PKG/desktop/plugins/$pkg_name"
+    for item in "$pkg_dir"/*; do
+      [[ "$(basename "$item")" == "node_modules" ]] && continue
+      cp -R "$item" "$PKG/desktop/plugins/$pkg_name/"
+    done
+  done
+fi
 cp "$ROOT/desktop/README.md" "$PKG/README.md"
 cp "$ROOT/LICENSE" "$ROOT/LICENSE-MIT" "$ROOT/desktop/assets/glyphs/LICENSE-octicons" "$PKG/"
 cargo metadata --locked --no-deps --format-version 1 --manifest-path "$ROOT/desktop/Cargo.toml" |

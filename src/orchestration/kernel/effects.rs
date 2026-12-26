@@ -96,8 +96,8 @@ impl Effects for RunEffects {
                 }
                 Action::Interrupt { task_id, end } => interrupt(state, task_id, end.as_ref()).await,
                 Action::CancelTasks { task_ids } => cancel(state, run, task_ids).await,
-                Action::RunVerify { item: _, command } => {
-                    verify(state, run, key, command, VERIFY_LIMIT).await
+                Action::RunVerify { item, command } => {
+                    verify_item(state, run, key, item.as_deref(), command, VERIFY_LIMIT).await
                 }
                 Action::StartReview { reviewer } => start_review(state, run, key, reviewer).await,
                 Action::CloseRun { ended_ms } => close(state, run, *ended_ms).await,
@@ -207,9 +207,11 @@ async fn send(
         SendMode::Steer => "steer",
         SendMode::Queue | SendMode::Turn => "queue",
     };
+    let enriched = enrich_verify_failure_text(state, run, text).await;
+    let framed = format_orchestration_delivery(key, &enriched);
     let sent = state
         .tasks
-        .send_to_task(state, &owner(run), true, &id, text, Some(delivery))
+        .send_to_task(state, &owner(run), true, &id, &framed, Some(delivery))
         .await;
     match sent {
         Ok(_) => {
@@ -1003,10 +1005,22 @@ async fn stop_earlier_copies(state: &AppState, run: &Run, key: &str) -> Result<(
 /// cannot be run where the workspace is fails: it is never run elsewhere.
 /// A command still running at `limit` after its task began is stopped and
 /// answers [`TIMED_OUT`].
+#[cfg(test)]
 pub(crate) async fn verify(
     state: &AppState,
     run: &Run,
     key: &str,
+    command: &str,
+    limit: std::time::Duration,
+) -> ActionOutcome {
+    verify_item(state, run, key, None, command, limit).await
+}
+
+pub(crate) async fn verify_item(
+    state: &AppState,
+    run: &Run,
+    key: &str,
+    item: Option<&str>,
     command: &str,
     limit: std::time::Duration,
 ) -> ActionOutcome {
@@ -1023,14 +1037,14 @@ pub(crate) async fn verify(
     if let Err(error) = stop_earlier_copies(state, run, key).await {
         return failed(format!("an earlier check could not be stopped: {error}"));
     }
+    let place = feed::item_workspace(state, run, item).await;
     // A command found already started ran on whatever the workspace was
     // before this try: its result belongs to no version.
     let reattached = existing.is_some();
     let before = match existing {
         Some(_) => None,
-        None => feed::fingerprint_of(state, run).await,
+        None => feed::fingerprint_at(state, run, &place).await,
     };
-    let place = feed::workspace(state, run).await;
     // Armed before dispatch so an abort after the command task row is recorded
     // in SQLite (while terminal typing or initial poll is still in flight)
     // still cancels the spawned command.
@@ -1135,7 +1149,7 @@ pub(crate) async fn verify(
     else {
         return failed("the verification ended without an exit code");
     };
-    let after = feed::fingerprint_of(state, run).await;
+    let after = feed::fingerprint_at(state, run, &place).await;
     let changed = reattached || before != after;
     ActionOutcome::Verified {
         exit_code,
@@ -1143,6 +1157,105 @@ pub(crate) async fn verify(
         changed,
         task_id: id.0,
     }
+}
+
+/// Attach execution `cwd`, `machine`, short git commit/fingerprint, and the
+/// last ~30 lines of captured output whenever a verification failure notice
+/// cites `Its output is in task t_...`.
+async fn enrich_verify_failure_text(state: &AppState, run: &Run, text: &str) -> String {
+    const MARKER: &str = "Its output is in task ";
+    let Some(pos) = text.find(MARKER) else {
+        return text.to_owned();
+    };
+    let after = &text[pos + MARKER.len()..];
+    let vid: String = after
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .collect();
+    if !vid.starts_with("t_") {
+        return text.to_owned();
+    }
+    let Ok(Some(vtask)) = state.tasks.task(&TaskId(vid.clone())).await else {
+        return text.to_owned();
+    };
+    let machine = match &vtask.binding {
+        crate::tasks::domain::TaskBinding::Peer { peer_name, .. } => peer_name.clone(),
+        _ => state.config.label.clone(),
+    };
+    let cwd = vtask.cwd.clone().unwrap_or_else(|| run.request.cwd.clone());
+    let recorded_fp = run
+        .state
+        .gates
+        .runs
+        .iter()
+        .rev()
+        .find(|r| r.task_id.as_deref() == Some(vid.as_str()))
+        .and_then(|r| r.fingerprint.clone());
+    let fp = match recorded_fp {
+        Some(fp) => Some(fp),
+        None if matches!(
+            vtask.binding,
+            crate::tasks::domain::TaskBinding::Pane { .. }
+        ) =>
+        {
+            feed::fingerprint_within(&cwd, std::time::Duration::from_secs(2)).await
+        }
+        None => None,
+    };
+    let commit = fp
+        .as_deref()
+        .and_then(|raw| {
+            let clean = raw.rsplit('|').next().unwrap_or(raw);
+            let head = clean.split(':').next().unwrap_or(clean).trim();
+            (!head.is_empty()).then(|| head.chars().take(12).collect::<String>())
+        })
+        .unwrap_or_else(|| "unknown".into());
+    let raw_output = vtask
+        .summary
+        .as_deref()
+        .map(|s| match s.strip_prefix("exit ") {
+            Some(rest) => rest.split_once('\n').map_or("", |(_, body)| body),
+            None => s,
+        })
+        .unwrap_or("")
+        .trim();
+    let (redacted, _) = crate::mcp::reducer::redact_secrets(raw_output);
+    let tail_lines: Vec<&str> = redacted.lines().collect();
+    let start = tail_lines.len().saturating_sub(30);
+    let mut snippet = tail_lines[start..].join("\n");
+    if snippet.chars().count() > 2000 {
+        let total = snippet.chars().count();
+        snippet = snippet.chars().skip(total - 2000).collect();
+        snippet = format!("…{snippet}");
+    }
+    let mut out = format!(
+        "{text}\n\nVerification context: cwd=`{cwd}`, machine=`{machine}`, commit=`{commit}`."
+    );
+    if !snippet.trim().is_empty() {
+        out.push_str(&format!(
+            "\nLast verification output:\n```text\n{snippet}\n```"
+        ));
+    }
+    out
+}
+
+/// Frame Shepherd orchestration system sends with [`ORCHESTRATION_NOTICE_PREFIX`]
+/// while keeping forwarded human user requirements (`send/q...`) as plain user
+/// text (framing only any trailing unread-Bot appendix).
+fn format_orchestration_delivery(key: &str, text: &str) -> String {
+    use crate::agents::ports::agent::{orchestration_notice_body, ORCHESTRATION_NOTICE_PREFIX};
+    if orchestration_notice_body(text).is_some() {
+        return text.to_owned();
+    }
+    if key.starts_with("send/q") {
+        if let Some((req, unread)) = text.split_once("\n\nBot results you have not read yet:") {
+            return format!(
+                "{req}\n\n{ORCHESTRATION_NOTICE_PREFIX}Bot results you have not read yet:{unread}"
+            );
+        }
+        return text.to_owned();
+    }
+    format!("{ORCHESTRATION_NOTICE_PREFIX}{text}")
 }
 
 /// The checks the run's Lead and Bots reported in their results, as the

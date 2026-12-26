@@ -396,10 +396,7 @@ pub fn mount(s: &UiState, k: &Kit, layer: &mut Vec<El>) {
         .child(body)
         .child(el().w_full().h(1.0).fill(k.c.border_muted))
         .child(foot);
-    // Denser than the palette's glass: the sheet is text to read.
-    let panel = look
-        .floating_surface(k, panel, k.radius.xl)
-        .fill(k.c.surface_raised_base.alpha(0.97));
+    let panel = look.floating_surface(k, panel, k.radius.xl);
     let panel = look
         .dialog_motion(panel)
         .modal(true, |s: &mut UiState| s.keys_sheet = None);
@@ -646,9 +643,7 @@ fn mount_which_key(s: &UiState, k: &Kit, layer: &mut Vec<El>) {
         .child(el().w_full().h(1.0).fill(k.c.border_muted))
         .child(grid);
 
-    let card = look
-        .floating_surface(k, card, k.radius.xl)
-        .fill(k.c.surface_raised_base.alpha(0.97));
+    let card = look.floating_surface(k, card, k.radius.xl);
 
     layer.push(
         col()

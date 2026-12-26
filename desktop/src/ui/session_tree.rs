@@ -500,7 +500,7 @@ fn tree_row(s: &UiState, k: &Kit, node: &TreeNode, root_asid: &str) -> El {
     if node.is_current {
         card = card.fill(k.c.bg_accent.alpha(if s.dark { 0.14 } else { 0.08 }));
     } else {
-        card = card.fill(k.c.layer_01.alpha(0.35));
+        card = card.fill(k.c.surface_weak);
     }
 
     let mut outer = row()

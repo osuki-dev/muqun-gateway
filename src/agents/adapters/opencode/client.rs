@@ -26,7 +26,7 @@ const SESSION_LIST_MAX_REQUESTS: usize = 20;
 const SESSION_LIST_MAX_RECORDS: usize = 1_000;
 const SESSION_LIST_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// The most one earlier-history read of a session's messages may weigh.
-const HISTORY_READ_MAX_BYTES: usize = 8 * 1024 * 1024;
+const HISTORY_READ_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// The messages of a `GET /session/{id}/message?order=desc` answer, oldest
 /// first: the page is reversed here, so callers always receive oldest-first.

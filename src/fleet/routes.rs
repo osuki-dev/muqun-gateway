@@ -11,7 +11,7 @@ use crate::platform::http::require_device_or_peer;
 use crate::{ApiResult, AppState};
 
 pub(crate) fn mount(router: Router<AppState>) -> Router<AppState> {
-    router.route("/api/fleet/self", get(fleet_self))
+    super::simfarm::mount(router).route("/api/fleet/self", get(fleet_self))
 }
 
 async fn fleet_self(

@@ -4015,3 +4015,112 @@ fn a_requirement_answered_after_the_leads_turn_ended_is_sent_again() {
     assert_eq!(again.len(), 1, "{:?}", late.actions);
     assert_ne!(again[0].key, first);
 }
+
+#[test]
+fn bot_failing_claim_is_cleared_when_final_gate_or_lead_proves_it_passes_on_integrated_branch() {
+    // 1. Bot settles reporting `bun run api:check` failed on its older worktree baseline.
+    let mut base = running_run();
+    base.items[0].status = ItemStatus::Settled {
+        state: "done".into(),
+    };
+    base.items[1].spec.verify = vec!["bun run api:check".into()];
+    let bot_done = decide(
+        &base,
+        &Input::TaskSettled {
+            task_id: "bot".into(),
+            state: "done".into(),
+            summary: Some("Implemented API client; baseline api:check old".into()),
+            result: Some(WorkResult {
+                verification: vec![VerifyClaim {
+                    command: "bun run api:check".into(),
+                    passed: Some(false),
+                }],
+                ..Default::default()
+            }),
+            turn: Some("b1".into()),
+            fingerprint: None,
+        },
+        10,
+    );
+    let bot_check = key_of(&bot_done, |a| matches!(a, Action::RunVerify { .. }));
+    let bot_verified = decide(&bot_done.state, &done(&bot_check, verified(0)), 15);
+    assert_eq!(bot_verified.state.gates.failing_claims.len(), 1);
+
+    // Case A: Lead takes its post-Bot turn and finishes; the final gate runs
+    // `bun run api:check` on `fp-new` with exit_code 0 -> stale Bot claim is cleared!
+    let lead_working = decide(&bot_verified.state, &settled("lead", "working"), 18);
+    let lead_done = decide(&lead_working.state, &settled("lead", "done"), 20);
+    assert_eq!(lead_done.state.gates.verification, GateStatus::Running);
+    let final_check = key_of(&lead_done, |a| {
+        matches!(a, Action::RunVerify { item: None, .. })
+    });
+    let gate_passed = decide(
+        &lead_done.state,
+        &done(
+            &final_check,
+            ActionOutcome::Verified {
+                exit_code: 0,
+                fingerprint: Some("fp-new".into()),
+                changed: false,
+                task_id: "t_cmd".into(),
+            },
+        ),
+        25,
+    );
+    assert_eq!(gate_passed.state.gates.verification, GateStatus::Passed);
+    assert!(
+        gate_passed.state.gates.failing_claims.is_empty(),
+        "passing final_runs on current fingerprint must clear stale Bot claim"
+    );
+    assert_eq!(find(&gate_passed.state, "lead").fix_rounds, 0);
+
+    // Case B: Command is not in declared verify, so Lead verifies on the integrated
+    // branch and records `passed: Some(true)` in its own `WorkResult`.
+    let mut undeclared = running_run();
+    undeclared.items[0].status = ItemStatus::Settled {
+        state: "done".into(),
+    };
+    let bot_done_b = decide(
+        &undeclared,
+        &Input::TaskSettled {
+            task_id: "bot".into(),
+            state: "done".into(),
+            summary: Some("Baseline check failed".into()),
+            result: Some(WorkResult {
+                verification: vec![VerifyClaim {
+                    command: "bun run api:check".into(),
+                    passed: Some(false),
+                }],
+                ..Default::default()
+            }),
+            turn: Some("b1".into()),
+            fingerprint: None,
+        },
+        10,
+    );
+    assert_eq!(bot_done_b.state.gates.failing_claims.len(), 1);
+    let lead_working_b = decide(&bot_done_b.state, &settled("lead", "working"), 15);
+    let lead_verified = decide(
+        &lead_working_b.state,
+        &Input::TaskSettled {
+            task_id: "lead".into(),
+            state: "done".into(),
+            summary: Some("Integrated onto latest main; api:check passes".into()),
+            result: Some(WorkResult {
+                verification: vec![VerifyClaim {
+                    command: "bun run api:check".into(),
+                    passed: Some(true),
+                }],
+                ..Default::default()
+            }),
+            turn: Some("l1".into()),
+            fingerprint: None,
+        },
+        20,
+    );
+    assert!(
+        lead_verified.state.gates.failing_claims.is_empty(),
+        "Lead's passing verification claim on integrated branch must supersede Bot's failing claim"
+    );
+    assert_eq!(find(&lead_verified.state, "lead").fix_rounds, 0);
+}

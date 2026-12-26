@@ -1051,7 +1051,7 @@ pub fn session_view(s: &UiState, k: &Kit, asid: &str) -> El {
                 if lit {
                     column = column.child(super::search::flash(s, &kit));
                 }
-                col()
+                let mut row_el = col()
                     .w_full()
                     .items_center()
                     .px(if full_width {
@@ -1061,7 +1061,9 @@ pub fn session_view(s: &UiState, k: &Kit, asid: &str) -> El {
                     })
                     .py(3.0)
                     .streaming(tail)
-                    .child(column.child(body.w_full()))
+                    .child(column.child(body.w_full()));
+                s.look().stylize_tree(&kit, &mut row_el);
+                row_el
             },
         )
         .virtual_rows_version((
@@ -1069,6 +1071,8 @@ pub fn session_view(s: &UiState, k: &Kit, asid: &str) -> El {
             s.echo_rev,
             s.session_busy(asid),
             s.has_multiple_visible_tiles(),
+            s.look().opacity.map_or(u32::MAX, f32::to_bits),
+            s.look().legibility_memo_key(),
         ))
         .on_visible_rows(move |s: &mut UiState, range: std::ops::Range<usize>| {
             // Near the top with more history upstream: ask for the next page.
@@ -1139,11 +1143,12 @@ fn latest_pill(s: &UiState, k: &Kit, asid: &str, unseen: usize) -> El {
         &super::keymap::entry(super::keymap::Action::JumpLatest).what(language),
         super::keymap::Action::JumpLatest,
     );
+    let look = s.look();
     let fresh = unseen > 0;
-    let (ink, fill) = if fresh {
+    let (ink, tint_fill) = if fresh {
         (k.c.text_accent, k.c.bg_accent.alpha(0.16))
     } else {
-        (k.c.text_muted, k.c.layer_02)
+        (k.c.text_muted, rune::Color::TRANSPARENT)
     };
     let target = asid.to_string();
     let mut pill = row()
@@ -1153,19 +1158,18 @@ fn latest_pill(s: &UiState, k: &Kit, asid: &str, unseen: usize) -> El {
         .gap(6.0)
         .center_y()
         .radius(k.radius.lg)
-        .fill(k.c.bg_base)
-        .border(1.0, k.c.border_muted)
+        .fill(look.floating_pill_fill(k))
         .child(
             row()
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
                 .radius(k.radius.lg)
-                .fill(fill)
+                .fill(tint_fill)
                 .a11y_hidden(),
         )
         .child(rune::icon(&super::icons::MOVE_DOWN, 13.0).color(ink))
-        .child(text(words.clone()).font(k.ty.small_medium).color(ink))
+        .child(look.legible_text(k, text(words.clone()).font(k.ty.small_medium).color(ink)))
         .hover(k.c.hover)
         .role("button")
         .label(words)
@@ -1286,8 +1290,7 @@ fn timeline_search_bar(s: &UiState, k: &Kit, asid: &str) -> El {
         .px(10.0)
         .py(4.0)
         .radius(k.radius.lg)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
+        .fill(s.look().floating_pill_fill(k))
         .child(field)
         .child(counter)
         .child(prev_btn)
@@ -1390,8 +1393,7 @@ fn message_actions(cx: &Tcx, it: &TimelineItem) -> El {
         .padding(2.0)
         .center_y()
         .radius(k.radius.md)
-        .fill(k.c.bg_base)
-        .border(1.0, k.c.border_base)
+        .fill(cx.s.look().floating_pill_fill(k))
         .group_opacity(0.0, 1.0)
         .child(
             IconButton::new(&rune_kit::glyphs::COPY)
@@ -1734,10 +1736,7 @@ fn changes_file_strip(s: &UiState, k: &Kit, files: &[FileDiff]) -> El {
                 .fill(k.c.surface_raised_base)
                 .border(1.0, k.c.border_strong);
         } else {
-            pill = pill
-                .fill(k.c.layer_01)
-                .border(1.0, k.c.border_weak)
-                .hover(k.c.surface_raised_hover);
+            pill = pill.fill(k.c.layer_01).hover(k.c.surface_raised_hover);
         }
 
         let idx = fi;

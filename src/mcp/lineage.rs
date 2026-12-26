@@ -69,7 +69,7 @@ pub(crate) async fn requested(
         TokenBinding::Runtime { .. } => (ForwardingContext::Runtime, None),
         TokenBinding::Agent { .. } => (
             ForwardingContext::Unknown,
-            parent_of(state, &session.binding, call).await,
+            parent_of(state, session, call).await,
         ),
         _ => match bound_parent(state, &session.binding).await {
             Ok(parent) => (ForwardingContext::Resolved, parent),
@@ -77,7 +77,7 @@ pub(crate) async fn requested(
         },
     };
     if matches!(&session.binding, TokenBinding::Pane { .. }) {
-        let attributed = parent_of(state, &session.binding, call).await;
+        let attributed = parent_of(state, session, call).await;
         if attributed != parent {
             // A reused/dead job must not be filed under the old assignment,
             // but losing attribution must not turn it into an owner grant.
@@ -195,10 +195,20 @@ pub(crate) async fn caller_session(
                 pane_id: pane_id.clone(),
             })
         }
-        // Notification routing requires the exact running call below, even
-        // for an owner-level runtime credential. Authority remains independent
-        // of this best-effort attribution; a merely busy session is no proof.
-        TokenBinding::Agent { agent_id } | TokenBinding::Runtime { agent_id } => agent_id,
+        // Notification routing requires either a per-session token record or
+        // the exact running call below. Authority remains independent of this
+        // best-effort attribution; a merely busy session is no proof.
+        TokenBinding::Agent { agent_id } | TokenBinding::Runtime { agent_id } => {
+            if let Some((recorded_agent, asid)) =
+                super::run_tokens::recorded_token_session(state, session).await
+            {
+                return Some(NoticeTarget::Session {
+                    agent_id: recorded_agent,
+                    asid,
+                });
+            }
+            agent_id
+        }
         // A run session is told where it was recorded as working; its
         // task's binding may name an earlier attempt's session.
         TokenBinding::Run { .. } => {
@@ -278,53 +288,27 @@ pub(crate) async fn caller_asid(
     session: &AssistantSession,
     call: &Call<'_>,
 ) -> Option<String> {
+    if let Some((_, asid)) = super::run_tokens::recorded_token_session(state, session).await {
+        return Some(asid);
+    }
     if let Some(NoticeTarget::Session { asid, .. }) = caller_session(state, session, call).await {
         return Some(asid);
     }
     let agent_id = match &session.binding {
-        TokenBinding::Run { .. } => {
-            return super::run_tokens::caller_session(state, session)
-                .await
-                .map(|(_, asid)| asid);
-        }
-        TokenBinding::Task { task_id } => {
-            let task = super::issue::task_authority(state, task_id).await.ok()??;
-            return match task.binding {
-                TaskBinding::AgentSession { asid, .. } => Some(asid),
-                _ => None,
-            };
-        }
         TokenBinding::Agent { agent_id } | TokenBinding::Runtime { agent_id } => agent_id,
-        TokenBinding::Pane { .. } => return None,
+        _ => return None,
     };
     let manager = state.agent_runtime.manager_for_agent(agent_id).await?;
-    let busy = state.tasks.busy_sessions();
-    if !busy.is_empty() {
-        let probes = busy.iter().map(|asid| async {
-            session_items(&manager, asid)
-                .await
-                .iter()
-                .any(|item| runs(item, call))
-        });
-        let running = join_all(probes).await;
-        let mut fits = busy
-            .into_iter()
-            .zip(running)
-            .filter_map(|(asid, ok)| ok.then_some(asid));
-        if let (Some(asid), None) = (fits.next(), fits.next()) {
-            return Some(asid);
-        }
-    }
-    // Fallback: if this agent currently has exactly one Busy session, it is
-    // unambiguously the session invoking this MCP call right now.
     let list = manager
         .sessions()
         .list_sessions(&crate::agents::domain::SessionQuery::default())
         .await
         .ok()?;
-    let mut busy_sessions = list
-        .into_iter()
-        .filter(|s| !s.deleted && s.status == crate::agents::domain::AgentSessionStatus::Busy);
+    let mut busy_sessions = list.into_iter().filter(|s| {
+        !s.deleted
+            && !state.tasks.is_session_detached(&s.asid.0)
+            && s.status == crate::agents::domain::AgentSessionStatus::Busy
+    });
     match (busy_sessions.next(), busy_sessions.next()) {
         (Some(only), None) => Some(only.asid.0),
         _ => None,
@@ -360,14 +344,19 @@ fn runs(item: &TimelineItem, call: &Call<'_>) -> bool {
         })
 }
 
-async fn parent_of(state: &AppState, binding: &TokenBinding, call: &Call<'_>) -> Option<TaskId> {
+async fn parent_of(
+    state: &AppState,
+    session: &AssistantSession,
+    call: &Call<'_>,
+) -> Option<TaskId> {
+    let binding = &session.binding;
     if let TokenBinding::Task { .. } | TokenBinding::Run { .. } = binding {
         return super::run_tokens::bound_task(state, binding)
             .await
             .ok()?
             .map(|task| task.id);
     }
-    match <[Task; 1]>::try_from(fitting(state, binding, call).await) {
+    match <[Task; 1]>::try_from(fitting(state, session, call).await) {
         Ok([task]) => Some(task.id),
         Err(tasks) if tasks.is_empty() => finished_parent(state, binding, call).await,
         Err(_) => None,
@@ -401,6 +390,9 @@ async fn finished_parent(
     let TaskBinding::AgentSession { asid, .. } = &task.binding else {
         return None;
     };
+    if state.tasks.is_session_detached(asid) {
+        return None;
+    }
     let manager = state.agent_runtime.manager_for_agent(agent_id).await?;
     manager.sessions().get_session(asid).await.ok()?;
     Some(task.id)
@@ -422,10 +414,18 @@ pub(crate) async fn own_task(
         TokenBinding::Agent { .. } | TokenBinding::Runtime { .. }
     );
     for attempt in 0..=SETTLE_TRIES {
-        let fits = fitting(state, &session.binding, call).await;
+        let fits = fitting(state, session, call).await;
         let mut fits = fits
             .into_iter()
             .filter(|task| task.kind == TaskKind::Delegation)
+            .filter(|task| {
+                wanted.is_some()
+                    || !matches!(
+                        &task.binding,
+                        TaskBinding::AgentSession { asid, .. }
+                            if state.tasks.is_session_detached(asid)
+                    )
+            })
             .filter(|task| wanted.is_none_or(|id| task.id == *id));
         match (fits.next(), fits.next()) {
             (Some(task), None) => return Some(task.id),
@@ -438,8 +438,9 @@ pub(crate) async fn own_task(
     None
 }
 
-/// The open tasks `binding` could be calling from (see the module docs).
-async fn fitting(state: &AppState, binding: &TokenBinding, call: &Call<'_>) -> Vec<Task> {
+/// The open tasks `session` could be calling from (see the module docs).
+async fn fitting(state: &AppState, session: &AssistantSession, call: &Call<'_>) -> Vec<Task> {
+    let binding = &session.binding;
     if let TokenBinding::Task { .. } | TokenBinding::Run { .. } = binding {
         if call.tool == "tasks.complete"
             && matches!(binding, TokenBinding::Run { role, .. } if role == "lead")
@@ -514,6 +515,45 @@ async fn fitting(state: &AppState, binding: &TokenBinding, call: &Call<'_>) -> V
             candidates
         }
         TokenBinding::Agent { agent_id } | TokenBinding::Runtime { agent_id } => {
+            if let Some((rec_agent, rec_asid)) =
+                super::run_tokens::recorded_token_session(state, session).await
+            {
+                if !state.tasks.is_session_detached(&rec_asid) {
+                    let mut bound: Vec<Task> = candidates
+                        .iter()
+                        .filter(|task| {
+                            task.kind == TaskKind::Delegation
+                                && matches!(
+                                    &task.binding,
+                                    TaskBinding::AgentSession { agent_id: a, asid: s }
+                                        if a == &rec_agent && s == &rec_asid
+                                )
+                        })
+                        .cloned()
+                        .collect();
+                    bound.sort_by(|a, b| (b.created_ms, &b.id.0).cmp(&(a.created_ms, &a.id.0)));
+                    if let Some(newest) = bound.into_iter().next() {
+                        if call.tool == "tasks.complete" {
+                            if let Some(run_id) =
+                                state.tasks.run_of(&newest.id).await.ok().flatten()
+                            {
+                                if let Ok(Some(run)) =
+                                    crate::orchestration::store::read(&state.db, run_id).await
+                                {
+                                    let is_lead = run.task_id.as_deref()
+                                        == Some(newest.id.0.as_str())
+                                        || run.state.lead_task_id.as_deref()
+                                            == Some(newest.id.0.as_str());
+                                    if is_lead {
+                                        return Vec::new();
+                                    }
+                                }
+                            }
+                        }
+                        return vec![newest];
+                    }
+                }
+            }
             calling(state, agent_id, candidates, call).await
         }
     }

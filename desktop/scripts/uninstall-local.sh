@@ -33,6 +33,19 @@ remove "$PLUGIN_DIR/README.md"
 if [[ -d "$PLUGIN_DIR" ]]; then
   rmdir "$PLUGIN_DIR" 2>/dev/null || true
 fi
+for bundled_pkg in freefall simfarm; do
+  if [[ -d "$PREFIX/share/$APP_ID/bundled-plugins/$bundled_pkg" ]]; then
+    rm -rf "$PREFIX/share/$APP_ID/bundled-plugins/$bundled_pkg"
+    echo "removed: $PREFIX/share/$APP_ID/bundled-plugins/$bundled_pkg"
+    removed=$((removed + 1))
+  fi
+done
+if [[ -d "$PREFIX/share/$APP_ID/bundled-plugins/node_modules" ]]; then
+  rm -rf "$PREFIX/share/$APP_ID/bundled-plugins/node_modules"
+fi
+if [[ -d "$PREFIX/share/$APP_ID/bundled-plugins" ]]; then
+  rmdir "$PREFIX/share/$APP_ID/bundled-plugins" 2>/dev/null || true
+fi
 
 remove "$BIN_DIR/$APP_ID"
 remove "$BIN_DIR/muqun-wry-embedded"

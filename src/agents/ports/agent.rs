@@ -405,6 +405,16 @@ pub fn task_notice_body(text: &str) -> Option<&str> {
     text.strip_prefix(TASK_NOTICE_PREFIX)
 }
 
+/// Explicit transcript marker for Shepherd orchestration notices (verification
+/// failures, unread Bot summaries, review rework, skip/dismiss notifications)
+/// so agents and UI surfaces never mistake system notices for human user input.
+pub const ORCHESTRATION_NOTICE_PREFIX: &str = "[Muqun orchestration notice]\n\n";
+
+pub fn orchestration_notice_body(text: &str) -> Option<&str> {
+    text.strip_prefix(ORCHESTRATION_NOTICE_PREFIX)
+        .or_else(|| text.strip_prefix("[Muqun orchestration notice]\n"))
+}
+
 /// Optional presentation metadata. It grants no authority; clients open the
 /// session through the same authenticated Gateway as the containing timeline.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -435,23 +445,30 @@ pub fn split_task_notice_source(body: &str) -> (Option<TaskNoticeSource>, &str) 
     (source, text)
 }
 
-/// Prose used to reconcile a live user echo with the Gateway's submitted
-/// transcript: attachment path blocks and `[Image #N]` labels are ignored.
-pub fn prompt_display_body(text: &str) -> &str {
+/// Strip Gateway-injected prompt wrappers (`<muqun-tools>`, `@computer`
+/// reference trailers, host attachment blocks, and legacy task/Lead headers)
+/// while keeping inline `[Image #N]` markers intact.
+pub fn without_gateway_prompt_wrappers(text: &str) -> &str {
     let text = text
         .split_once("\n\nYou were started for a Muqun task:")
         .map_or(text, |(body, _)| body);
     let text = crate::mcp::inject::without_discovery_briefing(text);
+    let text = crate::agents::computer_context::without_computer_references(text);
     let (body, _) = split_attachment_paths(text);
-    // ACP and ByPath adapters append uploads after the discovery appendix.
-    // Remove that appendix once its transport suffix has been peeled off too.
+    // ACP and ByPath adapters append uploads after the discovery and
+    // computer-reference appendices. Peel them again once uploads are stripped.
     let body = crate::mcp::inject::without_discovery_briefing(body);
+    let body = crate::agents::computer_context::without_computer_references(body);
     // Older Gateways wrapped a Lead's user message before sending it. The
     // wrapper is not part of what the person typed or its local echo.
-    let body = body
-        .strip_prefix("New requirement from the person:\n\n")
-        .unwrap_or(body);
-    strip_image_labels(body).trim_end()
+    body.strip_prefix("New requirement from the person:\n\n")
+        .unwrap_or(body)
+}
+
+/// Prose used to reconcile a live user echo with the Gateway's submitted
+/// transcript: attachment path blocks and `[Image #N]` labels are ignored.
+pub fn prompt_display_body(text: &str) -> &str {
+    strip_image_labels(without_gateway_prompt_wrappers(text)).trim_end()
 }
 
 pub trait AgentPort: Send + Sync {

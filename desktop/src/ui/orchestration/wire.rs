@@ -151,6 +151,9 @@ pub struct MaoItem {
     pub state: String,
     pub status: MaoItemStatus,
     pub agent: Option<MaoAgentSpec>,
+    pub machine: Option<String>,
+    pub progress: Option<String>,
+    pub summary: Option<String>,
     pub attempt: u32,
     pub attempts: Vec<MaoAttempt>,
     /// How many attempts past [`LIST_CAP`] were left out.
@@ -336,6 +339,10 @@ fn item(v: &Value) -> MaoItem {
             None => MaoItemStatus::default(),
         },
         agent: v.get("agent").and_then(agent_spec),
+        machine: opt_text(v, "machine")
+            .or_else(|| v.get("agent").and_then(|a| opt_text(a, "machine"))),
+        progress: opt_text(v, "progress"),
+        summary: opt_text(v, "summary"),
         attempt: num(v, "attempt")
             .and_then(|n| u32::try_from(n).ok())
             .unwrap_or(0),

@@ -497,6 +497,148 @@ impl PeerClient {
         }
     }
 
+    /// `GET path` returning raw binary bytes (such as `/api/assets/{id}/content`),
+    /// sealed when the peer issued a transport key and bounded by `max_bytes`.
+    pub(crate) async fn get_bytes(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, Option<String>), PeerError> {
+        require_protected_transport(&self.base, self.material.is_some())?;
+        if let Some(material) = &self.material {
+            let aad = format!("GET {path}");
+            let payload = EncryptedRequestPayload {
+                token: self.token.clone(),
+                content_type: None,
+                body: String::new(),
+            };
+            let envelope = transport::seal_version(
+                self.transport_version,
+                material,
+                transport::Direction::Request,
+                aad.as_bytes(),
+                &serde_json::to_vec(&payload).expect("payload serializes"),
+                now_unix_ms(),
+            )
+            .map_err(|_| PeerError::Unreachable("seal".into()))?;
+            let response = self
+                .http
+                .request(Method::GET, format!("{}{path}", self.base))
+                .header(TRANSPORT_HEADER, "1")
+                .header(TRANSPORT_DEVICE_HEADER, &self.device_id)
+                .header(
+                    TRANSPORT_ENVELOPE_HEADER,
+                    URL_SAFE_NO_PAD.encode(serde_json::to_vec(&envelope).expect("envelope")),
+                )
+                .send()
+                .await
+                .map_err(unreachable)?;
+            let outer_status = response.status().as_u16();
+            let unknown = |error| unread(outer_status, error);
+            // Sealed binary payloads expand by ~2.5x inside base64 + outer base64 envelope.
+            let outer_limit = max_bytes.saturating_mul(3).saturating_add(64 * 1024);
+            if response
+                .content_length()
+                .is_some_and(|len| len > outer_limit as u64)
+            {
+                return Err(PeerError::Refused {
+                    status: 413,
+                    code: "file_too_large".into(),
+                });
+            }
+            let mut raw_outer = Vec::new();
+            let mut resp = response;
+            while let Some(chunk) = resp.chunk().await.map_err(unreachable)? {
+                if raw_outer.len() + chunk.len() > outer_limit {
+                    return Err(PeerError::Refused {
+                        status: 413,
+                        code: "file_too_large".into(),
+                    });
+                }
+                raw_outer.extend_from_slice(&chunk);
+            }
+            let outer: Value = serde_json::from_slice(&raw_outer)
+                .map_err(|_| unknown(PeerError::Unreachable("not a gateway".into())))?;
+            let Ok(sealed) = serde_json::from_value::<transport::Envelope>(outer.clone()) else {
+                if (200..300).contains(&outer_status) {
+                    return Err(PeerError::NoAnswer("unsealed answer".into()));
+                }
+                return Err(refused(outer_status, &outer));
+            };
+            if sealed.version != envelope.version {
+                return Err(unknown(PeerError::Unreachable(
+                    "answer transport version changed".into(),
+                )));
+            }
+            let plaintext = transport::open(
+                material,
+                transport::Direction::Response,
+                format!("{aad}\n{}", envelope.nonce).as_bytes(),
+                &sealed,
+                now_unix_ms(),
+            )
+            .map_err(|_| unknown(PeerError::Unreachable("answer did not open".into())))?;
+            let answer: Value = serde_json::from_slice(&plaintext)
+                .map_err(|_| unknown(PeerError::Unreachable("answer".into())))?;
+            let status = answer["status"].as_u64().unwrap_or(500) as u16;
+            let bytes = URL_SAFE_NO_PAD
+                .decode(answer["body"].as_str().unwrap_or_default())
+                .unwrap_or_default();
+            if !(200..300).contains(&status) {
+                let err_body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                return Err(refused(status, &err_body));
+            }
+            if bytes.len() > max_bytes {
+                return Err(PeerError::Refused {
+                    status: 413,
+                    code: "file_too_large".into(),
+                });
+            }
+            let content_type = answer["content_type"].as_str().map(str::to_owned);
+            return Ok((bytes, content_type));
+        }
+
+        let mut response = self
+            .http
+            .request(Method::GET, format!("{}{path}", self.base))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(unreachable)?;
+        let status = response.status().as_u16();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        if !(200..300).contains(&status) {
+            let body = body_of(response)
+                .await
+                .map_err(|error| unread(status, error))?;
+            return Err(refused(status, &body));
+        }
+        if response
+            .content_length()
+            .is_some_and(|len| len > max_bytes as u64)
+        {
+            return Err(PeerError::Refused {
+                status: 413,
+                code: "file_too_large".into(),
+            });
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(unreachable)? {
+            if bytes.len() + chunk.len() > max_bytes {
+                return Err(PeerError::Refused {
+                    status: 413,
+                    code: "file_too_large".into(),
+                });
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok((bytes, content_type))
+    }
+
     /// An authenticated `GET /api/tasks?limit=1`: the link still works.
     pub(crate) async fn ping(&self) -> Result<(), PeerError> {
         self.json(Method::GET, "/api/tasks?limit=1", None)
@@ -619,6 +761,30 @@ impl PeerClient {
         Ok((task, stdout_tail))
     }
 
+    /// `GET /api/tasks/{id}/timeline`: recent timeline items of a task this
+    /// gateway opened on the peer.
+    pub(crate) async fn read_task_timeline(
+        &self,
+        id: &str,
+        cursor: Option<u64>,
+        limit: Option<usize>,
+    ) -> Result<Value, PeerError> {
+        let seg = path_segment(id)?;
+        let mut query = Vec::new();
+        if let Some(after) = cursor {
+            query.push(format!("cursor={after}"));
+        }
+        if let Some(n) = limit {
+            query.push(format!("limit={}", n.clamp(1, 50)));
+        }
+        let path = if query.is_empty() {
+            format!("/api/tasks/{seg}/timeline")
+        } else {
+            format!("/api/tasks/{seg}/timeline?{}", query.join("&"))
+        };
+        self.json(Method::GET, &path, None).await
+    }
+
     /// `POST /api/tasks/{id}/cancel`: the task as the cancel left it.
     pub(crate) async fn cancel_task(&self, id: &str) -> Result<RemoteTask, PeerError> {
         let path = format!("/api/tasks/{}/cancel", path_segment(id)?);
@@ -656,6 +822,93 @@ impl PeerClient {
         tokio::time::timeout(REQUEST_TIMEOUT, self.open_task_socket(request))
             .await
             .unwrap_or_else(|_| Err(PeerError::Unreachable("socket timed out".into())))
+    }
+
+    /// Open an authenticated (and optionally E2EE binary-sealed) WebSocket to
+    /// this peer's `/api/simfarm/{port}/ws` loopback relay.
+    pub(crate) async fn open_simfarm_socket(
+        &self,
+        port: u16,
+    ) -> Result<(Socket, Option<transport::BinaryStreamClientCodec>), PeerError> {
+        require_protected_transport(&self.base, self.material.is_some())?;
+        let path = format!("/api/simfarm/{port}/ws");
+        let aad = format!("GET {path}");
+        let url = if let Some(rest) = self.base.strip_prefix("http://") {
+            format!("ws://{rest}{path}")
+        } else if let Some(rest) = self.base.strip_prefix("https://") {
+            format!("wss://{rest}{path}")
+        } else {
+            return Err(PeerError::Unreachable("not a socket url".into()));
+        };
+        let mut request = url
+            .into_client_request()
+            .map_err(|_| PeerError::Unreachable("not a socket url".into()))?;
+        let headers = request.headers_mut();
+        let mut nonce = None;
+        if let Some(material) = &self.material {
+            let payload = EncryptedRequestPayload {
+                token: self.token.clone(),
+                content_type: None,
+                body: String::new(),
+            };
+            let envelope = transport::seal_version(
+                self.transport_version,
+                material,
+                transport::Direction::Request,
+                aad.as_bytes(),
+                &serde_json::to_vec(&payload).expect("payload serializes"),
+                now_unix_ms(),
+            )
+            .map_err(|_| PeerError::Unreachable("seal".into()))?;
+            let sealed = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&envelope).expect("envelope"));
+            for (name, value) in [
+                (TRANSPORT_HEADER, "1"),
+                (TRANSPORT_DEVICE_HEADER, self.device_id.as_str()),
+                (TRANSPORT_ENVELOPE_HEADER, sealed.as_str()),
+            ] {
+                headers.insert(name, header_value(value)?);
+            }
+            nonce = Some(envelope.nonce);
+        } else {
+            headers.insert(
+                "authorization",
+                header_value(&format!("Bearer {}", self.token))?,
+            );
+        }
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(crate::fleet::simfarm::MAX_WS_FRAME_BYTES))
+            .max_frame_size(Some(crate::fleet::simfarm::MAX_WS_FRAME_BYTES));
+        let (mut socket, _) = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async_with_config(request, Some(config), true),
+        )
+        .await
+        .map_err(|_| PeerError::Unreachable("socket timed out".into()))?
+        .map_err(upgrade_refused)?;
+
+        let codec = match (&self.material, nonce) {
+            (Some(material), Some(request_nonce)) => {
+                let first = tokio::time::timeout(Duration::from_secs(15), socket.next())
+                    .await
+                    .map_err(|_| PeerError::Unreachable("handshake timed out".into()))?
+                    .ok_or_else(|| PeerError::Unreachable("no handshake".into()))?
+                    .map_err(|_| PeerError::Unreachable("socket closed".into()))?;
+                let Message::Text(text) = first else {
+                    return Err(PeerError::Unreachable("expected sealed handshake".into()));
+                };
+                Some(
+                    transport::BinaryStreamClientCodec::open_handshake(
+                        text.as_str(),
+                        material,
+                        &aad,
+                        &request_nonce,
+                    )
+                    .map_err(|_| PeerError::Unreachable("handshake did not open".into()))?,
+                )
+            }
+            _ => None,
+        };
+        Ok((socket, codec))
     }
 
     async fn open_task_socket(&self, subscription: &str) -> Result<TaskFeed, PeerError> {

@@ -7,7 +7,7 @@ use clap::Subcommand;
 
 use serde_json::{json, Value};
 
-use super::local_api::{admin_request, GatewayNotRunning};
+use super::local_api::{admin_request_with_timeouts, GatewayNotRunning};
 use crate::mcp::hosts::{self, Host, TOKEN_ENV};
 use crate::mcp::tokens::AssistantTokenStore as _;
 
@@ -234,7 +234,14 @@ fn token_helper(
         }
         _ => anyhow::bail!("choose task or agent authority, not both"),
     };
-    let (status, value) = match admin_request(&config, "POST", "/api/mcp/tokens", Some(&body)) {
+    let (status, value) = match admin_request_with_timeouts(
+        &config,
+        "POST",
+        "/api/mcp/tokens",
+        Some(&body),
+        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(10),
+    ) {
         Ok(reply) => reply,
         Err(error) if error.is::<GatewayNotRunning>() => {
             fail(1, "muqun: the gateway is not running".into())

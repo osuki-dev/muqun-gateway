@@ -19,6 +19,7 @@ pub(crate) mod lineage;
 pub(crate) mod reducer;
 pub(crate) mod run_tokens;
 pub(crate) mod session_tokens;
+pub(crate) mod sessions;
 pub(crate) mod skills;
 pub(crate) mod token_routes;
 pub(crate) mod tokens;
@@ -364,10 +365,12 @@ pub(crate) fn local_url(listen: &str) -> String {
 }
 
 pub(crate) fn mount(router: Router<AppState>) -> Router<AppState> {
-    transfer::mount(hub::mount(files::mount(token_routes::mount(
-        router
-            .route(MCP_PATH, any(serve))
-            .route("/mcp/identity", axum::routing::post(identity)),
+    sessions::mount(transfer::mount(hub::mount(files::mount(
+        token_routes::mount(
+            router
+                .route(MCP_PATH, any(serve))
+                .route("/mcp/identity", axum::routing::post(identity)),
+        ),
     ))))
 }
 
@@ -396,8 +399,11 @@ async fn serve(
             Ok(session) => session,
             Err(refusal) => return refusal.into_response(),
         };
-    if matches!(session.binding, tokens::TokenBinding::Run { .. }) {
-        session = run_tokens::sync_session_run_token(&state, session).await;
+    if matches!(
+        session.binding,
+        tokens::TokenBinding::Run { .. } | tokens::TokenBinding::Runtime { .. }
+    ) {
+        session = run_tokens::sync_session_token_for_call(&state, session).await;
     }
     // Every token kind gets its scope from `scope_for`; a task-bound or
     // run-bound one only while its bound task holds.

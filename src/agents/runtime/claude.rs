@@ -101,11 +101,12 @@ fn find_cached_npx_adapter_in(cache_dir: &std::path::Path) -> Option<PathBuf> {
     best.map(|(_, path)| path)
 }
 
-/// The runner and `claude` once every prerequisite is present.
+/// The runner, `claude`, and `node` once every prerequisite is present.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Prerequisites {
     pub runner: Runner,
     pub claude: PathBuf,
+    pub node: PathBuf,
 }
 
 /// The first prerequisite that is missing; discovery reports it.
@@ -202,13 +203,17 @@ impl ClaudeConfig {
             None => choose_runner(&lookup).ok_or(Missing::Runner)?,
         };
         let claude = lookup("claude").ok_or(Missing::Claude)?;
-        lookup("node").ok_or(Missing::Node)?;
+        let node = lookup("node").ok_or(Missing::Node)?;
         match node_version {
             Some(version) if node_major(version).is_some_and(|major| major >= MIN_NODE_MAJOR) => {}
             Some(version) => return Err(Missing::NodeTooOld(version.trim().to_owned())),
             None => return Err(Missing::Node),
         }
-        Ok(Prerequisites { runner, claude })
+        Ok(Prerequisites {
+            runner,
+            claude,
+            node,
+        })
     }
 
     async fn probe(&self) -> Result<Prerequisites, Missing> {
@@ -233,7 +238,18 @@ impl ClaudeConfig {
     /// The program and launch for the adapter; never written anywhere.
     pub(crate) fn launch(&self, found: &Prerequisites) -> (PathBuf, AcpLaunch) {
         let (program, args) = match &found.runner {
-            Runner::Adapter(path) => (path.clone(), Vec::new()),
+            Runner::Adapter(path) => match claude_acp_dist_dir(path) {
+                Some(dist_dir) => (
+                    found.node.clone(),
+                    vec![
+                        "--input-type=module".to_owned(),
+                        "-e".to_owned(),
+                        CLAUDE_ACP_BACKGROUND_SHIM.to_owned(),
+                        dist_dir.to_string_lossy().into_owned(),
+                    ],
+                ),
+                None => (path.clone(), Vec::new()),
+            },
             // The SDK's bundled Claude Code binary is not needed: the adapter
             // runs the user's own `claude` (CLAUDE_CODE_EXECUTABLE below).
             Runner::Npx(path) => (
@@ -255,6 +271,103 @@ impl ClaudeConfig {
         (program, AcpLaunch { args, env })
     }
 }
+
+fn claude_acp_dist_dir(adapter_bin: &std::path::Path) -> Option<PathBuf> {
+    let resolved = adapter_bin.canonicalize().ok()?;
+    let dist_dir = resolved.parent()?;
+    (dist_dir.join("v1").join("acp-agent.js").is_file()
+        && dist_dir.join("serve.js").is_file()
+        && dist_dir.join("managed-policy.js").is_file()
+        && dist_dir.join("utils.js").is_file())
+    .then(|| dist_dir.to_path_buf())
+}
+
+/// Thin in-memory Node ESM entry for `@agentclientprotocol/claude-agent-acp`
+/// that wires `_session/background` straight to `@anthropic-ai/claude-agent-sdk`
+/// `session.query.backgroundTasks()` (the programmatic equivalent of Ctrl+B in
+/// Claude Code CLI).
+const CLAUDE_ACP_BACKGROUND_SHIM: &str = r#"
+import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const distDir = process.argv[1];
+const toUrl = (rel) => pathToFileURL(join(distDir, rel)).href;
+
+if (process.argv.includes("--version") || process.argv.includes("-v")) {
+  const pkg = JSON.parse(readFileSync(join(distDir, "..", "package.json"), "utf8"));
+  console.log(pkg.version);
+  process.exit(0);
+}
+
+const req = createRequire(join(distDir, "serve.js"));
+const [{ applyManagedPolicyEnv }, { v1AgentApp }, { nodeToWebReadable, nodeToWebWritable }, v2] =
+  await Promise.all([
+    import(toUrl("managed-policy.js")),
+    import(toUrl("v1/acp-agent.js")),
+    import(toUrl("utils.js")),
+    import(pathToFileURL(req.resolve("@agentclientprotocol/sdk/experimental/v2")).href),
+  ]);
+
+await applyManagedPolicyEnv();
+console.log = console.error;
+console.info = console.error;
+console.warn = console.error;
+console.debug = console.error;
+process.on("unhandledRejection", (reason, promise) => {
+  console.error("Unhandled Rejection at:", promise, "reason:", reason);
+});
+
+const logDirectory = process.env.CLAUDE_AGENT_LOGS;
+const logger = logDirectory
+  ? (() => {
+      mkdirSync(logDirectory, { recursive: true });
+      const logFile = join(logDirectory, "agent.log");
+      const writeLog = (...args) => {
+        const rendered = args
+          .map((arg) => (arg instanceof Error ? (arg.stack ?? arg.message) : String(arg)))
+          .join(" ");
+        appendFileSync(logFile, `${new Date().toISOString()} pid=${process.pid} ${rendered}\n`);
+      };
+      return {
+        log: writeLog,
+        error: (...args) => {
+          console.error(...args);
+          writeLog(...args);
+        },
+      };
+    })()
+  : undefined;
+
+let currentAgent;
+const v1App = v1AgentApp(logger, (created) => {
+  currentAgent = created;
+});
+v1App.onRequest("_session/background", { parse: (p) => p ?? {} }, async (ctx) => {
+  const sessionId = ctx.params?.sessionId;
+  const session = currentAgent?.sessions?.[sessionId];
+  if (!session?.query || typeof session.query.backgroundTasks !== "function") {
+    return { backgrounded: false };
+  }
+  const ok = await session.query.backgroundTasks(ctx.params?.toolUseId);
+  return { backgrounded: Boolean(ok) };
+});
+
+const output = nodeToWebWritable(process.stdout);
+const input = nodeToWebReadable(process.stdin);
+const { closed } = v2.agentProtocolRouter().withV1(v1App).connect(v2.ndJsonStream(output, input));
+async function shutdown() {
+  await currentAgent?.dispose?.().catch((err) => {
+    console.error("Error during cleanup:", err);
+  });
+  process.exit(0);
+}
+closed.then(shutdown);
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
+process.stdin.resume();
+"#;
 
 pub(super) struct ClaudeState {
     pub(super) config: ClaudeConfig,
@@ -519,6 +632,7 @@ pub(super) fn features() -> AgentFeatures {
         "sessionFork",
         "promptSteering",
         "accountLimits",
+        "backgroundSession",
     ] {
         found.extra.insert(key.into(), serde_json::json!(true));
     }

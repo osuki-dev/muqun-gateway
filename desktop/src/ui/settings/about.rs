@@ -161,8 +161,7 @@ fn hero(s: &UiState, k: &Kit) -> El {
         .px(20.0)
         .py(18.0)
         .radius(k.radius.lg)
-        .fill(k.c.layer_01.alpha(0.65))
-        .border(1.0, k.c.border_weak.alpha(0.5))
+        .fill(look.tint(k.c.layer_01, 0.65))
         .child(look.glow(mark, k.c.bg_accent, 0.5).a11y_hidden())
         .child(
             col()

@@ -58,9 +58,11 @@ const EVENT_CAPACITY: usize = 4096;
 /// file are dropped at the next read; this only bounds a session whose file
 /// cannot be read.
 const MAX_LIVE_ROWS: usize = 512;
-const MAX_LIVE_BYTES: usize = 4 * 1024 * 1024;
-const MAX_TRACKED_SESSIONS: usize = 64;
-const MAX_CHILDREN: usize = 8;
+const SOFT_LIVE_FOLDER_BYTES: usize = 4 * 1024 * 1024;
+const SOFT_LIVE_ROW_BYTES: usize = 4 * 1024 * 1024;
+const MAX_LIVE_BYTES: usize = 24 * 1024 * 1024;
+const MAX_TRACKED_SESSIONS: usize = 4096;
+const MAX_COMMAND_CACHE_DIRS: usize = 64;
 /// A synthetic record the driver publishes when a child replaces a dead one:
 /// it names the dead child's open approvals and provisional rows so the
 /// mirror drops them. The new child's folder never saw them, so this cannot
@@ -598,6 +600,8 @@ impl PiDriver {
             for change in &changes {
                 apply(session, change);
             }
+            session.folder.trim_to_bytes(SOFT_LIVE_FOLDER_BYTES);
+            trim_session_rows(&mut session.rows, SOFT_LIVE_ROW_BYTES);
             let bytes = session
                 .folder
                 .retained_bytes()
@@ -864,13 +868,11 @@ impl PiDriver {
     }
 
     /// Eviction drops only cached state whose child is gone. Session files
-    /// and their workspace data remain authoritative and untouched.
+    /// and their workspace data remain authoritative and untouched; active
+    /// Pi child count is not artificially capped by Gateway (memory across all
+    /// children is globally bounded by `rpc::EVENT_BYTES`, and idle children
+    /// are reaped after `idle_timeout`).
     fn reserve_slot(&self, existing: Option<&str>) -> Result<(), AgentError> {
-        if self.host.alive_count() >= MAX_CHILDREN {
-            return Err(AgentError::NotAvailable(
-                "pi live child limit reached".into(),
-            ));
-        }
         let mut sessions = self
             .live
             .sessions
@@ -888,11 +890,6 @@ impl PiDriver {
             if let Some(id) = evict {
                 sessions.remove(&id);
             }
-        }
-        if sessions.len() >= MAX_TRACKED_SESSIONS {
-            return Err(AgentError::NotAvailable(
-                "pi live session limit reached".into(),
-            ));
         }
         Ok(())
     }
@@ -1154,7 +1151,7 @@ impl PiDriver {
         owned.finish();
         let commands = self.listed(&result?);
         if let Ok(mut cache) = self.command_cache.lock() {
-            if cache.len() >= MAX_TRACKED_SESSIONS && !cache.contains_key(&cwd) {
+            if cache.len() >= MAX_COMMAND_CACHE_DIRS && !cache.contains_key(&cwd) {
                 if let Some(directory) = cache.keys().next().cloned() {
                     cache.remove(&directory);
                 }
@@ -1162,6 +1159,20 @@ impl PiDriver {
             cache.insert(cwd, (Instant::now(), commands.clone()));
         }
         Ok(commands)
+    }
+}
+
+/// FIFO-evict oldest cached timeline rows once their cumulative byte footprint
+/// exceeds `max_bytes`, always retaining at least the newest row.
+fn trim_session_rows(rows: &mut Vec<TimelineItem>, max_bytes: usize) {
+    let mut total: usize = rows.iter().map(mapper::item_bytes).sum();
+    let mut drop_count = 0usize;
+    while total > max_bytes && drop_count + 1 < rows.len() {
+        total = total.saturating_sub(mapper::item_bytes(&rows[drop_count]));
+        drop_count += 1;
+    }
+    if drop_count > 0 {
+        rows.drain(..drop_count);
     }
 }
 
@@ -1386,22 +1397,31 @@ async fn forward(
                 let reread = rereads_tail(&record);
                 live.publish_child(&asid, generation, record);
                 if reread {
-                    let entries = match live.read_tail(&asid.0, generation).await {
-                        Ok(entries) => entries,
-                        Err(_) => {
-                            child.terminate("pi session tail exceeds byte limit");
-                            break;
+                    match live.read_tail(&asid.0, generation).await {
+                        Ok(entries) => {
+                            for entry in entries {
+                                let mut record = json!({"type": "entry_appended", "entry": entry});
+                                super::rpc::omit_user_image_echo(&mut record);
+                                let bytes =
+                                    serde_json::to_vec(&record).map_or(usize::MAX, |b| b.len());
+                                let Some(record) = PiRecord::bounded(record, bytes) else {
+                                    tracing::warn!(
+                                        session = %asid.0,
+                                        bytes,
+                                        "pi synthetic entry_appended skipped due to event byte budget"
+                                    );
+                                    break;
+                                };
+                                live.publish_child(&asid, generation, record);
+                            }
                         }
-                    };
-                    for entry in entries {
-                        let mut record = json!({"type": "entry_appended", "entry": entry});
-                        super::rpc::omit_user_image_echo(&mut record);
-                        let bytes = serde_json::to_vec(&record).map_or(usize::MAX, |b| b.len());
-                        let Some(record) = PiRecord::bounded(record, bytes) else {
-                            child.terminate("pi event byte budget exceeded");
-                            break;
-                        };
-                        live.publish_child(&asid, generation, record);
+                        Err(err) => {
+                            tracing::warn!(
+                                session = %asid.0,
+                                error = %err,
+                                "pi session tail skipped synthetic re-keying without stopping child"
+                            );
+                        }
                     }
                 }
             }
@@ -1417,22 +1437,31 @@ async fn forward(
                         skipped,
                         "pi streaming events lagged; resyncing persisted tail"
                     );
-                    let entries = match live.read_tail(&asid.0, generation).await {
-                        Ok(entries) => entries,
-                        Err(_) => {
-                            child.terminate("pi session tail exceeds byte limit");
-                            break;
+                    match live.read_tail(&asid.0, generation).await {
+                        Ok(entries) => {
+                            for entry in entries {
+                                let mut record = json!({"type": "entry_appended", "entry": entry});
+                                super::rpc::omit_user_image_echo(&mut record);
+                                let bytes =
+                                    serde_json::to_vec(&record).map_or(usize::MAX, |b| b.len());
+                                let Some(record) = PiRecord::bounded(record, bytes) else {
+                                    tracing::warn!(
+                                        session = %asid.0,
+                                        bytes,
+                                        "pi lagged tail resync stopped early at event byte budget"
+                                    );
+                                    break;
+                                };
+                                live.publish_child(&asid, generation, record);
+                            }
                         }
-                    };
-                    for entry in entries {
-                        let mut record = json!({"type": "entry_appended", "entry": entry});
-                        super::rpc::omit_user_image_echo(&mut record);
-                        let bytes = serde_json::to_vec(&record).map_or(usize::MAX, |b| b.len());
-                        let Some(record) = PiRecord::bounded(record, bytes) else {
-                            child.terminate("pi event byte budget exceeded");
-                            break;
-                        };
-                        live.publish_child(&asid, generation, record);
+                        Err(err) => {
+                            tracing::warn!(
+                                session = %asid.0,
+                                error = %err,
+                                "pi lagged tail resync skipped oversized entry without stopping child"
+                            );
+                        }
                     }
                     continue;
                 }
@@ -3593,5 +3622,87 @@ for raw in sys.stdin.buffer:
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn live_state_evicts_old_tool_outputs_by_byte_budget_without_overflow_kill() {
+        let Some((driver, dir)) = fake_driver(Duration::from_secs(900)) else {
+            return;
+        };
+        let asid = AgentSessionId("pi-heavy-bot".into());
+        let generation = 1u64;
+        {
+            let mut session = LiveSession::new(&asid, None, "/tmp".into(), 0);
+            session.generation = generation;
+            driver
+                .live
+                .sessions
+                .lock()
+                .unwrap()
+                .insert(asid.0.clone(), session);
+        }
+        let chunk = "x".repeat(512 * 1024);
+
+        // Stream 30 heavy tool turns (> 15 MiB cumulative raw output); FIFO byte
+        // eviction keeps memory strictly under MAX_LIVE_BYTES without ever
+        // emitting pi_live_state_overflow or marking the live session failed.
+        for turn in 0..30usize {
+            for record in [
+                json!({"type": "agent_start"}),
+                json!({
+                    "type": "message_end",
+                    "message": {
+                        "role": "user",
+                        "timestamp": (turn * 3) as u64,
+                        "content": format!("run step {turn}")
+                    }
+                }),
+                json!({
+                    "type": "message_end",
+                    "message": {
+                        "role": "assistant",
+                        "timestamp": (turn * 3 + 1) as u64,
+                        "content": [
+                            {"type": "toolCall", "id": format!("call-{turn}"), "name": "bash", "arguments": {"command": "cargo test"}},
+                            {"type": "text", "text": format!("completed step {turn}")}
+                        ]
+                    }
+                }),
+                json!({
+                    "type": "tool_execution_end",
+                    "toolCallId": format!("call-{turn}"),
+                    "toolName": "bash",
+                    "isError": false,
+                    "result": {"content": [{"type": "text", "text": chunk}]}
+                }),
+                json!({"type": "agent_end"}),
+            ] {
+                let changes = driver.fold(&asid, generation, &record).await;
+                assert!(
+                    !changes.iter().any(|ch| matches!(
+                        ch,
+                        LiveChange::Failed(err) if err.name == "pi_live_state_overflow"
+                    )),
+                    "turn {turn} emitted pi_live_state_overflow"
+                );
+            }
+        }
+
+        let (failed, retained_bytes) = driver
+            .live
+            .with(&asid.0, |s| {
+                let row_bytes: usize = s.rows.iter().map(mapper::item_bytes).sum();
+                (s.failed, s.folder.retained_bytes() + row_bytes)
+            })
+            .unwrap();
+        assert!(
+            !failed,
+            "session must remain healthy after 15 MiB of tool turns"
+        );
+        assert!(
+            retained_bytes <= MAX_LIVE_BYTES,
+            "retained live bytes {retained_bytes} exceeded MAX_LIVE_BYTES {MAX_LIVE_BYTES}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

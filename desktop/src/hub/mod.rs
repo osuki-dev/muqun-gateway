@@ -154,6 +154,17 @@ pub struct RemoteComputerInspection {
     pub paired_devices_error: Option<String>,
 }
 
+/// The file a `files.present` answer offers.
+#[derive(Debug, Clone)]
+pub struct PresentedAsset {
+    pub id: String,
+    /// The file the gateway resolved the path to (canonical), when it says.
+    pub path: Option<String>,
+    pub name: String,
+    pub mime: Option<String>,
+    pub size: Option<u64>,
+}
+
 /// One file read over a remote Gateway (`/api/agent-sessions/{asid}/file-asset`
 /// + `/api/assets/{id}/content`).
 #[derive(Debug, Clone)]
@@ -1523,6 +1534,28 @@ pub trait SessionHub: Send + Sync {
                 "remote file read".into(),
             )))
         })
+    }
+    /// Ask this Gateway to present `path` on a linked peer computer (`peer_id`)
+    /// via `POST /api/peers/{peer_id}/files/present`.
+    fn present_peer_file<'a>(
+        &'a self,
+        _peer_id: &'a str,
+        _path: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<PresentedAsset, FileProbe>> + Send + 'a>,
+    > {
+        Box::pin(async { Err(FileProbe::NotPaired) })
+    }
+    /// Read up to `limit` bytes of `asset_id` on a linked peer computer (`peer_id`)
+    /// via `GET /api/peers/{peer_id}/assets/{asset_id}/content`.
+    fn peer_asset_bytes_within<'a>(
+        &'a self,
+        _peer_id: &'a str,
+        _asset_id: &'a str,
+        _limit: Option<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, FileProbe>> + Send + 'a>>
+    {
+        Box::pin(async { Err(FileProbe::NotPaired) })
     }
     /// List Muqun's built-in MCP server and external upstream MCP servers
     /// configured in Gateway's unified MCP Hub.

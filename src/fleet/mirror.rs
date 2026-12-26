@@ -1030,28 +1030,226 @@ pub(crate) async fn forward_send(
                 .own_tasks()
                 .await
                 .map_err(|_| TaskError::MachineUnreachable(peer_name.clone()))?;
+            let missing_err = if matches!(mirror.state, TaskState::Queued | TaskState::Dispatching)
+            {
+                TaskError::BetweenAttempts
+            } else {
+                TaskError::NotFound
+            };
             theirs
                 .into_iter()
                 .find(|task| sent_for(mirror, task))
                 .map(|task| task.task_id)
-                .ok_or(TaskError::NotFound)?
+                .ok_or(missing_err)?
         }
         known => known.to_owned(),
     };
-    client
+    let remote = client
         .send_task(&remote_id, message, delivery)
         .await
-        .map(|_| ())
-        .map_err(|e| match e {
-            PeerError::Unreachable(_) | PeerError::NoAnswer(_) => {
-                TaskError::MachineUnreachable(peer_name.clone())
+        .map_err(|e| map_peer_task_error(peer_name, e))?;
+    apply(state, mirror, &remote).await;
+    Ok(())
+}
+
+fn map_peer_task_error(peer_name: &str, error: PeerError) -> TaskError {
+    match error {
+        PeerError::Unreachable(_) | PeerError::NoAnswer(_) => {
+            TaskError::MachineUnreachable(peer_name.to_owned())
+        }
+        PeerError::Unauthorized => TaskError::PeerUnauthorized(peer_name.to_owned()),
+        PeerError::Refused { code, .. } => TaskError::PeerRefused {
+            machine: peer_name.to_owned(),
+            code,
+        },
+    }
+}
+
+/// Pull fresh `progress` / state from the peer when an open mirror has no
+/// in-memory progress line yet (for example right after a local restart or
+/// before the next WebSocket push).
+pub(crate) async fn refresh_progress_if_missing(state: &AppState, mirror: &Task) {
+    if mirror.state.is_terminal() {
+        return;
+    }
+    let TaskBinding::Peer {
+        peer_id,
+        remote_task_id,
+        ..
+    } = &mirror.binding
+    else {
+        return;
+    };
+    if remote_task_id.is_empty() {
+        return;
+    }
+    let Some(peer) = state
+        .peers
+        .get(peer_id)
+        .await
+        .filter(|peer| !peer.unauthorized)
+    else {
+        return;
+    };
+    let Ok(client) = PeerClient::for_peer(&peer) else {
+        return;
+    };
+    if let Ok((remote, stdout_tail)) = client.read_task_detail(remote_task_id).await {
+        state.peers.mark_seen(peer_id).await;
+        apply(state, mirror, &remote).await;
+        if remote.progress.is_none() {
+            if let Some(tail) = stdout_tail {
+                if let Some(last_line) = tail.lines().rev().map(str::trim).find(|l| !l.is_empty()) {
+                    state
+                        .tasks
+                        .note_progress(state, &mirror.id, last_line)
+                        .await;
+                }
             }
-            PeerError::Unauthorized => TaskError::PeerUnauthorized(peer_name.clone()),
-            PeerError::Refused { code, .. } => TaskError::PeerRefused {
-                machine: peer_name.clone(),
-                code,
-            },
-        })
+        }
+    }
+}
+
+/// Read recent timeline items for a delegated peer task, falling back to a
+/// live `GET /api/tasks/{id}` progress/output snapshot when the peer Gateway
+/// runs an older build without `GET /api/tasks/{id}/timeline` or runs a pane
+/// command with `stdout_tail`.
+pub(crate) async fn forward_read_timeline(
+    state: &AppState,
+    mirror: &Task,
+    cursor: Option<u64>,
+    limit: Option<usize>,
+) -> Result<serde_json::Value, TaskError> {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let TaskBinding::Peer {
+        peer_id,
+        peer_name,
+        remote_task_id,
+        ..
+    } = &mirror.binding
+    else {
+        return Err(TaskError::NoTimeline);
+    };
+    let Some(peer) = state.peers.get(peer_id).await else {
+        return Err(TaskError::UnknownMachine {
+            wanted: peer_name.clone(),
+            known: state.peers.names(),
+        });
+    };
+    let client = PeerClient::for_peer(&peer)
+        .map_err(|_| TaskError::MachineUnreachable(peer_name.clone()))?;
+    let remote_id = match remote_task_id.as_str() {
+        "" => {
+            let theirs = client
+                .own_tasks()
+                .await
+                .map_err(|_| TaskError::MachineUnreachable(peer_name.clone()))?;
+            match theirs
+                .into_iter()
+                .find(|task| sent_for(mirror, task))
+                .map(|task| task.task_id)
+            {
+                Some(id) => id,
+                None if matches!(mirror.state, TaskState::Queued | TaskState::Dispatching) => {
+                    return Ok(json!({
+                        "task_id": mirror.id.0,
+                        "machine": peer_name,
+                        "items": [],
+                        "cursor": cursor.unwrap_or(0),
+                    }));
+                }
+                None => return Err(TaskError::NotFound),
+            }
+        }
+        known => known.to_owned(),
+    };
+
+    match client.read_task_timeline(&remote_id, cursor, limit).await {
+        Ok(mut page) => {
+            state.peers.mark_seen(peer_id).await;
+            page["task_id"] = json!(mirror.id.0);
+            page["remote_task_id"] = json!(remote_id);
+            page["machine"] = json!(peer_name);
+            Ok(page)
+        }
+        Err(PeerError::Refused { status: 404, .. }) => {
+            let (remote, stdout_tail) = client
+                .read_task_detail(&remote_id)
+                .await
+                .map_err(|e| map_peer_task_error(peer_name, e))?;
+            state.peers.mark_seen(peer_id).await;
+            apply(state, mirror, &remote).await;
+            let snapshot_text = stdout_tail
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or(remote.progress.as_deref())
+                .or(remote.summary.as_deref())
+                .unwrap_or("");
+            let digest = Sha256::digest(format!("{:?}\n{snapshot_text}", remote.state).as_bytes());
+            let rev = (u64::from_be_bytes(digest[..8].try_into().expect("eight bytes"))
+                & ((1_u64 << 53) - 1))
+                | 1;
+            let items = if snapshot_text.is_empty() || cursor == Some(rev) {
+                Vec::new()
+            } else {
+                vec![json!({
+                    "seq": rev,
+                    "role": "assistant",
+                    "kind": if stdout_tail.is_some() { "command_output" } else { "progress" },
+                    "text": snapshot_text,
+                })]
+            };
+            let mut out = json!({
+                "task_id": mirror.id.0,
+                "remote_task_id": remote_id,
+                "machine": peer_name,
+                "state": remote.state,
+                "items": items,
+                "cursor": rev,
+                "peer_timeline_fallback": true,
+            });
+            if let Some(progress) = remote.progress {
+                out["progress"] = json!(progress);
+            }
+            if let Some(tail) = stdout_tail {
+                out["stdout_tail"] = json!(tail);
+            }
+            Ok(out)
+        }
+        Err(PeerError::Refused { ref code, .. }) if code == "no_timeline" => {
+            if let Ok((remote, Some(tail))) = client.read_task_detail(&remote_id).await {
+                state.peers.mark_seen(peer_id).await;
+                apply(state, mirror, &remote).await;
+                let digest = Sha256::digest(tail.as_bytes());
+                let rev = (u64::from_be_bytes(digest[..8].try_into().expect("eight bytes"))
+                    & ((1_u64 << 53) - 1))
+                    | 1;
+                let items = if tail.trim().is_empty() || cursor == Some(rev) {
+                    Vec::new()
+                } else {
+                    vec![json!({
+                        "seq": rev,
+                        "role": "assistant",
+                        "kind": "command_output",
+                        "text": tail,
+                    })]
+                };
+                return Ok(json!({
+                    "task_id": mirror.id.0,
+                    "remote_task_id": remote_id,
+                    "machine": peer_name,
+                    "state": remote.state,
+                    "items": items,
+                    "stdout_tail": tail,
+                    "cursor": rev,
+                }));
+            }
+            Err(TaskError::NoTimeline)
+        }
+        Err(other) => Err(map_peer_task_error(peer_name, other)),
+    }
 }
 
 /// `peer_id` was unlinked here: its open mirrors fail (reason `peer_unlinked`).
@@ -2157,6 +2355,156 @@ mod tests {
         assert_eq!(
             mini.tasks.get_for_test(&there.id).await.state,
             TaskState::Cancelled
+        );
+    }
+
+    /// A peer mirror filed under a Shepherd orchestration run has no local
+    /// `task_attempts` session row, yet `tasks.send` must still steer its
+    /// remote session (never fail with `BetweenAttempts`) and `tasks.read`
+    /// (`Timeline` and `Summary`) must surface intermediate remote progress
+    /// and timeline items.
+    #[tokio::test]
+    async fn run_filed_peer_mirror_accepts_send_and_reads_remote_timeline() {
+        use crate::agents::domain::TimelineItem;
+        use crate::tasks::service::ReadWhat;
+        use serde_json::json;
+
+        let herdr = FakeHerdr::start(vec!["$ "]);
+        let mini = named(output_state(&herdr), "srv-mini", "mini");
+        let item: TimelineItem = serde_json::from_value(json!({
+            "id": "item-1",
+            "seq": 1,
+            "message_id": "m-1",
+            "role": "assistant",
+            "part": {
+                "type": "text",
+                "text": "Building Android APK on mini",
+            },
+            "updated_ms": 10,
+        }))
+        .unwrap();
+        let mini_agent = FakeAgent::new("claude")
+            .with_sessions(&[("ses_mini_run", 1)])
+            .with_timeline(vec![item]);
+        let mini_prompts = mini_agent.prompts.clone();
+        let mini_deliveries = mini_agent.deliveries.clone();
+        mini.agent_runtime
+            .attach_for_test(mini_agent.manager())
+            .await;
+        mini.devices
+            .lock()
+            .unwrap()
+            .push(test_peer_device("coding-1", "peer-token"));
+
+        let receiver = mini.clone();
+        let router = peer_router(mini.clone()).layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let receiver = receiver.clone();
+                async move {
+                    use axum::response::IntoResponse as _;
+                    if request.method() != axum::http::Method::POST
+                        || request.uri().path() != "/api/tasks"
+                    {
+                        return next.run(request).await;
+                    }
+                    let caller = match crate::platform::http::require_device_or_peer(
+                        &receiver,
+                        request.headers(),
+                    ) {
+                        Ok(caller) => caller,
+                        Err(error) => return error.into_response(),
+                    };
+                    let body = axum::body::to_bytes(request.into_body(), 32768)
+                        .await
+                        .unwrap();
+                    let body: Value = serde_json::from_slice(&body).unwrap();
+                    let mut task = mirror(TaskState::Working, None);
+                    task.origin = TaskOrigin::Peer;
+                    task.created_by = TaskPrincipal {
+                        kind: PrincipalKind::Gateway,
+                        id: caller.device_id,
+                    };
+                    task.binding = TaskBinding::AgentSession {
+                        agent_id: "claude".into(),
+                        asid: "ses_mini_run".into(),
+                    };
+                    task.goal = body["goal"].as_str().unwrap().to_owned();
+                    task.client_ref = body["client_ref"].as_str().map(str::to_owned);
+                    let task = receiver.tasks.record(&task).await.unwrap();
+                    receiver
+                        .tasks
+                        .note_progress(&receiver, &task.id, "Bash `./gradlew assembleDebug`")
+                        .await;
+                    axum::Json(receiver.tasks.present(&task).await).into_response()
+                }
+            },
+        ));
+        let url = serve(router).await;
+        let coding = named(output_state(&herdr), "srv-coding", "coding");
+        coding
+            .peers
+            .store_for_test(peer("srv-mini", "mini", &url, Some(now_ms())))
+            .await;
+
+        let view = delegate_as(&coding, "mini", "bring up osuki-merchant on emulator")
+            .await
+            .unwrap();
+        let (mirror_id, _remote_id) = ids(&view);
+        coding
+            .tasks
+            .assign_run(&mirror_id, "o_test_shepherd_run")
+            .await
+            .unwrap();
+        let by = owner(&coding, &mirror_id).await;
+
+        // 1. Summary read pulls live progress from mini even before a new WS frame.
+        let summary = coding
+            .tasks
+            .read(&coding, &by, &mirror_id, ReadWhat::Summary, None)
+            .await
+            .unwrap();
+        assert_eq!(summary["progress"], "Bash `./gradlew assembleDebug`");
+
+        // 2. Timeline read forwards to mini's `/api/tasks/{id}/timeline` instead of `NoTimeline`.
+        let timeline = coding
+            .tasks
+            .read(&coding, &by, &mirror_id, ReadWhat::Timeline, None)
+            .await
+            .unwrap();
+        assert_eq!(timeline["task_id"], mirror_id.0);
+        assert_eq!(timeline["machine"], "mini");
+        let items = timeline["items"].as_array().expect("timeline items");
+        assert_eq!(items.len(), 1);
+        assert!(items[0]
+            .to_string()
+            .contains("Building Android APK on mini"));
+
+        // 3. `tasks.send` on a run-filed peer mirror steers mini instead of returning `BetweenAttempts`.
+        let (sent_view, delivery_state) = coding
+            .tasks
+            .send_to_task_with_delivery(
+                &coding,
+                &by,
+                false,
+                &mirror_id,
+                "focus on Android only; skip iOS",
+                Some("steer"),
+            )
+            .await
+            .expect("peer mirror send inside a Shepherd run must succeed");
+        assert_eq!(delivery_state, "steered_active_turn");
+        assert_eq!(sent_view.state, TaskState::Working);
+        assert!(
+            mini_prompts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|msg| msg.contains("focus on Android only; skip iOS")),
+            "mini session must receive the forwarded steer prompt"
+        );
+        assert_eq!(
+            mini_deliveries.lock().unwrap().as_slice(),
+            &[Some("steer".to_owned())]
         );
     }
 

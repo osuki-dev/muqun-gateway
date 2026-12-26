@@ -107,6 +107,9 @@ pub(super) struct T3State {
     credential_store: OnceLock<T3Credentials>,
     /// A bearer obtained this run, when it could not be stored.
     exchanged: Mutex<Option<String>>,
+    /// `(url, token)` explicitly rejected by the T3 server (`authenticated != true`),
+    /// so supervision warns once instead of polling `/api/auth/session` every 25s.
+    rejected_bearer: Mutex<Option<(String, String)>>,
     /// "Nothing to authenticate with" is said once, not every poll.
     warned_no_credential: AtomicBool,
     /// So is "the server speaks a protocol this gateway cannot".
@@ -133,6 +136,7 @@ impl T3State {
             state_dir,
             credential_store: OnceLock::new(),
             exchanged: Mutex::new(None),
+            rejected_bearer: Mutex::new(None),
             warned_no_credential: AtomicBool::new(false),
             warned_unsupported: AtomicBool::new(false),
             protocol: AtomicU64::new(0),
@@ -245,16 +249,31 @@ impl T3State {
             },
         };
         if let Some(token) = remembered {
-            match endpoint.session_state(http, &token).await {
-                Ok(state) if state.get("authenticated").and_then(|v| v.as_bool()) == Some(true) => {
-                    return Some(T3Credential::Bearer(token));
+            let already_rejected = self
+                .rejected_bearer
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|(url, prior)| url == &endpoint.url && prior == &token);
+            if !already_rejected {
+                match endpoint.session_state(http, &token).await {
+                    Ok(state)
+                        if state.get("authenticated").and_then(|v| v.as_bool()) == Some(true) =>
+                    {
+                        *self.rejected_bearer.lock().await = None;
+                        return Some(T3Credential::Bearer(token));
+                    }
+                    Ok(_) => {
+                        *self.rejected_bearer.lock().await =
+                            Some((endpoint.url.clone(), token.clone()));
+                        tracing::warn!(
+                            "the T3 server no longer accepts the stored credential; pair again \
+                             with a new t3.pairing_token"
+                        );
+                    }
+                    // Unreachable is not rejected: keep the bearer for the next try.
+                    Err(_) => return Some(T3Credential::Bearer(token)),
                 }
-                Ok(_) => tracing::warn!(
-                    "the T3 server no longer accepts the stored credential; pair again \
-                     with a new t3.pairing_token"
-                ),
-                // Unreachable is not rejected: keep the bearer for the next try.
-                Err(_) => return Some(T3Credential::Bearer(token)),
             }
         }
         let pairing = self.pairing.lock().await.take()?;
@@ -839,5 +858,69 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert!(state.pairing.lock().await.is_none());
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_rejected_stored_bearer_is_probed_once_until_replaced() {
+        use axum::routing::get;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        let probes = Arc::new(AtomicUsize::new(0));
+        let observed = probes.clone();
+        let app = axum::Router::new().route(
+            "/api/auth/session",
+            get(move || {
+                let probes = observed.clone();
+                async move {
+                    probes.fetch_add(1, Ordering::Relaxed);
+                    axum::Json(serde_json::json!({ "authenticated": false }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let dir = std::env::temp_dir().join(format!("t3-rejected-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_t3_credential_at(
+            &dir,
+            &T3StoredCredential {
+                url: url.clone(),
+                token: "expired-bearer".into(),
+                saved_at_ms: 1,
+            },
+        )
+        .unwrap();
+
+        let state = T3State::with_env(
+            T3Config {
+                url: Some(url.clone()),
+                ..Default::default()
+            },
+            Some(dir.clone()),
+            env_of(&[]),
+        );
+        let http = probe_client();
+        assert_eq!(state.credential(&state.endpoint(), &http).await, None);
+        assert_eq!(state.credential(&state.endpoint(), &http).await, None);
+        assert_eq!(probes.load(Ordering::Relaxed), 1);
+
+        write_t3_credential_at(
+            &dir,
+            &T3StoredCredential {
+                url,
+                token: "newer-bearer".into(),
+                saved_at_ms: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(state.credential(&state.endpoint(), &http).await, None);
+        assert_eq!(probes.load(Ordering::Relaxed), 2);
+
+        server.abort();
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

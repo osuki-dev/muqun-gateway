@@ -333,6 +333,86 @@ pub struct PluginLifecycleManifest {
     pub interval_seconds: Option<u64>,
 }
 
+/// Caller scope ceiling for a Desktop plugin MCP capability registered in Gateway's MCP Hub.
+/// Restricted strictly to local owner or local task callers; remote peers (`all`) are forbidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginMcpScope {
+    #[serde(alias = "localOnly", alias = "local-only")]
+    LocalOnly,
+    #[default]
+    Tasks,
+}
+
+impl PluginMcpScope {
+    pub fn as_gateway_str(self) -> &'static str {
+        match self {
+            Self::LocalOnly => "local_only",
+            Self::Tasks => "tasks",
+        }
+    }
+}
+
+/// Local MCP server capability contributed by a Desktop plugin to Gateway's Unified MCP Hub.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginMcpManifest {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub entry: String,
+    #[serde(default)]
+    pub scope: PluginMcpScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+}
+
+impl PluginMcpManifest {
+    pub fn validate(&self, has_mcp_permission: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            has_mcp_permission,
+            "Plugin contributing `contributes.mcp` must declare `\"mcp.provider\"` in `permissions`"
+        );
+        let id = self.id.as_str();
+        anyhow::ensure!(
+            !id.is_empty()
+                && id.len() <= 48
+                && id != "muqun"
+                && id
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')),
+            "Invalid `contributes.mcp.id` \"{id}\": expected 1..48 lowercase [a-z0-9_-] characters and not \"muqun\""
+        );
+        anyhow::ensure!(
+            !self.entry.is_empty()
+                && !self.entry.chars().any(char::is_control)
+                && std::path::Path::new(&self.entry)
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_))),
+            "`contributes.mcp.entry` must be a package-relative path"
+        );
+        if let Some(label) = &self.label {
+            anyhow::ensure!(
+                !label.trim().is_empty()
+                    && label.len() <= 120
+                    && !label.chars().any(char::is_control),
+                "`contributes.mcp.label` must be 1..120 printable characters"
+            );
+        }
+        if let Some(timeout) = self.timeout_seconds {
+            anyhow::ensure!(
+                (1..=120).contains(&timeout),
+                "`contributes.mcp.timeoutSeconds` must be between 1 and 120 seconds"
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Declarative host UI extension points contributed by an external plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -349,6 +429,8 @@ pub struct PluginContributes {
     pub markdown_fences: Vec<PluginMarkdownFence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<PluginLifecycleManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<PluginMcpManifest>,
 }
 
 /// Tile view configuration for plugins that support split view panes.
@@ -404,6 +486,8 @@ pub struct PluginManifest {
     pub gateway_bridge: bool,
     #[serde(skip)]
     pub config_sync: bool,
+    #[serde(skip)]
+    pub mcp_provider: bool,
     #[serde(
         default,
         rename = "workerEntry",
@@ -512,6 +596,7 @@ impl PluginManifest {
                         | "markdown-fences"
                         | "lifecycle"
                         | "worker"
+                        | "mcp-provider"
                 ) || (matches!(std::env::consts::OS, "linux" | "macos")
                     && capability == "webview-entry"),
                 "This plugin requires a newer Desktop capability: {capability}"
@@ -532,12 +617,21 @@ impl PluginManifest {
             .iter()
             .any(|p| p == "gateway.bridge");
         let config_sync = package.muqun.permissions.iter().any(|p| p == "config.sync");
+        let mcp_provider = package
+            .muqun
+            .permissions
+            .iter()
+            .any(|p| p == "mcp.provider");
+        if let Some(mcp) = &package.muqun.contributes.mcp {
+            mcp.validate(mcp_provider)?;
+        }
         Ok(Some(Self {
             worker_entry: package.muqun.worker_entry,
             notification_entry: package.muqun.notification_entry,
             composer_draft,
             gateway_bridge,
             config_sync,
+            mcp_provider,
             permissions: package.muqun.permissions,
             id: package.name,
             name: title.clone(),
@@ -575,12 +669,20 @@ impl PluginManifest {
         if self.permissions.iter().any(|p| p == "config.sync") {
             self.config_sync = true;
         }
+        if self.permissions.iter().any(|p| p == "mcp.provider") {
+            self.mcp_provider = true;
+        }
     }
 
     /// Parse a plugin manifest from a JSON string.
     pub fn parse(json_str: &str) -> Result<Self, serde_json::Error> {
         let mut manifest: Self = serde_json::from_str(json_str)?;
         manifest.sync_derived_permissions();
+        if let Some(mcp) = &manifest.contributes.mcp {
+            if let Err(err) = mcp.validate(manifest.mcp_provider) {
+                return Err(serde::de::Error::custom(err.to_string()));
+            }
+        }
         Ok(manifest)
     }
 
@@ -589,6 +691,9 @@ impl PluginManifest {
         let content = std::fs::read_to_string(path)?;
         let mut manifest: Self = serde_json::from_str(&content)?;
         manifest.sync_derived_permissions();
+        if let Some(mcp) = &manifest.contributes.mcp {
+            mcp.validate(manifest.mcp_provider)?;
+        }
         Ok(manifest)
     }
 
@@ -1045,5 +1150,84 @@ mod tests {
                 .and_then(|b| b.label.as_deref()),
             Some("3 PRs")
         );
+    }
+
+    #[test]
+    fn mcp_capability_enforces_permission_local_scopes_and_relative_paths() {
+        let valid = serde_json::json!({
+            "name": "@muqun/plugin-freefall",
+            "version": "0.1.0",
+            "main": "index.ts",
+            "muqun": {
+                "requires": ["native-view", "mcp-provider"],
+                "permissions": ["mcp.provider"],
+                "contributes": {
+                    "mcp": {
+                        "id": "freefall",
+                        "label": "Freefall Computer Use",
+                        "entry": "mcp.ts",
+                        "scope": "tasks",
+                        "timeoutSeconds": 60
+                    }
+                }
+            }
+        });
+        let parsed = PluginManifest::from_package(valid).unwrap().unwrap();
+        assert!(parsed.mcp_provider);
+        let mcp = parsed.contributes.mcp.unwrap();
+        assert_eq!(mcp.id, "freefall");
+        assert_eq!(mcp.scope, PluginMcpScope::Tasks);
+        assert_eq!(mcp.timeout_seconds, Some(60));
+
+        // Missing "mcp.provider" permission fails closed.
+        let missing_perm = serde_json::json!({
+            "name": "bad-no-perm",
+            "version": "0.1.0",
+            "main": "index.ts",
+            "muqun": {
+                "permissions": [],
+                "contributes": { "mcp": { "id": "freefall", "entry": "mcp.ts" } }
+            }
+        });
+        assert!(PluginManifest::from_package(missing_perm).is_err());
+
+        // Remote peer scope ("all"), reserved "muqun" id, and path escapes fail closed.
+        for bad_mcp in [
+            serde_json::json!({ "id": "freefall", "entry": "mcp.ts", "scope": "all" }),
+            serde_json::json!({ "id": "muqun", "entry": "mcp.ts" }),
+            serde_json::json!({ "id": "UpperCase", "entry": "mcp.ts" }),
+            serde_json::json!({ "id": "freefall", "entry": "../outside.ts" }),
+            serde_json::json!({ "id": "freefall", "entry": "/etc/passwd" }),
+            serde_json::json!({ "id": "freefall", "entry": "mcp.ts", "timeoutSeconds": 300 }),
+        ] {
+            let pkg = serde_json::json!({
+                "name": "bad-mcp",
+                "version": "0.1.0",
+                "main": "index.ts",
+                "muqun": {
+                    "permissions": ["mcp.provider"],
+                    "contributes": { "mcp": bad_mcp }
+                }
+            });
+            assert!(
+                PluginManifest::from_package(pkg).is_err(),
+                "expected invalid contributes.mcp to fail: {bad_mcp}"
+            );
+        }
+    }
+
+    #[test]
+    fn bundled_first_party_plugins_parse_cleanly() {
+        let desktop_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for slug in ["freefall", "simfarm"] {
+            let pkg_path = desktop_dir.join("plugins").join(slug).join("package.json");
+            let raw = std::fs::read_to_string(&pkg_path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", pkg_path.display()));
+            let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let manifest = PluginManifest::from_package(val)
+                .unwrap_or_else(|e| panic!("{slug} manifest invalid: {e}"))
+                .unwrap_or_else(|| panic!("{slug} missing muqun manifest block"));
+            assert!(manifest.mcp_provider, "{slug} should declare mcp-provider");
+        }
     }
 }

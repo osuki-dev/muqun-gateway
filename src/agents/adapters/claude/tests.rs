@@ -605,3 +605,163 @@ async fn a_scoped_session_restarts_with_its_own_servers_and_an_ordinary_one_with
     );
     driver.shutdown().await;
 }
+
+const BUSY_MODEL_SWITCH: &str = r#"#!/usr/bin/env python3
+import json, os, sys, threading, time
+
+out_lock = threading.Lock()
+def send(value):
+    with out_lock:
+        print(json.dumps(value), flush=True)
+
+def log(name, value):
+    with out_lock:
+        with open(name, 'a') as f:
+            f.write(json.dumps(value) + '\n')
+
+config = {'configOptions': [
+    {'id': 'model', 'category': 'model', 'currentValue': 'default', 'options': [
+        {'value': 'default', 'name': 'Default'},
+        {'value': 'haiku', 'name': 'Haiku'},
+        {'value': 'sonnet', 'name': 'Sonnet'},
+    ]},
+    {'id': 'effort', 'category': 'thought_level', 'currentValue': 'default', 'options': [
+        {'value': 'default', 'name': 'Default'},
+        {'value': 'low', 'name': 'Low'},
+        {'value': 'high', 'name': 'High'},
+    ]}
+]}
+in_turn = {'active': False}
+
+def finish_turn(req_id, sid):
+    send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {
+        'sessionId': sid,
+        'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'working'}}
+    }})
+    while not os.path.exists('release-turn'):
+        time.sleep(0.01)
+    in_turn['active'] = False
+    send({'jsonrpc': '2.0', 'id': req_id, 'result': {'stopReason': 'end_turn'}})
+
+for line in sys.stdin:
+    message = json.loads(line)
+    method, params = message.get('method'), message.get('params', {})
+    log('methods.log', [method, params])
+    if method == 'initialize':
+        send({'jsonrpc': '2.0', 'id': message['id'], 'result': {
+            'protocolVersion': 1,
+            'agentCapabilities': {'loadSession': True, 'sessionCapabilities': {'list': {}}},
+            'authMethods': []
+        }})
+    elif method == 'session/new':
+        send({'jsonrpc': '2.0', 'id': message['id'], 'result': dict(config, sessionId='00000000-0000-4000-8000-0000000000bb')})
+    elif method == 'session/set_config_option':
+        if in_turn['active'] and os.path.exists('reject-busy-config'):
+            send({'jsonrpc': '2.0', 'id': message['id'], 'error': {'code': -32000, 'message': 'busy turn config locked'}})
+        else:
+            for option in config['configOptions']:
+                if option['id'] == params['configId']:
+                    option['currentValue'] = params['value']
+            send({'jsonrpc': '2.0', 'id': message['id'], 'result': config})
+    elif method == 'session/prompt':
+        in_turn['active'] = True
+        threading.Thread(target=finish_turn, args=(message['id'], params['sessionId']), daemon=True).start()
+    elif 'id' in message:
+        send({'jsonrpc': '2.0', 'id': message['id'], 'error': {'code': -32601, 'message': 'unsupported'}})
+"#;
+
+#[cfg_attr(windows, ignore = "uses Unix executable python script fixture")]
+#[tokio::test]
+async fn switch_model_succeeds_while_session_is_busy_and_flushes_deferred_fallback() {
+    use crate::agents::domain::AgentSessionStatus;
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory =
+        crate::test_state_dir().join(format!("muqun-claude-busy-switch-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let fake = directory.join("fake-claude-agent-acp");
+    std::fs::write(&fake, BUSY_MODEL_SWITCH).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cwd = directory.to_str().unwrap().to_owned();
+    let driver: Arc<ClaudeDriver> = ClaudeDriver::new(
+        fake.to_string_lossy().into_owned(),
+        cwd.clone(),
+        Arc::new(MemoryMirror::for_agent("claude")),
+        tokio::sync::broadcast::channel(64).0,
+    );
+
+    let info = driver.create_session(Some(&cwd), None, None).await.unwrap();
+    driver
+        .send_prompt(&info.asid.0, "Hold turn open", &[], None)
+        .await
+        .unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if driver.get_session(&info.asid.0).await.unwrap().status == AgentSessionStatus::Busy {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // 1. Live mid-turn switch succeeds immediately while session remains Busy.
+    let haiku_low = ModelRef {
+        provider_id: "claude".into(),
+        model_id: "haiku".into(),
+        variant: Some("low".into()),
+    };
+    driver
+        .switch_model(&info.asid.0, &haiku_low)
+        .await
+        .expect("busy ACP session switches model directly");
+    let busy_after_live = driver.get_session(&info.asid.0).await.unwrap();
+    assert_eq!(busy_after_live.status, AgentSessionStatus::Busy);
+    assert_eq!(busy_after_live.model.as_ref(), Some(&haiku_low));
+
+    // 2. If a provider binary refuses `session/set_config_option` mid-turn,
+    // `switch_model` stages the choice without failing and flushes it at turn end.
+    std::fs::write(directory.join("reject-busy-config"), "1").unwrap();
+    let sonnet_high = ModelRef {
+        provider_id: "claude".into(),
+        model_id: "sonnet".into(),
+        variant: Some("high".into()),
+    };
+    driver
+        .switch_model(&info.asid.0, &sonnet_high)
+        .await
+        .expect("busy ACP session stages model when child rejects mid-turn RPC");
+    let busy_after_staged = driver.get_session(&info.asid.0).await.unwrap();
+    assert_eq!(busy_after_staged.status, AgentSessionStatus::Busy);
+    assert_eq!(busy_after_staged.model.as_ref(), Some(&sonnet_high));
+
+    std::fs::remove_file(directory.join("reject-busy-config")).unwrap();
+    std::fs::write(directory.join("release-turn"), "1").unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let s = driver.get_session(&info.asid.0).await.unwrap();
+            if s.status == AgentSessionStatus::Idle {
+                assert_eq!(s.model.as_ref(), Some(&sonnet_high));
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let configs: Vec<(Value, Value)> = lines(&directory.join("methods.log"))
+        .into_iter()
+        .filter(|m| m[0] == "session/set_config_option")
+        .map(|m| (m[1]["configId"].clone(), m[1]["value"].clone()))
+        .collect();
+    assert!(
+        configs.contains(&(json!("model"), json!("sonnet")))
+            && configs.contains(&(json!("effort"), json!("high"))),
+        "deferred model + effort flushed on turn completion: {configs:?}"
+    );
+    driver.shutdown().await;
+}

@@ -665,8 +665,7 @@ pub(super) fn manual_upgrade_banner(k: &Kit, lang: crate::config::Language, id: 
         .px(12.0)
         .py(10.0)
         .radius(k.radius.md)
-        .fill(k.c.layer_02.alpha(0.65))
-        .border(1.0, k.c.border_weak.alpha(0.6))
+        .fill(k.c.layer_02)
         .child(
             text(tr(lang, "Gateway upgrade required"))
                 .font(k.ty.ui_medium)

@@ -42,6 +42,8 @@ export type {
   PluginIcon,
   PluginLifecycleContribution,
   PluginMarkdownFenceContribution,
+  PluginMcpContribution,
+  PluginMcpScope,
   PluginPermission,
   PluginRepositoryObject,
   PluginSlot,
@@ -988,8 +990,11 @@ export function createPluginStore<T>(options: {
 
 export interface GatewayBridgeClient {
   getMeta(): Promise<Record<string, unknown>>;
+  getCapabilities(): Promise<Record<string, unknown>>;
   getFleetSelf(): Promise<Record<string, unknown>>;
   listPeers(): Promise<unknown>;
+  listAgents(): Promise<unknown>;
+  getAgentCatalog(agentId?: string): Promise<unknown>;
   listAgentSessions(params?: { limit?: number; cursor?: string }): Promise<unknown>;
   listOrchestrations(): Promise<unknown>;
   listMcpUpstreams(): Promise<unknown>;
@@ -1033,8 +1038,16 @@ export function createGatewayBridgeClient(options?: {
 
   return Object.freeze<GatewayBridgeClient>({
     getMeta: () => request("/api/meta") as Promise<Record<string, unknown>>,
+    getCapabilities: () => request("/api/capabilities") as Promise<Record<string, unknown>>,
     getFleetSelf: () => request("/api/fleet/self") as Promise<Record<string, unknown>>,
     listPeers: () => request("/api/peers"),
+    listAgents: () => request("/api/agent-status"),
+    getAgentCatalog(agentId) {
+      const qs = new URLSearchParams();
+      if (agentId) qs.set("agent_id", agentId);
+      const suffix = qs.toString();
+      return request(`/api/agent-catalog${suffix ? `?${suffix}` : ""}`);
+    },
     listAgentSessions(params) {
       const qs = new URLSearchParams();
       if (params?.limit !== undefined) qs.set("limit", String(params.limit));
@@ -1483,7 +1496,7 @@ export type FenceRenderOutput =
     }>
   | Readonly<{ kind: "markdown"; text: string }>;
 
-export type LifecycleTrigger = "startup" | "configChanged" | "interval";
+export type LifecycleTrigger = "startup" | "configChanged" | "interval" | "disable";
 
 export type LifecycleInput = Readonly<{
   event: LifecycleTrigger;
@@ -1583,7 +1596,9 @@ export function definePluginWorker<
         }
         const rawEvent = p.event;
         const event: LifecycleTrigger =
-          rawEvent === "configChanged" || rawEvent === "interval" ? rawEvent : "startup";
+          rawEvent === "configChanged" || rawEvent === "interval" || rawEvent === "disable"
+            ? rawEvent
+            : "startup";
         const syncSnapshot =
           p.syncSnapshot && typeof p.syncSnapshot === "object"
             ? (p.syncSnapshot as ConfigSyncSnapshot)
@@ -1643,6 +1658,281 @@ export async function runPluginWorker(worker: PluginWorker): Promise<void> {
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           process.stdout.write(JSON.stringify({ id, ok: false, error: message }) + "\n");
+        }
+      }
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Dependency MCP Stdio Server (`contributes.mcp` + `permissions: ["mcp.provider"]`)
+// ---------------------------------------------------------------------------
+
+export type McpContentBlock =
+  | Readonly<{ type: "text"; text: string }>
+  | Readonly<{ type: "image"; data: string; mimeType: string }>
+  | Readonly<{
+      type: "resource";
+      resource: Readonly<{ uri: string; mimeType?: string; text?: string; blob?: string }>;
+    }>;
+
+export interface McpToolCallResult {
+  readonly content: readonly McpContentBlock[];
+  readonly structuredContent?: Readonly<Record<string, unknown>>;
+  readonly isError?: boolean;
+}
+
+export type McpToolReturnValue =
+  | McpToolCallResult
+  | string
+  | Readonly<Record<string, unknown>>;
+
+export interface McpToolDefinition<
+  Args extends Record<string, unknown> = Record<string, unknown>,
+> {
+  readonly name: string;
+  readonly description: string;
+  readonly inputSchema: Readonly<{
+    type: "object";
+    properties?: Readonly<Record<string, unknown>>;
+    required?: readonly string[];
+    additionalProperties?: boolean;
+  }>;
+  readonly annotations?: Readonly<{
+    title?: string;
+    readOnlyHint?: boolean;
+    destructiveHint?: boolean;
+    idempotentHint?: boolean;
+    openWorldHint?: boolean;
+  }>;
+  execute(args: Args): McpToolReturnValue | Promise<McpToolReturnValue>;
+}
+
+export interface McpSkillDefinition {
+  readonly name: string;
+  readonly description: string;
+  readonly uri?: string;
+  readonly content: string | (() => string | Promise<string>);
+}
+
+export interface McpServerOptions {
+  readonly name: string;
+  readonly version?: string;
+  readonly instructions?: string;
+  readonly tools: readonly McpToolDefinition<any>[];
+  readonly skills?: readonly McpSkillDefinition[];
+}
+
+export interface McpServer {
+  handleMessage(message: unknown): Promise<Record<string, unknown> | null>;
+}
+
+function isMcpToolCallResult(value: McpToolReturnValue): value is McpToolCallResult {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    Array.isArray((value as McpToolCallResult).content)
+  );
+}
+
+function normalizeMcpToolOutput(output: McpToolReturnValue): McpToolCallResult {
+  if (typeof output === "string") {
+    return { content: [{ type: "text", text: output }] };
+  }
+  if (isMcpToolCallResult(output)) {
+    return output;
+  }
+  return {
+    content: [{ type: "text", text: JSON.stringify(output) }],
+    structuredContent: output,
+  };
+}
+
+/**
+ * Define a zero-dependency MCP (`2025-03-26` + SEP-2640 skills) server for a Desktop
+ * capability plugin (`contributes.mcp`). Automatically exposed to both Desktop and
+ * Mobile App sessions through Gateway's Unified MCP Hub.
+ */
+export function defineMcpServer(options: McpServerOptions): McpServer {
+  const serverName = options.name.trim();
+  if (!serverName) {
+    throw new Error("`defineMcpServer` requires a non-empty `name`.");
+  }
+  const serverVersion = options.version?.trim() || "0.1.0";
+  const toolMap = new Map<string, McpToolDefinition<any>>();
+  for (const tool of options.tools) {
+    const toolName = tool.name.trim();
+    if (!toolName || !/^[A-Za-z0-9_.-]{1,64}$/.test(toolName)) {
+      throw new Error(`Invalid MCP tool name "${tool.name}".`);
+    }
+    if (toolMap.has(toolName)) {
+      throw new Error(`Duplicate MCP tool name "${toolName}".`);
+    }
+    toolMap.set(toolName, tool);
+  }
+  const normalizedSkills = (options.skills ?? []).map((skill) => {
+    const name = skill.name.trim();
+    if (!name || !/^[A-Za-z0-9_.-]{1,64}$/.test(name)) {
+      throw new Error(`Invalid MCP skill name "${skill.name}".`);
+    }
+    const uri = skill.uri?.trim() || `skill://${serverName}/${name}/SKILL.md`;
+    return {
+      name,
+      description: skill.description.trim(),
+      uri,
+      content: skill.content,
+    };
+  });
+
+  return Object.freeze<McpServer>({
+    async handleMessage(message: unknown): Promise<Record<string, unknown> | null> {
+      const msg = record(message);
+      const hasId = Object.prototype.hasOwnProperty.call(msg, "id") && msg.id !== undefined;
+      const id = msg.id ?? null;
+      const method = typeof msg.method === "string" ? msg.method : "";
+      const params = record(msg.params);
+
+      // Notifications carry no `id` and expect no JSON-RPC response frame.
+      if (!hasId) {
+        return null;
+      }
+
+      const ok = (result: unknown) => ({ jsonrpc: "2.0", id, result });
+      const fail = (code: number, errorMessage: string) => ({
+        jsonrpc: "2.0",
+        id,
+        error: { code, message: errorMessage },
+      });
+
+      try {
+        if (method === "initialize") {
+          return ok({
+            protocolVersion: "2025-03-26",
+            capabilities: {
+              tools: {},
+              ...(normalizedSkills.length > 0 ? { skills: {}, resources: {} } : {}),
+            },
+            serverInfo: {
+              name: serverName,
+              version: serverVersion,
+            },
+            ...(options.instructions ? { instructions: options.instructions } : {}),
+          });
+        }
+        if (method === "ping") {
+          return ok({});
+        }
+        if (method === "tools/list") {
+          return ok({
+            tools: Array.from(toolMap.values()).map((tool) => ({
+              name: tool.name,
+              description: tool.description,
+              inputSchema: tool.inputSchema,
+              ...(tool.annotations ? { annotations: tool.annotations } : {}),
+            })),
+          });
+        }
+        if (method === "tools/call") {
+          const toolName = typeof params.name === "string" ? params.name.trim() : "";
+          const tool = toolMap.get(toolName);
+          if (!tool) {
+            return fail(-32602, `Unknown tool: ${toolName}`);
+          }
+          const rawArgs =
+            params.arguments !== null &&
+            typeof params.arguments === "object" &&
+            !Array.isArray(params.arguments)
+              ? (params.arguments as Record<string, unknown>)
+              : {};
+          try {
+            const output = await tool.execute(rawArgs);
+            return ok(normalizeMcpToolOutput(output));
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            return ok({
+              content: [{ type: "text", text: detail }],
+              isError: true,
+            });
+          }
+        }
+        if (method === "skills/list") {
+          return ok({
+            skills: normalizedSkills.map((s) => ({
+              uri: s.uri,
+              frontmatter: {
+                name: s.name,
+                description: s.description,
+              },
+            })),
+          });
+        }
+        if (method === "resources/list") {
+          return ok({
+            resources: normalizedSkills.map((s) => ({
+              uri: s.uri,
+              name: s.name,
+              description: s.description,
+              mimeType: "text/markdown",
+            })),
+          });
+        }
+        if (method === "resources/read") {
+          const uri = typeof params.uri === "string" ? params.uri.trim() : "";
+          const matched = normalizedSkills.find((s) => s.uri === uri || s.name === uri);
+          if (!matched) {
+            return fail(-32602, `Unknown resource URI: ${uri}`);
+          }
+          const text =
+            typeof matched.content === "function"
+              ? await matched.content()
+              : matched.content;
+          return ok({
+            contents: [
+              {
+                uri: matched.uri,
+                mimeType: "text/markdown",
+                text,
+              },
+            ],
+          });
+        }
+        return fail(-32601, `Method not found: ${method}`);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        return fail(-32603, detail);
+      }
+    },
+  });
+}
+
+/** Run an MCP stdio JSON-RPC loop on `stdin` -> `stdout` while redirecting `console.log` to `stderr`. */
+export async function runMcpServer(server: McpServer): Promise<void> {
+  await withProtectedStdout(async () => {
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for await (const chunk of process.stdin) {
+      buffer += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+      let newline: number;
+      while ((newline = buffer.indexOf("\n")) !== -1) {
+        const line = buffer.slice(0, newline).trim();
+        buffer = buffer.slice(newline + 1);
+        if (!line) continue;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(line);
+        } catch {
+          process.stdout.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: null,
+              error: { code: -32700, message: "Parse error" },
+            }) + "\n",
+          );
+          continue;
+        }
+        const reply = await server.handleMessage(parsed);
+        if (reply !== null) {
+          process.stdout.write(JSON.stringify(reply) + "\n");
         }
       }
     }

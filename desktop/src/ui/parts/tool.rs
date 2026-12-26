@@ -231,7 +231,11 @@ pub fn card(cx: &Tcx, item: &TimelineItem, call: &ToolCall) -> El {
                 || rec
                     .as_ref()
                     .is_some_and(|r| r.get("background") == Some(&Value::Bool(true)));
-            if tv::pending(call.state) && !cx.stopped() && !detached {
+            if tv::pending(call.state)
+                && !cx.stopped()
+                && !detached
+                && crate::ui::activity_panel::agent_supports_background_session_for(cx.s, cx.asid)
+            {
                 let asid = cx.asid.to_string();
                 card.actions.push(
                     Button::new(cx.t("Run in background"))

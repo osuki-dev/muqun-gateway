@@ -1779,5 +1779,12 @@
   "Interactive": "Interactive",
   "Rendering…": "Rendering…",
   "Loaded plugin": "Loaded plugin",
-  "Reloaded plugin": "Reloaded plugin"
+  "Reloaded plugin": "Reloaded plugin",
+  "Text contrast": "テキストの視認性",
+  "Keep text crisp over wallpapers at low window opacity.": "ウィンドウ透明度を下げた際も壁紙の上で文字をくっきり読みやすく保ちます。",
+  "Crisp": "くっきり",
+  "Halo": "ハロー",
+  "Outline": "輪郭",
+  "Config sync": "設定同期",
+  "MCP capability": "MCP 機能"
 }

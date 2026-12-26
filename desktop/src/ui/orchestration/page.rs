@@ -139,7 +139,7 @@ fn page_filters(s: &UiState, k: &Kit) -> El {
         } else if attention {
             k.c.warning.icon.alpha(0.10)
         } else {
-            k.c.layer_01.alpha(0.45)
+            k.c.layer_01
         };
         let border = if selected {
             if attention {

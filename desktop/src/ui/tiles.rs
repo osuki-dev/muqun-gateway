@@ -38,6 +38,15 @@ pub struct TileCardDrag {
     pub start_rect: Option<[f32; 4]>,
 }
 
+/// Active drag of a plugin tab out of the right Dock toward the tile grid.
+#[derive(Debug, Clone)]
+pub struct DockPluginDrag {
+    pub plugin_id: String,
+    pub pointer: [f32; 2],
+    pub over: Option<usize>,
+    pub zone: Option<dwindle::DropZone>,
+}
+
 /// Minimum pointer drag hit-zone width across a docked split divider/gap.
 const MIN_SPLIT_GRIP: f32 = 7.0;
 /// A pane header's height.
@@ -156,8 +165,9 @@ fn placed_rects(s: &UiState) -> Vec<(usize, dwindle::Rect)> {
             rects.push((
                 i,
                 fit_floating(
-                    t.floating_rect
-                        .unwrap_or_else(|| UiState::default_floating_rect(i, s.tile_grid)),
+                    t.floating_rect.unwrap_or_else(|| {
+                        UiState::default_floating_rect_for_tile(Some(t), i, s.tile_grid)
+                    }),
                     s.tile_grid,
                 ),
             ));
@@ -379,7 +389,7 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
     // One weight either way, so focus moving never reflows a title; only
     // its ink changes, cross-fading with the pane's scrim.
     let title_font = k.ty.ui_medium;
-    let [accent, _, _] = look.highlight_colors(k);
+    let accent = look.accent_ink(k);
     let title_color = if focused { accent } else { k.c.text_muted };
     match content {
         super::TileContent::Session(asid) => {
@@ -401,24 +411,29 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
                 head = head
                     .child(super::agents::mark(&info.agent_id, 14.0, k.dark).a11y_hidden())
                     .child(
-                        text(title_of(info))
-                            .key("tile-title")
-                            .font(title_font)
-                            .color(title_color)
-                            .motion(look.focus_fade())
-                            .truncate()
-                            .shrink()
-                            // The agent's name gives way first in a narrow pane.
-                            .min_w(48.0),
+                        look.legible_text(
+                            k,
+                            text(title_of(info))
+                                .key("tile-title")
+                                .font(title_font)
+                                .color(title_color)
+                                .motion(look.focus_fade())
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0),
+                        ),
                     )
                     .child(
-                        text(agent_label)
-                            .key("tile-agent")
-                            .font(k.ty.small)
-                            .color(k.c.text_faint)
-                            .truncate()
-                            .shrink()
-                            .min_w(0.0),
+                        look.legible_text(
+                            k,
+                            text(agent_label)
+                                .key("tile-agent")
+                                .font(k.ty.small)
+                                .color(k.c.text_faint)
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0),
+                        ),
                     );
                 if let Some(mark) = status_mark(k, look, activity, language) {
                     head = head.child(mark);
@@ -541,7 +556,9 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
         .key(format!("tile-drag-region-{i}"))
         .w(0.0)
         .grow(1.0)
-        .min_w(0.0);
+        .shrink()
+        .min_w(0.0)
+        .clip_soft(0.0);
     let drag_area = if s.in_split() {
         drag_area.cursor(Cursor::Grab).on_drag(
             move |s: &mut UiState, d: &mut rune::Drag, _: &mut Tx| header_tile_drag(s, i, d),
@@ -638,26 +655,34 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
 
     match content {
         super::TileContent::Session(a) => {
-            if has_section {
+            let (with_plugins, added_plugins) =
+                s.plugins
+                    .append_session_menu_items(menu, s, Some(i), true, has_section);
+            menu = with_plugins;
+            if has_section || added_plugins {
                 menu = menu.separator();
             }
+            menu = menu.group_label(tr(language, "Session"));
             let tile_comp = s.tile_computer(i);
             let a = a.clone();
             let fork_id = a.clone();
             let fork_comp = tile_comp.clone();
             let compact_id = a.clone();
             let compact_comp = tile_comp.clone();
+            let move_id = a.clone();
+            let move_comp = tile_comp.clone();
             let only_comp = tile_comp.clone();
-            let busy = s
+            let info_opt = s
                 .session_on_computer(&tile_comp, &a)
-                .or_else(|| s.session_by_id(&a))
-                .is_some_and(|x| {
-                    matches!(
-                        x.status,
-                        muqun_gateway::agents::AgentSessionStatus::Busy
-                            | muqun_gateway::agents::AgentSessionStatus::Retry
-                    )
-                });
+                .or_else(|| s.session_by_id(&a));
+            let can_move = s.can_move_session(&tile_comp, &a);
+            let busy = info_opt.is_some_and(|x| {
+                matches!(
+                    x.status,
+                    muqun_gateway::agents::AgentSessionStatus::Busy
+                        | muqun_gateway::agents::AgentSessionStatus::Retry
+                )
+            });
             menu = menu
                 .item(MenuItem::new(tr(language, "Fork session")).on_select(
                     move |s: &mut UiState| {
@@ -679,26 +704,39 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
                                 asid: muqun_gateway::agents::AgentSessionId(compact_id.clone()),
                             });
                         }),
-                )
-                .separator()
-                .item(MenuItem::new(tr(language, "Show only this one")).on_select(
-                    move |s: &mut UiState| {
-                        if let Some(at) = s.tile_of_on(&only_comp, &a).or_else(|| s.tile_of(&a)) {
-                            s.focus_tile(at);
-                        }
-                        let mut j = s.tiles.len();
-                        while j > 0 {
-                            j -= 1;
-                            let keep = s.tiles.get(j).is_some_and(|t| {
-                                t.asid.as_deref() == Some(a.as_str())
-                                    && s.tile_computer(j) == only_comp
-                            });
-                            if !keep {
-                                s.close_tile(j);
+                );
+            if can_move {
+                menu = menu.item(
+                    MenuItem::new(tr(language, "Change working directory…"))
+                        .disabled(busy)
+                        .on_select(move |s: &mut UiState| {
+                            super::sessions::pick_session_working_directory(
+                                s, &move_comp, &move_id,
+                            );
+                        }),
+                );
+            }
+            menu =
+                menu.separator()
+                    .item(MenuItem::new(tr(language, "Show only this one")).on_select(
+                        move |s: &mut UiState| {
+                            if let Some(at) = s.tile_of_on(&only_comp, &a).or_else(|| s.tile_of(&a))
+                            {
+                                s.focus_tile(at);
                             }
-                        }
-                    },
-                ));
+                            let mut j = s.tiles.len();
+                            while j > 0 {
+                                j -= 1;
+                                let keep = s.tiles.get(j).is_some_and(|t| {
+                                    t.asid.as_deref() == Some(a.as_str())
+                                        && s.tile_computer(j) == only_comp
+                                });
+                                if !keep {
+                                    s.close_tile(j);
+                                }
+                            }
+                        },
+                    ));
             has_section = true;
         }
         super::TileContent::Terminal => {
@@ -785,6 +823,7 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
     if has_section {
         menu = menu.separator();
     }
+    menu = menu.group_label(tr(language, "Pane"));
     menu = menu.item(
         MenuItem::new(tr(
             language,
@@ -833,10 +872,8 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
         );
     let menu = menu.build(k, layer);
     // Unified window header trailing order across Tile, Float, Dock, and Page:
-    // [contextual window actions] -> [... always-visible menu] -> [close].
-    if matches!(content, super::TileContent::Session(_)) {
-        head = head.children(s.plugins.render_session_header_actions(s, k, Some(i)));
-    }
+    // session panel & plugin actions live grouped inside the `...` menu so headers
+    // stay uncluttered across single and multi-tile views.
     if let Some(plugin_id) = plugin_id {
         if let Some(actions) = s
             .plugins
@@ -1316,7 +1353,7 @@ fn picker(s: &UiState, k: &Kit, look: &Look, i: usize) -> El {
                 .center()
                 .radius(k.radius.lg)
                 .border(1.0, k.c.border_weak)
-                .fill(k.c.layer_01.alpha(if s.dark { 0.25 } else { 0.55 }))
+                .fill(look.tint(k.c.layer_01, if s.dark { 0.25 } else { 0.55 }))
                 .child(text(msg).font(k.ty.small).color(k.c.text_faint)),
         );
     } else {
@@ -1449,7 +1486,7 @@ fn picker(s: &UiState, k: &Kit, look: &Look, i: usize) -> El {
                     .center_y()
                     .radius(k.radius.md)
                     .border(1.0, k.c.border_weak)
-                    .fill(k.c.layer_01.alpha(if s.dark { 0.42 } else { 0.78 }))
+                    .fill(look.tint(k.c.layer_01, if s.dark { 0.42 } else { 0.78 }))
                     .role("button")
                     .label(plugin_title.clone())
                     .help(plugin_title)
@@ -1543,7 +1580,7 @@ fn focus_hovered_tile(s: &mut UiState, i: usize, tx: &mut rune::Tx) -> bool {
     {
         return false;
     }
-    s.focus_tile(i);
+    s.focus_tile_from_hover(i);
     s.focus_pane_input(tx);
     true
 }
@@ -1580,12 +1617,11 @@ fn tile(
         super::TileContent::Custom { id, .. } => format!("tile-custom-{id}"),
         super::TileContent::Empty => format!("tile-empty-{i}"),
     };
-    let floating = t.dock_key.is_none()
-        && (t.popped
-            || matches!(
-                s.tile_layout_mode(),
-                crate::config::TileLayoutMode::Floating | crate::config::TileLayoutMode::Scrolling
-            ));
+    let overlaps_panes = t.dock_key.is_none()
+        && (t.popped || s.tile_layout_mode() == crate::config::TileLayoutMode::Floating);
+    let floating = overlaps_panes
+        || (t.dock_key.is_none()
+            && s.tile_layout_mode() == crate::config::TileLayoutMode::Scrolling);
     let split_gap = s.cfg.appearance.split_gap();
     let radius = if floating { k.radius.lg } else { 0.0 };
     let split_focus = focused && s.tiles.len() > 1;
@@ -1609,13 +1645,23 @@ fn tile(
                 tx.live_only();
             }
         })
+        .on_any_press(move |s: &mut UiState, _, p, _| {
+            if p.x >= 0.0 && p.y >= 0.0 && p.x < p.w && p.y < p.h {
+                s.pin_tile_session(i);
+            }
+        })
         .on_background_press(move |s: &mut UiState, tx: &mut rune::Tx| {
+            s.pin_tile_session(i);
             if s.focus != i {
                 s.focus_tile(i);
                 s.focus_pane_input(tx);
             }
         });
-    body = look.panel(k, body, radius);
+    body = if overlaps_panes {
+        look.floating_window(k, body, radius)
+    } else {
+        look.panel(k, body, radius)
+    };
     let mut tile_radii = [radius; 4];
     let mut outline = None;
     if !floating {
@@ -1647,7 +1693,9 @@ fn tile(
             body = body.clip_soft(0.0);
         }
     }
-    body = look.window_panel_material(body);
+    if !overlaps_panes {
+        body = look.window_panel_material(body);
+    }
     body = body.children(super::shell::panel_backdrop(s, k, &id));
     let rule = if !floating && split_focus {
         let [c0, _, _] = look.highlight_colors(k);
@@ -1822,7 +1870,18 @@ fn tile(
     } else {
         body = body.children(outline);
     }
-    let body = if floating {
+    let body = if overlaps_panes {
+        let [accent, _, _] = look.highlight_colors(k);
+        look.glow(
+            body,
+            accent,
+            if split_focus && !tile_gpu_aura {
+                0.42
+            } else {
+                0.0
+            },
+        )
+    } else if floating {
         look.luminous(k, body, split_focus && !tile_gpu_aura)
     } else {
         body
@@ -1845,7 +1904,9 @@ pub(super) fn header_tile_drag(s: &mut UiState, i: usize, d: &mut rune::Drag) {
                     .tiles
                     .get(i)
                     .and_then(|t| t.floating_rect)
-                    .unwrap_or_else(|| UiState::default_floating_rect(i, s.tile_grid));
+                    .unwrap_or_else(|| {
+                        UiState::default_floating_rect_for_tile(s.tiles.get(i), i, s.tile_grid)
+                    });
                 if let Some(tile) = s.tiles.get_mut(i) {
                     tile.floating_rect = Some(rect);
                 }
@@ -1966,6 +2027,89 @@ fn hit_test_tile_drag(s: &mut UiState, px: f32, py: f32) -> bool {
     false
 }
 
+pub(super) fn dock_plugin_drag(s: &mut UiState, plugin_id: &str, d: &mut rune::Drag) {
+    match d.phase {
+        Phase::Down => {
+            s.dock_plugin_drag = None;
+        }
+        Phase::Move => {
+            if d.dx.hypot(d.dy) < 8.0 || d.dx > -16.0 {
+                if d.dx > -8.0 {
+                    s.dock_plugin_drag = None;
+                }
+                return;
+            }
+            let [w, h] = if s.tile_grid[0] > 10.0 && s.tile_grid[1] > 10.0 {
+                s.tile_grid
+            } else {
+                [1080.0, 760.0]
+            };
+            let px = w + d.start_x + d.dx;
+            let py = (d.start_y + d.dy).clamp(0.0, h);
+            if px >= w {
+                s.dock_plugin_drag = None;
+                return;
+            }
+            const EDGE: f32 = 24.0;
+            let mut over = None;
+            let mut zone = if px >= w - EDGE {
+                Some(dwindle::DropZone::Right)
+            } else if px <= EDGE {
+                Some(dwindle::DropZone::Left)
+            } else if py <= EDGE {
+                Some(dwindle::DropZone::Top)
+            } else if py >= h - EDGE {
+                Some(dwindle::DropZone::Bottom)
+            } else {
+                None
+            };
+            if zone.is_none() {
+                let hits = placed_rects(s);
+                if hits.is_empty() {
+                    zone = Some(dwindle::drop_zone([0.0, 0.0, w, h], px.max(0.0), py));
+                } else {
+                    for (i, rect) in hits {
+                        if s.tiles[i].popped
+                            || s.tile_layout_mode() == crate::config::TileLayoutMode::Floating
+                        {
+                            continue;
+                        }
+                        let [x, y, rw, rh] = rect;
+                        if px >= x && px <= x + rw && py >= y && py <= y + rh {
+                            over = Some(i);
+                            zone = Some(dwindle::drop_zone(rect, px, py));
+                            break;
+                        }
+                    }
+                }
+            }
+            s.dock_plugin_drag = Some(DockPluginDrag {
+                plugin_id: plugin_id.to_owned(),
+                pointer: [px, py],
+                over,
+                zone,
+            });
+        }
+        Phase::Up => {
+            let Some(drag) = s.dock_plugin_drag.take() else {
+                return;
+            };
+            s.switch_plugin_surface(&drag.plugin_id, crate::plugin::PluginSlot::Tile);
+            if let (Some(src), Some(zone)) = (s.tile_of_plugin(&drag.plugin_id), drag.zone) {
+                s.tiles[src].popped = false;
+                s.set_tile_layout_mode(crate::config::TileLayoutMode::Dwindle);
+                if let Some(dst) = drag.over.filter(|&dst| dst != src) {
+                    s.drop_tile_on(src, dst, zone);
+                } else if zone != dwindle::DropZone::Center {
+                    s.tile_tree = dwindle::move_to_edge(&s.tile_layout(), src, zone);
+                    s.focus_tile(src);
+                    s.persist_tiles();
+                }
+            }
+        }
+    }
+}
+
 /// The dock is a placement target of the shared window host, not of any
 /// particular plugin. Keep the stage edge available for ordinary splits.
 fn can_drop_in_dock(s: &UiState, drag: &TileCardDrag) -> bool {
@@ -1993,24 +2137,28 @@ fn can_drop_in_dock(s: &UiState, drag: &TileCardDrag) -> bool {
 }
 
 fn drop_preview_overlay(s: &UiState, k: &Kit) -> Option<El> {
-    let drag = s.tile_card_drag.as_ref()?;
-    if can_drop_in_dock(s, drag) {
-        return Some(
-            el().key("tile-dock-drop-preview")
-                .absolute((s.tile_grid[0] - 90.0).max(0.0), 0.0)
-                .w(90.0)
-                .h(s.tile_grid[1])
-                .fill(k.c.bg_accent.alpha(0.25))
-                .child(text(tr_ref(s.cfg.general.language, "Dock")).color(k.c.text_base))
-                .a11y_hidden(),
-        );
-    }
-    let zone = drag.zone?;
-    let rect = match drag.over {
+    let (over, zone) = if let Some(drag) = s.tile_card_drag.as_ref() {
+        if can_drop_in_dock(s, drag) {
+            return Some(
+                el().key("tile-dock-drop-preview")
+                    .absolute((s.tile_grid[0] - 90.0).max(0.0), 0.0)
+                    .w(90.0)
+                    .h(s.tile_grid[1])
+                    .fill(k.c.bg_accent.alpha(0.25))
+                    .child(text(tr_ref(s.cfg.general.language, "Dock")).color(k.c.text_base))
+                    .a11y_hidden(),
+            );
+        }
+        (drag.over, drag.zone?)
+    } else {
+        let drag = s.dock_plugin_drag.as_ref()?;
+        (drag.over, drag.zone?)
+    };
+    let rect = match over {
         Some(dst) => placed_rects(s).into_iter().find(|(i, _)| *i == dst)?.1,
         None => [0.0, 0.0, s.tile_grid[0], s.tile_grid[1]],
     };
-    let [x, y, pw, ph] = if drag.over.is_none() {
+    let [x, y, pw, ph] = if over.is_none() {
         match zone {
             dwindle::DropZone::Left => [0.0, 0.0, rect[2] * 0.3, rect[3]],
             dwindle::DropZone::Right => [rect[2] * 0.7, 0.0, rect[2] * 0.3, rect[3]],
@@ -2459,8 +2607,19 @@ pub fn view(
         }
     }
 
-    // Popped tiles float above the tiled/scrolling body.
+    // Popped tiles float above the tiled/scrolling body with a non-blocking
+    // visual depth scrim so underlying panes gently step back.
     if s.zoomed_tile.is_none() {
+        let has_popped = s.tiles.iter().any(|t| t.popped && t.dock_key.is_none());
+        if has_popped {
+            stage = stage.child(
+                el().key("tile-popped-scrim")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .fill(k.c.black.alpha(if look.dark { 0.28 } else { 0.16 }))
+                    .inert()
+                    .a11y_hidden(),
+            );
+        }
         for i in 0..s.tiles.len() {
             if s.tiles[i].popped && s.tiles[i].dock_key.is_none() {
                 stage = stage.child(floating_card(s, k, &look, i, scale, layer));

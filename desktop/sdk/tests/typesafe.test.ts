@@ -24,6 +24,7 @@ import {
   defineActions,
   defineCommand,
   defineForm,
+  defineMcpServer,
   defineNotificationPoller,
   definePlugin,
   definePluginWorker,
@@ -519,4 +520,175 @@ test("definePackageManifest supports markdownFences, lifecycle, config.sync, and
       { type: "applyConfigSync", snapshot: { userConfig: { general: { language: "en" } } } },
     ],
   });
+
+  const disableRes = await worker.handle("lifecycle", {
+    context: ctx,
+    event: "disable",
+  });
+  expect(disableRes).toEqual({
+    effects: [{ type: "toast", title: "Event disable", level: "info" }],
+  });
+});
+
+test("definePackageManifest validates contributes.mcp security rules and defineMcpServer serves tools, images, and SEP-2640 skills", async () => {
+  const mcpManifest = definePackageManifest({
+    name: "@muqun/plugin-freefall",
+    version: "0.1.0",
+    main: "index.ts",
+    muqun: {
+      requires: ["native-view", "mcp-provider"],
+      permissions: ["mcp.provider", "gateway.bridge"],
+      contributes: {
+        mcp: {
+          id: "freefall",
+          label: "Freefall Computer Use",
+          entry: "mcp.ts",
+          scope: "tasks",
+          timeoutSeconds: 60,
+        },
+      },
+    },
+  });
+  expect(mcpManifest.muqun.contributes?.mcp?.id).toBe("freefall");
+
+  expect(() =>
+    definePackageManifest({
+      name: "missing-mcp-perm",
+      version: "0.1.0",
+      main: "index.ts",
+      muqun: {
+        permissions: [],
+        contributes: { mcp: { id: "freefall", entry: "mcp.ts" } },
+      },
+    }),
+  ).toThrow("mcp.provider");
+
+  expect(() =>
+    definePackageManifest({
+      name: "reserved-mcp-id",
+      version: "0.1.0",
+      main: "index.ts",
+      muqun: {
+        permissions: ["mcp.provider"],
+        contributes: { mcp: { id: "muqun", entry: "mcp.ts" } },
+      },
+    }),
+  ).toThrow();
+
+  expect(() =>
+    definePackageManifest({
+      name: "escape-mcp-entry",
+      version: "0.1.0",
+      main: "index.ts",
+      muqun: {
+        permissions: ["mcp.provider"],
+        contributes: { mcp: { id: "freefall", entry: "../outside.ts" } },
+      },
+    }),
+  ).toThrow();
+
+  const server = defineMcpServer({
+    name: "freefall",
+    version: "0.1.0",
+    tools: [
+      {
+        name: "freefall_observe",
+        description: "Capture screen frame",
+        inputSchema: { type: "object" },
+        execute: async () => ({
+          content: [
+            { type: "text", text: JSON.stringify({ mode: "guide", seq: 7 }) },
+            { type: "image", data: "ZmFrZS1qcGVn", mimeType: "image/jpeg" },
+          ],
+        }),
+      },
+      {
+        name: "freefall_fail",
+        description: "Failing tool",
+        inputSchema: { type: "object" },
+        execute: () => {
+          throw new Error("no screen frame");
+        },
+      },
+    ],
+    skills: [
+      {
+        name: "computer-use",
+        description: "Control desktop apps safely with Freefall",
+        content: "# Computer Use Playbook\nAlways observe before acting.",
+      },
+    ],
+  });
+
+  expect(
+    await server.handleMessage({ jsonrpc: "2.0", method: "notifications/initialized" }),
+  ).toBeNull();
+
+  const init = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: { protocolVersion: "2025-03-26" },
+  });
+  expect(init).toMatchObject({
+    jsonrpc: "2.0",
+    id: 1,
+    result: {
+      protocolVersion: "2025-03-26",
+      capabilities: { tools: {}, skills: {}, resources: {} },
+    },
+  });
+
+  const toolsList = (await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/list",
+  })) as { result: { tools: Array<{ name: string }> } };
+  expect(toolsList.result.tools.map((t) => t.name)).toEqual([
+    "freefall_observe",
+    "freefall_fail",
+  ]);
+
+  const callOk = (await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: { name: "freefall_observe", arguments: {} },
+  })) as { result: { content: Array<{ type: string }> } };
+  expect(callOk.result.content).toHaveLength(2);
+  expect(callOk.result.content[1]?.type).toBe("image");
+
+  const callErr = (await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "tools/call",
+    params: { name: "freefall_fail", arguments: {} },
+  })) as { result: { isError: boolean; content: Array<{ text: string }> } };
+  expect(callErr.result.isError).toBe(true);
+  expect(callErr.result.content[0]?.text).toBe("no screen frame");
+
+  const skillsList = (await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 5,
+    method: "skills/list",
+  })) as {
+    result: { skills: Array<{ uri: string; frontmatter: { name: string; description: string } }> };
+  };
+  expect(skillsList.result.skills).toEqual([
+    {
+      uri: "skill://freefall/computer-use/SKILL.md",
+      frontmatter: {
+        name: "computer-use",
+        description: "Control desktop apps safely with Freefall",
+      },
+    },
+  ]);
+
+  const skillRead = (await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 6,
+    method: "resources/read",
+    params: { uri: "skill://freefall/computer-use/SKILL.md" },
+  })) as { result: { contents: Array<{ text: string }> } };
+  expect(skillRead.result.contents[0]?.text).toContain("Always observe before acting.");
 });

@@ -24,6 +24,7 @@ pub(crate) const ALL_MIGRATIONS: &[Migration] = &[
     crate::agents::adapters::codex::native_sessions::MIGRATION,
     crate::agents::adapters::codex::native_sessions::PRESENTATION_MIGRATION,
     crate::agents::adapters::acp::session::LAUNCH_BYPASS_MIGRATION,
+    crate::agents::adapters::acp::session::SESSION_DIRECTORIES_MIGRATION,
     crate::agents::adapters::acp::session_models::MIGRATION,
     crate::agents::runtime::SESSION_ROUTES_MIGRATION,
     crate::connectivity::replay_store::MIGRATION,

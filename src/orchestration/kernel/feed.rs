@@ -440,21 +440,83 @@ pub(crate) async fn workspace(state: &AppState, run: &Run) -> Workspace {
     Workspace { machine, cwd }
 }
 
+/// The workspace where `item` (`None` = the final Lead gate, `Some(task_id)` =
+/// a specific Bot item's own `verify` / `reverify` / `recheck`) executes.
+pub(crate) async fn item_workspace(state: &AppState, run: &Run, item: Option<&str>) -> Workspace {
+    let lead_place = workspace(state, run).await;
+    let Some(item_id) = item.map(str::trim).filter(|s| !s.is_empty()) else {
+        return lead_place;
+    };
+    let Some(task) = state
+        .tasks
+        .task(&TaskId(item_id.to_owned()))
+        .await
+        .ok()
+        .flatten()
+    else {
+        return lead_place;
+    };
+    let attempts = state.tasks.attempts(&task.id).await.unwrap_or_default();
+    let latest_attempt = attempts.iter().max_by_key(|row| row.n);
+    let machine = latest_attempt
+        .and_then(|row| row.machine.clone())
+        .or_else(|| match &task.binding {
+            TaskBinding::Peer { peer_name, .. } => Some(peer_name.clone()),
+            _ => None,
+        })
+        .filter(|m| !crate::orchestration::candidates::is_self_machine(state, Some(m)));
+    let mut cwd = task
+        .cwd
+        .clone()
+        .filter(|c| !c.trim().is_empty())
+        .or_else(|| {
+            latest_attempt
+                .and_then(|row| row.cwd.clone())
+                .filter(|c| !c.trim().is_empty())
+        });
+    if cwd.is_none() {
+        if let TaskBinding::AgentSession { agent_id, asid } = &task.binding {
+            if let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await {
+                cwd = manager
+                    .sessions()
+                    .get_session(asid)
+                    .await
+                    .ok()
+                    .and_then(|info| info.directory)
+                    .filter(|c| !c.trim().is_empty());
+            }
+        }
+    }
+    Workspace {
+        machine,
+        cwd: cwd.unwrap_or(lead_place.cwd),
+    }
+}
+
 /// The version of run `run`'s workspace now, read where it is; `None`
 /// when it cannot be read within
 /// [`FINGERPRINT_BOUND`](crate::orchestration::FINGERPRINT_BOUND). A
 /// version read on another computer never equals one read here.
 pub(crate) async fn fingerprint_of(state: &AppState, run: &Run) -> Option<String> {
     let place = workspace(state, run).await;
+    fingerprint_at(state, run, &place).await
+}
+
+/// The version of `place` (`(machine, cwd)`) right now.
+pub(crate) async fn fingerprint_at(
+    state: &AppState,
+    run: &Run,
+    place: &Workspace,
+) -> Option<String> {
     let bound = crate::orchestration::FINGERPRINT_BOUND;
-    let Some(machine) = place.machine else {
+    let Some(ref machine) = place.machine else {
         return fingerprint_within(&place.cwd, bound).await;
     };
     let turn = workspace_turn(&format!("{machine}|{}", place.cwd), bound).await?;
     let host = PeerShell {
         state,
         run,
-        machine: &machine,
+        machine,
         turn: std::sync::Mutex::new(Some(turn)),
     };
     let read = tokio::time::timeout(
@@ -864,6 +926,38 @@ pub(crate) async fn waited(state: &AppState, by: &TaskPrincipal, view: &TaskView
     feed(state, &id).await;
     // What the Lead read is the task as the wait returned it, even if it
     // moved since.
+    let seen = as_seen(state, task, view).await;
+    super::submit_later(
+        state,
+        &run.id,
+        Input::Heard {
+            task_id: id.0,
+            turn: turn_of(state, &seen).await,
+            state: state_name(seen.state).into(),
+        },
+    );
+}
+
+/// Mark Bot task `view` as heard in its run when the run's Lead explicitly
+/// reads its result/status/report/changes via `tasks.read` (including after
+/// the Lead's run token was healed or downgraded to runtime while the Lead
+/// session still leads `run`).
+pub(crate) async fn heard_by_lead_read(state: &AppState, view: &TaskView) {
+    if !is_turn_end(view.state) {
+        return;
+    }
+    let id = TaskId(view.task_id.clone());
+    let Some((run, task)) = run_and_task(state, &id).await else {
+        return;
+    };
+    let lead = run.task_id.as_deref();
+    if lead.is_none() || task.parent.as_ref().map(|p| p.0.as_str()) != lead {
+        return;
+    }
+    if role_of(&run, &task) != Some(Role::Bot) {
+        return;
+    }
+    feed(state, &id).await;
     let seen = as_seen(state, task, view).await;
     super::submit_later(
         state,

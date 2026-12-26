@@ -75,7 +75,6 @@ fn file_row(cx: &Tcx, i: usize, file: &tv::PresentedFile) -> El {
             .py(8.0)
             .center_y()
             .radius(k.radius.md)
-            .border(1.0, k.c.border_weak)
             .fill(k.c.surface_base)
             .child(
                 row()

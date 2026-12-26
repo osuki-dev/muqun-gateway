@@ -456,6 +456,17 @@ pub fn is_slot_enabled(s: &UiState, slot: Slot) -> bool {
     }
 }
 
+pub(super) fn toggle_session_enabled(s: &mut UiState, asid: &str) {
+    let next_on = !is_session_mao_enabled(s, asid);
+    if next_on {
+        s.orchestration.enabled_sessions.insert(asid.to_owned());
+        set_session_mao_override(s, asid, true);
+    } else {
+        s.orchestration.enabled_sessions.remove(asid);
+        set_session_mao_override(s, asid, false);
+    }
+}
+
 pub(super) fn toggle_enabled(s: &mut UiState, slot: Slot) {
     match slot {
         Slot::Start => {
@@ -467,14 +478,7 @@ pub(super) fn toggle_enabled(s: &mut UiState, slot: Slot) {
             let Some(asid) = s.selected.clone() else {
                 return;
             };
-            let next_on = !is_session_mao_enabled(s, &asid);
-            if next_on {
-                s.orchestration.enabled_sessions.insert(asid.clone());
-                set_session_mao_override(s, &asid, true);
-            } else {
-                s.orchestration.enabled_sessions.remove(&asid);
-                set_session_mao_override(s, &asid, false);
-            }
+            toggle_session_enabled(s, &asid);
         }
     }
 }

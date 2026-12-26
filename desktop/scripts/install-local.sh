@@ -92,6 +92,22 @@ install -m 644 "$ROOT/desktop/assets/plugins/review-center/plugin.json" "$PLUGIN
 install -m 644 "$ROOT/desktop/assets/plugins/review-center/review.ts" "$PLUGIN_DIR/review.ts"
 install -m 644 "$ROOT/desktop/assets/plugins/review-center/README.md" "$PLUGIN_DIR/README.md"
 
+if [[ -d "$ROOT/desktop/plugins" ]]; then
+  for pkg_dir in "$ROOT"/desktop/plugins/*; do
+    [[ -d "$pkg_dir" && -f "$pkg_dir/package.json" ]] || continue
+    pkg_name="$(basename "$pkg_dir")"
+    [[ "$pkg_name" == "node_modules" ]] && continue
+    dest_pkg="$PREFIX/share/$APP_ID/bundled-plugins/$pkg_name"
+    rm -rf "$dest_pkg"
+    mkdir -p "$dest_pkg"
+    for item in "$pkg_dir"/*; do
+      item_base="$(basename "$item")"
+      [[ "$item_base" == "node_modules" ]] && continue
+      cp -R "$item" "$dest_pkg/"
+    done
+  done
+fi
+
 # The launcher runs the installed binary by its full path, so it works even
 # when $PREFIX/bin is not on the session's PATH.
 launch_bin="${MUQUN_DESKTOP_LAUNCH_PREFIX:-$PREFIX}/bin/$APP_ID"

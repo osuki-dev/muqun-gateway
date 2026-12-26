@@ -2101,22 +2101,37 @@ async fn do_send_agent_prompt(
         body.text.clone()
     };
     let text = if crate::mcp::inject::enabled(&state.config) && manager.agent().adds_mcp_servers() {
-        if body.computer_ids.is_empty() {
+        let ready = if body.computer_ids.is_empty() {
             let info = manager
                 .sessions()
                 .get_session(asid)
                 .await
                 .map_err(agent_error)?;
-            super::computer_context::prepare(
+            match super::computer_context::prepare(
                 state,
                 manager.agent().as_ref(),
                 asid,
                 info.directory.as_deref(),
             )
             .await
-            .map_err(super::computer_context::ComputerContextError::before_dispatch)?;
+            {
+                Ok(()) => true,
+                Err(err)
+                    if manager.agent().mcp_registration()
+                        == crate::agents::ports::agent::McpRegistration::RuntimeToken =>
+                {
+                    return Err(err.before_dispatch());
+                }
+                Err(_) => false,
+            }
+        } else {
+            true
+        };
+        if ready {
+            crate::mcp::inject::brief_session(manager.agent().as_ref(), asid, &text).await
+        } else {
+            text
         }
-        crate::mcp::inject::brief_session(manager.agent().as_ref(), asid, &text).await
     } else {
         text
     };
@@ -2332,9 +2347,9 @@ async fn do_handoff_agent_session(
     let comp_context = super::computer_context::context(state, &body.computer_ids)
         .await
         .map_err(super::computer_context::ComputerContextError::before_dispatch)?;
-    let discover_tools =
+    let mut discover_tools =
         crate::mcp::inject::enabled(&state.config) && target_manager.agent().adds_mcp_servers();
-    if comp_context.is_some() || discover_tools {
+    if comp_context.is_some() {
         super::computer_context::prepare(
             state,
             target_manager.agent().as_ref(),
@@ -2343,6 +2358,22 @@ async fn do_handoff_agent_session(
         )
         .await
         .map_err(super::computer_context::ComputerContextError::before_dispatch)?;
+    } else if discover_tools {
+        if let Err(err) = super::computer_context::prepare(
+            state,
+            target_manager.agent().as_ref(),
+            &target_info.asid.0,
+            target_info.directory.as_deref(),
+        )
+        .await
+        {
+            if target_manager.agent().mcp_registration()
+                == crate::agents::ports::agent::McpRegistration::RuntimeToken
+            {
+                return Err(err.before_dispatch());
+            }
+            discover_tools = false;
+        }
     }
 
     let wire_text = super::handoff::format_handoff_wire_prompt(
@@ -4377,6 +4408,25 @@ async fn do_prepare_agent_session(
         .agent_runtime
         .record_session_route(asid, manager.agent().kind())
         .await;
+    if let Ok(info) = manager.sessions().get_session(asid).await {
+        if let Some(dir) = info
+            .directory
+            .as_deref()
+            .filter(|d| std::path::Path::new(d).is_dir())
+        {
+            if let Some(tid) = state.tasks.latest_task_id_for_session(asid).await {
+                if let Ok(Some(task)) = state.tasks.task(&tid).await {
+                    if task
+                        .cwd
+                        .as_deref()
+                        .is_some_and(|tcwd| !std::path::Path::new(tcwd).is_dir())
+                    {
+                        sync_session_cwd_bindings(state, asid, dir).await;
+                    }
+                }
+            }
+        }
+    }
     Ok(Json(content_envelope(json!({"prepared":true}))))
 }
 
@@ -4800,6 +4850,32 @@ async fn refresh_agent_worktrees(
 /// exists -- including one in another project -- and refuses a missing one
 /// with a 400. Inventing a narrower rule here would refuse moves OpenCode
 /// itself allows, which is the gateway deciding policy it was not given.
+/// Keep any bound task and Shepherd orchestration run `cwd` synchronized when
+/// an existing session's working directory is moved or healed.
+pub(crate) async fn sync_session_cwd_bindings(state: &AppState, asid: &str, directory: &str) {
+    let asid_owned = asid.to_owned();
+    let dir_owned = directory.to_owned();
+    let now = crate::tasks::domain::now_ms() as i64;
+    let _ = state
+        .db
+        .call(move |c| {
+            c.execute(
+                "UPDATE tasks SET cwd = ?1, updated_ms = ?2 \
+                 WHERE json_extract(binding, '$.asid') = ?3 AND COALESCE(cwd, '') != ?1",
+                rusqlite::params![dir_owned, now, asid_owned],
+            )?;
+            c.execute(
+                "UPDATE orchestration_runs \
+                 SET request = json_set(request, '$.cwd', ?1) \
+                 WHERE json_extract(state_json, '$.coder_asid') = ?2 \
+                   AND COALESCE(json_extract(request, '$.cwd'), '') != ?1",
+                rusqlite::params![dir_owned, asid_owned],
+            )?;
+            Ok(())
+        })
+        .await;
+}
+
 async fn move_agent_session(
     State(state): State<AppState>,
     Path(asid): Path<String>,
@@ -4822,6 +4898,7 @@ async fn move_agent_session(
         .move_session(&asid, directory)
         .await
         .map_err(agent_error)?;
+    sync_session_cwd_bindings(&state, &asid, directory).await;
     let info = manager
         .sessions()
         .get_session(&asid)
@@ -5926,6 +6003,48 @@ mod tests {
         let sent = prompts.lock().unwrap();
         assert_eq!(sent.len(), 1);
         assert_eq!(crate::agents::ports::prompt_display_body(&sent[0]), "hello");
+    }
+
+    #[tokio::test]
+    async fn startup_mcp_agent_delivers_plain_prompt_when_session_has_no_mcp_tools() {
+        use crate::agents::ports::agent::McpRegistration;
+        use crate::test_support::FakeMcp;
+
+        let mut agent = FakeAgent::new("claude").with_sessions(&[("isolated-session", 1)]);
+        agent.mcp_registration = McpRegistration::Startup;
+        // Driver has Muqun MCP configured (`adds_mcp_servers() == true`),
+        // while this specific session is not connected (`connected: false`).
+        agent.mcp = Some(std::sync::Arc::new(std::sync::Mutex::new(FakeMcp {
+            connected: false,
+            ..Default::default()
+        })));
+        let prompts = agent.prompts.clone();
+        let state = state_with(vec![agent]).await;
+
+        // 1. Explicit `@computer` reference still fails closed before dispatch.
+        let with_computer = serde_json::from_value(json!({
+            "text": "Check @mini",
+            "computer_ids": [state.config.server_id]
+        }))
+        .unwrap();
+        let (status, Json(refusal)) =
+            do_send_agent_prompt(&state, "isolated-session", with_computer, &device_headers())
+                .await
+                .unwrap_err();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refusal["error"]["code"], "computer_tools_not_ready");
+        assert!(prompts.lock().unwrap().is_empty());
+
+        // 2. Plain chat without `@computer` references delivers cleanly instead of 503.
+        let plain = serde_json::from_value(json!({ "text": "Summarize progress" })).unwrap();
+        let Json(accepted) =
+            do_send_agent_prompt(&state, "isolated-session", plain, &device_headers())
+                .await
+                .unwrap();
+        assert_eq!(accepted["data"]["submitted"], true);
+        let sent = prompts.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0], "Summarize progress");
     }
 
     #[tokio::test]
@@ -9268,5 +9387,134 @@ mod tests {
             !listed_ids.contains(&ephem_id.as_str()),
             "ephemeral session must never appear in GET /api/agent-sessions: {listed_ids:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn direct_prompt_http_route_detaches_finished_bot_task_without_reopening() {
+        use crate::agents::domain::{AgentPart, TimelineItem, TimelineRole};
+        use crate::tasks::domain::{
+            PrincipalKind, Requested, TaskId, TaskOrigin, TaskPrincipal, TaskState,
+        };
+        use crate::tasks::service::{DelegateRequest, Outcome};
+        use tower::ServiceExt;
+
+        let state = state_with(vec![
+            FakeAgent::new("opencode").with_sessions(&[("lead-ses", 10), ("bot-ses", 20)])
+        ])
+        .await;
+
+        let owner = TaskPrincipal {
+            kind: PrincipalKind::Device,
+            id: "dev_owner".into(),
+        };
+        let lead_view = state
+            .tasks
+            .delegate_with(
+                &state,
+                Requested::mcp(owner.clone()),
+                DelegateRequest {
+                    goal: "Lead orchestration goal".into(),
+                    agent_id: Some("opencode".into()),
+                    ..Default::default()
+                },
+                Some("lead-ses"),
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let lead_id = TaskId(lead_view.task_id);
+        let mut child_req = Requested::mcp(owner);
+        child_req.parent = Some(lead_id);
+        child_req.origin = TaskOrigin::Agent;
+        let bot_view = state
+            .tasks
+            .delegate_with(
+                &state,
+                child_req,
+                DelegateRequest {
+                    goal: "Delegated sub-task".into(),
+                    agent_id: Some("opencode".into()),
+                    ..Default::default()
+                },
+                Some("bot-ses"),
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let bot_id = TaskId(bot_view.task_id);
+        state
+            .tasks
+            .complete(&bot_id, "Sub-task completed cleanly", Outcome::Done)
+            .await
+            .unwrap();
+        assert!(!state.tasks.is_session_detached("bot-ses"));
+
+        // Drive an actual HTTP `POST /api/agent-sessions/bot-ses/prompt` user chat request
+        // into the session holding the finished delegated sub-task.
+        let mut headers = device_headers();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        );
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/agent-sessions/bot-ses/prompt");
+        *request.headers_mut().unwrap() = headers;
+        let resp = mount(Router::new())
+            .with_state(state.clone())
+            .oneshot(
+                request
+                    .body(axum::body::Body::from(
+                        serde_json::to_vec(&json!({
+                            "text": "Can we inspect the local styles without touching the old task?"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            state.tasks.is_session_detached("bot-ses"),
+            "HTTP prompt route must detach finished callback-bound tasks on the session"
+        );
+
+        // Even after the new interactive turn settles with new user/assistant timeline items,
+        // the finished delegated sub-task stays Done with reopen_count == 0.
+        let follow_up_items = vec![TimelineItem {
+            id: "u-chat-1".into(),
+            message_id: "m-chat-1".into(),
+            role: TimelineRole::User,
+            part: AgentPart::Text {
+                text: "Can we inspect the local styles without touching the old task?".into(),
+            },
+            seq: 55,
+            updated_ms: crate::tasks::domain::now_ms() + 10_000,
+            ordinal: 55,
+            attachments: None,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        }];
+        let stored_bot = state.tasks.task(&bot_id).await.unwrap().unwrap();
+        assert_eq!(stored_bot.state, TaskState::Done);
+        assert_eq!(stored_bot.reopen_count, 0);
+        assert!(
+            !state
+                .tasks
+                .reopen_session(&state, &stored_bot, &follow_up_items)
+                .await,
+            "interactive HTTP prompt must never reopen the finished Bot task"
+        );
+        let after = state.tasks.task(&bot_id).await.unwrap().unwrap();
+        assert_eq!(after.state, TaskState::Done);
+        assert_eq!(after.reopen_count, 0);
     }
 }

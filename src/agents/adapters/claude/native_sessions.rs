@@ -303,6 +303,133 @@ fn cache() -> &'static SummaryCache {
     CACHE.get_or_init(Default::default)
 }
 
+fn move_transcript_in(
+    root: &Path,
+    session_id: &str,
+    new_directory: &str,
+) -> Result<(), AgentError> {
+    if !is_real_dir(root) {
+        return Ok(());
+    }
+    let file_name = format!("{session_id}.jsonl");
+    let mut found_file: Option<(PathBuf, PathBuf)> = None;
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.take(MAX_PROJECTS).flatten() {
+            let dir = entry.path();
+            if !is_real_dir(&dir) {
+                continue;
+            }
+            let candidate = dir.join(&file_name);
+            if std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_file()) {
+                found_file = Some((dir, candidate));
+                break;
+            }
+        }
+    }
+    let Some((src_dir, src_path)) = found_file else {
+        return Ok(());
+    };
+    let encoded = encode(new_directory);
+    let dest_dir = if encoded.len() <= MAX_ENCODED {
+        root.join(&encoded)
+    } else {
+        project_dirs(root, new_directory)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| root.join(&encoded[..MAX_ENCODED]))
+    };
+    std::fs::create_dir_all(&dest_dir).map_err(|err| {
+        AgentError::RequestFailed(format!(
+            "Could not prepare Claude project directory {}: {err}",
+            dest_dir.display()
+        ))
+    })?;
+    let dest_path = dest_dir.join(&file_name);
+    let tmp_path = dest_dir.join(format!(".{session_id}.jsonl.moving"));
+    {
+        use std::io::{BufRead, BufWriter, Write};
+        let reader = std::io::BufReader::new(std::fs::File::open(&src_path).map_err(|err| {
+            AgentError::RequestFailed(format!(
+                "Could not read Claude transcript {}: {err}",
+                src_path.display()
+            ))
+        })?);
+        let mut writer = BufWriter::new(std::fs::File::create(&tmp_path).map_err(|err| {
+            AgentError::RequestFailed(format!(
+                "Could not stage moved Claude transcript {}: {err}",
+                tmp_path.display()
+            ))
+        })?);
+        for line in reader.lines() {
+            let line = line.map_err(|err| {
+                AgentError::RequestFailed(format!("Could not read Claude transcript line: {err}"))
+            })?;
+            if line.contains("\"cwd\"") {
+                if let Ok(mut val) = serde_json::from_str::<Value>(&line) {
+                    if let Some(obj) = val.as_object_mut() {
+                        if obj.get("cwd").is_some_and(Value::is_string) {
+                            obj.insert("cwd".into(), Value::String(new_directory.to_owned()));
+                            if let Ok(rewritten) = serde_json::to_string(&val) {
+                                writeln!(writer, "{rewritten}").map_err(|err| {
+                                    AgentError::RequestFailed(format!(
+                                        "Could not write moved Claude transcript: {err}"
+                                    ))
+                                })?;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            writeln!(writer, "{line}").map_err(|err| {
+                AgentError::RequestFailed(format!("Could not write moved Claude transcript: {err}"))
+            })?;
+        }
+        writer.flush().map_err(|err| {
+            AgentError::RequestFailed(format!("Could not flush moved Claude transcript: {err}"))
+        })?;
+    }
+    std::fs::rename(&tmp_path, &dest_path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp_path);
+        AgentError::RequestFailed(format!(
+            "Could not finalize moved Claude transcript {}: {err}",
+            dest_path.display()
+        ))
+    })?;
+    if src_dir != dest_dir {
+        let src_companion = src_dir.join(session_id);
+        let dest_companion = dest_dir.join(session_id);
+        if is_real_dir(&src_companion) && !dest_companion.exists() {
+            let _ = std::fs::rename(&src_companion, &dest_companion);
+        }
+        if src_path != dest_path {
+            let _ = std::fs::remove_file(&src_path);
+        }
+    }
+    if let Ok(mut guard) = cache().lock() {
+        guard.remove(&src_path);
+        guard.remove(&dest_path);
+    }
+    Ok(())
+}
+
+pub(super) async fn move_transcript(
+    session_id: String,
+    new_directory: String,
+) -> Result<(), AgentError> {
+    if !valid_session_id(&session_id) {
+        return Ok(());
+    }
+    tokio::task::spawn_blocking(move || {
+        let Some(root) = projects_root() else {
+            return Ok(());
+        };
+        move_transcript_in(&root, &session_id, &new_directory)
+    })
+    .await
+    .map_err(|_| AgentError::NotAvailable("Claude transcript move cancelled".into()))?
+}
+
 pub(super) async fn list(
     directory: Option<String>,
     owned: HashSet<String>,
@@ -539,7 +666,9 @@ impl Fields {
         let mut fields = Self::default();
         for line in lines {
             // Request blobs and other bulky metadata are skipped unparsed.
-            if metadata_type(line).is_some_and(|kind| !TITLE_TYPES.contains(&kind)) {
+            if metadata_type(line).is_some_and(|kind| {
+                !TITLE_TYPES.contains(&kind) && !matches!(kind, "user" | "assistant")
+            }) {
                 continue;
             }
             let Ok(record) = serde_json::from_slice::<Record>(line) else {
@@ -868,5 +997,78 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[cfg_attr(windows, ignore = "not yet ported to Windows; see docs/windows.md")]
+    #[test]
+    fn move_transcript_rewrites_cwd_relocates_companion_and_preserves_source_on_failure() {
+        let root = Scratch(
+            std::env::temp_dir().join(format!("muqun-claude-move-{}", uuid::Uuid::new_v4())),
+        );
+        let old_cwd = "/synthetic/osuki-console-app";
+        let new_cwd = "/synthetic/osuki-merchant";
+        let fail_cwd = "/synthetic/osuki-blocked";
+        let src_bucket = root.0.join(encode(old_cwd));
+        std::fs::create_dir_all(&src_bucket).unwrap();
+        let id = "2e501cb3-bc21-445d-a010-516ad6b3b483";
+        let src_path = src_bucket.join(format!("{id}.jsonl"));
+        let companion = src_bucket.join(id).join("subagents");
+        std::fs::create_dir_all(&companion).unwrap();
+        std::fs::write(companion.join("sub-1.jsonl"), "{\"sub\":true}\n").unwrap();
+
+        let original = format!(
+            "{}\n{}\n{}\n",
+            json!({"type":"user","cwd":old_cwd,"message":{"role":"user","content":"Start merchant"}}),
+            json!({"type":"ai-title","aiTitle":"Merchant session","sessionId":id}),
+            json!({"type":"assistant","cwd":old_cwd,"message":{"role":"assistant","content":"Ready"}}),
+        );
+        std::fs::write(&src_path, &original).unwrap();
+
+        // 1. If finalizing the destination fails (directory planted at dest_path),
+        //    the source transcript and companion directory remain intact.
+        let blocked_dest = root.0.join(encode(fail_cwd)).join(format!("{id}.jsonl"));
+        std::fs::create_dir_all(&blocked_dest).unwrap();
+        assert!(move_transcript_in(&root.0, id, fail_cwd).is_err());
+        assert_eq!(std::fs::read_to_string(&src_path).unwrap(), original);
+        assert!(src_bucket.join(id).is_dir());
+
+        // 2. Cross-directory move rewrites every `cwd`, relocates the transcript and
+        //    companion directory, and removes the old file only after success.
+        move_transcript_in(&root.0, id, new_cwd).unwrap();
+        assert!(!src_path.exists());
+        assert!(!src_bucket.join(id).exists());
+
+        let dest_bucket = root.0.join(encode(new_cwd));
+        let dest_path = dest_bucket.join(format!("{id}.jsonl"));
+        assert!(dest_path.is_file());
+        assert!(dest_bucket
+            .join(id)
+            .join("subagents")
+            .join("sub-1.jsonl")
+            .is_file());
+
+        let moved_lines: Vec<Value> = std::fs::read_to_string(&dest_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(moved_lines.len(), 3);
+        assert_eq!(moved_lines[0]["cwd"], new_cwd);
+        assert!(moved_lines[1].get("cwd").is_none());
+        assert_eq!(moved_lines[1]["aiTitle"], "Merchant session");
+        assert_eq!(moved_lines[2]["cwd"], new_cwd);
+
+        let stop = CancellationToken::new();
+        let rows = list_in(&root.0, Some(new_cwd), &HashSet::new(), &stop).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["sessionId"], id);
+        assert_eq!(rows[0]["cwd"], new_cwd);
+
+        // 3. Same-directory move updates in place without deleting the destination file.
+        move_transcript_in(&root.0, id, new_cwd).unwrap();
+        assert!(dest_path.is_file());
+        let rows_after_same = list_in(&root.0, Some(new_cwd), &HashSet::new(), &stop).unwrap();
+        assert_eq!(rows_after_same.len(), 1);
+        assert_eq!(rows_after_same[0]["cwd"], new_cwd);
     }
 }

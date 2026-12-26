@@ -4200,6 +4200,18 @@ fn grid(
             grid
         };
     };
+    let in_float = tile_idx.is_some_and(|i| {
+        s.tiles.get(i).is_some_and(|t| {
+            t.dock_key.is_none()
+                && (t.popped || s.tile_layout_mode() == crate::config::TileLayoutMode::Floating)
+        })
+    });
+    let look = s.look();
+    let legibility_key = if in_float {
+        None
+    } else {
+        Some(look.legibility_memo_key())
+    };
     for (y, row) in frame.grid.iter().enumerate() {
         let row = row.clone();
         let key = format!("terminal-row{sfx}-{y}");
@@ -4210,9 +4222,11 @@ fn grid(
             bg.r.to_bits(),
             bg.g.to_bits(),
             bg.b.to_bits(),
+            legibility_key,
         );
+        let row_look = (!in_float).then(|| (look, k.clone()));
         grid = grid.child(memo(key.clone(), version, move || {
-            draw_row(&key, &row, y, m, bg)
+            draw_row(&key, &row, y, m, bg, row_look.as_ref())
         }));
     }
 
@@ -4398,7 +4412,14 @@ pub(crate) fn cursor_glyph(frame: &Frame, col: u16, row: u16, bg: Color) -> El {
     super::terminal_branch::glyph(&ch, bg).unwrap_or_else(|| text(ch).font(style()).color(bg))
 }
 
-fn draw_row(key: &str, row: &Row, y: usize, m: Metrics, default_bg: Color) -> El {
+fn draw_row(
+    key: &str,
+    row: &Row,
+    y: usize,
+    m: Metrics,
+    default_bg: Color,
+    legibility: Option<&(crate::theme::look::Look, Kit)>,
+) -> El {
     let mut out = el()
         .key(key.to_string())
         .absolute(0.0, y as f32 * m.ch)
@@ -4414,11 +4435,11 @@ fn draw_row(key: &str, row: &Row, y: usize, m: Metrics, default_bg: Color) -> El
     }
     for run in &row.runs {
         let x = f32::from(run.col) * m.cw;
-        let cell_bg = row
+        let explicit_bg = row
             .bgs
             .iter()
-            .find(|b| run.col >= b.col && run.col < b.col + b.len)
-            .map_or(default_bg, |b| color(b.color));
+            .find(|b| run.col >= b.col && run.col < b.col + b.len);
+        let cell_bg = explicit_bg.map_or(default_bg, |b| color(b.color));
         let mut fg = color(run.fg);
         if run.attrs.faint {
             fg = ensure_contrast(fg.mix(cell_bg, 0.35), cell_bg, 3.2);
@@ -4434,7 +4455,13 @@ fn draw_row(key: &str, row: &Row, y: usize, m: Metrics, default_bg: Color) -> El
         }
         let glyph = super::terminal_branch::glyph(&run.text, fg)
             .map(|graphic| graphic.size(f32::from(run.cells) * m.cw, m.ch))
-            .unwrap_or_else(|| text(run.text.clone()).font(font).color(fg));
+            .unwrap_or_else(|| {
+                let t = text(run.text.clone()).font(font).color(fg);
+                match (explicit_bg, legibility) {
+                    (None, Some((look, kit))) => look.legible_text(kit, t),
+                    _ => t,
+                }
+            });
         out = out.child(glyph.absolute(x, 0.0));
         let w = f32::from(run.cells) * m.cw;
         if run.attrs.underline {

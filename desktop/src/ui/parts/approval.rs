@@ -173,7 +173,6 @@ pub fn permission_card(s: &UiState, k: &Kit, request: &PermissionRequest) -> El 
         .py(12.0)
         .radius(k.radius.lg)
         .clip_rounded(k.radius.lg)
-        .border(1.0, k.c.border_weak)
         // Waiting on the owner: the surface a faint step toward its tone;
         // the tinted mark and the heading carry the rest.
         .fill(if pending {

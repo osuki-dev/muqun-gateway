@@ -622,6 +622,15 @@ pub struct TimelineSearch {
 }
 
 /// Main-thread UI state owned by Rune.
+/// Unsent composer draft text, pills, staged attachments, and local image
+/// previews stashed while browsing Up/Down prompt history.
+#[derive(Clone)]
+pub struct PromptDraftStash {
+    pub draft: TextEdit,
+    pub staged: Vec<StagedFile>,
+    pub previews: Vec<(u64, PathBuf)>,
+}
+
 pub struct UiState {
     pub session_open_errors: HashMap<String, String>,
     computer_generations: HashMap<String, u64>,
@@ -769,10 +778,13 @@ pub struct UiState {
     /// read, and how far that read got: rows that streamed in newer than it
     /// survive it (`on_snapshot_on`).
     pub adoption_reads: HashMap<String, AdoptionRead>,
-    /// Staged Codex `(computer, asid) -> ModelRef` overrides awaiting the next
-    /// `turn/start` acceptance, so background metadata/runtime updates do not
-    /// snap the composer pill back to the previous turn's model.
+    /// Staged `(computer, asid) -> ModelRef` overrides awaiting Gateway
+    /// confirmation, so background metadata/runtime updates do not snap the
+    /// composer pill back to the previous model while a switch is in flight.
     pub staged_session_models: HashMap<(String, String), ModelRef>,
+    /// Model switches deferred because a legacy Gateway refused switching on a
+    /// busy ACP turn; automatically re-dispatched as soon as the turn finishes.
+    pub deferred_model_switches: HashMap<(String, String), ModelRef>,
     /// Optimistically deleted `(computer, asid)` entries held for a short grace
     /// window so in-flight list polls do not flash a deleted row back into the
     /// sidebar before `hub.delete` finishes; cleared on error so failed deletes
@@ -907,10 +919,15 @@ pub struct UiState {
     pub splash: Option<splash::Splash>,
     /// Previous session id before last switch (for Ctrl+Tab switching).
     pub last_selected: Option<String>,
-    /// Prompt history for up/down recall in the composer.
+    /// Legacy global prompt history list (kept for config migration/compatibility).
     pub prompt_history: Vec<String>,
-    pub prompt_history_cursor: Option<usize>,
-    pub prompt_history_draft_stash: Option<String>,
+    /// Per-session prompt history entries (text + attached images/files), keyed by `asid` or `"__start__"`.
+    pub session_prompt_history:
+        std::collections::BTreeMap<String, Vec<crate::config::PromptHistoryEntry>>,
+    /// Per-session Up/Down history recall cursor.
+    pub prompt_history_cursors: HashMap<String, usize>,
+    /// Per-session stashed unsent draft (text, pills, staged attachments, and local previews) while browsing history.
+    pub prompt_history_stashes: HashMap<String, PromptDraftStash>,
     /// Whether the composer prompt history picker popup is open.
     pub composer_history_open: bool,
     pub composer_queue_expanded: bool,
@@ -989,6 +1006,8 @@ pub struct UiState {
     pub tile_grid: [f32; 2],
     /// Active tile split gap path being dragged.
     pub tile_drag: Option<Vec<bool>>,
+    /// Active drag of a plugin tab out of the right Dock toward the tile grid.
+    pub dock_plugin_drag: Option<tiles::DockPluginDrag>,
     /// The saved split was put back once sessions were listed.
     tiles_restored: bool,
     /// Registered desktop plugins.
@@ -1018,6 +1037,7 @@ pub struct UiState {
     /// Canonical SHA-256 digest of the last `config.json` applied by a `"config.sync"` plugin
     /// (suppresses re-emitting `onConfigChanged` echo loops for that write).
     pub last_plugin_synced_digest: Option<String>,
+    mcp_capabilities_boot_synced: bool,
     /// Agents whose session list has arrived (split restore waits for them).
     listed_agents: HashSet<String>,
 }
@@ -1052,6 +1072,7 @@ impl UiState {
         );
         let start_agent = cfg.general.last_agent.clone().unwrap_or_default();
         let prompt_history = cfg.ui.prompt_history.clone();
+        let session_prompt_history = cfg.ui.session_prompt_history.clone();
         let start_cwd_text = if !matches!(cfg.current_computer.as_str(), "" | "self" | "local") {
             "~".to_owned()
         } else if !start_agent.is_empty() {
@@ -1153,6 +1174,7 @@ impl UiState {
             echo_tokens: HashSet::new(),
             adoption_reads: HashMap::new(),
             staged_session_models: HashMap::new(),
+            deferred_model_switches: HashMap::new(),
             pending_deletes: HashMap::new(),
             diff_stat: DiffStat::default(),
             diff: None,
@@ -1251,8 +1273,9 @@ impl UiState {
             splash: None,
             last_selected: None,
             prompt_history,
-            prompt_history_cursor: None,
-            prompt_history_draft_stash: None,
+            session_prompt_history,
+            prompt_history_cursors: HashMap::new(),
+            prompt_history_stashes: HashMap::new(),
             composer_history_open: false,
             composer_queue_expanded: false,
             composer_queue_page: None,
@@ -1292,6 +1315,7 @@ impl UiState {
             pending_start: None,
             tile_grid: [0.0; 2],
             tile_drag: None,
+            dock_plugin_drag: None,
             listed_agents: HashSet::new(),
             tiles_restored: false,
             plugins: crate::plugin::PluginRegistry::default_registry(),
@@ -1310,6 +1334,7 @@ impl UiState {
             runtime_installing: HashSet::new(),
             fence_source_open: HashSet::new(),
             last_plugin_synced_digest: None,
+            mcp_capabilities_boot_synced: false,
             user_config_path,
             user_config_broken,
             cfg,
@@ -1372,6 +1397,13 @@ impl UiState {
         if std::mem::take(&mut self.restart_on_frame) {
             tx.quit();
             return true;
+        }
+        if !self.mcp_capabilities_boot_synced {
+            self.mcp_capabilities_boot_synced = true;
+            crate::plugin::mcp_capability::schedule_reconcile(
+                &self.plugins,
+                &self.cfg.plugins_disabled,
+            );
         }
         let mut plugins = false;
         for plugin in self.plugins.all() {
@@ -1447,6 +1479,10 @@ impl UiState {
                 self.menu = None;
                 self.close_plugin_windows(plugin);
             }
+            crate::plugin::mcp_capability::schedule_reconcile(
+                &self.plugins,
+                &self.cfg.plugins_disabled,
+            );
         }
         keymap::sync_active_keymap(&self.cfg.keymap);
         if matches!(edit, ConfigEdit::FlatToolCalls(_)) {
@@ -1553,6 +1589,10 @@ impl UiState {
                         }
                     }
                 }
+                crate::plugin::mcp_capability::schedule_reconcile(
+                    &self.plugins,
+                    &self.cfg.plugins_disabled,
+                );
             }
             let new_theme = self.cfg.appearance.theme_id.clone();
             if old_theme != new_theme || old_scheme != self.cfg.appearance.scheme {
@@ -1743,6 +1783,33 @@ impl UiState {
                         .and_then(serde_json::Value::as_bool)
                         == Some(true)
                 })
+            })
+    }
+
+    /// Moving a session's working directory requires explicit `sessionMove`
+    /// advertisement from the owning computer's discovered agent catalog.
+    pub(super) fn can_move_session(&self, computer: &str, asid: &str) -> bool {
+        let Some(session) = self
+            .session_on_computer(computer, asid)
+            .or_else(|| self.session_by_id(asid))
+        else {
+            return false;
+        };
+        if session.runtime.as_ref().is_some_and(|runtime| {
+            runtime.interaction != muqun_gateway::agents::RuntimeInteraction::Native
+        }) {
+            return false;
+        }
+        self.agents_for_computer(computer)
+            .iter()
+            .find(|agent| agent.id == session.agent_id || agent.kind == session.agent_id)
+            .is_some_and(|agent| {
+                agent
+                    .features
+                    .extra
+                    .get("sessionMove")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
             })
     }
 
@@ -2170,6 +2237,29 @@ impl UiState {
                 asid: AgentSessionId(asid.to_owned()),
             });
         }
+    }
+
+    pub(crate) fn flush_deferred_model_switch(
+        &mut self,
+        computer: &str,
+        asid: &str,
+        status: AgentSessionStatus,
+    ) {
+        if matches!(status, AgentSessionStatus::Busy | AgentSessionStatus::Retry) {
+            return;
+        }
+        let key = (computer.to_owned(), asid.to_owned());
+        let Some(model) = self.deferred_model_switches.remove(&key) else {
+            return;
+        };
+        self.staged_session_models.insert(key, model.clone());
+        self.sync_session_computer(computer, asid);
+        self.send(Command::Compose(
+            crate::model::compose::ComposeCommand::SwitchModel {
+                asid: AgentSessionId(asid.to_owned()),
+                model,
+            },
+        ));
     }
 
     pub(crate) fn send_open_tile(&self, computer: Option<&str>, asid: &str) {
@@ -2839,6 +2929,7 @@ impl UiState {
             self.open_pairing(computer);
             return;
         }
+        self.orchestration.pinned_session = Some(asid.to_string());
         if self.in_split() {
             self.session_open_errors.remove(asid);
             if !self.has_open_session_on_other_computer(asid, &computer) {
@@ -3009,78 +3100,482 @@ impl UiState {
         }
     }
 
-    /// Record a non-empty submitted prompt into history.
-    pub fn record_prompt_history(&mut self, text: &str) {
+    /// Active session/start scope key for per-conversation prompt history.
+    pub fn prompt_history_scope_for(&self, slot: Slot) -> String {
+        match slot {
+            Slot::Start => "__start__".to_owned(),
+            Slot::Session => self
+                .selected
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "__default__".to_owned()),
+        }
+    }
+
+    pub fn active_prompt_history_scope(&self) -> String {
+        let slot = if self.mode == Mode::Session {
+            Slot::Session
+        } else {
+            Slot::Start
+        };
+        self.prompt_history_scope_for(slot)
+    }
+
+    pub fn active_prompt_history_cursor(&self, slot: Slot) -> Option<usize> {
+        let scope = self.prompt_history_scope_for(slot);
+        self.prompt_history_cursors.get(&scope).copied()
+    }
+
+    /// Effective per-session prompt history entries (oldest first): merges any
+    /// user messages from that session's loaded timeline (with their images)
+    /// ahead of locally recorded composer submissions so existing conversations
+    /// immediately recall their own history without cross-session leakage.
+    pub fn prompt_history_entries_for(&self, slot: Slot) -> Vec<crate::config::PromptHistoryEntry> {
+        use crate::config::{PromptHistoryAttachment, PromptHistoryEntry};
+        let scope = self.prompt_history_scope_for(slot);
+        let recorded = self
+            .session_prompt_history
+            .get(&scope)
+            .cloned()
+            .unwrap_or_default();
+        if slot == Slot::Start {
+            return recorded;
+        }
+        let Some(tl) = self.timelines.get(&scope) else {
+            return recorded;
+        };
+        let mut from_timeline: Vec<PromptHistoryEntry> = Vec::new();
+        for item in &tl.items {
+            if item.role != muqun_gateway::agents::TimelineRole::User {
+                continue;
+            }
+            let muqun_gateway::agents::AgentPart::Text { text: raw } = &item.part else {
+                continue;
+            };
+            if muqun_gateway::agents::ports::agent::task_notice_body(raw).is_some()
+                || parts::message::parse_orchestration_notice(raw).is_some()
+            {
+                continue;
+            }
+            let clean = muqun_gateway::agents::ports::agent::without_gateway_prompt_wrappers(raw)
+                .trim()
+                .to_owned();
+            let img_paths = parts::images::item_image_paths(self, &scope, item);
+            if clean.is_empty() && img_paths.is_empty() {
+                continue;
+            }
+            let mut attachments = Vec::new();
+            for (idx, p) in img_paths.iter().enumerate() {
+                let path_str = p.to_string_lossy().into_owned();
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "image.png".into());
+                let size = std::fs::metadata(p).map(|m| m.len() as usize).unwrap_or(0);
+                let marker = format!("[Image #{}]", idx + 1);
+                let inline_index = clean.contains(&marker).then_some(idx + 1);
+                let preview_path = p.is_file().then(|| path_str.clone());
+                attachments.push(PromptHistoryAttachment {
+                    path: path_str,
+                    name,
+                    size,
+                    image: true,
+                    inline_index,
+                    preview_path,
+                });
+            }
+            let candidate = PromptHistoryEntry {
+                text: clean,
+                attachments,
+            };
+            if from_timeline.last() != Some(&candidate) {
+                from_timeline.push(candidate);
+            }
+        }
+        if recorded.is_empty() {
+            const MAX_HISTORY: usize = 50;
+            if from_timeline.len() > MAX_HISTORY {
+                from_timeline.drain(0..from_timeline.len() - MAX_HISTORY);
+            }
+            return from_timeline;
+        }
+        // Append recorded entries that aren't already identical at the tail of timeline history.
+        for entry in recorded {
+            let already_recent = from_timeline.iter().rev().take(4).any(|existing| {
+                existing.text == entry.text && existing.attachments.len() == entry.attachments.len()
+            });
+            if already_recent {
+                // Prefer `recorded` attachment metadata (carries exact local preview/staged info).
+                if let Some(pos) = from_timeline
+                    .iter()
+                    .rposition(|existing| existing.text == entry.text)
+                {
+                    from_timeline[pos] = entry;
+                }
+            } else {
+                from_timeline.push(entry);
+            }
+        }
+        const MAX_HISTORY: usize = 50;
+        if from_timeline.len() > MAX_HISTORY {
+            from_timeline.drain(0..from_timeline.len() - MAX_HISTORY);
+        }
+        from_timeline
+    }
+
+    /// Build a [`crate::config::PromptHistoryEntry`] from a draft editor and its staged files.
+    pub fn build_prompt_history_entry(
+        &self,
+        draft: &TextEdit,
+        staged: &[crate::model::compose::StagedFile],
+    ) -> Option<crate::config::PromptHistoryEntry> {
+        use crate::config::{PromptHistoryAttachment, PromptHistoryEntry};
+        let t = draft.text.trim().to_owned();
+        if t.is_empty() && staged.is_empty() {
+            return None;
+        }
+        let pill_tokens: Vec<u64> = draft
+            .pills()
+            .filter_map(|(_, id)| id.strip_prefix("image:")?.parse::<u64>().ok())
+            .collect();
+        let unpilled_images = staged
+            .iter()
+            .filter(|f| f.image && f.draft_token.is_none())
+            .count();
+        let mut attachments = Vec::with_capacity(staged.len());
+        for file in staged {
+            let inline_index = file.draft_token.and_then(|tok| {
+                pill_tokens
+                    .iter()
+                    .position(|&p| p == tok)
+                    .map(|pos| unpilled_images + pos + 1)
+            });
+            let preview_path = file
+                .draft_token
+                .and_then(|tok| self.pending_image_previews.get(&tok))
+                .filter(|p| p.is_file())
+                .map(|p| p.to_string_lossy().into_owned())
+                .or_else(|| {
+                    std::path::Path::new(&file.path)
+                        .is_file()
+                        .then(|| file.path.clone())
+                });
+            attachments.push(PromptHistoryAttachment {
+                path: file.path.clone(),
+                name: file.name.clone(),
+                size: file.size,
+                image: file.image,
+                inline_index,
+                preview_path,
+            });
+        }
+        Some(PromptHistoryEntry {
+            text: t,
+            attachments,
+        })
+    }
+
+    /// Record a submitted prompt (with any attached images/files) into `scope`'s history.
+    pub fn record_prompt_history_for_scope(
+        &mut self,
+        scope: &str,
+        entry: crate::config::PromptHistoryEntry,
+    ) {
         const MAX_PROMPT_HISTORY: usize = 50;
+        if scope.trim().is_empty() || (entry.text.trim().is_empty() && entry.attachments.is_empty())
+        {
+            return;
+        }
+        let list = self
+            .session_prompt_history
+            .entry(scope.to_owned())
+            .or_default();
+        if list.last() != Some(&entry) {
+            list.push(entry);
+            if list.len() > MAX_PROMPT_HISTORY {
+                let drop_count = list.len() - MAX_PROMPT_HISTORY;
+                list.drain(0..drop_count);
+            }
+            let snapshot = list.clone();
+            self.edit(ConfigEdit::SessionPromptHistory {
+                scope: scope.to_owned(),
+                entries: snapshot,
+            });
+        }
+        self.prompt_history_cursors.remove(scope);
+        self.prompt_history_stashes.remove(scope);
+    }
+
+    /// Record a plain-text prompt into the active session's history.
+    pub fn record_prompt_history(&mut self, text: &str) {
         let t = text.trim();
         if t.is_empty() {
             return;
         }
-        if self.prompt_history.last().map(|s| s.as_str()) != Some(t) {
-            self.prompt_history.push(t.to_string());
-            if self.prompt_history.len() > MAX_PROMPT_HISTORY {
-                let drop_count = self.prompt_history.len() - MAX_PROMPT_HISTORY;
-                self.prompt_history.drain(0..drop_count);
-            }
-            self.edit(ConfigEdit::PromptHistory(self.prompt_history.clone()));
-        }
-        self.prompt_history_cursor = None;
-        self.prompt_history_draft_stash = None;
+        let scope = self.active_prompt_history_scope();
+        self.record_prompt_history_for_scope(
+            &scope,
+            crate::config::PromptHistoryEntry::text_only(t),
+        );
     }
 
-    /// Navigate backward in prompt history (Up arrow).
-    pub fn prompt_history_prev(&mut self) -> bool {
-        if self.prompt_history.is_empty() {
+    /// Record the current composer draft + staged attachments for `slot` into `target_scope`.
+    pub fn record_slot_prompt_history(&mut self, slot: Slot, target_scope: Option<&str>) {
+        let (draft_clone, staged_clone) = match slot {
+            Slot::Session => (self.draft.clone(), self.staged.clone()),
+            Slot::Start => (self.start_draft.clone(), self.start_staged.clone()),
+        };
+        let Some(entry) = self.build_prompt_history_entry(&draft_clone, &staged_clone) else {
+            return;
+        };
+        let scope = target_scope
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.prompt_history_scope_for(slot));
+        self.record_prompt_history_for_scope(&scope, entry.clone());
+        if slot == Slot::Start && scope != "__start__" {
+            self.record_prompt_history_for_scope("__start__", entry);
+        }
+    }
+
+    /// Apply a recalled [`crate::config::PromptHistoryEntry`] into `slot`,
+    /// restoring inline `[Image #N]` pills, staged attachments, and image previews.
+    pub fn apply_prompt_history_entry(
+        &mut self,
+        slot: Slot,
+        entry: &crate::config::PromptHistoryEntry,
+    ) {
+        let mut edit = TextEdit::new(entry.text.clone());
+        let mut staged = Vec::with_capacity(entry.attachments.len());
+        let mut pill_replacements: Vec<(usize, usize, u64, String)> = Vec::new();
+
+        for att in &entry.attachments {
+            if att.image {
+                if let Some(idx) = att.inline_index {
+                    let label = format!("[Image #{idx}]");
+                    // Locate matching `[Image #N]` in `edit.text` not already claimed.
+                    let mut search_from = 0usize;
+                    let mut matched_range = None;
+                    while let Some(rel) = edit.text[search_from..].find(&label) {
+                        let start = search_from + rel;
+                        let end = start + label.len();
+                        let overlaps = pill_replacements
+                            .iter()
+                            .any(|&(s, e, _, _)| start < e && s < end);
+                        if !overlaps {
+                            matched_range = Some((start, end));
+                            break;
+                        }
+                        search_from = end;
+                    }
+                    if let Some((start, end)) = matched_range {
+                        let tok = self.next_token;
+                        self.next_token += 1;
+                        if let Some(preview) = att
+                            .preview_path
+                            .as_deref()
+                            .map(std::path::PathBuf::from)
+                            .filter(|p| p.is_file())
+                            .or_else(|| {
+                                let p = std::path::PathBuf::from(&att.path);
+                                p.is_file().then_some(p)
+                            })
+                        {
+                            self.pending_image_previews.insert(tok, preview);
+                        }
+                        pill_replacements.push((start, end, tok, label));
+                        staged.push(crate::model::compose::StagedFile {
+                            draft_token: Some(tok),
+                            path: att.path.clone(),
+                            name: att.name.clone(),
+                            size: att.size,
+                            image: true,
+                        });
+                        continue;
+                    }
+                }
+            }
+            staged.push(crate::model::compose::StagedFile {
+                draft_token: None,
+                path: att.path.clone(),
+                name: att.name.clone(),
+                size: att.size,
+                image: att.image,
+            });
+        }
+
+        pill_replacements.sort_by_key(|&(start, _, _, _)| start);
+        for (start, end, tok, label) in pill_replacements.into_iter().rev() {
+            edit.replace_with_pill(start..end, format!("image:{tok}"), &label);
+        }
+        let end_caret = edit.text.len();
+        edit.set_caret(end_caret);
+
+        match slot {
+            Slot::Session => {
+                edit.focused = self.draft.focused;
+                self.draft = edit;
+                self.staged = staged;
+            }
+            Slot::Start => {
+                edit.focused = self.start_draft.focused;
+                self.start_draft = edit;
+                self.start_staged = staged;
+            }
+        }
+        composer::ensure_mention_pills(self, slot);
+        composer::sync_composer_images(self, slot, None);
+        let snap = match slot {
+            Slot::Session => &self.draft,
+            Slot::Start => &self.start_draft,
+        };
+        self.draft_snap = snap.text.clone();
+        self.draft_snap_caret = snap.range().1;
+    }
+
+    fn stash_current_draft_for_history(&mut self, slot: Slot, scope: &str) {
+        let (draft, staged) = match slot {
+            Slot::Session => (self.draft.clone(), self.staged.clone()),
+            Slot::Start => (self.start_draft.clone(), self.start_staged.clone()),
+        };
+        let previews: Vec<(u64, PathBuf)> = staged
+            .iter()
+            .filter_map(|f| {
+                let tok = f.draft_token?;
+                let path = self.pending_image_previews.get(&tok)?.clone();
+                Some((tok, path))
+            })
+            .collect();
+        self.prompt_history_stashes.insert(
+            scope.to_owned(),
+            PromptDraftStash {
+                draft,
+                staged,
+                previews,
+            },
+        );
+    }
+
+    fn restore_stashed_draft_from_history(&mut self, slot: Slot, stash: PromptDraftStash) {
+        for (tok, path) in stash.previews {
+            self.pending_image_previews.insert(tok, path);
+        }
+        let mut draft = stash.draft;
+        let len = draft.text.len();
+        draft.set_caret(len);
+        match slot {
+            Slot::Session => {
+                draft.focused = self.draft.focused;
+                self.draft = draft;
+                self.staged = stash.staged;
+            }
+            Slot::Start => {
+                draft.focused = self.start_draft.focused;
+                self.start_draft = draft;
+                self.start_staged = stash.staged;
+            }
+        }
+        let snap = match slot {
+            Slot::Session => &self.draft,
+            Slot::Start => &self.start_draft,
+        };
+        self.draft_snap = snap.text.clone();
+        self.draft_snap_caret = snap.range().1;
+    }
+
+    /// Navigate backward in prompt history (Up arrow) for `slot`.
+    pub fn prompt_history_prev_for(&mut self, slot: Slot) -> bool {
+        let entries = self.prompt_history_entries_for(slot);
+        if entries.is_empty() {
             return false;
         }
-        let current_cursor = self.prompt_history_cursor;
+        let scope = self.prompt_history_scope_for(slot);
+        let current_cursor = self.prompt_history_cursors.get(&scope).copied();
         let new_cursor = match current_cursor {
             None => {
-                self.prompt_history_draft_stash = Some(self.draft.text.clone());
-                self.prompt_history.len() - 1
+                self.stash_current_draft_for_history(slot, &scope);
+                entries.len() - 1
             }
             Some(0) => 0,
-            Some(idx) => idx - 1,
+            Some(idx) => idx.min(entries.len() - 1).saturating_sub(1),
         };
-        self.prompt_history_cursor = Some(new_cursor);
-        let text = self.prompt_history[new_cursor].clone();
-        let len = text.len();
-        self.draft.text = text;
-        self.draft.set_caret(len);
+        self.prompt_history_cursors.insert(scope, new_cursor);
+        let entry = entries[new_cursor].clone();
+        self.apply_prompt_history_entry(slot, &entry);
         true
     }
 
-    /// Navigate forward in prompt history (Down arrow).
-    pub fn prompt_history_next(&mut self) -> bool {
-        let Some(idx) = self.prompt_history_cursor else {
+    /// Navigate backward in prompt history (Up arrow) for the active session slot.
+    pub fn prompt_history_prev(&mut self) -> bool {
+        let slot = if self.mode == Mode::Session {
+            Slot::Session
+        } else {
+            Slot::Start
+        };
+        self.prompt_history_prev_for(slot)
+    }
+
+    /// Navigate forward in prompt history (Down arrow) for `slot`.
+    pub fn prompt_history_next_for(&mut self, slot: Slot) -> bool {
+        let entries = self.prompt_history_entries_for(slot);
+        let scope = self.prompt_history_scope_for(slot);
+        let Some(idx) = self.prompt_history_cursors.get(&scope).copied() else {
             return false;
         };
-        if idx + 1 < self.prompt_history.len() {
+        if idx + 1 < entries.len() {
             let new_cursor = idx + 1;
-            self.prompt_history_cursor = Some(new_cursor);
-            let text = self.prompt_history[new_cursor].clone();
-            let len = text.len();
-            self.draft.text = text;
-            self.draft.set_caret(len);
+            self.prompt_history_cursors.insert(scope, new_cursor);
+            let entry = entries[new_cursor].clone();
+            self.apply_prompt_history_entry(slot, &entry);
             true
         } else {
-            self.prompt_history_cursor = None;
-            let text = self.prompt_history_draft_stash.take().unwrap_or_default();
-            let len = text.len();
-            self.draft.text = text;
-            self.draft.set_caret(len);
+            self.prompt_history_cursors.remove(&scope);
+            if let Some(stash) = self.prompt_history_stashes.remove(&scope) {
+                self.restore_stashed_draft_from_history(slot, stash);
+            } else {
+                self.apply_prompt_history_entry(
+                    slot,
+                    &crate::config::PromptHistoryEntry::text_only(""),
+                );
+            }
             true
         }
     }
 
-    /// Reset prompt history cursor when user types or submits, restoring draft if stashed.
-    pub fn reset_prompt_history_cursor(&mut self) {
-        if let Some(stash) = self.prompt_history_draft_stash.take() {
-            let len = stash.len();
-            self.draft.text = stash;
-            self.draft.set_caret(len);
+    /// Navigate forward in prompt history (Down arrow) for the active session slot.
+    pub fn prompt_history_next(&mut self) -> bool {
+        let slot = if self.mode == Mode::Session {
+            Slot::Session
+        } else {
+            Slot::Start
+        };
+        self.prompt_history_next_for(slot)
+    }
+
+    /// Commit an active prompt history recall when the user edits the recalled
+    /// draft (keeps the recalled text and attached images instead of reverting).
+    pub fn commit_prompt_history_recall(&mut self, slot: Slot) {
+        let scope = self.prompt_history_scope_for(slot);
+        self.prompt_history_cursors.remove(&scope);
+        self.prompt_history_stashes.remove(&scope);
+    }
+
+    /// Cancel prompt history navigation (Escape), restoring the stashed unsent draft and attachments.
+    pub fn reset_prompt_history_cursor_for(&mut self, slot: Slot) {
+        let scope = self.prompt_history_scope_for(slot);
+        self.prompt_history_cursors.remove(&scope);
+        if let Some(stash) = self.prompt_history_stashes.remove(&scope) {
+            self.restore_stashed_draft_from_history(slot, stash);
         }
-        self.prompt_history_cursor = None;
+    }
+
+    /// Cancel prompt history navigation (Escape) on the active composer slot.
+    pub fn reset_prompt_history_cursor(&mut self) {
+        let slot = if self.mode == Mode::Session {
+            Slot::Session
+        } else {
+            Slot::Start
+        };
+        self.reset_prompt_history_cursor_for(slot);
     }
 
     /// Quote a block of text into the active composer draft.
@@ -4958,10 +5453,32 @@ impl UiState {
         }
     }
 
+    /// Pin the Shepherd window to tile `i`'s session on explicit click/open.
+    pub fn pin_tile_session(&mut self, i: usize) {
+        if let Some(TileContent::Session(asid)) = self.tiles.get(i).map(|tile| &tile.content) {
+            self.orchestration.pinned_session = Some(asid.clone());
+        }
+    }
+
+    /// Focus tile `i` from pointer hover so hover-paste works without switching
+    /// the session pinned in the Shepherd orchestration window.
+    pub fn focus_tile_from_hover(&mut self, i: usize) {
+        let keep = self
+            .orchestration
+            .pinned_session
+            .clone()
+            .or_else(|| self.selected.clone());
+        self.focus_tile(i);
+        if keep.is_some() {
+            self.orchestration.pinned_session = keep;
+        }
+    }
+
     /// Give tile `i` the keyboard: its session or window becomes active,
     /// and the old focused tile keeps its state in its slot.
     pub fn focus_tile(&mut self, i: usize) {
         fx::trigger_kinetic_wake();
+        self.pin_tile_session(i);
         self.dock_focused = self
             .tiles
             .get(i)
@@ -5311,11 +5828,31 @@ impl UiState {
 
     /// Default cascaded floating window rect for tile `i` within `stage`.
     pub fn default_floating_rect(i: usize, stage: [f32; 2]) -> [f32; 4] {
+        Self::default_floating_rect_for_tile(None, i, stage)
+    }
+
+    /// Default floating window rect tailored to `tile` (e.g. compact portrait size for `simfarm`).
+    pub fn default_floating_rect_for_tile(
+        tile: Option<&Tile>,
+        i: usize,
+        stage: [f32; 2],
+    ) -> [f32; 4] {
         let sw = if stage[0] > 100.0 { stage[0] } else { 1120.0 };
         let sh = if stage[1] > 100.0 { stage[1] } else { 760.0 };
+        let step = (i % 6) as f32 * 32.0;
+        let is_portrait_simulator = matches!(
+            tile.map(|t| &t.content),
+            Some(TileContent::Custom { kind, .. }) if kind == "simfarm"
+        );
+        if is_portrait_simulator {
+            let w = 436.0_f32.min((sw - 48.0).max(340.0));
+            let h = (sh * 0.84).clamp(420.0, 820.0_f32.min((sh - 40.0).max(420.0)));
+            let x = (sw - w - 28.0 - step).max(16.0);
+            let y = (24.0 + step).min((sh - h - 16.0).max(16.0));
+            return [x, y, w, h];
+        }
         let w = (sw * 0.56).clamp(420.0, (sw - 48.0).max(420.0));
         let h = (sh * 0.68).clamp(320.0, (sh - 48.0).max(320.0));
-        let step = (i % 6) as f32 * 32.0;
         let x = (36.0 + step).min((sw - w - 16.0).max(16.0));
         let y = (28.0 + step).min((sh - h - 16.0).max(16.0));
         [x, y, w, h]
@@ -5333,7 +5870,8 @@ impl UiState {
             let grid = self.tile_grid;
             for (i, t) in self.tiles.iter_mut().enumerate() {
                 if t.floating_rect.is_none() {
-                    t.floating_rect = Some(Self::default_floating_rect(i, grid));
+                    let rect = Self::default_floating_rect_for_tile(Some(t), i, grid);
+                    t.floating_rect = Some(rect);
                 }
             }
         }
@@ -5462,7 +6000,8 @@ impl UiState {
         }
         self.tiles[i].popped = next;
         if next && self.tiles[i].floating_rect.is_none() {
-            self.tiles[i].floating_rect = Some(Self::default_floating_rect(i, grid));
+            let rect = Self::default_floating_rect_for_tile(self.tiles.get(i), i, grid);
+            self.tiles[i].floating_rect = Some(rect);
         }
         self.focus_tile(i);
     }
@@ -7063,12 +7602,15 @@ impl UiState {
             }
             let model_key = (computer.clone(), info.asid.0.clone());
             if let Some(staged) = self.staged_session_models.get(&model_key).cloned() {
-                if info.model.as_ref() == Some(&staged) {
+                if info.model.as_ref() == Some(&staged)
+                    && !self.deferred_model_switches.contains_key(&model_key)
+                {
                     self.staged_session_models.remove(&model_key);
                 } else {
                     info.model = Some(staged);
                 }
             }
+            self.flush_deferred_model_switch(&computer, &info.asid.0, info.status);
             self.remember_session_lineage_on(&computer, &info);
             if !self.has_open_session_on_other_computer(&info.asid.0, &computer) {
                 self.session_computers
@@ -7156,6 +7698,26 @@ impl UiState {
                         list.push(echo);
                     }
                 }
+            }
+            if let Some(pending_history) = self.session_prompt_history.remove(&pending_asid) {
+                let target_list = self
+                    .session_prompt_history
+                    .entry(asid.to_owned())
+                    .or_default();
+                for entry in pending_history {
+                    if target_list.last() != Some(&entry) {
+                        target_list.push(entry);
+                    }
+                }
+                let snapshot = target_list.clone();
+                self.edit(ConfigEdit::SessionPromptHistory {
+                    scope: asid.to_owned(),
+                    entries: snapshot,
+                });
+                self.edit(ConfigEdit::SessionPromptHistory {
+                    scope: pending_asid.clone(),
+                    entries: Vec::new(),
+                });
             }
             if self.selected.as_deref() == Some(pending_asid.as_str()) {
                 self.selected = Some(asid.to_owned());
@@ -7397,12 +7959,20 @@ impl UiState {
                 }
                 if started_new_turn {
                     let key = (computer.clone(), asid.0.clone());
-                    self.staged_session_models.remove(&key);
+                    if !self.deferred_model_switches.contains_key(&key) {
+                        self.staged_session_models.remove(&key);
+                    }
                 }
+                self.flush_deferred_model_switch(&computer, &asid.0, status);
                 orchestration::on_session_status(self, &asid.0, status);
                 if let Some(err) = error {
-                    if computer == self.current_computer()
-                        || self.session_open_on_computer(&computer, &asid.0)
+                    // Only surface a global toast when the user's currently
+                    // focused session permanently fails; background Bot sessions
+                    // and transient `Retry` upstream hiccups render inline on
+                    // their own session card without interrupting other chats.
+                    if status == AgentSessionStatus::Failed
+                        && self.selected.as_deref() == Some(asid.0.as_str())
+                        && computer == self.active_session_computer()
                     {
                         let message = crate::model::inbox::clean_error_message(&err.message);
                         self.error_at = Some(std::time::Instant::now());
@@ -7917,6 +8487,10 @@ impl UiState {
             }
             UiAction::LocalGatewayStatus(status) => self.receive_gateway_setup(status),
             UiAction::LocalGatewayReady => {
+                crate::plugin::mcp_capability::schedule_reconcile(
+                    &self.plugins,
+                    &self.cfg.plugins_disabled,
+                );
                 // Never displace a remote computer, open session, terminal or
                 // pending/unfinished work when background setup completes.
                 if self.can_connect_new_local_gateway() {
@@ -8026,6 +8600,10 @@ impl UiState {
                 Some(updated.join(", ")),
             );
         }
+        crate::plugin::mcp_capability::schedule_reconcile(
+            &self.plugins,
+            &self.cfg.plugins_disabled,
+        );
     }
 
     fn on_composer(&mut self, update: ComposerUpdate) {
@@ -8055,9 +8633,22 @@ impl UiState {
                     }
                 }
             }
+            ComposerUpdate::ModelSwitchDeferred { asid, model } => {
+                let key = (computer.clone(), asid.0.clone());
+                self.staged_session_models
+                    .insert(key.clone(), model.clone());
+                self.deferred_model_switches.insert(key, model);
+                if let Some(status) = self
+                    .session_on_computer(&computer, &asid.0)
+                    .map(|s| s.status)
+                {
+                    self.flush_deferred_model_switch(&computer, &asid.0, status);
+                }
+            }
             ComposerUpdate::ModelSwitchFailed(asid) => {
                 let key = (computer, asid.0);
                 self.staged_session_models.remove(&key);
+                self.deferred_model_switches.remove(&key);
             }
             ComposerUpdate::Catalog {
                 request,
@@ -8674,7 +9265,9 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     };
     let mut k =
         crate::theme::apply::palette(scheme).map_or_else(|| Kit::neutral(dark), |p| p.kit());
+    let look = s.look();
     crate::theme::look::tune_kit(&mut k, &s.cfg.appearance);
+    crate::theme::look::tune_kit_for_look(&mut k, &s.cfg.appearance, &look);
     let [ring, _, _] = crate::theme::look::highlight_colors_for(&k, dark);
     cx.focus_ring(2.0, 1.5, ring.alpha(0.65));
     if s.cfg.appearance.reduced_motion {
@@ -8693,7 +9286,8 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         );
         return rune_kit::root(background, layer);
     }
-    let body = shell::view(s, cx, &k, &mut layer);
+    let mut body = shell::view(s, cx, &k, &mut layer);
+    look.stylize_tree(&k, &mut body);
     viewer::image_overlay(s, &k, cx.env().scale, &mut layer);
     if let Some(selection) = s.row_menu.as_ref().and_then(|m| m.selection.as_ref()) {
         cx.mark_texts(
@@ -8907,6 +9501,22 @@ mod tests {
             .extra
             .insert("sessionFork".into(), serde_json::json!(false));
         assert!(!s.can_fork_from_message(&asid));
+
+        s.agents[index].features.extra.remove("sessionMove");
+        assert!(
+            !s.can_move_session("local", &asid),
+            "missing sessionMove fails closed"
+        );
+        s.agents[index]
+            .features
+            .extra
+            .insert("sessionMove".into(), serde_json::json!(true));
+        assert!(s.can_move_session("local", &asid));
+        s.agents[index]
+            .features
+            .extra
+            .insert("sessionMove".into(), serde_json::json!(false));
+        assert!(!s.can_move_session("local", &asid));
     }
 
     #[test]

@@ -426,6 +426,7 @@ impl ExternalPlugin {
             .unwrap_or(&self.manifest.name);
         let toggle_id = toggle_key.clone();
         let copy_code = code.to_owned();
+        let look = cx.s.look();
         let mut header = row()
             .key(format!("fence-hdr-{block_key}"))
             .w_full()
@@ -433,7 +434,7 @@ impl ExternalPlugin {
             .py(7.0)
             .gap(8.0)
             .center_y()
-            .fill(k.c.layer_02.alpha(if k.dark { 0.48 } else { 0.62 }))
+            .fill(look.tint(k.c.layer_02, if k.dark { 0.48 } else { 0.62 }))
             .child(self.render_icon(cx.s, 14.0, k.c.icon_accent))
             .child(
                 text(title_label)
@@ -637,10 +638,13 @@ impl ExternalPlugin {
             .w_full()
             .radius(k.radius.md)
             .clip_corners([k.radius.md; 4])
-            .fill(k.c.layer_01.alpha(if k.dark { 0.62 } else { 0.85 }))
-            .border(1.0, k.c.border_weak)
+            .fill(look.tint(k.c.layer_01, if k.dark { 0.62 } else { 0.85 }))
             .child(header)
-            .child(el().w_full().h(1.0).fill(k.c.border_weak.alpha(0.6)))
+            .child(
+                el().w_full()
+                    .h(1.0)
+                    .fill(k.c.border_weak.alpha(k.c.border_weak.a * 0.45)),
+            )
             .child(body);
 
         Some(if cx.s.has_multiple_visible_tiles() {

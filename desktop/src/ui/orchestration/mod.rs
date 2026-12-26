@@ -512,6 +512,9 @@ const SETTINGS_KEYS: [&str; 3] = ["enabled", "shepherd_pool", "agent_pool"];
 pub struct View {
     pub runs: Vec<MaoRun>,
     pub selected_run: Option<String>,
+    /// Session explicitly clicked/opened by the user in split tiles so the
+    /// Shepherd window stays pinned to it rather than jumping on pointer hover.
+    pub pinned_session: Option<String>,
     pub filter: Filter,
     pub pool_add_agent: Option<String>,
     pub pool_editor: Option<run_settings::Editor>,
@@ -640,6 +643,7 @@ impl Default for View {
         Self {
             runs,
             selected_run,
+            pinned_session: None,
             filter: Filter::default(),
             pool_add_agent: None,
             pool_editor: None,

@@ -38,6 +38,8 @@ pub(crate) const REMOTE_NAMED_COMMANDS_CAPABILITY: &str = "remote_named_commands
 ///
 /// A feature whose availability depends on the terminal on the other side does
 /// not belong in this list -- see [`HERDR_CORE_CAPABILITIES`].
+pub const SESSION_MOVE_CAPABILITY: &str = "agent_session_move_v1";
+
 pub(crate) const API_CAPABILITIES: &[&str] = &[
     crate::orchestration::CAPABILITY,
     crate::orchestration::POOL_CAPABILITY,
@@ -58,7 +60,10 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     "agent_orchestration_review_tasks_v1",
     "agent_session_drafts_v1",
     "agent_session_draft_attachments_v1",
+    SESSION_MOVE_CAPABILITY,
+    crate::mcp::files::PEER_PREVIEW_CAPABILITY,
     "task_send_v1",
+    "task_timeline_v1",
     "agent_catalog",
     // `visibility`/`picker` on discovery agents and
     // `PUT /api/agents/{kind}/visibility`.
@@ -88,6 +93,7 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     "native_agent_push",
     "agent_mcp",
     crate::mcp::files::CAPABILITY,
+    crate::mcp::sessions::CAPABILITY,
     crate::mcp::hub::CAPABILITY,
     crate::mcp::hub::OAUTH_CAPABILITY,
     crate::mcp::transfer::TRANSFER_CAPABILITY,
@@ -239,6 +245,9 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     "fleet_peers",
     // Owner-configured additional roots for peer command working directories.
     "peer_command_roots_v1",
+    // Loopback-confined Simfarm daemon management and binary WebSocket relay
+    // (`/api/simfarm/{port}/{status,devices,start,stop,ws}`).
+    crate::fleet::simfarm::CAPABILITY,
     // `GET /api/pty/ws`: interactive remote PTY WebSocket for paired
     // Desktop/App devices (Unix `openpty` and Windows ConPTY).
     #[cfg(any(unix, windows))]

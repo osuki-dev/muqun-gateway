@@ -536,6 +536,21 @@ fn can_mention_files(s: &UiState, slot: Slot) -> bool {
     })
 }
 
+fn agent_supports_scoped_computer_tools(
+    a: &muqun_gateway::platform::discovery::AgentDiscoveryInfo,
+) -> bool {
+    matches!(
+        a.status,
+        muqun_gateway::platform::discovery::AgentAvailability::Connected
+            | muqun_gateway::platform::discovery::AgentAvailability::Reachable
+    ) && a
+        .features
+        .extra
+        .get("scopedSessionCredentials")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
 fn can_mention_computers(s: &UiState, slot: Slot) -> bool {
     match slot {
         Slot::Start => agent_descriptor(s, slot).is_none_or(|a| {
@@ -544,6 +559,7 @@ fn can_mention_computers(s: &UiState, slot: Slot) -> bool {
                 .get("computerTools")
                 .and_then(serde_json::Value::as_bool)
                 == Some(true)
+                || agent_supports_scoped_computer_tools(a)
         }),
         Slot::Session => agent_descriptor(s, slot).is_none_or(|a| {
             a.features
@@ -551,7 +567,34 @@ fn can_mention_computers(s: &UiState, slot: Slot) -> bool {
                 .get("computerTools")
                 .and_then(serde_json::Value::as_bool)
                 != Some(false)
+                || agent_supports_scoped_computer_tools(a)
         }),
+    }
+}
+
+/// Filter `computer_ids` for direct `/prompt` submission when talking to an
+/// older Gateway that still reports `computerTools: false` while withholding a
+/// shared runtime token on a `scopedSessionCredentials: true` provider.
+pub(super) fn prompt_wire_computer_ids(
+    s: &UiState,
+    slot: Slot,
+    computer_ids: Vec<String>,
+) -> Vec<String> {
+    if computer_ids.is_empty() {
+        return computer_ids;
+    }
+    let withheld_legacy = agent_descriptor(s, slot).is_some_and(|a| {
+        a.features
+            .extra
+            .get("computerTools")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
+            && agent_supports_scoped_computer_tools(a)
+    });
+    if withheld_legacy {
+        Vec::new()
+    } else {
+        computer_ids
     }
 }
 
@@ -846,7 +889,7 @@ fn send_session(s: &mut UiState, queue: bool) {
     } else {
         Vec::new()
     };
-    s.record_prompt_history(&text);
+    s.record_slot_prompt_history(Slot::Session, Some(&asid));
     super::fx::trigger_send_burst();
     let session_agent = s
         .session_by_id(&asid)
@@ -894,6 +937,7 @@ fn send_session(s: &mut UiState, queue: bool) {
         // Keep the recoverable shared draft until this submission is accepted.
         // Subsequent edits, including deliberate deletion, persist normally.
     }
+    let computer_ids = prompt_wire_computer_ids(s, Slot::Session, computer_ids);
     if let Some((target, handoff_text)) = handoff {
         s.send(Command::Compose(ComposeCommand::Handoff {
             token,
@@ -978,44 +1022,23 @@ pub enum MentionTab {
     Files,
 }
 
-/// Usable agents offered for `@agent` handoff in an open session, excluding
-/// hidden, unauthenticated, or quota-exhausted agents, ranked with the user's
-/// most-used other agents first.
+/// Configured and enabled agents offered for `@agent` handoff, including
+/// agents whose quota is currently at `0%` (their quota indicator is shown
+/// inline so the user can see why or switch models), excluding only uninstalled,
+/// disabled, or explicitly picker-hidden agents.
 fn mention_agents(
     s: &UiState,
     current_agent: &str,
 ) -> Vec<muqun_gateway::platform::discovery::AgentDiscoveryInfo> {
-    let settings = s.agent_settings.loaded.as_ref();
     let mut usable: Vec<_> = super::agents::by_standing(&s.agents)
         .into_iter()
         .filter(|(a, st)| {
-            if *st != super::agents::Standing::Usable || s.is_agent_hidden_in_picker(a) {
-                return false;
-            }
-            if let Some(loaded) = settings {
-                if let Some(entry) = loaded
-                    .agents
-                    .iter()
-                    .find(|e| e.id == a.id || e.kind == a.kind)
-                {
-                    if entry.sign_in_failed {
-                        return false;
-                    }
-                }
-            }
-            if let Some(Some(limits)) = s.account_limits.get(&a.id) {
-                if limits.get("status").and_then(serde_json::Value::as_str) == Some("unavailable")
-                    && limits.get("reason").and_then(serde_json::Value::as_str)
-                        == Some("not_authenticated")
-                    && !matches!(a.id.as_str(), "opencode" | "pi")
-                {
-                    return false;
-                }
-            }
-            if super::orchestration::agent_limits_exhausted(s, &a.id, None).is_some() {
-                return false;
-            }
-            true
+            a.enabled
+                && !matches!(
+                    *st,
+                    super::agents::Standing::Disabled | super::agents::Standing::NotInstalled
+                )
+                && !s.is_agent_hidden_in_picker(a)
         })
         .map(|(a, _)| a)
         .collect();
@@ -1023,6 +1046,7 @@ fn mention_agents(
     usable.sort_by_key(|a| {
         (
             usize::from(a.id.eq_ignore_ascii_case(current_agent)),
+            usize::from(super::agents::Standing::of(a) != super::agents::Standing::Usable),
             std::cmp::Reverse(used(&a.id)),
         )
     });
@@ -1374,7 +1398,7 @@ fn mention_tokens(s: &UiState, slot: Slot) -> Vec<crate::model::composer_mention
 /// Computer tokens that end right at the active caret without trailing whitespace
 /// stay plain text so typing a longer prefix (e.g. `@mac` on the way to `@mac-mini`)
 /// is never locked into a pill prematurely.
-fn ensure_mention_pills(s: &mut UiState, slot: Slot) {
+pub(super) fn ensure_mention_pills(s: &mut UiState, slot: Slot) {
     use crate::model::composer_mentions::{mention_ranges, MentionKind};
     let tokens = mention_tokens(s, slot);
     let draft = draft_of(s, slot);
@@ -1426,7 +1450,7 @@ pub(super) fn on_draft_change(s: &mut UiState, slot: Slot) {
         s.shared_draft_edited();
     }
     s.pending_staged_send = None;
-    s.reset_prompt_history_cursor();
+    s.commit_prompt_history_recall(slot);
     use crate::model::composer_mentions::{delete_mention_atomically, mention_ranges};
 
     let prev = s.draft_snap.clone();
@@ -3118,15 +3142,19 @@ fn agent_quota_indicator(s: &UiState, k: &Kit, agent_id: &str) -> Option<El> {
                 );
             }
             if let Some(balance) = credits.get("balance").and_then(serde_json::Value::as_str) {
+                let formatted = match balance.trim().parse::<f64>() {
+                    Ok(v) if v.is_finite() => format!("{v:.2}"),
+                    _ => balance.trim().to_string(),
+                };
                 let unit = credits
                     .get("unit")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
                 let label = match unit {
-                    "CNY" => format!("¥{balance}"),
-                    "USD" => format!("${balance}"),
-                    "" => balance.to_string(),
-                    other => format!("{balance} {other}"),
+                    "CNY" => format!("¥{formatted}"),
+                    "USD" => format!("${formatted}"),
+                    "" => formatted,
+                    other => format!("{formatted} {other}"),
                 };
                 return Some(
                     text(label)
@@ -3813,7 +3841,8 @@ pub(super) fn history_popup(s: &UiState, k: &Kit, layer: &mut Vec<El>, slot: Slo
     let close_history = |s: &mut UiState| s.composer_history_open = false;
     layer.push(rune_kit::scrim("prompt-history-scrim", close_history));
 
-    let count = s.prompt_history.len();
+    let entries = s.prompt_history_entries_for(slot);
+    let count = entries.len();
     let count_text = if count == 1 {
         format!("{count} {}", tr_ref(language, "item"))
     } else {
@@ -3858,7 +3887,7 @@ pub(super) fn history_popup(s: &UiState, k: &Kit, layer: &mut Vec<El>, slot: Slo
         .px(4.0)
         .py(4.0);
 
-    if s.prompt_history.is_empty() {
+    if entries.is_empty() {
         row_els = row_els.child(
             col().w_full().center().py(18.0).child(
                 text(tr_ref(language, "No prompt history yet"))
@@ -3867,16 +3896,27 @@ pub(super) fn history_popup(s: &UiState, k: &Kit, layer: &mut Vec<El>, slot: Slo
             ),
         );
     } else {
-        for (i, prompt) in s.prompt_history.iter().rev().enumerate() {
-            let p_click = prompt.clone();
+        for (i, entry) in entries.iter().rev().enumerate() {
+            let entry_click = entry.clone();
+            let prompt = entry.text.as_str();
             let first_line = prompt.lines().next().unwrap_or(prompt);
-            let display_text = if first_line.chars().count() > 70 {
+            let base_text = if first_line.is_empty() && !entry.attachments.is_empty() {
+                format!("[{} image(s)]", entry.attachments.len())
+            } else if first_line.chars().count() > 70 {
                 let s: String = first_line.chars().take(67).collect();
                 format!("{s}…")
             } else if prompt.lines().count() > 1 {
                 format!("{first_line}…")
             } else {
                 first_line.to_string()
+            };
+            let display_text = if !first_line.is_empty()
+                && !entry.attachments.is_empty()
+                && !first_line.contains("[Image #")
+            {
+                format!("{base_text} ({} files)", entry.attachments.len())
+            } else {
+                base_text
             };
 
             let item = row()
@@ -3890,23 +3930,13 @@ pub(super) fn history_popup(s: &UiState, k: &Kit, layer: &mut Vec<El>, slot: Slo
                 .cursor(Cursor::Pointer)
                 .hover(k.c.hover)
                 .on_press(move |s: &mut UiState| {
+                    s.apply_prompt_history_entry(slot, &entry_click);
                     match slot {
-                        Slot::Session => {
-                            s.draft.text = p_click.clone();
-                            let len = s.draft.text.len();
-                            s.draft.set_caret(len);
-                            s.draft.focused = true;
-                        }
-                        Slot::Start => {
-                            s.start_draft.text = p_click.clone();
-                            let len = s.start_draft.text.len();
-                            s.start_draft.set_caret(len);
-                            s.start_draft.focused = true;
-                        }
+                        Slot::Session => s.draft.focused = true,
+                        Slot::Start => s.start_draft.focused = true,
                     }
                     s.composer_history_open = false;
-                    s.prompt_history_cursor = None;
-                    s.prompt_history_draft_stash = None;
+                    s.commit_prompt_history_recall(slot);
                 })
                 .child(
                     rune::icon(&super::parts::glyphs::TIME, 12.0)
@@ -3924,7 +3954,7 @@ pub(super) fn history_popup(s: &UiState, k: &Kit, layer: &mut Vec<El>, slot: Slo
         }
     }
 
-    let item_count = s.prompt_history.len().max(1);
+    let item_count = entries.len().max(1);
     let viewport = col()
         .key("prompt-history-viewport")
         .role("listbox")
@@ -4033,15 +4063,12 @@ fn apply_session_model(s: &mut UiState, asid: String, model: ModelRef) {
     let comp = s
         .computer_of_session(&asid)
         .unwrap_or_else(|| s.current_computer().to_string());
-    let mut is_codex = false;
     if let Some(info) = s.session_mut_by_id(&asid) {
-        is_codex = info.agent_id == "codex";
         info.model = Some(model.clone());
     }
-    if is_codex {
-        s.staged_session_models
-            .insert((comp.clone(), asid.clone()), model.clone());
-    }
+    let key = (comp.clone(), asid.clone());
+    s.deferred_model_switches.remove(&key);
+    s.staged_session_models.insert(key, model.clone());
     s.sync_session_computer(&comp, &asid);
     s.send(Command::Compose(ComposeCommand::SwitchModel {
         asid: AgentSessionId(asid),
@@ -4625,6 +4652,23 @@ pub fn editor_sized(
                 return true;
             }
             if slot == Slot::Start {
+                if ev.key == rune::Key::Up
+                    && !ev.mods.cmd
+                    && !ev.mods.alt
+                    && ((s.start_draft.text.is_empty() && s.start_staged.is_empty())
+                        || s.active_prompt_history_cursor(Slot::Start).is_some())
+                    && s.prompt_history_prev_for(Slot::Start)
+                {
+                    return true;
+                }
+                if ev.key == rune::Key::Down
+                    && !ev.mods.cmd
+                    && !ev.mods.alt
+                    && s.active_prompt_history_cursor(Slot::Start).is_some()
+                    && s.prompt_history_next_for(Slot::Start)
+                {
+                    return true;
+                }
                 if ev.key == rune::Key::Escape
                     && !(ev.mods.ctrl
                         || ev.mods.alt
@@ -4634,6 +4678,10 @@ pub fn editor_sized(
                 {
                     if s.composer_history_open {
                         s.composer_history_open = false;
+                        return true;
+                    }
+                    if s.active_prompt_history_cursor(Slot::Start).is_some() {
+                        s.reset_prompt_history_cursor_for(Slot::Start);
                         return true;
                     }
                     let leaving_page =
@@ -4657,21 +4705,24 @@ pub fn editor_sized(
             if ev.key == rune::Key::Up
                 && !ev.mods.cmd
                 && !ev.mods.alt
-                && (s.draft.text.is_empty() || s.prompt_history_cursor.is_some())
-                && s.prompt_history_prev()
+                && ((s.draft.text.is_empty() && s.staged.is_empty())
+                    || s.active_prompt_history_cursor(Slot::Session).is_some())
+                && s.prompt_history_prev_for(Slot::Session)
             {
                 return true;
             }
             if ev.key == rune::Key::Down
                 && !ev.mods.cmd
                 && !ev.mods.alt
-                && s.prompt_history_cursor.is_some()
-                && s.prompt_history_next()
+                && s.active_prompt_history_cursor(Slot::Session).is_some()
+                && s.prompt_history_next_for(Slot::Session)
             {
                 return true;
             }
-            if ev.key == rune::Key::Escape && s.prompt_history_cursor.is_some() {
-                s.reset_prompt_history_cursor();
+            if ev.key == rune::Key::Escape
+                && s.active_prompt_history_cursor(Slot::Session).is_some()
+            {
+                s.reset_prompt_history_cursor_for(Slot::Session);
                 return true;
             }
             if ev.key == rune::Key::Escape && s.error.is_some() {
@@ -5669,6 +5720,8 @@ mod tests {
     fn prompt_history_recall_and_escape_restore() {
         let (tx, _rx) = crate::ui::commands::channel();
         let mut s = UiState::new(tx);
+        s.mode = crate::ui::Mode::Session;
+        s.selected = Some("ses-a".into());
         s.record_prompt_history("echo hello");
         s.record_prompt_history("git status");
 
@@ -5679,7 +5732,9 @@ mod tests {
         assert!(s.prompt_history_prev());
         assert_eq!(s.draft.text, "git status");
         assert_eq!(
-            s.prompt_history_draft_stash.as_deref(),
+            s.prompt_history_stashes
+                .get("ses-a")
+                .map(|st| st.draft.text.as_str()),
             Some("my unfinished prompt")
         );
 
@@ -5694,8 +5749,58 @@ mod tests {
         // Escape restores stashed "my unfinished prompt"
         s.reset_prompt_history_cursor();
         assert_eq!(s.draft.text, "my unfinished prompt");
-        assert!(s.prompt_history_cursor.is_none());
-        assert!(s.prompt_history_draft_stash.is_none());
+        assert!(s.active_prompt_history_cursor(Slot::Session).is_none());
+        assert!(!s.prompt_history_stashes.contains_key("ses-a"));
+    }
+
+    #[test]
+    fn prompt_history_is_isolated_per_session_and_restores_image_pills_and_attachments() {
+        let (tx, _rx) = crate::ui::commands::channel();
+        let mut s = UiState::new(tx);
+        s.mode = crate::ui::Mode::Session;
+        s.selected = Some("ses-img".into());
+
+        // Stage an inline pilled image in Session "ses-img"
+        let tok = 500;
+        s.next_token = 501;
+        s.staged.push(crate::model::compose::StagedFile {
+            draft_token: Some(tok),
+            path: "/uploads/shot1.png".into(),
+            name: "shot1.png".into(),
+            size: 1024,
+            image: true,
+        });
+        insert_image_pill(&mut s.draft, tok);
+        s.draft.insert("check layout bug");
+        s.record_slot_prompt_history(Slot::Session, Some("ses-img"));
+
+        // Clear draft as submit does
+        s.draft = fresh("");
+        s.staged.clear();
+
+        // Switch to another session "ses-other": Up must NOT recall "ses-img"'s history!
+        s.selected = Some("ses-other".into());
+        assert!(!s.prompt_history_prev());
+        assert_eq!(s.draft.text, "");
+        assert!(s.staged.is_empty());
+
+        // Switch back to "ses-img": Up recalls BOTH text, inline `[Image #1]` pill, AND staged image!
+        s.selected = Some("ses-img".into());
+        assert!(s.prompt_history_prev());
+        assert_eq!(s.draft.text, "[Image #1] check layout bug");
+        assert_eq!(s.staged.len(), 1);
+        assert_eq!(s.staged[0].path, "/uploads/shot1.png");
+        assert!(s.staged[0].image);
+        let recalled_tok = s.staged[0].draft_token.expect("restored inline pill token");
+        let pills: Vec<String> = s.draft.pills().map(|(_, id)| id.to_owned()).collect();
+        assert_eq!(pills, vec![format!("image:{recalled_tok}")]);
+
+        // Typing into the recalled prompt keeps the recalled text and image rather than reverting!
+        s.draft.set_caret(s.draft.text.len());
+        s.draft.insert(" now");
+        on_draft_change(&mut s, Slot::Session);
+        assert_eq!(s.draft.text, "[Image #1] check layout bug now");
+        assert_eq!(s.staged.len(), 1);
     }
 
     #[test]
@@ -6104,6 +6209,84 @@ mod tests {
         assert_eq!(s.draft.text, "check @revoked");
 
         // Reachable linked peer resolves into `computer_ids`.
+        s.draft = fresh("check @mini");
+        submit_session(&mut s);
+        let cmd = std::iter::from_fn(|| rx.try_recv().ok())
+            .find(|c| matches!(c, Command::Compose(ComposeCommand::Submit { .. })))
+            .expect("submit command");
+        assert!(matches!(
+            cmd,
+            Command::Compose(ComposeCommand::Submit {
+                ref computer_ids,
+                ..
+            }) if computer_ids == &vec!["srv-mini".to_string()]
+        ));
+    }
+
+    #[test]
+    fn scoped_credential_agents_keep_computer_mentions_when_shared_runtime_withheld() {
+        let (tx, mut rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.selected = Some("ses-claude".into());
+        s.mode = crate::ui::Mode::Session;
+        s.sessions.push(
+            serde_json::from_value(serde_json::json!({
+                "asid": "ses-claude",
+                "agent_id": "claude",
+                "title": "Shepherd Lead",
+                "status": "idle",
+                "updated_ms": 1,
+            }))
+            .unwrap(),
+        );
+        let mut claude = test_agent("claude", true, true, true, false);
+        claude.status = muqun_gateway::platform::discovery::AgentAvailability::Reachable;
+        claude
+            .features
+            .extra
+            .insert("scopedSessionCredentials".into(), serde_json::json!(true));
+        let mut unconfigured = test_agent("copilot", false, false, false, false);
+        unconfigured.status = muqun_gateway::platform::discovery::AgentAvailability::Unconfigured;
+        unconfigured
+            .features
+            .extra
+            .insert("scopedSessionCredentials".into(), serde_json::json!(true));
+        s.agents = vec![claude, unconfigured];
+        s.peers = vec![
+            test_peer("self", "osk", true, false, true),
+            test_peer("srv-mini", "mini", true, false, false),
+        ];
+
+        // 1. Reachable scoped agent still offers `@mini` in `@` mentions even when
+        //    an older Gateway reports `computerTools: false`.
+        let offered = mention_computers(&s, Slot::Session);
+        assert_eq!(offered.len(), 1);
+        assert_eq!(offered[0].name, "mini");
+
+        // 2. Unconfigured agent does NOT offer computer mentions on Home.
+        s.start_agent = "copilot".into();
+        assert!(mention_computers(&s, Slot::Start).is_empty());
+
+        // 3. Direct `/prompt` submission suppresses legacy `computer_ids` only while
+        //    `computerTools: false`, then passes `computer_ids` once `computerTools: true`.
+        while rx.try_recv().is_ok() {}
+        s.draft = fresh("check @mini");
+        submit_session(&mut s);
+        let cmd = std::iter::from_fn(|| rx.try_recv().ok())
+            .find(|c| matches!(c, Command::Compose(ComposeCommand::Submit { .. })))
+            .expect("submit command");
+        assert!(matches!(
+            cmd,
+            Command::Compose(ComposeCommand::Submit {
+                ref computer_ids,
+                ..
+            }) if computer_ids.is_empty()
+        ));
+
+        s.agents[0]
+            .features
+            .extra
+            .insert("computerTools".into(), serde_json::json!(true));
         s.draft = fresh("check @mini");
         submit_session(&mut s);
         let cmd = std::iter::from_fn(|| rx.try_recv().ok())
@@ -6540,6 +6723,26 @@ mod tests {
         assert!(
             codex_idx < claude_idx,
             "other usable agents sort ahead of current session's own agent"
+        );
+
+        // Quota-exhausted (`0%`) configured agents must remain visible in `@` Agents.
+        s.account_limits.insert(
+            "codex".into(),
+            Some(serde_json::json!({
+                "status": "available",
+                "limits": [{ "remaining_pct": 0.0 }]
+            })),
+        );
+        let PopupState::Open {
+            rows: exhausted_rows,
+            ..
+        } = mention_popup(&s, Slot::Session)
+        else {
+            panic!("expected mention popup with exhausted agent");
+        };
+        assert!(
+            exhausted_rows.iter().any(|r| r.id == "a:codex"),
+            "configured enabled agent with 0% quota must still appear in @ Agents"
         );
         s.mention_tab = MentionTab::Sessions;
         let PopupState::Open {

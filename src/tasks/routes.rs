@@ -40,6 +40,7 @@ pub(crate) fn mount(router: Router<AppState>) -> Router<AppState> {
         )
         .route("/api/tasks/defaults", get(defaults))
         .route("/api/tasks/{id}", get(read).delete(delete))
+        .route("/api/tasks/{id}/timeline", get(read_timeline))
         .route("/api/tasks/{id}/cancel", post(cancel))
         .route("/api/tasks/{id}/complete", post(complete))
         .route("/api/tasks/{id}/send", post(send_message))
@@ -80,6 +81,11 @@ fn failed(error: TaskError) -> (StatusCode, Json<Value>) {
         TaskError::InvalidRequest(why) => {
             api_error(StatusCode::BAD_REQUEST, "invalid_request", &why)
         }
+        TaskError::NoTimeline => api_error(
+            StatusCode::CONFLICT,
+            "no_timeline",
+            "That task has no agent session timeline",
+        ),
         TaskError::FeatureUnsupported(why) => {
             api_error(StatusCode::NOT_IMPLEMENTED, "feature_unsupported", &why)
         }
@@ -741,6 +747,43 @@ async fn read(
         }
     }
     Ok(Json(json!({ "task": task, "events": events })))
+}
+
+async fn read_timeline(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> ApiResult<Json<Value>> {
+    let by = caller_principal(&require_device_or_peer(&state, &headers)?);
+    let cursor = match query.get("cursor").filter(|text| !text.is_empty()) {
+        Some(text) => Some(text.parse::<u64>().map_err(|_| invalid_request())?),
+        None => None,
+    };
+    let limit = match query.get("limit").filter(|text| !text.is_empty()) {
+        Some(text) => Some(
+            text.parse::<usize>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(invalid_request)?
+                .min(50),
+        ),
+        None => None,
+    };
+    let (_, mut page) = state
+        .tasks
+        .read_observed_with_limit(
+            &state,
+            &by,
+            &TaskId(id),
+            super::service::ReadWhat::Timeline,
+            cursor,
+            limit,
+        )
+        .await
+        .map_err(failed)?;
+    crate::mcp::tools::redact_json_strings(&mut page);
+    Ok(Json(page))
 }
 
 async fn cancel(

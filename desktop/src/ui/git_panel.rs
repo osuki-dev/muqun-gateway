@@ -363,7 +363,7 @@ pub(crate) fn sub_card(k: &Kit, key: impl Into<String>) -> El {
         .py(7.0)
         .gap(4.0)
         .radius(k.radius.md)
-        .fill(k.c.layer_01.alpha(0.45))
+        .fill(k.c.layer_01)
 }
 
 pub(crate) fn short_path(path: &str) -> String {
@@ -452,13 +452,13 @@ pub(crate) fn target_session_bar(
         .gap(6.0)
         .center_y()
         .radius(k.radius.md)
-        .fill(k.c.layer_01.alpha(0.65))
+        .fill(s.look().tint(k.c.layer_01, 0.65))
         .border(
             1.0,
             if open {
                 k.c.bg_accent
             } else {
-                k.c.border_weak.alpha(0.8)
+                rune::Color::TRANSPARENT
             },
         )
         .child(
@@ -692,7 +692,7 @@ pub(crate) fn tile_inline_drawer(
                 .min_w(0.0)
                 .h_full()
                 .min_h(0.0)
-                .fill(k.c.bg_base.alpha(0.32))
+                .fill(s.look().tint(k.c.bg_base, 0.32))
                 .child(header)
                 .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
                 .child(content.grow(1.0).min_h(0.0)),
@@ -727,13 +727,13 @@ fn branch_switcher_dropdown(
         .gap(6.0)
         .center_y()
         .radius(k.radius.md)
-        .fill(k.c.layer_01.alpha(0.75))
+        .fill(s.look().tint(k.c.layer_01, 0.75))
         .border(
             1.0,
             if open {
                 k.c.bg_accent
             } else {
-                k.c.border_muted
+                rune::Color::TRANSPARENT
             },
         )
         .role("button")
@@ -1120,7 +1120,7 @@ fn file_row_view(
         .px(2.0)
         .py(2.0)
         .radius(k.radius.sm)
-        .fill(k.c.layer_01.alpha(0.28))
+        .fill(k.c.surface_weak)
         .child(file_target)
         .child(actions)
 }
@@ -2417,8 +2417,7 @@ pub(crate) fn view_for_session(
             .gap(2.0)
             .center_y()
             .radius(k.radius.md)
-            .fill(k.c.layer_01.alpha(0.55))
-            .border(1.0, k.c.border_muted);
+            .fill(k.c.layer_01);
         for (action_id, label, emphasize) in [
             ("fetch", t("Fetch").to_string(), false),
             ("pull", pull_label, behind > 0),

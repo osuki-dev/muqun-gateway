@@ -641,10 +641,7 @@ fn state_pills(s: &UiState, k: &Kit) -> El {
                 .fill(k.c.bg_accent.alpha(0.14))
                 .border(1.0, k.c.bg_accent.alpha(0.32));
         } else {
-            pill = k
-                .interactive(pill)
-                .fill(k.c.layer_01.alpha(0.48))
-                .border(1.0, k.c.border_weak.alpha(0.45));
+            pill = k.interactive(pill).fill(s.look().tint(k.c.layer_01, 0.48));
         }
         track = track.child(pill);
     }
@@ -730,8 +727,7 @@ fn filters(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         } else {
             trigger = k
                 .interactive(trigger)
-                .fill(k.c.layer_01.alpha(0.48))
-                .border(1.0, k.c.border_weak.alpha(0.45));
+                .fill(s.look().tint(k.c.layer_01, 0.48));
         }
 
         let mut menu = Menu::new("tasks-computer-picker-menu")

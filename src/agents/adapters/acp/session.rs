@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
@@ -121,6 +121,9 @@ pub trait AcpProvider: Send + Sync + 'static {
     /// A prompt sent while a turn runs may be steered into it
     /// (`_session/steering`, initialize `_meta.steering.supported`).
     const STEERING: bool = false;
+    /// Whether an active session supports `_session/background` to detach
+    /// running foreground commands/subagents into the background (`Ctrl+B`).
+    const SUPPORTS_BACKGROUND_SESSION: bool = false;
     /// Whether an active turn accepts another `session/prompt` mid-turn to
     /// steer the running turn while superseding the prior `session/prompt`
     /// RPC lease (for example `agy acp` >= 1.5.0).
@@ -365,6 +368,14 @@ pub trait AcpProvider: Send + Sync + 'static {
     ) -> Option<AgentFuture<'a, bool>> {
         None
     }
+    /// Optional provider-specific native transcript relocation when a session's
+    /// working directory is moved (`AgentPort::move_session`).
+    fn move_native_session<'a>(
+        _id: &'a str,
+        _new_directory: &'a str,
+    ) -> Option<AgentFuture<'a, ()>> {
+        None
+    }
 }
 
 /// A session that another process on this computer (a terminal) has open.
@@ -412,10 +423,13 @@ const RETIREMENT_TIMEOUT: Duration = Duration::from_secs(15);
 /// A prompt reservation met a turn already running in the session. Not an
 /// agent failure: the prompt belongs to that running turn.
 const SESSION_BUSY: &str = "ACP session is already processing a turn";
-// At most 8 MiB of serialized dormant info, plus bounded map/index overhead.
-const MAX_DORMANT_SESSIONS: usize = 512;
+// Bounded dormant metadata cache (matches Codex & session_models 4,096 ceiling);
+// active ACP sessions have no hardcoded Gateway cap by default (`0` = unlimited,
+// governed by the agent's own config/limits and automatic idle retirement).
+const MAX_DORMANT_SESSIONS: usize = 4096;
 const MAX_DORMANT_INFO_BYTES: usize = 16 * 1024;
-const MAX_CONNECTIONS: usize = 16;
+const MAX_TERMINAL_HISTORY_CACHE: usize = 64;
+pub(crate) const DEFAULT_MAX_CONNECTIONS: usize = 0;
 const MAX_LIST_PAGES: usize = 64;
 /// Session-level updates (title, usage, catalog, mode, config) replayed by
 /// `session/load` wait for its response; the timeline streams past them.
@@ -660,7 +674,19 @@ impl DormantSession {
 
     fn overlay(&self, info: &mut AgentSessionInfo) {
         if self.complete_metadata {
+            let fresh_dir = info.directory.clone();
             *info = self.info.clone();
+            // Never overwrite a valid native directory with a stale deleted directory.
+            if info
+                .directory
+                .as_deref()
+                .is_none_or(|d| !std::path::Path::new(d).is_dir())
+                && fresh_dir
+                    .as_deref()
+                    .is_some_and(|d| std::path::Path::new(d).is_dir())
+            {
+                info.directory = fresh_dir;
+            }
         } else {
             info.status = self.info.status;
             info.runtime = self.info.runtime.clone();
@@ -740,6 +766,12 @@ struct Session {
     /// Serializes queueing against a turn's end and a queued delivery, so
     /// a prompt is either queued behind a running turn or sent now.
     turn_gate: Arc<Mutex<()>>,
+    /// Serializes `session/set_config_option` mutations without holding
+    /// `state` across RPC awaits while a turn streams updates.
+    config_mutation: Mutex<()>,
+    /// Model switch deferred when an ACP child refuses `set_config_option`
+    /// during an active turn; flushed automatically when the turn finishes.
+    pending_model: StdMutex<Option<ModelRef>>,
     evict_tx: mpsc::Sender<tokio::sync::oneshot::Sender<bool>>,
 }
 
@@ -787,6 +819,7 @@ type DormantSessions = Arc<StdMutex<HashMap<String, DormantSession>>>;
 struct ListenerContext {
     sessions: LiveSessions,
     dormant: DormantSessions,
+    max_connections: Arc<AtomicUsize>,
     idle_timeout_secs: Arc<AtomicU64>,
     binary: String,
     inspection: Arc<Mutex<()>>,
@@ -905,6 +938,7 @@ pub struct AcpDriver<P: AcpProvider> {
     tx: broadcast::Sender<AgentDomainEvent>,
     sessions: LiveSessions,
     dormant: DormantSessions,
+    max_connections: Arc<AtomicUsize>,
     idle_timeout_secs: Arc<AtomicU64>,
     inspection: Arc<Mutex<()>>,
     connections: StdMutex<Vec<Weak<AcpClient>>>,
@@ -934,6 +968,9 @@ pub struct AcpDriver<P: AcpProvider> {
     /// (`P::LAUNCH_BYPASS`). Backed by `acp_launch_bypass` in SQLite when
     /// a store is attached (`attach_store`) so per-session choices survive restarts.
     launch_bypass: StdMutex<HashSet<String>>,
+    /// Explicit per-session working directory overrides (`AgentPort::move_session`),
+    /// backed by `acp_session_directories` in SQLite.
+    directory_overrides: StdMutex<HashMap<String, String>>,
     /// The shared store: launch-bypass flags, selected session models and queued prompts.
     store: std::sync::OnceLock<Arc<crate::platform::store::sqlite::SqliteStore>>,
     /// Driver-wide prompt queue shared with loaded sessions and persisted in `store`.
@@ -991,6 +1028,20 @@ pub(crate) const LAUNCH_BYPASS_MIGRATION: crate::platform::store::sqlite::Migrat
         steps: &["CREATE TABLE acp_launch_bypass (
             agent_id TEXT NOT NULL,
             asid TEXT NOT NULL,
+            updated_ms INTEGER NOT NULL,
+            PRIMARY KEY (agent_id, asid)
+        );"],
+    };
+
+/// Persisted per-session working directory moves (`AgentPort::move_session`),
+/// so moved ACP conversations remember their new `cwd` across restarts.
+pub(crate) const SESSION_DIRECTORIES_MIGRATION: crate::platform::store::sqlite::Migration =
+    crate::platform::store::sqlite::Migration {
+        namespace: "acp_session_directories",
+        steps: &["CREATE TABLE acp_session_directories (
+            agent_id TEXT NOT NULL,
+            asid TEXT NOT NULL,
+            directory TEXT NOT NULL,
             updated_ms INTEGER NOT NULL,
             PRIMARY KEY (agent_id, asid)
         );"],
@@ -1097,6 +1148,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             tx,
             sessions: Arc::new(StdMutex::new(HashMap::new())),
             dormant: Arc::new(StdMutex::new(HashMap::new())),
+            max_connections: Arc::new(AtomicUsize::new(DEFAULT_MAX_CONNECTIONS)),
             idle_timeout_secs: Arc::new(AtomicU64::new(P::IDLE_TIMEOUT.as_secs())),
             inspection: Arc::new(Mutex::new(())),
             connections: StdMutex::new(Vec::new()),
@@ -1119,6 +1171,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             skills_observed: AtomicBool::new(false),
             launch: StdMutex::new(None),
             launch_bypass: StdMutex::new(HashSet::new()),
+            directory_overrides: StdMutex::new(HashMap::new()),
             store: std::sync::OnceLock::new(),
             inbox: Arc::new(StdMutex::new(Inbox::default())),
             native_ids: StdMutex::new(HashMap::new()),
@@ -1145,6 +1198,20 @@ impl<P: AcpProvider> AcpDriver<P> {
         *self.session_store.lock().unwrap() = probe;
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_max_connections(&self, max: usize) {
+        self.max_connections.store(max, Ordering::Release);
+    }
+
+    /// Optional active-session cap (`None` by default so Gateway never imposes
+    /// an arbitrary ceiling stricter than the agent's own config/limits).
+    fn connection_cap(&self) -> Option<usize> {
+        match self.max_connections.load(Ordering::Acquire) {
+            0 => None,
+            cap => Some(cap),
+        }
+    }
+
     /// Keep the ids of Gateway-created sessions in `path` across restarts.
     pub fn set_owned_store(&self, path: std::path::PathBuf) {
         *self.owned.lock().unwrap() = OwnedSessions::load(path);
@@ -1168,6 +1235,35 @@ impl<P: AcpProvider> AcpDriver<P> {
             let mut queue = self.queue();
             for (session_id, items) in restored_inboxes {
                 queue.restore_if_empty(&session_id, items);
+            }
+        }
+        {
+            let agent = P::KIND;
+            let loaded_dirs = db
+                .call(move |conn| {
+                    let mut stmt = conn.prepare(
+                        "SELECT asid, directory FROM acp_session_directories WHERE agent_id=?1 ORDER BY updated_ms DESC LIMIT ?2",
+                    )?;
+                    let pairs: Vec<(String, String)> = stmt
+                        .query_map(
+                            rusqlite::params![agent, MAX_LAUNCH_BYPASS as i64],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )?
+                        .collect::<Result<_, _>>()?;
+                    Ok(pairs)
+                })
+                .await;
+            match loaded_dirs {
+                Ok(pairs) => {
+                    let mut map = self.directory_overrides.lock().unwrap();
+                    for (asid, dir) in pairs {
+                        map.insert(asid, dir);
+                    }
+                }
+                Err(error) => tracing::warn!(
+                    agent = P::KIND,
+                    "ACP session directory overrides could not be loaded: {error:#}"
+                ),
             }
         }
         if P::LAUNCH_BYPASS.is_none() {
@@ -1239,6 +1335,88 @@ impl<P: AcpProvider> AcpDriver<P> {
 
     fn launch_bypassed(&self, id: &str) -> bool {
         self.launch_bypass.lock().unwrap().contains(id)
+    }
+
+    async fn save_session_directory(&self, id: &str, directory: Option<&str>) {
+        let Some(db) = self.store.get() else {
+            return;
+        };
+        let agent = P::KIND;
+        let asid = id.to_owned();
+        let dir = directory.map(str::to_owned);
+        let written = db
+            .call(move |conn| {
+                if let Some(dir) = dir {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO acp_session_directories(agent_id, asid, directory, updated_ms) VALUES(?1, ?2, ?3, ?4)",
+                        rusqlite::params![agent, asid, dir, crate::tasks::domain::now_ms() as i64],
+                    )?;
+                    conn.execute(
+                        "DELETE FROM acp_session_directories WHERE agent_id=?1 AND asid NOT IN (SELECT asid FROM acp_session_directories WHERE agent_id=?1 ORDER BY updated_ms DESC LIMIT ?2)",
+                        rusqlite::params![agent, MAX_LAUNCH_BYPASS as i64],
+                    )?;
+                } else {
+                    conn.execute(
+                        "DELETE FROM acp_session_directories WHERE agent_id=?1 AND asid=?2",
+                        rusqlite::params![agent, asid],
+                    )?;
+                }
+                Ok(())
+            })
+            .await;
+        if let Err(error) = written {
+            tracing::warn!(
+                agent = P::KIND,
+                asid = id,
+                "ACP session directory override could not be saved: {error:#}"
+            );
+        }
+    }
+
+    fn apply_directory_override(&self, info: &mut AgentSessionInfo) {
+        if let Some(dir) = self
+            .directory_overrides
+            .lock()
+            .unwrap()
+            .get(&info.asid.0)
+            .cloned()
+        {
+            if std::path::Path::new(&dir).is_dir() {
+                info.directory = Some(dir);
+            }
+        }
+    }
+
+    /// Resolve a session's `directory` to an existing folder on disk so
+    /// resuming a conversation whose historical folder was deleted or renamed
+    /// never crashes `AcpClient::spawn` with `ENOENT`.
+    fn resolve_existing_cwd(&self, directory: &str) -> String {
+        let path = std::path::Path::new(directory);
+        if path.is_dir() {
+            return directory.to_owned();
+        }
+        for ancestor in path.ancestors().skip(1) {
+            if ancestor.parent().is_some() && ancestor.is_dir() {
+                let fallback = ancestor.to_string_lossy().into_owned();
+                tracing::warn!(
+                    provider = P::KIND,
+                    missing = directory,
+                    fallback = %fallback,
+                    "session working directory no longer exists; falling back to nearest existing ancestor"
+                );
+                return fallback;
+            }
+        }
+        if std::path::Path::new(&self.default_directory).is_dir() {
+            tracing::warn!(
+                provider = P::KIND,
+                missing = directory,
+                fallback = %self.default_directory,
+                "session working directory no longer exists; falling back to default directory"
+            );
+            return self.default_directory.clone();
+        }
+        std::env::temp_dir().to_string_lossy().into_owned()
     }
 
     /// Relaunch `id`'s child with the bypass flag on or off. A session that
@@ -1682,7 +1860,7 @@ impl<P: AcpProvider> AcpDriver<P> {
         result?;
         let timeline = projection.timeline();
         let mut history = self.terminal_history.lock().unwrap();
-        if history.len() >= MAX_CONNECTIONS {
+        if history.len() >= MAX_TERMINAL_HISTORY_CACHE {
             history.clear();
         }
         history.insert(id.to_owned(), (modified, timeline.clone()));
@@ -2086,78 +2264,113 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
     }
 
-    async fn select_config(
-        &self,
+    async fn select_config_locked(
         session: &Session,
+        mirror: &MemoryMirror,
+        tx: &broadcast::Sender<AgentDomainEvent>,
         config_id: &str,
         value: &str,
-    ) -> Result<(), AgentError> {
-        let mut state = session.state.lock().await;
-        state.last_activity = tokio::time::Instant::now();
-        let option = mapper::config_option(&state.config, config_id)
-            .ok_or_else(|| AgentError::Unsupported(format!("ACP {config_id} selection")))?;
-        if option["currentValue"].as_str() == Some(value) {
-            return Ok(());
-        }
-        if !mapper::offers_config_value(&state.config, config_id, value) {
-            return Err(AgentError::InvalidRequest(format!(
-                "ACP {config_id} choice is not offered by this session"
-            )));
-        }
-        let previous_provider = state
-            .info
-            .model
-            .as_ref()
-            .map(|model| model.provider_id.clone());
+    ) -> Result<bool, AgentError> {
+        let (acp_id, previous_provider) = {
+            let mut state = session.state.lock().await;
+            state.last_activity = tokio::time::Instant::now();
+            let option = mapper::config_option(&state.config, config_id)
+                .ok_or_else(|| AgentError::Unsupported(format!("ACP {config_id} selection")))?;
+            if option["currentValue"].as_str() == Some(value) {
+                return Ok(false);
+            }
+            if !mapper::offers_config_value(&state.config, config_id, value) {
+                return Err(AgentError::InvalidRequest(format!(
+                    "ACP {config_id} choice is not offered by this session"
+                )));
+            }
+            (
+                state.acp_id().to_owned(),
+                state
+                    .info
+                    .model
+                    .as_ref()
+                    .map(|model| model.provider_id.clone()),
+            )
+        };
         let response = session
             .client
             .request_with_timeout(
                 "session/set_config_option",
                 json!({
-                    "sessionId": state.acp_id(), "configId": config_id, "value": value
+                    "sessionId": acp_id, "configId": config_id, "value": value
                 }),
                 RPC_TIMEOUT,
             )
-            .await;
-        self.invalidate_session_lists().await;
-        let response = response.map_err(AgentError::RequestFailed)?;
+            .await
+            .map_err(AgentError::RequestFailed)?;
         if !response["configOptions"].is_array() {
             return Err(protocol(
                 "ACP config selection returned no configOptions; refresh before retrying",
             ));
         }
         let update = json!({"sessionUpdate":"config_option_update","configOptions":response["configOptions"]});
-        Self::reduce(&mut state, &update)?;
-        let info = state.info.clone();
-        let seq = self.mirror.update_session(info.clone()).await;
+        let (info, provider_after, confirmed_value) = {
+            let mut state = session.state.lock().await;
+            state.last_activity = tokio::time::Instant::now();
+            Self::reduce(&mut state, &update)?;
+            let info = state.info.clone();
+            let provider_after = state
+                .info
+                .model
+                .as_ref()
+                .map(|model| model.provider_id.clone());
+            let confirmed_value = mapper::config_option(&state.config, config_id)
+                .and_then(|option| option["currentValue"].as_str())
+                .map(str::to_owned);
+            (info, provider_after, confirmed_value)
+        };
+        let seq = mirror.update_session(info.clone()).await;
         Self::emit(
-            &self.mirror,
-            &self.tx,
+            mirror,
+            tx,
             AgentDomainEvent::SessionUpdated {
                 asid: info.asid.clone(),
                 info: Box::new(info),
                 seq,
             },
         );
-        if config_id != "provider"
-            && state
-                .info
-                .model
-                .as_ref()
-                .map(|model| model.provider_id.clone())
-                != previous_provider
-        {
+        if config_id != "provider" && provider_after != previous_provider {
             return Err(protocol("ACP changed the provider during model or effort selection; native state was retained, refresh before retrying"));
         }
-        if mapper::config_option(&state.config, config_id)
-            .and_then(|option| option["currentValue"].as_str())
-            != Some(value)
-        {
+        if confirmed_value.as_deref() != Some(value) {
             return Err(protocol(
                 "ACP did not confirm the requested config value; refresh before retrying",
             ));
         }
-        Ok(())
+        Ok(true)
+    }
+
+    async fn select_config(
+        &self,
+        session: &Session,
+        config_id: &str,
+        value: &str,
+    ) -> Result<(), AgentError> {
+        let _config_guard = session.config_mutation.lock().await;
+        let result =
+            Self::select_config_locked(session, &self.mirror, &self.tx, config_id, value).await;
+        match result {
+            Ok(true) => {
+                self.invalidate_session_lists().await;
+                Ok(())
+            }
+            Ok(false) => Ok(()),
+            Err(error) => {
+                if matches!(
+                    error,
+                    AgentError::RequestFailed(_) | AgentError::Protocol(_)
+                ) {
+                    self.invalidate_session_lists().await;
+                }
+                Err(error)
+            }
+        }
     }
 
     /// `session/set_mode` to a mode the live session offers (its catalog's,
@@ -2215,51 +2428,154 @@ impl<P: AcpProvider> AcpDriver<P> {
         Ok(())
     }
 
-    async fn select_model(&self, session: &Session, model: &ModelRef) -> Result<(), AgentError> {
+    async fn apply_model_on(
+        session: &Session,
+        mirror: &MemoryMirror,
+        tx: &broadcast::Sender<AgentDomainEvent>,
+        model: &ModelRef,
+        allow_busy_defer: bool,
+    ) -> Result<bool, AgentError> {
         if !P::MODEL_SELECTION {
             return Err(AgentError::Unsupported("ACP model selection".into()));
         }
         if !session.connected.load(Ordering::Acquire) {
             return Err(AgentError::NotAvailable("ACP connection ended".into()));
         }
-        if session
-            .busy
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(AgentError::NotAvailable(
-                "ACP session is busy; model changes require an idle session".into(),
-            ));
-        }
-        let _admission = Admission {
-            busy: &session.busy,
-            handed_off: false,
-        };
-        if P::PROVIDER_CONFIG {
-            self.select_config(session, "provider", &model.provider_id)
-                .await?;
-        } else if model.provider_id != P::KIND {
+        if !P::PROVIDER_CONFIG && model.provider_id != P::KIND {
             return Err(AgentError::InvalidRequest(
                 "model belongs to another ACP provider".into(),
             ));
         }
-        let native_model = {
+        let _config_guard = session.config_mutation.lock().await;
+        *session
+            .pending_model
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+
+        // Validate against the session's currently offered options up front
+        // whenever no provider switch is needed, so invalid model/effort ids
+        // still fail immediately even while a turn is busy.
+        {
             let state = session.state.lock().await;
-            mapper::resolve_model_value(&state.config, &model.model_id)?
-        };
-        self.select_config(session, "model", &native_model).await?;
-        if let Some(effort) = &model.variant {
-            self.select_config(session, P::EFFORT_CONFIG, effort)
-                .await?;
+            let same_provider = !P::PROVIDER_CONFIG
+                || state
+                    .info
+                    .model
+                    .as_ref()
+                    .is_some_and(|m| m.provider_id == model.provider_id);
+            if same_provider {
+                let _ = mapper::resolve_model_value(&state.config, &model.model_id)?;
+                if let Some(effort) = &model.variant {
+                    if mapper::config_option(&state.config, P::EFFORT_CONFIG).is_none() {
+                        return Err(AgentError::Unsupported(format!(
+                            "ACP {} selection",
+                            P::EFFORT_CONFIG
+                        )));
+                    }
+                    if !mapper::offers_config_value(&state.config, P::EFFORT_CONFIG, effort) {
+                        return Err(AgentError::InvalidRequest(format!(
+                            "ACP {} choice is not offered by this session",
+                            P::EFFORT_CONFIG
+                        )));
+                    }
+                }
+            }
         }
-        let (asid, selected) = {
-            let state = session.state.lock().await;
-            (state.info.asid.0.clone(), state.info.model.clone())
-        };
-        if let (Some(db), Some(selected)) = (&session.store, selected) {
-            session_models::save(db, P::KIND, &asid, &selected).await;
+
+        let busy_turn = allow_busy_defer
+            && (session.busy.load(Ordering::Acquire)
+                || session.in_flight_prompts.load(Ordering::Acquire) > 0);
+        let mut changed = false;
+        let rpc_outcome: Result<(), AgentError> = async {
+            if P::PROVIDER_CONFIG
+                && Self::select_config_locked(session, mirror, tx, "provider", &model.provider_id)
+                    .await?
+            {
+                changed = true;
+            }
+            let native_model = {
+                let state = session.state.lock().await;
+                mapper::resolve_model_value(&state.config, &model.model_id)?
+            };
+            if Self::select_config_locked(session, mirror, tx, "model", &native_model).await? {
+                changed = true;
+            }
+            if let Some(effort) = &model.variant {
+                if Self::select_config_locked(session, mirror, tx, P::EFFORT_CONFIG, effort).await?
+                {
+                    changed = true;
+                }
+            }
+            Ok(())
         }
-        Ok(())
+        .await;
+
+        match rpc_outcome {
+            Ok(()) => {
+                let (asid, selected) = {
+                    let state = session.state.lock().await;
+                    (state.info.asid.0.clone(), state.info.model.clone())
+                };
+                if let (Some(db), Some(selected)) = (&session.store, selected) {
+                    session_models::save(db, P::KIND, &asid, &selected).await;
+                }
+                Ok(changed)
+            }
+            Err(AgentError::RequestFailed(reason))
+                if busy_turn && session.connected.load(Ordering::Acquire) =>
+            {
+                tracing::debug!(
+                    provider = P::KIND,
+                    %reason,
+                    "ACP provider rejected mid-turn config update; staged model switch for turn completion"
+                );
+                *session
+                    .pending_model
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some(model.clone());
+                let info = {
+                    let mut state = session.state.lock().await;
+                    state.info.model = Some(model.clone());
+                    state.info.clone()
+                };
+                let asid_str = info.asid.0.clone();
+                let seq = mirror.update_session(info.clone()).await;
+                Self::emit(
+                    mirror,
+                    tx,
+                    AgentDomainEvent::SessionUpdated {
+                        asid: info.asid.clone(),
+                        info: Box::new(info),
+                        seq,
+                    },
+                );
+                if let Some(db) = &session.store {
+                    session_models::save(db, P::KIND, &asid_str, model).await;
+                }
+                Ok(changed)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn select_model(&self, session: &Session, model: &ModelRef) -> Result<(), AgentError> {
+        let result = Self::apply_model_on(session, &self.mirror, &self.tx, model, true).await;
+        match result {
+            Ok(true) => {
+                self.invalidate_session_lists().await;
+                Ok(())
+            }
+            Ok(false) => Ok(()),
+            Err(error) => {
+                if matches!(
+                    error,
+                    AgentError::RequestFailed(_) | AgentError::Protocol(_)
+                ) {
+                    self.invalidate_session_lists().await;
+                }
+                Err(error)
+            }
+        }
     }
 
     async fn initialized(
@@ -2333,14 +2649,17 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
         // Reserve two short-lived listing connections beyond the session cap.
         // Serialize spawn admission only; prompts and initialization stay concurrent.
+        let cap = self.connection_cap();
         let admission = self.connection_admission.lock().await;
         {
             let mut connections = self.connections.lock().unwrap();
             connections.retain(|client| client.upgrade().is_some_and(|client| client.is_running()));
-            if connections.len() >= MAX_CONNECTIONS + 2 {
-                return Err(AgentError::NotAvailable(
-                    "ACP connection capacity exhausted".into(),
-                ));
+            if let Some(cap) = cap {
+                if connections.len() >= cap + 2 {
+                    return Err(AgentError::NotAvailable(
+                        "ACP connection capacity exhausted".into(),
+                    ));
+                }
             }
         }
         let mut launch = self.launch.lock().unwrap().clone().unwrap_or_default();
@@ -2520,10 +2839,12 @@ impl<P: AcpProvider> AcpDriver<P> {
             if let Some(gate) = gates.get(&scope).and_then(Weak::upgrade) {
                 gate
             } else {
-                if gates.len() >= MAX_CONNECTIONS + 2 {
-                    return Err(AgentError::NotAvailable(
-                        "ACP metadata request capacity exhausted".into(),
-                    ));
+                if let Some(cap) = self.connection_cap() {
+                    if gates.len() >= cap + 2 {
+                        return Err(AgentError::NotAvailable(
+                            "ACP metadata request capacity exhausted".into(),
+                        ));
+                    }
                 }
                 let gate = Arc::new(Mutex::new(()));
                 gates.insert(scope, Arc::downgrade(&gate));
@@ -2583,6 +2904,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             } else if let Some(known) = self.dormant.lock().unwrap().get(&info.asid.0) {
                 known.overlay(info);
             }
+            self.apply_directory_override(info);
         }
         Some(sessions)
     }
@@ -2817,6 +3139,7 @@ impl<P: AcpProvider> AcpDriver<P> {
                     .and_then(|known| known.directory)
                     .filter(|cwd| std::path::Path::new(cwd).is_absolute());
             }
+            self.apply_directory_override(&mut info);
             if P::KIND == "qoder"
                 && info.directory.is_none()
                 && row["_muqunEmptySession"].as_bool() == Some(true)
@@ -3058,13 +3381,17 @@ impl<P: AcpProvider> AcpDriver<P> {
                 })?;
         }
         let dormant = self.dormant.lock().unwrap().get(id).cloned();
-        let info = match &dormant {
+        let mut info = match &dormant {
             Some(entry) => self.dormant_info(id, entry).await?,
             None => self.native_session_info(id).await?,
         };
-        let directory = info.directory.clone()
+        let raw_directory = info.directory.clone()
             .filter(|cwd| std::path::Path::new(cwd).is_absolute())
             .ok_or_else(|| AgentError::NotAvailable("The native session has no verified working directory; open it in Qoder or FX once before loading it here".into()))?;
+        let directory = self.resolve_existing_cwd(&raw_directory);
+        if info.directory.as_deref() != Some(directory.as_str()) {
+            info.directory = Some(directory.clone());
+        }
         // The model to come back on: the one this run held the session with,
         // else the newer of the one last selected in it (kept across
         // restarts) and the one its transcript's last reply ran with -- a
@@ -3167,13 +3494,31 @@ impl<P: AcpProvider> AcpDriver<P> {
         entry: &DormantSession,
     ) -> Result<AgentSessionInfo, AgentError> {
         if entry.complete_metadata {
-            return Ok(entry.info.clone());
+            let mut info = entry.info.clone();
+            if info
+                .directory
+                .as_deref()
+                .is_none_or(|d| !std::path::Path::new(d).is_dir())
+            {
+                if let Ok(native) = self.native_session_info(id).await {
+                    if native
+                        .directory
+                        .as_deref()
+                        .is_some_and(|d| std::path::Path::new(d).is_dir())
+                    {
+                        info.directory = native.directory;
+                    }
+                }
+            }
+            self.apply_directory_override(&mut info);
+            return Ok(info);
         }
         let mut info = match self.mirror.session_info(&AgentSessionId::from(id)).await {
             Some(info) => info,
             None => self.native_session_info(id).await?,
         };
         entry.overlay(&mut info);
+        self.apply_directory_override(&mut info);
         Ok(info)
     }
 
@@ -3276,13 +3621,13 @@ impl<P: AcpProvider> AcpDriver<P> {
     /// for an empty launch-bypass rebind that must `session/new` under the
     /// flag (there is no existing native id to load). `servers`: the
     /// `mcpServers` to start it with instead of [`AcpDriver::start_servers`].
-    async fn evict_idle_for_capacity(&self) {
+    async fn evict_idle_for_capacity(&self, cap: usize) {
         if !P::IDLE_RETIREMENT {
             return;
         }
         let candidates: Vec<Arc<Session>> = {
             let sessions = self.sessions.lock().unwrap();
-            if sessions.len() < MAX_CONNECTIONS {
+            if sessions.len() < cap {
                 return;
             }
             sessions
@@ -3307,7 +3652,7 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
         idle_ranked.sort_by_key(|(idle_for, _)| std::cmp::Reverse(*idle_for));
         for (_, candidate) in idle_ranked {
-            if self.sessions.lock().unwrap().len() < MAX_CONNECTIONS {
+            if self.sessions.lock().unwrap().len() < cap {
                 break;
             }
             let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
@@ -3317,7 +3662,7 @@ impl<P: AcpProvider> AcpDriver<P> {
                 if matches!(
                     tokio::time::timeout(RETIREMENT_TIMEOUT, ack_rx).await,
                     Ok(Ok(true))
-                ) && self.sessions.lock().unwrap().len() < MAX_CONNECTIONS
+                ) && self.sessions.lock().unwrap().len() < cap
                 {
                     break;
                 }
@@ -3332,25 +3677,57 @@ impl<P: AcpProvider> AcpDriver<P> {
         bypass: bool,
         servers: Option<Value>,
     ) -> Result<Arc<Session>, AgentError> {
-        if P::IDLE_RETIREMENT && self.sessions.lock().unwrap().len() >= MAX_CONNECTIONS {
-            self.evict_idle_for_capacity().await;
+        let cap = self.connection_cap();
+        if let Some(cap) = cap {
+            if P::IDLE_RETIREMENT && self.sessions.lock().unwrap().len() >= cap {
+                self.evict_idle_for_capacity(cap).await;
+            }
         }
         {
             let sessions = self.sessions.lock().unwrap();
-            let dormant = self.dormant.lock().unwrap();
+            let mut dormant = self.dormant.lock().unwrap();
             if dormant.len() + sessions.len() >= MAX_DORMANT_SESSIONS
                 && existing
                     .as_ref()
                     .is_none_or(|info| !dormant.contains_key(&info.asid.0))
             {
-                return Err(AgentError::NotAvailable(
-                    "ACP recovery metadata capacity exhausted".into(),
-                ));
+                if let Some(oldest_key) = dormant
+                    .iter()
+                    .min_by_key(|(_, d)| d.info.updated_ms)
+                    .map(|(k, _)| k.clone())
+                {
+                    dormant.remove(&oldest_key);
+                } else {
+                    return Err(AgentError::NotAvailable(
+                        "ACP recovery metadata capacity exhausted".into(),
+                    ));
+                }
             }
-            if sessions.len() >= MAX_CONNECTIONS {
-                return Err(AgentError::NotAvailable(
-                    "ACP active-session capacity exhausted".into(),
-                ));
+            if let Some(cap) = cap {
+                if sessions.len() >= cap {
+                    let occupied: Vec<String> = sessions
+                        .iter()
+                        .take(8)
+                        .map(|(asid, entry)| {
+                            let status = if entry.busy.load(Ordering::Acquire) {
+                                "busy"
+                            } else {
+                                "idle"
+                            };
+                            format!("{asid} ({status})")
+                        })
+                        .collect();
+                    let suffix = if sessions.len() > 8 {
+                        format!(" (+{} more)", sessions.len() - 8)
+                    } else {
+                        String::new()
+                    };
+                    return Err(AgentError::NotAvailable(format!(
+                        "ACP active-session capacity exhausted ({}/{cap} active: {}{suffix})",
+                        sessions.len(),
+                        occupied.join(", ")
+                    )));
+                }
             }
         }
         let new_session = existing.is_none();
@@ -3637,6 +4014,8 @@ impl<P: AcpProvider> AcpDriver<P> {
             usage_refresh: AtomicBool::new(false),
             inbox: self.inbox.clone(),
             turn_gate: Arc::new(Mutex::new(())),
+            config_mutation: Mutex::new(()),
+            pending_model: StdMutex::new(None),
             evict_tx,
         });
         self.sessions
@@ -3656,6 +4035,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             ListenerContext {
                 sessions: self.sessions.clone(),
                 dormant: self.dormant.clone(),
+                max_connections: self.max_connections.clone(),
                 idle_timeout_secs: self.idle_timeout_secs.clone(),
                 binary: self.binary.clone(),
                 inspection: self.inspection.clone(),
@@ -3751,10 +4131,33 @@ impl<P: AcpProvider> AcpDriver<P> {
         )
     }
 
+    /// True when a session-level update unconditionally supersedes an earlier
+    /// update of the same `sessionUpdate` kind during `session/load` replay.
+    fn coalesces_in_replay(update: &Value) -> bool {
+        match update["sessionUpdate"].as_str() {
+            Some("available_commands_update" | "current_mode_update" | "config_option_update") => {
+                true
+            }
+            Some("usage_update") => update["used"].as_u64().is_some(),
+            Some("prompt_suggestions_update") => update["suggestions"].as_array().is_some(),
+            Some("session_info_update") => {
+                update
+                    .pointer("/_meta/promptSuggestions/suggestions")
+                    .is_none()
+                    && update["title"]
+                        .as_str()
+                        .is_some_and(|t| !t.trim().is_empty() && !is_orchestration_title_noise(t))
+            }
+            _ => false,
+        }
+    }
+
     /// A replayed `session/load` update. Timeline rows go straight into the
     /// projection, which keeps the newest window of them, so a transcript of
     /// any length loads; only session-level updates wait for the response
-    /// they amend. A `session/new` has no identity yet: everything waits.
+    /// they amend, coalescing pure latest-wins metadata updates in place so
+    /// thousand-turn transcripts never trip [`MAX_DEFERRED_REPLAY_BYTES`].
+    /// A `session/new` has no identity yet: everything waits.
     fn absorb_replay(
         id: Option<&str>,
         params: Value,
@@ -3770,8 +4173,27 @@ impl<P: AcpProvider> AcpDriver<P> {
                 return Self::project(projection, false, &params["update"]).map(drop);
             }
         }
-        *deferred_bytes = deferred_bytes
-            .saturating_add(serde_json::to_vec(&params).map_or(usize::MAX, |bytes| bytes.len()));
+        let entry_bytes = serde_json::to_vec(&params).map_or(usize::MAX, |bytes| bytes.len());
+        if entry_bytes > MAX_DEFERRED_REPLAY_BYTES {
+            return Err(AgentError::NotAvailable("ACP session metadata replay exceeds the Gateway budget; open this session in the agent's terminal".into()));
+        }
+        if Self::coalesces_in_replay(&params["update"]) {
+            let sid = params["sessionId"].as_str();
+            let kind = params["update"]["sessionUpdate"].as_str();
+            if let Some(slot) = deferred.iter_mut().find(|existing| {
+                existing["sessionId"].as_str() == sid
+                    && existing["update"]["sessionUpdate"].as_str() == kind
+                    && Self::coalesces_in_replay(&existing["update"])
+            }) {
+                let old_bytes = serde_json::to_vec(slot).map_or(0, |b| b.len());
+                *slot = params;
+                *deferred_bytes = deferred_bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(entry_bytes);
+                return Ok(());
+            }
+        }
+        *deferred_bytes = deferred_bytes.saturating_add(entry_bytes);
         if *deferred_bytes > MAX_DEFERRED_REPLAY_BYTES
             || deferred.len() >= MAX_DEFERRED_REPLAY_UPDATES
         {
@@ -5342,19 +5764,38 @@ impl<P: AcpProvider> AcpDriver<P> {
         if projection.is_empty() {
             return snapshot.is_empty();
         }
-        if snapshot.last_user.as_deref() != projection.latest_text(TimelineRole::User) {
-            return false;
-        }
+        let proj_user = projection.latest_text(TimelineRole::User);
         let (turn_assistant_text, turn_had_assistant) = projection.latest_turn_assistant();
-        match snapshot.last_assistant.as_deref() {
-            Some(text) if !text.is_empty() => Some(text) == turn_assistant_text,
-            // Tool-only subagent turns (for example finishing via MCP `tasks.complete`
-            // without emitting trailing prose) record `Some("")` for the final turn
-            // once assistant records land on disk while projection holds assistant
-            // tool/thought rows strictly after the final user prompt.
-            Some("") => !snapshot.is_empty() && turn_assistant_text.is_none() && turn_had_assistant,
-            _ => false,
+
+        let primary_matches = snapshot.last_user.as_deref() == proj_user
+            && match snapshot.last_assistant.as_deref() {
+                Some(text) if !text.is_empty() => Some(text) == turn_assistant_text,
+                // Tool-only subagent turns (for example finishing via MCP `tasks.complete`
+                // without emitting trailing prose) record `Some("")` for the final turn
+                // once assistant records land on disk while projection holds assistant
+                // tool/thought rows strictly after the final user prompt.
+                Some("") => {
+                    !snapshot.is_empty() && turn_assistant_text.is_none() && turn_had_assistant
+                }
+                _ => false,
+            };
+        if primary_matches {
+            return true;
         }
+
+        // Cold `session/load` of an already-compacted transcript replays the
+        // post-compaction `isCompactSummary` prompt as the latest user message
+        // (and when `/compact` was the final action, has no subsequent assistant turn).
+        if let Some((summary_user, summary_assistant)) = &snapshot.compact_replay {
+            if proj_user == Some(summary_user.as_str()) {
+                return match summary_assistant.as_deref() {
+                    Some("") => turn_assistant_text.is_none() && turn_had_assistant,
+                    Some(text) => Some(text) == turn_assistant_text,
+                    None => turn_assistant_text.is_none() && !turn_had_assistant,
+                };
+            }
+        }
+        false
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5694,6 +6135,29 @@ impl<P: AcpProvider> AcpDriver<P> {
                             Err(rejected) => (AgentSessionStatus::Failed, Some(prompt_failed::<P>(&rejected))),
                         };
                         Self::clear_permissions(&session, &mirror, &tx).await;
+                        if session.connected.load(Ordering::Acquire) {
+                            let deferred = session
+                                .pending_model
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .take();
+                            if let Some(deferred_model) = deferred {
+                                if let Err(err) = Self::apply_model_on(
+                                    &session,
+                                    &mirror,
+                                    &tx,
+                                    &deferred_model,
+                                    false,
+                                )
+                                .await
+                                {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "could not apply deferred ACP model switch after turn"
+                                    );
+                                }
+                            }
+                        }
                         Self::status(&session, &mirror, &tx, status, error).await;
                         {
                             let mut state = session.state.lock().await;
@@ -5751,8 +6215,10 @@ impl<P: AcpProvider> AcpDriver<P> {
                         }
                     }
                     Some(ack) = context.evict_rx.recv(), if P::IDLE_RETIREMENT => {
+                        let cap = context.max_connections.load(Ordering::Acquire);
                         let still_at_capacity = !ack.is_closed()
-                            && context.sessions.lock().unwrap().len() >= MAX_CONNECTIONS;
+                            && cap > 0
+                            && context.sessions.lock().unwrap().len() >= cap;
                         if still_at_capacity {
                             if let Some(kind) = Self::retire_idle(&session, &context, &mut events, &mirror, &tx, &stop, true).await {
                                 pending_evict_ack = Some(ack);
@@ -6202,6 +6668,45 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
                 .map_err(AgentError::Network)
         })
     }
+    fn background_session<'a>(&'a self, id: &'a str) -> AgentFuture<'a, ()> {
+        Box::pin(async move {
+            if !P::SUPPORTS_BACKGROUND_SESSION {
+                return Err(AgentError::Unsupported("background_session".into()));
+            }
+            if let Some(live) = self.terminal_live(id).await {
+                return Err(AgentError::TerminalInteraction(Box::new(live.runtime)));
+            }
+            let session = self
+                .retained(id)
+                .ok_or_else(|| AgentError::SessionNotFound(id.into()))?;
+            if !session.connected.load(Ordering::Acquire) {
+                return Err(AgentError::NotAvailable("ACP connection ended".into()));
+            }
+            let acp_id = session.state.lock().await.acp_id().to_owned();
+            let result = session
+                .client
+                .request_with_timeout(
+                    "_session/background",
+                    json!({ "sessionId": acp_id }),
+                    RPC_TIMEOUT,
+                )
+                .await
+                .map_err(|error| {
+                    let text = error.to_string();
+                    if text.contains("-32601") || text.contains("Method not found") {
+                        AgentError::NotAvailable(
+                            "Reload or reopen this Claude Code session after Gateway restart to enable Run in background".into(),
+                        )
+                    } else {
+                        AgentError::RequestFailed(text)
+                    }
+                })?;
+            if result["backgrounded"].as_bool() == Some(true) {
+                session.state.lock().await.background_work = true;
+            }
+            Ok(())
+        })
+    }
     fn reply_permission<'a>(
         &'a self,
         id: &'a str,
@@ -6339,6 +6844,15 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
     fn refresh_session_mcp<'a>(&'a self, id: &'a str) -> AgentFuture<'a, bool> {
         Box::pin(async move {
             self.prepare_selected_session(id).await?;
+            if !self.session_mcp_connected(id, None).await?
+                && self
+                    .start_servers(Some(id))
+                    .await
+                    .as_array()
+                    .is_some_and(|servers| !servers.is_empty())
+            {
+                let _ = self.restart_with_instructions(id).await;
+            }
             self.session_mcp_connected(id, None).await
         })
     }
@@ -6668,8 +7182,10 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
             self.owned.lock().unwrap().forget(id);
             self.instructions.lock().unwrap().remove(id);
             self.launch_bypass.lock().unwrap().remove(id);
+            self.directory_overrides.lock().unwrap().remove(id);
             let mapped_native = self.native_ids.lock().unwrap().remove(id);
             self.save_launch_bypass(id, false).await;
+            self.save_session_directory(id, None).await;
             let _ = self.queue().clear(id);
             if let Some(db) = self.store.get() {
                 session_models::forget(db, P::KIND, id).await;
@@ -6677,11 +7193,116 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
             }
             if let Some(native) = mapped_native.filter(|n| n != id) {
                 self.launch_bypass.lock().unwrap().remove(&native);
+                self.directory_overrides.lock().unwrap().remove(&native);
                 self.save_launch_bypass(&native, false).await;
+                self.save_session_directory(&native, None).await;
             }
             if let Some(metadata) = self.session_metadata.lock().await.as_mut() {
                 metadata.sessions.remove(id);
             }
+            Ok(())
+        })
+    }
+    fn move_session<'a>(&'a self, id: &'a str, directory: &'a str) -> AgentFuture<'a, ()> {
+        Box::pin(async move {
+            let trimmed = directory.trim();
+            let normalized = if trimmed == "/" {
+                "/"
+            } else {
+                trimmed.trim_end_matches('/')
+            };
+            if normalized.is_empty()
+                || !std::path::Path::new(normalized).is_absolute()
+                || !std::path::Path::new(normalized).is_dir()
+            {
+                return Err(AgentError::WorkspaceMissing(directory.to_owned()));
+            }
+            if let Some(live) = self.terminal_live(id).await {
+                return Err(AgentError::TerminalInteraction(Box::new(live.runtime)));
+            }
+            let _mutation = self.mutations.lock().await;
+            let mut updated_info = if let Some(session) = self.retained(id) {
+                let _retirement = session.retirement.lock().await;
+                if session.busy.load(Ordering::Acquire) {
+                    return Err(AgentError::InvalidRequest(format!(
+                        "cannot move a running {} session",
+                        P::LABEL
+                    )));
+                }
+                let info = {
+                    let state = session.state.lock().await;
+                    if state.info.status == AgentSessionStatus::Busy {
+                        return Err(AgentError::InvalidRequest(format!(
+                            "cannot move a running {} session",
+                            P::LABEL
+                        )));
+                    }
+                    state.info.clone()
+                };
+                if info.directory.as_deref() == Some(normalized) {
+                    return Ok(());
+                }
+                session.client.shutdown().await;
+                tokio::time::timeout(RETIREMENT_TIMEOUT, session.finished.cancelled())
+                    .await
+                    .map_err(|_| {
+                        AgentError::NotAvailable(format!(
+                            "{} did not stop before moving directories; try again",
+                            P::LABEL
+                        ))
+                    })?;
+                self.sessions.lock().unwrap().remove(id);
+                info
+            } else {
+                let dormant = self.dormant.lock().unwrap().get(id).cloned();
+                match dormant {
+                    Some(entry) => self.dormant_info(id, &entry).await?,
+                    None => self.native_session_info(id).await?,
+                }
+            };
+
+            let native_target = self
+                .native_ids
+                .lock()
+                .unwrap()
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| id.to_owned());
+            if let Some(fut) = P::move_native_session(&native_target, normalized) {
+                fut.await?;
+            }
+
+            let new_dir = normalized.to_owned();
+            self.directory_overrides
+                .lock()
+                .unwrap()
+                .insert(id.to_owned(), new_dir.clone());
+            self.save_session_directory(id, Some(&new_dir)).await;
+            if native_target != id {
+                self.directory_overrides
+                    .lock()
+                    .unwrap()
+                    .insert(native_target.clone(), new_dir.clone());
+                self.save_session_directory(&native_target, Some(&new_dir))
+                    .await;
+            }
+            updated_info.directory = Some(new_dir.clone());
+            updated_info.updated_ms = mapper::now_ms();
+            if let Some(entry) = self.dormant.lock().unwrap().get_mut(id) {
+                entry.info.directory = Some(new_dir);
+                entry.info.updated_ms = updated_info.updated_ms;
+            }
+            self.invalidate_session_lists().await;
+            let seq = self.mirror.update_session(updated_info.clone()).await;
+            Self::emit(
+                &self.mirror,
+                &self.tx,
+                AgentDomainEvent::SessionUpdated {
+                    asid: updated_info.asid.clone(),
+                    info: Box::new(updated_info),
+                    seq,
+                },
+            );
             Ok(())
         })
     }
@@ -9003,5 +9624,56 @@ for line in sys.stdin:
         assert_eq!(info.title, "Native ACP Title");
         driver.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn absorb_replay_coalesces_latest_wins_metadata_across_long_sessions() {
+        type ClaudeTestDriver = AcpDriver<crate::agents::adapters::claude::driver::ClaudeProvider>;
+        let mut projection = Projection::default();
+        let mut deferred = Vec::new();
+        let mut deferred_bytes = 0usize;
+        let big_catalog = "x".repeat(64 * 1024);
+
+        // Replay > 24 MiB (3x MAX_DEFERRED_REPLAY_BYTES) of repeated session
+        // metadata updates across 400 turns; latest-wins coalescing keeps
+        // deferred memory tiny while retaining the final turn's metadata.
+        for turn in 0..400u64 {
+            for update in [
+                json!({
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [{"name": format!("cmd-{turn}"), "description": big_catalog}]
+                }),
+                json!({
+                    "sessionUpdate": "usage_update",
+                    "used": turn * 1000,
+                    "size": 200_000
+                }),
+                json!({
+                    "sessionUpdate": "current_mode_update",
+                    "currentModeId": if turn % 2 == 0 { "code" } else { "plan" }
+                }),
+            ] {
+                ClaudeTestDriver::absorb_replay(
+                    Some("ses-long"),
+                    json!({"sessionId": "ses-long", "update": update}),
+                    &mut projection,
+                    &mut deferred,
+                    &mut deferred_bytes,
+                )
+                .expect("coalesced session metadata replay must not overflow budget");
+            }
+        }
+
+        assert_eq!(deferred.len(), 3);
+        assert!(deferred_bytes < 256 * 1024);
+        assert_eq!(
+            deferred[0]["update"]["availableCommands"][0]["name"].as_str(),
+            Some("cmd-399")
+        );
+        assert_eq!(deferred[1]["update"]["used"].as_u64(), Some(399_000));
+        assert_eq!(
+            deferred[2]["update"]["currentModeId"].as_str(),
+            Some("plan")
+        );
     }
 }

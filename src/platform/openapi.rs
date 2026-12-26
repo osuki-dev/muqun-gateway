@@ -1479,6 +1479,14 @@ fn tasks_fleet_mcp_paths() -> Vec<(&'static str, Value)> {
             }}),
         ),
         (
+            "/api/tasks/{id}/timeline",
+            json!({ "get": {
+                "summary": "Read recent compact timeline items of a session-backed task the caller owns (supports cursor and limit=1..50). Requires task_timeline_v1",
+                "parameters": [path_param("id")],
+                "responses": read_responses
+            }}),
+        ),
+        (
             "/api/tasks/{id}/cancel",
             json!({ "post": {
                 "summary": "Interrupt the agent or send Ctrl-C to the command",

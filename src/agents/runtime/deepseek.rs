@@ -333,6 +333,18 @@ impl AgentRuntime {
                 false
             }
             Decision::Spawn(mut launch) => {
+                #[cfg(not(test))]
+                if let Some(unit) = active_deepseek_scope().await {
+                    let mut slot = self.deepseek_spawn.lock().await;
+                    if !slot.backed_off(now) {
+                        tracing::warn!(
+                            "{unit}.scope is still running but not answering; waiting for it \
+                             (stop it with `systemctl --user stop {unit}.scope` to start a new one)"
+                        );
+                    }
+                    slot.retry_at = Some(now + MAX_START_BACKOFF);
+                    return false;
+                }
                 let minted = self.prepare_deepseek_mcp(&mut launch).await;
                 let retirement = self
                     .mcp
@@ -527,6 +539,18 @@ fn detached(
 #[cfg(not(test))]
 fn unit() -> String {
     crate::platform::scope::agent_unit("deepseek")
+}
+
+#[cfg(not(test))]
+async fn active_deepseek_scope() -> Option<String> {
+    let placement = crate::platform::scope::Placement::detect();
+    if !placement.is_scope() {
+        return None;
+    }
+    let unit = unit();
+    crate::platform::scope::scope_active(&unit)
+        .await
+        .then_some(unit)
 }
 
 /// Spawn `launch` and return a flag that becomes false when the child exits.

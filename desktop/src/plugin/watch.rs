@@ -102,13 +102,24 @@ pub fn external_plugins_fingerprint(
     map
 }
 
-/// Ensure `<config_dir>/muqun-desktop/plugins` exists with an up-to-date shared
-/// `node_modules/@muqun/desktop` SDK so agent-authored plugins work with zero `bun install`.
+/// Ensure `<config_dir>/muqun-desktop/plugins` and writable bundled/workspace TypeScript
+/// plugin roots carry an up-to-date shared `node_modules/@muqun/desktop` SDK so plugins
+/// work with zero `bun install`.
 pub fn prepare_user_plugin_dirs() {
     if let Some(config_dir) = dirs::config_dir() {
         let user_plugins = config_dir.join("muqun-desktop").join("plugins");
         if std::fs::create_dir_all(&user_plugins).is_ok() {
             packages::ensure_shared_plugins_sdk(&user_plugins);
+        }
+    }
+    for dir in crate::platform::bundled_plugin_dirs() {
+        if dir.is_dir() {
+            packages::ensure_shared_plugins_sdk(&dir);
+        }
+    }
+    for workspace_dir in [Path::new("desktop/plugins"), Path::new("plugins")] {
+        if workspace_dir.is_dir() {
+            packages::ensure_shared_plugins_sdk(workspace_dir);
         }
     }
 }
@@ -168,6 +179,7 @@ pub fn verify_plugin_cli(mut args: impl Iterator<Item = OsString>) -> anyhow::Re
             .lifecycle
             .as_ref()
             .and_then(|l| l.entry.as_deref()),
+        manifest.contributes.mcp.as_ref().map(|m| m.entry.as_str()),
     ]
     .into_iter()
     .flatten()
@@ -187,6 +199,18 @@ pub fn verify_plugin_cli(mut args: impl Iterator<Item = OsString>) -> anyhow::Re
             .map_err(|e| anyhow::anyhow!("Worker smoke test failed: {e}"))?;
     }
 
+    let mut mcp_smoke = serde_json::Value::Null;
+    if let Some(mcp_spec) = manifest.contributes.mcp.as_ref() {
+        let verified = plugin
+            .smoke_test_mcp(&mcp_spec.entry)
+            .map_err(|e| anyhow::anyhow!("MCP capability smoke test failed: {e}"))?;
+        mcp_smoke = json!({
+            "id": mcp_spec.id,
+            "scope": mcp_spec.scope.as_gateway_str(),
+            "probe": verified,
+        });
+    }
+
     let fences: Vec<_> = manifest
         .contributes
         .markdown_fences
@@ -204,7 +228,9 @@ pub fn verify_plugin_cli(mut args: impl Iterator<Item = OsString>) -> anyhow::Re
         "markdownFences": fences,
         "hasWorker": manifest.worker_entry.is_some(),
         "hasLifecycle": manifest.contributes.lifecycle.is_some(),
+        "hasMcp": manifest.contributes.mcp.is_some(),
         "workerPing": worker_ping,
+        "mcp": mcp_smoke,
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
