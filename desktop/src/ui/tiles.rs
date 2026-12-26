@@ -38,6 +38,15 @@ pub struct TileCardDrag {
     pub start_rect: Option<[f32; 4]>,
 }
 
+/// Active drag of a plugin tab out of the right Dock toward the tile grid.
+#[derive(Debug, Clone)]
+pub struct DockPluginDrag {
+    pub plugin_id: String,
+    pub pointer: [f32; 2],
+    pub over: Option<usize>,
+    pub zone: Option<dwindle::DropZone>,
+}
+
 /// Minimum pointer drag hit-zone width across a docked split divider/gap.
 const MIN_SPLIT_GRIP: f32 = 7.0;
 /// A pane header's height.
@@ -156,8 +165,9 @@ fn placed_rects(s: &UiState) -> Vec<(usize, dwindle::Rect)> {
             rects.push((
                 i,
                 fit_floating(
-                    t.floating_rect
-                        .unwrap_or_else(|| UiState::default_floating_rect(i, s.tile_grid)),
+                    t.floating_rect.unwrap_or_else(|| {
+                        UiState::default_floating_rect_for_tile(Some(t), i, s.tile_grid)
+                    }),
                     s.tile_grid,
                 ),
             ));
@@ -1895,7 +1905,9 @@ pub(super) fn header_tile_drag(s: &mut UiState, i: usize, d: &mut rune::Drag) {
                     .tiles
                     .get(i)
                     .and_then(|t| t.floating_rect)
-                    .unwrap_or_else(|| UiState::default_floating_rect(i, s.tile_grid));
+                    .unwrap_or_else(|| {
+                        UiState::default_floating_rect_for_tile(s.tiles.get(i), i, s.tile_grid)
+                    });
                 if let Some(tile) = s.tiles.get_mut(i) {
                     tile.floating_rect = Some(rect);
                 }
@@ -2016,6 +2028,89 @@ fn hit_test_tile_drag(s: &mut UiState, px: f32, py: f32) -> bool {
     false
 }
 
+pub(super) fn dock_plugin_drag(s: &mut UiState, plugin_id: &str, d: &mut rune::Drag) {
+    match d.phase {
+        Phase::Down => {
+            s.dock_plugin_drag = None;
+        }
+        Phase::Move => {
+            if d.dx.hypot(d.dy) < 8.0 || d.dx > -16.0 {
+                if d.dx > -8.0 {
+                    s.dock_plugin_drag = None;
+                }
+                return;
+            }
+            let [w, h] = if s.tile_grid[0] > 10.0 && s.tile_grid[1] > 10.0 {
+                s.tile_grid
+            } else {
+                [1080.0, 760.0]
+            };
+            let px = w + d.start_x + d.dx;
+            let py = (d.start_y + d.dy).clamp(0.0, h);
+            if px >= w {
+                s.dock_plugin_drag = None;
+                return;
+            }
+            const EDGE: f32 = 24.0;
+            let mut over = None;
+            let mut zone = if px >= w - EDGE {
+                Some(dwindle::DropZone::Right)
+            } else if px <= EDGE {
+                Some(dwindle::DropZone::Left)
+            } else if py <= EDGE {
+                Some(dwindle::DropZone::Top)
+            } else if py >= h - EDGE {
+                Some(dwindle::DropZone::Bottom)
+            } else {
+                None
+            };
+            if zone.is_none() {
+                let hits = placed_rects(s);
+                if hits.is_empty() {
+                    zone = Some(dwindle::drop_zone([0.0, 0.0, w, h], px.max(0.0), py));
+                } else {
+                    for (i, rect) in hits {
+                        if s.tiles[i].popped
+                            || s.tile_layout_mode() == crate::config::TileLayoutMode::Floating
+                        {
+                            continue;
+                        }
+                        let [x, y, rw, rh] = rect;
+                        if px >= x && px <= x + rw && py >= y && py <= y + rh {
+                            over = Some(i);
+                            zone = Some(dwindle::drop_zone(rect, px, py));
+                            break;
+                        }
+                    }
+                }
+            }
+            s.dock_plugin_drag = Some(DockPluginDrag {
+                plugin_id: plugin_id.to_owned(),
+                pointer: [px, py],
+                over,
+                zone,
+            });
+        }
+        Phase::Up => {
+            let Some(drag) = s.dock_plugin_drag.take() else {
+                return;
+            };
+            s.switch_plugin_surface(&drag.plugin_id, crate::plugin::PluginSlot::Tile);
+            if let (Some(src), Some(zone)) = (s.tile_of_plugin(&drag.plugin_id), drag.zone) {
+                s.tiles[src].popped = false;
+                s.set_tile_layout_mode(crate::config::TileLayoutMode::Dwindle);
+                if let Some(dst) = drag.over.filter(|&dst| dst != src) {
+                    s.drop_tile_on(src, dst, zone);
+                } else if zone != dwindle::DropZone::Center {
+                    s.tile_tree = dwindle::move_to_edge(&s.tile_layout(), src, zone);
+                    s.focus_tile(src);
+                    s.persist_tiles();
+                }
+            }
+        }
+    }
+}
+
 /// The dock is a placement target of the shared window host, not of any
 /// particular plugin. Keep the stage edge available for ordinary splits.
 fn can_drop_in_dock(s: &UiState, drag: &TileCardDrag) -> bool {
@@ -2043,24 +2138,28 @@ fn can_drop_in_dock(s: &UiState, drag: &TileCardDrag) -> bool {
 }
 
 fn drop_preview_overlay(s: &UiState, k: &Kit) -> Option<El> {
-    let drag = s.tile_card_drag.as_ref()?;
-    if can_drop_in_dock(s, drag) {
-        return Some(
-            el().key("tile-dock-drop-preview")
-                .absolute((s.tile_grid[0] - 90.0).max(0.0), 0.0)
-                .w(90.0)
-                .h(s.tile_grid[1])
-                .fill(k.c.bg_accent.alpha(0.25))
-                .child(text(tr_ref(s.cfg.general.language, "Dock")).color(k.c.text_base))
-                .a11y_hidden(),
-        );
-    }
-    let zone = drag.zone?;
-    let rect = match drag.over {
+    let (over, zone) = if let Some(drag) = s.tile_card_drag.as_ref() {
+        if can_drop_in_dock(s, drag) {
+            return Some(
+                el().key("tile-dock-drop-preview")
+                    .absolute((s.tile_grid[0] - 90.0).max(0.0), 0.0)
+                    .w(90.0)
+                    .h(s.tile_grid[1])
+                    .fill(k.c.bg_accent.alpha(0.25))
+                    .child(text(tr_ref(s.cfg.general.language, "Dock")).color(k.c.text_base))
+                    .a11y_hidden(),
+            );
+        }
+        (drag.over, drag.zone?)
+    } else {
+        let drag = s.dock_plugin_drag.as_ref()?;
+        (drag.over, drag.zone?)
+    };
+    let rect = match over {
         Some(dst) => placed_rects(s).into_iter().find(|(i, _)| *i == dst)?.1,
         None => [0.0, 0.0, s.tile_grid[0], s.tile_grid[1]],
     };
-    let [x, y, pw, ph] = if drag.over.is_none() {
+    let [x, y, pw, ph] = if over.is_none() {
         match zone {
             dwindle::DropZone::Left => [0.0, 0.0, rect[2] * 0.3, rect[3]],
             dwindle::DropZone::Right => [rect[2] * 0.7, 0.0, rect[2] * 0.3, rect[3]],

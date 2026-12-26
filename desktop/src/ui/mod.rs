@@ -1006,6 +1006,8 @@ pub struct UiState {
     pub tile_grid: [f32; 2],
     /// Active tile split gap path being dragged.
     pub tile_drag: Option<Vec<bool>>,
+    /// Active drag of a plugin tab out of the right Dock toward the tile grid.
+    pub dock_plugin_drag: Option<tiles::DockPluginDrag>,
     /// The saved split was put back once sessions were listed.
     tiles_restored: bool,
     /// Registered desktop plugins.
@@ -1313,6 +1315,7 @@ impl UiState {
             pending_start: None,
             tile_grid: [0.0; 2],
             tile_drag: None,
+            dock_plugin_drag: None,
             listed_agents: HashSet::new(),
             tiles_restored: false,
             plugins: crate::plugin::PluginRegistry::default_registry(),
@@ -5798,11 +5801,31 @@ impl UiState {
 
     /// Default cascaded floating window rect for tile `i` within `stage`.
     pub fn default_floating_rect(i: usize, stage: [f32; 2]) -> [f32; 4] {
+        Self::default_floating_rect_for_tile(None, i, stage)
+    }
+
+    /// Default floating window rect tailored to `tile` (e.g. compact portrait size for `simfarm`).
+    pub fn default_floating_rect_for_tile(
+        tile: Option<&Tile>,
+        i: usize,
+        stage: [f32; 2],
+    ) -> [f32; 4] {
         let sw = if stage[0] > 100.0 { stage[0] } else { 1120.0 };
         let sh = if stage[1] > 100.0 { stage[1] } else { 760.0 };
+        let step = (i % 6) as f32 * 32.0;
+        let is_portrait_simulator = matches!(
+            tile.map(|t| &t.content),
+            Some(TileContent::Custom { kind, .. }) if kind == "simfarm"
+        );
+        if is_portrait_simulator {
+            let w = 436.0_f32.min((sw - 48.0).max(340.0));
+            let h = (sh * 0.84).clamp(420.0, 820.0_f32.min((sh - 40.0).max(420.0)));
+            let x = (sw - w - 28.0 - step).max(16.0);
+            let y = (24.0 + step).min((sh - h - 16.0).max(16.0));
+            return [x, y, w, h];
+        }
         let w = (sw * 0.56).clamp(420.0, (sw - 48.0).max(420.0));
         let h = (sh * 0.68).clamp(320.0, (sh - 48.0).max(320.0));
-        let step = (i % 6) as f32 * 32.0;
         let x = (36.0 + step).min((sw - w - 16.0).max(16.0));
         let y = (28.0 + step).min((sh - h - 16.0).max(16.0));
         [x, y, w, h]
@@ -5820,7 +5843,8 @@ impl UiState {
             let grid = self.tile_grid;
             for (i, t) in self.tiles.iter_mut().enumerate() {
                 if t.floating_rect.is_none() {
-                    t.floating_rect = Some(Self::default_floating_rect(i, grid));
+                    let rect = Self::default_floating_rect_for_tile(Some(t), i, grid);
+                    t.floating_rect = Some(rect);
                 }
             }
         }
@@ -5949,7 +5973,8 @@ impl UiState {
         }
         self.tiles[i].popped = next;
         if next && self.tiles[i].floating_rect.is_none() {
-            self.tiles[i].floating_rect = Some(Self::default_floating_rect(i, grid));
+            let rect = Self::default_floating_rect_for_tile(self.tiles.get(i), i, grid);
+            self.tiles[i].floating_rect = Some(rect);
         }
         self.focus_tile(i);
     }
