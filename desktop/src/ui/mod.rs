@@ -622,6 +622,15 @@ pub struct TimelineSearch {
 }
 
 /// Main-thread UI state owned by Rune.
+/// Unsent composer draft text, pills, staged attachments, and local image
+/// previews stashed while browsing Up/Down prompt history.
+#[derive(Clone)]
+pub struct PromptDraftStash {
+    pub draft: TextEdit,
+    pub staged: Vec<StagedFile>,
+    pub previews: Vec<(u64, PathBuf)>,
+}
+
 pub struct UiState {
     pub session_open_errors: HashMap<String, String>,
     computer_generations: HashMap<String, u64>,
@@ -910,10 +919,15 @@ pub struct UiState {
     pub splash: Option<splash::Splash>,
     /// Previous session id before last switch (for Ctrl+Tab switching).
     pub last_selected: Option<String>,
-    /// Prompt history for up/down recall in the composer.
+    /// Legacy global prompt history list (kept for config migration/compatibility).
     pub prompt_history: Vec<String>,
-    pub prompt_history_cursor: Option<usize>,
-    pub prompt_history_draft_stash: Option<String>,
+    /// Per-session prompt history entries (text + attached images/files), keyed by `asid` or `"__start__"`.
+    pub session_prompt_history:
+        std::collections::BTreeMap<String, Vec<crate::config::PromptHistoryEntry>>,
+    /// Per-session Up/Down history recall cursor.
+    pub prompt_history_cursors: HashMap<String, usize>,
+    /// Per-session stashed unsent draft (text, pills, staged attachments, and local previews) while browsing history.
+    pub prompt_history_stashes: HashMap<String, PromptDraftStash>,
     /// Whether the composer prompt history picker popup is open.
     pub composer_history_open: bool,
     pub composer_queue_expanded: bool,
@@ -1056,6 +1070,7 @@ impl UiState {
         );
         let start_agent = cfg.general.last_agent.clone().unwrap_or_default();
         let prompt_history = cfg.ui.prompt_history.clone();
+        let session_prompt_history = cfg.ui.session_prompt_history.clone();
         let start_cwd_text = if !matches!(cfg.current_computer.as_str(), "" | "self" | "local") {
             "~".to_owned()
         } else if !start_agent.is_empty() {
@@ -1256,8 +1271,9 @@ impl UiState {
             splash: None,
             last_selected: None,
             prompt_history,
-            prompt_history_cursor: None,
-            prompt_history_draft_stash: None,
+            session_prompt_history,
+            prompt_history_cursors: HashMap::new(),
+            prompt_history_stashes: HashMap::new(),
             composer_history_open: false,
             composer_queue_expanded: false,
             composer_queue_page: None,
@@ -3054,78 +3070,482 @@ impl UiState {
         }
     }
 
-    /// Record a non-empty submitted prompt into history.
-    pub fn record_prompt_history(&mut self, text: &str) {
+    /// Active session/start scope key for per-conversation prompt history.
+    pub fn prompt_history_scope_for(&self, slot: Slot) -> String {
+        match slot {
+            Slot::Start => "__start__".to_owned(),
+            Slot::Session => self
+                .selected
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "__default__".to_owned()),
+        }
+    }
+
+    pub fn active_prompt_history_scope(&self) -> String {
+        let slot = if self.mode == Mode::Session {
+            Slot::Session
+        } else {
+            Slot::Start
+        };
+        self.prompt_history_scope_for(slot)
+    }
+
+    pub fn active_prompt_history_cursor(&self, slot: Slot) -> Option<usize> {
+        let scope = self.prompt_history_scope_for(slot);
+        self.prompt_history_cursors.get(&scope).copied()
+    }
+
+    /// Effective per-session prompt history entries (oldest first): merges any
+    /// user messages from that session's loaded timeline (with their images)
+    /// ahead of locally recorded composer submissions so existing conversations
+    /// immediately recall their own history without cross-session leakage.
+    pub fn prompt_history_entries_for(&self, slot: Slot) -> Vec<crate::config::PromptHistoryEntry> {
+        use crate::config::{PromptHistoryAttachment, PromptHistoryEntry};
+        let scope = self.prompt_history_scope_for(slot);
+        let recorded = self
+            .session_prompt_history
+            .get(&scope)
+            .cloned()
+            .unwrap_or_default();
+        if slot == Slot::Start {
+            return recorded;
+        }
+        let Some(tl) = self.timelines.get(&scope) else {
+            return recorded;
+        };
+        let mut from_timeline: Vec<PromptHistoryEntry> = Vec::new();
+        for item in &tl.items {
+            if item.role != muqun_gateway::agents::TimelineRole::User {
+                continue;
+            }
+            let muqun_gateway::agents::AgentPart::Text { text: raw } = &item.part else {
+                continue;
+            };
+            if muqun_gateway::agents::ports::agent::task_notice_body(raw).is_some()
+                || parts::message::parse_orchestration_notice(raw).is_some()
+            {
+                continue;
+            }
+            let clean = muqun_gateway::agents::ports::agent::without_gateway_prompt_wrappers(raw)
+                .trim()
+                .to_owned();
+            let img_paths = parts::images::item_image_paths(self, &scope, item);
+            if clean.is_empty() && img_paths.is_empty() {
+                continue;
+            }
+            let mut attachments = Vec::new();
+            for (idx, p) in img_paths.iter().enumerate() {
+                let path_str = p.to_string_lossy().into_owned();
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "image.png".into());
+                let size = std::fs::metadata(p).map(|m| m.len() as usize).unwrap_or(0);
+                let marker = format!("[Image #{}]", idx + 1);
+                let inline_index = clean.contains(&marker).then_some(idx + 1);
+                let preview_path = p.is_file().then(|| path_str.clone());
+                attachments.push(PromptHistoryAttachment {
+                    path: path_str,
+                    name,
+                    size,
+                    image: true,
+                    inline_index,
+                    preview_path,
+                });
+            }
+            let candidate = PromptHistoryEntry {
+                text: clean,
+                attachments,
+            };
+            if from_timeline.last() != Some(&candidate) {
+                from_timeline.push(candidate);
+            }
+        }
+        if recorded.is_empty() {
+            const MAX_HISTORY: usize = 50;
+            if from_timeline.len() > MAX_HISTORY {
+                from_timeline.drain(0..from_timeline.len() - MAX_HISTORY);
+            }
+            return from_timeline;
+        }
+        // Append recorded entries that aren't already identical at the tail of timeline history.
+        for entry in recorded {
+            let already_recent = from_timeline.iter().rev().take(4).any(|existing| {
+                existing.text == entry.text && existing.attachments.len() == entry.attachments.len()
+            });
+            if already_recent {
+                // Prefer `recorded` attachment metadata (carries exact local preview/staged info).
+                if let Some(pos) = from_timeline
+                    .iter()
+                    .rposition(|existing| existing.text == entry.text)
+                {
+                    from_timeline[pos] = entry;
+                }
+            } else {
+                from_timeline.push(entry);
+            }
+        }
+        const MAX_HISTORY: usize = 50;
+        if from_timeline.len() > MAX_HISTORY {
+            from_timeline.drain(0..from_timeline.len() - MAX_HISTORY);
+        }
+        from_timeline
+    }
+
+    /// Build a [`crate::config::PromptHistoryEntry`] from a draft editor and its staged files.
+    pub fn build_prompt_history_entry(
+        &self,
+        draft: &TextEdit,
+        staged: &[crate::model::compose::StagedFile],
+    ) -> Option<crate::config::PromptHistoryEntry> {
+        use crate::config::{PromptHistoryAttachment, PromptHistoryEntry};
+        let t = draft.text.trim().to_owned();
+        if t.is_empty() && staged.is_empty() {
+            return None;
+        }
+        let pill_tokens: Vec<u64> = draft
+            .pills()
+            .filter_map(|(_, id)| id.strip_prefix("image:")?.parse::<u64>().ok())
+            .collect();
+        let unpilled_images = staged
+            .iter()
+            .filter(|f| f.image && f.draft_token.is_none())
+            .count();
+        let mut attachments = Vec::with_capacity(staged.len());
+        for file in staged {
+            let inline_index = file.draft_token.and_then(|tok| {
+                pill_tokens
+                    .iter()
+                    .position(|&p| p == tok)
+                    .map(|pos| unpilled_images + pos + 1)
+            });
+            let preview_path = file
+                .draft_token
+                .and_then(|tok| self.pending_image_previews.get(&tok))
+                .filter(|p| p.is_file())
+                .map(|p| p.to_string_lossy().into_owned())
+                .or_else(|| {
+                    std::path::Path::new(&file.path)
+                        .is_file()
+                        .then(|| file.path.clone())
+                });
+            attachments.push(PromptHistoryAttachment {
+                path: file.path.clone(),
+                name: file.name.clone(),
+                size: file.size,
+                image: file.image,
+                inline_index,
+                preview_path,
+            });
+        }
+        Some(PromptHistoryEntry {
+            text: t,
+            attachments,
+        })
+    }
+
+    /// Record a submitted prompt (with any attached images/files) into `scope`'s history.
+    pub fn record_prompt_history_for_scope(
+        &mut self,
+        scope: &str,
+        entry: crate::config::PromptHistoryEntry,
+    ) {
         const MAX_PROMPT_HISTORY: usize = 50;
+        if scope.trim().is_empty() || (entry.text.trim().is_empty() && entry.attachments.is_empty())
+        {
+            return;
+        }
+        let list = self
+            .session_prompt_history
+            .entry(scope.to_owned())
+            .or_default();
+        if list.last() != Some(&entry) {
+            list.push(entry);
+            if list.len() > MAX_PROMPT_HISTORY {
+                let drop_count = list.len() - MAX_PROMPT_HISTORY;
+                list.drain(0..drop_count);
+            }
+            let snapshot = list.clone();
+            self.edit(ConfigEdit::SessionPromptHistory {
+                scope: scope.to_owned(),
+                entries: snapshot,
+            });
+        }
+        self.prompt_history_cursors.remove(scope);
+        self.prompt_history_stashes.remove(scope);
+    }
+
+    /// Record a plain-text prompt into the active session's history.
+    pub fn record_prompt_history(&mut self, text: &str) {
         let t = text.trim();
         if t.is_empty() {
             return;
         }
-        if self.prompt_history.last().map(|s| s.as_str()) != Some(t) {
-            self.prompt_history.push(t.to_string());
-            if self.prompt_history.len() > MAX_PROMPT_HISTORY {
-                let drop_count = self.prompt_history.len() - MAX_PROMPT_HISTORY;
-                self.prompt_history.drain(0..drop_count);
-            }
-            self.edit(ConfigEdit::PromptHistory(self.prompt_history.clone()));
-        }
-        self.prompt_history_cursor = None;
-        self.prompt_history_draft_stash = None;
+        let scope = self.active_prompt_history_scope();
+        self.record_prompt_history_for_scope(
+            &scope,
+            crate::config::PromptHistoryEntry::text_only(t),
+        );
     }
 
-    /// Navigate backward in prompt history (Up arrow).
-    pub fn prompt_history_prev(&mut self) -> bool {
-        if self.prompt_history.is_empty() {
+    /// Record the current composer draft + staged attachments for `slot` into `target_scope`.
+    pub fn record_slot_prompt_history(&mut self, slot: Slot, target_scope: Option<&str>) {
+        let (draft_clone, staged_clone) = match slot {
+            Slot::Session => (self.draft.clone(), self.staged.clone()),
+            Slot::Start => (self.start_draft.clone(), self.start_staged.clone()),
+        };
+        let Some(entry) = self.build_prompt_history_entry(&draft_clone, &staged_clone) else {
+            return;
+        };
+        let scope = target_scope
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.prompt_history_scope_for(slot));
+        self.record_prompt_history_for_scope(&scope, entry.clone());
+        if slot == Slot::Start && scope != "__start__" {
+            self.record_prompt_history_for_scope("__start__", entry);
+        }
+    }
+
+    /// Apply a recalled [`crate::config::PromptHistoryEntry`] into `slot`,
+    /// restoring inline `[Image #N]` pills, staged attachments, and image previews.
+    pub fn apply_prompt_history_entry(
+        &mut self,
+        slot: Slot,
+        entry: &crate::config::PromptHistoryEntry,
+    ) {
+        let mut edit = TextEdit::new(entry.text.clone());
+        let mut staged = Vec::with_capacity(entry.attachments.len());
+        let mut pill_replacements: Vec<(usize, usize, u64, String)> = Vec::new();
+
+        for att in &entry.attachments {
+            if att.image {
+                if let Some(idx) = att.inline_index {
+                    let label = format!("[Image #{idx}]");
+                    // Locate matching `[Image #N]` in `edit.text` not already claimed.
+                    let mut search_from = 0usize;
+                    let mut matched_range = None;
+                    while let Some(rel) = edit.text[search_from..].find(&label) {
+                        let start = search_from + rel;
+                        let end = start + label.len();
+                        let overlaps = pill_replacements
+                            .iter()
+                            .any(|&(s, e, _, _)| start < e && s < end);
+                        if !overlaps {
+                            matched_range = Some((start, end));
+                            break;
+                        }
+                        search_from = end;
+                    }
+                    if let Some((start, end)) = matched_range {
+                        let tok = self.next_token;
+                        self.next_token += 1;
+                        if let Some(preview) = att
+                            .preview_path
+                            .as_deref()
+                            .map(std::path::PathBuf::from)
+                            .filter(|p| p.is_file())
+                            .or_else(|| {
+                                let p = std::path::PathBuf::from(&att.path);
+                                p.is_file().then_some(p)
+                            })
+                        {
+                            self.pending_image_previews.insert(tok, preview);
+                        }
+                        pill_replacements.push((start, end, tok, label));
+                        staged.push(crate::model::compose::StagedFile {
+                            draft_token: Some(tok),
+                            path: att.path.clone(),
+                            name: att.name.clone(),
+                            size: att.size,
+                            image: true,
+                        });
+                        continue;
+                    }
+                }
+            }
+            staged.push(crate::model::compose::StagedFile {
+                draft_token: None,
+                path: att.path.clone(),
+                name: att.name.clone(),
+                size: att.size,
+                image: att.image,
+            });
+        }
+
+        pill_replacements.sort_by_key(|&(start, _, _, _)| start);
+        for (start, end, tok, label) in pill_replacements.into_iter().rev() {
+            edit.replace_with_pill(start..end, format!("image:{tok}"), &label);
+        }
+        let end_caret = edit.text.len();
+        edit.set_caret(end_caret);
+
+        match slot {
+            Slot::Session => {
+                edit.focused = self.draft.focused;
+                self.draft = edit;
+                self.staged = staged;
+            }
+            Slot::Start => {
+                edit.focused = self.start_draft.focused;
+                self.start_draft = edit;
+                self.start_staged = staged;
+            }
+        }
+        composer::ensure_mention_pills(self, slot);
+        composer::sync_composer_images(self, slot, None);
+        let snap = match slot {
+            Slot::Session => &self.draft,
+            Slot::Start => &self.start_draft,
+        };
+        self.draft_snap = snap.text.clone();
+        self.draft_snap_caret = snap.range().1;
+    }
+
+    fn stash_current_draft_for_history(&mut self, slot: Slot, scope: &str) {
+        let (draft, staged) = match slot {
+            Slot::Session => (self.draft.clone(), self.staged.clone()),
+            Slot::Start => (self.start_draft.clone(), self.start_staged.clone()),
+        };
+        let previews: Vec<(u64, PathBuf)> = staged
+            .iter()
+            .filter_map(|f| {
+                let tok = f.draft_token?;
+                let path = self.pending_image_previews.get(&tok)?.clone();
+                Some((tok, path))
+            })
+            .collect();
+        self.prompt_history_stashes.insert(
+            scope.to_owned(),
+            PromptDraftStash {
+                draft,
+                staged,
+                previews,
+            },
+        );
+    }
+
+    fn restore_stashed_draft_from_history(&mut self, slot: Slot, stash: PromptDraftStash) {
+        for (tok, path) in stash.previews {
+            self.pending_image_previews.insert(tok, path);
+        }
+        let mut draft = stash.draft;
+        let len = draft.text.len();
+        draft.set_caret(len);
+        match slot {
+            Slot::Session => {
+                draft.focused = self.draft.focused;
+                self.draft = draft;
+                self.staged = stash.staged;
+            }
+            Slot::Start => {
+                draft.focused = self.start_draft.focused;
+                self.start_draft = draft;
+                self.start_staged = stash.staged;
+            }
+        }
+        let snap = match slot {
+            Slot::Session => &self.draft,
+            Slot::Start => &self.start_draft,
+        };
+        self.draft_snap = snap.text.clone();
+        self.draft_snap_caret = snap.range().1;
+    }
+
+    /// Navigate backward in prompt history (Up arrow) for `slot`.
+    pub fn prompt_history_prev_for(&mut self, slot: Slot) -> bool {
+        let entries = self.prompt_history_entries_for(slot);
+        if entries.is_empty() {
             return false;
         }
-        let current_cursor = self.prompt_history_cursor;
+        let scope = self.prompt_history_scope_for(slot);
+        let current_cursor = self.prompt_history_cursors.get(&scope).copied();
         let new_cursor = match current_cursor {
             None => {
-                self.prompt_history_draft_stash = Some(self.draft.text.clone());
-                self.prompt_history.len() - 1
+                self.stash_current_draft_for_history(slot, &scope);
+                entries.len() - 1
             }
             Some(0) => 0,
-            Some(idx) => idx - 1,
+            Some(idx) => idx.min(entries.len() - 1).saturating_sub(1),
         };
-        self.prompt_history_cursor = Some(new_cursor);
-        let text = self.prompt_history[new_cursor].clone();
-        let len = text.len();
-        self.draft.text = text;
-        self.draft.set_caret(len);
+        self.prompt_history_cursors.insert(scope, new_cursor);
+        let entry = entries[new_cursor].clone();
+        self.apply_prompt_history_entry(slot, &entry);
         true
     }
 
-    /// Navigate forward in prompt history (Down arrow).
-    pub fn prompt_history_next(&mut self) -> bool {
-        let Some(idx) = self.prompt_history_cursor else {
+    /// Navigate backward in prompt history (Up arrow) for the active session slot.
+    pub fn prompt_history_prev(&mut self) -> bool {
+        let slot = if self.mode == Mode::Session {
+            Slot::Session
+        } else {
+            Slot::Start
+        };
+        self.prompt_history_prev_for(slot)
+    }
+
+    /// Navigate forward in prompt history (Down arrow) for `slot`.
+    pub fn prompt_history_next_for(&mut self, slot: Slot) -> bool {
+        let entries = self.prompt_history_entries_for(slot);
+        let scope = self.prompt_history_scope_for(slot);
+        let Some(idx) = self.prompt_history_cursors.get(&scope).copied() else {
             return false;
         };
-        if idx + 1 < self.prompt_history.len() {
+        if idx + 1 < entries.len() {
             let new_cursor = idx + 1;
-            self.prompt_history_cursor = Some(new_cursor);
-            let text = self.prompt_history[new_cursor].clone();
-            let len = text.len();
-            self.draft.text = text;
-            self.draft.set_caret(len);
+            self.prompt_history_cursors.insert(scope, new_cursor);
+            let entry = entries[new_cursor].clone();
+            self.apply_prompt_history_entry(slot, &entry);
             true
         } else {
-            self.prompt_history_cursor = None;
-            let text = self.prompt_history_draft_stash.take().unwrap_or_default();
-            let len = text.len();
-            self.draft.text = text;
-            self.draft.set_caret(len);
+            self.prompt_history_cursors.remove(&scope);
+            if let Some(stash) = self.prompt_history_stashes.remove(&scope) {
+                self.restore_stashed_draft_from_history(slot, stash);
+            } else {
+                self.apply_prompt_history_entry(
+                    slot,
+                    &crate::config::PromptHistoryEntry::text_only(""),
+                );
+            }
             true
         }
     }
 
-    /// Reset prompt history cursor when user types or submits, restoring draft if stashed.
-    pub fn reset_prompt_history_cursor(&mut self) {
-        if let Some(stash) = self.prompt_history_draft_stash.take() {
-            let len = stash.len();
-            self.draft.text = stash;
-            self.draft.set_caret(len);
+    /// Navigate forward in prompt history (Down arrow) for the active session slot.
+    pub fn prompt_history_next(&mut self) -> bool {
+        let slot = if self.mode == Mode::Session {
+            Slot::Session
+        } else {
+            Slot::Start
+        };
+        self.prompt_history_next_for(slot)
+    }
+
+    /// Commit an active prompt history recall when the user edits the recalled
+    /// draft (keeps the recalled text and attached images instead of reverting).
+    pub fn commit_prompt_history_recall(&mut self, slot: Slot) {
+        let scope = self.prompt_history_scope_for(slot);
+        self.prompt_history_cursors.remove(&scope);
+        self.prompt_history_stashes.remove(&scope);
+    }
+
+    /// Cancel prompt history navigation (Escape), restoring the stashed unsent draft and attachments.
+    pub fn reset_prompt_history_cursor_for(&mut self, slot: Slot) {
+        let scope = self.prompt_history_scope_for(slot);
+        self.prompt_history_cursors.remove(&scope);
+        if let Some(stash) = self.prompt_history_stashes.remove(&scope) {
+            self.restore_stashed_draft_from_history(slot, stash);
         }
-        self.prompt_history_cursor = None;
+    }
+
+    /// Cancel prompt history navigation (Escape) on the active composer slot.
+    pub fn reset_prompt_history_cursor(&mut self) {
+        let slot = if self.mode == Mode::Session {
+            Slot::Session
+        } else {
+            Slot::Start
+        };
+        self.reset_prompt_history_cursor_for(slot);
     }
 
     /// Quote a block of text into the active composer draft.
@@ -7226,6 +7646,26 @@ impl UiState {
                         list.push(echo);
                     }
                 }
+            }
+            if let Some(pending_history) = self.session_prompt_history.remove(&pending_asid) {
+                let target_list = self
+                    .session_prompt_history
+                    .entry(asid.to_owned())
+                    .or_default();
+                for entry in pending_history {
+                    if target_list.last() != Some(&entry) {
+                        target_list.push(entry);
+                    }
+                }
+                let snapshot = target_list.clone();
+                self.edit(ConfigEdit::SessionPromptHistory {
+                    scope: asid.to_owned(),
+                    entries: snapshot,
+                });
+                self.edit(ConfigEdit::SessionPromptHistory {
+                    scope: pending_asid.clone(),
+                    entries: Vec::new(),
+                });
             }
             if self.selected.as_deref() == Some(pending_asid.as_str()) {
                 self.selected = Some(asid.to_owned());

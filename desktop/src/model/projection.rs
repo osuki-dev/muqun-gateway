@@ -92,7 +92,21 @@ fn resolves_in_place(reference: &str, resolved: &str) -> bool {
             std::path::Component::ParentDir | std::path::Component::CurDir
         )
     });
-    !stepped && tail.starts_with('/') && resolved.ends_with(tail)
+    if stepped || !tail.starts_with('/') {
+        return false;
+    }
+    if resolved.ends_with(tail) {
+        return true;
+    }
+    // `$HOME` symlinks onto user-mounted volumes (`/Volumes/...`, `/mnt/...`,
+    // `/media/...`, `/run/media/...`) are already fenced by `validate_present_path`
+    // on the serving Gateway; verify the filename matches.
+    let mounted = ["/Volumes/", "/mnt/", "/media/", "/run/media/"]
+        .iter()
+        .any(|root| resolved.starts_with(root));
+    mounted
+        && std::path::Path::new(tail).file_name().is_some()
+        && std::path::Path::new(tail).file_name() == std::path::Path::new(resolved).file_name()
 }
 
 /// The picture at `path` from the first of `hubs` that has it, into the
@@ -100,22 +114,23 @@ fn resolves_in_place(reference: &str, resolved: &str) -> bool {
 async fn load_computer_picture(
     path: &str,
     hubs: Vec<(String, Option<Arc<crate::hub::RemoteHub>>)>,
+    peer_proxy: Arc<dyn crate::hub::SessionHub>,
 ) -> super::media::Picture {
     use super::media::Picture;
     use crate::hub::FileProbe;
     let mut unreachable = false;
     let mut refused = None;
     for (computer, hub) in hubs {
-        let Some(hub) = hub else {
-            refused.get_or_insert(FileProbe::NotPaired);
-            continue;
-        };
         let slots = picture_slots(&computer);
         let Ok(_slot) = slots.acquire().await else {
             continue;
         };
+        let peer_proxy = peer_proxy.clone();
         let fetched = tokio::time::timeout(PICTURE_TIMEOUT, async {
-            let asset = hub.present_file(&computer, path).await?;
+            let asset = match &hub {
+                Some(hub) => hub.present_file(&computer, path).await?,
+                None => peer_proxy.present_peer_file(&computer, path).await?,
+            };
             // The gateway names the file it resolved: it must be the one
             // referred to, not somewhere a link or `..` led.
             if asset
@@ -137,7 +152,14 @@ async fn load_computer_picture(
             }
             // A size the gateway did not give is unknown: the read itself
             // stops at the limit.
-            let bytes = hub.asset_bytes_within(&asset.id, Some(max)).await?;
+            let bytes = match &hub {
+                Some(hub) => hub.asset_bytes_within(&asset.id, Some(max)).await?,
+                None => {
+                    peer_proxy
+                        .peer_asset_bytes_within(&computer, &asset.id, Some(max))
+                        .await?
+                }
+            };
             if !super::media::sniffs_as_named(path, &bytes) {
                 return Err(FileProbe::Refused);
             }
@@ -1555,6 +1577,7 @@ impl Core {
                 // that is asleep never holds up the others' answers.
                 for computer in computers {
                     let hub = self.remote_gateway_for(&computer);
+                    let peer_proxy: Arc<dyn crate::hub::SessionHub> = self.hub.clone();
                     let (inbox, path) = (self.inbox.clone(), path.clone());
                     tokio::spawn(async move {
                         let probe = match hub {
@@ -1564,7 +1587,17 @@ impl Core {
                             )
                             .await
                             .unwrap_or(crate::hub::FileProbe::Unreachable),
-                            Err(_) => crate::hub::FileProbe::NotPaired,
+                            Err(_) => tokio::time::timeout(FILE_PROBE_TIMEOUT, async {
+                                match peer_proxy.present_peer_file(&computer, &path).await {
+                                    Ok(asset) => crate::hub::FileProbe::Found {
+                                        name: asset.name,
+                                        size: asset.size,
+                                    },
+                                    Err(probe) => probe,
+                                }
+                            })
+                            .await
+                            .unwrap_or(crate::hub::FileProbe::Unreachable),
                         };
                         inbox.push(Update::FileProbed {
                             attempt,
@@ -1580,16 +1613,32 @@ impl Core {
                     .iter()
                     .map(|c| (c.clone(), self.remote_gateway_for(c).ok()))
                     .collect();
+                let peer_proxy: Arc<dyn crate::hub::SessionHub> = self.hub.clone();
                 let inbox = self.inbox.clone();
                 tokio::spawn(async move {
-                    let picture = load_computer_picture(&key.path, hubs).await;
+                    let picture = load_computer_picture(&key.path, hubs, peer_proxy).await;
                     inbox.push(Update::ComputerPicture { key, picture });
                 });
             }
             Command::ReadComputerFile { computer, path } => {
                 let result = match self.remote_gateway_for(&computer) {
                     Ok(hub) => hub.read_presented_file(&computer, &path).await,
-                    Err(_) => Err(crate::hub::FileProbe::NotPaired),
+                    Err(_) => match self.hub.present_peer_file(&computer, &path).await {
+                        Ok(asset) => match self
+                            .hub
+                            .peer_asset_bytes_within(&computer, &asset.id, None)
+                            .await
+                        {
+                            Ok(bytes) => Ok(crate::hub::RemoteFile {
+                                name: asset.name,
+                                mime: asset.mime,
+                                size: asset.size,
+                                bytes,
+                            }),
+                            Err(err) => Err(err),
+                        },
+                        Err(err) => Err(err),
+                    },
                 };
                 self.inbox.push(Update::ComputerFileLoaded {
                     computer,

@@ -1237,6 +1237,20 @@ pub(crate) struct SessionsReadArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct SessionsMoveArgs {
+    /// Target conversation session ID (asid) whose working directory (cwd) should be updated.
+    pub asid: String,
+    /// Existing absolute directory path (or `~/...`) on the target computer.
+    pub cwd: String,
+    /// Optional agent_id hint when targeting an unrouted dormant session.
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    /// The computer where the session lives: "self" (default), or a linked computer's name or ID (e.g. "mini").
+    #[serde(default)]
+    pub machine: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct SessionsSendArgs {
     /// Target conversation session ID (asid) to deliver the message to.
     pub asid: String,
@@ -1427,6 +1441,7 @@ const BUILTIN_TOOL_ALIASES: &[(&str, &str)] = &[
     ("hub.call_tool", "hub_call_tool"),
     ("hub.search_tools", "hub_search_tools"),
     ("sessions.list", "sessions_list"),
+    ("sessions.move", "sessions_move"),
     ("sessions.read", "sessions_read"),
     ("sessions.send", "sessions_send"),
     ("skills.read", "skills_read"),
@@ -1953,13 +1968,23 @@ impl MuqunMcp {
 
     #[tool(
         name = "files.present",
-        description = "Present a file on this computer or a linked machine for preview/download in Muqun Desktop/App.",
+        description = "Present a file on this computer or a linked machine for preview/download in Muqun Desktop/App. Raster images (PNG/JPEG/WebP/GIF up to 3 MiB) also attach an inline MCP image block so the calling agent can inspect screenshots directly without transferring them.",
         annotations(title = "Present file", read_only_hint = true, open_world_hint = false)
     )]
     async fn present_file(
         &self,
         Parameters(args): Parameters<PresentFileArgs>,
     ) -> Result<CallToolResult, ErrorData> {
+        const MAX_INLINE_AGENT_IMAGE_BYTES: usize = 3 * 1024 * 1024;
+        fn inline_vision_mime(file: &Value) -> Option<&str> {
+            let mime = file.get("mime").and_then(Value::as_str)?;
+            matches!(
+                mime,
+                "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+            )
+            .then_some(mime)
+        }
+
         let config = &self.state.config;
         if is_self(
             args.machine.as_deref(),
@@ -1968,7 +1993,30 @@ impl MuqunMcp {
             &self.state.peers.selectors(),
         ) {
             return Ok(match super::files::present(&self.state, args.path).await {
-                Ok(value) => ok(value),
+                Ok(value) => {
+                    let inline_img = value.pointer("/files/0").and_then(|file| {
+                        let mime = inline_vision_mime(file)?.to_owned();
+                        let size = file.get("size").and_then(Value::as_u64)?;
+                        if size == 0 || size > MAX_INLINE_AGENT_IMAGE_BYTES as u64 {
+                            return None;
+                        }
+                        let path = file.get("path").and_then(Value::as_str)?;
+                        let bytes = std::fs::read(path).ok()?;
+                        if bytes.len() > MAX_INLINE_AGENT_IMAGE_BYTES {
+                            return None;
+                        }
+                        use base64::Engine as _;
+                        Some((
+                            base64::engine::general_purpose::STANDARD.encode(&bytes),
+                            mime,
+                        ))
+                    });
+                    let mut res = ok(value);
+                    if let Some((b64, mime)) = inline_img {
+                        res.content.push(ContentBlock::image(b64, mime));
+                    }
+                    res
+                }
                 Err(_) => fail(
                     "file_unavailable",
                     "File unavailable; check this computer’s file permissions and the path",
@@ -1994,11 +2042,50 @@ impl MuqunMcp {
             Ok(client) => client,
             Err(_) => return Ok(fail("unavailable", "Computer is unavailable")),
         };
-        Ok(match client.json(reqwest::Method::POST, "/api/mcp/files/present", Some(&json!({"path": args.path}))).await {
-            Ok(value) if value["server_id"].as_str() == Some(peer.server_id.as_str()) => ok(value),
-            Ok(_) => fail("identity_mismatch", "Computer identity did not match"),
-            Err(_) => fail("unavailable", "File unavailable; check the computer connection, permissions and Gateway version"),
-        })
+        Ok(
+            match client
+                .json(
+                    reqwest::Method::POST,
+                    "/api/mcp/files/present",
+                    Some(&json!({"path": args.path})),
+                )
+                .await
+            {
+                Ok(value) if value["server_id"].as_str() == Some(peer.server_id.as_str()) => {
+                    let inline_meta = value.pointer("/files/0").and_then(|file| {
+                        let mime = inline_vision_mime(file)?.to_owned();
+                        let size = file.get("size").and_then(Value::as_u64)?;
+                        let id = file
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty() && !id.contains('/'))?
+                            .to_owned();
+                        (size > 0 && size <= MAX_INLINE_AGENT_IMAGE_BYTES as u64)
+                            .then_some((id, mime))
+                    });
+                    let mut res = ok(value);
+                    if let Some((asset_id, mime)) = inline_meta {
+                        if let Ok((bytes, _)) = client
+                            .get_bytes(
+                                &format!("/api/assets/{asset_id}/content"),
+                                MAX_INLINE_AGENT_IMAGE_BYTES,
+                            )
+                            .await
+                        {
+                            use base64::Engine as _;
+                            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                            res.content.push(ContentBlock::image(b64, mime));
+                        }
+                    }
+                    res
+                }
+                Ok(_) => fail("identity_mismatch", "Computer identity did not match"),
+                Err(_) => fail(
+                    "unavailable",
+                    "File unavailable; check the computer connection, permissions and Gateway version",
+                ),
+            },
+        )
     }
 
     #[tool(
@@ -2196,7 +2283,9 @@ impl MuqunMcp {
         }
         let requested_name = args.name.clone();
         let requested_ready = args.ready.clone();
-        let restart_on_boot = args.restart_on_boot.unwrap_or(false);
+        // Named background/resident commands default to auto-recovering across
+        // Gateway or host restarts unless explicitly opted out (`restart_on_boot: false`).
+        let restart_on_boot = args.restart_on_boot.unwrap_or(requested_name.is_some());
         let request = match args.request() {
             Ok(request) => request,
             Err(refused) => return Ok(refused),
@@ -2314,9 +2403,24 @@ impl MuqunMcp {
             TaskBinding::Peer { peer_server_id, .. } => peer_server_id.as_str(),
             _ => "",
         };
-        let reduced = run
-            .stdout_tail
-            .as_deref()
+        let remote_task_id = match &run.task.binding {
+            TaskBinding::Peer { remote_task_id, .. } if !remote_task_id.is_empty() => {
+                Some(remote_task_id.as_str())
+            }
+            _ => None,
+        };
+        let cleaned_tail = run.stdout_tail.as_deref().map(|raw| {
+            if let Some(rtid) = remote_task_id {
+                let marker = format!(" {rtid}");
+                if let Some(pos) = raw.find(&marker) {
+                    if let Some((_, after)) = raw[pos + marker.len()..].split_once('\n') {
+                        return after;
+                    }
+                }
+            }
+            raw
+        });
+        let reduced = cleaned_tail
             .map(|raw| super::reducer::reduce_command_output(raw, run.exit_code, 10 * 1024));
         let stdout_tail = reduced.as_ref().map(|r| r.stdout_tail.as_str());
         let mut result = json!({
@@ -4228,6 +4332,73 @@ impl MuqunMcp {
     }
 
     #[tool(
+        name = "sessions.move",
+        description = "Change an idle conversation session's working directory (cwd) by asid on this computer or a linked machine (machine: \"mini\" etc.), and synchronize any bound task or Shepherd orchestration run cwd.",
+        annotations(
+            title = "Change session cwd",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub(crate) async fn sessions_move(
+        &self,
+        Parameters(args): Parameters<SessionsMoveArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let req = super::sessions::MoveSessionRequest {
+            asid: args.asid.clone(),
+            cwd: args.cwd.clone(),
+            agent_id: args.agent_id,
+        };
+        let config = &self.state.config;
+        let peers = self.state.peers.selectors();
+        if is_self(
+            args.machine.as_deref(),
+            &config.server_id,
+            &config.label,
+            &peers,
+        ) {
+            return Ok(match super::sessions::move_local(&self.state, req).await {
+                Ok(mut val) => {
+                    redact_json_strings(&mut val);
+                    ok(val)
+                }
+                Err(err) => fail(&err.code, &err.message),
+            });
+        }
+        let machine = args.machine.as_deref().unwrap_or_default().trim();
+        let call = lineage::Call {
+            tool: "sessions.move",
+            args: vec![
+                ("asid", &args.asid),
+                ("cwd", &args.cwd),
+                ("machine", machine),
+            ],
+        };
+        let by = match lineage::requested_for_forwarding(&self.state, &self.session, &call).await {
+            Ok(by) => by,
+            Err(error) => return Ok(task_error(error)),
+        };
+        if let Err(error) = self.state.tasks.allow_forwarding(&by, machine).await {
+            return Ok(task_error(error));
+        }
+        let Some(peer) = self.state.peers.resolve(machine).await else {
+            return Ok(fail("unknown_machine", "Computer is not linked"));
+        };
+        let body = serde_json::to_value(&req).unwrap_or_else(|_| json!({}));
+        Ok(
+            match super::sessions::remote_call(&peer, "/api/mcp/sessions/move", &body).await {
+                Ok(mut val) => {
+                    redact_json_strings(&mut val);
+                    ok(val)
+                }
+                Err(err) => fail(&err.code, &err.message),
+            },
+        )
+    }
+
+    #[tool(
         name = "sessions.send",
         description = "Send a message directly to any existing conversation session by asid on this computer or a linked machine (machine: \"mini\" etc.), without creating a sub-task. Defaults to delivery: \"queue\" (waits for an active turn to finish) or pass delivery: \"steer\" to steer a running turn.",
         annotations(
@@ -5926,6 +6097,7 @@ mod tests {
                 "hub.call_tool",
                 "hub.search_tools",
                 "sessions.list",
+                "sessions.move",
                 "sessions.read",
                 "sessions.send",
                 "skills.read",

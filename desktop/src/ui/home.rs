@@ -231,6 +231,7 @@ pub fn submit_start(s: &mut UiState) {
     }
 
     let staged_files = if is_prompt {
+        s.record_slot_prompt_history(Slot::Start, Some(&pending_asid));
         let taken = std::mem::take(&mut s.start_staged);
         for file in &taken {
             if let Some(id) = file.draft_token {

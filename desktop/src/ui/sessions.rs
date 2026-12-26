@@ -677,6 +677,62 @@ fn commit_rename(s: &mut UiState, _: &mut Tx) {
     });
 }
 
+pub(super) fn agent_supports_move_session(agent_id: &str) -> bool {
+    matches!(
+        agent_id,
+        "opencode"
+            | "pi"
+            | "claude"
+            | "antigravity"
+            | "gemini"
+            | "copilot"
+            | "grok"
+            | "deepseek"
+            | "qoder"
+            | "fx"
+    )
+}
+
+pub(super) fn pick_session_working_directory(s: &mut UiState, computer: &str, asid: &str) {
+    let language = s.cfg.general.language;
+    s.menu = None;
+    if UiState::is_remote_computer_id(computer) {
+        s.toast_error(
+            super::copy::tr_ref(language, "Change working directory"),
+            Some(
+                super::copy::tr_ref(
+                    language,
+                    "Pick a folder on the computer that owns this session.",
+                )
+                .to_string(),
+            ),
+        );
+        return;
+    }
+    if !s.in_split() && s.current_computer() != computer {
+        s.switch_computer(computer.to_owned());
+    } else {
+        s.sync_session_computer(computer, asid);
+    }
+    let start = s
+        .session_on_computer(computer, asid)
+        .or_else(|| s.session_by_id(asid))
+        .and_then(|i| i.directory.clone())
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir());
+    let owned_asid = asid.to_owned();
+    crate::platform::dialogs::pick_folder(
+        super::copy::tr_ref(language, "Change working directory"),
+        start,
+        move |folder| {
+            crate::platform::dialogs::post(crate::model::inbox::UiAction::SessionMovePicked {
+                asid: owned_asid.clone(),
+                directory: folder,
+            });
+        },
+    );
+}
+
 fn start_rename(s: &mut UiState, computer: &str, asid: &str) {
     let computer = crate::config::normalize_active_computer(computer);
     if !s.in_split() && s.current_computer() != computer {
@@ -713,7 +769,7 @@ fn mount_session_menu(
     let split_id = id.clone();
     let can_move = s
         .session_on_computer(computer, asid)
-        .is_some_and(|info| matches!(info.agent_id.as_str(), "opencode" | "pi"));
+        .is_some_and(|info| agent_supports_move_session(&info.agent_id));
     let language = s.cfg.general.language;
     let t = |en: &'static str| super::copy::tr_ref(language, en);
     let (x, y) = context_menu_point(row_key, at);
@@ -732,42 +788,7 @@ fn mount_session_menu(
     if can_move {
         menu = menu.item(MenuItem::new(t("Change working directory…")).on_select(
             move |s: &mut UiState| {
-                s.menu = None;
-                if UiState::is_remote_computer_id(&move_comp) {
-                    s.toast_error(
-                        super::copy::tr_ref(language, "Change working directory"),
-                        Some(
-                            super::copy::tr_ref(
-                                language,
-                                "Pick a folder on the computer that owns this session.",
-                            )
-                            .to_string(),
-                        ),
-                    );
-                    return;
-                }
-                if !s.in_split() && s.current_computer() != move_comp {
-                    s.switch_computer(move_comp.clone());
-                } else {
-                    s.sync_session_computer(&move_comp, &move_id);
-                }
-                let start = s
-                    .session_on_computer(&move_comp, &move_id)
-                    .and_then(|i| i.directory.clone())
-                    .map(std::path::PathBuf::from);
-                let asid = move_id.clone();
-                crate::platform::dialogs::pick_folder(
-                    super::copy::tr_ref(language, "Change working directory"),
-                    start,
-                    move |folder| {
-                        crate::platform::dialogs::post(
-                            crate::model::inbox::UiAction::SessionMovePicked {
-                                asid: asid.clone(),
-                                directory: folder,
-                            },
-                        );
-                    },
-                );
+                pick_session_working_directory(s, &move_comp, &move_id);
             },
         ));
     }

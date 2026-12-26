@@ -80,16 +80,30 @@ pub(crate) fn find_exit(text: &str, job_id: &str) -> Option<i32> {
 /// Where this run's own output can be in `text`, and whether the echoed
 /// command line bounds it.
 ///
-/// With the echo in view, only the lines after it count: a marker printed
-/// before it is not this run's. Once a long output has scrolled the echo out
-/// of the window, the whole window counts -- the tab was opened for this run
-/// and `job_id` is a random nonce, so a marker carrying it cannot have come
-/// before the typed line. `None` while the echo is still being typed.
-fn run_window(text: &str) -> Option<(&str, bool)> {
+/// With the echo in view, only the lines after the completed typed command
+/// (ending with `job_id`) count: a long command wrapped across several 80-col
+/// terminal rows or containing literal newlines inside quotes has `\n` between
+/// `muqun-exit:%s` and the trailing `job_id`, so advancing past `job_id` avoids
+/// leaking the rest of the echoed command into `stdout_tail`. Once a long
+/// output has scrolled the echo out of the window, the whole window counts --
+/// the tab was opened for this run and `job_id` is a random nonce, so a marker
+/// carrying it cannot have come before the typed line. `None` while the echo
+/// is still being typed.
+fn run_window<'a>(text: &'a str, job_id: &str) -> Option<(&'a str, bool)> {
     match text.rfind(ECHOED_FORMAT) {
-        Some(echoed) => text[echoed..]
-            .split_once('\n')
-            .map(|(_, after)| (after, true)),
+        Some(echoed) => {
+            let tail = &text[echoed..];
+            let job_token = format!(" {job_id}");
+            if let Some(job_pos) = tail.find(&job_token) {
+                tail[job_pos + job_token.len()..]
+                    .split_once('\n')
+                    .map(|(_, after)| (after, true))
+            } else {
+                // The wrapped typed command has not finished echoing `job_id` yet,
+                // unless an older fixture had no space before `job_id`.
+                None
+            }
+        }
         None => Some((text, false)),
     }
 }
@@ -126,14 +140,14 @@ fn marker_in(window: &str, job_id: &str, after_echo: bool) -> Option<(usize, i32
 
 /// This run's exit code, once its marker shows. See [`run_window`].
 pub(crate) fn find_exit_after_command(text: &str, job_id: &str) -> Option<i32> {
-    let (window, after_echo) = run_window(text)?;
+    let (window, after_echo) = run_window(text, job_id)?;
     marker_in(window, job_id, after_echo).map(|(_, code)| code)
 }
 
 /// What the command printed: the window of [`run_window`] up to this run's
 /// marker (or to the end while it is still running).
 pub(crate) fn output_after_command<'a>(text: &'a str, job_id: &str) -> &'a str {
-    let Some((window, after_echo)) = run_window(text) else {
+    let Some((window, after_echo)) = run_window(text, job_id) else {
         return "";
     };
     match marker_in(window, job_id, after_echo) {
@@ -219,6 +233,37 @@ mod tests {
         assert_eq!(find_exit_after_command(partial, "t_abc"), None);
         assert_eq!(output_after_command(partial, "t_abc"), "");
         assert_eq!(find_exit_after_command("$ ", "t_abc"), None);
+    }
+
+    #[test]
+    fn wrapped_or_multiline_command_echo_never_leaks_into_output_after_command() {
+        let cmd = "printf 'line1\\nline2\\n' && ls -la ~/osuki-shots && sips -Z 900 drawer-e20.png app-e20.png";
+        let raw_line = command_line(cmd, "t_wrap_99");
+        // Simulate an 80-column terminal pane wrapping the echoed command across rows.
+        let wrapped_echo: String = raw_line
+            .as_bytes()
+            .chunks(72)
+            .map(|chunk| std::str::from_utf8(chunk).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let running_screen = format!("$ {wrapped_echo}\nreal-out-1\nreal-out-2\n");
+        assert_eq!(find_exit_after_command(&running_screen, "t_wrap_99"), None);
+        assert_eq!(
+            output_after_command(&running_screen, "t_wrap_99"),
+            "real-out-1\nreal-out-2\n"
+        );
+
+        let finished_screen = format!(
+            "$ {wrapped_echo}\nreal-out-1\nreal-out-2\n\u{1f}muqun-exit:t_wrap_99:0\u{1f}\n$ "
+        );
+        assert_eq!(
+            find_exit_after_command(&finished_screen, "t_wrap_99"),
+            Some(0)
+        );
+        assert_eq!(
+            output_after_command(&finished_screen, "t_wrap_99"),
+            "real-out-1\nreal-out-2\n"
+        );
     }
 
     #[test]

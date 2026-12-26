@@ -303,6 +303,130 @@ fn cache() -> &'static SummaryCache {
     CACHE.get_or_init(Default::default)
 }
 
+pub(super) async fn move_transcript(
+    session_id: String,
+    new_directory: String,
+) -> Result<(), AgentError> {
+    if !valid_session_id(&session_id) {
+        return Ok(());
+    }
+    tokio::task::spawn_blocking(move || {
+        let Some(root) = projects_root() else {
+            return Ok(());
+        };
+        if !is_real_dir(&root) {
+            return Ok(());
+        }
+        let file_name = format!("{session_id}.jsonl");
+        let mut found_file: Option<(PathBuf, PathBuf)> = None;
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for entry in entries.take(MAX_PROJECTS).flatten() {
+                let dir = entry.path();
+                if !is_real_dir(&dir) {
+                    continue;
+                }
+                let candidate = dir.join(&file_name);
+                if std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_file()) {
+                    found_file = Some((dir, candidate));
+                    break;
+                }
+            }
+        }
+        let Some((src_dir, src_path)) = found_file else {
+            return Ok(());
+        };
+        let encoded = encode(&new_directory);
+        let dest_dir = if encoded.len() <= MAX_ENCODED {
+            root.join(&encoded)
+        } else {
+            project_dirs(&root, &new_directory)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| root.join(&encoded[..MAX_ENCODED]))
+        };
+        std::fs::create_dir_all(&dest_dir).map_err(|err| {
+            AgentError::RequestFailed(format!(
+                "Could not prepare Claude project directory {}: {err}",
+                dest_dir.display()
+            ))
+        })?;
+        let dest_path = dest_dir.join(&file_name);
+        let tmp_path = dest_dir.join(format!(".{session_id}.jsonl.moving"));
+        {
+            use std::io::{BufRead, BufWriter, Write};
+            let reader =
+                std::io::BufReader::new(std::fs::File::open(&src_path).map_err(|err| {
+                    AgentError::RequestFailed(format!(
+                        "Could not read Claude transcript {}: {err}",
+                        src_path.display()
+                    ))
+                })?);
+            let mut writer = BufWriter::new(std::fs::File::create(&tmp_path).map_err(|err| {
+                AgentError::RequestFailed(format!(
+                    "Could not stage moved Claude transcript {}: {err}",
+                    tmp_path.display()
+                ))
+            })?);
+            for line in reader.lines() {
+                let line = line.map_err(|err| {
+                    AgentError::RequestFailed(format!(
+                        "Could not read Claude transcript line: {err}"
+                    ))
+                })?;
+                if line.contains("\"cwd\"") {
+                    if let Ok(mut val) = serde_json::from_str::<Value>(&line) {
+                        if let Some(obj) = val.as_object_mut() {
+                            if obj.get("cwd").is_some_and(Value::is_string) {
+                                obj.insert("cwd".into(), Value::String(new_directory.clone()));
+                                if let Ok(rewritten) = serde_json::to_string(&val) {
+                                    writeln!(writer, "{rewritten}").map_err(|err| {
+                                        AgentError::RequestFailed(format!(
+                                            "Could not write moved Claude transcript: {err}"
+                                        ))
+                                    })?;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                writeln!(writer, "{line}").map_err(|err| {
+                    AgentError::RequestFailed(format!(
+                        "Could not write moved Claude transcript: {err}"
+                    ))
+                })?;
+            }
+            writer.flush().map_err(|err| {
+                AgentError::RequestFailed(format!("Could not flush moved Claude transcript: {err}"))
+            })?;
+        }
+        std::fs::rename(&tmp_path, &dest_path).map_err(|err| {
+            let _ = std::fs::remove_file(&tmp_path);
+            AgentError::RequestFailed(format!(
+                "Could not finalize moved Claude transcript {}: {err}",
+                dest_path.display()
+            ))
+        })?;
+        if src_dir != dest_dir {
+            let src_companion = src_dir.join(&session_id);
+            let dest_companion = dest_dir.join(&session_id);
+            if is_real_dir(&src_companion) && !dest_companion.exists() {
+                let _ = std::fs::rename(&src_companion, &dest_companion);
+            }
+            if src_path != dest_path {
+                let _ = std::fs::remove_file(&src_path);
+            }
+        }
+        if let Ok(mut guard) = cache().lock() {
+            guard.remove(&src_path);
+            guard.remove(&dest_path);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| AgentError::NotAvailable("Claude transcript move cancelled".into()))?
+}
+
 pub(super) async fn list(
     directory: Option<String>,
     owned: HashSet<String>,
@@ -539,7 +663,9 @@ impl Fields {
         let mut fields = Self::default();
         for line in lines {
             // Request blobs and other bulky metadata are skipped unparsed.
-            if metadata_type(line).is_some_and(|kind| !TITLE_TYPES.contains(&kind)) {
+            if metadata_type(line).is_some_and(|kind| {
+                !TITLE_TYPES.contains(&kind) && !matches!(kind, "user" | "assistant")
+            }) {
                 continue;
             }
             let Ok(record) = serde_json::from_slice::<Record>(line) else {

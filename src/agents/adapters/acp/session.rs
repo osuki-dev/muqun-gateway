@@ -368,6 +368,14 @@ pub trait AcpProvider: Send + Sync + 'static {
     ) -> Option<AgentFuture<'a, bool>> {
         None
     }
+    /// Optional provider-specific native transcript relocation when a session's
+    /// working directory is moved (`AgentPort::move_session`).
+    fn move_native_session<'a>(
+        _id: &'a str,
+        _new_directory: &'a str,
+    ) -> Option<AgentFuture<'a, ()>> {
+        None
+    }
 }
 
 /// A session that another process on this computer (a terminal) has open.
@@ -666,7 +674,19 @@ impl DormantSession {
 
     fn overlay(&self, info: &mut AgentSessionInfo) {
         if self.complete_metadata {
+            let fresh_dir = info.directory.clone();
             *info = self.info.clone();
+            // Never overwrite a valid native directory with a stale deleted directory.
+            if info
+                .directory
+                .as_deref()
+                .is_none_or(|d| !std::path::Path::new(d).is_dir())
+                && fresh_dir
+                    .as_deref()
+                    .is_some_and(|d| std::path::Path::new(d).is_dir())
+            {
+                info.directory = fresh_dir;
+            }
         } else {
             info.status = self.info.status;
             info.runtime = self.info.runtime.clone();
@@ -948,6 +968,9 @@ pub struct AcpDriver<P: AcpProvider> {
     /// (`P::LAUNCH_BYPASS`). Backed by `acp_launch_bypass` in SQLite when
     /// a store is attached (`attach_store`) so per-session choices survive restarts.
     launch_bypass: StdMutex<HashSet<String>>,
+    /// Explicit per-session working directory overrides (`AgentPort::move_session`),
+    /// backed by `acp_session_directories` in SQLite.
+    directory_overrides: StdMutex<HashMap<String, String>>,
     /// The shared store: launch-bypass flags, selected session models and queued prompts.
     store: std::sync::OnceLock<Arc<crate::platform::store::sqlite::SqliteStore>>,
     /// Driver-wide prompt queue shared with loaded sessions and persisted in `store`.
@@ -1005,6 +1028,20 @@ pub(crate) const LAUNCH_BYPASS_MIGRATION: crate::platform::store::sqlite::Migrat
         steps: &["CREATE TABLE acp_launch_bypass (
             agent_id TEXT NOT NULL,
             asid TEXT NOT NULL,
+            updated_ms INTEGER NOT NULL,
+            PRIMARY KEY (agent_id, asid)
+        );"],
+    };
+
+/// Persisted per-session working directory moves (`AgentPort::move_session`),
+/// so moved ACP conversations remember their new `cwd` across restarts.
+pub(crate) const SESSION_DIRECTORIES_MIGRATION: crate::platform::store::sqlite::Migration =
+    crate::platform::store::sqlite::Migration {
+        namespace: "acp_session_directories",
+        steps: &["CREATE TABLE acp_session_directories (
+            agent_id TEXT NOT NULL,
+            asid TEXT NOT NULL,
+            directory TEXT NOT NULL,
             updated_ms INTEGER NOT NULL,
             PRIMARY KEY (agent_id, asid)
         );"],
@@ -1134,6 +1171,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             skills_observed: AtomicBool::new(false),
             launch: StdMutex::new(None),
             launch_bypass: StdMutex::new(HashSet::new()),
+            directory_overrides: StdMutex::new(HashMap::new()),
             store: std::sync::OnceLock::new(),
             inbox: Arc::new(StdMutex::new(Inbox::default())),
             native_ids: StdMutex::new(HashMap::new()),
@@ -1197,6 +1235,35 @@ impl<P: AcpProvider> AcpDriver<P> {
             let mut queue = self.queue();
             for (session_id, items) in restored_inboxes {
                 queue.restore_if_empty(&session_id, items);
+            }
+        }
+        {
+            let agent = P::KIND;
+            let loaded_dirs = db
+                .call(move |conn| {
+                    let mut stmt = conn.prepare(
+                        "SELECT asid, directory FROM acp_session_directories WHERE agent_id=?1 ORDER BY updated_ms DESC LIMIT ?2",
+                    )?;
+                    let pairs: Vec<(String, String)> = stmt
+                        .query_map(
+                            rusqlite::params![agent, MAX_LAUNCH_BYPASS as i64],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )?
+                        .collect::<Result<_, _>>()?;
+                    Ok(pairs)
+                })
+                .await;
+            match loaded_dirs {
+                Ok(pairs) => {
+                    let mut map = self.directory_overrides.lock().unwrap();
+                    for (asid, dir) in pairs {
+                        map.insert(asid, dir);
+                    }
+                }
+                Err(error) => tracing::warn!(
+                    agent = P::KIND,
+                    "ACP session directory overrides could not be loaded: {error:#}"
+                ),
             }
         }
         if P::LAUNCH_BYPASS.is_none() {
@@ -1268,6 +1335,88 @@ impl<P: AcpProvider> AcpDriver<P> {
 
     fn launch_bypassed(&self, id: &str) -> bool {
         self.launch_bypass.lock().unwrap().contains(id)
+    }
+
+    async fn save_session_directory(&self, id: &str, directory: Option<&str>) {
+        let Some(db) = self.store.get() else {
+            return;
+        };
+        let agent = P::KIND;
+        let asid = id.to_owned();
+        let dir = directory.map(str::to_owned);
+        let written = db
+            .call(move |conn| {
+                if let Some(dir) = dir {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO acp_session_directories(agent_id, asid, directory, updated_ms) VALUES(?1, ?2, ?3, ?4)",
+                        rusqlite::params![agent, asid, dir, crate::tasks::domain::now_ms() as i64],
+                    )?;
+                    conn.execute(
+                        "DELETE FROM acp_session_directories WHERE agent_id=?1 AND asid NOT IN (SELECT asid FROM acp_session_directories WHERE agent_id=?1 ORDER BY updated_ms DESC LIMIT ?2)",
+                        rusqlite::params![agent, MAX_LAUNCH_BYPASS as i64],
+                    )?;
+                } else {
+                    conn.execute(
+                        "DELETE FROM acp_session_directories WHERE agent_id=?1 AND asid=?2",
+                        rusqlite::params![agent, asid],
+                    )?;
+                }
+                Ok(())
+            })
+            .await;
+        if let Err(error) = written {
+            tracing::warn!(
+                agent = P::KIND,
+                asid = id,
+                "ACP session directory override could not be saved: {error:#}"
+            );
+        }
+    }
+
+    fn apply_directory_override(&self, info: &mut AgentSessionInfo) {
+        if let Some(dir) = self
+            .directory_overrides
+            .lock()
+            .unwrap()
+            .get(&info.asid.0)
+            .cloned()
+        {
+            if std::path::Path::new(&dir).is_dir() {
+                info.directory = Some(dir);
+            }
+        }
+    }
+
+    /// Resolve a session's `directory` to an existing folder on disk so
+    /// resuming a conversation whose historical folder was deleted or renamed
+    /// never crashes `AcpClient::spawn` with `ENOENT`.
+    fn resolve_existing_cwd(&self, directory: &str) -> String {
+        let path = std::path::Path::new(directory);
+        if path.is_dir() {
+            return directory.to_owned();
+        }
+        for ancestor in path.ancestors().skip(1) {
+            if ancestor.parent().is_some() && ancestor.is_dir() {
+                let fallback = ancestor.to_string_lossy().into_owned();
+                tracing::warn!(
+                    provider = P::KIND,
+                    missing = directory,
+                    fallback = %fallback,
+                    "session working directory no longer exists; falling back to nearest existing ancestor"
+                );
+                return fallback;
+            }
+        }
+        if std::path::Path::new(&self.default_directory).is_dir() {
+            tracing::warn!(
+                provider = P::KIND,
+                missing = directory,
+                fallback = %self.default_directory,
+                "session working directory no longer exists; falling back to default directory"
+            );
+            return self.default_directory.clone();
+        }
+        std::env::temp_dir().to_string_lossy().into_owned()
     }
 
     /// Relaunch `id`'s child with the bypass flag on or off. A session that
@@ -2755,6 +2904,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             } else if let Some(known) = self.dormant.lock().unwrap().get(&info.asid.0) {
                 known.overlay(info);
             }
+            self.apply_directory_override(info);
         }
         Some(sessions)
     }
@@ -2989,6 +3139,7 @@ impl<P: AcpProvider> AcpDriver<P> {
                     .and_then(|known| known.directory)
                     .filter(|cwd| std::path::Path::new(cwd).is_absolute());
             }
+            self.apply_directory_override(&mut info);
             if P::KIND == "qoder"
                 && info.directory.is_none()
                 && row["_muqunEmptySession"].as_bool() == Some(true)
@@ -3230,13 +3381,17 @@ impl<P: AcpProvider> AcpDriver<P> {
                 })?;
         }
         let dormant = self.dormant.lock().unwrap().get(id).cloned();
-        let info = match &dormant {
+        let mut info = match &dormant {
             Some(entry) => self.dormant_info(id, entry).await?,
             None => self.native_session_info(id).await?,
         };
-        let directory = info.directory.clone()
+        let raw_directory = info.directory.clone()
             .filter(|cwd| std::path::Path::new(cwd).is_absolute())
             .ok_or_else(|| AgentError::NotAvailable("The native session has no verified working directory; open it in Qoder or FX once before loading it here".into()))?;
+        let directory = self.resolve_existing_cwd(&raw_directory);
+        if info.directory.as_deref() != Some(directory.as_str()) {
+            info.directory = Some(directory.clone());
+        }
         // The model to come back on: the one this run held the session with,
         // else the newer of the one last selected in it (kept across
         // restarts) and the one its transcript's last reply ran with -- a
@@ -3339,13 +3494,31 @@ impl<P: AcpProvider> AcpDriver<P> {
         entry: &DormantSession,
     ) -> Result<AgentSessionInfo, AgentError> {
         if entry.complete_metadata {
-            return Ok(entry.info.clone());
+            let mut info = entry.info.clone();
+            if info
+                .directory
+                .as_deref()
+                .is_none_or(|d| !std::path::Path::new(d).is_dir())
+            {
+                if let Ok(native) = self.native_session_info(id).await {
+                    if native
+                        .directory
+                        .as_deref()
+                        .is_some_and(|d| std::path::Path::new(d).is_dir())
+                    {
+                        info.directory = native.directory;
+                    }
+                }
+            }
+            self.apply_directory_override(&mut info);
+            return Ok(info);
         }
         let mut info = match self.mirror.session_info(&AgentSessionId::from(id)).await {
             Some(info) => info,
             None => self.native_session_info(id).await?,
         };
         entry.overlay(&mut info);
+        self.apply_directory_override(&mut info);
         Ok(info)
     }
 
@@ -7009,8 +7182,10 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
             self.owned.lock().unwrap().forget(id);
             self.instructions.lock().unwrap().remove(id);
             self.launch_bypass.lock().unwrap().remove(id);
+            self.directory_overrides.lock().unwrap().remove(id);
             let mapped_native = self.native_ids.lock().unwrap().remove(id);
             self.save_launch_bypass(id, false).await;
+            self.save_session_directory(id, None).await;
             let _ = self.queue().clear(id);
             if let Some(db) = self.store.get() {
                 session_models::forget(db, P::KIND, id).await;
@@ -7018,11 +7193,116 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
             }
             if let Some(native) = mapped_native.filter(|n| n != id) {
                 self.launch_bypass.lock().unwrap().remove(&native);
+                self.directory_overrides.lock().unwrap().remove(&native);
                 self.save_launch_bypass(&native, false).await;
+                self.save_session_directory(&native, None).await;
             }
             if let Some(metadata) = self.session_metadata.lock().await.as_mut() {
                 metadata.sessions.remove(id);
             }
+            Ok(())
+        })
+    }
+    fn move_session<'a>(&'a self, id: &'a str, directory: &'a str) -> AgentFuture<'a, ()> {
+        Box::pin(async move {
+            let trimmed = directory.trim();
+            let normalized = if trimmed == "/" {
+                "/"
+            } else {
+                trimmed.trim_end_matches('/')
+            };
+            if normalized.is_empty()
+                || !std::path::Path::new(normalized).is_absolute()
+                || !std::path::Path::new(normalized).is_dir()
+            {
+                return Err(AgentError::WorkspaceMissing(directory.to_owned()));
+            }
+            if let Some(live) = self.terminal_live(id).await {
+                return Err(AgentError::TerminalInteraction(Box::new(live.runtime)));
+            }
+            let _mutation = self.mutations.lock().await;
+            let mut updated_info = if let Some(session) = self.retained(id) {
+                let _retirement = session.retirement.lock().await;
+                if session.busy.load(Ordering::Acquire) {
+                    return Err(AgentError::InvalidRequest(format!(
+                        "cannot move a running {} session",
+                        P::LABEL
+                    )));
+                }
+                let info = {
+                    let state = session.state.lock().await;
+                    if state.info.status == AgentSessionStatus::Busy {
+                        return Err(AgentError::InvalidRequest(format!(
+                            "cannot move a running {} session",
+                            P::LABEL
+                        )));
+                    }
+                    state.info.clone()
+                };
+                if info.directory.as_deref() == Some(normalized) {
+                    return Ok(());
+                }
+                session.client.shutdown().await;
+                tokio::time::timeout(RETIREMENT_TIMEOUT, session.finished.cancelled())
+                    .await
+                    .map_err(|_| {
+                        AgentError::NotAvailable(format!(
+                            "{} did not stop before moving directories; try again",
+                            P::LABEL
+                        ))
+                    })?;
+                self.sessions.lock().unwrap().remove(id);
+                info
+            } else {
+                let dormant = self.dormant.lock().unwrap().get(id).cloned();
+                match dormant {
+                    Some(entry) => self.dormant_info(id, &entry).await?,
+                    None => self.native_session_info(id).await?,
+                }
+            };
+
+            let native_target = self
+                .native_ids
+                .lock()
+                .unwrap()
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| id.to_owned());
+            if let Some(fut) = P::move_native_session(&native_target, normalized) {
+                fut.await?;
+            }
+
+            let new_dir = normalized.to_owned();
+            self.directory_overrides
+                .lock()
+                .unwrap()
+                .insert(id.to_owned(), new_dir.clone());
+            self.save_session_directory(id, Some(&new_dir)).await;
+            if native_target != id {
+                self.directory_overrides
+                    .lock()
+                    .unwrap()
+                    .insert(native_target.clone(), new_dir.clone());
+                self.save_session_directory(&native_target, Some(&new_dir))
+                    .await;
+            }
+            updated_info.directory = Some(new_dir.clone());
+            updated_info.updated_ms = mapper::now_ms();
+            if let Some(entry) = self.dormant.lock().unwrap().get_mut(id) {
+                entry.info.directory = Some(new_dir);
+                entry.info.updated_ms = updated_info.updated_ms;
+            }
+            self.invalidate_session_lists().await;
+            let seq = self.mirror.update_session(updated_info.clone()).await;
+            Self::emit(
+                &self.mirror,
+                &self.tx,
+                AgentDomainEvent::SessionUpdated {
+                    asid: updated_info.asid.clone(),
+                    info: Box::new(updated_info),
+                    seq,
+                },
+            );
             Ok(())
         })
     }

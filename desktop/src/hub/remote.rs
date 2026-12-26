@@ -3471,16 +3471,75 @@ impl SessionHub for RemoteHub {
             capabilities: self.orchestration_capabilities.subscribe(),
         })
     }
+
+    fn present_peer_file<'a>(
+        &'a self,
+        peer_id: &'a str,
+        path: &'a str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<super::PresentedAsset, super::FileProbe>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move { self.present_file_via_peer(peer_id, path).await })
+    }
+
+    fn peer_asset_bytes_within<'a>(
+        &'a self,
+        peer_id: &'a str,
+        asset_id: &'a str,
+        limit: Option<u64>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<u8>, super::FileProbe>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            self.peer_asset_content_within(peer_id, asset_id, limit)
+                .await
+        })
+    }
 }
 
-/// The file a `files.present` answer offers.
-pub(crate) struct PresentedAsset {
-    pub(crate) id: String,
-    /// The file the gateway resolved the path to (canonical), when it says.
-    pub(crate) path: Option<String>,
-    pub(crate) name: String,
-    pub(crate) mime: Option<String>,
-    pub(crate) size: Option<u64>,
+use super::PresentedAsset;
+
+fn parse_presented_asset(
+    server_id: &str,
+    path: &str,
+    answer: &Value,
+) -> Result<PresentedAsset, super::FileProbe> {
+    use super::FileProbe;
+    if answer.get("server_id").and_then(Value::as_str) != Some(server_id) {
+        return Err(FileProbe::Refused);
+    }
+    let file = answer.pointer("/files/0").ok_or(FileProbe::Missing)?;
+    let id = file
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+        .ok_or(FileProbe::Missing)?;
+    let name = file
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|n| !n.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_owned())
+        });
+    Ok(PresentedAsset {
+        id: id.to_owned(),
+        path: file.get("path").and_then(Value::as_str).map(str::to_owned),
+        name,
+        mime: file
+            .get("mime")
+            .and_then(Value::as_str)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned),
+        size: file.get("size").and_then(Value::as_u64),
+    })
 }
 
 /// A `files.present` answer's status, as a [`super::FileProbe`].
@@ -3534,37 +3593,56 @@ impl RemoteHub {
         if !(200..300).contains(&status) {
             return Err(probe_of_status(status));
         }
-        if answer.get("server_id").and_then(Value::as_str) != Some(server_id) {
-            return Err(FileProbe::Refused);
+        parse_presented_asset(server_id, path, &answer)
+    }
+
+    pub(crate) async fn present_file_via_peer(
+        &self,
+        peer_id: &str,
+        path: &str,
+    ) -> Result<PresentedAsset, super::FileProbe> {
+        use super::FileProbe;
+        let (status, answer) = self
+            .status_json(
+                Method::POST,
+                &["api", "peers", peer_id, "files", "present"],
+                &[],
+                Some(json!({ "path": path })),
+            )
+            .await
+            .map_err(|_| FileProbe::Unreachable)?;
+        if !(200..300).contains(&status) {
+            return Err(probe_of_status(status));
         }
-        let file = answer.pointer("/files/0").ok_or(FileProbe::Missing)?;
-        let id = file
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty() && !id.contains('/'))
-            .ok_or(FileProbe::Missing)?;
-        let name = file
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|n| !n.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                Path::new(path)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.to_owned())
-            });
-        Ok(PresentedAsset {
-            id: id.to_owned(),
-            path: file.get("path").and_then(Value::as_str).map(str::to_owned),
-            name,
-            mime: file
-                .get("mime")
-                .and_then(Value::as_str)
-                .filter(|m| !m.is_empty())
-                .map(str::to_owned),
-            size: file.get("size").and_then(Value::as_u64),
-        })
+        parse_presented_asset(peer_id, path, &answer)
+    }
+
+    pub(crate) async fn peer_asset_content_within(
+        &self,
+        peer_id: &str,
+        id: &str,
+        limit: Option<u64>,
+    ) -> Result<Vec<u8>, super::FileProbe> {
+        let (status, bytes) = self
+            .call_bytes_within(
+                Method::GET,
+                &["api", "peers", peer_id, "assets", id, "content"],
+                &[],
+                None,
+                None,
+                limit,
+            )
+            .await
+            .map_err(|err| match err {
+                HubError::Agent(AgentError::Network(m)) if m == TOO_LARGE => {
+                    super::FileProbe::TooLarge
+                }
+                _ => super::FileProbe::Unreachable,
+            })?;
+        if !(200..300).contains(&status) {
+            return Err(probe_of_status(status));
+        }
+        Ok(bytes)
     }
 
     /// The bytes of an asset [`Self::present_file`] offered.

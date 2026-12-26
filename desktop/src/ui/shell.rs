@@ -1135,7 +1135,10 @@ fn session_more(s: &UiState, k: &Kit, layer: &mut Vec<El>, asid: &str, busy: boo
     let language = s.cfg.general.language;
     let open = s.menu == Some(OpenMenu::SessionMore);
     let (rename_id, delete_id, pin_id) = (asid.to_string(), asid.to_string(), asid.to_string());
-    let (fork_id, compact_id) = (asid.to_string(), asid.to_string());
+    let (fork_id, compact_id, move_id) = (asid.to_string(), asid.to_string(), asid.to_string());
+    let can_move = s
+        .session_by_id(asid)
+        .is_some_and(|info| super::sessions::agent_supports_move_session(&info.agent_id));
     let pinned = s.cfg.general.pinned.iter().any(|p| p == asid);
     let draft_key = s.session_draft_key(asid);
     let has_recovery = s
@@ -1163,69 +1166,80 @@ fn session_more(s: &UiState, k: &Kit, layer: &mut Vec<El>, asid: &str, busy: boo
     if added_plugins {
         menu = menu.separator();
     }
-    menu = menu.group_label(tr(language, "Session"));
-    menu.item(
-        MenuItem::new(tr(language, "Fork session")).on_select(move |s: &mut UiState| {
-            s.menu = None;
-            s.send(Command::ForkSession {
-                asid: muqun_gateway::agents::AgentSessionId(fork_id.clone()),
-                message_id: None,
-            });
-        }),
-    )
-    .item(
-        MenuItem::new(tr(language, "Compact history"))
-            .disabled(busy)
-            .on_select(move |s: &mut UiState| {
+    menu = menu
+        .group_label(tr(language, "Session"))
+        .item(
+            MenuItem::new(tr(language, "Fork session")).on_select(move |s: &mut UiState| {
                 s.menu = None;
-                s.send(Command::CompactSession {
-                    asid: muqun_gateway::agents::AgentSessionId(compact_id.clone()),
+                s.send(Command::ForkSession {
+                    asid: muqun_gateway::agents::AgentSessionId(fork_id.clone()),
+                    message_id: None,
                 });
             }),
-    )
-    .separator()
-    .item(
-        MenuItem::new(tr(language, "Rename…")).on_select(move |s: &mut UiState| {
-            s.menu = None;
-            let title = s
-                .session_by_id(&rename_id)
-                .map(title_of)
-                .unwrap_or_default();
-            s.rename_asid = Some(rename_id.clone());
-            s.rename_edit = rune::TextEdit::new(title);
-            s.rename_edit.focused = true;
-        }),
-    )
-    .item(
-        MenuItem::new(if pinned {
-            tr(language, "Unpin")
-        } else {
-            tr(language, "Pin")
-        })
-        .on_select(move |s: &mut UiState| {
-            s.menu = None;
-            s.edit(crate::config::ConfigEdit::TogglePin(pin_id.clone()));
-        }),
-    )
-    .separator()
-    .item(
-        MenuItem::new(tr(language, "Restore previous draft"))
-            .disabled(!has_recovery)
+        )
+        .item(
+            MenuItem::new(tr(language, "Compact history"))
+                .disabled(busy)
+                .on_select(move |s: &mut UiState| {
+                    s.menu = None;
+                    s.send(Command::CompactSession {
+                        asid: muqun_gateway::agents::AgentSessionId(compact_id.clone()),
+                    });
+                }),
+        );
+    if can_move {
+        let move_comp = s.active_session_computer();
+        menu = menu.item(
+            MenuItem::new(tr(language, "Change working directory…"))
+                .disabled(busy)
+                .on_select(move |s: &mut UiState| {
+                    super::sessions::pick_session_working_directory(s, &move_comp, &move_id);
+                }),
+        );
+    }
+    menu.separator()
+        .item(
+            MenuItem::new(tr(language, "Rename…")).on_select(move |s: &mut UiState| {
+                s.menu = None;
+                let title = s
+                    .session_by_id(&rename_id)
+                    .map(title_of)
+                    .unwrap_or_default();
+                s.rename_asid = Some(rename_id.clone());
+                s.rename_edit = rune::TextEdit::new(title);
+                s.rename_edit.focused = true;
+            }),
+        )
+        .item(
+            MenuItem::new(if pinned {
+                tr(language, "Unpin")
+            } else {
+                tr(language, "Pin")
+            })
             .on_select(move |s: &mut UiState| {
                 s.menu = None;
-                s.restore_shared_draft(&draft_key);
+                s.edit(crate::config::ConfigEdit::TogglePin(pin_id.clone()));
             }),
-    )
-    .item(
-        MenuItem::new(tr(language, "Delete session"))
-            .danger(true)
-            .on_select(move |s: &mut UiState| {
-                s.menu = None;
-                let comp = s.active_session_computer();
-                s.delete_session_on(&comp, &delete_id);
-            }),
-    )
-    .build(k, layer)
+        )
+        .separator()
+        .item(
+            MenuItem::new(tr(language, "Restore previous draft"))
+                .disabled(!has_recovery)
+                .on_select(move |s: &mut UiState| {
+                    s.menu = None;
+                    s.restore_shared_draft(&draft_key);
+                }),
+        )
+        .item(
+            MenuItem::new(tr(language, "Delete session"))
+                .danger(true)
+                .on_select(move |s: &mut UiState| {
+                    s.menu = None;
+                    let comp = s.active_session_computer();
+                    s.delete_session_on(&comp, &delete_id);
+                }),
+        )
+        .build(k, layer)
 }
 
 fn toolbar(s: &UiState, k: &Kit, look: &Look, layer: &mut Vec<El>) -> Toolbar {

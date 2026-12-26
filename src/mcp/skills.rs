@@ -127,7 +127,7 @@ Follow these rules whenever a task spans multiple linked computers.
 
 ## 4. Share outputs and message existing conversations across computers
 - Use `files.present(path, machine=...)` to show images, logs, builds, or documents to the user in Muqun Desktop/App rather than pasting raw file dumps into chat.
-- Use `sessions.list(machine?, agent_id?, cwd?, query?, limit?)`, `sessions.read(asid, machine?, limit?, cursor?)`, and `sessions.send(asid, message, machine?, delivery?)` to find, inspect, and directly message any existing conversation on this computer or a linked peer by `asid` without spawning a new sub-task.
+- Use `sessions.list(machine?, agent_id?, cwd?, query?, limit?)`, `sessions.read(asid, machine?, limit?, cursor?)`, `sessions.send(asid, message, machine?, delivery?)`, and `sessions.move(asid, cwd, machine?)` to find, inspect, message, or relocate any existing conversation on this computer or a linked peer by `asid` without spawning a new sub-task.
 ",
     },
     BuiltinSkill {

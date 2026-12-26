@@ -153,6 +153,12 @@ impl AcpProvider for ClaudeProvider {
             stop.clone(),
         )))
     }
+    fn move_native_session<'a>(id: &'a str, new_directory: &'a str) -> Option<AgentFuture<'a, ()>> {
+        Some(Box::pin(super::native_sessions::move_transcript(
+            id.to_owned(),
+            new_directory.to_owned(),
+        )))
+    }
     fn safe_error_message(error: &Value) -> Option<&'static str> {
         safe_error_message(error)
     }

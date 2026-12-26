@@ -2810,21 +2810,19 @@ impl TaskService {
             // so (`peer_reachable: false`); the agent decides (§10.14).
             TaskBinding::Peer { .. } if self.peer_quiet(&task) => self.present(&task).await,
             // A command on another computer: its tail and exit code come
-            // from there once it has ended, or live for a named resident command.
+            // from there once it has ended, or live while still running.
             TaskBinding::Peer { .. } if task.kind == TaskKind::Command => {
                 let mut view = self.wait_published(&task.id, deadline).await?;
                 let mut stdout_tail = None;
-                if view.state.is_terminal() || task.label.is_some() {
-                    if let Some(now) = self.task(&task.id).await.ok().flatten() {
-                        if let Some((code, tail)) =
-                            crate::fleet::mirror::command_result(state, &now).await
-                        {
-                            stdout_tail = Some(tail);
-                            if let Some(updated) = self.task(&task.id).await.ok().flatten() {
-                                view = self.present(&updated).await;
-                            }
-                            view.exit_code = view.exit_code.or(code);
+                if let Some(now) = self.task(&task.id).await.ok().flatten() {
+                    if let Some((code, tail)) =
+                        crate::fleet::mirror::command_result(state, &now).await
+                    {
+                        stdout_tail = Some(tail);
+                        if let Some(updated) = self.task(&task.id).await.ok().flatten() {
+                            view = self.present(&updated).await;
                         }
+                        view.exit_code = view.exit_code.or(code);
                     }
                 }
                 return Ok(Waited {

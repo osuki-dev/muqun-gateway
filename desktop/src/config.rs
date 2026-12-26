@@ -828,6 +828,40 @@ impl Default for MaoPrefs {
     }
 }
 
+/// One file or image attached to a recorded prompt history entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptHistoryAttachment {
+    pub path: String,
+    pub name: String,
+    #[serde(default)]
+    pub size: usize,
+    #[serde(default)]
+    pub image: bool,
+    /// 1-based inline `[Image #N]` pill index if embedded inline in the prompt text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_index: Option<usize>,
+    /// Optional local preview path on disk for immediate thumbnail display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_path: Option<String>,
+}
+
+/// One submitted prompt entry stored per session (or Start page) for Up/Down recall.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptHistoryEntry {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<PromptHistoryAttachment>,
+}
+
+impl PromptHistoryEntry {
+    pub fn text_only(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            attachments: Vec::new(),
+        }
+    }
+}
+
 /// Window furniture the owner arranged and expects back.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -853,6 +887,9 @@ pub struct UiPrefs {
     /// Recent submitted prompts for Up/Down composer recall across restarts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prompt_history: Vec<String>,
+    /// Per-session submitted prompts (including attached images) for Up/Down recall.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_prompt_history: BTreeMap<String, Vec<PromptHistoryEntry>>,
     /// Bounded lineage evidence for sessions opened through a parent. This keeps
     /// incomplete metadata after reconnect from promoting a child to a root row.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1018,6 +1055,7 @@ impl Default for UiPrefs {
             projects: BTreeMap::new(),
             recent_commands: Vec::new(),
             prompt_history: Vec::new(),
+            session_prompt_history: BTreeMap::new(),
             subagent_contexts: Vec::new(),
             tiles: Vec::new(),
             tile_layout: None,
@@ -1080,6 +1118,11 @@ pub enum ConfigEdit {
     RecentCommands(Vec<String>),
     /// Submitted composer prompts for Up/Down recall, oldest first.
     PromptHistory(Vec<String>),
+    /// Per-session submitted composer prompts (with image attachments), oldest first.
+    SessionPromptHistory {
+        scope: String,
+        entries: Vec<PromptHistoryEntry>,
+    },
     RememberSubagent(SubagentContext),
     Voice(VoiceConfig),
     EditorCommand(Option<String>),
@@ -1214,6 +1257,7 @@ impl ConfigEdit {
             | Self::AnnouncedDesktopUpdate(_)
             | Self::RecentCommands(_)
             | Self::PromptHistory(_)
+            | Self::SessionPromptHistory { .. }
             | Self::RememberSubagent(_)
             | Self::Remember { .. }
             | Self::RememberRecentModel { .. }
@@ -1361,6 +1405,31 @@ impl DesktopConfig {
                     list.drain(0..drop_count);
                 }
                 self.ui.prompt_history = list;
+            }
+            ConfigEdit::SessionPromptHistory { scope, mut entries } => {
+                const MAX_PROMPT_HISTORY_PER_SESSION: usize = 50;
+                const MAX_PROMPT_HISTORY_SESSIONS: usize = 128;
+                if scope.trim().is_empty() {
+                    return;
+                }
+                if entries.len() > MAX_PROMPT_HISTORY_PER_SESSION {
+                    let drop_count = entries.len() - MAX_PROMPT_HISTORY_PER_SESSION;
+                    entries.drain(0..drop_count);
+                }
+                if entries.is_empty() {
+                    self.ui.session_prompt_history.remove(&scope);
+                } else {
+                    self.ui.session_prompt_history.insert(scope, entries);
+                    while self.ui.session_prompt_history.len() > MAX_PROMPT_HISTORY_SESSIONS {
+                        if let Some(first_key) =
+                            self.ui.session_prompt_history.keys().next().cloned()
+                        {
+                            self.ui.session_prompt_history.remove(&first_key);
+                        } else {
+                            break;
+                        }
+                    }
+                }
             }
             ConfigEdit::RememberSubagent(context) => {
                 if context.asid.trim().is_empty()
@@ -1734,6 +1803,8 @@ pub struct UiStatePrefs {
     pub recent_commands: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prompt_history: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_prompt_history: BTreeMap<String, Vec<PromptHistoryEntry>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub subagent_contexts: Vec<SubagentContext>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1757,6 +1828,7 @@ impl Default for UiStatePrefs {
             projects: BTreeMap::new(),
             recent_commands: Vec::new(),
             prompt_history: Vec::new(),
+            session_prompt_history: BTreeMap::new(),
             subagent_contexts: Vec::new(),
             tiles: Vec::new(),
             tile_layout: None,
@@ -2223,6 +2295,7 @@ impl DesktopConfig {
                 projects: ui_state.ui.projects,
                 recent_commands: ui_state.ui.recent_commands,
                 prompt_history: ui_state.ui.prompt_history,
+                session_prompt_history: ui_state.ui.session_prompt_history,
                 subagent_contexts,
                 tiles: ui_state.ui.tiles,
                 tile_layout: ui_state.ui.tile_layout,
@@ -2304,6 +2377,7 @@ impl DesktopConfig {
                 projects: self.ui.projects.clone(),
                 recent_commands: self.ui.recent_commands.clone(),
                 prompt_history: self.ui.prompt_history.clone(),
+                session_prompt_history: self.ui.session_prompt_history.clone(),
                 subagent_contexts: self.ui.subagent_contexts.clone(),
                 tiles: self.ui.tiles.clone(),
                 tile_layout: self.ui.tile_layout.clone(),

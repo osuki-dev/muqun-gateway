@@ -889,7 +889,7 @@ fn send_session(s: &mut UiState, queue: bool) {
     } else {
         Vec::new()
     };
-    s.record_prompt_history(&text);
+    s.record_slot_prompt_history(Slot::Session, Some(&asid));
     super::fx::trigger_send_burst();
     let session_agent = s
         .session_by_id(&asid)
@@ -1398,7 +1398,7 @@ fn mention_tokens(s: &UiState, slot: Slot) -> Vec<crate::model::composer_mention
 /// Computer tokens that end right at the active caret without trailing whitespace
 /// stay plain text so typing a longer prefix (e.g. `@mac` on the way to `@mac-mini`)
 /// is never locked into a pill prematurely.
-fn ensure_mention_pills(s: &mut UiState, slot: Slot) {
+pub(super) fn ensure_mention_pills(s: &mut UiState, slot: Slot) {
     use crate::model::composer_mentions::{mention_ranges, MentionKind};
     let tokens = mention_tokens(s, slot);
     let draft = draft_of(s, slot);
@@ -1450,7 +1450,7 @@ pub(super) fn on_draft_change(s: &mut UiState, slot: Slot) {
         s.shared_draft_edited();
     }
     s.pending_staged_send = None;
-    s.reset_prompt_history_cursor();
+    s.commit_prompt_history_recall(slot);
     use crate::model::composer_mentions::{delete_mention_atomically, mention_ranges};
 
     let prev = s.draft_snap.clone();
@@ -3841,7 +3841,8 @@ pub(super) fn history_popup(s: &UiState, k: &Kit, layer: &mut Vec<El>, slot: Slo
     let close_history = |s: &mut UiState| s.composer_history_open = false;
     layer.push(rune_kit::scrim("prompt-history-scrim", close_history));
 
-    let count = s.prompt_history.len();
+    let entries = s.prompt_history_entries_for(slot);
+    let count = entries.len();
     let count_text = if count == 1 {
         format!("{count} {}", tr_ref(language, "item"))
     } else {
@@ -3886,7 +3887,7 @@ pub(super) fn history_popup(s: &UiState, k: &Kit, layer: &mut Vec<El>, slot: Slo
         .px(4.0)
         .py(4.0);
 
-    if s.prompt_history.is_empty() {
+    if entries.is_empty() {
         row_els = row_els.child(
             col().w_full().center().py(18.0).child(
                 text(tr_ref(language, "No prompt history yet"))
@@ -3895,16 +3896,27 @@ pub(super) fn history_popup(s: &UiState, k: &Kit, layer: &mut Vec<El>, slot: Slo
             ),
         );
     } else {
-        for (i, prompt) in s.prompt_history.iter().rev().enumerate() {
-            let p_click = prompt.clone();
+        for (i, entry) in entries.iter().rev().enumerate() {
+            let entry_click = entry.clone();
+            let prompt = entry.text.as_str();
             let first_line = prompt.lines().next().unwrap_or(prompt);
-            let display_text = if first_line.chars().count() > 70 {
+            let base_text = if first_line.is_empty() && !entry.attachments.is_empty() {
+                format!("[{} image(s)]", entry.attachments.len())
+            } else if first_line.chars().count() > 70 {
                 let s: String = first_line.chars().take(67).collect();
                 format!("{s}…")
             } else if prompt.lines().count() > 1 {
                 format!("{first_line}…")
             } else {
                 first_line.to_string()
+            };
+            let display_text = if !first_line.is_empty()
+                && !entry.attachments.is_empty()
+                && !first_line.contains("[Image #")
+            {
+                format!("{base_text} ({} files)", entry.attachments.len())
+            } else {
+                base_text
             };
 
             let item = row()
@@ -3918,23 +3930,13 @@ pub(super) fn history_popup(s: &UiState, k: &Kit, layer: &mut Vec<El>, slot: Slo
                 .cursor(Cursor::Pointer)
                 .hover(k.c.hover)
                 .on_press(move |s: &mut UiState| {
+                    s.apply_prompt_history_entry(slot, &entry_click);
                     match slot {
-                        Slot::Session => {
-                            s.draft.text = p_click.clone();
-                            let len = s.draft.text.len();
-                            s.draft.set_caret(len);
-                            s.draft.focused = true;
-                        }
-                        Slot::Start => {
-                            s.start_draft.text = p_click.clone();
-                            let len = s.start_draft.text.len();
-                            s.start_draft.set_caret(len);
-                            s.start_draft.focused = true;
-                        }
+                        Slot::Session => s.draft.focused = true,
+                        Slot::Start => s.start_draft.focused = true,
                     }
                     s.composer_history_open = false;
-                    s.prompt_history_cursor = None;
-                    s.prompt_history_draft_stash = None;
+                    s.commit_prompt_history_recall(slot);
                 })
                 .child(
                     rune::icon(&super::parts::glyphs::TIME, 12.0)
@@ -3952,7 +3954,7 @@ pub(super) fn history_popup(s: &UiState, k: &Kit, layer: &mut Vec<El>, slot: Slo
         }
     }
 
-    let item_count = s.prompt_history.len().max(1);
+    let item_count = entries.len().max(1);
     let viewport = col()
         .key("prompt-history-viewport")
         .role("listbox")
@@ -4650,6 +4652,23 @@ pub fn editor_sized(
                 return true;
             }
             if slot == Slot::Start {
+                if ev.key == rune::Key::Up
+                    && !ev.mods.cmd
+                    && !ev.mods.alt
+                    && ((s.start_draft.text.is_empty() && s.start_staged.is_empty())
+                        || s.active_prompt_history_cursor(Slot::Start).is_some())
+                    && s.prompt_history_prev_for(Slot::Start)
+                {
+                    return true;
+                }
+                if ev.key == rune::Key::Down
+                    && !ev.mods.cmd
+                    && !ev.mods.alt
+                    && s.active_prompt_history_cursor(Slot::Start).is_some()
+                    && s.prompt_history_next_for(Slot::Start)
+                {
+                    return true;
+                }
                 if ev.key == rune::Key::Escape
                     && !(ev.mods.ctrl
                         || ev.mods.alt
@@ -4659,6 +4678,10 @@ pub fn editor_sized(
                 {
                     if s.composer_history_open {
                         s.composer_history_open = false;
+                        return true;
+                    }
+                    if s.active_prompt_history_cursor(Slot::Start).is_some() {
+                        s.reset_prompt_history_cursor_for(Slot::Start);
                         return true;
                     }
                     let leaving_page =
@@ -4682,21 +4705,24 @@ pub fn editor_sized(
             if ev.key == rune::Key::Up
                 && !ev.mods.cmd
                 && !ev.mods.alt
-                && (s.draft.text.is_empty() || s.prompt_history_cursor.is_some())
-                && s.prompt_history_prev()
+                && ((s.draft.text.is_empty() && s.staged.is_empty())
+                    || s.active_prompt_history_cursor(Slot::Session).is_some())
+                && s.prompt_history_prev_for(Slot::Session)
             {
                 return true;
             }
             if ev.key == rune::Key::Down
                 && !ev.mods.cmd
                 && !ev.mods.alt
-                && s.prompt_history_cursor.is_some()
-                && s.prompt_history_next()
+                && s.active_prompt_history_cursor(Slot::Session).is_some()
+                && s.prompt_history_next_for(Slot::Session)
             {
                 return true;
             }
-            if ev.key == rune::Key::Escape && s.prompt_history_cursor.is_some() {
-                s.reset_prompt_history_cursor();
+            if ev.key == rune::Key::Escape
+                && s.active_prompt_history_cursor(Slot::Session).is_some()
+            {
+                s.reset_prompt_history_cursor_for(Slot::Session);
                 return true;
             }
             if ev.key == rune::Key::Escape && s.error.is_some() {
@@ -5694,6 +5720,8 @@ mod tests {
     fn prompt_history_recall_and_escape_restore() {
         let (tx, _rx) = crate::ui::commands::channel();
         let mut s = UiState::new(tx);
+        s.mode = crate::ui::Mode::Session;
+        s.selected = Some("ses-a".into());
         s.record_prompt_history("echo hello");
         s.record_prompt_history("git status");
 
@@ -5704,7 +5732,9 @@ mod tests {
         assert!(s.prompt_history_prev());
         assert_eq!(s.draft.text, "git status");
         assert_eq!(
-            s.prompt_history_draft_stash.as_deref(),
+            s.prompt_history_stashes
+                .get("ses-a")
+                .map(|st| st.draft.text.as_str()),
             Some("my unfinished prompt")
         );
 
@@ -5719,8 +5749,58 @@ mod tests {
         // Escape restores stashed "my unfinished prompt"
         s.reset_prompt_history_cursor();
         assert_eq!(s.draft.text, "my unfinished prompt");
-        assert!(s.prompt_history_cursor.is_none());
-        assert!(s.prompt_history_draft_stash.is_none());
+        assert!(s.active_prompt_history_cursor(Slot::Session).is_none());
+        assert!(!s.prompt_history_stashes.contains_key("ses-a"));
+    }
+
+    #[test]
+    fn prompt_history_is_isolated_per_session_and_restores_image_pills_and_attachments() {
+        let (tx, _rx) = crate::ui::commands::channel();
+        let mut s = UiState::new(tx);
+        s.mode = crate::ui::Mode::Session;
+        s.selected = Some("ses-img".into());
+
+        // Stage an inline pilled image in Session "ses-img"
+        let tok = 500;
+        s.next_token = 501;
+        s.staged.push(crate::model::compose::StagedFile {
+            draft_token: Some(tok),
+            path: "/uploads/shot1.png".into(),
+            name: "shot1.png".into(),
+            size: 1024,
+            image: true,
+        });
+        insert_image_pill(&mut s.draft, tok);
+        s.draft.insert("check layout bug");
+        s.record_slot_prompt_history(Slot::Session, Some("ses-img"));
+
+        // Clear draft as submit does
+        s.draft = fresh("");
+        s.staged.clear();
+
+        // Switch to another session "ses-other": Up must NOT recall "ses-img"'s history!
+        s.selected = Some("ses-other".into());
+        assert!(!s.prompt_history_prev());
+        assert_eq!(s.draft.text, "");
+        assert!(s.staged.is_empty());
+
+        // Switch back to "ses-img": Up recalls BOTH text, inline `[Image #1]` pill, AND staged image!
+        s.selected = Some("ses-img".into());
+        assert!(s.prompt_history_prev());
+        assert_eq!(s.draft.text, "[Image #1] check layout bug");
+        assert_eq!(s.staged.len(), 1);
+        assert_eq!(s.staged[0].path, "/uploads/shot1.png");
+        assert!(s.staged[0].image);
+        let recalled_tok = s.staged[0].draft_token.expect("restored inline pill token");
+        let pills: Vec<String> = s.draft.pills().map(|(_, id)| id.to_owned()).collect();
+        assert_eq!(pills, vec![format!("image:{recalled_tok}")]);
+
+        // Typing into the recalled prompt keeps the recalled text and image rather than reverting!
+        s.draft.set_caret(s.draft.text.len());
+        s.draft.insert(" now");
+        on_draft_change(&mut s, Slot::Session);
+        assert_eq!(s.draft.text, "[Image #1] check layout bug now");
+        assert_eq!(s.staged.len(), 1);
     }
 
     #[test]

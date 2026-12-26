@@ -659,17 +659,21 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
             let fork_comp = tile_comp.clone();
             let compact_id = a.clone();
             let compact_comp = tile_comp.clone();
+            let move_id = a.clone();
+            let move_comp = tile_comp.clone();
             let only_comp = tile_comp.clone();
-            let busy = s
+            let info_opt = s
                 .session_on_computer(&tile_comp, &a)
-                .or_else(|| s.session_by_id(&a))
-                .is_some_and(|x| {
-                    matches!(
-                        x.status,
-                        muqun_gateway::agents::AgentSessionStatus::Busy
-                            | muqun_gateway::agents::AgentSessionStatus::Retry
-                    )
-                });
+                .or_else(|| s.session_by_id(&a));
+            let can_move =
+                info_opt.is_some_and(|x| super::sessions::agent_supports_move_session(&x.agent_id));
+            let busy = info_opt.is_some_and(|x| {
+                matches!(
+                    x.status,
+                    muqun_gateway::agents::AgentSessionStatus::Busy
+                        | muqun_gateway::agents::AgentSessionStatus::Retry
+                )
+            });
             menu = menu
                 .item(MenuItem::new(tr(language, "Fork session")).on_select(
                     move |s: &mut UiState| {
@@ -691,26 +695,39 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
                                 asid: muqun_gateway::agents::AgentSessionId(compact_id.clone()),
                             });
                         }),
-                )
-                .separator()
-                .item(MenuItem::new(tr(language, "Show only this one")).on_select(
-                    move |s: &mut UiState| {
-                        if let Some(at) = s.tile_of_on(&only_comp, &a).or_else(|| s.tile_of(&a)) {
-                            s.focus_tile(at);
-                        }
-                        let mut j = s.tiles.len();
-                        while j > 0 {
-                            j -= 1;
-                            let keep = s.tiles.get(j).is_some_and(|t| {
-                                t.asid.as_deref() == Some(a.as_str())
-                                    && s.tile_computer(j) == only_comp
-                            });
-                            if !keep {
-                                s.close_tile(j);
+                );
+            if can_move {
+                menu = menu.item(
+                    MenuItem::new(tr(language, "Change working directory…"))
+                        .disabled(busy)
+                        .on_select(move |s: &mut UiState| {
+                            super::sessions::pick_session_working_directory(
+                                s, &move_comp, &move_id,
+                            );
+                        }),
+                );
+            }
+            menu =
+                menu.separator()
+                    .item(MenuItem::new(tr(language, "Show only this one")).on_select(
+                        move |s: &mut UiState| {
+                            if let Some(at) = s.tile_of_on(&only_comp, &a).or_else(|| s.tile_of(&a))
+                            {
+                                s.focus_tile(at);
                             }
-                        }
-                    },
-                ));
+                            let mut j = s.tiles.len();
+                            while j > 0 {
+                                j -= 1;
+                                let keep = s.tiles.get(j).is_some_and(|t| {
+                                    t.asid.as_deref() == Some(a.as_str())
+                                        && s.tile_computer(j) == only_comp
+                                });
+                                if !keep {
+                                    s.close_tile(j);
+                                }
+                            }
+                        },
+                    ));
             has_section = true;
         }
         super::TileContent::Terminal => {

@@ -118,11 +118,20 @@ pub(crate) struct SendSessionRequest {
     pub sender: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct MoveSessionRequest {
+    pub asid: String,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+}
+
 pub(crate) fn mount(router: Router<AppState>) -> Router<AppState> {
     router
         .route("/api/mcp/sessions/list", post(list_route))
         .route("/api/mcp/sessions/read", post(read_route))
         .route("/api/mcp/sessions/send", post(send_route))
+        .route("/api/mcp/sessions/move", post(move_route))
 }
 
 fn check_route_caller(
@@ -173,6 +182,18 @@ async fn send_route(
         .or_else(|| (!caller.name.trim().is_empty()).then_some(caller.name))
         .unwrap_or_else(|| "Muqun Agent".into());
     send_local(&state, body, &sender)
+        .await
+        .map(Json)
+        .map_err(SessionToolError::into_http)
+}
+
+async fn move_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<MoveSessionRequest>,
+) -> ApiResult<Json<Value>> {
+    check_route_caller(&state, &headers)?;
+    move_local(&state, body)
         .await
         .map(Json)
         .map_err(SessionToolError::into_http)
@@ -417,6 +438,26 @@ pub(crate) async fn list_local(
             row["parent_id"] = json!(parent);
         }
         if let Some(latest_tid) = state.tasks.latest_task_id_for_session(&info.asid.0).await {
+            if let Some(valid_dir) = info
+                .directory
+                .as_ref()
+                .filter(|d| std::path::Path::new(d.as_str()).is_dir())
+            {
+                if let Ok(Some(task)) = state.tasks.task(&latest_tid).await {
+                    if task
+                        .cwd
+                        .as_deref()
+                        .is_some_and(|tcwd| !std::path::Path::new(tcwd).is_dir())
+                    {
+                        crate::agents::routes::sync_session_cwd_bindings(
+                            state,
+                            &info.asid.0,
+                            valid_dir,
+                        )
+                        .await;
+                    }
+                }
+            }
             row["task_id"] = json!(latest_tid.0);
         }
         out.push(row);
@@ -521,6 +562,82 @@ pub(crate) async fn read_local(
         }),
         "cursor": next_cursor,
         "items": items,
+    }))
+}
+
+pub(crate) async fn move_local(
+    state: &AppState,
+    req: MoveSessionRequest,
+) -> Result<Value, SessionToolError> {
+    let asid = req.asid.trim();
+    if asid.is_empty() || asid.len() > 256 {
+        return Err(SessionToolError::bad_request("asid must be non-empty"));
+    }
+    let expanded = expand_home_dir(&req.cwd);
+    let normalized = if expanded == "/" {
+        "/"
+    } else {
+        expanded.trim_end_matches('/')
+    };
+    if normalized.is_empty()
+        || !std::path::Path::new(normalized).is_absolute()
+        || !std::path::Path::new(normalized).is_dir()
+    {
+        return Err(SessionToolError::bad_request(format!(
+            "cwd '{normalized}' must be an existing directory on that computer"
+        )));
+    }
+    let (manager, prior_info) =
+        resolve_session_manager(state, asid, req.agent_id.as_deref()).await?;
+    let agent_id = manager.agent().kind().to_owned();
+    if is_peer_isolated(state, &agent_id, asid).await {
+        return Err(SessionToolError::forbidden(
+            "session_restricted",
+            "Cannot modify a remote peer-isolated task session",
+        ));
+    }
+    let previous_cwd = prior_info.directory.clone();
+    manager
+        .agent()
+        .move_session(asid, normalized)
+        .await
+        .map_err(|err| match err {
+            crate::agents::ports::agent::AgentError::InvalidRequest(msg) => {
+                SessionToolError::bad_request(msg)
+            }
+            crate::agents::ports::agent::AgentError::WorkspaceMissing(path) => {
+                SessionToolError::bad_request(format!("Workspace folder not found: {path}"))
+            }
+            crate::agents::ports::agent::AgentError::Unsupported(cap) => {
+                SessionToolError::unavailable(
+                    "unsupported",
+                    format!("Agent '{agent_id}' does not support changing session cwd ({cap})"),
+                )
+            }
+            other => SessionToolError::unavailable(
+                "agent_error",
+                format!("Failed to change cwd for session '{asid}': {other}"),
+            ),
+        })?;
+    crate::agents::routes::sync_session_cwd_bindings(state, asid, normalized).await;
+    let info = manager
+        .sessions()
+        .get_session(asid)
+        .await
+        .unwrap_or_else(|_| {
+            let mut fallback = prior_info;
+            fallback.directory = Some(normalized.to_owned());
+            fallback
+        });
+    manager.publish_session_updated(info.clone()).await;
+    Ok(json!({
+        "machine": state.config.label,
+        "server_id": state.config.server_id,
+        "asid": info.asid.0,
+        "agent_id": agent_id,
+        "title": info.title,
+        "previous_cwd": previous_cwd,
+        "cwd": info.directory,
     }))
 }
 
@@ -1264,5 +1381,166 @@ mod tests {
                 .await,
             "direct user chat in a detached Bot session must never reopen the finished Bot task"
         );
+    }
+
+    #[tokio::test]
+    async fn sessions_move_updates_acp_directory_and_syncs_bound_task_and_run_cwd() {
+        let state = crate::test_state("admin", vec![]);
+        let old_dir = tempfile::tempdir().unwrap();
+        let new_dir = tempfile::tempdir().unwrap();
+        let old_cwd = old_dir.path().to_string_lossy().into_owned();
+        let new_cwd = new_dir.path().to_string_lossy().into_owned();
+
+        let (tx, _) = tokio::sync::broadcast::channel(32);
+        let mirror = Arc::new(crate::agents::adapters::memory_mirror::MemoryMirror::new());
+        let asid = "2e501cb3-bc21-445d-a010-516ad6b3b483";
+        let seed: crate::agents::domain::AgentSessionInfo = serde_json::from_value(json!({
+            "asid": asid,
+            "backend_session_id": asid,
+            "agent_id": "claude",
+            "title": "Osuki Merchant App",
+            "status": "unknown",
+            "directory": old_cwd,
+            "updated_ms": 1_700_000_000_000_u64,
+        }))
+        .unwrap();
+
+        let driver = crate::agents::adapters::claude::ClaudeDriver::new(
+            "claude".into(),
+            new_cwd.clone(),
+            mirror.clone(),
+            tx,
+        );
+        driver.attach_store(state.db.clone()).await;
+        mirror.update_session(seed).await;
+        let mgr = Arc::new(AgentManager::for_test(
+            driver as Arc<dyn crate::agents::ports::agent::AgentPort>,
+        ));
+        state.agent_runtime.attach_for_test(mgr).await;
+        state
+            .agent_runtime
+            .record_session_route(asid, "claude")
+            .await;
+
+        // Bind a Shepherd orchestration run and a task while `old_dir` exists, then delete `old_dir`.
+        let start: crate::orchestration::Start = serde_json::from_value(json!({
+            "client_ref": "ref-move-cwd-1",
+            "goal": "ship merchant app",
+            "cwd": old_cwd,
+            "coordinator": "claude",
+            "auto_approve": true,
+            "auto_review": false,
+        }))
+        .unwrap();
+        let (run, _) = crate::orchestration::store::reserve(&state.db, "dev-1".into(), start)
+            .await
+            .unwrap();
+        let lead_tid = TaskId("t_move_cwd_test_1".into());
+        let task_store = crate::tasks::store_sqlite::SqliteTaskStore::new(state.db.clone());
+        crate::tasks::ports::TaskStore::insert(
+            &task_store,
+            &crate::tasks::domain::Task {
+                id: lead_tid.clone(),
+                kind: crate::tasks::domain::TaskKind::Delegation,
+                goal: "ship merchant app".into(),
+                cwd: Some(old_cwd.clone()),
+                binding: crate::tasks::domain::TaskBinding::AgentSession {
+                    agent_id: "claude".into(),
+                    asid: asid.into(),
+                },
+                state: crate::tasks::domain::TaskState::Waiting,
+                summary: None,
+                exit_code: None,
+                created_by: TaskPrincipal {
+                    kind: crate::tasks::domain::PrincipalKind::Device,
+                    id: "dev-1".into(),
+                },
+                created_ms: 1_700_000_000_000,
+                updated_ms: 1_700_000_000_000,
+                seq: 0,
+                parent: None,
+                origin: crate::tasks::domain::TaskOrigin::Device,
+                label: None,
+                requester_name: None,
+                session_title: Some("Osuki Merchant App".into()),
+                mentions: Vec::new(),
+                client_ref: None,
+                requester_server_id: None,
+                reopened_ms: None,
+                reopen_count: 0,
+            },
+        )
+        .await
+        .unwrap();
+        state.tasks.assign_run(&lead_tid, &run.id).await.unwrap();
+        let run_id_for_sql = run.id.clone();
+        let asid_for_sql = asid.to_owned();
+        state
+            .db
+            .call(move |c| {
+                c.execute(
+                    "UPDATE orchestration_runs SET state_json = json_object('coder_asid', ?1) WHERE id = ?2",
+                    params![asid_for_sql, run_id_for_sql],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        // Simulate user deleting `osuki-console-app` on disk!
+        drop(old_dir);
+        assert!(!std::path::Path::new(&old_cwd).exists());
+
+        // Call `sessions.move` MCP tool to switch `asid` to `new_cwd`.
+        let mcp = MuqunMcp::serving(state.clone(), runtime_session("claude"), ToolScope::All);
+        assert!(mcp.get_tool("sessions.move").is_some());
+        let bot_mcp = MuqunMcp::serving(state.clone(), runtime_session("claude"), ToolScope::Bot);
+        assert!(bot_mcp.get_tool("sessions.move").is_none());
+
+        let claude_cfg = tempfile::tempdir().unwrap();
+        let proj_dir = claude_cfg
+            .path()
+            .join("projects")
+            .join("-tmp-old-deleted-dir");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::write(
+            proj_dir.join(format!("{asid}.jsonl")),
+            format!(
+                "{{\"type\":\"user\",\"uuid\":\"u1\",\"cwd\":{},\"message\":{{\"role\":\"user\",\"content\":\"hello\"}}}}\n",
+                serde_json::to_string(&old_cwd).unwrap()
+            ),
+        )
+        .unwrap();
+        std::env::set_var("CLAUDE_CONFIG_DIR", claude_cfg.path());
+        let move_res = mcp
+            .sessions_move(Parameters(crate::mcp::tools::SessionsMoveArgs {
+                asid: asid.into(),
+                cwd: new_cwd.clone(),
+                agent_id: Some("claude".into()),
+                machine: None,
+            }))
+            .await
+            .unwrap();
+        std::env::remove_var("CLAUDE_CONFIG_DIR");
+        let (is_err, body) = parse_tool_result(move_res);
+        assert!(!is_err, "sessions.move failed: {body}");
+        assert_eq!(body["cwd"].as_str(), Some(new_cwd.as_str()));
+
+        // Verify bound task and Shepherd orchestration run `cwd` updated to `new_cwd`!
+        let updated_task = state.tasks.task(&lead_tid).await.unwrap().unwrap();
+        assert_eq!(updated_task.cwd.as_deref(), Some(new_cwd.as_str()));
+        let run_id_check = run.id.clone();
+        let updated_run_cwd: String = state
+            .db
+            .call(move |c| {
+                Ok(c.query_row(
+                    "SELECT json_extract(request, '$.cwd') FROM orchestration_runs WHERE id = ?1",
+                    params![run_id_check],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(updated_run_cwd, new_cwd);
     }
 }

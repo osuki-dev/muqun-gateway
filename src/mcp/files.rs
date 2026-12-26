@@ -1,14 +1,26 @@
 //! File handoff uses the same explicit asset policy as a local session file.
 //! Only the source computer differs; the App reads with that computer's pairing.
 use crate::{ApiResult, AppState};
-use axum::{extract::State, http::HeaderMap, routing::post, Json, Router};
+use axum::{
+    extract::{Path as RoutePath, State},
+    http::{header::CONTENT_TYPE, HeaderMap, StatusCode},
+    response::IntoResponse,
+    routing::{get, post},
+    Json, Router,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 pub(crate) const CAPABILITY: &str = "mcp_file_present_v1";
 
 pub(crate) fn mount(router: Router<AppState>) -> Router<AppState> {
-    router.route("/api/mcp/files/present", post(present_route))
+    router
+        .route("/api/mcp/files/present", post(present_route))
+        .route("/api/peers/{id}/files/present", post(peer_present_route))
+        .route(
+            "/api/peers/{id}/assets/{asset_id}/content",
+            get(peer_asset_content_route),
+        )
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +39,122 @@ async fn present_route(
         return Err(crate::platform::http::peer_forbidden());
     }
     present(&state, body.path).await.map(Json)
+}
+
+fn map_peer_file_error(error: crate::fleet::peer_client::PeerError) -> (StatusCode, Json<Value>) {
+    use crate::fleet::peer_client::PeerError;
+    match error {
+        PeerError::Unauthorized => crate::api_error(
+            StatusCode::FORBIDDEN,
+            "peer_unauthorized",
+            "Peer refused credentials",
+        ),
+        PeerError::Refused { status: 413, .. } => crate::api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "file_too_large",
+            "File exceeds the 25 MiB limit",
+        ),
+        PeerError::Refused {
+            status: 400 | 404, ..
+        } => file_unavailable(),
+        PeerError::Refused {
+            status: 401 | 403 | 426,
+            code,
+        } => crate::api_error(StatusCode::FORBIDDEN, &code, "Peer refused file access"),
+        PeerError::Refused { status, code } => crate::api_error(
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+            &code,
+            "Peer file request failed",
+        ),
+        PeerError::Unreachable(_) | PeerError::NoAnswer(_) => crate::api_error(
+            StatusCode::BAD_GATEWAY,
+            "peer_unreachable",
+            "Peer could not be reached",
+        ),
+    }
+}
+
+/// Paired Desktop/App proxy for `POST /api/mcp/files/present` on a linked peer
+/// computer when Desktop talks to this Gateway rather than holding a separate
+/// direct pairing token for that peer.
+async fn peer_present_route(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<String>,
+    headers: HeaderMap,
+    Json(body): Json<Request>,
+) -> ApiResult<Json<Value>> {
+    crate::platform::http::require_device(&state, &headers)?;
+    let Some(peer) = state.peers.resolve(&id).await else {
+        return Err(crate::api_error(
+            StatusCode::NOT_FOUND,
+            "peer_not_found",
+            "Linked computer not found",
+        ));
+    };
+    let client = crate::fleet::peer_client::PeerClient::for_peer(&peer).map_err(|_| {
+        crate::api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "peer_unavailable",
+            "Linked computer is unavailable",
+        )
+    })?;
+    let value = client
+        .json(
+            reqwest::Method::POST,
+            "/api/mcp/files/present",
+            Some(&json!({ "path": body.path })),
+        )
+        .await
+        .map_err(map_peer_file_error)?;
+    if value.get("server_id").and_then(Value::as_str) != Some(peer.server_id.as_str()) {
+        return Err(crate::api_error(
+            StatusCode::FORBIDDEN,
+            "identity_mismatch",
+            "Computer identity did not match",
+        ));
+    }
+    Ok(Json(value))
+}
+
+/// Paired Desktop/App proxy for `GET /api/assets/{asset_id}/content` on a
+/// linked peer computer, bounded by `MAX_UPLOAD_BYTES` (25 MiB).
+async fn peer_asset_content_route(
+    State(state): State<AppState>,
+    RoutePath((id, asset_id)): RoutePath<(String, String)>,
+    headers: HeaderMap,
+) -> ApiResult<impl IntoResponse> {
+    crate::platform::http::require_device(&state, &headers)?;
+    if asset_id.is_empty()
+        || asset_id.len() > 256
+        || asset_id.contains('/')
+        || asset_id.contains("..")
+        || asset_id.chars().any(char::is_control)
+    {
+        return Err(file_unavailable());
+    }
+    let Some(peer) = state.peers.resolve(&id).await else {
+        return Err(crate::api_error(
+            StatusCode::NOT_FOUND,
+            "peer_not_found",
+            "Linked computer not found",
+        ));
+    };
+    let client = crate::fleet::peer_client::PeerClient::for_peer(&peer).map_err(|_| {
+        crate::api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "peer_unavailable",
+            "Linked computer is unavailable",
+        )
+    })?;
+    let (bytes, content_type) = client
+        .get_bytes(
+            &format!("/api/assets/{asset_id}/content"),
+            crate::MAX_UPLOAD_BYTES,
+        )
+        .await
+        .map_err(map_peer_file_error)?;
+    let mime = content_type.unwrap_or_else(|| "application/octet-stream".into());
+    Ok(([(CONTENT_TYPE, mime)], bytes))
 }
 
 /// Documented policy for `files.present`: regular file inside `$HOME` (or a

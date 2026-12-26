@@ -595,13 +595,14 @@ pub fn user_text_parts(cx: &Tcx, item: &TimelineItem) -> (String, Option<El>, Ve
     let AgentPart::Text { text: body } = &item.part else {
         return (String::new(), None, Vec::new(), 0);
     };
+    let clean_body = muqun_gateway::agents::ports::agent::without_gateway_prompt_wrappers(body);
     let elsewhere = images::elsewhere(cx.s, cx.asid, item, None);
     if !images::carries_images(item) && elsewhere.is_empty() {
-        return (body.clone(), None, Vec::new(), 0);
+        return (clean_body.to_owned(), None, Vec::new(), 0);
     }
     let paths = images::item_image_paths(cx.s, cx.asid, item);
     let pending = images::pending_images(item, paths.len());
-    let clean_md = strip_markdown_images(prompt_display_body(body));
+    let clean_md = strip_markdown_images(clean_body);
     if cx.s.images.is_some() {
         let (unref_paths, unref_pending, has_inline) =
             split_unreferenced_images(&clean_md, &paths, pending);
@@ -624,13 +625,18 @@ pub fn text_parts(cx: &Tcx, item: &TimelineItem) -> (String, Option<El>) {
         return (String::new(), None);
     };
     let user = item.role == muqun_gateway::agents::TimelineRole::User;
+    let body_ref = if user {
+        muqun_gateway::agents::ports::agent::without_gateway_prompt_wrappers(body)
+    } else {
+        body.as_str()
+    };
     let elsewhere = images::elsewhere(cx.s, cx.asid, item, None);
     if !images::carries_images(item) && elsewhere.is_empty() {
-        return (body.clone(), None);
+        return (body_ref.to_owned(), None);
     }
     let paths = images::item_image_paths(cx.s, cx.asid, item);
     let pending = images::pending_images(item, paths.len());
-    let body = strip_markdown_images(&strip_image_placeholders(prompt_display_body(body)));
+    let body = strip_markdown_images(&strip_image_placeholders(prompt_display_body(body_ref)));
     let height = if user { 150.0 } else { 240.0 };
     (
         body,

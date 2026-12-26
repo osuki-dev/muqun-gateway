@@ -4408,6 +4408,25 @@ async fn do_prepare_agent_session(
         .agent_runtime
         .record_session_route(asid, manager.agent().kind())
         .await;
+    if let Ok(info) = manager.sessions().get_session(asid).await {
+        if let Some(dir) = info
+            .directory
+            .as_deref()
+            .filter(|d| std::path::Path::new(d).is_dir())
+        {
+            if let Some(tid) = state.tasks.latest_task_id_for_session(asid).await {
+                if let Ok(Some(task)) = state.tasks.task(&tid).await {
+                    if task
+                        .cwd
+                        .as_deref()
+                        .is_some_and(|tcwd| !std::path::Path::new(tcwd).is_dir())
+                    {
+                        sync_session_cwd_bindings(state, asid, dir).await;
+                    }
+                }
+            }
+        }
+    }
     Ok(Json(content_envelope(json!({"prepared":true}))))
 }
 
@@ -4831,6 +4850,32 @@ async fn refresh_agent_worktrees(
 /// exists -- including one in another project -- and refuses a missing one
 /// with a 400. Inventing a narrower rule here would refuse moves OpenCode
 /// itself allows, which is the gateway deciding policy it was not given.
+/// Keep any bound task and Shepherd orchestration run `cwd` synchronized when
+/// an existing session's working directory is moved or healed.
+pub(crate) async fn sync_session_cwd_bindings(state: &AppState, asid: &str, directory: &str) {
+    let asid_owned = asid.to_owned();
+    let dir_owned = directory.to_owned();
+    let now = crate::tasks::domain::now_ms() as i64;
+    let _ = state
+        .db
+        .call(move |c| {
+            c.execute(
+                "UPDATE tasks SET cwd = ?1, updated_ms = ?2 \
+                 WHERE json_extract(binding, '$.asid') = ?3 AND COALESCE(cwd, '') != ?1",
+                rusqlite::params![dir_owned, now, asid_owned],
+            )?;
+            c.execute(
+                "UPDATE orchestration_runs \
+                 SET request = json_set(request, '$.cwd', ?1) \
+                 WHERE json_extract(state_json, '$.coder_asid') = ?2 \
+                   AND COALESCE(json_extract(request, '$.cwd'), '') != ?1",
+                rusqlite::params![dir_owned, asid_owned],
+            )?;
+            Ok(())
+        })
+        .await;
+}
+
 async fn move_agent_session(
     State(state): State<AppState>,
     Path(asid): Path<String>,
@@ -4853,6 +4898,7 @@ async fn move_agent_session(
         .move_session(&asid, directory)
         .await
         .map_err(agent_error)?;
+    sync_session_cwd_bindings(&state, &asid, directory).await;
     let info = manager
         .sessions()
         .get_session(&asid)

@@ -16,7 +16,7 @@
 //! offered as a choice. A failure says which computers were asked and which
 //! could not be.
 
-use muqun_gateway::agents::{AgentPart, TimelineItem};
+use muqun_gateway::agents::AgentPart;
 
 use super::copy::tr_ref;
 use super::UiState;
@@ -229,8 +229,9 @@ impl UiState {
         let session = self.active_session_computer();
         if let Some(origin) = origin.filter(|o| Self::is_remote_computer_id(o) && *o != session) {
             // Agent output names the computer: believed only for one this
-            // desktop is paired with and the session's own calls ran on.
-            if self.remote_gateway_for(origin).is_some()
+            // desktop is paired with (directly or via the local Gateway's
+            // linked peers) and the session's own calls ran on.
+            if self.can_reach_remote_computer(origin)
                 && self.touched_computers().iter().any(|c| c == origin)
             {
                 self.file_lookup = None;
@@ -459,6 +460,20 @@ impl UiState {
         })
     }
 
+    /// Whether `id` names a remote computer this desktop can fetch presented
+    /// files from, either directly via a saved pairing credential or via the
+    /// local Gateway's linked peer registry.
+    pub(crate) fn can_reach_remote_computer(&self, id: &str) -> bool {
+        if !Self::is_remote_computer_id(id) {
+            return false;
+        }
+        self.remote_gateway_for(id).is_some()
+            || self
+                .peers
+                .iter()
+                .any(|p| !p.revoked && p.wire_server_id() == Some(id))
+    }
+
     /// The paired remote computers this desktop can ask, most likely first:
     /// reachable before not, then by name.
     fn paired_computers(&self) -> Vec<String> {
@@ -469,6 +484,16 @@ impl UiState {
             .filter(|id| self.remote_gateway_for(id).is_some())
             .cloned()
             .collect();
+        for peer in &self.peers {
+            if peer.revoked {
+                continue;
+            }
+            if let Some(id) = peer.wire_server_id() {
+                if !ids.iter().any(|existing| existing == id) {
+                    ids.push(id.to_owned());
+                }
+            }
+        }
         let unreachable = |id: &str| self.peer_by_id(id).is_some_and(|p| !p.reachable);
         ids.sort_by_key(|id| (unreachable(id), self.computer_name(id)));
         ids
@@ -485,11 +510,35 @@ impl UiState {
         })
     }
 
-    /// A session's items, newest last.
-    fn items_of(&self, asid: Option<&str>) -> &[TimelineItem] {
-        asid.and_then(|asid| self.timelines.get(asid))
-            .map(|t| t.items.as_slice())
-            .unwrap_or_default()
+    /// Visit every `ToolCall` recorded for `asid`, newest first, including
+    /// calls inside `AgentPart::ToolGroup` (`single_item` and `expanded_groups`).
+    fn for_each_tool_in(
+        &self,
+        asid: Option<&str>,
+        mut visit: impl FnMut(&muqun_gateway::agents::ToolCall),
+    ) {
+        let Some(tl) = asid.and_then(|id| self.timelines.get(id)) else {
+            return;
+        };
+        for item in tl.items.iter().rev() {
+            match &item.part {
+                AgentPart::Tool(call) => visit(call),
+                AgentPart::ToolGroup(group) => {
+                    if let Some(expanded) = tl.expanded_groups.get(&group.group_id) {
+                        for sub in expanded.iter().rev() {
+                            if let AgentPart::Tool(call) = &sub.part {
+                                visit(call);
+                            }
+                        }
+                    } else if let Some(single) = group.single_item.as_deref() {
+                        if let AgentPart::Tool(call) = &single.part {
+                            visit(call);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     fn touched_computers(&self) -> Vec<String> {
@@ -497,21 +546,20 @@ impl UiState {
     }
 
     /// The computers a session's Muqun calls ran on, most recent first, as
-    /// this desktop's computer ids.
+    /// this desktop's computer ids or linked peer server_ids.
     fn touched_in(&self, asid: Option<&str>) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        for item in self.items_of(asid).iter().rev() {
-            let AgentPart::Tool(call) = &item.part else {
-                continue;
-            };
-            let Some(m) = tv::muqun(call) else { continue };
+        self.for_each_tool_in(asid, |call| {
+            let Some(m) = tv::muqun(call) else { return };
             // The gateway's record of where the call ran, never the
             // computer's name as the output words it.
-            let id = m.server_id.filter(|id| self.cfg.computers.contains_key(id));
+            let id = m.server_id.filter(|id| {
+                self.cfg.computers.contains_key(id) || self.can_reach_remote_computer(id)
+            });
             if let Some(id) = id.filter(|id| !out.contains(id)) {
                 out.push(id);
             }
-        }
+        });
         out
     }
 
@@ -522,16 +570,19 @@ impl UiState {
     /// The kind of computer `id` is, as a session's fleet calls described it.
     fn known_family_in(&self, asid: Option<&str>, id: &str) -> Option<Family> {
         let name = self.computer_name(id);
-        self.items_of(asid).iter().rev().find_map(|item| {
-            let AgentPart::Tool(call) = &item.part else {
-                return None;
-            };
-            tv::muqun(call)?
-                .machines
-                .iter()
-                .find(|m| m.label.eq_ignore_ascii_case(&name))
-                .and_then(|m| os_family(m.os.as_deref()?))
-        })
+        let mut found = None;
+        self.for_each_tool_in(asid, |call| {
+            if found.is_some() {
+                return;
+            }
+            found = tv::muqun(call).and_then(|m| {
+                m.machines
+                    .iter()
+                    .find(|m| m.label.eq_ignore_ascii_case(&name))
+                    .and_then(|m| os_family(m.os.as_deref()?))
+            });
+        });
+        found
     }
 
     /// The computers to fetch a picture at `path` (not on this computer) from
@@ -548,7 +599,7 @@ impl UiState {
     ) -> Result<Vec<String>, bool> {
         let touched = self.touched_in(Some(asid));
         if let Some(origin) = origin.filter(|o| touched.iter().any(|c| c == o)) {
-            if self.remote_gateway_for(origin).is_some() {
+            if self.can_reach_remote_computer(origin) {
                 return Ok(vec![origin.to_string()]);
             }
         }
