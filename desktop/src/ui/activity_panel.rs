@@ -87,6 +87,24 @@ pub(crate) fn agent_supports_shells_for(s: &UiState, asid: &str) -> bool {
         .any(|agent| agent.id == info.agent_id && agent.features.background_shells)
 }
 
+/// Whether `asid`'s agent supports detaching a running foreground command or
+/// turn into the background (`POST /api/agent-sessions/{asid}/background`).
+pub(crate) fn agent_supports_background_session_for(s: &UiState, asid: &str) -> bool {
+    let Some(info) = s.session_by_id(asid) else {
+        return false;
+    };
+    s.agents_for_session(asid).iter().any(|agent| {
+        agent.id == info.agent_id
+            && (agent
+                .features
+                .extra
+                .get("backgroundSession")
+                .and_then(|v| v.as_bool())
+                == Some(true)
+                || agent.features.background_shells)
+    })
+}
+
 pub(crate) fn can_background_turn_for(s: &UiState, asid: &str) -> bool {
     let Some(info) = s.session_by_id(asid) else {
         return false;
@@ -94,9 +112,7 @@ pub(crate) fn can_background_turn_for(s: &UiState, asid: &str) -> bool {
     if info.status != AgentSessionStatus::Busy {
         return false;
     }
-    s.agents_for_session(asid)
-        .iter()
-        .any(|agent| agent.id == info.agent_id && agent.features.background_shells)
+    agent_supports_background_session_for(s, asid)
 }
 
 /// Badge count (waiting approvals/forms + queued prompts) for `asid`.
@@ -767,10 +783,23 @@ mod tests {
         s.sessions.push(fake_session("s-codex", "codex"));
         s.sessions.push(fake_session("s-oc", "opencode"));
 
+        let mut claude = fake_agent("claude", false, false);
+        claude
+            .features
+            .extra
+            .insert("backgroundSession".into(), json!(true));
+        s.agents.push(claude);
+        s.sessions.push(fake_session("s-claude", "claude"));
+
         assert!(!agent_supports_saved_permissions_for(&s, "s-codex"));
         assert!(!agent_supports_shells_for(&s, "s-codex"));
+        assert!(!agent_supports_background_session_for(&s, "s-codex"));
 
         assert!(agent_supports_saved_permissions_for(&s, "s-oc"));
         assert!(agent_supports_shells_for(&s, "s-oc"));
+        assert!(agent_supports_background_session_for(&s, "s-oc"));
+
+        assert!(!agent_supports_saved_permissions_for(&s, "s-claude"));
+        assert!(agent_supports_background_session_for(&s, "s-claude"));
     }
 }

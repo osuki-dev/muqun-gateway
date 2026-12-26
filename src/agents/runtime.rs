@@ -3056,6 +3056,7 @@ fn opencode_features(
         // `GET …/permissions/saved` lists what "always" agreed to.
         ("savedPermissions".into(), serde_json::json!(true)),
         ("accountLimits".into(), serde_json::json!(true)),
+        ("backgroundSession".into(), serde_json::json!(true)),
     ]);
     crate::discovery::AgentFeatures {
         streaming: true,

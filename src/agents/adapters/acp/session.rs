@@ -121,6 +121,9 @@ pub trait AcpProvider: Send + Sync + 'static {
     /// A prompt sent while a turn runs may be steered into it
     /// (`_session/steering`, initialize `_meta.steering.supported`).
     const STEERING: bool = false;
+    /// Whether an active session supports `_session/background` to detach
+    /// running foreground commands/subagents into the background (`Ctrl+B`).
+    const SUPPORTS_BACKGROUND_SESSION: bool = false;
     /// Whether an active turn accepts another `session/prompt` mid-turn to
     /// steer the running turn while superseding the prior `session/prompt`
     /// RPC lease (for example `agy acp` >= 1.5.0).
@@ -6490,6 +6493,45 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
                 .notify("session/cancel", json!({"sessionId": acp_id}))
                 .await
                 .map_err(AgentError::Network)
+        })
+    }
+    fn background_session<'a>(&'a self, id: &'a str) -> AgentFuture<'a, ()> {
+        Box::pin(async move {
+            if !P::SUPPORTS_BACKGROUND_SESSION {
+                return Err(AgentError::Unsupported("background_session".into()));
+            }
+            if let Some(live) = self.terminal_live(id).await {
+                return Err(AgentError::TerminalInteraction(Box::new(live.runtime)));
+            }
+            let session = self
+                .retained(id)
+                .ok_or_else(|| AgentError::SessionNotFound(id.into()))?;
+            if !session.connected.load(Ordering::Acquire) {
+                return Err(AgentError::NotAvailable("ACP connection ended".into()));
+            }
+            let acp_id = session.state.lock().await.acp_id().to_owned();
+            let result = session
+                .client
+                .request_with_timeout(
+                    "_session/background",
+                    json!({ "sessionId": acp_id }),
+                    RPC_TIMEOUT,
+                )
+                .await
+                .map_err(|error| {
+                    let text = error.to_string();
+                    if text.contains("-32601") || text.contains("Method not found") {
+                        AgentError::NotAvailable(
+                            "Reload or reopen this Claude Code session after Gateway restart to enable Run in background".into(),
+                        )
+                    } else {
+                        AgentError::RequestFailed(text)
+                    }
+                })?;
+            if result["backgrounded"].as_bool() == Some(true) {
+                session.state.lock().await.background_work = true;
+            }
+            Ok(())
         })
     }
     fn reply_permission<'a>(
