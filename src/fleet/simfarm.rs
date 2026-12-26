@@ -645,10 +645,6 @@ fi"#
         format!(
             r#"if command -v simfarm >/dev/null 2>&1; then
   CMD_BIN=$(command -v simfarm); set -- {flag_args}
-elif [ -f "$HOME/Work/simfarm/src/main.ts" ] && command -v node >/dev/null 2>&1; then
-  LAUNCH_CWD="$HOME/Work/simfarm"; CMD_BIN=$(command -v node); set -- src/main.ts {flag_args}
-elif [ -f "$HOME/simfarm/src/main.ts" ] && command -v node >/dev/null 2>&1; then
-  LAUNCH_CWD="$HOME/simfarm"; CMD_BIN=$(command -v node); set -- src/main.ts {flag_args}
 elif command -v bunx >/dev/null 2>&1; then
   CMD_BIN=$(command -v bunx); set -- simfarm {flag_args}
 elif command -v npx >/dev/null 2>&1; then
@@ -1112,8 +1108,6 @@ fn build_simfarm_launch_command(
     format!(
         "{path_augment}; \
          if command -v simfarm >/dev/null 2>&1; then exec simfarm {flags}; \
-         elif [ -f \"$HOME/Work/simfarm/src/main.ts\" ] && command -v node >/dev/null 2>&1; then cd \"$HOME/Work/simfarm\" && exec node src/main.ts {flags}; \
-         elif [ -f \"$HOME/simfarm/src/main.ts\" ] && command -v node >/dev/null 2>&1; then cd \"$HOME/simfarm\" && exec node src/main.ts {flags}; \
          elif command -v bunx >/dev/null 2>&1; then exec bunx simfarm {flags}; \
          else exec npx --yes simfarm {flags}; fi"
     )

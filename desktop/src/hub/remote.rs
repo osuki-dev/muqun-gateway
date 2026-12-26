@@ -2172,6 +2172,11 @@ impl SessionHub for RemoteHub {
         directory: &'a str,
     ) -> HubFuture<'a, AgentSessionInfo> {
         Box::pin(async move {
+            if !self.has_capability("agent_session_move_v1").await? {
+                return Err(HubError::Agent(AgentError::Unsupported(
+                    "This Gateway cannot change a session's working directory (agent_session_move_v1); update Muqun Gateway".into(),
+                )));
+            }
             let json = self
                 .session_call(
                     Method::POST,
@@ -3596,12 +3601,37 @@ impl RemoteHub {
         parse_presented_asset(server_id, path, &answer)
     }
 
+    async fn offers_peer_file_preview(&self) -> Result<bool, super::FileProbe> {
+        use super::FileProbe;
+        const PEER_FILE_PREVIEW_CAPABILITY: &str = "peer_file_preview_v1";
+        if let Ok(true) = self.has_capability(PEER_FILE_PREVIEW_CAPABILITY).await {
+            return Ok(true);
+        }
+        let (status, meta) = self
+            .status_json(Method::GET, &["api", "meta"], &[], None)
+            .await
+            .map_err(|_| FileProbe::Unreachable)?;
+        if !(200..300).contains(&status) {
+            return Err(probe_of_status(status));
+        }
+        Ok(meta
+            .get("capabilities")
+            .and_then(Value::as_array)
+            .is_some_and(|caps| {
+                caps.iter()
+                    .any(|c| c.as_str() == Some(PEER_FILE_PREVIEW_CAPABILITY))
+            }))
+    }
+
     pub(crate) async fn present_file_via_peer(
         &self,
         peer_id: &str,
         path: &str,
     ) -> Result<PresentedAsset, super::FileProbe> {
         use super::FileProbe;
+        if !self.offers_peer_file_preview().await? {
+            return Err(FileProbe::Unsupported);
+        }
         let (status, answer) = self
             .status_json(
                 Method::POST,
@@ -3623,6 +3653,9 @@ impl RemoteHub {
         id: &str,
         limit: Option<u64>,
     ) -> Result<Vec<u8>, super::FileProbe> {
+        if !self.offers_peer_file_preview().await? {
+            return Err(super::FileProbe::Unsupported);
+        }
         let (status, bytes) = self
             .call_bytes_within(
                 Method::GET,

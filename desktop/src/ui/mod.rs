@@ -1786,6 +1786,33 @@ impl UiState {
             })
     }
 
+    /// Moving a session's working directory requires explicit `sessionMove`
+    /// advertisement from the owning computer's discovered agent catalog.
+    pub(super) fn can_move_session(&self, computer: &str, asid: &str) -> bool {
+        let Some(session) = self
+            .session_on_computer(computer, asid)
+            .or_else(|| self.session_by_id(asid))
+        else {
+            return false;
+        };
+        if session.runtime.as_ref().is_some_and(|runtime| {
+            runtime.interaction != muqun_gateway::agents::RuntimeInteraction::Native
+        }) {
+            return false;
+        }
+        self.agents_for_computer(computer)
+            .iter()
+            .find(|agent| agent.id == session.agent_id || agent.kind == session.agent_id)
+            .is_some_and(|agent| {
+                agent
+                    .features
+                    .extra
+                    .get("sessionMove")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+            })
+    }
+
     pub fn current(&self) -> Option<&AgentSessionInfo> {
         self.selected.as_deref().and_then(|a| self.session_by_id(a))
     }
@@ -9474,6 +9501,22 @@ mod tests {
             .extra
             .insert("sessionFork".into(), serde_json::json!(false));
         assert!(!s.can_fork_from_message(&asid));
+
+        s.agents[index].features.extra.remove("sessionMove");
+        assert!(
+            !s.can_move_session("local", &asid),
+            "missing sessionMove fails closed"
+        );
+        s.agents[index]
+            .features
+            .extra
+            .insert("sessionMove".into(), serde_json::json!(true));
+        assert!(s.can_move_session("local", &asid));
+        s.agents[index]
+            .features
+            .extra
+            .insert("sessionMove".into(), serde_json::json!(false));
+        assert!(!s.can_move_session("local", &asid));
     }
 
     #[test]

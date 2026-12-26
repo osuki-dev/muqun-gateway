@@ -140,7 +140,7 @@ const settingsForm = defineForm("save", {
   commandPath: field.text({
     label: "Custom Simfarm Binary or Checkout Path on Target Computer (optional)",
     default: "",
-    placeholder: "Auto-detected (~/Work/simfarm, simfarm, bunx/npx simfarm)",
+    placeholder: "Auto-detected (simfarm, bunx/npx simfarm)",
   }),
 });
 

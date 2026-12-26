@@ -675,8 +675,7 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
             let info_opt = s
                 .session_on_computer(&tile_comp, &a)
                 .or_else(|| s.session_by_id(&a));
-            let can_move =
-                info_opt.is_some_and(|x| super::sessions::agent_supports_move_session(&x.agent_id));
+            let can_move = s.can_move_session(&tile_comp, &a);
             let busy = info_opt.is_some_and(|x| {
                 matches!(
                     x.status,

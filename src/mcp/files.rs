@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 pub(crate) const CAPABILITY: &str = "mcp_file_present_v1";
+pub const PEER_PREVIEW_CAPABILITY: &str = "peer_file_preview_v1";
 
 pub(crate) fn mount(router: Router<AppState>) -> Router<AppState> {
     router

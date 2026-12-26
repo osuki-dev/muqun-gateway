@@ -9388,4 +9388,133 @@ mod tests {
             "ephemeral session must never appear in GET /api/agent-sessions: {listed_ids:?}"
         );
     }
+
+    #[tokio::test]
+    async fn direct_prompt_http_route_detaches_finished_bot_task_without_reopening() {
+        use crate::agents::domain::{AgentPart, TimelineItem, TimelineRole};
+        use crate::tasks::domain::{
+            PrincipalKind, Requested, TaskId, TaskOrigin, TaskPrincipal, TaskState,
+        };
+        use crate::tasks::service::{DelegateRequest, Outcome};
+        use tower::ServiceExt;
+
+        let state = state_with(vec![
+            FakeAgent::new("opencode").with_sessions(&[("lead-ses", 10), ("bot-ses", 20)])
+        ])
+        .await;
+
+        let owner = TaskPrincipal {
+            kind: PrincipalKind::Device,
+            id: "dev_owner".into(),
+        };
+        let lead_view = state
+            .tasks
+            .delegate_with(
+                &state,
+                Requested::mcp(owner.clone()),
+                DelegateRequest {
+                    goal: "Lead orchestration goal".into(),
+                    agent_id: Some("opencode".into()),
+                    ..Default::default()
+                },
+                Some("lead-ses"),
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let lead_id = TaskId(lead_view.task_id);
+        let mut child_req = Requested::mcp(owner);
+        child_req.parent = Some(lead_id);
+        child_req.origin = TaskOrigin::Agent;
+        let bot_view = state
+            .tasks
+            .delegate_with(
+                &state,
+                child_req,
+                DelegateRequest {
+                    goal: "Delegated sub-task".into(),
+                    agent_id: Some("opencode".into()),
+                    ..Default::default()
+                },
+                Some("bot-ses"),
+                None,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let bot_id = TaskId(bot_view.task_id);
+        state
+            .tasks
+            .complete(&bot_id, "Sub-task completed cleanly", Outcome::Done)
+            .await
+            .unwrap();
+        assert!(!state.tasks.is_session_detached("bot-ses"));
+
+        // Drive an actual HTTP `POST /api/agent-sessions/bot-ses/prompt` user chat request
+        // into the session holding the finished delegated sub-task.
+        let mut headers = device_headers();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        );
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/agent-sessions/bot-ses/prompt");
+        *request.headers_mut().unwrap() = headers;
+        let resp = mount(Router::new())
+            .with_state(state.clone())
+            .oneshot(
+                request
+                    .body(axum::body::Body::from(
+                        serde_json::to_vec(&json!({
+                            "text": "Can we inspect the local styles without touching the old task?"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            state.tasks.is_session_detached("bot-ses"),
+            "HTTP prompt route must detach finished callback-bound tasks on the session"
+        );
+
+        // Even after the new interactive turn settles with new user/assistant timeline items,
+        // the finished delegated sub-task stays Done with reopen_count == 0.
+        let follow_up_items = vec![TimelineItem {
+            id: "u-chat-1".into(),
+            message_id: "m-chat-1".into(),
+            role: TimelineRole::User,
+            part: AgentPart::Text {
+                text: "Can we inspect the local styles without touching the old task?".into(),
+            },
+            seq: 55,
+            updated_ms: crate::tasks::domain::now_ms() + 10_000,
+            ordinal: 55,
+            attachments: None,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        }];
+        let stored_bot = state.tasks.task(&bot_id).await.unwrap().unwrap();
+        assert_eq!(stored_bot.state, TaskState::Done);
+        assert_eq!(stored_bot.reopen_count, 0);
+        assert!(
+            !state
+                .tasks
+                .reopen_session(&state, &stored_bot, &follow_up_items)
+                .await,
+            "interactive HTTP prompt must never reopen the finished Bot task"
+        );
+        let after = state.tasks.task(&bot_id).await.unwrap().unwrap();
+        assert_eq!(after.state, TaskState::Done);
+        assert_eq!(after.reopen_count, 0);
+    }
 }

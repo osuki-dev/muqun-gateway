@@ -38,6 +38,8 @@ pub(crate) const REMOTE_NAMED_COMMANDS_CAPABILITY: &str = "remote_named_commands
 ///
 /// A feature whose availability depends on the terminal on the other side does
 /// not belong in this list -- see [`HERDR_CORE_CAPABILITIES`].
+pub const SESSION_MOVE_CAPABILITY: &str = "agent_session_move_v1";
+
 pub(crate) const API_CAPABILITIES: &[&str] = &[
     crate::orchestration::CAPABILITY,
     crate::orchestration::POOL_CAPABILITY,
@@ -58,6 +60,8 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     "agent_orchestration_review_tasks_v1",
     "agent_session_drafts_v1",
     "agent_session_draft_attachments_v1",
+    SESSION_MOVE_CAPABILITY,
+    crate::mcp::files::PEER_PREVIEW_CAPABILITY,
     "task_send_v1",
     "task_timeline_v1",
     "agent_catalog",

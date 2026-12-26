@@ -1136,9 +1136,10 @@ fn session_more(s: &UiState, k: &Kit, layer: &mut Vec<El>, asid: &str, busy: boo
     let open = s.menu == Some(OpenMenu::SessionMore);
     let (rename_id, delete_id, pin_id) = (asid.to_string(), asid.to_string(), asid.to_string());
     let (fork_id, compact_id, move_id) = (asid.to_string(), asid.to_string(), asid.to_string());
-    let can_move = s
-        .session_by_id(asid)
-        .is_some_and(|info| super::sessions::agent_supports_move_session(&info.agent_id));
+    let session_comp = s
+        .computer_of_session(asid)
+        .unwrap_or_else(|| s.current_computer().to_string());
+    let can_move = s.can_move_session(&session_comp, asid);
     let pinned = s.cfg.general.pinned.iter().any(|p| p == asid);
     let draft_key = s.session_draft_key(asid);
     let has_recovery = s

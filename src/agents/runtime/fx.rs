@@ -314,6 +314,7 @@ mod tests {
         assert_eq!(value["attachments"], true);
         assert_eq!(value["attachmentsByPath"], true);
         assert_eq!(value["timelineEarlier"], true);
+        assert_eq!(value["sessionMove"], true);
         assert_eq!(value["inbox"], true);
         assert_eq!(value["accountLimits"], true);
     }

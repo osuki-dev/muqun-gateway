@@ -89,18 +89,79 @@ pub(crate) fn find_exit(text: &str, job_id: &str) -> Option<i32> {
 /// the tab was opened for this run and `job_id` is a random nonce, so a marker
 /// carrying it cannot have come before the typed line. `None` while the echo
 /// is still being typed.
+fn is_job_id_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+}
+
+/// Match `needle` starting at `start` in `haystack`, skipping terminal
+/// soft-wrap `\r` or `\n` bytes between characters of `needle`.
+fn match_soft_wrapped(haystack: &[u8], start: usize, needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.get(start) != needle.first() {
+        return None;
+    }
+    let mut h = start + 1;
+    let mut n = 1;
+    while n < needle.len() && h < haystack.len() {
+        if haystack[h] == b'\r' || haystack[h] == b'\n' {
+            h += 1;
+            continue;
+        }
+        if haystack[h] == needle[n] {
+            h += 1;
+            n += 1;
+        } else {
+            return None;
+        }
+    }
+    (n == needle.len()).then_some(h)
+}
+
+/// Find the byte offset in `text` right after the last echoed `muqun-exit:%s`,
+/// even when an 80-column terminal wrapped inside `muqun-exit:%s`.
+fn rfind_echoed_format_end(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let needle = ECHOED_FORMAT.as_bytes();
+    (0..bytes.len())
+        .rev()
+        .find_map(|start| match_soft_wrapped(bytes, start, needle))
+}
+
+/// Find the byte offset in `after_format` right after the echoed trailing
+/// `job_id`, tolerating 80-column terminal soft-wraps (`\n` or `\r\n`) right
+/// before or inside `job_id`.
+fn find_echoed_job_id_end(after_format: &str, job_id: &str) -> Option<usize> {
+    let haystack = after_format.as_bytes();
+    let needle = job_id.as_bytes();
+    if needle.is_empty() || haystack.len() <= needle.len() {
+        return None;
+    }
+    for start in 1..haystack.len() {
+        if !haystack[start - 1].is_ascii_whitespace() {
+            continue;
+        }
+        if let Some(end) = match_soft_wrapped(haystack, start, needle) {
+            if haystack.get(end).is_none_or(|&next| !is_job_id_byte(next)) {
+                return Some(end);
+            }
+        }
+    }
+    None
+}
+
 fn run_window<'a>(text: &'a str, job_id: &str) -> Option<(&'a str, bool)> {
-    match text.rfind(ECHOED_FORMAT) {
-        Some(echoed) => {
-            let tail = &text[echoed..];
-            let job_token = format!(" {job_id}");
-            if let Some(job_pos) = tail.find(&job_token) {
-                tail[job_pos + job_token.len()..]
+    match rfind_echoed_format_end(text) {
+        Some(format_end) => {
+            let tail = &text[format_end..];
+            let head_end = marker_in(tail, job_id, true)
+                .map(|(end, _)| end)
+                .unwrap_or(tail.len());
+            let after_format = &tail[..head_end];
+            if let Some(job_end) = find_echoed_job_id_end(after_format, job_id) {
+                tail[job_end..]
                     .split_once('\n')
                     .map(|(_, after)| (after, true))
             } else {
-                // The wrapped typed command has not finished echoing `job_id` yet,
-                // unless an older fixture had no space before `job_id`.
+                // The wrapped typed command has not finished echoing `job_id` yet.
                 None
             }
         }
@@ -264,6 +325,36 @@ mod tests {
             output_after_command(&finished_screen, "t_wrap_99"),
             "real-out-1\nreal-out-2\n"
         );
+    }
+
+    #[test]
+    fn eighty_column_wrap_before_or_inside_job_id_still_detects_exit_and_clean_output() {
+        let job_id = "t_Nq5qaqCgSuGvGuroyiS8Kg";
+        let raw_line = format!(
+            "runner@ci:/tmp/workspace$ {}",
+            command_line("pwd -P > cwd-result; cat cwd-result", job_id)
+        );
+        for cols in [76_usize, 79, 80, 82, 85] {
+            let wrapped_echo: String = raw_line
+                .as_bytes()
+                .chunks(cols)
+                .map(|chunk| std::str::from_utf8(chunk).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let screen = format!(
+                "{wrapped_echo}\n/tmp/real-ext-workspace\n\u{1f}muqun-exit:{job_id}:0\u{1f}\nrunner@ci:/tmp/workspace$ "
+            );
+            assert_eq!(
+                find_exit_after_command(&screen, job_id),
+                Some(0),
+                "cols={cols} failed on:\n{screen}"
+            );
+            assert_eq!(
+                output_after_command(&screen, job_id),
+                "/tmp/real-ext-workspace\n",
+                "cols={cols} leaked echo on:\n{screen}"
+            );
+        }
     }
 
     #[test]

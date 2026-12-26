@@ -677,22 +677,6 @@ fn commit_rename(s: &mut UiState, _: &mut Tx) {
     });
 }
 
-pub(super) fn agent_supports_move_session(agent_id: &str) -> bool {
-    matches!(
-        agent_id,
-        "opencode"
-            | "pi"
-            | "claude"
-            | "antigravity"
-            | "gemini"
-            | "copilot"
-            | "grok"
-            | "deepseek"
-            | "qoder"
-            | "fx"
-    )
-}
-
 pub(super) fn pick_session_working_directory(s: &mut UiState, computer: &str, asid: &str) {
     let language = s.cfg.general.language;
     s.menu = None;
@@ -767,9 +751,7 @@ fn mount_session_menu(
         (comp.clone(), comp.clone(), comp.clone(), comp.clone());
     let (move_id, move_comp) = (id.clone(), comp.clone());
     let split_id = id.clone();
-    let can_move = s
-        .session_on_computer(computer, asid)
-        .is_some_and(|info| agent_supports_move_session(&info.agent_id));
+    let can_move = s.can_move_session(computer, asid);
     let language = s.cfg.general.language;
     let t = |en: &'static str| super::copy::tr_ref(language, en);
     let (x, y) = context_menu_point(row_key, at);

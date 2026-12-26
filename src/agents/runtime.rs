@@ -2947,6 +2947,7 @@ fn acp_features() -> crate::discovery::AgentFeatures {
             ("inboxEdit", false),
             ("modeSwitching", false),
             ("sessionRename", false),
+            ("sessionMove", true),
             ("sessionDelete", false),
             ("sessionFork", false),
             ("sessionPagination", false),
@@ -3032,6 +3033,7 @@ fn deepseek_features(
             ("inboxEdit".into(), serde_json::Value::Bool(true)),
             ("modeSwitching".into(), serde_json::Value::Bool(false)),
             ("sessionRename".into(), serde_json::json!(true)),
+            ("sessionMove".into(), serde_json::json!(true)),
             ("sessionDelete".into(), serde_json::json!(false)),
             ("sessionFork".into(), serde_json::json!(true)),
             ("sessionPagination".into(), serde_json::Value::Bool(false)),
@@ -3051,6 +3053,7 @@ fn opencode_features(
         ("sessionPagination".into(), serde_json::json!(true)),
         ("timelineEarlier".into(), serde_json::json!(true)),
         ("sessionRename".into(), serde_json::json!(true)),
+        ("sessionMove".into(), serde_json::json!(true)),
         ("sessionDelete".into(), serde_json::json!(true)),
         ("sessionFork".into(), serde_json::json!(false)),
         // `GET …/permissions/saved` lists what "always" agreed to.
