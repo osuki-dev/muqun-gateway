@@ -466,6 +466,71 @@ fn try_heal_live_lead_attempt_in(
     Ok(true)
 }
 
+/// Re-open a live Shepherd run's Bot attempt when its task was reopened (for
+/// example by a verification retry or `tasks.send`) while the attempt row had
+/// already recorded `ended_ms`, and no newer attempt has taken over.
+fn try_heal_live_bot_attempt_in(
+    c: &Connection,
+    agent_id: &str,
+    asid: &str,
+    run_id: &str,
+    task_id: &str,
+    attempt: u32,
+    token_id: Option<&str>,
+) -> anyhow::Result<bool> {
+    if run_liveness(c, run_id) != Liveness::Live {
+        return Ok(false);
+    }
+    let eligible: bool = c.query_row(
+        "SELECT EXISTS( \
+           SELECT 1 FROM tasks t \
+           JOIN task_attempts a ON a.task_id = t.id AND a.n = ?3 \
+           WHERE t.id = ?2 AND t.run_id = ?1 \
+             AND t.state NOT IN ('done', 'failed', 'cancelled') \
+             AND a.asid = ?4 \
+             AND a.ended_ms IS NOT NULL \
+             AND NOT EXISTS ( \
+               SELECT 1 FROM task_attempts newer \
+               WHERE newer.task_id = t.id \
+                 AND newer.n > ?3 \
+                 AND (newer.asid IS NOT NULL OR newer.ended_ms IS NULL) \
+             ) \
+         )",
+        params![run_id, task_id, attempt, asid],
+        |row| row.get(0),
+    )?;
+    if !eligible {
+        return Ok(false);
+    }
+    c.execute(
+        "UPDATE task_attempts SET ended_ms = NULL, end_reason = NULL, \
+         end_requested = NULL WHERE task_id = ?1 AND n = ?2",
+        params![task_id, attempt],
+    )?;
+    c.execute(
+        "DELETE FROM run_session_credentials \
+         WHERE agent_id = '' AND task_id = ?1 AND attempt = ?2",
+        params![task_id, attempt],
+    )?;
+    match token_id {
+        Some(tid) => {
+            c.execute(
+                "UPDATE run_session_credentials SET token_id = ?3 \
+                 WHERE agent_id = ?1 AND asid = ?2",
+                params![agent_id, asid, tid],
+            )?;
+        }
+        None => {
+            c.execute(
+                "UPDATE run_session_credentials SET token_id = NULL \
+                 WHERE agent_id = ?1 AND asid = ?2 AND token_id = ?3",
+                params![agent_id, asid, ENDED],
+            )?;
+        }
+    }
+    Ok(true)
+}
+
 fn update_token_binding(
     c: &Connection,
     token_id: &str,
@@ -612,26 +677,39 @@ async fn sync_session_token_inner(
                     .unwrap_or(false);
                     if !may_act
                         && heal_live_lead
-                        && cur_parsed_role == Role::Lead
                         && local_session_may_use_runtime(&tx, &agent_id, &asid)?
-                        && try_heal_live_lead_attempt_in(
-                            &tx,
-                            &agent_id,
-                            &asid,
-                            cur_run_id,
-                            cur_task_id,
-                            *cur_attempt,
-                            Some(&current.token_id),
-                        )?
                     {
-                        may_act = attempt_may_act_for_role(
-                            &tx,
-                            cur_run_id,
-                            cur_task_id,
-                            *cur_attempt,
-                            cur_parsed_role,
-                        )
-                        .unwrap_or(false);
+                        let healed = match cur_parsed_role {
+                            Role::Lead => try_heal_live_lead_attempt_in(
+                                &tx,
+                                &agent_id,
+                                &asid,
+                                cur_run_id,
+                                cur_task_id,
+                                *cur_attempt,
+                                Some(&current.token_id),
+                            )?,
+                            Role::Bot => try_heal_live_bot_attempt_in(
+                                &tx,
+                                &agent_id,
+                                &asid,
+                                cur_run_id,
+                                cur_task_id,
+                                *cur_attempt,
+                                Some(&current.token_id),
+                            )?,
+                            Role::Review | Role::Verify => false,
+                        };
+                        if healed {
+                            may_act = attempt_may_act_for_role(
+                                &tx,
+                                cur_run_id,
+                                cur_task_id,
+                                *cur_attempt,
+                                cur_parsed_role,
+                            )
+                            .unwrap_or(false);
+                        }
                     }
                     if may_act {
                         let next_binding = TokenBinding::Run {
@@ -1067,6 +1145,25 @@ pub(crate) async fn caller_session(
     session: &AssistantSession,
 ) -> Option<(String, String)> {
     if !matches!(session.binding, TokenBinding::Run { .. }) {
+        return None;
+    }
+    session_of_token(state, &session.token_id)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// The `(agent_id, asid)` recorded in `run_token_sessions` for `session`'s
+/// per-session token, even after a run token has been downgraded to
+/// `TokenBinding::Runtime` when its run ended or healed.
+pub(crate) async fn recorded_token_session(
+    state: &AppState,
+    session: &AssistantSession,
+) -> Option<(String, String)> {
+    if !matches!(
+        session.binding,
+        TokenBinding::Run { .. } | TokenBinding::Runtime { .. }
+    ) {
         return None;
     }
     session_of_token(state, &session.token_id)

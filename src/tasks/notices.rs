@@ -154,6 +154,11 @@ async fn deliver_one(state: &AppState, child: Task, target: &NoticeTarget) -> us
     if state.tasks.is_told(&child).await {
         return 0;
     }
+    if let Some(why) = stale_pre_restart_notice(state, &child, target).await {
+        tracing::info!(task = %child.id.0, why, "notices: suppressing stale pre-restart notice");
+        state.tasks.told_task(&child).await;
+        return 0;
+    }
     let readiness = match parent_ended(state, &child).await {
         Some(why) => Ready::Never(why),
         None => ready(state, target).await,
@@ -209,6 +214,59 @@ async fn deliver_one(state: &AppState, child: Task, target: &NoticeTarget) -> us
     }
 }
 
+/// Whether `child` settled before this Gateway process booted and its parent
+/// run or session had already finished, heard, or progressed past that state
+/// before the restart (preventing day-old pre-restart tasks from waking Lead
+/// on reboot while still delivering fresh post-boot `RESTART_INTERRUPTED` moves).
+async fn stale_pre_restart_notice(
+    state: &AppState,
+    child: &Task,
+    target: &NoticeTarget,
+) -> Option<&'static str> {
+    let boot_ms = state.tasks.started_ms();
+    if child.updated_ms >= boot_ms {
+        return None;
+    }
+    if let Some(run_id) = state.tasks.run_of(&child.id).await.ok().flatten() {
+        if let Ok(Some(run)) = crate::orchestration::store::read(&state.db, run_id).await {
+            if crate::orchestration::attention::finished(&run) {
+                return Some("orchestration run already finished before restart");
+            }
+            let gates = &run.state.gates;
+            if let Some(note) = gates.notes.iter().rev().find(|n| n.task_id == child.id.0) {
+                if note.read || note.seq <= gates.heard {
+                    return Some("result already heard by run Lead before restart");
+                }
+            } else if gates.heard > 0 && gates.unheard() == 0 {
+                return Some("all pre-restart Bot settles already heard by Lead");
+            }
+        }
+    }
+    if matches!(child.state, TaskState::IdleUnconfirmed | TaskState::Waiting)
+        && state.tasks.pending_queued_sends(&child.id) == 0
+    {
+        if boot_ms.saturating_sub(child.updated_ms) > 6 * 60 * 60 * 1000
+            && child.state == TaskState::IdleUnconfirmed
+        {
+            return Some("stale pre-restart idle_unconfirmed task");
+        }
+        if let NoticeTarget::Session { agent_id, asid } = target {
+            if let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await {
+                if let Ok(parent_session) = manager.sessions().get_session(asid).await {
+                    if parent_session.updated_ms < boot_ms
+                        && parent_session.updated_ms > child.updated_ms.saturating_add(5_000)
+                    {
+                        return Some(
+                            "parent session already progressed after child settled before restart",
+                        );
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 async fn deliver_barrier_group(
     state: &AppState,
     target: &NoticeTarget,
@@ -227,6 +285,11 @@ async fn deliver_barrier_group(
         match state.tasks.task(&child.id).await {
             Ok(Some(now)) if now.seq == child.seq && REPORTED_STATES.contains(&now.state) => {}
             _ => continue,
+        }
+        if let Some(why) = stale_pre_restart_notice(state, &child, target).await {
+            tracing::info!(task = %child.id.0, barrier_group = %group, why, "notices: suppressing stale pre-restart notice");
+            state.tasks.told_task(&child).await;
+            continue;
         }
         if let Some(why) = parent_ended(state, &child).await {
             tracing::info!(task = %child.id.0, barrier_group = %group, why, "notices: the parent is not told");
@@ -783,15 +846,44 @@ pub(crate) async fn message(state: &AppState, child: &Task) -> String {
         None
     };
     let result = markdown_result_with_hint(&raw, MAX_RESULT_CHARS, Some(&child.id.0));
+    let waiting_how = if child.state == TaskState::Waiting {
+        match state
+            .tasks
+            .waiting_state_json(state, &child.id, child.state, &child.binding)
+            .await
+            .as_ref()
+            .and_then(|v| v.get("kind").and_then(serde_json::Value::as_str))
+        {
+            Some("tool_permission") => {
+                "needs an answer (waiting for tool permission approval; send instructions via tasks.send to interrupt and redirect, or approve in Desktop)"
+            }
+            Some("question_form") => {
+                "needs an answer (waiting for question form reply via tasks.send)"
+            }
+            Some("caller_reply") => {
+                "needs an answer (blocked via tasks.complete; reply via tasks.send)"
+            }
+            Some("quota_hold") => {
+                "needs an answer (waiting for model quota reset or pool failover)"
+            }
+            _ => "needs an answer",
+        }
+    } else {
+        "needs an answer"
+    };
     let (how, fallback) = match child.state {
         TaskState::Done => ("finished", "it is done."),
-        TaskState::Waiting => ("needs an answer", "it is waiting for you."),
+        TaskState::Waiting => (waiting_how, "it is waiting for you."),
         TaskState::IdleUnconfirmed if restart_interrupted => (
             "was interrupted by a gateway restart before calling tasks.complete (its session is preserved; resume via tasks.send or reuse_task_id)",
             "its turn was interrupted by a gateway restart.",
         ),
+        TaskState::IdleUnconfirmed if !result.is_empty() => (
+            "finished its turn with a reply (without calling tasks.complete)",
+            "it left no message.",
+        ),
         TaskState::IdleUnconfirmed => (
-            "stopped without saying it is finished",
+            "stopped without leaving a reply or calling tasks.complete",
             "it left no message.",
         ),
         TaskState::Cancelled => (

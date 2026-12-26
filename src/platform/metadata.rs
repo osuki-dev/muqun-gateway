@@ -89,6 +89,7 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     "native_agent_push",
     "agent_mcp",
     crate::mcp::files::CAPABILITY,
+    crate::mcp::sessions::CAPABILITY,
     crate::mcp::hub::CAPABILITY,
     crate::mcp::hub::OAUTH_CAPABILITY,
     crate::mcp::transfer::TRANSFER_CAPABILITY,

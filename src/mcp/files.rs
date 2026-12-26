@@ -29,9 +29,11 @@ async fn present_route(
     present(&state, body.path).await.map(Json)
 }
 
-/// Documented policy for `files.present`: regular file inside `$HOME`,
-/// no hidden path components, no symlinks, maximum 25 MiB, and never inside
-/// Gateway's private config/state directories.
+/// Documented policy for `files.present`: regular file inside `$HOME` (or a
+/// `$HOME` symlink pointing onto a mounted volume such as `/Volumes/...`,
+/// `/mnt/...`, `/media/...`, or `/run/media/...`), no hidden path components,
+/// maximum 25 MiB, and never inside system directories or Gateway's private
+/// config/state directories.
 const MAX_PRESENT_FILE_BYTES: u64 = crate::MAX_UPLOAD_BYTES as u64;
 
 fn file_unavailable() -> (axum::http::StatusCode, Json<Value>) {
@@ -42,7 +44,66 @@ fn file_unavailable() -> (axum::http::StatusCode, Json<Value>) {
     )
 }
 
-fn validate_present_path(raw: &str, home: &std::path::Path) -> ApiResult<std::path::PathBuf> {
+fn symlink_outside_allowed_mounts() -> (axum::http::StatusCode, Json<Value>) {
+    crate::api_error(
+        axum::http::StatusCode::FORBIDDEN,
+        "symlink_target_disallowed",
+        "Symlink target is outside $HOME and mounted user volumes (/Volumes, /mnt, /media)",
+    )
+}
+
+fn mounted_volume_fence(canonical: &std::path::Path) -> Option<std::path::PathBuf> {
+    for prefix in ["/Volumes", "/mnt", "/media", "/run/media"] {
+        let base = std::path::Path::new(prefix);
+        let Ok(rest) = canonical.strip_prefix(base) else {
+            continue;
+        };
+        let mut comps = rest.components();
+        let Some(std::path::Component::Normal(first)) = comps.next() else {
+            return None;
+        };
+        let fence = if prefix == "/media" || prefix == "/run/media" {
+            match comps.next() {
+                Some(std::path::Component::Normal(second)) => base.join(first).join(second),
+                _ => return None,
+            }
+        } else {
+            base.join(first)
+        };
+        // Reject system subtrees on a macOS boot-volume alias under `/Volumes/<BootDisk>/...`.
+        if let Ok(sub) = canonical.strip_prefix(&fence) {
+            if let Some(std::path::Component::Normal(top)) = sub.components().next() {
+                let top_s = top.to_string_lossy();
+                if matches!(
+                    top_s.as_ref(),
+                    "System" | "etc" | "private" | "var" | "dev" | "proc" | "sys" | "sbin" | "bin"
+                ) {
+                    return None;
+                }
+            }
+        }
+        if canonical == fence {
+            return None;
+        }
+        return Some(fence);
+    }
+    None
+}
+
+fn has_hidden_component_within(path: &std::path::Path, fence: &std::path::Path) -> bool {
+    let Ok(rel) = path.strip_prefix(fence) else {
+        return true;
+    };
+    rel.components().any(|comp| match comp {
+        std::path::Component::Normal(part) => part.to_string_lossy().starts_with('.'),
+        _ => true,
+    })
+}
+
+fn validate_present_path(
+    raw: &str,
+    home: &std::path::Path,
+) -> ApiResult<(std::path::PathBuf, std::path::PathBuf)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err(file_unavailable());
@@ -82,6 +143,7 @@ fn validate_present_path(raw: &str, home: &std::path::Path) -> ApiResult<std::pa
         return Err(file_unavailable());
     }
     let mut cursor = root.clone();
+    let mut traversed_symlink = false;
     for component in relative.components() {
         let std::path::Component::Normal(part) = component else {
             return Err(file_unavailable());
@@ -92,10 +154,11 @@ fn validate_present_path(raw: &str, home: &std::path::Path) -> ApiResult<std::pa
         cursor.push(part);
         let meta = std::fs::symlink_metadata(&cursor).map_err(|_| file_unavailable())?;
         if meta.file_type().is_symlink() {
-            return Err(file_unavailable());
+            traversed_symlink = true;
         }
     }
-    let meta = std::fs::symlink_metadata(&cursor).map_err(|_| file_unavailable())?;
+    let canonical = std::fs::canonicalize(&cursor).map_err(|_| file_unavailable())?;
+    let meta = std::fs::metadata(&canonical).map_err(|_| file_unavailable())?;
     if !meta.is_file() {
         return Err(file_unavailable());
     }
@@ -106,12 +169,28 @@ fn validate_present_path(raw: &str, home: &std::path::Path) -> ApiResult<std::pa
             "File exceeds the 25 MiB limit",
         ));
     }
-    let canonical = std::fs::canonicalize(&cursor).map_err(|_| file_unavailable())?;
-    if !canonical.starts_with(&root) || crate::platform::assets::is_gateway_private_path(&canonical)
-    {
+    if crate::platform::assets::is_gateway_private_path(&canonical) {
         return Err(file_unavailable());
     }
-    Ok(canonical)
+    let home_canon = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let fence = if traversed_symlink {
+        if root != home_canon {
+            return Err(file_unavailable());
+        }
+        if canonical.starts_with(&home_canon) {
+            home_canon
+        } else {
+            mounted_volume_fence(&canonical).ok_or_else(symlink_outside_allowed_mounts)?
+        }
+    } else if canonical.starts_with(&root) {
+        root
+    } else {
+        return Err(file_unavailable());
+    };
+    if has_hidden_component_within(&canonical, &fence) {
+        return Err(file_unavailable());
+    }
+    Ok((canonical, fence))
 }
 
 pub(crate) async fn present(state: &AppState, path: String) -> ApiResult<Value> {
@@ -122,11 +201,11 @@ pub(crate) async fn present(state: &AppState, path: String) -> ApiResult<Value> 
             "Home directory unavailable",
         )
     })?;
-    let validated = validate_present_path(&path, &root)?;
+    let (validated, fence) = validate_present_path(&path, &root)?;
     let asset = crate::agents::message_images::explicit_asset(
         state,
         validated.to_string_lossy().into_owned(),
-        root,
+        fence,
         None,
     )
     .await?;
@@ -474,5 +553,38 @@ mod output_tests {
         }
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn home_symlinks_to_mounted_volumes_succeed_while_system_targets_explain_refusal() {
+        let fake_home = tempfile::tempdir().unwrap();
+        let inside = fake_home.path().join("projects").join("shot.png");
+        std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
+        std::fs::write(&inside, b"png-bytes").unwrap();
+        let home_link = fake_home.path().join("Work");
+        std::os::unix::fs::symlink(fake_home.path().join("projects"), &home_link).unwrap();
+
+        let (canon, fence) = validate_present_path("~/Work/shot.png", fake_home.path()).unwrap();
+        assert_eq!(canon, inside.canonicalize().unwrap());
+        assert_eq!(fence, fake_home.path().canonicalize().unwrap());
+
+        assert_eq!(
+            mounted_volume_fence(std::path::Path::new("/Volumes/ExternalSSD/Work/shot.png")),
+            Some(std::path::PathBuf::from("/Volumes/ExternalSSD"))
+        );
+        assert_eq!(
+            mounted_volume_fence(std::path::Path::new("/Volumes/Macintosh HD/etc/passwd")),
+            None
+        );
+
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside_file = outside_dir.path().join("secret.txt");
+        std::fs::write(&outside_file, b"nope").unwrap();
+        let bad_link = fake_home.path().join("Escape");
+        std::os::unix::fs::symlink(outside_dir.path(), &bad_link).unwrap();
+        let err = validate_present_path("~/Escape/secret.txt", fake_home.path()).unwrap_err();
+        assert_eq!(err.0, axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(err.1["error"]["code"], "symlink_target_disallowed");
     }
 }

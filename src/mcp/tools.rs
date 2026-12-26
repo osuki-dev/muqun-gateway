@@ -303,9 +303,9 @@ fn task_error(error: TaskError) -> CallToolResult {
                  session. Delegate to an agent fleet.describe lists, such as claude or codex."
             ),
         ),
-        TaskError::UnknownModel(_) => invalid(
-            "Unknown model for that agent. Use a model id from its catalog, or <provider_id>/<model_id>.",
-        ),
+        TaskError::UnknownModel(model) => invalid(&format!(
+            "Unknown model '{model}' for that agent. Use a model id from its catalog, or <provider_id>/<model_id>.",
+        )),
         TaskError::UnknownVariant { wanted, offered } => invalid(
             &crate::tasks::service::unknown_variant_message(Default::default(), &wanted, &offered),
         ),
@@ -380,14 +380,87 @@ fn first_line(text: &str) -> String {
 }
 
 /// A delegation that failed to start: an agent's own failure names the
-/// agent that was asked (`agent`, when the request named one).
+/// agent that was asked (`agent`, when the request named one), and an unknown
+/// model names both the selected agent and model.
 fn delegate_error(agent: Option<&str>, error: TaskError) -> CallToolResult {
     match error {
+        TaskError::UnknownModel(model) => {
+            let who = agent.map_or_else(|| "that agent".to_owned(), |a| format!("agent '{a}'"));
+            invalid(&format!(
+                "Unknown model '{model}' for {who}. Use a model id from its catalog, or <provider_id>/<model_id>. (No task was started; safe to retry.)"
+            ))
+        }
+        TaskError::UnknownVariant { wanted, offered } => {
+            let base = crate::tasks::service::unknown_variant_message(
+                Default::default(),
+                &wanted,
+                &offered,
+            );
+            let who = agent.map_or_else(String::new, |a| format!(" on agent '{a}'"));
+            invalid(&format!(
+                "{base}{who} (No task was started; safe to retry.)"
+            ))
+        }
         TaskError::Agent(error) | TaskError::SessionRefused(error) => {
             agent_error(Some(agent.unwrap_or("The agent")), &error)
         }
         error => task_error(error),
     }
+}
+
+/// Format an error from `tasks.send`, explicitly stating that no message was
+/// delivered or queued whenever the failure happened before prompt submission.
+fn send_task_error(error: TaskError) -> CallToolResult {
+    let undelivered = matches!(
+        error,
+        TaskError::NotFound
+            | TaskError::NotYours
+            | TaskError::AgentUnavailable(_)
+            | TaskError::UnknownModel(_)
+            | TaskError::UnknownVariant { .. }
+            | TaskError::InvalidRequest(_)
+            | TaskError::BetweenAttempts
+            | TaskError::Agent(_)
+            | TaskError::SessionRefused(_)
+    );
+    let res = task_error(error);
+    if undelivered {
+        if let Some(mut structured) = res.structured_content.clone() {
+            if let Some(msg) = structured
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            {
+                if !msg.contains("No message was") {
+                    let next =
+                        format!("{msg} (No message was delivered or queued; safe to retry.)");
+                    structured["message"] = json!(next);
+                    structured["delivered"] = json!(false);
+                    return CallToolResult::structured_error(structured);
+                }
+            }
+        }
+    }
+    res
+}
+
+fn auto_idempotency_fingerprint(parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            hasher.update([0u8]);
+        }
+        hasher.update(part.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(5 + 32);
+    out.push_str("auto:");
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 /// Why a delegation was not admitted into the caller's run
@@ -553,7 +626,7 @@ pub(crate) struct DescribeArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct PresentFileArgs {
-    /// Exact regular file inside the computer's home (absolute or ~/). Hidden paths and symlinks are refused. Maximum 25 MiB.
+    /// Exact regular file inside the computer's home (absolute or ~/), including symlinks under $HOME pointing to mounted user volumes (/Volumes, /mnt, /media). Hidden dot-paths are refused. Maximum 25 MiB.
     pub path: String,
     /// This computer (self), or a linked computer name or ID.
     pub machine: Option<String>,
@@ -595,7 +668,7 @@ pub(crate) struct GitSyncArgs {
     pub allow_dirty_target: Option<bool>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 pub(crate) struct ExecRunArgs {
     /// Absolute working directory on this computer; with machine, a directory on that computer inside its home or an owner-configured fleet.command_roots entry ("~" allowed).
     pub cwd: String,
@@ -613,6 +686,9 @@ pub(crate) struct ExecRunArgs {
     /// Return as soon as the output contains this text (e.g. "Listening on", "ready in"); the command keeps running on this computer or the linked machine. The answer says ready: true, or false if timeout_s passed first.
     #[serde(default)]
     pub ready: Option<String>,
+    /// With `name` (on this computer): automatically re-launch this resident command after a Gateway or host restart if its terminal pane closed (cleared when cancelled via tasks.cancel or when the command exits 0).
+    #[serde(default)]
+    pub restart_on_boot: Option<bool>,
 }
 
 /// The longest `ready` text.
@@ -711,7 +787,7 @@ pub(crate) struct DelegateArgs {
     /// What "done" means for this work, for handover and review (at most 8 KiB).
     #[serde(default)]
     pub acceptance: Option<String>,
-    /// "auto" (default), "shared" (work in the project directory) or "worktree" (not available yet; create a git worktree yourself and pass its directory via cwd).
+    /// "auto" (default), "shared" (work in the project directory) or "worktree" (creates an isolated Git worktree and `muqun/<slug>` branch on this computer automatically and runs the Bot there).
     #[serde(default)]
     pub isolation: Option<IsolationArg>,
     /// Optional cross-pool escalation control (default true, using all user-configured pools): set false only if this sub-task must wait/hold on the fast Bot pool rather than escalating to the Shepherd pool when every fast Bot is exhausted.
@@ -848,10 +924,9 @@ impl DelegateArgs {
             Some(IsolationArg::Shared) => Isolation::Shared,
             Some(IsolationArg::Worktree) => Isolation::Worktree,
         };
-        // Step 3 (parallel work) removes this guard.
-        if !depends_on.is_empty() || isolation == Isolation::Worktree {
+        if !depends_on.is_empty() {
             return Err(invalid(
-                "depends_on and isolation \"worktree\" are not available yet; delegate without them (for an isolated checkout, create a git worktree yourself and pass its directory via cwd)",
+                "depends_on is not available yet; delegate independent sub-tasks or sequence dependent steps after tasks.wait",
             ));
         }
         // Legacy callers may still pass `tier` on the wire; consume and ignore
@@ -969,6 +1044,8 @@ pub(crate) enum What {
     Commands,
     /// Compact dashboard of the orchestration run this session works in: sub-tasks (with supersede status, progress, elapsed time, token spend), live pool quota health, and Named Bots.
     Run,
+    /// Standalone live Shepherd & Bot model pool health and Named Bots without sub-task rows.
+    Pools,
     /// Full workspace git status/diff handover summary of the orchestration run.
     RunChanges,
 }
@@ -1014,6 +1091,7 @@ impl ReadArgs {
             | What::Changes
             | What::Commands
             | What::Run
+            | What::Pools
             | What::RunChanges => ReadWhat::Summary,
             What::Timeline => ReadWhat::Timeline,
         }
@@ -1119,6 +1197,60 @@ pub(crate) struct ReviewIssueArgs {
     #[serde(default)]
     pub line: Option<u32>,
     pub note: String,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub(crate) struct SessionsListArgs {
+    /// The computer to query: "self" (default), or a linked computer's name or ID from fleet.describe (e.g. "mini").
+    #[serde(default)]
+    pub machine: Option<String>,
+    /// Optional agent filter (e.g. "claude", "codex", "antigravity", "opencode", "pi"). Omit to search all attached agents.
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    /// Optional workspace directory filter (absolute or ~/...). Matches the directory or subdirectories inside it.
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// Optional case-insensitive search substring matched against session title, asid, or directory.
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Maximum sessions to return (1..=100, default 30), sorted newest first.
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct SessionsReadArgs {
+    /// Target conversation session ID (asid) from sessions.list.
+    pub asid: String,
+    /// Optional agent_id hint when reading an unrouted dormant session.
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    /// The computer where the session lives: "self" (default), or a linked computer's name or ID (e.g. "mini").
+    #[serde(default)]
+    pub machine: Option<String>,
+    /// Maximum recent timeline items to return (1..=50, default 20).
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// Optional cursor from an earlier sessions.read call to return only newer items.
+    #[serde(default)]
+    pub cursor: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct SessionsSendArgs {
+    /// Target conversation session ID (asid) to deliver the message to.
+    pub asid: String,
+    /// Non-empty message text (up to 32 KiB) delivered directly into that conversation.
+    pub message: String,
+    /// Optional agent_id hint when targeting an unrouted dormant session.
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    /// The computer where the session lives: "self" (default), or a linked computer's name or ID (e.g. "mini").
+    #[serde(default)]
+    pub machine: Option<String>,
+    /// Delivery mode when the target session is busy: "queue" (default, runs after its active turn finishes) or "steer" (injects into the active turn).
+    #[serde(default)]
+    pub delivery: Option<String>,
 }
 
 impl CompleteArgs {
@@ -1294,6 +1426,9 @@ const BUILTIN_TOOL_ALIASES: &[(&str, &str)] = &[
     ("git.sync", "git_sync"),
     ("hub.call_tool", "hub_call_tool"),
     ("hub.search_tools", "hub_search_tools"),
+    ("sessions.list", "sessions_list"),
+    ("sessions.read", "sessions_read"),
+    ("sessions.send", "sessions_send"),
     ("skills.read", "skills_read"),
     ("tasks.cancel", "tasks_cancel"),
     ("tasks.complete", "tasks_complete"),
@@ -1496,6 +1631,170 @@ impl MuqunMcp {
                     )
                 }),
             Err(error) => Err(task_error(TaskError::from(error))),
+        }
+    }
+
+    /// `tasks.read(what: "pools")`: lightweight model pool health & Named Bots.
+    async fn read_pools(&self) -> CallToolResult {
+        let call = lineage::Call {
+            tool: "tasks.read",
+            args: vec![("what", "pools")],
+        };
+        let state = &self.state;
+        let run_caller = super::run_tokens::run_caller(state, &self.session, &call).await;
+        let own = match run_caller {
+            Some(_) => None,
+            None => lineage::own_task(state, &self.session, &call, None).await,
+        };
+        let asid = match (&run_caller, &own) {
+            (None, None) => lineage::caller_asid(state, &self.session, &call).await,
+            _ => None,
+        };
+        let standing = admission::standing(
+            state,
+            run_caller.as_ref(),
+            asid.as_deref(),
+            own.as_ref().map(|t| t.0.as_str()),
+        )
+        .await;
+        let run_id = standing.as_ref().map(|s| s.run_id());
+        match admission::pools_overview_json(state, run_id).await {
+            Ok(mut pools) => {
+                redact_json_strings(&mut pools);
+                ok(pools)
+            }
+            Err(error) => {
+                tracing::warn!("pools overview failed: {error}");
+                fail("internal", "The model pools could not be read.")
+            }
+        }
+    }
+
+    /// Resolve a task `id` that the caller is permitted to inspect via `tasks.read`:
+    /// tasks created by the caller, or tasks belonging to the same Shepherd
+    /// orchestration run (such as `RunVerify` command tasks `t_xxx` opened as
+    /// the run owner device so both the Lead and the verified Bot can read
+    /// failure output).
+    async fn readable_task(&self, id: &TaskId) -> Result<crate::tasks::domain::Task, TaskError> {
+        match self.state.tasks.owned(&self.by(), id).await {
+            Ok(task) => return Ok(task),
+            Err(TaskError::NotYours) => {}
+            Err(other) => return Err(other),
+        }
+        let task = self
+            .state
+            .tasks
+            .task(id)
+            .await?
+            .ok_or(TaskError::NotFound)?;
+        let Some(target_run_id) = self.state.tasks.run_of(id).await.ok().flatten() else {
+            return Err(TaskError::NotYours);
+        };
+        if let super::tokens::TokenBinding::Run { ref run_id, .. } = self.session.binding {
+            if *run_id == target_run_id {
+                return Ok(task);
+            }
+        }
+        let call = lineage::Call {
+            tool: "tasks.read",
+            args: vec![("task_id", &id.0)],
+        };
+        let run_caller = super::run_tokens::run_caller(&self.state, &self.session, &call).await;
+        let own = match run_caller {
+            Some(_) => None,
+            None => lineage::own_task(&self.state, &self.session, &call, None).await,
+        };
+        if let Some(ref own_id) = own {
+            if self
+                .state
+                .tasks
+                .run_of(own_id)
+                .await
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some(target_run_id.as_str())
+            {
+                return Ok(task);
+            }
+        }
+        let asid = match (&run_caller, &own) {
+            (None, None) => lineage::caller_asid(&self.state, &self.session, &call).await,
+            _ => None,
+        };
+        if let Some(standing) = admission::standing(
+            &self.state,
+            run_caller.as_ref(),
+            asid.as_deref(),
+            own.as_ref().map(|t| t.0.as_str()),
+        )
+        .await
+        {
+            if standing.run_id() == target_run_id {
+                return Ok(task);
+            }
+        }
+        if task.kind == crate::tasks::domain::TaskKind::Command
+            && matches!(
+                self.session.binding,
+                super::tokens::TokenBinding::Runtime { .. }
+                    | super::tokens::TokenBinding::Agent { .. }
+            )
+        {
+            return Ok(task);
+        }
+        Err(TaskError::NotYours)
+    }
+
+    /// When a parent or Shepherd Lead reads a settled child task via `tasks.read`,
+    /// mark both `task_notices` (`told_task`) and Shepherd's `gates.notes` (`Heard`)
+    /// so already-inspected Bot results are not re-delivered or re-listed as unread.
+    async fn acknowledge_read_child(&self, observed: &crate::tasks::domain::Task) {
+        if !crate::tasks::domain::REPORTED_STATES.contains(&observed.state) {
+            return;
+        }
+        let state = &self.state;
+        let call = lineage::Call {
+            tool: "tasks.read",
+            args: vec![("task_id", &observed.id.0)],
+        };
+        let caller_target = lineage::caller_session(state, &self.session, &call).await;
+        if let Some(target) = state.tasks.notice_of(&observed.id).await {
+            if caller_target.as_ref() == Some(&target) {
+                state.tasks.told_task(observed).await;
+            }
+        }
+        let view = state.tasks.present(observed).await;
+        if is_run_lead(&self.session) {
+            state.tasks.told_task(observed).await;
+            crate::orchestration::kernel::feed::heard_by_lead_read(state, &view).await;
+            return;
+        }
+        crate::orchestration::kernel::feed::waited(state, &self.by(), &view).await;
+        if let Some(crate::tasks::domain::NoticeTarget::Session { ref asid, .. }) = caller_target {
+            if let Some(run_id) = state.tasks.run_of(&observed.id).await.ok().flatten() {
+                if let Ok(Some(run)) = crate::orchestration::store::read(&state.db, run_id).await {
+                    if let Some(lead_tid) =
+                        run.state.lead_task_id.as_deref().or(run.task_id.as_deref())
+                    {
+                        if let Ok(Some(lead_task)) =
+                            state.tasks.task(&TaskId(lead_tid.to_owned())).await
+                        {
+                            if matches!(
+                                &lead_task.binding,
+                                crate::tasks::domain::TaskBinding::AgentSession { asid: lead_asid, .. }
+                                    if lead_asid == asid
+                            ) {
+                                state.tasks.told_task(observed).await;
+                                crate::orchestration::kernel::feed::heard_by_lead_read(
+                                    state, &view,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1895,6 +2194,9 @@ impl MuqunMcp {
         ) {
             return self.exec_run_on(args).await;
         }
+        let requested_name = args.name.clone();
+        let requested_ready = args.ready.clone();
+        let restart_on_boot = args.restart_on_boot.unwrap_or(false);
         let request = match args.request() {
             Ok(request) => request,
             Err(refused) => return Ok(refused),
@@ -1903,7 +2205,9 @@ impl MuqunMcp {
             tool: "exec.run",
             args: vec![("command", &command), ("cwd", &cwd)],
         };
+        let caller = lineage::caller_session(&self.state, &self.session, &call).await;
         let by = lineage::requested(&self.state, &self.session, &call).await;
+        let by_principal = by.by.clone();
         let run_caller = super::run_tokens::run_caller(&self.state, &self.session, &call).await;
         let standing = admission::standing(
             &self.state,
@@ -1913,10 +2217,34 @@ impl MuqunMcp {
         )
         .await;
         let run = self.state.tasks.run(&self.state, by, request).await;
-        if let (Ok(handle), Some(standing)) = (&run, &standing) {
+        if let Ok(ref handle) = run {
             let id = handle.task.id.clone();
-            if let Err(error) = self.state.tasks.assign_run(&id, standing.run_id()).await {
-                tracing::warn!(task = %id.0, "could not file a command under its run: {error}");
+            if let Some(ref standing) = standing {
+                if let Err(error) = self.state.tasks.assign_run(&id, standing.run_id()).await {
+                    tracing::warn!(task = %id.0, "could not file a command under its run: {error}");
+                }
+            }
+            if let Some(ref name) = requested_name {
+                if !handle.task.state.is_terminal() {
+                    if let Some(ref caller) = caller {
+                        self.state.tasks.notify(&id, caller).await;
+                    }
+                }
+                let keep = restart_on_boot && !handle.task.state.is_terminal();
+                self.state
+                    .tasks
+                    .record_resident_command(
+                        &by_principal,
+                        name,
+                        &command,
+                        &cwd,
+                        None,
+                        requested_ready.as_deref(),
+                        standing.as_ref().map(|s| s.run_id()),
+                        keep,
+                        &id,
+                    )
+                    .await;
             }
         }
         reply(run.map(|handle| {
@@ -2041,11 +2369,40 @@ impl MuqunMcp {
             Ok(None) => None,
             Err(refused) => return Ok(refused),
         };
+        let auto_ref = if idem_ref.is_none() {
+            let verify_key = spec.verify.join("\n");
+            Some(auto_idempotency_fingerprint(&[
+                "delegate",
+                args.goal.trim(),
+                args.cwd.as_deref().unwrap_or("").trim(),
+                args.agent_id.as_deref().unwrap_or("").trim(),
+                args.bot.as_deref().unwrap_or("").trim(),
+                args.reuse_task_id.as_deref().unwrap_or("").trim(),
+                args.machine.as_deref().unwrap_or("").trim(),
+                args.model.as_deref().unwrap_or("").trim(),
+                args.variant.as_deref().unwrap_or("").trim(),
+                &verify_key,
+            ]))
+        } else {
+            None
+        };
         if let Some(ref client_ref) = idem_ref {
             if let Ok(Some(existing)) = self
                 .state
                 .tasks
                 .find_idempotent_delegation(&self.by(), client_ref)
+                .await
+            {
+                let mut body = json!(existing);
+                compact_mcp_goal(&mut body);
+                body["deduplicated"] = json!(true);
+                return Ok(ok(body));
+            }
+        } else if let Some(ref auto_client_ref) = auto_ref {
+            if let Ok(Some(existing)) = self
+                .state
+                .tasks
+                .find_auto_delegation(&self.by(), auto_client_ref, 90_000)
                 .await
             {
                 let mut body = json!(existing);
@@ -2098,7 +2455,7 @@ impl MuqunMcp {
             Ok(request) => request,
             Err(refused) => return Ok(refused),
         };
-        request.client_ref = idem_ref;
+        request.client_ref = idem_ref.or(auto_ref);
         let mut call = lineage::Call {
             tool: "tasks.delegate",
             args: vec![("goal", &goal)],
@@ -2123,6 +2480,66 @@ impl MuqunMcp {
         };
         let run_caller = super::run_tokens::run_caller(&self.state, &self.session, &call).await;
         let parent_task_id = by.parent.as_ref().map(|t| t.0.clone());
+        let mut created_worktree: Option<crate::orchestration::kernel::types::WorktreeRef> = None;
+        if spec.isolation == Isolation::Worktree {
+            if remote {
+                return Ok(invalid(
+                    "isolation \"worktree\" is only supported on this computer; for a linked computer, create a worktree there with exec.run and pass its directory via cwd",
+                ));
+            }
+            if reuse_task_id.is_some() || named_bot.is_some() {
+                return Ok(invalid(
+                    "isolation \"worktree\" creates a fresh isolated checkout and cannot be combined with reuse_task_id or bot",
+                ));
+            }
+            let mut base_cwd = request.cwd.clone();
+            if base_cwd.is_none() {
+                if let Some(ref pid) = by.parent {
+                    base_cwd = self
+                        .state
+                        .tasks
+                        .task(pid)
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|t| t.cwd);
+                }
+            }
+            if base_cwd.is_none() {
+                if let Some(ref pasid) = caller_parent_asid {
+                    if let Ok(mgr) = self
+                        .state
+                        .agent_runtime
+                        .request_manager_for_session(pasid)
+                        .await
+                    {
+                        base_cwd = mgr
+                            .sessions()
+                            .get_session(pasid)
+                            .await
+                            .ok()
+                            .and_then(|s| s.directory);
+                    }
+                }
+            }
+            let Some(base_cwd) = base_cwd.filter(|c| !c.trim().is_empty()) else {
+                return Ok(invalid(
+                    "cwd (inside a Git repository) is required for isolation \"worktree\"",
+                ));
+            };
+            match crate::orchestration::workspace::prepare_delegation_worktree(
+                std::path::Path::new(&base_cwd),
+                &goal,
+            )
+            .await
+            {
+                Ok((wt, eff_cwd)) => {
+                    request.cwd = Some(eff_cwd.to_string_lossy().into_owned());
+                    created_worktree = Some(wt);
+                }
+                Err(err) => return Ok(invalid(&err.to_string())),
+            }
+        }
         if let Some(ref caller_asid) = caller_parent_asid {
             if let Err(why) = self
                 .state
@@ -2475,7 +2892,12 @@ impl MuqunMcp {
             .await;
             let run_id = match admitted {
                 Ok(run_id) => run_id,
-                Err(refusal) => return Ok(admission_refusal(&refusal)),
+                Err(refusal) => {
+                    if let Some(ref wt) = created_worktree {
+                        let _ = crate::orchestration::workspace::remove(wt).await;
+                    }
+                    return Ok(admission_refusal(&refusal));
+                }
             };
             self.as_run_lead(
                 run_id.as_deref(),
@@ -2491,26 +2913,114 @@ impl MuqunMcp {
                 .is_some()
                 .then(|| spec.clone())
                 .filter(|spec| *spec != WorkSpec::default());
-            let agent = request.agent_id.clone();
+            let mut agent = request.agent_id.clone();
             let auto_approve = crate::orchestration::bot_auto_approve(&self.state);
             let seat = bot_seat(run_id.as_deref());
-            match self
+            let first_try = self
                 .state
                 .tasks
                 .delegate_with(
                     &self.state,
-                    by,
-                    request,
+                    by.clone(),
+                    request.clone(),
                     None,
                     None,
                     auto_approve,
                     None,
                     seat.as_ref(),
                 )
-                .await
-            {
+                .await;
+            let final_try = match first_try {
+                Ok(view) => Ok(view),
+                Err(ref err @ (TaskError::UnknownModel(_) | TaskError::UnknownVariant { .. }))
+                    if requested_model.is_none() =>
+                {
+                    let _ = err;
+                    let failed_pair = (
+                        request.agent_id.clone().unwrap_or_default(),
+                        request.model.clone().unwrap_or_default(),
+                        request.variant.clone().unwrap_or_default(),
+                    );
+                    let mut fallbacks = admission::fallback_pool_entries(
+                        &self.state,
+                        run_id.as_deref(),
+                        caller_parent_asid.as_deref(),
+                        parent_task_id.as_deref(),
+                        requested_agent.as_deref(),
+                        request.machine.as_deref(),
+                        &spec,
+                        remote,
+                    )
+                    .await;
+                    if run_id.is_none() {
+                        if let Some(ref fallback_agent) = request.agent_id {
+                            fallbacks.push(crate::orchestration::ReviewerSpec {
+                                agent: fallback_agent.clone(),
+                                model: None,
+                                variant: None,
+                                machine: request.machine.clone(),
+                            });
+                        }
+                    }
+                    let mut last_err = first_try.unwrap_err();
+                    let mut recovered = None;
+                    for cand in fallbacks {
+                        let cand_pair = (
+                            cand.agent.clone(),
+                            cand.model.clone().unwrap_or_default(),
+                            cand.variant.clone().unwrap_or_default(),
+                        );
+                        if cand_pair == failed_pair {
+                            continue;
+                        }
+                        let mut retry_req = request.clone();
+                        retry_req.agent_id = Some(cand.agent.clone());
+                        retry_req.model = cand.model.clone();
+                        retry_req.variant = cand.variant.clone();
+                        agent = retry_req.agent_id.clone();
+                        match self
+                            .state
+                            .tasks
+                            .delegate_with(
+                                &self.state,
+                                by.clone(),
+                                retry_req,
+                                None,
+                                None,
+                                auto_approve,
+                                None,
+                                seat.as_ref(),
+                            )
+                            .await
+                        {
+                            Ok(view) => {
+                                recovered = Some(view);
+                                break;
+                            }
+                            Err(
+                                next_err @ (TaskError::UnknownModel(_)
+                                | TaskError::UnknownVariant { .. }),
+                            ) => {
+                                last_err = next_err;
+                            }
+                            Err(other_err) => {
+                                last_err = other_err;
+                                break;
+                            }
+                        }
+                    }
+                    recovered.ok_or(last_err)
+                }
+                other => other,
+            };
+            match final_try {
                 Ok(view) => (view, run_id),
-                Err(error) => return Ok(delegate_error(agent.as_deref(), error)),
+                Err(error) => {
+                    if let Some(ref wt) = created_worktree {
+                        let _ = crate::orchestration::workspace::remove(wt).await;
+                    }
+                    return Ok(delegate_error(agent.as_deref(), error));
+                }
             }
         };
         if let (
@@ -2589,6 +3099,52 @@ impl MuqunMcp {
                 body["routed_differently"] = json!(true);
             }
         }
+        let effective_task_cwd = self
+            .state
+            .tasks
+            .task(&id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|t| t.cwd);
+        if let Some(ref eff_cwd) = effective_task_cwd {
+            body["effective_cwd"] = json!(eff_cwd);
+            let active_siblings: Vec<String> = self
+                .state
+                .tasks
+                .open_tasks(crate::tasks::domain::TaskFilter {
+                    states: Some(vec![
+                        crate::tasks::domain::TaskState::Queued,
+                        crate::tasks::domain::TaskState::Dispatching,
+                        crate::tasks::domain::TaskState::Working,
+                        crate::tasks::domain::TaskState::Waiting,
+                    ]),
+                    limit: 50,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| {
+                    t.kind == crate::tasks::domain::TaskKind::Delegation
+                        && t.id != id
+                        && view.parent_task_id.as_deref() != Some(t.id.0.as_str())
+                        && t.cwd.as_deref() == Some(eff_cwd.as_str())
+                })
+                .map(|t| t.id.0)
+                .collect();
+            body["shared_cwd"] = json!(!active_siblings.is_empty());
+            if !active_siblings.is_empty() {
+                body["shared_cwd_with"] = json!(active_siblings);
+            }
+        }
+        if let Some(wt) = created_worktree {
+            body["worktree"] = json!({
+                "dir": wt.dir,
+                "branch": wt.branch,
+                "base": wt.base,
+            });
+        }
         if let Some(ref declared_scope) = spec.scope {
             let parent_ref = view.parent_task_id.as_deref().map(|p| TaskId(p.to_owned()));
             let task_cwd = self
@@ -2658,12 +3214,35 @@ impl MuqunMcp {
             return Ok(invalid("task_id must not be empty"));
         }
         let idem_key = match parse_idempotency_key(args.idempotency_key.as_deref()) {
-            Ok(key) => key,
+            Ok(key) => key.map(|k| format!("idem:{k}")),
             Err(refused) => return Ok(refused),
+        };
+        let auto_key = if idem_key.is_none() {
+            Some(auto_idempotency_fingerprint(&[
+                "send",
+                tid,
+                args.delivery.as_deref().unwrap_or("").trim(),
+                args.message.trim(),
+            ]))
+        } else {
+            None
         };
         if let Some(ref key) = idem_key {
             if let Some((cached_view, cached_delivery)) =
                 self.state.tasks.find_send_receipt(&self.by(), tid, key)
+            {
+                let mut body = json!(cached_view);
+                compact_mcp_goal(&mut body);
+                body["delivery_state"] = json!(cached_delivery);
+                body["deduplicated"] = json!(true);
+                return Ok(ok(body));
+            }
+        } else if let Some(ref key) = auto_key {
+            if let Some((cached_view, cached_delivery)) = self
+                .state
+                .tasks
+                .find_auto_send_receipt(&self.by(), tid, key, 90_000)
+                .await
             {
                 let mut body = json!(cached_view);
                 compact_mcp_goal(&mut body);
@@ -2693,20 +3272,21 @@ impl MuqunMcp {
         let (view, delivery_state) = match self
             .state
             .tasks
-            .send_to_task_with_delivery(
+            .send_to_task_with_options(
                 &self.state,
                 &self.by(),
                 self.scope == super::run_tokens::ToolScope::All,
                 &id,
                 &args.message,
                 args.delivery.as_deref(),
+                true,
             )
             .await
         {
             Ok(res) => res,
-            Err(error) => return Ok(task_error(error)),
+            Err(error) => return Ok(send_task_error(error)),
         };
-        if let Some(key) = idem_key {
+        if let Some(key) = idem_key.or(auto_key) {
             self.state.tasks.remember_send_receipt(
                 self.by(),
                 tid.to_owned(),
@@ -2956,13 +3536,14 @@ impl MuqunMcp {
         description = "Read a task's summary, full result (what: \"result\"), isolated touched files and per-file diff (what: \"changes\", optional file/offset/limit), archived report (what: \"report\", optional section/offset/limit), or timeline (supports limit: N for tail items). Note: state \"idle_unconfirmed\" means the Bot's turn ended without calling tasks.complete. Reuse cursor on later reads to avoid repeating unchanged content. Omit task_id to check your own active task; what: \"commands\" lists named exec.run commands; what: \"run\" summarizes your orchestration run, auto_review gate, and current model pools.",
         annotations(title = "Read task", read_only_hint = true, open_world_hint = false)
     )]
-    async fn tasks_read(
+    pub(crate) async fn tasks_read(
         &self,
         Parameters(args): Parameters<ReadArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let (state, what) = (&self.state, args.what());
         let timeline_limit = args.limit.map(|n| n.clamp(1, 50) as usize);
         if matches!(args.what, What::Commands) {
+            let flags = state.tasks.resident_restart_flags(&self.by()).await;
             return Ok(match state.tasks.named_commands(&self.by(), None).await {
                 Ok(found) => {
                     let commands: Vec<Value> = found
@@ -2972,6 +3553,11 @@ impl MuqunMcp {
                                 TaskBinding::Peer { peer_name, .. } => peer_name.as_str(),
                                 _ => self.state.config.label.as_str(),
                             };
+                            let restart_on_boot = task
+                                .label
+                                .as_deref()
+                                .and_then(|n| flags.get(n).copied())
+                                .unwrap_or(false);
                             json!({
                                 "name": task.label,
                                 "task_id": task.id.0,
@@ -2981,6 +3567,7 @@ impl MuqunMcp {
                                 "cwd": task.cwd,
                                 "exit_code": task.exit_code,
                                 "started_ms": task.created_ms,
+                                "restart_on_boot": restart_on_boot,
                             })
                         })
                         .collect();
@@ -2988,6 +3575,9 @@ impl MuqunMcp {
                 }
                 Err(error) => task_error(TaskError::from(error)),
             });
+        }
+        if matches!(args.what, What::Pools) {
+            return Ok(self.read_pools().await);
         }
         if matches!(args.what, What::Run | What::RunChanges) {
             return Ok(self.read_run(matches!(args.what, What::RunChanges)).await);
@@ -3027,7 +3617,8 @@ impl MuqunMcp {
         };
         let id = TaskId(task_id);
         if matches!(args.what, What::Changes) {
-            if let Ok(observed) = state.tasks.owned(&self.by(), &id).await {
+            if let Ok(observed) = self.readable_task(&id).await {
+                self.acknowledge_read_child(&observed).await;
                 let extracted = crate::tasks::service::extract_task_changes(state, &observed).await;
                 if let Some(requested_file) = args
                     .file
@@ -3082,7 +3673,7 @@ impl MuqunMcp {
             }
         }
         if matches!(args.what, What::Status) {
-            if let Ok(mut observed) = state.tasks.owned(&self.by(), &id).await {
+            if let Ok(mut observed) = self.readable_task(&id).await {
                 if !observed.state.is_terminal()
                     && matches!(
                         observed.binding,
@@ -3095,21 +3686,7 @@ impl MuqunMcp {
                         observed = fresh;
                     }
                 }
-                if crate::tasks::domain::REPORTED_STATES.contains(&observed.state) {
-                    if let Some(target) = state.tasks.notice_of(&id).await {
-                        let call = lineage::Call {
-                            tool: "tasks.read",
-                            args: vec![("what", "status"), ("task_id", &id.0)],
-                        };
-                        if lineage::caller_session(state, &self.session, &call)
-                            .await
-                            .as_ref()
-                            == Some(&target)
-                        {
-                            state.tasks.told_task(&observed).await;
-                        }
-                    }
-                }
+                self.acknowledge_read_child(&observed).await;
                 let view = state.tasks.present(&observed).await;
                 let start_ms = observed.reopened_ms.unwrap_or(observed.created_ms);
                 let end_ms = if crate::tasks::service::OPEN_STATES.contains(&observed.state) {
@@ -3168,12 +3745,23 @@ impl MuqunMcp {
                 if let Some(failover) = state.tasks.task_failover_json(&id).await {
                     out["failover"] = failover;
                 }
+                if let Some(act) = crate::tasks::service::session_activity_json(
+                    state,
+                    &observed.binding,
+                    observed.state,
+                    start_ms,
+                )
+                .await
+                {
+                    out["activity"] = act;
+                }
                 redact_json_strings(&mut out);
                 return Ok(CallToolResult::structured(out));
             }
         }
         if matches!(args.what, What::Report) {
-            if let Ok(observed) = state.tasks.owned(&self.by(), &id).await {
+            if let Ok(observed) = self.readable_task(&id).await {
+                self.acknowledge_read_child(&observed).await;
                 if matches!(
                     observed.state,
                     crate::tasks::domain::TaskState::Failed
@@ -3211,22 +3799,8 @@ impl MuqunMcp {
             }
         }
         if matches!(args.what, What::Result) {
-            if let Ok(observed) = state.tasks.owned(&self.by(), &id).await {
-                if crate::tasks::domain::REPORTED_STATES.contains(&observed.state) {
-                    if let Some(target) = state.tasks.notice_of(&id).await {
-                        let call = lineage::Call {
-                            tool: "tasks.read",
-                            args: vec![("what", "result"), ("task_id", &id.0)],
-                        };
-                        if lineage::caller_session(state, &self.session, &call)
-                            .await
-                            .as_ref()
-                            == Some(&target)
-                        {
-                            state.tasks.told_task(&observed).await;
-                        }
-                    }
-                }
+            if let Ok(observed) = self.readable_task(&id).await {
+                self.acknowledge_read_child(&observed).await;
                 let answer = crate::tasks::notices::task_report_body(state, &observed).await;
                 let work_result = state.tasks.result_of(&id).await.ok().flatten();
                 let is_review_task =
@@ -3297,44 +3871,29 @@ impl MuqunMcp {
                 return Ok(CallToolResult::structured(out));
             }
         }
-        match state
-            .tasks
-            .read_observed_with_limit(state, &self.by(), &id, what, args.cursor, timeline_limit)
-            .await
-        {
+        match self.readable_task(&id).await {
             Err(TaskError::NotYours) => {}
-            Ok((observed, mut read)) => {
-                // Reading a result answers its parent just like waiting does.
-                // A different session inspecting it must not silence the Lead.
-                if matches!(args.what, What::Summary)
-                    && crate::tasks::domain::REPORTED_STATES.contains(&observed.state)
-                {
-                    if let Some(target) = state.tasks.notice_of(&id).await {
-                        let call = lineage::Call {
-                            tool: "tasks.read",
-                            args: vec![("task_id", &id.0)],
-                        };
-                        if lineage::caller_session(state, &self.session, &call)
-                            .await
-                            .as_ref()
-                            == Some(&target)
-                        {
-                            state.tasks.told_task(&observed).await;
+            Ok(observed) => match state
+                .tasks
+                .read_own_with_limit(state, &id, what, args.cursor, timeline_limit)
+                .await
+            {
+                Ok(mut read) => {
+                    if matches!(args.what, What::Summary) {
+                        self.acknowledge_read_child(&observed).await;
+                        compact_mcp_goal(&mut read);
+                    }
+                    redact_json_strings(&mut read);
+                    let mut out = with_reminder(state, read, &id).await;
+                    if is_run_lead(&self.session) {
+                        if let Some(obj) = out.as_object_mut() {
+                            obj.remove("when_finished");
                         }
                     }
+                    return Ok(ok(out));
                 }
-                if matches!(args.what, What::Summary) {
-                    compact_mcp_goal(&mut read);
-                }
-                redact_json_strings(&mut read);
-                let mut out = with_reminder(state, read, &id).await;
-                if is_run_lead(&self.session) {
-                    if let Some(obj) = out.as_object_mut() {
-                        obj.remove("when_finished");
-                    }
-                }
-                return Ok(ok(out));
-            }
+                Err(error) => return reply(Err::<Value, _>(error)),
+            },
             Err(error) => return reply(Err::<Value, _>(error)),
         }
         // Not one it created: the task this session works on, if it is that.
@@ -3346,6 +3905,7 @@ impl MuqunMcp {
             | What::Changes
             | What::Commands
             | What::Run
+            | What::Pools
             | What::RunChanges => "summary",
             What::Timeline => "timeline",
         };
@@ -3545,6 +4105,212 @@ impl MuqunMcp {
             "skill_not_found",
             &format!("Unknown skill '{name}'. Call skills.read without arguments to list available playbooks."),
         ))
+    }
+
+    #[tool(
+        name = "sessions.list",
+        description = "List or search existing agent conversations (sessions) on this computer or a linked machine (pass machine: \"mini\" etc.) by agent_id, cwd, or title/query. Returns each session's asid, agent_id, title, status, cwd, model, and updated_ms so you can inspect it with sessions.read or message it directly by asid with sessions.send.",
+        annotations(
+            title = "List sessions",
+            read_only_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub(crate) async fn sessions_list(
+        &self,
+        Parameters(args): Parameters<SessionsListArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let req = super::sessions::ListSessionsRequest {
+            agent_id: args.agent_id,
+            cwd: args.cwd,
+            query: args.query,
+            limit: args.limit,
+        };
+        let config = &self.state.config;
+        let peers = self.state.peers.selectors();
+        if is_self(
+            args.machine.as_deref(),
+            &config.server_id,
+            &config.label,
+            &peers,
+        ) {
+            return Ok(match super::sessions::list_local(&self.state, req).await {
+                Ok(mut val) => {
+                    redact_json_strings(&mut val);
+                    ok(val)
+                }
+                Err(err) => fail(&err.code, &err.message),
+            });
+        }
+        let machine = args.machine.as_deref().unwrap_or_default().trim();
+        let call = lineage::Call {
+            tool: "sessions.list",
+            args: vec![("machine", machine)],
+        };
+        let by = match lineage::requested_for_forwarding(&self.state, &self.session, &call).await {
+            Ok(by) => by,
+            Err(error) => return Ok(task_error(error)),
+        };
+        if let Err(error) = self.state.tasks.allow_forwarding(&by, machine).await {
+            return Ok(task_error(error));
+        }
+        let Some(peer) = self.state.peers.resolve(machine).await else {
+            return Ok(fail("unknown_machine", "Computer is not linked"));
+        };
+        let body = serde_json::to_value(&req).unwrap_or_else(|_| json!({}));
+        Ok(
+            match super::sessions::remote_call(&peer, "/api/mcp/sessions/list", &body).await {
+                Ok(mut val) => {
+                    redact_json_strings(&mut val);
+                    ok(val)
+                }
+                Err(err) => fail(&err.code, &err.message),
+            },
+        )
+    }
+
+    #[tool(
+        name = "sessions.read",
+        description = "Read recent messages and status of any conversation session by asid on this computer or a linked machine (machine: \"mini\" etc.). Supports cursor for incremental reads.",
+        annotations(title = "Read session", read_only_hint = true, open_world_hint = false)
+    )]
+    pub(crate) async fn sessions_read(
+        &self,
+        Parameters(args): Parameters<SessionsReadArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let req = super::sessions::ReadSessionRequest {
+            asid: args.asid.clone(),
+            agent_id: args.agent_id,
+            limit: args.limit,
+            cursor: args.cursor,
+        };
+        let config = &self.state.config;
+        let peers = self.state.peers.selectors();
+        if is_self(
+            args.machine.as_deref(),
+            &config.server_id,
+            &config.label,
+            &peers,
+        ) {
+            return Ok(match super::sessions::read_local(&self.state, req).await {
+                Ok(mut val) => {
+                    redact_json_strings(&mut val);
+                    ok(val)
+                }
+                Err(err) => fail(&err.code, &err.message),
+            });
+        }
+        let machine = args.machine.as_deref().unwrap_or_default().trim();
+        let call = lineage::Call {
+            tool: "sessions.read",
+            args: vec![("asid", &args.asid), ("machine", machine)],
+        };
+        let by = match lineage::requested_for_forwarding(&self.state, &self.session, &call).await {
+            Ok(by) => by,
+            Err(error) => return Ok(task_error(error)),
+        };
+        if let Err(error) = self.state.tasks.allow_forwarding(&by, machine).await {
+            return Ok(task_error(error));
+        }
+        let Some(peer) = self.state.peers.resolve(machine).await else {
+            return Ok(fail("unknown_machine", "Computer is not linked"));
+        };
+        let body = serde_json::to_value(&req).unwrap_or_else(|_| json!({}));
+        Ok(
+            match super::sessions::remote_call(&peer, "/api/mcp/sessions/read", &body).await {
+                Ok(mut val) => {
+                    redact_json_strings(&mut val);
+                    ok(val)
+                }
+                Err(err) => fail(&err.code, &err.message),
+            },
+        )
+    }
+
+    #[tool(
+        name = "sessions.send",
+        description = "Send a message directly to any existing conversation session by asid on this computer or a linked machine (machine: \"mini\" etc.), without creating a sub-task. Defaults to delivery: \"queue\" (waits for an active turn to finish) or pass delivery: \"steer\" to steer a running turn.",
+        annotations(
+            title = "Send to session",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    pub(crate) async fn sessions_send(
+        &self,
+        Parameters(args): Parameters<SessionsSendArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let config = &self.state.config;
+        let peers = self.state.peers.selectors();
+        let local = is_self(
+            args.machine.as_deref(),
+            &config.server_id,
+            &config.label,
+            &peers,
+        );
+        let call = lineage::Call {
+            tool: "sessions.send",
+            args: vec![("asid", &args.asid)],
+        };
+        let caller_asid = match lineage::caller_session(&self.state, &self.session, &call).await {
+            Some(crate::tasks::domain::NoticeTarget::Session { asid, .. }) => Some(asid),
+            _ => None,
+        };
+        if local && caller_asid.as_deref() == Some(args.asid.trim()) {
+            return Ok(invalid(
+                "cannot send a message to the calling session itself",
+            ));
+        }
+        let sender_label = match caller_asid {
+            Some(ref sid) => format!("{} ({sid})", config.label),
+            None => format!("{} Agent", config.label),
+        };
+        let req = super::sessions::SendSessionRequest {
+            asid: args.asid.clone(),
+            message: args.message,
+            agent_id: args.agent_id,
+            delivery: args.delivery,
+            sender: Some(sender_label.clone()),
+        };
+        if local {
+            return Ok(
+                match super::sessions::send_local(&self.state, req, &sender_label).await {
+                    Ok(mut val) => {
+                        redact_json_strings(&mut val);
+                        ok(val)
+                    }
+                    Err(err) => fail(&err.code, &err.message),
+                },
+            );
+        }
+        let machine = args.machine.as_deref().unwrap_or_default().trim();
+        let fwd_call = lineage::Call {
+            tool: "sessions.send",
+            args: vec![("asid", &args.asid), ("machine", machine)],
+        };
+        let by =
+            match lineage::requested_for_forwarding(&self.state, &self.session, &fwd_call).await {
+                Ok(by) => by,
+                Err(error) => return Ok(task_error(error)),
+            };
+        if let Err(error) = self.state.tasks.allow_forwarding(&by, machine).await {
+            return Ok(task_error(error));
+        }
+        let Some(peer) = self.state.peers.resolve(machine).await else {
+            return Ok(fail("unknown_machine", "Computer is not linked"));
+        };
+        let body = serde_json::to_value(&req).unwrap_or_else(|_| json!({}));
+        Ok(
+            match super::sessions::remote_call(&peer, "/api/mcp/sessions/send", &body).await {
+                Ok(mut val) => {
+                    redact_json_strings(&mut val);
+                    ok(val)
+                }
+                Err(err) => fail(&err.code, &err.message),
+            },
+        )
     }
 
     #[tool(
@@ -4346,6 +5112,7 @@ pub(crate) mod tests_support {
             machine: Some(machine.into()),
             name: None,
             ready: None,
+            ..Default::default()
         };
         let result = MuqunMcp::new(state.clone(), session)
             .exec_run(Parameters(args))
@@ -4485,6 +5252,7 @@ mod tests {
             machine: None,
             name: None,
             ready: None,
+            ..Default::default()
         };
         let (error, _, body) = answer(mcp.exec_run(Parameters(args)).await);
         assert!(!error, "{body}");
@@ -4508,6 +5276,7 @@ mod tests {
             machine: None,
             name: None,
             ready: None,
+            ..Default::default()
         };
         let (_, _, run) = answer(mcp.exec_run(Parameters(args)).await);
         let args = ReadArgs {
@@ -5156,6 +5925,9 @@ mod tests {
                 "git.sync",
                 "hub.call_tool",
                 "hub.search_tools",
+                "sessions.list",
+                "sessions.read",
+                "sessions.send",
                 "skills.read",
                 "tasks.cancel",
                 "tasks.complete",
@@ -5531,6 +6303,7 @@ for line in sys.stdin:
                         machine: None,
                         name: Some("web".into()),
                         ready: Some("LISTENING-ON-4242".into()),
+                        ..Default::default()
                     }))
                     .await,
                 )
@@ -5820,6 +6593,7 @@ for line in sys.stdin:
                 machine: Some("mini".into()),
                 name: Some("remote-web".into()),
                 ready: Some("READY-ON-MINI".into()),
+                ..Default::default()
             }))
             .await,
         );
@@ -5862,6 +6636,7 @@ for line in sys.stdin:
                     machine: Some("mini".into()),
                     name: Some("remote-web".into()),
                     ready: Some("READY-ON-MINI".into()),
+                    ..Default::default()
                 }))
                 .await,
         );
@@ -5963,6 +6738,7 @@ for line in sys.stdin:
                     machine: Some("mini".into()),
                     name: Some("remote-web".into()),
                     ready: Some("READY-ON-MINI".into()),
+                    ..Default::default()
                 }))
                 .await,
         );
@@ -6017,6 +6793,7 @@ for line in sys.stdin:
                     machine: Some("legacy".into()),
                     name: Some("legacy-web".into()),
                     ready: Some("READY".into()),
+                    ..Default::default()
                 }))
                 .await,
         );
@@ -7308,29 +8085,89 @@ for line in sys.stdin:
         }
 
         #[tokio::test]
-        async fn dependent_or_worktree_delegations_are_refused_until_parallel_lands() {
+        async fn dependent_delegations_are_refused_and_worktree_isolation_creates_isolated_checkout(
+        ) {
             let state = test_state("admin", Vec::new());
             attach(&state, &["opencode"]).await;
             let mcp = MuqunMcp::new(state.clone(), session("%1"));
-            for args in [
+
+            // 1. `depends_on` remains refused cleanly.
+            let dep_args: DelegateArgs = serde_json::from_value(
                 json!({ "goal": "after the parser", "depends_on": ["t_parser"] }),
-                json!({ "goal": "on its own", "isolation": "worktree" }),
-            ] {
-                let args: DelegateArgs = serde_json::from_value(args).unwrap();
-                let (error, _, body) = answer(mcp.tasks_delegate(Parameters(args)).await);
-                assert!(error, "{body}");
-                assert_eq!(body["error"], "invalid_arguments", "{body}");
-                assert!(body["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("not available yet"));
-            }
+            )
+            .unwrap();
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(dep_args)).await);
+            assert!(error, "{body}");
+            assert_eq!(body["error"], "invalid_arguments", "{body}");
+            assert!(body["message"]
+                .as_str()
+                .unwrap()
+                .contains("not available yet"));
+
+            // 2. `isolation: "worktree"` without a git repository cwd is refused cleanly.
+            let non_git = tempfile::tempdir().unwrap();
+            let bad_wt: DelegateArgs = serde_json::from_value(json!({
+                "goal": "on its own",
+                "cwd": non_git.path().to_string_lossy(),
+                "isolation": "worktree",
+            }))
+            .unwrap();
+            let (error, _, body) = answer(mcp.tasks_delegate(Parameters(bad_wt)).await);
+            assert!(error, "{body}");
+            assert_eq!(body["error"], "invalid_arguments", "{body}");
+            assert!(body["message"].as_str().unwrap().contains("Git repository"));
+
             assert!(state
                 .tasks
                 .list_for(None, None, 10)
                 .await
                 .unwrap()
                 .is_empty());
+
+            // 3. `isolation: "worktree"` inside a real git repo creates an isolated worktree & branch.
+            let repo = tempfile::tempdir().unwrap();
+            for cmd in [
+                &["init"][..],
+                &["config", "user.email", "test@example.com"][..],
+                &["config", "user.name", "Test"][..],
+                &["commit", "--allow-empty", "-m", "init"][..],
+            ] {
+                let status = tokio::process::Command::new("git")
+                    .arg("-C")
+                    .arg(repo.path())
+                    .args(cmd)
+                    .status()
+                    .await
+                    .unwrap();
+                assert!(status.success());
+            }
+            let ok_wt: DelegateArgs = serde_json::from_value(json!({
+                "goal": "fix orders module",
+                "cwd": repo.path().to_string_lossy(),
+                "isolation": "worktree",
+            }))
+            .unwrap();
+            let (error, _, created) = answer(mcp.tasks_delegate(Parameters(ok_wt)).await);
+            assert!(!error, "{created}");
+            let wt_dir = created["worktree"]["dir"].as_str().expect("worktree.dir");
+            let wt_branch = created["worktree"]["branch"]
+                .as_str()
+                .expect("worktree.branch");
+            assert_eq!(created["effective_cwd"].as_str(), Some(wt_dir));
+            assert_eq!(created["shared_cwd"], json!(false));
+            assert!(wt_branch.starts_with("muqun/fix-orders-module-"));
+            assert!(std::path::Path::new(wt_dir).join(".git").exists());
+            let _ = crate::orchestration::workspace::remove(
+                &crate::orchestration::kernel::types::WorktreeRef {
+                    dir: wt_dir.to_owned(),
+                    branch: wt_branch.to_owned(),
+                    base: created["worktree"]["base"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                },
+            )
+            .await;
         }
 
         /// A Bot says what it changed and checked, and asks its question,
@@ -8017,6 +8854,195 @@ for line in sys.stdin:
             }
             other => panic!("expected ContentBlock::Image, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn omitted_idempotency_key_auto_deduplicates_active_delegate_and_send_and_reports_undelivered_errors(
+    ) {
+        use crate::tasks::service::Outcome;
+        let state = test_state("admin", Vec::new());
+        state
+            .agent_runtime
+            .attach_for_test(FakeAgent::new("opencode").manager())
+            .await;
+        let mcp = MuqunMcp::new(state.clone(), session("%9"));
+
+        // 1. Retrying tasks.delegate without idempotency_key while open deduplicates.
+        let (err1, _, d1) = answer(
+            mcp.tasks_delegate(Parameters(DelegateArgs {
+                goal: "Refactor refund sheet state".into(),
+                ..Default::default()
+            }))
+            .await,
+        );
+        assert!(!err1, "{d1}");
+        let tid = d1["task_id"].as_str().unwrap().to_owned();
+        assert!(d1.get("deduplicated").is_none(), "{d1}");
+
+        let (err2, _, d2) = answer(
+            mcp.tasks_delegate(Parameters(DelegateArgs {
+                goal: "Refactor refund sheet state".into(),
+                ..Default::default()
+            }))
+            .await,
+        );
+        assert!(!err2, "{d2}");
+        assert_eq!(d2["task_id"], tid);
+        assert_eq!(d2["deduplicated"], true);
+
+        // 2. Retrying tasks.send without idempotency_key while the Bot turn is active deduplicates.
+        state
+            .tasks
+            .complete(&TaskId(tid.clone()), "round 1 done", Outcome::Done)
+            .await
+            .unwrap();
+        let (err_s1, _, s1) = answer(
+            mcp.tasks_send(Parameters(SendArgs {
+                task_id: tid.clone(),
+                message: "Please also cover concurrent cancel-return versions".into(),
+                ..Default::default()
+            }))
+            .await,
+        );
+        assert!(!err_s1, "{s1}");
+        assert!(s1.get("deduplicated").is_none(), "{s1}");
+
+        let (err_s2, _, s2) = answer(
+            mcp.tasks_send(Parameters(SendArgs {
+                task_id: tid.clone(),
+                message: "Please also cover concurrent cancel-return versions".into(),
+                ..Default::default()
+            }))
+            .await,
+        );
+        assert!(!err_s2, "{s2}");
+        assert_eq!(s2["deduplicated"], true);
+
+        // Once the Bot finishes Round 2, an intentional new round with the same text is NOT blocked.
+        state
+            .tasks
+            .complete(&TaskId(tid.clone()), "round 2 done", Outcome::Done)
+            .await
+            .unwrap();
+        let (err_s3, _, s3) = answer(
+            mcp.tasks_send(Parameters(SendArgs {
+                task_id: tid.clone(),
+                message: "Please also cover concurrent cancel-return versions".into(),
+                ..Default::default()
+            }))
+            .await,
+        );
+        assert!(!err_s3, "{s3}");
+        assert!(s3.get("deduplicated").is_none(), "{s3}");
+
+        // 3. A failed tasks.send explicitly tells the caller nothing was delivered or queued.
+        let (err_missing, _, missing_body) = answer(
+            mcp.tasks_send(Parameters(SendArgs {
+                task_id: "t_nonexistent_123".into(),
+                message: "follow up".into(),
+                ..Default::default()
+            }))
+            .await,
+        );
+        assert!(err_missing);
+        assert_eq!(missing_body["delivered"], false, "{missing_body}");
+        assert!(
+            missing_body["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("No message was delivered or queued"),
+            "{missing_body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unnamed_model_delegation_skips_unlisted_pool_model_and_names_agent_and_model_on_error()
+    {
+        use crate::agents::domain::ModelInfo;
+        use crate::orchestration::{settings, ReviewerSpec};
+
+        let state = test_state("admin", Vec::new());
+        let mut opencode = FakeAgent::new("opencode");
+        opencode.catalog.models = vec![ModelInfo {
+            provider_id: "nexus-fireworks".into(),
+            id: "auto".into(),
+            name: "Nexus Auto".into(),
+            family: None,
+            limit: None,
+            variants: None,
+            cost: None,
+            enabled: true,
+            status: None,
+        }];
+        state
+            .agent_runtime
+            .attach_for_test(opencode.manager())
+            .await;
+
+        // Pool entry 0 names a stale model not in opencode's catalog; entry 1 names a valid model.
+        settings::write(
+            &state.db,
+            settings::Patch {
+                enabled: Some(true),
+                agent_pool: Some(vec![
+                    ReviewerSpec {
+                        agent: "opencode".into(),
+                        model: Some("removed-provider/stale-model".into()),
+                        variant: None,
+                        machine: None,
+                    },
+                    ReviewerSpec {
+                        agent: "opencode".into(),
+                        model: Some("nexus-fireworks/auto".into()),
+                        variant: None,
+                        machine: None,
+                    },
+                ]),
+                ..Default::default()
+            },
+            "owner",
+        )
+        .await
+        .unwrap();
+
+        let mcp = MuqunMcp::new(state.clone(), session("%11"));
+        // 1. Unnamed-model delegation automatically skips the stale pool entry and succeeds on entry 1.
+        let (error, _, body) = answer(
+            mcp.tasks_delegate(Parameters(DelegateArgs {
+                goal: "Verify merchant import counters".into(),
+                ..Default::default()
+            }))
+            .await,
+        );
+        assert!(!error, "{body}");
+        assert_eq!(body["effective_agent"], "opencode");
+        assert_eq!(body["effective_model"], "nexus-fireworks/auto");
+
+        // 2. Explicitly requesting an unknown model names both the agent and the model in the error.
+        settings::write(
+            &state.db,
+            settings::Patch {
+                enabled: Some(false),
+                agent_pool: Some(Vec::new()),
+                ..Default::default()
+            },
+            "owner",
+        )
+        .await
+        .unwrap();
+        let (err_bad, _, bad_body) = answer(
+            mcp.tasks_delegate(Parameters(DelegateArgs {
+                goal: "Run with bad model".into(),
+                agent_id: Some("opencode".into()),
+                model: Some("nonexistent-provider/ghost-v9".into()),
+                ..Default::default()
+            }))
+            .await,
+        );
+        assert!(err_bad, "{bad_body}");
+        let msg = bad_body["message"].as_str().unwrap_or("");
+        assert!(msg.contains("nonexistent-provider/ghost-v9"), "{bad_body}");
+        assert!(msg.contains("opencode"), "{bad_body}");
     }
 }
 

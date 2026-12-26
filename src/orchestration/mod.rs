@@ -1,7 +1,7 @@
 //! Goal-driven coordination over the existing task runtime. The coordinator
 //! chooses its own work; execution observations never imply accepted quality.
 pub(crate) mod admission;
-mod attention;
+pub(crate) mod attention;
 pub(crate) mod bots;
 pub(crate) mod candidates;
 pub(crate) mod events;
@@ -16,7 +16,7 @@ mod routes;
 pub(crate) mod schedule;
 pub(crate) mod scheduling;
 pub(crate) mod settings;
-mod store;
+pub(crate) mod store;
 #[cfg(test)]
 mod tests;
 pub(crate) mod workspace;
@@ -68,7 +68,7 @@ pub struct ReviewerSpec {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Start {
+pub(crate) struct Start {
     client_ref: String,
     goal: String,
     cwd: String,
@@ -1733,16 +1733,16 @@ pub(crate) fn concise_excerpt(text: &str, max_chars: usize) -> String {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Run {
-    id: String,
-    owner: String,
-    request: Start,
-    created_ms: u64,
-    task_id: Option<String>,
+    pub(crate) id: String,
+    pub(crate) owner: String,
+    pub(crate) request: Start,
+    pub(crate) created_ms: u64,
+    pub(crate) task_id: Option<String>,
     #[serde(default)]
-    state: RunState,
+    pub(crate) state: RunState,
     /// Bumped by every committed change; orders what clients see.
     #[serde(default)]
-    rev: u64,
+    pub(crate) rev: u64,
 }
 
 /// A run committed a new revision. Called after its lock is released. Never

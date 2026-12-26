@@ -405,6 +405,16 @@ pub fn task_notice_body(text: &str) -> Option<&str> {
     text.strip_prefix(TASK_NOTICE_PREFIX)
 }
 
+/// Explicit transcript marker for Shepherd orchestration notices (verification
+/// failures, unread Bot summaries, review rework, skip/dismiss notifications)
+/// so agents and UI surfaces never mistake system notices for human user input.
+pub const ORCHESTRATION_NOTICE_PREFIX: &str = "[Muqun orchestration notice]\n\n";
+
+pub fn orchestration_notice_body(text: &str) -> Option<&str> {
+    text.strip_prefix(ORCHESTRATION_NOTICE_PREFIX)
+        .or_else(|| text.strip_prefix("[Muqun orchestration notice]\n"))
+}
+
 /// Optional presentation metadata. It grants no authority; clients open the
 /// session through the same authenticated Gateway as the containing timeline.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]

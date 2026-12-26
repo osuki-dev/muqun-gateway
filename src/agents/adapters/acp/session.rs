@@ -3529,9 +3529,28 @@ impl<P: AcpProvider> AcpDriver<P> {
             }
             if let Some(cap) = cap {
                 if sessions.len() >= cap {
-                    return Err(AgentError::NotAvailable(
-                        "ACP active-session capacity exhausted".into(),
-                    ));
+                    let occupied: Vec<String> = sessions
+                        .iter()
+                        .take(8)
+                        .map(|(asid, entry)| {
+                            let status = if entry.busy.load(Ordering::Acquire) {
+                                "busy"
+                            } else {
+                                "idle"
+                            };
+                            format!("{asid} ({status})")
+                        })
+                        .collect();
+                    let suffix = if sessions.len() > 8 {
+                        format!(" (+{} more)", sessions.len() - 8)
+                    } else {
+                        String::new()
+                    };
+                    return Err(AgentError::NotAvailable(format!(
+                        "ACP active-session capacity exhausted ({}/{cap} active: {}{suffix})",
+                        sessions.len(),
+                        occupied.join(", ")
+                    )));
                 }
             }
         }

@@ -125,8 +125,9 @@ Follow these rules whenever a task spans multiple linked computers.
 - Use `files.transfer(direction=\"push\"|\"pull\", machine, local_path, remote_path, overwrite?, resume?)` to copy artifacts or large files directly over Muqun's encrypted peer channel with chunked breakpoint resume and SHA-256 verification.
 - Use `git.sync(direction=\"push\"|\"pull\", machine, local_cwd, remote_cwd, include_uncommitted?, allow_dirty_target?)` to sync Git commits (incremental `git bundle`) and optional uncommitted binary diffs across linked computers without SSH. Keep `allow_dirty_target=false` unless you intend to discard uncommitted work on the destination.
 
-## 4. Share outputs without dumping huge payloads
+## 4. Share outputs and message existing conversations across computers
 - Use `files.present(path, machine=...)` to show images, logs, builds, or documents to the user in Muqun Desktop/App rather than pasting raw file dumps into chat.
+- Use `sessions.list(machine?, agent_id?, cwd?, query?, limit?)`, `sessions.read(asid, machine?, limit?, cursor?)`, and `sessions.send(asid, message, machine?, delivery?)` to find, inspect, and directly message any existing conversation on this computer or a linked peer by `asid` without spawning a new sub-task.
 ",
     },
     BuiltinSkill {
