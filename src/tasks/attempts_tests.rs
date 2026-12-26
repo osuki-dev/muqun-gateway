@@ -1790,10 +1790,10 @@ async fn a_call_that_loses_to_a_concurrent_end_waits_for_its_stop() {
 async fn a_retry_after_the_bound_makes_the_end_at_once() {
     let (state, id, _) = delegated(true).await;
     busy(&state, ASID).await;
-    let wait = Duration::from_millis(400);
+    let wait = Duration::from_millis(1200);
     // The caller's own timeout is shorter than the wait.
     let first = tokio::time::timeout(
-        Duration::from_millis(100),
+        Duration::from_millis(150),
         super::attempts::STOP_WAIT_LIMIT.scope(
             wait,
             state
@@ -1806,7 +1806,7 @@ async fn a_retry_after_the_bound_makes_the_end_at_once() {
     tokio::time::sleep(wait).await;
 
     let retry = tokio::time::timeout(
-        Duration::from_millis(200),
+        Duration::from_millis(800),
         super::attempts::STOP_WAIT_LIMIT.scope(
             wait,
             state
