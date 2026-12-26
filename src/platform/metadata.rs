@@ -241,6 +241,9 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     "fleet_peers",
     // Owner-configured additional roots for peer command working directories.
     "peer_command_roots_v1",
+    // Loopback-confined Simfarm daemon management and binary WebSocket relay
+    // (`/api/simfarm/{port}/{status,devices,start,stop,ws}`).
+    crate::fleet::simfarm::CAPABILITY,
     // `GET /api/pty/ws`: interactive remote PTY WebSocket for paired
     // Desktop/App devices (Unix `openpty` and Windows ConPTY).
     #[cfg(any(unix, windows))]

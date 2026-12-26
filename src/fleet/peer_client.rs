@@ -682,6 +682,93 @@ impl PeerClient {
             .unwrap_or_else(|_| Err(PeerError::Unreachable("socket timed out".into())))
     }
 
+    /// Open an authenticated (and optionally E2EE binary-sealed) WebSocket to
+    /// this peer's `/api/simfarm/{port}/ws` loopback relay.
+    pub(crate) async fn open_simfarm_socket(
+        &self,
+        port: u16,
+    ) -> Result<(Socket, Option<transport::BinaryStreamClientCodec>), PeerError> {
+        require_protected_transport(&self.base, self.material.is_some())?;
+        let path = format!("/api/simfarm/{port}/ws");
+        let aad = format!("GET {path}");
+        let url = if let Some(rest) = self.base.strip_prefix("http://") {
+            format!("ws://{rest}{path}")
+        } else if let Some(rest) = self.base.strip_prefix("https://") {
+            format!("wss://{rest}{path}")
+        } else {
+            return Err(PeerError::Unreachable("not a socket url".into()));
+        };
+        let mut request = url
+            .into_client_request()
+            .map_err(|_| PeerError::Unreachable("not a socket url".into()))?;
+        let headers = request.headers_mut();
+        let mut nonce = None;
+        if let Some(material) = &self.material {
+            let payload = EncryptedRequestPayload {
+                token: self.token.clone(),
+                content_type: None,
+                body: String::new(),
+            };
+            let envelope = transport::seal_version(
+                self.transport_version,
+                material,
+                transport::Direction::Request,
+                aad.as_bytes(),
+                &serde_json::to_vec(&payload).expect("payload serializes"),
+                now_unix_ms(),
+            )
+            .map_err(|_| PeerError::Unreachable("seal".into()))?;
+            let sealed = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&envelope).expect("envelope"));
+            for (name, value) in [
+                (TRANSPORT_HEADER, "1"),
+                (TRANSPORT_DEVICE_HEADER, self.device_id.as_str()),
+                (TRANSPORT_ENVELOPE_HEADER, sealed.as_str()),
+            ] {
+                headers.insert(name, header_value(value)?);
+            }
+            nonce = Some(envelope.nonce);
+        } else {
+            headers.insert(
+                "authorization",
+                header_value(&format!("Bearer {}", self.token))?,
+            );
+        }
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(crate::fleet::simfarm::MAX_WS_FRAME_BYTES))
+            .max_frame_size(Some(crate::fleet::simfarm::MAX_WS_FRAME_BYTES));
+        let (mut socket, _) = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async_with_config(request, Some(config), true),
+        )
+        .await
+        .map_err(|_| PeerError::Unreachable("socket timed out".into()))?
+        .map_err(upgrade_refused)?;
+
+        let codec = match (&self.material, nonce) {
+            (Some(material), Some(request_nonce)) => {
+                let first = tokio::time::timeout(Duration::from_secs(15), socket.next())
+                    .await
+                    .map_err(|_| PeerError::Unreachable("handshake timed out".into()))?
+                    .ok_or_else(|| PeerError::Unreachable("no handshake".into()))?
+                    .map_err(|_| PeerError::Unreachable("socket closed".into()))?;
+                let Message::Text(text) = first else {
+                    return Err(PeerError::Unreachable("expected sealed handshake".into()));
+                };
+                Some(
+                    transport::BinaryStreamClientCodec::open_handshake(
+                        text.as_str(),
+                        material,
+                        &aad,
+                        &request_nonce,
+                    )
+                    .map_err(|_| PeerError::Unreachable("handshake did not open".into()))?,
+                )
+            }
+            _ => None,
+        };
+        Ok((socket, codec))
+    }
+
     async fn open_task_socket(&self, subscription: &str) -> Result<TaskFeed, PeerError> {
         require_protected_transport(&self.base, self.material.is_some())?;
         let mut request = ws_url(&self.base)?

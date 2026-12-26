@@ -1,0 +1,121 @@
+{
+  "name": "@muqun/plugin-simfarm",
+  "version": "0.1.0",
+  "description": "Stream and control iOS Simulator, Android Emulator/adb, and WeChat DevTools mini-program simulators on this computer or any paired computer at 1:1 60fps H.264.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "index.ts",
+  "keywords": [
+    "simfarm",
+    "simulator",
+    "ios",
+    "android",
+    "wechat",
+    "miniprogram",
+    "scrcpy",
+    "mcp"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/osuki-dev/muqun-desktop.git",
+    "directory": "desktop/plugins/simfarm"
+  },
+  "files": [
+    "index.ts",
+    "panel.ts",
+    "worker.ts",
+    "mcp.ts",
+    "stop.ts",
+    "open_browser.ts",
+    "runtime.ts",
+    "protocol.ts",
+    "rpc.ts",
+    "web/index.html",
+    "web/style.css",
+    "web/app.js",
+    "web/protocol.js",
+    "SKILL.md",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "peerDependencies": {
+    "@muqun/desktop": ">=0.1.1"
+  },
+  "scripts": {
+    "test": "bun test tests"
+  },
+  "muqun": {
+    "displayName": "Simfarm",
+    "icon": "phone",
+    "category": "tools",
+    "surfaces": [
+      "drawer",
+      "tile",
+      "page",
+      "modal"
+    ],
+    "requires": [
+      "native-view",
+      "forms",
+      "worker",
+      "mcp-provider"
+    ],
+    "permissions": [
+      "mcp.provider",
+      "gateway.bridge"
+    ],
+    "workerEntry": "worker.ts",
+    "commands": [
+      {
+        "id": "simfarm.open",
+        "title": "Simfarm: Open Simulator Stream",
+        "target": {
+          "surface": "drawer",
+          "action": "open"
+        }
+      },
+      {
+        "id": "simfarm.settings",
+        "title": "Simfarm: Configure Target Computer & Providers",
+        "target": {
+          "surface": "drawer",
+          "action": "settings"
+        }
+      },
+      {
+        "id": "simfarm.browser",
+        "title": "Simfarm: Open 1:1 Stream in External Browser",
+        "script": "open_browser.ts"
+      },
+      {
+        "id": "simfarm.stop",
+        "title": "Simfarm: Stop Managed Simfarm Server",
+        "script": "stop.ts"
+      }
+    ],
+    "contributes": {
+      "statusBadge": {
+        "surface": "drawer",
+        "action": "open"
+      },
+      "sessionActions": [
+        {
+          "id": "simfarm-panel",
+          "label": "Simfarm",
+          "tooltip": "View and control local or paired-computer simulators (iOS, Android, WeChat)",
+          "surface": "drawer",
+          "action": "open"
+        }
+      ],
+      "mcp": {
+        "id": "simfarm",
+        "label": "Simfarm Simulators",
+        "entry": "mcp.ts",
+        "scope": "tasks",
+        "timeoutSeconds": 60
+      }
+    }
+  }
+}

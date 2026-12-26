@@ -40,6 +40,7 @@ pub struct PluginMcpRegistration {
     pub plugin_name: String,
     pub plugin_dir: PathBuf,
     pub spec: PluginMcpManifest,
+    pub gateway_bridge: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -504,6 +505,21 @@ pub(crate) fn reconcile_blocking(
                 .clamp(1, 120);
 
             let rev = plugin_source_revision(&canonical_dir);
+            let mut env_obj = serde_json::Map::from_iter([
+                ("MUQUN_PLUGIN_ID".into(), json!(reg.plugin_id)),
+                ("MUQUN_PLUGIN_DIR".into(), json!(dir_str)),
+                ("MUQUN_PLUGIN_DATA_DIR".into(), json!(data_dir_str)),
+                ("MUQUN_PLUGIN_REV".into(), json!(rev)),
+            ]);
+            if reg.gateway_bridge {
+                if let Some(bridge) = super::gateway_bridge::shared() {
+                    env_obj.insert("MUQUN_GATEWAY_BRIDGE_URL".into(), json!(bridge.base_url()));
+                    env_obj.insert(
+                        "MUQUN_GATEWAY_BRIDGE_TOKEN".into(),
+                        json!(bridge.persistent_mcp_token()),
+                    );
+                }
+            }
             let body = json!({
                 "label": label,
                 "enabled": true,
@@ -514,12 +530,7 @@ pub(crate) fn reconcile_blocking(
                     "kind": "stdio",
                     "command": bun_cmd,
                     "args": ["run", entry_str],
-                    "env": {
-                        "MUQUN_PLUGIN_ID": reg.plugin_id,
-                        "MUQUN_PLUGIN_DIR": dir_str,
-                        "MUQUN_PLUGIN_DATA_DIR": data_dir_str,
-                        "MUQUN_PLUGIN_REV": rev,
-                    }
+                    "env": Value::Object(env_obj),
                 }
             });
 
@@ -745,6 +756,7 @@ mod tests {
                 scope: PluginMcpScope::Tasks,
                 timeout_seconds: Some(60),
             },
+            gateway_bridge: false,
         };
 
         // 1. Enable -> PUT + probe.
@@ -836,6 +848,7 @@ mod tests {
                 scope: PluginMcpScope::Tasks,
                 timeout_seconds: None,
             },
+            gateway_bridge: false,
         };
 
         let r_enable = reconcile_blocking(

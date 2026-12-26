@@ -9,6 +9,7 @@ pub(crate) mod peers;
 pub(crate) mod peers_sqlite;
 pub(crate) mod probes;
 pub(crate) mod routes;
+pub(crate) mod simfarm;
 
 pub(crate) use manifest::FleetService;
 

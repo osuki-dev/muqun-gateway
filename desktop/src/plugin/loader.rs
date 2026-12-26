@@ -1821,6 +1821,7 @@ impl DesktopPlugin for ExternalPlugin {
             plugin_name: self.manifest.name.clone(),
             plugin_dir: self.dir.clone(),
             spec: spec.clone(),
+            gateway_bridge: self.manifest.gateway_bridge,
         })
     }
 

@@ -1215,4 +1215,19 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn bundled_first_party_plugins_parse_cleanly() {
+        let desktop_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for slug in ["freefall", "simfarm"] {
+            let pkg_path = desktop_dir.join("plugins").join(slug).join("package.json");
+            let raw = std::fs::read_to_string(&pkg_path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", pkg_path.display()));
+            let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let manifest = PluginManifest::from_package(val)
+                .unwrap_or_else(|e| panic!("{slug} manifest invalid: {e}"))
+                .unwrap_or_else(|| panic!("{slug} missing muqun manifest block"));
+            assert!(manifest.mcp_provider, "{slug} should declare mcp-provider");
+        }
+    }
 }
