@@ -198,6 +198,10 @@ impl UiState {
         super::tiles::header_tile_drag(self, i, drag);
     }
 
+    pub(crate) fn drag_docked_plugin(&mut self, plugin_id: &str, drag: &mut rune::Drag) {
+        super::tiles::dock_plugin_drag(self, plugin_id, drag);
+    }
+
     pub(super) fn take_session_dock_selection(&mut self) -> Option<(String, bool)> {
         let keys: Vec<_> = self
             .tiles
